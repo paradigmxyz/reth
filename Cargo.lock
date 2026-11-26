@@ -9845,6 +9845,7 @@ dependencies = [
  "reth-trie-db",
  "rocksdb 0.24.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "rocksdb 0.24.0 (git+https://github.com/paradigmxyz/rust-rocksdb?rev=8ce1adc5994df1838d17ae5472997f808648405d)",
+ "serde_json",
  "smallvec",
  "strum 0.27.2",
  "tempfile",

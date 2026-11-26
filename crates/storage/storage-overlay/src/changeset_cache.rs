@@ -378,7 +378,7 @@ impl ChangesetCache {
         let state_trie_provider = OverlayStateProvider::<&P, N>::new_with_state_trie(
             provider,
             overlay,
-            provider.cached_storage_settings().is_v2(),
+            provider.cached_storage_settings(),
         );
 
         // Reverts for the blocks above the range rebuild the trie at its end. Reuse them from the
@@ -1437,7 +1437,7 @@ mod tests {
                     Arc::default(),
                     Default::default(),
                 )),
-                provider.cached_storage_settings().is_v2(),
+                provider.cached_storage_settings(),
             );
 
         let end = 2;
@@ -1495,7 +1495,7 @@ mod tests {
             OverlayStateProvider::<&_, reth_ethereum_primitives::EthPrimitives>::new_with_state_trie(
                 &*provider,
                 empty_overlay(),
-                provider.cached_storage_settings().is_v2(),
+                provider.cached_storage_settings(),
             );
         let result = crate::changesets::compute_range_trie_changesets(
             &*provider,
@@ -1552,7 +1552,7 @@ mod tests {
                 Arc::new(HashedPostStateSorted::from_reverts(&*provider, 2..=2).unwrap()),
                 Default::default(),
             )),
-            provider.cached_storage_settings().is_v2(),
+            provider.cached_storage_settings(),
         );
         let at_first =
             crate::changesets::compute_range_trie_changesets(&*provider, &at_first, &[], 1..=1, 1)
@@ -1679,7 +1679,7 @@ mod tests {
             OverlayStateProvider::<&_, reth_ethereum_primitives::EthPrimitives>::new_with_state_trie(
                 &*provider,
                 overlay,
-                provider.cached_storage_settings().is_v2(),
+                provider.cached_storage_settings(),
             );
         let actual = crate::changesets::compute_range_trie_changesets(
             &*provider,
@@ -1790,7 +1790,7 @@ mod tests {
             OverlayStateProvider::<&_, reth_ethereum_primitives::EthPrimitives>::new_with_state_trie(
                 &*provider,
                 overlay,
-                provider.cached_storage_settings().is_v2(),
+                provider.cached_storage_settings(),
             );
         let actual = crate::changesets::compute_range_trie_changesets(
             &*provider,
