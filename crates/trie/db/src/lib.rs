@@ -11,11 +11,14 @@ mod verify;
 pub use hashed_cursor::{
     DatabaseHashedAccountCursor, DatabaseHashedCursorFactory, DatabaseHashedStorageCursor,
 };
-pub use reth_db_api::tables::{PackedAccountsTrie, PackedStoragesTrie};
+pub use reth_db_api::tables::{
+    MemcmpAccountsTrie, MemcmpStoragesTrie, PackedAccountsTrie, PackedStoragesTrie,
+};
 pub use state::{DatabaseHashedPostState, DatabaseStateRoot};
 pub use trie_cursor::{
     DatabaseAccountTrieCursor, DatabaseStorageTrieCursor, DatabaseTrieCursorFactory,
-    LegacyKeyAdapter, PackedKeyAdapter, StorageTrieEntryLike, TrieKeyAdapter, TrieTableAdapter,
+    LegacyKeyAdapter, MemcmpKeyAdapter, PackedKeyAdapter, StorageTrieEntryLike, TrieKeyAdapter,
+    TrieTableAdapter,
 };
 pub use verify::DatabaseVerifier;
 
