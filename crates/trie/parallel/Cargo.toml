@@ -39,6 +39,7 @@ metrics = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
 
 [dev-dependencies]
+evm2.workspace = true
 # reth
 reth-db-common.workspace = true
 reth-chainspec.workspace = true

@@ -437,7 +437,7 @@ impl StateRootUpdateStream {
     /// See [`StateRootUpdateHook`] for why the hook finishes on drop while the bare stream
     /// does not, and how a panic during execution is excluded from that.
     pub fn into_state_hook(self) -> StateRootUpdateHook {
-        StateRootUpdateHook { inner: self.inner }
+        StateRootUpdateHook { inner: self.inner, batch: UpdateBatch::default() }
     }
 }
 
@@ -455,6 +455,62 @@ impl StateRootUpdateStream {
 /// case, and the stored trie is rejected by the anchor check on the next block.
 pub struct StateRootUpdateHook {
     inner: Arc<dyn StateRootSink>,
+    batch: UpdateBatch,
+}
+
+/// Number of transactions whose state updates are merged before they are sent to the
+/// state-root task. Experiment knob: `RETH_STATE_UPDATE_BATCH`, default 8.
+fn state_update_batch_size() -> usize {
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        std::env::var("RETH_STATE_UPDATE_BATCH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(8)
+    })
+}
+
+/// State updates of consecutive transactions merged into one, one entry per account.
+#[derive(Default)]
+struct UpdateBatch {
+    merged: StateUpdate,
+    index: alloy_primitives::map::AddressMap<usize>,
+    transactions: usize,
+}
+
+impl UpdateBatch {
+    /// Merges a transaction's update: the first original and the latest current account win,
+    /// storage writes are appended in order (later writes to a slot win when hashed), and a
+    /// wipe drops the storage written before it.
+    fn push(&mut self, update: StateUpdate) {
+        for account in update.accounts {
+            match self.index.get(&account.address) {
+                Some(&i) => {
+                    let merged = &mut self.merged.accounts[i];
+                    merged.current = account.current;
+                    merged.created |= account.created;
+                    if account.wiped {
+                        merged.wiped = true;
+                        merged.storage.clear();
+                    }
+                    merged.storage.extend(account.storage);
+                }
+                None => {
+                    self.index.insert(account.address, self.merged.accounts.len());
+                    self.merged.accounts.push(account);
+                }
+            }
+        }
+        self.transactions += 1;
+    }
+
+    fn take(&mut self) -> Option<StateUpdate> {
+        self.index.clear();
+        self.transactions = 0;
+        let merged = std::mem::take(&mut self.merged);
+        (!merged.is_empty()).then_some(merged)
+    }
 }
 
 impl fmt::Debug for StateRootUpdateHook {
@@ -465,7 +521,17 @@ impl fmt::Debug for StateRootUpdateHook {
 
 impl OnStateHook for StateRootUpdateHook {
     fn on_state(&mut self, state: StateUpdate) {
-        self.inner.on_state_update(state);
+        let size = state_update_batch_size();
+        if size == 1 {
+            self.inner.on_state_update(state);
+            return
+        }
+        self.batch.push(state);
+        if self.batch.transactions >= size &&
+            let Some(merged) = self.batch.take()
+        {
+            self.inner.on_state_update(merged);
+        }
     }
 }
 
@@ -475,6 +541,9 @@ impl Drop for StateRootUpdateHook {
         // unfinished so the task fails instead of computing a root from partial updates.
         if std::thread::panicking() {
             return;
+        }
+        if let Some(merged) = self.batch.take() {
+            self.inner.on_state_update(merged);
         }
         self.inner.on_updates_finished();
     }
@@ -515,6 +584,54 @@ impl StateRootSink for SparseTrieStateRootSink {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn merged_updates_hash_like_sequential_updates() {
+        use alloy_primitives::{Address, U256};
+        use reth_execution_types::{state_update_to_hashed_post_state, AccountUpdate};
+
+        let token = Address::repeat_byte(0x20);
+        let sender = Address::repeat_byte(0x01);
+        let slot = |k: u64, v: u64| {
+            (U256::from(k), evm2::block::bundle_state::StorageSlot::new_changed(U256::ZERO, U256::from(v)))
+        };
+        let tx = |storage: Vec<_>, wiped: bool| StateUpdate {
+            accounts: vec![
+                AccountUpdate {
+                    address: sender,
+                    original: Some(Default::default()),
+                    current: None,
+                    created: false,
+                    wiped: false,
+                    storage: vec![],
+                },
+                AccountUpdate {
+                    address: token,
+                    original: Some(Default::default()),
+                    current: Some(Default::default()),
+                    created: false,
+                    wiped,
+                    storage,
+                },
+            ],
+        };
+        let updates = vec![
+            tx(vec![slot(1, 10), slot(2, 20)], false),
+            tx(vec![slot(3, 30), slot(1, 11)], false),
+            tx(vec![slot(4, 40)], false),
+        ];
+
+        let mut sequential = HashedPostState::default();
+        let mut batch = UpdateBatch::default();
+        for update in updates {
+            sequential.extend(state_update_to_hashed_post_state(&update));
+            batch.push(update);
+        }
+        let merged = state_update_to_hashed_post_state(&batch.take().unwrap());
+        assert_eq!(merged, sequential);
+        assert_eq!(merged.storages.values().next().unwrap().storage.len(), 4);
+        assert!(batch.take().is_none());
+    }
+
     use super::*;
     use std::{
         sync::atomic::{AtomicUsize, Ordering},
@@ -621,7 +738,9 @@ mod tests {
             let mut hook = handle.take_state_hook();
             hook.on_state(StateUpdate::default());
         }
-        assert_eq!(sink.state_updates.load(Ordering::Relaxed), 1);
+        // Batched hooks drop empty merged updates; an unbatched hook forwards each update.
+        let expected = usize::from(state_update_batch_size() == 1);
+        assert_eq!(sink.state_updates.load(Ordering::Relaxed), expected);
         assert_eq!(sink.finished_updates.load(Ordering::Relaxed), 1);
 
         hashed_state_tx.send(Arc::new(HashedPostState::default())).unwrap();
