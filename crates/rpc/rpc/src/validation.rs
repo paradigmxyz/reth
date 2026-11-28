@@ -150,8 +150,8 @@ where
     /// A permit is acquired before the blocking task is spawned, so queued requests do not occupy
     /// a blocking thread.
     ///
-    /// The validation is skipped if the request is dropped before it starts and stopped after
-    /// the block was executed if the request is dropped while it runs.
+    /// If the request is dropped, the validation is skipped when it has not started, stopped when
+    /// it waits for the cached reads, and otherwise stopped after the block was executed.
     async fn spawn_validation<F>(&self, validation: F) -> RpcResult<()>
     where
         F: Future<Output = Result<(), ValidationApiError>> + Send + 'static,
@@ -163,7 +163,7 @@ where
             .await
             .map_err(|_| internal_rpc_err("Validation permits closed"))?;
 
-        let (tx, rx) = oneshot::channel();
+        let (mut tx, rx) = oneshot::channel();
         let cancel = CancelOnDrop::default();
         let request = cancel.clone();
         let handle = self.task_spawner.handle().clone();
@@ -171,12 +171,19 @@ where
         self.task_spawner.spawn_blocking_task_fn(move || {
             // Held until the validation finishes.
             let _permit = permit;
-            if tx.is_closed() {
-                return
-            }
             // The scope has to wrap `block_on`, because the validation runs while it polls.
-            let result = cancel.scope(|| handle.block_on(validation)).map_err(ErrorObject::from);
-            let _ = tx.send(result);
+            let result = cancel.scope(|| {
+                handle.block_on(async {
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => None,
+                        result = validation => Some(result),
+                    }
+                })
+            });
+            if let Some(result) = result {
+                let _ = tx.send(result.map_err(ErrorObject::from));
+            }
         });
 
         // Cancels the validation once the request is dropped.
@@ -934,7 +941,7 @@ mod tests {
     use std::{
         sync::{
             atomic::{AtomicBool, Ordering},
-            Arc,
+            mpsc, Arc,
         },
         time::Duration,
     };
@@ -1453,7 +1460,7 @@ mod tests {
     async fn spawn_validation_cancels_when_the_request_is_dropped() {
         let api = test_validation_api(MockEthProvider::default());
         let (started_tx, started_rx) = oneshot::channel();
-        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
         let (cancelled_tx, cancelled_rx) = oneshot::channel();
 
         let request = tokio::spawn({
@@ -1461,7 +1468,8 @@ mod tests {
             async move {
                 api.spawn_validation(async move {
                     started_tx.send(()).unwrap();
-                    release_rx.await.unwrap();
+                    // Blocks without yielding, like block execution.
+                    release_rx.recv().unwrap();
                     cancelled_tx.send(is_cancelled()).unwrap();
                     Ok(())
                 })
@@ -1475,5 +1483,35 @@ mod tests {
         release_tx.send(()).unwrap();
 
         assert!(cancelled_rx.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn spawn_validation_stops_waiting_for_cached_reads_when_the_request_is_dropped() {
+        let api = test_validation_api(MockEthProvider::default());
+        let cache = api.cached_state.write().await;
+        let (started_tx, started_rx) = oneshot::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+
+        let request = tokio::spawn({
+            let api = api.clone();
+            async move {
+                api.clone()
+                    .spawn_validation(async move {
+                        started_tx.send(()).unwrap();
+                        api.cached_reads(B256::ZERO).await;
+                        done_tx.send(()).unwrap();
+                        Ok(())
+                    })
+                    .await
+            }
+        });
+
+        started_rx.await.unwrap();
+        request.abort();
+        request.await.unwrap_err();
+        drop(cache);
+
+        // The validation is dropped instead of resuming once the cached reads are free.
+        done_rx.await.unwrap_err();
     }
 }
