@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{StateRootComputeOutcome, StateRootMessage, TouchedStateKeys};
+use super::{PlainStateUpdate, StateRootComputeOutcome, StateRootMessage, TouchedStateKeys};
 use alloy_primitives::{
     map::{hash_map::Entry, B256Map},
     B256,
@@ -289,6 +289,7 @@ where
         let mut total_idle_time = std::time::Duration::ZERO;
         let mut idle_start = Instant::now();
         let mut touched_keys = TouchedKeyHasher::default();
+        let mut plain_state = PlainStateHasher::default();
 
         while let Ok(message) = updates.recv() {
             total_idle_time += idle_start.elapsed();
@@ -308,6 +309,14 @@ where
                 }
                 StateRootMessage::HashedStateUpdate(state) => {
                     SparseTrieTaskMessage::HashedState(state)
+                }
+                StateRootMessage::PlainStateUpdate(state) => {
+                    let _span = trace_span!(target: "engine::tree::payload_processor::sparse_trie", "hashing_plain_state_update").entered();
+                    SparseTrieTaskMessage::HashedState(plain_state.hash_update(state))
+                }
+                StateRootMessage::FinalState(state) => {
+                    let _span = trace_span!(target: "engine::tree::payload_processor::sparse_trie", "reconciling_final_state").entered();
+                    SparseTrieTaskMessage::HashedState(plain_state.reconcile(state.bundle_state()))
                 }
                 StateRootMessage::TouchedKeys(keys) => {
                     let _span = trace_span!(target: "engine::tree::payload_processor::sparse_trie", "hashing_touched_keys").entered();
@@ -1692,6 +1701,94 @@ impl TouchedKeyHasher {
     }
 }
 
+/// An account seen in [`PlainStateUpdate`]s.
+struct StreamedAccount {
+    hashed_address: B256,
+    /// Latest streamed info, if any was streamed: `Some(None)` is a streamed deletion.
+    info: Option<Option<Account>>,
+}
+
+/// Hashes [`PlainStateUpdate`]s and remembers the latest streamed value of every key, so the
+/// block's final state can be reconciled against them.
+#[derive(Default)]
+struct PlainStateHasher {
+    accounts: alloy_primitives::map::AddressMap<StreamedAccount>,
+    /// Hashed slot and latest streamed value of every streamed storage slot.
+    slots: alloy_primitives::map::HashMap<
+        (alloy_primitives::Address, alloy_primitives::U256),
+        (B256, alloy_primitives::U256),
+    >,
+}
+
+/// Storage maps with at least this many slots are reconciled in parallel.
+const PARALLEL_RECONCILE_MIN_SLOTS: usize = 4096;
+
+impl PlainStateHasher {
+    fn account(&mut self, address: alloy_primitives::Address) -> &mut StreamedAccount {
+        self.accounts.entry(address).or_insert_with(|| StreamedAccount {
+            hashed_address: alloy_primitives::keccak256(address),
+            info: None,
+        })
+    }
+
+    /// Hashes an update, remembering its values. Later entries replace earlier ones.
+    fn hash_update(&mut self, update: PlainStateUpdate) -> HashedPostState {
+        let mut hashed = HashedPostState::with_capacity(update.accounts.len());
+        for (address, info) in update.accounts {
+            let account = self.account(address);
+            account.info = Some(info);
+            hashed.accounts.insert(account.hashed_address, info);
+        }
+        for (address, slot, value) in update.storage {
+            let hashed_address = self.account(address).hashed_address;
+            let entry = self
+                .slots
+                .entry((address, slot))
+                .or_insert_with(|| (alloy_primitives::keccak256(B256::from(slot)), value));
+            entry.1 = value;
+            hashed.storages.entry(hashed_address).or_default().storage.insert(entry.0, value);
+        }
+        hashed
+    }
+
+    /// Returns the values of `bundle` that differ from the latest streamed ones, or were never
+    /// streamed.
+    fn reconcile(&self, bundle: &reth_trie::bundle_state::BundleState) -> HashedPostState {
+        use rayon::prelude::*;
+
+        let mut hashed = HashedPostState::default();
+        for (address, account) in bundle.state() {
+            let info: Option<Account> = account.info.as_ref().map(Into::into);
+            let streamed = self.accounts.get(address);
+            let hashed_address = streamed
+                .map(|streamed| streamed.hashed_address)
+                .unwrap_or_else(|| alloy_primitives::keccak256(address));
+            if streamed.and_then(|streamed| streamed.info) != Some(info) {
+                hashed.accounts.insert(hashed_address, info);
+            }
+
+            let changed = |(slot, value): (
+                &alloy_primitives::U256,
+                &reth_trie::bundle_state::StorageSlot,
+            )| match self.slots.get(&(*address, *slot)) {
+                Some(&(_, streamed)) if streamed == value.present_value => None,
+                Some(&(hashed_slot, _)) => Some((hashed_slot, value.present_value)),
+                None => Some((alloy_primitives::keccak256(B256::from(*slot)), value.present_value)),
+            };
+            let storage: Vec<_> = if account.storage.len() >= PARALLEL_RECONCILE_MIN_SLOTS {
+                let slots: Vec<_> = account.storage.iter().collect();
+                slots.par_iter().with_min_len(1024).filter_map(|&entry| changed(entry)).collect()
+            } else {
+                account.storage.iter().filter_map(changed).collect()
+            };
+            if !storage.is_empty() {
+                hashed.storages.entry(hashed_address).or_default().storage.extend(storage);
+            }
+        }
+        hashed
+    }
+}
+
 /// Message type for the sparse trie task.
 enum SparseTrieTaskMessage {
     /// A hashed state update ready to be processed.
@@ -2398,6 +2495,103 @@ mod tests {
             (keccak256(address), account.clone().into_trie_account(storage_root))
         });
         assert_eq!(outcome.state_root, reth_trie_common::root::state_root_unsorted(expected));
+
+        drop(updates_tx);
+        drop(task);
+        drain_sparse_trie_tasks(&runtime);
+    }
+
+    /// Plain values streamed per transaction, then the final state: values that match the
+    /// stream are skipped, values the stream missed or got wrong are applied, and the root
+    /// equals the root of the final state.
+    #[test]
+    fn plain_state_stream_reconciles_with_final_state() {
+        use alloy_primitives::{keccak256, Address};
+        use reth_trie::bundle_state::BundleState;
+
+        let streamed = Address::repeat_byte(0x01);
+        let unstreamed = Address::repeat_byte(0x02);
+        let account =
+            |nonce: u64| Account { nonce, balance: U256::from(nonce), ..Default::default() };
+        // Two transactions: slot 1 is overwritten, slot 2 is streamed with a stale value.
+        let updates = || {
+            [
+                PlainStateUpdate {
+                    accounts: vec![(streamed, Some(account(1)))],
+                    storage: vec![
+                        (streamed, U256::from(1), U256::from(10)),
+                        (streamed, U256::from(2), U256::from(20)),
+                    ],
+                },
+                PlainStateUpdate {
+                    accounts: vec![(streamed, Some(account(2)))],
+                    storage: vec![(streamed, U256::from(1), U256::from(11))],
+                },
+            ]
+        };
+        let info = |account: Account| evm2::evm::AccountInfo {
+            nonce: account.nonce,
+            balance: account.balance,
+            ..Default::default()
+        };
+        let final_state = BundleState::new(
+            [
+                (
+                    streamed,
+                    None,
+                    Some(info(account(2))),
+                    [
+                        (U256::from(1), (U256::ZERO, U256::from(11))),
+                        (U256::from(2), (U256::ZERO, U256::from(21))),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+                (
+                    unstreamed,
+                    None,
+                    Some(info(account(3))),
+                    [(U256::from(5), (U256::ZERO, U256::from(50)))].into_iter().collect(),
+                ),
+            ],
+            Vec::<Vec<(Address, Option<Option<evm2::evm::AccountInfo>>, Vec<(U256, U256)>)>>::new(),
+            Vec::new(),
+        );
+
+        let mut hasher = PlainStateHasher::default();
+        for update in updates() {
+            hasher.hash_update(update);
+        }
+        let correction = hasher.reconcile(&final_state);
+        assert_eq!(correction.accounts.len(), 1, "only the unstreamed account is corrected");
+        assert_eq!(correction.storages[&keccak256(streamed)].storage.len(), 1);
+        assert_eq!(correction.storages[&keccak256(unstreamed)].storage.len(), 1);
+
+        let runtime = Runtime::test();
+        let default_trie = RevealableSparseTrie::<ArenaParallelSparseTrie>::revealed_empty();
+        let trie = SparseStateTrie::default()
+            .with_accounts_trie(default_trie.clone())
+            .with_default_storage_trie(default_trie)
+            .with_updates(true);
+        let (mut task, updates_tx, _cancel_guard) = test_task(&runtime, trie);
+        for update in updates() {
+            updates_tx.send(StateRootMessage::PlainStateUpdate(update)).unwrap();
+        }
+        updates_tx.send(StateRootMessage::FinalState(Arc::new(final_state.clone()))).unwrap();
+        updates_tx.send(StateRootMessage::FinishedStateUpdates).unwrap();
+        let outcome = task.run().expect("state root computation should succeed");
+
+        let expected =
+            HashedPostState::from_bundle_state::<reth_trie::KeccakKeyHasher>(final_state.state());
+        let expected_root = reth_trie_common::root::state_root_unsorted(
+            expected.accounts.iter().map(|(hashed_address, account)| {
+                let storage_root = reth_trie_common::root::storage_root_unsorted(
+                    expected.storages[hashed_address].storage.iter().map(|(k, v)| (*k, *v)),
+                );
+                (*hashed_address, account.unwrap().into_trie_account(storage_root))
+            }),
+        );
+        assert_eq!(outcome.state_root, expected_root);
 
         drop(updates_tx);
         drop(task);

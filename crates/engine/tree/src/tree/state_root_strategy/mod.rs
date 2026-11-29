@@ -79,9 +79,9 @@ use reth_trie_parallel::proof_task::{
 pub use reth_trie_parallel::{
     error::StateRootTaskError,
     state_root_task::{
-        PayloadStateRootHandle, StateAccessHint, StateRootComputeOutcome, StateRootHandle,
-        StateRootHintStream, StateRootMessage, StateRootTaskCancelGuard, StateRootUpdateHook,
-        StateRootUpdateStream, TouchedStateKeys,
+        FinalBlockState, PayloadStateRootHandle, PlainStateUpdate, StateAccessHint,
+        StateRootComputeOutcome, StateRootHandle, StateRootHintStream, StateRootMessage,
+        StateRootTaskCancelGuard, StateRootUpdateHook, StateRootUpdateStream, TouchedStateKeys,
     },
 };
 use reth_trie_sparse::{

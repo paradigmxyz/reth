@@ -9,8 +9,12 @@
 
 use crate::error::StateRootTaskError;
 use alloy_primitives::{map::B256Map, Address, B256, U256};
-use reth_execution_types::{OnStateHook, StateUpdate};
-use reth_trie::{updates::TrieUpdates, HashedPostState, MultiProofTargetsV2, ProofV2Target};
+use reth_execution_types::{BlockExecutionOutput, OnStateHook, StateUpdate};
+use reth_primitives_traits::Account;
+use reth_trie::{
+    bundle_state::BundleState, updates::TrieUpdates, HashedPostState, MultiProofTargetsV2,
+    ProofV2Target,
+};
 use std::{fmt, sync::Arc};
 
 /// Messages used internally by the multi proof task.
@@ -25,6 +29,13 @@ pub enum StateRootMessage {
     /// Unhashed keys that execution changed, sent ahead of their values so proofs are fetched
     /// early. The task hashes them off the producer's thread and treats them as prefetch hints.
     TouchedKeys(TouchedStateKeys),
+    /// Unhashed changed values from execution, hashed by the task. Later values for a key
+    /// replace earlier ones, in stream order.
+    PlainStateUpdate(PlainStateUpdate),
+    /// The block's final state, sent once after the last [`Self::PlainStateUpdate`]. The task
+    /// applies only the values that differ from what was streamed, which covers state changes
+    /// the producer did not stream (such as system calls) and makes the result exact.
+    FinalState(Arc<dyn FinalBlockState>),
     /// Signals state update stream end.
     ///
     /// This is triggered by block execution, indicating that no additional state updates are
@@ -387,6 +398,56 @@ impl TouchedStateKeys {
     }
 }
 
+/// Plain (unhashed) changed values of one or more transactions.
+///
+/// Entries are in commit order; a later entry for the same key replaces an earlier one.
+#[derive(Debug, Clone, Default)]
+pub struct PlainStateUpdate {
+    /// Accounts whose info changed, with their new info, or `None` if deleted.
+    pub accounts: Vec<(Address, Option<Account>)>,
+    /// Storage slots that changed, with their new value.
+    pub storage: Vec<(Address, U256, U256)>,
+}
+
+impl PlainStateUpdate {
+    /// Creates an empty update with room for `accounts` accounts and `slots` storage slots.
+    pub fn with_capacity(accounts: usize, slots: usize) -> Self {
+        Self { accounts: Vec::with_capacity(accounts), storage: Vec::with_capacity(slots) }
+    }
+
+    /// Returns whether no values were recorded.
+    pub fn is_empty(&self) -> bool {
+        self.accounts.is_empty() && self.storage.is_empty()
+    }
+}
+
+/// The final state of an executed block, as a shared reference the state-root task can read
+/// without copying it.
+pub trait FinalBlockState: Send + Sync + 'static {
+    /// Returns the block's bundle state.
+    fn bundle_state(&self) -> &BundleState;
+}
+
+impl FinalBlockState for BundleState {
+    fn bundle_state(&self) -> &BundleState {
+        self
+    }
+}
+
+impl<T: Send + Sync + 'static> FinalBlockState for BlockExecutionOutput<T> {
+    fn bundle_state(&self) -> &BundleState {
+        &self.state
+    }
+}
+
+impl fmt::Debug for dyn FinalBlockState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FinalBlockState")
+            .field("accounts", &self.bundle_state().state().len())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Semantic update stream consumed by state-root tasks.
 ///
 /// These callbacks submit messages without reporting task completion or failure. Consumers must
@@ -403,6 +464,12 @@ trait StateRootSink: Send + Sync + 'static {
 
     /// Best-effort plain keys changed by execution, hashed by the task.
     fn on_touched_keys(&self, _keys: TouchedStateKeys) {}
+
+    /// Authoritative plain values changed by execution, hashed by the task.
+    fn on_plain_state_update(&self, _state: PlainStateUpdate) {}
+
+    /// The block's final state, reconciled by the task against the streamed values.
+    fn on_final_state(&self, _state: Arc<dyn FinalBlockState>) {}
 
     /// Signals that no more authoritative state updates are expected.
     fn on_updates_finished(&self);
@@ -518,6 +585,26 @@ impl StateRootUpdateHook {
     pub fn on_hashed_state_update(&self, state: HashedPostState) {
         self.inner.on_hashed_state_update(state);
     }
+
+    /// Emits plain changed values of committed transactions.
+    ///
+    /// For producers that stream values themselves instead of through [`OnStateHook`]. Such a
+    /// producer must end the stream with [`Self::finish_with_final_state`].
+    pub fn on_plain_state_update(&self, state: PlainStateUpdate) {
+        if !state.is_empty() {
+            self.inner.on_plain_state_update(state);
+        }
+    }
+
+    /// Sends the block's final state and ends the update stream.
+    ///
+    /// The task applies the final values that differ from the streamed ones, so the root is
+    /// exact even if the producer missed some changes or streamed a value that was later
+    /// overwritten without being streamed again.
+    pub fn finish_with_final_state(self, state: Arc<dyn FinalBlockState>) {
+        self.inner.on_final_state(state);
+        // Dropping the hook sends the end-of-stream marker after the final state.
+    }
 }
 
 impl OnStateHook for StateRootUpdateHook {
@@ -567,6 +654,14 @@ impl StateRootSink for SparseTrieStateRootSink {
 
     fn on_touched_keys(&self, keys: TouchedStateKeys) {
         let _ = self.sender.send(StateRootMessage::TouchedKeys(keys));
+    }
+
+    fn on_plain_state_update(&self, state: PlainStateUpdate) {
+        let _ = self.sender.send(StateRootMessage::PlainStateUpdate(state));
+    }
+
+    fn on_final_state(&self, state: Arc<dyn FinalBlockState>) {
+        let _ = self.sender.send(StateRootMessage::FinalState(state));
     }
 
     fn on_updates_finished(&self) {
