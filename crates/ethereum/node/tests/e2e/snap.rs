@@ -727,8 +727,8 @@ async fn contracts_sharing_a_range_resume_their_storage_alone() -> eyre::Result<
     let deploy_factory = account.deploy(CREATE2_FACTORY_INIT_CODE).await;
     server.mine([deploy_first, deploy_factory]).await?.ensure_success()?;
 
-    // A salt placing the second contract right after the first in key order, so both land in the
-    // same account range and share a storage request.
+    // A salt placing the second contract just after the first in key order, so both land in the
+    // same account range. Other accounts may sit between or before them in its storage batch.
     let first_hash = keccak256(first);
     let (salt, second) = (0u64..)
         .map(|salt| B256::from(U256::from(salt)))
@@ -765,8 +765,11 @@ async fn contracts_sharing_a_range_resume_their_storage_alone() -> eyre::Result<
         .collect();
     let second_hash = keccak256(second);
     assert!(
-        requests.iter().any(|request| request.account_hashes == [first_hash, second_hash]),
-        "both contracts must share a storage request"
+        requests.iter().any(|request| {
+            request.account_hashes.contains(&first_hash) &&
+                request.account_hashes.contains(&second_hash)
+        }),
+        "both contracts must share a storage request: {requests:?}"
     );
     let resumed: Vec<_> = requests
         .iter()
