@@ -410,7 +410,10 @@ impl Drop for RecordWorkerPoolJobDurationOnDrop {
 pub fn build_pool_with_panic_handler(
     builder: rayon::ThreadPoolBuilder,
 ) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
-    builder.panic_handler(|_| {}).build()
+    builder
+        .panic_handler(|_| {})
+        .start_handler(|_| crate::utils::restrict_to_non_critical_cpus())
+        .build()
 }
 
 /// Per-thread state container for a [`WorkerPool`].

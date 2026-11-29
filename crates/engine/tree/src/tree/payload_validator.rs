@@ -1059,6 +1059,14 @@ where
                 if let Some(mut state_hook) = state_hook {
                     executor.set_state_hook(move |state| state_hook.on_state(state));
                 }
+                // Run the transaction loop on the reserved core, if any, so no busy hyperthread
+                // sibling (proof workers, prewarm, trie hashing) slows execution down.
+                let critical = reth_tasks::utils::critical_section();
+                reth_tasks::once!(|| debug!(
+                    target: "engine::tree::payload_validator",
+                    active = critical.is_active(),
+                    "Executing transactions in a critical CPU section"
+                ));
                 let senders = self.execute_transactions(
                     &mut executor,
                     transaction_count,
@@ -1066,7 +1074,9 @@ where
                     &receipt_tx,
                     &executed_tx_index,
                     prewarm_results.as_deref(),
-                )?;
+                );
+                drop(critical);
+                let senders = senders?;
 
                 let post_exec_start = Instant::now();
                 let (output, built_bal) = executor.finish_with_prepared_block_access_list()?;

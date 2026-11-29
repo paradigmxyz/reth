@@ -75,6 +75,7 @@ where
     thread::Builder::new()
         .name(name.to_string())
         .spawn(move || {
+            utils::restrict_to_non_critical_cpus();
             let _guard = handle.as_ref().map(Handle::enter);
             f()
         })
@@ -98,6 +99,7 @@ where
     thread::Builder::new()
         .name(name.to_string())
         .spawn_scoped(scope, move || {
+            utils::restrict_to_non_critical_cpus();
             let _guard = handle.as_ref().map(Handle::enter);
             f()
         })
