@@ -98,15 +98,10 @@ reth-db-api.workspace = true
 reth-db-common.workspace = true
 
 criterion.workspace = true
-
 rand.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 jsonrpsee = { workspace = true, features = ["server"] }
-
-[[bench]]
-name = "receipt_log_scan"
-harness = false
 
 [features]
 js-tracer = [
@@ -126,3 +121,7 @@ account-ext = [
     "reth-execution-types/account-ext",
     "reth-trie-common/account-ext",
 ]
+
+[[bench]]
+name = "receipt_log_scan"
+harness = false

@@ -869,6 +869,7 @@ where
         limits: QueryLimits,
     ) -> Result<Vec<RpcLog<Eth::NetworkTypes>>, EthFilterError> {
         let mut all_logs = Vec::new();
+        let mut matcher = None;
         // A lower bound on the JSON size of the matching logs.
         let mut response_size = 0;
         let mut retry_range_end = to_block;
@@ -935,7 +936,7 @@ where
                     recovered_block
                         .map(ProviderOrBlock::Block)
                         .unwrap_or_else(|| ProviderOrBlock::Provider(self.provider())),
-                    filter,
+                    *matcher.get_or_insert_with(|| filter.matcher()),
                     &header,
                     &receipts,
                     false,
@@ -1037,6 +1038,7 @@ where
         header: &SealedHeader<<Eth::Provider as HeaderProvider>::Header>,
         receipts: &[ProviderReceipt<Eth::Provider>],
     ) -> Result<Vec<RpcLog<Eth::NetworkTypes>>, EthFilterError> {
+        let matcher = filter.matcher();
         let provider = eth_api.provider();
         let mut all_logs = Vec::new();
 
@@ -1045,7 +1047,7 @@ where
         // matching logs.
         let more_than_a_quarter_match = receipts
             .iter()
-            .filter(|receipt| receipt.logs().iter().any(|log| filter.matches(log)))
+            .filter(|receipt| receipt.logs().iter().any(|log| matcher.matches(log)))
             .nth(receipts.len() / 4)
             .is_some();
         if more_than_a_quarter_match {
@@ -1057,7 +1059,7 @@ where
             logs_utils::append_matching_block_logs_with(
                 &mut all_logs,
                 eth_api.converter(),
-                filter,
+                matcher,
                 header,
                 receipts,
                 false,
@@ -1075,7 +1077,7 @@ where
             &mut all_logs,
             eth_api.converter(),
             ProviderOrBlock::Provider(provider),
-            filter,
+            matcher,
             header,
             receipts,
             false,
@@ -3386,6 +3388,39 @@ mod tests {
         provider.add_block_body_indices(7, StoredBlockBodyIndices { first_tx_num: 0, tx_count: 5 });
 
         (SealedHeader::new(header, hash), receipts)
+    }
+
+    #[tokio::test]
+    async fn subscription_receipt_scans_preserve_log_indices_across_reorgs() {
+        let provider = MockEthProvider::default();
+        let (header, receipts) = add_block_with_logs(&provider);
+        let transactions = provider.transactions_by_block(header.hash().into()).unwrap().unwrap();
+        let eth_api = build_test_eth_api(provider);
+        let filter =
+            Filter::new().address(Address::repeat_byte(1)).event_signature(B256::repeat_byte(1));
+        let matcher = filter.matcher();
+        let replacement = SealedHeader::seal_slow(alloy_consensus::Header {
+            timestamp: header.timestamp + 1,
+            ..header.clone_header()
+        });
+
+        for (header, removed) in [(&header, true), (&replacement, false)] {
+            let logs = logs_utils::matching_block_logs_with_tx_hashes(
+                eth_api.converter(),
+                matcher,
+                header,
+                transactions.iter().map(|tx| *tx.tx_hash()).zip(&receipts),
+                removed,
+            )
+            .unwrap();
+            assert_eq!(
+                logs.iter().map(|log| (log.transaction_index, log.log_index)).collect::<Vec<_>>(),
+                [(Some(0), Some(0)), (Some(2), Some(4))]
+            );
+            assert!(logs
+                .iter()
+                .all(|log| log.removed == removed && log.block_hash == Some(header.hash())));
+        }
     }
 
     #[tokio::test]
