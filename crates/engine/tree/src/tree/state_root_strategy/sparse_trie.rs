@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use super::{StateRootComputeOutcome, StateRootMessage};
+use super::{StateRootComputeOutcome, StateRootMessage, TouchedStateKeys};
 use alloy_primitives::{
     map::{hash_map::Entry, B256Map},
     B256,
@@ -288,6 +288,7 @@ where
     ) {
         let mut total_idle_time = std::time::Duration::ZERO;
         let mut idle_start = Instant::now();
+        let mut touched_keys = TouchedKeyHasher::default();
 
         while let Ok(message) = updates.recv() {
             total_idle_time += idle_start.elapsed();
@@ -307,6 +308,15 @@ where
                 }
                 StateRootMessage::HashedStateUpdate(state) => {
                     SparseTrieTaskMessage::HashedState(state)
+                }
+                StateRootMessage::TouchedKeys(keys) => {
+                    let _span = trace_span!(target: "engine::tree::payload_processor::sparse_trie", "hashing_touched_keys").entered();
+                    let targets = touched_keys.hash_new(keys);
+                    if targets.is_empty() {
+                        idle_start = Instant::now();
+                        continue
+                    }
+                    SparseTrieTaskMessage::PrefetchProofs(targets)
                 }
             };
             // Only hints can follow the finish marker, and the task ignores them. Returning here
@@ -1642,6 +1652,46 @@ impl PendingTargets {
     }
 }
 
+/// Hashes [`TouchedStateKeys`] into proof targets, skipping keys already sent in this block.
+#[derive(Default)]
+struct TouchedKeyHasher {
+    /// Hashed address of every account seen, whether as an account or a storage owner.
+    accounts: alloy_primitives::map::AddressMap<B256>,
+    /// Accounts already sent as account targets.
+    account_targets: alloy_primitives::map::AddressSet,
+    /// Storage slots already sent.
+    slots: alloy_primitives::map::HashSet<(alloy_primitives::Address, alloy_primitives::U256)>,
+}
+
+impl TouchedKeyHasher {
+    fn hashed_address(&mut self, address: alloy_primitives::Address) -> B256 {
+        *self.accounts.entry(address).or_insert_with(|| alloy_primitives::keccak256(address))
+    }
+
+    /// Returns proof targets for the keys not seen before.
+    fn hash_new(&mut self, keys: TouchedStateKeys) -> MultiProofTargetsV2 {
+        let mut targets = MultiProofTargetsV2::default();
+        for address in keys.accounts {
+            if self.account_targets.insert(address) {
+                let hashed = self.hashed_address(address);
+                targets.account_targets.push(ProofV2Target::from(hashed));
+            }
+        }
+        for (address, slot) in keys.storage {
+            if self.slots.insert((address, slot)) {
+                let hashed_address = self.hashed_address(address);
+                let hashed_slot = alloy_primitives::keccak256(B256::from(slot));
+                targets
+                    .storage_targets
+                    .entry(hashed_address)
+                    .or_default()
+                    .push(ProofV2Target::from(hashed_slot));
+            }
+        }
+        targets
+    }
+}
+
 /// Message type for the sparse trie task.
 enum SparseTrieTaskMessage {
     /// A hashed state update ready to be processed.
@@ -2266,6 +2316,88 @@ mod tests {
         assert_eq!(outcome.state_root, reth_trie_common::root::state_root_unsorted(expected));
         assert_eq!(task.storage_in_flight, 0);
         assert!(task.storage.is_empty(), "every storage trie is back in the state trie");
+
+        drop(updates_tx);
+        drop(task);
+        drain_sparse_trie_tasks(&runtime);
+    }
+
+    /// Touched keys only start proofs: duplicates are hashed once, and the block's values
+    /// arrive in one final hashed update, which must give the same root as streaming them.
+    #[test]
+    fn touched_keys_then_final_hashed_state_computes_root() {
+        use alloy_primitives::{keccak256, Address};
+
+        let mut hasher = TouchedKeyHasher::default();
+        let address = Address::repeat_byte(0x01);
+        let keys = || TouchedStateKeys {
+            accounts: vec![address, address],
+            storage: vec![(address, U256::from(1)), (address, U256::from(1))],
+        };
+        let targets = hasher.hash_new(keys());
+        assert_eq!(targets.account_targets.len(), 1);
+        assert_eq!(targets.account_targets[0].key(), keccak256(address));
+        let slots = &targets.storage_targets[&keccak256(address)];
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].key(), keccak256(B256::from(U256::from(1))));
+        assert!(hasher.hash_new(keys()).is_empty(), "keys already sent are skipped");
+
+        let runtime = Runtime::test();
+        let default_trie = RevealableSparseTrie::<ArenaParallelSparseTrie>::revealed_empty();
+        let trie = SparseStateTrie::default()
+            .with_accounts_trie(default_trie.clone())
+            .with_default_storage_trie(default_trie)
+            .with_updates(true);
+        let (mut task, updates_tx, _cancel_guard) = test_task(&runtime, trie);
+
+        let accounts = (0..8u8)
+            .map(|index| {
+                let address = Address::repeat_byte(0x10 + index);
+                let account = Account {
+                    nonce: u64::from(index) + 1,
+                    balance: U256::from(index),
+                    ..Default::default()
+                };
+                let storage = (0..4u64)
+                    .map(|slot| (U256::from(u64::from(index) * 4 + slot), U256::from(slot + 1)))
+                    .collect::<Vec<_>>();
+                (address, account, storage)
+            })
+            .collect::<Vec<_>>();
+
+        // Each "transaction" touches every key, so most keys repeat across messages.
+        for _ in 0..3 {
+            let mut keys = TouchedStateKeys::default();
+            for (address, _, storage) in &accounts {
+                keys.accounts.push(*address);
+                keys.storage.extend(storage.iter().map(|(slot, _)| (*address, *slot)));
+            }
+            updates_tx.send(StateRootMessage::TouchedKeys(keys)).unwrap();
+        }
+
+        let mut state = HashedPostState::default();
+        for (address, account, storage) in &accounts {
+            let hashed_address = keccak256(address);
+            state.accounts.insert(hashed_address, Some(account.clone()));
+            state
+                .storages
+                .entry(hashed_address)
+                .or_default()
+                .storage
+                .extend(storage.iter().map(|(slot, value)| (keccak256(B256::from(*slot)), *value)));
+        }
+        updates_tx.send(StateRootMessage::HashedStateUpdate(state)).unwrap();
+        updates_tx.send(StateRootMessage::FinishedStateUpdates).unwrap();
+
+        let outcome = task.run().expect("state root computation should succeed");
+
+        let expected = accounts.iter().map(|(address, account, storage)| {
+            let storage_root = reth_trie_common::root::storage_root_unsorted(
+                storage.iter().map(|(slot, value)| (keccak256(B256::from(*slot)), *value)),
+            );
+            (keccak256(address), account.clone().into_trie_account(storage_root))
+        });
+        assert_eq!(outcome.state_root, reth_trie_common::root::state_root_unsorted(expected));
 
         drop(updates_tx);
         drop(task);

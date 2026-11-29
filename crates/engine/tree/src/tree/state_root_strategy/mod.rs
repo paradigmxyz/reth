@@ -81,7 +81,7 @@ pub use reth_trie_parallel::{
     state_root_task::{
         PayloadStateRootHandle, StateAccessHint, StateRootComputeOutcome, StateRootHandle,
         StateRootHintStream, StateRootMessage, StateRootTaskCancelGuard, StateRootUpdateHook,
-        StateRootUpdateStream,
+        StateRootUpdateStream, TouchedStateKeys,
     },
 };
 use reth_trie_sparse::{

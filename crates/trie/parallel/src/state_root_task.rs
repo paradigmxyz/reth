@@ -8,7 +8,7 @@
 //! task runs lives in `reth-engine-tree` under `tree::state_root_strategy`.
 
 use crate::error::StateRootTaskError;
-use alloy_primitives::{map::B256Map, B256};
+use alloy_primitives::{map::B256Map, Address, B256, U256};
 use reth_execution_types::{OnStateHook, StateUpdate};
 use reth_trie::{updates::TrieUpdates, HashedPostState, MultiProofTargetsV2, ProofV2Target};
 use std::{fmt, sync::Arc};
@@ -22,6 +22,9 @@ pub enum StateRootMessage {
     StateUpdate(StateUpdate),
     /// Pre-hashed state update from BAL conversion that can be applied directly without proofs.
     HashedStateUpdate(HashedPostState),
+    /// Unhashed keys that execution changed, sent ahead of their values so proofs are fetched
+    /// early. The task hashes them off the producer's thread and treats them as prefetch hints.
+    TouchedKeys(TouchedStateKeys),
     /// Signals state update stream end.
     ///
     /// This is triggered by block execution, indicating that no additional state updates are
@@ -353,6 +356,37 @@ impl From<StateAccessHint> for MultiProofTargetsV2 {
     }
 }
 
+/// Plain (unhashed) account and storage keys that execution changed.
+///
+/// A producer that defers values to one authoritative update at the end of the block streams
+/// these as cheap hints while it executes, so the state-root task can hash them and fetch the
+/// proofs they need before the values arrive. Like [`StateAccessHint`], they are not
+/// authoritative: duplicates are allowed and missing keys only delay proof fetching.
+#[derive(Debug, Clone, Default)]
+pub struct TouchedStateKeys {
+    /// Accounts whose info changed.
+    pub accounts: Vec<Address>,
+    /// Storage slots that changed, keyed by account.
+    pub storage: Vec<(Address, U256)>,
+}
+
+impl TouchedStateKeys {
+    /// Creates an empty key set with room for `accounts` accounts and `slots` storage slots.
+    pub fn with_capacity(accounts: usize, slots: usize) -> Self {
+        Self { accounts: Vec::with_capacity(accounts), storage: Vec::with_capacity(slots) }
+    }
+
+    /// Returns whether no keys were recorded.
+    pub fn is_empty(&self) -> bool {
+        self.accounts.is_empty() && self.storage.is_empty()
+    }
+
+    /// Returns the number of recorded keys.
+    pub fn len(&self) -> usize {
+        self.accounts.len() + self.storage.len()
+    }
+}
+
 /// Semantic update stream consumed by state-root tasks.
 ///
 /// These callbacks submit messages without reporting task completion or failure. Consumers must
@@ -366,6 +400,9 @@ trait StateRootSink: Send + Sync + 'static {
 
     /// Authoritative pre-hashed state update, currently used by BAL streaming.
     fn on_hashed_state_update(&self, state: HashedPostState);
+
+    /// Best-effort plain keys changed by execution, hashed by the task.
+    fn on_touched_keys(&self, _keys: TouchedStateKeys) {}
 
     /// Signals that no more authoritative state updates are expected.
     fn on_updates_finished(&self);
@@ -463,6 +500,26 @@ impl fmt::Debug for StateRootUpdateHook {
     }
 }
 
+impl StateRootUpdateHook {
+    /// Emits plain keys that execution changed as prefetch hints.
+    ///
+    /// For producers that do not stream per-transaction values through [`OnStateHook`] and
+    /// instead send the block's final state once with [`Self::on_hashed_state_update`].
+    pub fn on_touched_keys(&self, keys: TouchedStateKeys) {
+        if !keys.is_empty() {
+            self.inner.on_touched_keys(keys);
+        }
+    }
+
+    /// Emits an authoritative pre-hashed state update.
+    ///
+    /// A producer that streams only [`TouchedStateKeys`] during execution must send the
+    /// block's complete post state through this before the hook is dropped.
+    pub fn on_hashed_state_update(&self, state: HashedPostState) {
+        self.inner.on_hashed_state_update(state);
+    }
+}
+
 impl OnStateHook for StateRootUpdateHook {
     fn on_state(&mut self, state: StateUpdate) {
         self.inner.on_state_update(state);
@@ -506,6 +563,10 @@ impl StateRootSink for SparseTrieStateRootSink {
 
     fn on_hashed_state_update(&self, state: HashedPostState) {
         let _ = self.sender.send(StateRootMessage::HashedStateUpdate(state));
+    }
+
+    fn on_touched_keys(&self, keys: TouchedStateKeys) {
+        let _ = self.sender.send(StateRootMessage::TouchedKeys(keys));
     }
 
     fn on_updates_finished(&self) {
