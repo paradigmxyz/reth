@@ -1732,11 +1732,13 @@ impl PlainStateHasher {
     }
 
     /// Hashes an update, remembering its values. Later entries replace earlier ones.
+    // `Account` is `Copy` only without the account extension feature.
+    #[allow(clippy::clone_on_copy)]
     fn hash_update(&mut self, update: PlainStateUpdate) -> HashedPostState {
         let mut hashed = HashedPostState::with_capacity(update.accounts.len());
         for (address, info) in update.accounts {
             let account = self.account(address);
-            account.info = Some(info);
+            account.info = Some(info.clone());
             hashed.accounts.insert(account.hashed_address, info);
         }
         for (address, slot, value) in update.storage {
@@ -1763,7 +1765,7 @@ impl PlainStateHasher {
             let hashed_address = streamed
                 .map(|streamed| streamed.hashed_address)
                 .unwrap_or_else(|| alloy_primitives::keccak256(address));
-            if streamed.and_then(|streamed| streamed.info) != Some(info) {
+            if streamed.and_then(|streamed| streamed.info.as_ref()) != Some(&info) {
                 hashed.accounts.insert(hashed_address, info);
             }
 
