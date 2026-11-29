@@ -244,11 +244,9 @@ where
         let (from_block, to_block) = range.clone().into_inner();
         let current_block_number = input.checkpoint().block_number;
 
-        let target_block = SealedHeader::seal_slow(
-            provider
-                .header_by_number(to_block)?
-                .ok_or_else(|| ProviderError::HeaderNotFound(to_block.into()))?,
-        );
+        let target_block = provider
+            .sealed_header(to_block)?
+            .ok_or_else(|| ProviderError::HeaderNotFound(to_block.into()))?;
         let target_block_root = target_block.state_root();
 
         let (trie_root, entities_checkpoint) = if range.is_empty() {
