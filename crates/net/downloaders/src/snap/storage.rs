@@ -993,7 +993,8 @@ mod tests {
             verified.follow_up(3, narrowed.range(0..1).unwrap()).unwrap_err().to_string(),
             "expected 2 accounts in the storage batch, got 1"
         );
-        let other = verified_range(&[accounts[0], (key(300), account(second_root))]);
+        let other =
+            verified_range(&[(key(100), account(first_root)), (key(300), account(second_root))]);
         assert_eq!(
             verified.follow_up(3, other.batch()).unwrap_err().to_string(),
             format!("expected {} at storage batch index 1, got {}", key(200), key(300))
