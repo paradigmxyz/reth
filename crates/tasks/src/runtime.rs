@@ -820,6 +820,7 @@ impl Runtime {
         thread::Builder::new()
             .name(thread_name.to_string())
             .spawn(move || {
+                crate::utils::restrict_to_non_critical_cpus();
                 let _guard = handle.enter();
                 handle.block_on(task);
             })
@@ -1001,7 +1002,8 @@ impl RuntimeBuilder {
                 builder
                     .enable_all()
                     .thread_keep_alive(*thread_keep_alive)
-                    .thread_name(*thread_name);
+                    .thread_name(*thread_name)
+                    .on_thread_start(crate::utils::restrict_to_non_critical_cpus);
 
                 if let Some(threads) = worker_threads {
                     builder.worker_threads(*threads);

@@ -19,6 +19,186 @@ macro_rules! once {
     }};
 }
 
+/// Logical CPUs of the core reserved for latency-critical sections, and the CPUs every other
+/// thread runs on. Set once by [`reserve_critical_core`].
+#[derive(Debug)]
+struct CriticalCpus {
+    reserved: Vec<usize>,
+    rest: Vec<usize>,
+}
+
+static CRITICAL_CPUS: std::sync::OnceLock<CriticalCpus> = std::sync::OnceLock::new();
+
+/// Reserves one physical core of the process's affinity mask, with all its hyperthreads, for
+/// latency-critical sections (see [`critical_section`]), such as block execution in the engine and
+/// the payload builder's transaction loop.
+///
+/// The calling thread, and every thread it spawns afterwards, is restricted to the remaining
+/// CPUs, so nothing else shares the reserved core: a critical section then runs without a busy
+/// hyperthread sibling slowing it down. Thread pools built by this crate also restrict their
+/// threads when they start, so a pool thread spawned from inside a critical section does not
+/// inherit the reserved core.
+///
+/// Call it at startup, before any other thread is spawned. Returns the reserved and remaining
+/// CPUs, or `None` if nothing was reserved: not Linux, already called, or fewer than 4 CPUs would
+/// remain.
+pub fn reserve_critical_core() -> Option<(Vec<usize>, Vec<usize>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let allowed = current_affinity()?;
+        let last = *allowed.iter().max()?;
+        let siblings = thread_siblings(last);
+        let reserved: Vec<usize> =
+            allowed.iter().copied().filter(|cpu| *cpu == last || siblings.contains(cpu)).collect();
+        let rest: Vec<usize> =
+            allowed.iter().copied().filter(|cpu| !reserved.contains(cpu)).collect();
+        if rest.len() < 4 || CRITICAL_CPUS.get().is_some() || !set_current_affinity(&rest) {
+            return None
+        }
+        CRITICAL_CPUS.set(CriticalCpus { reserved: reserved.clone(), rest: rest.clone() }).ok()?;
+        Some((reserved, rest))
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// Restricts the calling thread to the CPUs outside the reserved critical core, if
+/// [`reserve_critical_core`] reserved one. Thread pools call it when their threads start.
+pub fn restrict_to_non_critical_cpus() {
+    #[cfg(target_os = "linux")]
+    if let Some(cpus) = CRITICAL_CPUS.get() {
+        set_current_affinity(&cpus.rest);
+    }
+}
+
+/// Moves the calling thread onto the reserved critical core until the returned guard is dropped,
+/// which restores the thread's previous CPUs. A no-op if no core was reserved.
+///
+/// Keep the section to a hot loop that spawns no threads: a thread spawned from inside it starts
+/// on the reserved core, unless it comes from a pool that restricts its threads on start.
+#[must_use = "the section ends when the guard is dropped"]
+pub fn critical_section() -> CriticalSectionGuard {
+    #[cfg(target_os = "linux")]
+    if let Some(cpus) = CRITICAL_CPUS.get() {
+        let previous = current_affinity();
+        if previous.is_some() && set_current_affinity(&cpus.reserved) {
+            return CriticalSectionGuard { previous }
+        }
+    }
+    CriticalSectionGuard { previous: None }
+}
+
+/// Restores the thread's CPUs when a [`critical_section`] ends.
+#[derive(Debug)]
+pub struct CriticalSectionGuard {
+    previous: Option<Vec<usize>>,
+}
+
+impl CriticalSectionGuard {
+    /// Whether the thread runs on the reserved critical core.
+    pub const fn is_active(&self) -> bool {
+        self.previous.is_some()
+    }
+}
+
+impl Drop for CriticalSectionGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(previous) = self.previous.take() {
+            set_current_affinity(&previous);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn current_affinity() -> Option<Vec<usize>> {
+    // SAFETY: sched_getaffinity on the calling thread with a zeroed, correctly sized cpu_set_t.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return None
+        }
+        Some((0..libc::CPU_SETSIZE as usize).filter(|&cpu| libc::CPU_ISSET(cpu, &set)).collect())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_current_affinity(cpus: &[usize]) -> bool {
+    if cpus.is_empty() {
+        return false
+    }
+    // SAFETY: sched_setaffinity on the calling thread with a correctly sized cpu_set_t.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        for &cpu in cpus {
+            libc::CPU_SET(cpu, &mut set);
+        }
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) == 0
+    }
+}
+
+/// Returns the hyperthread siblings of `cpu`, including itself, from sysfs.
+#[cfg(target_os = "linux")]
+fn thread_siblings(cpu: usize) -> Vec<usize> {
+    let path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+    std::fs::read_to_string(path).map_or_else(|_| vec![cpu], |list| parse_cpu_list(&list))
+}
+
+/// Parses a sysfs CPU list such as `3,19` or `0-3,8`.
+#[cfg(target_os = "linux")]
+fn parse_cpu_list(list: &str) -> Vec<usize> {
+    list.trim()
+        .split(',')
+        .filter(|part| !part.is_empty())
+        .flat_map(|part| {
+            let (start, end) = part.split_once('-').unwrap_or((part, part));
+            match (start.trim().parse::<usize>(), end.trim().parse::<usize>()) {
+                (Ok(start), Ok(end)) if start <= end => (start..=end).collect(),
+                _ => Vec::new(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod critical_core_tests {
+    use super::*;
+
+    #[test]
+    fn parses_sysfs_cpu_lists() {
+        assert_eq!(parse_cpu_list("3,19\n"), vec![3, 19]);
+        assert_eq!(parse_cpu_list("0-3,8"), vec![0, 1, 2, 3, 8]);
+        assert_eq!(parse_cpu_list("7"), vec![7]);
+        assert!(parse_cpu_list("").is_empty());
+    }
+
+    #[test]
+    fn critical_section_round_trips_affinity() {
+        // Run on a fresh thread so the reservation does not leak into other tests' threads.
+        std::thread::spawn(|| {
+            if let Some((reserved, rest)) = reserve_critical_core() {
+                assert_eq!(current_affinity().unwrap(), rest);
+                {
+                    let guard = critical_section();
+                    assert!(guard.is_active());
+                    assert_eq!(current_affinity().unwrap(), reserved);
+                    let child = std::thread::spawn(|| {
+                        restrict_to_non_critical_cpus();
+                        current_affinity().unwrap()
+                    });
+                    assert_eq!(child.join().unwrap(), rest);
+                }
+                assert_eq!(current_affinity().unwrap(), rest);
+            } else {
+                // Too few CPUs to reserve a core: the section is inert.
+                assert!(!critical_section().is_active());
+            }
+        })
+        .join()
+        .unwrap();
+    }
+}
+
 /// Increases the current thread's priority.
 ///
 /// Tries [`ThreadPriority::Max`] first. If that fails (e.g. missing `CAP_SYS_NICE`),
