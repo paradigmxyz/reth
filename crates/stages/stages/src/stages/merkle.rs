@@ -109,6 +109,9 @@ pub enum MerkleStage {
         /// incremental mode will calculate the state root by calculating the new state root for
         /// some number of blocks, repeating until we reach the desired block number.
         incremental_threshold: u64,
+        /// The number of trie updates after which a rebuild pauses and saves its progress, or
+        /// `None` for the trie's default.
+        intermediate_threshold: Option<u64>,
     },
 }
 
@@ -225,17 +228,17 @@ where
 
     /// Execute the stage.
     fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
-        let (threshold, incremental_threshold) = match self {
+        let (threshold, incremental_threshold, intermediate_threshold) = match self {
             Self::Unwind { .. } => {
                 info!(target: "sync::stages::merkle::unwind", "Stage is always skipped");
                 return Ok(ExecOutput::done(StageCheckpoint::new(input.target())))
             }
             Self::Execution { rebuild_threshold, incremental_threshold } => {
-                (*rebuild_threshold, *incremental_threshold)
+                (*rebuild_threshold, *incremental_threshold, None)
             }
             #[cfg(any(test, feature = "test-utils"))]
-            Self::Both { rebuild_threshold, incremental_threshold } => {
-                (*rebuild_threshold, *incremental_threshold)
+            Self::Both { rebuild_threshold, incremental_threshold, intermediate_threshold } => {
+                (*rebuild_threshold, *incremental_threshold, *intermediate_threshold)
             }
         };
         let incremental_threshold = incremental_threshold.max(1);
@@ -290,9 +293,12 @@ where
 
             let tx = provider.tx_ref();
             let progress = reth_trie_db::with_adapter!(provider, |A| {
-                DbStateRoot::<_, A>::from_tx(tx)
-                    .with_intermediate_state(checkpoint.map(IntermediateStateRootState::from))
-                    .root_with_progress()
+                let mut state_root = DbStateRoot::<_, A>::from_tx(tx)
+                    .with_intermediate_state(checkpoint.map(IntermediateStateRootState::from));
+                if let Some(threshold) = intermediate_threshold {
+                    state_root = state_root.with_threshold(threshold);
+                }
+                state_root.root_with_progress()
             })
             .map_err(|e| {
                 error!(target: "sync::stages::merkle", %e, ?current_block_number, ?to_block, "State root with progress failed! {INVALID_STATE_ROOT_ERROR_MESSAGE}");
@@ -792,6 +798,7 @@ mod tests {
             Self::S::Both {
                 rebuild_threshold: self.clean_threshold,
                 incremental_threshold: self.incremental_threshold,
+                intermediate_threshold: None,
             }
         }
     }
@@ -998,20 +1005,40 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    fn a_paused_rebuild_resumes_toward_the_same_block() {
+    fn a_paused_rebuild_resumes_from_the_checkpoint_it_saved() {
         let db = TestStageDB::default();
         seed_accounts(&db);
-        let target = insert_rebuild_chain(&db);
-        let checkpoint = pause_rebuild(&db);
-        db.commit_with_provider(|provider| {
-            MerkleStage::default_execution()
-                .save_resumable_execution_checkpoint(provider, &checkpoint, target.hash())
-                .unwrap();
-            Ok(())
-        })
-        .unwrap();
+        insert_rebuild_chain(&db);
 
-        assert!(rebuild(&db) > RESUMED);
+        // Each run uses a fresh stage that pauses after one trie update and commits, as a restart
+        // between runs would.
+        let mut checkpoint = StageCheckpoint::new(0);
+        let mut last_account_key = None;
+        let mut runs = 0;
+        loop {
+            let mut stage = MerkleStage::Both {
+                rebuild_threshold: 100_000,
+                incremental_threshold: 7_000,
+                intermediate_threshold: Some(1),
+            };
+            let provider_rw = db.factory.provider_rw().unwrap();
+            let input = ExecInput { target: Some(REBUILD_TARGET), checkpoint: Some(checkpoint) };
+            let output = stage.execute(&*provider_rw, input).unwrap();
+            let saved = stage.get_execution_checkpoint(&*provider_rw).unwrap();
+            provider_rw.commit().unwrap();
+            runs += 1;
+            checkpoint = output.checkpoint;
+            // A done run has validated the root against the target header.
+            if output.done {
+                break
+            }
+
+            // Each run continues past the key the previous one saved.
+            let key = saved.unwrap().last_account_key;
+            assert!(last_account_key < Some(key));
+            last_account_key = Some(key);
+        }
+        assert!(runs > 2);
     }
 
     #[reth_concurrency::test]
