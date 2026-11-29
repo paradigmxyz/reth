@@ -34,6 +34,7 @@ use reth_storage_api::{
 use reth_tasks::Runtime;
 use reth_transaction_pool::{PoolTransaction, TransactionPool, ValidPoolTransaction};
 use std::{
+    borrow::Borrow,
     collections::{HashMap, VecDeque},
     fmt,
     iter::{Peekable, StepBy},
@@ -351,7 +352,7 @@ where
                         // The block is read by its hash, so a reorg cannot make the poll return the
                         // logs of the block that replaced it. Once delivered, no later poll has
                         // anything to return, since the block never changes.
-                        let logs = self.inner.clone().logs_for_filter(*filter, limits).await?;
+                        let logs = self.inner.clone().logs_for_filter(filter, limits).await?;
                         self.advance_filter_cursor(&id, u64::MAX).await;
                         return Ok(FilterChanges::Logs(logs))
                     }
@@ -370,7 +371,7 @@ where
                     .inner
                     .clone()
                     .get_logs_in_block_range(
-                        *filter.clone(),
+                        Arc::clone(&filter),
                         from_block_number,
                         to_block_number,
                         limits,
@@ -387,7 +388,7 @@ where
                         let logs = self
                             .inner
                             .clone()
-                            .get_logs_in_block_range(*filter, from_block_number, to_block, limits)
+                            .get_logs_in_block_range(filter, from_block_number, to_block, limits)
                             .await?;
                         (logs, to_block)
                     }
@@ -437,16 +438,16 @@ where
             let mut filters = self.inner.active_filters.inner.lock().await;
             let filter =
                 filters.get_mut(&id).ok_or_else(|| EthFilterError::FilterNotFound(id.clone()))?;
-            if let FilterKind::Log(ref inner_filter) = filter.kind {
+            if let FilterKind::Log(inner_filter) = &filter.kind {
                 filter.last_poll_timestamp = Instant::now();
-                *inner_filter.clone()
+                Arc::clone(inner_filter)
             } else {
                 // Not a log filter
                 return Err(EthFilterError::FilterNotFound(id))
             }
         };
 
-        self.logs_for_filter(filter, self.inner.query_limits).await
+        self.inner.clone().logs_for_filter(filter, self.inner.query_limits).await
     }
 
     /// Returns logs matching given filter object.
@@ -467,7 +468,7 @@ where
     /// Handler for `eth_newFilter`
     async fn new_filter(&self, filter: Filter) -> RpcResult<FilterId> {
         trace!(target: "rpc::eth", "Serving eth_newFilter");
-        self.inner.install_filter(|| FilterKind::Log(Box::new(filter))).await
+        self.inner.install_filter(|| FilterKind::Log(Arc::new(filter))).await
     }
 
     /// Handler for `eth_newBlockFilter`
@@ -614,13 +615,13 @@ where
         self.eth_api.cache()
     }
 
-    /// Returns logs matching given filter object.
+    /// Accepts both one-shot filters and shared installed filters for the blocking scan.
     async fn logs_for_filter(
         self: Arc<Self>,
-        filter: Filter,
+        filter: impl Borrow<Filter> + Send + 'static,
         limits: QueryLimits,
     ) -> Result<Vec<RpcLog<Eth::NetworkTypes>>, EthFilterError> {
-        match filter.block_option {
+        match filter.borrow().block_option {
             FilterBlockOption::AtBlockHash(block_hash) => {
                 // Only take what the cache already holds, so that the receipts of a block whose
                 // bloom rules out the filter are never read.
@@ -631,7 +632,7 @@ where
                 // the receipts, which the cache reads on its own blocking tasks.
                 if let Some(block) = maybe_block {
                     let header = block.clone_sealed_header();
-                    if !Self::block_logs_may_match(self.provider(), &filter, &header)? {
+                    if !Self::block_logs_may_match(self.provider(), filter.borrow(), &header)? {
                         return Ok(Vec::new())
                     }
                     let receipts = match receipts {
@@ -648,7 +649,7 @@ where
                         &mut all_logs,
                         self.eth_api.converter(),
                         ProviderOrBlock::<Eth::Provider>::Block(block),
-                        &filter,
+                        filter.borrow(),
                         &header,
                         &receipts,
                         false,
@@ -665,7 +666,7 @@ where
                     let header = provider
                         .sealed_header_by_hash(block_hash)?
                         .ok_or(ProviderError::HeaderNotFound(block_hash.into()))?;
-                    if !Self::block_logs_may_match(provider, &filter, &header)? {
+                    if !Self::block_logs_may_match(provider, filter.borrow(), &header)? {
                         return Ok(Vec::new())
                     }
                     let receipts = match receipts {
@@ -682,7 +683,7 @@ where
                             receipts
                         }
                     };
-                    Self::block_logs_from_provider(&eth_api, &filter, &header, &receipts)
+                    Self::block_logs_from_provider(&eth_api, filter.borrow(), &header, &receipts)
                 })
                 .await
             }
@@ -712,7 +713,7 @@ where
                                 &mut all_logs,
                                 self.eth_api.converter(),
                                 ProviderOrBlock::<Eth::Provider>::Block(pending_block.block),
-                                &filter,
+                                filter.borrow(),
                                 &header,
                                 &pending_block.receipts,
                                 false, // removed = false for pending blocks
@@ -806,12 +807,12 @@ where
     ///  - amount of matches exceeds configured limit
     async fn get_logs_in_block_range(
         self: Arc<Self>,
-        filter: Filter,
+        filter: impl Borrow<Filter> + Send + 'static,
         from_block: u64,
         to_block: u64,
         limits: QueryLimits,
     ) -> Result<Vec<RpcLog<Eth::NetworkTypes>>, EthFilterError> {
-        trace!(target: "rpc::eth::filter", from=from_block, to=to_block, ?filter, "finding logs in range");
+        trace!(target: "rpc::eth::filter", from=from_block, to=to_block, filter = ?filter.borrow(), "finding logs in range");
 
         // perform boundary checks first
         if to_block < from_block {
@@ -837,7 +838,8 @@ where
         let this = self.clone();
         self.task_spawner.spawn_blocking_task(async move {
             let _permit = permit;
-            let fut = this.get_logs_in_block_range_inner(&filter, from_block, to_block, limits);
+            let fut =
+                this.get_logs_in_block_range_inner(filter.borrow(), from_block, to_block, limits);
             tokio::pin!(fut);
             let res = tokio::select! {
                 // Range scans perform blocking reads before their first yield.
@@ -1433,7 +1435,7 @@ fn drain_feed<T: Clone>(receiver: &mut broadcast::Receiver<T>, mut f: impl FnMut
 
 #[derive(Clone, Debug)]
 enum FilterKind<T> {
-    Log(Box<Filter>),
+    Log(Arc<Filter>),
     Block,
     PendingTransaction(PendingTransactionKind<T>),
 }
@@ -1898,7 +1900,7 @@ mod tests {
     use alloy_eips::BlockId;
     use alloy_network::{Ethereum, TransactionResponse};
     use alloy_primitives::{Address, Bloom, Bytes, FixedBytes, Log, LogData, Signature, B256};
-    use futures::stream;
+    use futures::{stream, FutureExt};
     use jsonrpsee::{types::Id, MethodResponse, ResponsePayload};
     use rand::Rng;
     use reth_chainspec::{ChainSpec, ChainSpecProvider};
@@ -3760,6 +3762,30 @@ mod tests {
 
         // `eth_getFilterLogs` still returns the filter's entire range
         assert_eq!(eth_filter.filter_logs(id).await.unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn in_flight_log_polls_finish_after_uninstall() {
+        let provider = MockEthProvider::default();
+        add_blocks_with_log(&provider, 0..=0);
+        let eth_api = build_test_eth_api(provider);
+        let guard = eth_api.blocking_io_task_guard().clone();
+        let permits = guard.acquire_many(guard.available_permits() as u32).await.unwrap();
+        let eth_filter = EthFilter::new(eth_api, EthFilterConfig::default(), Runtime::test());
+        let id = eth_filter.new_filter(Filter::default()).await.unwrap();
+
+        // Park both scans after they have looked up the installed filter.
+        let changes = eth_filter.filter_changes(id.clone());
+        let logs = eth_filter.filter_logs(id.clone());
+        tokio::pin!(changes, logs);
+        assert!(futures::poll!(&mut changes).is_pending());
+        assert!(futures::poll!(&mut logs).is_pending());
+        assert!(matches!(eth_filter.uninstall_filter(id).now_or_never(), Some(Ok(true))));
+        drop(permits);
+
+        let (changes, logs) = tokio::try_join!(changes, logs).unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(changes, FilterChanges::Logs(logs));
     }
 
     #[tokio::test]
