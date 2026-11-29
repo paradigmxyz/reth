@@ -1925,7 +1925,7 @@ mod tests {
             panic!("payload is back")
         };
         assert!(work.pending.is_empty());
-        assert!(!work.trie.is_root_cached(), "storage roots are hashed once the stream ends");
+        assert!(work.trie.is_root_cached(), "a drained payload hashes its trie once the stream ended");
         let root_before = storage_root_of(&mut task, address);
 
         // An update arriving during a job invalidates the root the previous pass computed.
@@ -1989,7 +1989,7 @@ mod tests {
         task.apply_new_updates().unwrap();
 
         let mut work = check_out_storage(&mut task, address);
-        let output = work.run(task.new_epoch, true);
+        let output = work.run(task.new_epoch, true, false);
         assert_eq!(work.pending.len(), 4, "the blind pass keeps its original updates");
         assert_eq!(output.targets.len(), 4);
 
@@ -2122,7 +2122,7 @@ mod tests {
         assert_eq!(trie.retained_storage_tries_count(), 1, "only the idle trie can be reused");
 
         // Complete the held job after teardown, when its payload must be dropped by the sender.
-        let done = StorageTrieJob { address, work }.run(epoch, false);
+        let done = StorageTrieJob { address, work }.run(epoch, false, true);
         assert!(done_tx.send(StorageJobMessage::Done(done)).is_err());
         drop(updates_tx);
         drain_sparse_trie_tasks(&runtime);
