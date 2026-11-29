@@ -199,11 +199,12 @@ impl<'a> VerifiedAccountBatch<'a> {
             .map(|accounts| Self { state_root: self.state_root, accounts: accounts.to_vec() })
     }
 
-    // Confirms the batch is the one `request` was built from, so every returned range is checked
-    // against the root that authenticated its account.
+    // Confirms the batch is `request`'s accounts followed by `remaining`, so every returned range
+    // is checked against the root that authenticated its account.
     pub(super) fn verify_batch(
         &self,
         request: &GetStorageRangesMessage,
+        remaining: &[B256],
     ) -> Result<(), InvalidStorageRangeRequest> {
         if request.root_hash != self.state_root {
             return Err(InvalidStorageRangeRequest::StateRootMismatch {
@@ -211,14 +212,15 @@ impl<'a> VerifiedAccountBatch<'a> {
                 authenticated: self.state_root,
             })
         }
-        if request.account_hashes.len() != self.accounts.len() {
+        let expected = request.account_hashes.len() + remaining.len();
+        if expected != self.accounts.len() {
             return Err(InvalidStorageRangeRequest::AccountCount {
-                requested: request.account_hashes.len(),
+                requested: expected,
                 supplied: self.accounts.len(),
             })
         }
         for (index, (requested, (supplied, _))) in
-            request.account_hashes.iter().zip(&self.accounts).enumerate()
+            request.account_hashes.iter().chain(remaining).zip(&self.accounts).enumerate()
         {
             if requested != supplied {
                 return Err(InvalidStorageRangeRequest::AccountMismatch {

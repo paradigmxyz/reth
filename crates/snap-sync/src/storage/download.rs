@@ -344,7 +344,7 @@ mod tests {
             *client.storage_requests(),
             [
                 (vec![key(2), key(3)], B256::ZERO),
-                (vec![key(2), key(3)], key(2)),
+                (vec![key(2)], key(2)),
                 (vec![key(3)], B256::ZERO),
             ]
         );
@@ -466,7 +466,7 @@ mod tests {
             [
                 (vec![key(2), key(3)], B256::ZERO),
                 (vec![key(1)], B256::ZERO),
-                (vec![key(2), key(3)], key(2)),
+                (vec![key(2)], key(2)),
                 (vec![key(3)], B256::ZERO),
             ]
         );
