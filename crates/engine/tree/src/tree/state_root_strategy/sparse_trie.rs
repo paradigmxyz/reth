@@ -1300,8 +1300,7 @@ impl<S: SparseTrie + Default> StorageTrieWork<S> {
     /// Reveals the queued proof nodes, applies the leaf updates that are not blocked by a blinded
     /// node, and recomputes the root once nothing is left to apply.
     ///
-    /// The root is only hashed when `hash_root` is set, once every update is known; before that a
-    /// pass hashes the lower subtries only.
+    /// The root is only hashed when `hash_root` is set, once every update is known.
     fn run(
         &mut self,
         new_epoch: TrieNodeEpoch,
@@ -1342,15 +1341,8 @@ impl<S: SparseTrie + Default> StorageTrieWork<S> {
             }
         }
 
-        if self.needs_root() {
-            if hash_root {
-                self.trie.root(new_epoch);
-            } else if let Some(trie) = self.trie.as_revealed_mut() {
-                // While updates still stream in, hash only the lower subtries: they are mostly
-                // hashed once, while the upper levels change with every pass and are left for
-                // the final root.
-                trie.update_subtrie_hashes(new_epoch);
-            }
+        if hash_root && self.needs_root() {
+            self.trie.root(new_epoch);
         }
 
         output
