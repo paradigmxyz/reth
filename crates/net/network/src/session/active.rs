@@ -1078,6 +1078,12 @@ impl<N: NetworkPrimitives> Future for ActiveSession<N> {
             }
         }
 
+        // Polling sink readiness can start a keepalive disconnect. Arm its deadline before
+        // yielding, since the expired keepalive timer cannot wake the session again.
+        if this.is_disconnecting() {
+            return this.poll_disconnect(cx)
+        }
+
         this.shrink_to_fit();
 
         Poll::Pending
@@ -1365,7 +1371,9 @@ impl<N: NetworkPrimitives> Drop for QueuedOutgoingMessages<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{handle::PendingSessionEvent, start_pending_incoming_session};
+    use crate::session::{
+        conn::EthPeerConnection, handle::PendingSessionEvent, start_pending_incoming_session,
+    };
     use alloy_eips::eip2124::ForkFilter;
     use alloy_primitives::{B128, B256};
     use futures::task::noop_waker;
@@ -1540,6 +1548,17 @@ mod tests {
                     panic!("unexpected message {ev:?}")
                 }
             }
+        }
+
+        async fn connect_idle_peer(&mut self) -> (ActiveSession<N>, EthPeerConnection<N>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (client_tx, client_rx) = oneshot::channel();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(self.with_client_stream(addr, async move |peer| {
+                let _ = client_tx.send(peer);
+            }));
+            let (incoming, _) = listener.accept().await.unwrap();
+            (self.connect_incoming(incoming).await, client_rx.await.unwrap())
         }
     }
 
@@ -2368,25 +2387,31 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn keepalive_timeout_drives_disconnect_in_same_poll() {
+        let mut builder = SessionBuilder::default();
+        let (mut session, _client_stream) = builder.connect_idle_peer().await;
+        tokio::time::pause();
+
+        let drive_session = poll_fn(|cx| {
+            let result = Pin::new(&mut session).poll(cx);
+            if result.is_pending() && session.is_disconnecting() {
+                assert!(session.disconnect_deadline.is_some(), "missing disconnect deadline");
+            }
+            result
+        });
+        tokio::time::timeout(Duration::from_secs(120), drive_session)
+            .await
+            .expect("keepalive disconnect did not complete");
+        assert!(session.is_disconnecting());
+    }
+
     // This tests that a disconnect completes even if the remote keeps the connection open but
     // stops reading, so the disconnect message can never be flushed.
     #[tokio::test]
     async fn test_disconnect_completes_when_remote_stops_reading() {
         let mut builder = SessionBuilder::default();
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let local_addr = listener.local_addr().unwrap();
-
-        // The remote completes the handshake and then holds the connection without reading.
-        let (client_tx, client_rx) = oneshot::channel();
-        let fut = builder.with_client_stream(local_addr, async move |client_stream| {
-            let _ = client_tx.send(client_stream);
-        });
-        tokio::task::spawn(fut);
-
-        let (incoming, _) = listener.accept().await.unwrap();
-        let mut session = builder.connect_incoming(incoming).await;
-        let _client_stream = client_rx.await.unwrap();
+        let (mut session, _client_stream) = builder.connect_idle_peer().await;
         let commands = builder.to_sessions.pop().unwrap();
 
         // Queue large, incompressible broadcasts until the socket stops draining and messages
