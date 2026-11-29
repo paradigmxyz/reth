@@ -313,10 +313,14 @@ impl<T: BlockReader + Sync> BlockReader for &T {
 /// `BlockIdReader` methods should be used to resolve `BlockId`s to block numbers or hashes, and
 /// retrieving the block should be done using the type's `BlockReader` methods.
 pub trait BlockReaderIdExt: BlockReader + ReceiptProviderIdExt {
-    /// Returns the block with matching tag from the database
+    /// Returns the block with matching tag from the database, or
+    /// [`BlockReader::pending_block`] for [`BlockNumberOrTag::Pending`].
     ///
     /// Returns `None` if block is not found.
     fn block_by_number_or_tag(&self, id: BlockNumberOrTag) -> ProviderResult<Option<Self::Block>> {
+        if id.is_pending() {
+            return Ok(self.pending_block()?.map(|block| block.clone_block()))
+        }
         self.convert_block_number(id)?.map_or_else(|| Ok(None), |num| self.block(num.into()))
     }
 
@@ -359,7 +363,8 @@ pub trait BlockReaderIdExt: BlockReader + ReceiptProviderIdExt {
 
     /// Returns the block with senders with matching [`BlockId`].
     ///
-    /// Returns the block's transactions in the requested variant.
+    /// Returns the block's transactions in the requested variant. For
+    /// [`BlockNumberOrTag::Pending`], returns [`BlockReader::pending_block`] as is.
     ///
     /// Returns `None` if block is not found.
     fn block_with_senders_by_id(
@@ -368,6 +373,9 @@ pub trait BlockReaderIdExt: BlockReader + ReceiptProviderIdExt {
         transaction_kind: TransactionVariant,
     ) -> ProviderResult<Option<RecoveredBlock<Self::Block>>> {
         match id {
+            BlockId::Number(BlockNumberOrTag::Pending) => {
+                Ok(self.pending_block()?.map(Arc::unwrap_or_clone))
+            }
             BlockId::Hash(hash) => self.recovered_block(hash.block_hash.into(), transaction_kind),
             BlockId::Number(num) => self
                 .convert_block_number(num)?
