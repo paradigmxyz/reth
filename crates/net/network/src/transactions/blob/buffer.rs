@@ -75,7 +75,8 @@ impl<T: PoolTransaction> BlobBuffer<T> {
             return false
         }
         let hash = *tx.hash();
-        let size = tx.size();
+        // The transaction size leaves out the sidecar, whose proofs are most of the body.
+        let size = tx.size() + sidecar.size();
         if !self.has_room(&hash, size) {
             return true
         }
@@ -100,7 +101,7 @@ impl<T: PoolTransaction> BlobBuffer<T> {
         cells: Vec<Cell>,
         now: Instant,
     ) -> bool {
-        let size = cells.len() * size_of::<Cell>();
+        let size = cells.capacity() * size_of::<Cell>();
         if mask.count() == 0 ||
             cells.is_empty() ||
             !cells.len().is_multiple_of(mask.count()) ||
@@ -239,7 +240,7 @@ pub(super) mod tests {
     };
     use alloy_primitives::{Address, Signature};
     use reth_ethereum_primitives::PooledTransactionVariant;
-    use reth_primitives_traits::Recovered;
+    use reth_primitives_traits::{InMemorySize, Recovered};
     use reth_transaction_pool::EthPooledTransaction;
 
     /// Returns an eth/72 body without blobs and all the cells of its blob.
@@ -271,6 +272,8 @@ pub(super) mod tests {
             let mut buffer = BlobBuffer::default();
             if body_first {
                 assert!(buffer.body(peer, tx.clone(), now));
+                let sidecar = tx.blob_sidecar().unwrap().sidecar().size();
+                assert_eq!(buffer.stats(), (1, tx.size() + sidecar));
             }
             assert!(buffer.cells(hash, mask, cells.get_cells(mask).unwrap(), now));
             if !body_first {
