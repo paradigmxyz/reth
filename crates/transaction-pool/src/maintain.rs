@@ -1023,7 +1023,7 @@ mod tests {
             let blob_store = InMemoryBlobStore::default();
             let validator =
                 EthTransactionValidatorBuilder::new(provider.clone(), EthEvmConfig::mainnet())
-                    .build(blob_store.clone());
+                    .build::<EthPooledTransaction, _>(blob_store.clone());
             let pool = Pool::new(
                 validator,
                 CoinbaseTipOrdering::default(),

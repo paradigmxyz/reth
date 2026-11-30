@@ -13,7 +13,7 @@ use alloy_consensus::{
 };
 use alloy_dyn_abi::TypedData;
 use alloy_eip7928::bal::DecodedBal;
-use alloy_eips::{eip2718::Encodable2718, BlockId};
+use alloy_eips::{eip2718::Encodable2718, BlockId, NumHash};
 use alloy_network::{TransactionBuilder, TransactionBuilder4844};
 use alloy_primitives::{Address, Bytes, TxHash, B256, U256};
 use alloy_rpc_types_eth::{state::EvmOverrides, TransactionInfo, TransactionRequest};
@@ -25,7 +25,7 @@ use reth_primitives_traits::{
 };
 use reth_rpc_convert::{transaction::RpcConvert, RpcTxReq, TransactionConversionError};
 use reth_rpc_eth_types::{
-    block::{convert_transaction_receipt, CachedTransaction},
+    block::convert_transaction_receipt,
     utils::{binary_search, decode_raw_transaction},
     EthApiError::{self, TransactionConfirmationTimeout},
     EthResult, FillTransaction, SignError, TransactionSource,
@@ -317,7 +317,8 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
         Self: 'static,
     {
         async move {
-            if let Some(cached) = self.canonical_cached_transaction_by_hash(hash).await? &&
+            if let Some(cached) = self.cache().get_transaction_by_hash(hash).await &&
+                self.is_cached_block_canonical(cached.block.num_hash()).await? &&
                 let Some(tx) = cached.recovered_transaction().map(|tx| tx.cloned())
             {
                 let meta = cached.transaction_meta(hash);
@@ -872,7 +873,8 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
     > + Send {
         async move {
             // First, try the RPC cache
-            if let Some(cached) = self.canonical_cached_transaction_by_hash(hash).await? &&
+            if let Some(cached) = self.cache().get_transaction_by_hash(hash).await &&
+                self.is_cached_block_canonical(cached.block.num_hash()).await? &&
                 let Some(source) = cached.to_transaction_source()
             {
                 return Ok(Some(source));
@@ -903,37 +905,20 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
         }
     }
 
-    /// Returns a cached mined transaction only while its block is still canonical.
+    /// Checks canonicality before serving a cached mined transaction or receipt.
     ///
-    /// Cache eviction follows canonical notifications asynchronously. Check the provider before
-    /// serving a mined transaction or receipt so a queued rewind cannot expose a removed block.
-    fn canonical_cached_transaction_by_hash(
+    /// Cache eviction follows canonical notifications asynchronously. Check the provider so a
+    /// queued rewind cannot expose a removed block as a canonical mined result.
+    fn is_cached_block_canonical(
         &self,
-        hash: B256,
-    ) -> impl Future<
-        Output = Result<
-            Option<
-                CachedTransaction<ProviderBlock<Self::Provider>, ProviderReceipt<Self::Provider>>,
-            >,
-            Self::Error,
-        >,
-    > + Send {
-        async move {
-            let Some(cached) = self.cache().get_transaction_by_hash(hash).await else {
-                return Ok(None)
-            };
-            let number = cached.block.number();
-            let block_hash = cached.block.hash();
-            let canonical = self
-                .spawn_blocking_io(move |this| {
-                    this.provider()
-                        .block_hash(number)
-                        .map(|hash| hash == Some(block_hash))
-                        .map_err(Self::Error::from_eth_err)
-                })
-                .await?;
-            Ok(canonical.then_some(cached))
-        }
+        block: NumHash,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        self.spawn_blocking_io(move |this| {
+            this.provider()
+                .block_hash(block.number)
+                .map(|hash| hash == Some(block.hash))
+                .map_err(Self::Error::from_eth_err)
+        })
     }
 
     /// Returns the transaction by including its corresponding [`BlockId`].
