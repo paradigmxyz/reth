@@ -22,7 +22,7 @@ use reth_provider::{
     StorageSettingsCache,
 };
 use reth_prune::PruneSegment;
-use reth_stages::{stages::MERKLE_EXECUTE_TARGET, StageId};
+use reth_stages::{stages::MERKLE_EXECUTE_BINDING, StageId};
 use reth_static_file_types::StaticFileSegment;
 use std::sync::Arc;
 
@@ -184,7 +184,7 @@ impl<C: ChainSpecParser> Command<C> {
                     None,
                 )?;
                 tx.delete::<tables::StageCheckpointProgresses>(
-                    MERKLE_EXECUTE_TARGET.to_string(),
+                    MERKLE_EXECUTE_BINDING.to_string(),
                     None,
                 )?;
             }

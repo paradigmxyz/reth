@@ -57,7 +57,7 @@ pub const MERKLE_STAGE_DEFAULT_INCREMENTAL_THRESHOLD: u64 = 7_000;
 /// Progress key binding the saved execution checkpoint to its target block hash and exact bytes.
 ///
 /// Kept apart from the checkpoint so its encoding stays readable by older nodes.
-pub const MERKLE_EXECUTE_TARGET: StageId = StageId::Other("MerkleExecuteTarget");
+pub const MERKLE_EXECUTE_BINDING: StageId = StageId::Other("MerkleExecuteBinding");
 
 /// The merkle hashing stage uses input from
 /// [`AccountHashingStage`][crate::stages::AccountHashingStage] and
@@ -166,7 +166,7 @@ impl MerkleStage {
     ) -> Result<(), StageError> {
         let buf = checkpoint.as_ref().map(encode_execution_checkpoint).unwrap_or_default();
         provider.save_stage_checkpoint_progress(StageId::MerkleExecute, buf)?;
-        Ok(provider.save_stage_checkpoint_progress(MERKLE_EXECUTE_TARGET, Vec::new())?)
+        Ok(provider.save_stage_checkpoint_progress(MERKLE_EXECUTE_BINDING, Vec::new())?)
     }
 
     // Saves `checkpoint` bound to `target_hash`, so only a run toward that block resumes it.
@@ -178,8 +178,8 @@ impl MerkleStage {
     ) -> Result<(), StageError> {
         let buf = encode_execution_checkpoint(checkpoint);
         provider.save_stage_checkpoint_progress(
-            MERKLE_EXECUTE_TARGET,
-            execution_target(target_hash, &buf).to_vec(),
+            MERKLE_EXECUTE_BINDING,
+            checkpoint_binding(target_hash, &buf).to_vec(),
         )?;
         Ok(provider.save_stage_checkpoint_progress(StageId::MerkleExecute, buf)?)
     }
@@ -193,10 +193,16 @@ impl MerkleStage {
     ) -> Result<Option<MerkleCheckpoint>, StageError> {
         let buf =
             provider.get_stage_checkpoint_progress(StageId::MerkleExecute)?.unwrap_or_default();
-        let bound = provider.get_stage_checkpoint_progress(MERKLE_EXECUTE_TARGET)?;
-        if buf.is_empty() ||
-            bound.as_deref() != Some(execution_target(target_hash, &buf).as_slice())
-        {
+        if buf.is_empty() {
+            return Ok(None)
+        }
+        let bound = provider.get_stage_checkpoint_progress(MERKLE_EXECUTE_BINDING)?;
+        if bound.as_deref() != Some(checkpoint_binding(target_hash, &buf).as_slice()) {
+            debug!(
+                target: "sync::stages::merkle::exec",
+                ?target_hash,
+                "Discarding inner merkle checkpoint saved toward another target"
+            );
             return Ok(None)
         }
         Ok(Some(MerkleCheckpoint::from_compact(&buf, buf.len()).0))
@@ -523,7 +529,7 @@ fn encode_execution_checkpoint(checkpoint: &MerkleCheckpoint) -> Vec<u8> {
 }
 
 // Binds an encoded checkpoint to the block hash it was computed toward.
-fn execution_target(target_hash: B256, checkpoint: &[u8]) -> B256 {
+fn checkpoint_binding(target_hash: B256, checkpoint: &[u8]) -> B256 {
     let mut hasher = Keccak256::new();
     hasher.update(target_hash);
     hasher.update(checkpoint);
