@@ -72,6 +72,8 @@ pub(crate) struct BlobFetcher<T> {
     requests: FuturesUnordered<RequestFuture>,
     // `GetCells` requests in flight to each peer.
     requests_by_peer: HashMap<PeerId, usize>,
+    // Id of the next `GetCells` request.
+    next_request_id: u64,
     // Cell checks running off the async threads.
     verifications: FuturesUnordered<VerifyFuture<T>>,
     // When expired transactions were last removed.
@@ -93,7 +95,7 @@ impl<T> std::fmt::Debug for BlobFetcher<T> {
     }
 }
 
-type RequestFuture = Pin<Box<dyn Future<Output = (B256, PeerId, Option<Cells>)> + Send>>;
+type RequestFuture = Pin<Box<dyn Future<Output = (B256, PeerId, u64, Option<Cells>)> + Send>>;
 
 type VerifyFuture<T> = Pin<Box<dyn Future<Output = (B256, Option<(PeerId, T)>)> + Send>>;
 
@@ -106,6 +108,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             bytes: 0,
             requests: Default::default(),
             requests_by_peer: Default::default(),
+            next_request_id: 0,
             verifications: Default::default(),
             last_expiry: Instant::now(),
             metrics: Default::default(),
@@ -209,9 +212,10 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             }
         }
 
-        while let Poll::Ready(Some((hash, peer, response))) = self.requests.poll_next_unpin(cx) {
+        while let Poll::Ready(Some((hash, peer, id, response))) = self.requests.poll_next_unpin(cx)
+        {
             decrement(&mut self.requests_by_peer, peer);
-            self.on_response(hash, peer, response);
+            self.on_response(hash, peer, id, response);
         }
 
         let now = Instant::now();
@@ -270,11 +274,13 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     }
 
     // Stores the cells of a reply, keeping `peer` as a provider of the columns it didn't send.
-    fn on_response(&mut self, hash: B256, peer: PeerId, response: Option<Cells>) {
+    fn on_response(&mut self, hash: B256, peer: PeerId, id: u64, response: Option<Cells>) {
+        // A reply to a fetch that expired since only belongs to that fetch.
         let Some(pending) = self.pending.get_mut(&hash) else { return };
-        if pending.state == State::Requested {
-            pending.state = State::Idle;
+        if pending.state != State::Requested(id) {
+            return
         }
+        pending.state = State::Idle;
         let provider = pending
             .providers
             .iter()
@@ -357,7 +363,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             });
             let Some((peer, rx)) = sent else { continue };
             *self.requests_by_peer.entry(peer).or_default() += 1;
-            pending.state = State::Requested;
+            let id = self.next_request_id;
+            self.next_request_id += 1;
+            pending.state = State::Requested(id);
             queued = true;
             self.requests.push(Box::pin(async move {
                 let response = tokio::time::timeout(REQUEST_TIMEOUT, rx)
@@ -365,7 +373,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                     .ok()
                     .and_then(Result::ok)
                     .and_then(Result::ok);
-                (hash, peer, response)
+                (hash, peer, id, response)
             }));
         }
         queued
@@ -463,8 +471,8 @@ impl<T: PoolTransaction> Pending<T> {
 enum State {
     // Nothing: its cells can be requested.
     Idle,
-    // A `GetCells` reply.
-    Requested,
+    // The reply to the `GetCells` request with this id.
+    Requested(u64),
     // The check of its cells.
     Verifying,
 }
@@ -677,9 +685,39 @@ mod tests {
         fetcher.announce(hash, id, ALL_COLUMNS);
         assert!(fetcher.body(id, tx));
         // The last cells arrive, but the provider leaves before a check slot frees up.
-        fetcher.on_response(hash, id, Some(reply(hash, &cells, DATA_COLUMNS)));
+        fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(0);
+        fetcher.on_response(hash, id, 0, Some(reply(hash, &cells, DATA_COLUMNS)));
         fetcher.drop_peer(&id);
         assert_eq!(next_transactions(&mut fetcher, &Peers::default()).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_reply_does_not_advance_a_newer_fetch() {
+        let (tx, cells) = fixture(1);
+        let hash = *tx.hash();
+        let id = PeerId::random();
+        let (metadata, mut rx) = peer(id);
+        let peers = HashMap::from_iter([(id, metadata)]);
+        let mut fetcher = BlobFetcher::new();
+        fetcher.announce(hash, id, ALL_COLUMNS);
+        assert!(fetcher.body(id, tx.clone()));
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (_, stale) = next_request(&mut rx);
+
+        // The fetch expires and a new one for the same hash sends its own request.
+        fetcher.expire(Instant::now() + PENDING_TTL);
+        fetcher.announce(hash, id, ALL_COLUMNS);
+        assert!(fetcher.body(id, tx));
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (_, current) = next_request(&mut rx);
+
+        // The reply to the expired fetch's request is ignored.
+        stale.send(Ok(reply(hash, &cells, DATA_COLUMNS))).unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        assert_eq!(fetcher.pending[&hash].tx.columns(), BlobCellMask::default());
+        current.send(Ok(reply(hash, &cells, DATA_COLUMNS))).unwrap();
+        assert_eq!(next_transactions(&mut fetcher, &peers).await.len(), 1);
     }
 
     #[tokio::test]
