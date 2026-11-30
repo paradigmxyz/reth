@@ -114,6 +114,21 @@ impl Runtime {
             .ok()
             .flatten()
     }
+
+    /// Spawns `future` as its own task inside [`Self::run_async`]. Simulation schedules it as
+    /// a separate Shuttle task, so its polls interleave with the test and other spawned tasks.
+    #[cfg(feature = "async-test")]
+    pub fn spawn<F>(future: F) -> impl Future<Output = F::Output> + use<F>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        #[cfg(all(feature = "fuzz", dst))]
+        let task = shuttle::future::spawn(future);
+        #[cfg(not(all(feature = "fuzz", dst)))]
+        let task = tokio::spawn(future);
+        async move { task.await.expect("spawned task panicked") }
+    }
 }
 
 // Builds a Tokio runtime for one execution and blocks on the future `work` creates.
