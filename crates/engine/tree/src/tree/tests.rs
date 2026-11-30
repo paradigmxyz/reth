@@ -3953,7 +3953,7 @@ async fn canonical_rewind_rejects_unsupported_history_without_mutation() {
             let mut harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
             let ancestor = blocks[1].recovered_block();
             let head = blocks.last().unwrap().recovered_block();
-            let (sender, receiver) = crossbeam_channel::unbounded();
+            let (sender, receiver) = reth_concurrency::sync::channel::unbounded();
             match case {
                 "block boundary" => {
                     harness.tree.persistence_state.last_persisted_block =
@@ -4038,7 +4038,7 @@ async fn canonical_rewind_accepts_depth_limit_and_compatible_saves() {
         let blocks = TestBlockBuilder::eth().get_executed_blocks(1..67).collect::<Vec<_>>();
         let mut harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
         let ancestor = blocks[1].recovered_block();
-        let (_sender, receiver) = crossbeam_channel::unbounded();
+        let (_sender, receiver) = reth_concurrency::sync::channel::unbounded();
         if save_number != 0 {
             harness
                 .tree
