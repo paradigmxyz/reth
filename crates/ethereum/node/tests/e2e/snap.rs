@@ -20,8 +20,8 @@
 //!   orphan-only storage changes, and completes with the replacement chain's state root.
 //! - A fresh node downloads state below an optimistic sync head, then executes the remaining blocks
 //!   through the staged pipeline.
-//! - Two contracts sharing an account range each resume their paginated storage in a request of
-//!   their own, as snap defines a starting slot only for a single account.
+//! - Two contracts share a storage request. The first resumes in a single-account request, and the
+//!   test verifies every seeded slot on both contracts after sync.
 
 use crate::utils::advance_with_random_transactions;
 use alloy_primitives::{bytes, keccak256, Bytes, B256, U256};
