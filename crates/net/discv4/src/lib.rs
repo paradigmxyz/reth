@@ -1662,8 +1662,21 @@ impl Discv4Service {
         }
 
         // get the next closest nodes, not yet queried nodes and start over.
-        let closest =
-            ctx.filter_closest(ALPHA, |node| !self.pending_find_nodes.contains_key(&node.id));
+        let closest = ctx.filter_closest(ALPHA, |node| {
+            if self.pending_find_nodes.contains_key(&node.record.id) {
+                return false
+            }
+            // A known peer is queried at its stored endpoint. Check that destination before
+            // counting it against the round's parallelism.
+            if let Some(stored) = self.on_entry(node.record.id, |entry| entry.record) {
+                node.record = stored.into_ipv4_mapped();
+            }
+            if self.config.ban_list.is_banned(&node.record.id, &node.record.address) {
+                node.queried = true;
+                return false
+            }
+            true
+        });
 
         for closest in closest {
             let key = kad_key(closest.id);
@@ -1698,33 +1711,13 @@ impl Discv4Service {
                     // we received our own node entry
                 }
                 BucketEntry::Present(entry, _) => {
-                    let entry = entry.value();
-                    // Stored records may be IPv4-mapped, which an IPv4 socket cannot send to.
-                    let record = entry.record.into_ipv4_mapped();
-                    if self.config.ban_list.is_banned_ip(&record.address) {
-                        // A skipped candidate must not take a slot in the next round.
-                        ctx.mark_queried(record);
-                    } else if entry.has_endpoint_proof {
-                        if entry.exceeds_find_node_failures(self.config.max_find_node_failures) {
-                            self.try_ping(record, PingReason::Lookup(record, ctx.clone()))
-                        } else {
-                            self.find_node(&record, ctx.clone());
-                        }
+                    if entry.value().has_endpoint_proof {
+                        self.find_node_checked(&closest, ctx.clone());
                     }
                 }
                 BucketEntry::Pending(entry, _) => {
-                    let entry = entry.value();
-                    // Stored records may be IPv4-mapped, which an IPv4 socket cannot send to.
-                    let record = entry.record.into_ipv4_mapped();
-                    if self.config.ban_list.is_banned_ip(&record.address) {
-                        // A skipped candidate must not take a slot in the next round.
-                        ctx.mark_queried(record);
-                    } else if entry.has_endpoint_proof {
-                        if entry.exceeds_find_node_failures(self.config.max_find_node_failures) {
-                            self.try_ping(record, PingReason::Lookup(record, ctx.clone()))
-                        } else {
-                            self.find_node(&record, ctx.clone());
-                        }
+                    if entry.value().has_endpoint_proof {
+                        self.find_node_checked(&closest, ctx.clone());
                     }
                 }
             }
@@ -2499,17 +2492,15 @@ impl LookupContext {
     }
 
     /// Returns the closest nodes that have not been queried yet.
-    fn filter_closest<P>(&self, num: usize, filter: P) -> Vec<NodeRecord>
+    fn filter_closest<P>(&self, num: usize, mut filter: P) -> Vec<NodeRecord>
     where
-        P: FnMut(&NodeRecord) -> bool,
+        P: FnMut(&mut QueryNode) -> bool,
     {
         self.inner
             .closest_nodes
-            .borrow()
-            .iter()
-            .filter(|(_, node)| !node.queried)
-            .map(|(_, n)| n.record)
-            .filter(filter)
+            .borrow_mut()
+            .values_mut()
+            .filter_map(|node| (!node.queried && filter(node)).then_some(node.record))
             .take(num)
             .collect()
     }
@@ -4341,7 +4332,7 @@ mod tests {
                     Err(mpsc::error::TryRecvError::Empty)
                 );
                 // The skipped candidate does not take a slot in the next round.
-                assert!(ctx.filter_closest(ALPHA, |node| node.id == stored.id).is_empty());
+                assert!(ctx.closest(ALPHA).is_empty());
                 continue
             }
 
@@ -4370,6 +4361,29 @@ mod tests {
                 assert_eq!(result.try_recv().unwrap(), vec![stored]);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn banned_stored_endpoints_do_not_take_recursive_lookup_slots() {
+        let responder_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
+        let (mut service, responder) = pending_find_node_service(responder_addr).await;
+        let target = kad_key(service.pending_find_nodes[&responder.id].lookup_context.target());
+        let referral_addr = "127.0.0.1:30304".parse().unwrap();
+        let mut referrals = (0..=ALPHA)
+            .map(|_| NodeRecord::new(referral_addr, PeerId::random()))
+            .collect::<Vec<_>>();
+        referrals.sort_by_key(|node| target.distance(&kad_key(node.id)));
+        let eligible = referrals[ALPHA];
+        let banned = SocketAddr::from(([127, 0, 0, 2], 30303));
+        service.config.ban_list = BanList::new([], [banned.ip()]);
+        for node in &referrals[..ALPHA] {
+            insert_proven_node(&mut service, NodeRecord::new(banned, node.id));
+        }
+        insert_proven_node(&mut service, eligible);
+
+        let reply = Neighbours { nodes: referrals, expire: service.find_node_expiration() };
+        service.on_neighbours(reply, responder_addr, responder.id);
+        assert!(service.pending_find_nodes.contains_key(&eligible.id));
     }
 
     #[tokio::test]
