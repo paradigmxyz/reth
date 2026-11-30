@@ -929,7 +929,7 @@ impl Discv4Service {
     /// CAUTION: This expects there's a valid Endpoint proof to the given `node`.
     fn find_node(&mut self, node: &NodeRecord, ctx: LookupContext) {
         trace!(target: "discv4", ?node, lookup=?ctx.target(), "Sending FindNode");
-        ctx.mark_queried(node.id);
+        ctx.mark_queried(*node);
         let (payload, hash) = self.find_node_packet(ctx.target());
         let to = node.udp_addr();
         trace!(target: "discv4", ?to, ?hash, "sending FindNode packet");
@@ -1674,7 +1674,7 @@ impl Discv4Service {
                     // back a Pong before initiating a FindNode request.
                     // In order to prevent that this node is selected again on subsequent responses,
                     // while the ping is still active, we always mark it as queried.
-                    ctx.mark_queried(closest.id);
+                    ctx.mark_queried(closest);
                     let node = NodeEntry::new(closest);
                     match entry.insert(
                         node,
@@ -1703,7 +1703,7 @@ impl Discv4Service {
                     let record = entry.record.into_ipv4_mapped();
                     if self.config.ban_list.is_banned_ip(&record.address) {
                         // A skipped candidate must not take a slot in the next round.
-                        ctx.mark_queried(record.id);
+                        ctx.mark_queried(record);
                     } else if entry.has_endpoint_proof {
                         if entry.exceeds_find_node_failures(self.config.max_find_node_failures) {
                             self.try_ping(record, PingReason::Lookup(record, ctx.clone()))
@@ -1718,7 +1718,7 @@ impl Discv4Service {
                     let record = entry.record.into_ipv4_mapped();
                     if self.config.ban_list.is_banned_ip(&record.address) {
                         // A skipped candidate must not take a slot in the next round.
-                        ctx.mark_queried(record.id);
+                        ctx.mark_queried(record);
                     } else if entry.has_endpoint_proof {
                         if entry.exceeds_find_node_failures(self.config.max_find_node_failures) {
                             self.try_ping(record, PingReason::Lookup(record, ctx.clone()))
@@ -2523,22 +2523,21 @@ impl LookupContext {
         }
     }
 
-    fn set_queried(&self, id: PeerId, val: bool) {
-        if let Some((_, node)) =
-            self.inner.closest_nodes.borrow_mut().iter_mut().find(|(_, node)| node.record.id == id)
-        {
-            node.queried = val;
+    /// Marks the node as queried and keeps the selected endpoint for the lookup result.
+    fn mark_queried(&self, record: NodeRecord) {
+        let distance = self.inner.target.distance(&kad_key(record.id));
+        if let Some(node) = self.inner.closest_nodes.borrow_mut().get_mut(&distance) {
+            node.record = record;
+            node.queried = true;
         }
     }
 
-    /// Marks the node as queried
-    fn mark_queried(&self, id: PeerId) {
-        self.set_queried(id, true)
-    }
-
-    /// Marks the node as not queried
+    /// Makes the node eligible for another query.
     fn unmark_queried(&self, id: PeerId) {
-        self.set_queried(id, false)
+        let distance = self.inner.target.distance(&kad_key(id));
+        if let Some(node) = self.inner.closest_nodes.borrow_mut().get_mut(&distance) {
+            node.queried = false;
+        }
     }
 
     /// Marks the node as responded
@@ -4311,7 +4310,11 @@ mod tests {
     async fn test_neighbours_lookup_uses_stored_proven_endpoint() {
         for (failures, banned) in [(0, false), (u8::MAX, false), (0, true)] {
             let responder_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
-            let (mut service, responder) = pending_find_node_service(responder_addr).await;
+            let (_discv4, mut service) = create_discv4().await;
+            let responder = NodeRecord::new(responder_addr, PeerId::random());
+            insert_proven_node(&mut service, responder);
+            let (tx, mut result) = oneshot::channel();
+            service.lookup_with(PeerId::random(), Some(tx));
             let (egress, mut packets) = mpsc::channel(4);
             service.egress = egress;
 
@@ -4352,6 +4355,19 @@ mod tests {
             if failures != 0 {
                 let request = &service.pending_pings[&stored.id];
                 assert_matches::assert_matches!(&request.reason, PingReason::Lookup(record, _) if *record == stored);
+            } else {
+                // Only the stored endpoint answers a full bucket and qualifies for the result.
+                let nodes =
+                    (0..MAX_NODES_PER_BUCKET).map(|_| rng_record(&mut rand::rng())).collect();
+                let reply = Neighbours { nodes, expire: service.find_node_expiration() };
+                service.on_neighbours(reply, stored.udp_addr(), stored.id);
+                drop(ctx);
+                service.evict_expired_requests(
+                    Instant::now() +
+                        service.config.ping_expiration +
+                        service.config.neighbours_expiration,
+                );
+                assert_eq!(result.try_recv().unwrap(), vec![stored]);
             }
         }
     }
