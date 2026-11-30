@@ -135,7 +135,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         cx: &mut Context<'_>,
         peers: &HashMap<PeerId, PeerMetadata<N>, FbBuildHasher<64>>,
     ) -> Poll<(PeerId, T)> {
-        if let Poll::Ready(Some((hash, result))) = self.verifications.poll_next_unpin(cx) {
+        while let Poll::Ready(Some((hash, result))) = self.verifications.poll_next_unpin(cx) {
             self.pending.remove(&hash);
             if let Some(verified) = result {
                 self.metrics.verified.increment(1);
@@ -520,5 +520,12 @@ mod tests {
         .unwrap();
         assert_eq!(fetcher.buffer.stats(), (0, 0));
         assert!(rx.try_recv().is_err());
+
+        // A valid check that finished behind a failed one is returned in the same poll.
+        let (tx, _) = fixture();
+        fetcher.verifications.push(Box::pin(async move { (hash, None) }));
+        fetcher.verifications.push(Box::pin(async move { (*tx.hash(), Some((id, tx))) }));
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(fetcher.poll(&mut cx, &peers).is_ready());
     }
 }
