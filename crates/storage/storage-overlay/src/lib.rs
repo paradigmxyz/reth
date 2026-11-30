@@ -2,23 +2,21 @@
 
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
+#[cfg(all(feature = "fuzz", not(dst), not(feature = "rayon")))]
+use reth_concurrency as _;
+
 mod builder;
 pub use builder::*;
 
 mod changeset_cache;
 pub(crate) use changeset_cache::ChangesetCache;
 
-mod changesets;
-
-mod context;
-pub use context::{OverlayContext, OverlayView};
+mod manager;
+pub use manager::*;
 
 mod manager_metrics;
 
 mod multiproof_calculator;
-
-mod overlay;
-pub use overlay::{ExecutionOverlay, OverlayError};
 
 mod provider;
 pub use provider::*;

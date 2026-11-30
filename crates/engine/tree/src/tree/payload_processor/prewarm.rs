@@ -28,14 +28,20 @@ use alloy_eips::eip4895::Withdrawal;
 use alloy_primitives::keccak256;
 use evm2::evm::Database;
 use metrics::{Counter, Gauge, Histogram};
-use rayon::prelude::*;
+use reth_concurrency::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    channel::mpsc::{self, channel, Receiver, Sender},
+    rayon::prelude::*,
+    thread,
+    time::FastInstant as Instant,
+};
 use reth_evm::{
     database::StateProviderDatabase, precompile_cache::PrecompileCacheMap, ConfigureEvm,
     Evm as EvmInstance, EvmEnv, EvmEnvFor, EvmFor, EvmTypesFor, ExecutableTxFor, RecoveredTx,
     SpecFor,
 };
 use reth_metrics::Metrics;
-use reth_primitives_traits::{FastInstant as Instant, NodePrimitives};
+use reth_primitives_traits::NodePrimitives;
 use reth_provider::{
     BlockExecutionOutput, BlockNumReader, ChangeSetReader, DatabaseProviderFactory,
     DatabaseProviderROFactory, EvmStateProvider, EvmStateProviderBox, HistoryReader,
@@ -45,14 +51,7 @@ use reth_provider::{
 use reth_storage_overlay::OverlayStateProviderFactory;
 use reth_tasks::{Runtime, WorkerStatefulPool};
 use reth_trie_common::MultiProofTargetsV2;
-use std::{
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{self, channel, Receiver, Sender},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use tokio::sync::oneshot;
 use tracing::{debug, debug_span, instrument, trace, trace_span, warn, Span};
 
@@ -312,7 +311,7 @@ where
             rounds = 0;
             window_len = REFRESH_WINDOW;
             while results.predicted().generation() == generation && !ctx.should_stop() {
-                std::thread::sleep(REFRESH_POLL_INTERVAL);
+                thread::sleep(REFRESH_POLL_INTERVAL);
             }
         }
     }
@@ -534,6 +533,8 @@ where
     ///    state-root job before account reads finish.
     /// 2. Storage prefetch on the prewarming pool to populate the execution cache, unless BAL batch
     ///    I/O is disabled.
+    ///
+    /// Completion uses native Tokio in all builds and does not yield to the fuzz scheduler.
     #[instrument(level = "debug", target = "engine::tree::payload_processor::prewarm", skip_all)]
     fn run_bal_prewarm(
         &self,
@@ -1042,13 +1043,18 @@ mod tests {
     use alloy_eips::eip7702::constants::EIP7702_CLEARED_DELEGATION;
     use alloy_primitives::{Address, Signature, TxKind, B256, U256};
     use evm2::{evm::EmptyDB, BaseEvmTypes};
+    use reth_chain_state::InMemoryState;
     use reth_chainspec::ChainSpec;
+    use reth_concurrency::sync::{
+        channel,
+        thread::{JoinHandle, ThreadId},
+    };
     use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
     use reth_evm::{execute::WithTxEnv, TxEnvFor};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_provider::test_utils::MockEthProvider;
     use reth_stages_api::{StageCheckpoint, StageId};
-    use reth_storage_overlay::OverlayContext;
+    use reth_storage_overlay::OverlayManager;
     use reth_tasks::WorkerPool;
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState};
     use std::time::Duration;
@@ -1063,7 +1069,8 @@ mod tests {
             provider: OverlayStateProviderFactory::new(
                 MockEthProvider::default(),
                 B256::ZERO,
-                OverlayContext::default(),
+                InMemoryState::read_only(),
+                OverlayManager::default(),
             ),
             bal_prewarm_pool: None,
             metrics: PrewarmMetrics::default(),
@@ -1127,7 +1134,8 @@ mod tests {
                 provider: OverlayStateProviderFactory::new(
                     provider.clone(),
                     B256::ZERO,
-                    OverlayContext::default(),
+                    InMemoryState::read_only(),
+                    OverlayManager::default(),
                 ),
                 bal_prewarm_pool: None,
                 metrics: PrewarmMetrics::default(),
@@ -1167,8 +1175,12 @@ mod tests {
         provider.enable_database_provider();
         provider.add_header(B256::ZERO, Default::default());
         provider.add_stage_checkpoint(StageId::Finish, StageCheckpoint::new(0));
-        ctx.provider =
-            OverlayStateProviderFactory::new(provider, B256::ZERO, OverlayContext::default());
+        ctx.provider = OverlayStateProviderFactory::new(
+            provider,
+            B256::ZERO,
+            InMemoryState::read_only(),
+            OverlayManager::default(),
+        );
         assert!(ctx.evm_for_ctx().evm.is_some());
         let tx = Recovered::new_unchecked(
             TransactionSigned::new_unhashed(
@@ -1199,7 +1211,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while saved.usage_count() != 2 {
             assert!(Instant::now() < deadline, "worker state outlived transaction prewarming");
-            std::thread::yield_now();
+            thread::yield_now();
         }
         assert!(task.ctx.saved_cache.is_some());
     }
@@ -1215,7 +1227,8 @@ mod tests {
             provider: OverlayStateProviderFactory::new(
                 MockEthProvider::default(),
                 B256::ZERO,
-                OverlayContext::default(),
+                InMemoryState::read_only(),
+                OverlayManager::default(),
             ),
             bal_prewarm_pool: None,
             metrics: PrewarmMetrics {
@@ -1334,7 +1347,7 @@ mod tests {
 
     // EIP-7702 bytecode preserves its owned buffer, letting us observe actual cache destruction.
     struct CacheDropProbe {
-        started: Sender<std::thread::ThreadId>,
+        started: Sender<ThreadId>,
         inspected: Receiver<()>,
         result: Sender<bool>,
     }
@@ -1347,7 +1360,7 @@ mod tests {
 
     impl Drop for CacheDropProbe {
         fn drop(&mut self) {
-            let _ = self.started.send(std::thread::current().id());
+            let _ = self.started.send(thread::current().id());
             // A timeout turns destruction under the mutex into a failure instead of a deadlock.
             let unlocked = self.inspected.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
             let _ = self.result.send(unlocked);
@@ -1358,12 +1371,12 @@ mod tests {
         saved: &SavedCache,
         execution_cache: &PayloadExecutionCache,
         expect_saved_cache: bool,
-    ) -> (Receiver<bool>, std::thread::JoinHandle<std::thread::ThreadId>) {
+    ) -> (Receiver<bool>, JoinHandle<ThreadId>) {
         let (started_tx, started_rx) = mpsc::channel();
         let (inspected_tx, inspected_rx) = mpsc::channel();
         let (result_tx, result_rx) = mpsc::channel();
         let cache = execution_cache.clone();
-        let reader = std::thread::spawn(move || {
+        let reader = thread::spawn(move || {
             let drop_thread = started_rx.recv().unwrap();
             // Waiting for the mutex must return while the removed cache is still being dropped.
             cache.wait_for_availability();
@@ -1402,7 +1415,7 @@ mod tests {
                 prewarm_results: None,
                 cache_metrics: None,
             },
-            transactions: crossbeam_channel::never::<(usize, Result<(), ()>)>(),
+            transactions: channel::never::<(usize, Result<(), ()>)>(),
             _span: Span::none(),
         };
         // The validator keeps this ExecutionCache clone after calling terminate_caching.
@@ -1417,7 +1430,7 @@ mod tests {
                 PrewarmMode::Skipped,
                 actions_tx,
             );
-            std::thread::current().id()
+            thread::current().id()
         });
         let prewarm_thread = *prewarm.get();
 
@@ -1430,7 +1443,7 @@ mod tests {
         drop(validator_cache);
         assert!(dropped.try_recv().expect("last ExecutionCache drop must free the cache"));
         let drop_thread = reader.join().unwrap();
-        assert_eq!(drop_thread, std::thread::current().id());
+        assert_eq!(drop_thread, thread::current().id());
         assert_ne!(drop_thread, prewarm_thread);
     }
 
@@ -1482,7 +1495,7 @@ mod tests {
                 result.try_recv().expect("removed cache must be destroyed before save returns"),
                 "cache mutex must be unlocked during destruction"
             );
-            assert_eq!(reader.join().unwrap(), std::thread::current().id());
+            assert_eq!(reader.join().unwrap(), thread::current().id());
         }
         execution_cache.update_with_guard(|slot| {
             if expect_saved_cache {

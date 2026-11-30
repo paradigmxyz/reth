@@ -13,7 +13,10 @@ use alloy_consensus::{
 };
 use alloy_eips::{BlockHashOrNumber, BlockId, BlockNumHash, BlockNumberOrTag, HashOrNumber};
 use alloy_primitives::{Address, BlockHash, BlockNumber, TxHash, TxNumber, B256};
-use reth_chain_state::{BlockState, CanonicalInMemoryState, ExecutedBlock, InMemoryStateSnapshot};
+use reth_chain_state::{
+    BlockState, CanonicalInMemoryState, ExecutedBlock, InMemoryState, InMemoryStateSnapshot,
+    Snapshotted,
+};
 use reth_chainspec::ChainInfo;
 use reth_db_api::models::{AccountBeforeTx, BlockNumberAddress, StoredBlockBodyIndices};
 use reth_execution_types::RecoveredBlockAndExecutionOutput;
@@ -28,10 +31,8 @@ use reth_storage_api::{
     BlockBodyIndicesProvider, DBProvider, NodePrimitivesProvider, StateProviderBox,
     StorageChangeSetReader,
 };
-use reth_storage_errors::provider::{ConsistentViewError, ProviderResult};
-use reth_storage_overlay::{
-    OverlayStateProvider, OverlayStateProviderMode, OverlayView, OwnedProvider,
-};
+use reth_storage_errors::provider::ProviderResult;
+use reth_storage_overlay::{OverlayManager, OverlayStateProvider, OwnedProvider};
 use reth_trie::bundle_state::PlainStorageRevert;
 use std::{
     ops::{Add, Bound, RangeBounds, RangeInclusive, Sub},
@@ -49,7 +50,11 @@ use std::{
 #[doc(hidden)] // triggers ICE for `cargo docs`
 pub struct ConsistentProvider<N: ProviderNodeTypes> {
     /// Storage provider, with the in-memory blocks tracked while its transaction opened.
-    storage_provider: OverlayView<DatabaseProviderRO<N::DB, N>, N::Primitives>,
+    storage_provider: Snapshotted<DatabaseProviderRO<N::DB, N>, N::Primitives>,
+    /// Manager of the overlays built over this view.
+    overlay_manager: OverlayManager,
+    /// The factory's live state, used only for managing its shared overlay caches.
+    overlay_in_memory_state: InMemoryState<N::Primitives>,
     /// In-memory canonical state. This is not a snapshot, and can change! Use with caution.
     canonical_in_memory_state: CanonicalInMemoryState<N::Primitives>,
 }
@@ -60,8 +65,6 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
     /// Underneath it opens [`ProviderFactory::provider`] and takes the
     /// in-memory head from the blocks tracked while its transaction opened, effectively maintaining
     /// one single snapshotted view of memory and database.
-    ///
-    /// Returns an error if the factory and the canonical state do not share the same blocks.
     pub fn new(
         storage_provider_factory: ProviderFactory<N>,
         state: CanonicalInMemoryState<N::Primitives>,
@@ -90,14 +93,16 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         // Blocks leave memory only after their persistence committed, so every block is either in
         // the snapshot's in-memory chain or visible to the transaction, and there are no gaps in
         // the range.
-        let overlay_context = storage_provider_factory.overlay_context();
-        if !overlay_context.in_memory_state().shares_blocks_with(state.in_memory_state()) {
-            return Err(ConsistentViewError::MismatchedInMemoryState.into())
-        }
-        let storage_provider = overlay_context
+        let storage_provider = state
+            .in_memory_state()
             .snapshot_during(|| storage_provider_factory.provider().map(&configure))
             .transpose()?;
-        Ok(Self { storage_provider, canonical_in_memory_state: state })
+        Ok(Self {
+            storage_provider,
+            overlay_manager: storage_provider_factory.overlay_manager().clone(),
+            overlay_in_memory_state: storage_provider_factory.in_memory_state().clone(),
+            canonical_in_memory_state: state,
+        })
     }
 
     /// Returns the in-memory canonical head when this view was created.
@@ -138,12 +143,7 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
             return Err(ProviderError::StateUnavailableDuringSync)
         }
 
-        let mode = if cache_trie_reverts {
-            OverlayStateProviderMode::Cached
-        } else {
-            OverlayStateProviderMode::UncachedReverts
-        };
-        Ok(Box::new(self.into_overlay_provider(block_hash, mode)))
+        Ok(Box::new(self.into_overlay_provider(block_hash, cache_trie_reverts, None)))
     }
 
     /// Returns the state after `parent_hash` with `block`, a block built on it that is not tracked,
@@ -153,9 +153,7 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         parent_hash: B256,
         block: ExecutedBlock<N::Primitives>,
     ) -> ProviderResult<StateProviderBox> {
-        Ok(Box::new(
-            self.into_overlay_provider(parent_hash, OverlayStateProviderMode::AppendBlock(block)),
-        ))
+        Ok(Box::new(self.into_overlay_provider(parent_hash, true, Some(block))))
     }
 
     /// Returns `true` if this view's state tables have advanced past its finished block, as they
@@ -173,20 +171,30 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
     pub(crate) fn into_overlay_provider(
         self,
         parent_hash: B256,
-        mode: OverlayStateProviderMode<N::Primitives>,
+        cache_trie_reverts: bool,
+        appended_block: Option<ExecutedBlock<N::Primitives>>,
     ) -> OverlayStateProvider<OwnedProvider<DatabaseProviderRO<N::DB, N>>, N::Primitives> {
-        OverlayStateProvider::new(self.storage_provider, parent_hash, mode)
+        OverlayStateProvider::from_snapshot(
+            self.storage_provider,
+            parent_hash,
+            self.overlay_in_memory_state,
+            self.overlay_manager,
+            cache_trie_reverts,
+            appended_block,
+        )
     }
 
-    /// Returns an overlay state provider borrowing the database transaction and block snapshot.
+    /// Returns an overlay state provider borrowing this view's database provider, resolving
+    /// in-memory blocks against this view's in-memory blocks.
     pub(crate) fn overlay_provider(
         &self,
         parent_hash: B256,
     ) -> OverlayStateProvider<&DatabaseProviderRO<N::DB, N>, N::Primitives> {
-        OverlayStateProvider::new_ref(
+        OverlayStateProvider::from_snapshot_ref(
             &self.storage_provider,
             parent_hash,
-            OverlayStateProviderMode::Cached,
+            self.overlay_in_memory_state.clone(),
+            self.overlay_manager.clone(),
         )
     }
 
@@ -1504,8 +1512,7 @@ mod tests {
     use rand::Rng;
     use reth_chain_state::{
         test_utils::{test_canonical_in_memory_state_writer, TestBlockBuilder},
-        CanonicalInMemoryStateWriter, ChainInfoHeaders, ExecutedBlock, InMemoryState,
-        NewCanonicalChain,
+        CanonicalInMemoryStateWriter, ExecutedBlock, InMemoryState, NewCanonicalChain,
     };
     use reth_chainspec::MAINNET;
     use reth_db_api::{
@@ -2236,8 +2243,7 @@ mod tests {
 
     #[test]
     fn partially_pruned_genesis_changesets_are_unavailable() -> eyre::Result<()> {
-        let (factory, in_memory_state_writer) =
-            create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
+        let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v1());
         let provider_rw = factory.provider_rw()?;
         let partial_genesis =
@@ -2246,7 +2252,7 @@ mod tests {
         provider_rw.commit()?;
 
         let mut canonical_in_memory_state_writer =
-            test_canonical_in_memory_state_writer(in_memory_state_writer);
+            test_canonical_in_memory_state_writer(InMemoryState::new().1);
         canonical_in_memory_state_writer.update_chain(NewCanonicalChain::Commit {
             new: vec![TestBlockBuilder::eth().get_executed_block_with_number(1, B256::ZERO)],
         });
@@ -2306,15 +2312,12 @@ mod tests {
         assert!(db
             .account_changesets_range((Bound::Excluded(u64::MAX), Bound::Unbounded))?
             .is_empty());
-        let canonical = CanonicalInMemoryState::without_writer(
-            ChainInfoHeaders {
-                canonical_head: SealedHeader::default(),
-                safe: None,
-                finalized: None,
-            },
-            factory.in_memory_state().clone(),
-        );
-        let provider = ConsistentProvider::new(factory, canonical)?;
+        let provider = ConsistentProvider::new(
+            factory,
+            test_canonical_in_memory_state_writer(InMemoryState::new().1)
+                .canonical_in_memory_state()
+                .clone(),
+        )?;
         assert_eq!(provider.account_changesets_range(u64::MAX..=u64::MAX)?, [(u64::MAX, account)]);
         assert_eq!(
             provider.storage_changesets_range(u64::MAX..)?,
@@ -2356,15 +2359,12 @@ mod tests {
         }
         static_files.initialize_index()?;
 
-        let canonical = CanonicalInMemoryState::without_writer(
-            ChainInfoHeaders {
-                canonical_head: SealedHeader::default(),
-                safe: None,
-                finalized: None,
-            },
-            factory.in_memory_state().clone(),
-        );
-        let provider = ConsistentProvider::new(factory.clone(), canonical)?;
+        let provider = ConsistentProvider::new(
+            factory.clone(),
+            test_canonical_in_memory_state_writer(InMemoryState::new().1)
+                .canonical_in_memory_state()
+                .clone(),
+        )?;
         assert_eq!(
             provider.account_changesets_range(first..)?,
             [(first, account.clone()), (last, account)]
@@ -2382,29 +2382,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_canonical_state_from_another_factory() {
-        let factory = create_test_provider_factory();
-        let canonical = CanonicalInMemoryState::without_writer(
-            ChainInfoHeaders {
-                canonical_head: SealedHeader::default(),
-                safe: None,
-                finalized: None,
-            },
-            InMemoryState::read_only(),
-        );
-        assert!(matches!(
-            ConsistentProvider::new(factory, canonical).unwrap_err(),
-            ProviderError::ConsistentView(error)
-                if *error == ConsistentViewError::MismatchedInMemoryState
-        ));
-    }
-
-    #[test]
     fn find_block_by_hash_reads_tree_blocks_of_the_supplied_state() -> eyre::Result<()> {
-        let (factory, in_memory_state_writer) =
-            create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
+        let factory = create_test_provider_factory();
         let mut canonical_in_memory_state_writer =
-            test_canonical_in_memory_state_writer(in_memory_state_writer);
+            test_canonical_in_memory_state_writer(InMemoryState::new().1);
         let block = TestBlockBuilder::eth().get_executed_block_with_number(1, B256::ZERO);
         let recovered = Arc::clone(&block.recovered_block);
         canonical_in_memory_state_writer.insert_executed(block);

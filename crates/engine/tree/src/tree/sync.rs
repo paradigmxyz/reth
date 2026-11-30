@@ -45,7 +45,7 @@ where
         + 'static,
     C: ConfigureEvm<Primitives = N> + 'static,
     T: PayloadTypes<BuiltPayload: BuiltPayload<Primitives = N>>,
-    V: EngineValidator<T> + WaitForCaches<N>,
+    V: EngineValidator<T> + WaitForCaches,
 {
     /// Invoked when previously requested blocks were downloaded.
     ///

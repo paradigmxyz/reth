@@ -107,8 +107,8 @@ use crate::tree::{
     },
     txpool_prewarm,
     types::{InsertPayloadResult, ValidationOutput},
-    CachedStateProvider, EngineApiMetrics, EngineApiTreeState, ExecutionEnv, PayloadHandle,
-    TreeConfig,
+    CacheWaitDurations, CachedStateProvider, EngineApiMetrics, EngineApiTreeState, ExecutionEnv,
+    PayloadHandle, TreeConfig, WaitForCaches,
 };
 use alloy_consensus::{transaction::Either, Transaction as _};
 use alloy_eip7928::{
@@ -117,18 +117,25 @@ use alloy_eip7928::{
 };
 use alloy_eips::{eip1898::BlockWithParent, eip4895::Withdrawal, NumHash};
 use alloy_primitives::{map::B256Set, B256};
+use reth_concurrency::sync::{
+    channel,
+    channel::{mpsc, Sender},
+    time::FastInstant as Instant,
+};
 use reth_tasks::LazyHandle;
 
 use crate::tree::{
     payload_processor::receipt_root_task::{IndexedReceipt, ReceiptRootTaskHandle},
     state_root_strategy::{
-        DefaultStateRootStrategy, LazyHashedPostState, StateRootHintStream, StateRootJobContext,
-        StateRootStrategy, StateRootUpdateHook, StateRootUpdateStream,
+        DefaultStateRootStrategy, LazyHashedPostState, PayloadStateRootHandle,
+        PayloadStateRootJobContext, StateRootHintStream, StateRootJobContext, StateRootStrategy,
+        StateRootUpdateHook, StateRootUpdateStream,
     },
 };
 use alloy_primitives::Address;
 use evm2::evm::{AccountInfo, Bal as EvmBal};
 use reth_chain_state::{CanonicalInMemoryState, ExecutedBlock, ExecutionTimingStats};
+use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
 use reth_consensus::{ConsensusError, FullConsensus, ReceiptRootBloom};
 use reth_engine_primitives::{
     ConfigureEngineEvm, ExecutableTxIterator, ExecutionPayload, InvalidBlockHook, PayloadValidator,
@@ -148,8 +155,8 @@ use reth_payload_primitives::{
     PayloadTypes,
 };
 use reth_primitives_traits::{
-    AlloyBlockHeader, BlockBody, BlockTy, FastInstant as Instant, GotExpected, NodePrimitives,
-    RecoveredBlock, SealedBlock, SealedHeader, SignerRecoverable, TxTy,
+    AlloyBlockHeader, BlockBody, BlockTy, GotExpected, NodePrimitives, RecoveredBlock, SealedBlock,
+    SealedHeader, SignerRecoverable, TxTy,
 };
 use reth_provider::{
     BlockExecutionOutput, BlockReader, ChangeSetReader, DatabaseProviderFactory,
@@ -157,28 +164,22 @@ use reth_provider::{
     PruneCheckpointReader, StageCheckpointReader, StateProvider, StateProviderFactory, StateReader,
     StorageChangeSetReader, StorageSettingsCache,
 };
-use reth_storage_overlay::OverlayStateProviderFactory;
-use reth_trie::{updates::TrieUpdates, HashedPostState, KeccakKeyHasher};
+use reth_storage_overlay::{OverlayManager, OverlayStateProviderFactory};
+use reth_trie::{updates::TrieUpdates, HashedPostState, KeccakKeyHasher, LazyTrieData};
 use reth_trie_common::bundle_state::BundleAccount;
-use std::{
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 use tracing::{debug, debug_span, error, info, instrument, trace, warn, Level, Span};
 
 pub use crate::tree::types::ValidationOutcome;
-
-mod overlay;
 
 /// Multiplier over the parent's gas limit beyond which a payload must pass pre-execution
 /// validation.
 const MAX_EXPECTED_GAS_LIMIT_MULTIPLIER: u64 = 2;
 
-type ReceiptRootSender<N> =
-    crossbeam_channel::Sender<IndexedReceipt<<N as NodePrimitives>::Receipt>>;
+/// Worker name for deferred trie data preparation.
+const DEFERRED_TRIE_WORKER_NAME: &str = "deferred-trie";
+
+type ReceiptRootSender<N> = Sender<IndexedReceipt<<N as NodePrimitives>::Receipt>>;
 type ReceiptRootReceiver = tokio::sync::oneshot::Receiver<(B256, alloy_primitives::Bloom)>;
 
 /// Context providing access to tree state during validation.
@@ -285,6 +286,8 @@ where
     validator: V,
     /// Task runtime for spawning parallel work.
     runtime: reth_tasks::Runtime,
+    /// Shared overlay manager.
+    overlay_manager: OverlayManager,
     /// State-root strategy used to prepare per-block commitment tasks.
     #[debug(skip)]
     state_root_strategy: Arc<dyn StateRootStrategy<Evm::Primitives, P, Evm>>,
@@ -318,6 +321,7 @@ where
     Evm: ConfigureEvm<Primitives = N> + 'static,
 {
     /// Creates a new `TreePayloadValidator`.
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         provider: P,
         consensus: Arc<dyn FullConsensus<N>>,
@@ -325,6 +329,7 @@ where
         validator: V,
         config: TreeConfig,
         invalid_block_hook: Box<dyn InvalidBlockHook<N>>,
+        overlay_manager: OverlayManager,
         runtime: reth_tasks::Runtime,
     ) -> Self {
         let precompile_cache_map = PrecompileCacheMap::default();
@@ -345,6 +350,7 @@ where
             metrics: EngineApiMetrics::default(),
             validator,
             runtime,
+            overlay_manager,
             state_root_strategy: Arc::new(DefaultStateRootStrategy::default()),
             txpool_prewarm: None,
             bal_hash_buf: Vec::new(),
@@ -384,7 +390,9 @@ where
         V: PayloadValidator<T, Block = N::Block>,
     {
         match input {
-            BlockOrPayload::Payload(payload) => self.validator.convert_payload_to_block(payload),
+            BlockOrPayload::Payload(payload) => {
+                self.validator.convert_payload_to_block(payload).map(Arc::unwrap_or_clone)
+            }
             BlockOrPayload::Block(block) => Ok(block.split().0),
         }
     }
@@ -504,7 +512,9 @@ where
                     Ok(val) => val,
                     Err(e) => {
                         let block = validated_block.try_into_inner().expect("sole handle")?;
-                        return Err(InsertBlockError::new(block, e.into()).into())
+                        return Err(
+                            InsertBlockError::new(Arc::unwrap_or_clone(block), e.into()).into()
+                        )
                     }
                 }
             };
@@ -546,7 +556,7 @@ where
         else {
             // this is pre-validated in the tree
             return Err(InsertBlockError::new(
-                validated_block.try_into_inner().expect("sole handle")?,
+                Arc::unwrap_or_clone(validated_block.try_into_inner().expect("sole handle")?),
                 ProviderError::HeaderNotFound(parent_hash.into()).into(),
             )
             .into())
@@ -598,6 +608,7 @@ where
         let mut state_root_job =
             ensure_ok!(self.state_root_strategy.prepare(StateRootJobContext::new(
                 &self.runtime,
+                &self.overlay_manager,
                 &env,
                 &parent_block,
                 state_provider_factory.clone(),
@@ -768,8 +779,10 @@ where
                 }
             });
 
+        // Release the payload's handle so the block can be unwrapped instead of cloned.
+        drop(input);
         let block = validated_block.try_into_inner().expect("sole handle")?;
-        let block = block.with_senders(senders);
+        let block = Arc::unwrap_or_clone(block).with_senders(senders);
 
         // Wait for the receipt root computation to complete.
         let receipt_root_bloom = {
@@ -928,7 +941,7 @@ where
         &self,
         input: &BlockOrPayload<T>,
         parent: SealedHeader<N::BlockHeader>,
-    ) -> LazyHandle<Result<SealedBlock<N::Block>, InsertPayloadError<N::Block>>>
+    ) -> LazyHandle<Result<Arc<SealedBlock<N::Block>>, InsertPayloadError<N::Block>>>
     where
         T: PayloadTypes<BuiltPayload: BuiltPayload<Primitives = N>>,
         V: PayloadValidator<T, Block = N::Block> + Clone,
@@ -945,7 +958,7 @@ where
             )
             .entered();
             let block = match input {
-                BlockOrPayload::Block(block) => block.split().0,
+                BlockOrPayload::Block(block) => Arc::new(block.split().0),
                 BlockOrPayload::Payload(payload) => {
                     validator.convert_payload_to_block(payload)?
                 }
@@ -953,7 +966,7 @@ where
 
             if let Err(e) = consensus.validate_header(block.sealed_header()) {
                 error!(target: "engine::tree::payload_validator", block = ?block.block_with_parent(), %e, "Failed to validate header");
-                return Err(InsertBlockError::consensus_error(e, block).into())
+                return Err(InsertBlockError::consensus_error(e, Arc::unwrap_or_clone(block)).into())
             }
 
             // now validate against the parent
@@ -961,7 +974,7 @@ where
             if let Err(e) = consensus.validate_header_against_parent(block.sealed_header(), &parent)
             {
                 warn!(target: "engine::tree::payload_validator", block = ?block.block_with_parent(), %e, "Failed to validate header against parent");
-                return Err(InsertBlockError::consensus_error(e, block).into())
+                return Err(InsertBlockError::consensus_error(e, Arc::unwrap_or_clone(block)).into())
             }
             drop(_enter);
 
@@ -969,7 +982,7 @@ where
                 consensus.validate_block_pre_execution_with_tx_root(&block, None)
             {
                 error!(target: "engine::tree::payload_validator", block = ?block.block_with_parent(), %e, "Failed to validate block");
-                return Err(InsertBlockError::consensus_error(e, block).into())
+                return Err(InsertBlockError::consensus_error(e, Arc::unwrap_or_clone(block)).into())
             }
 
             Ok(block)
@@ -1193,7 +1206,7 @@ where
         receipts_len: usize,
     ) -> (ReceiptRootSender<N>, ReceiptRootReceiver) {
         // Unbounded channel is used since tx count bounds capacity anyway.
-        let (receipt_tx, receipt_rx) = crossbeam_channel::unbounded();
+        let (receipt_tx, receipt_rx) = channel::unbounded();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         let task_handle = ReceiptRootTaskHandle::new(receipt_rx, result_tx);
         self.runtime.spawn_blocking_named("receipt-root", move || task_handle.run(receipts_len));
@@ -1435,6 +1448,28 @@ where
         Ok(handle)
     }
 
+    /// Creates an overlay state provider factory for the given parent hash.
+    ///
+    /// Returns `None` when the parent is neither in memory nor persisted.
+    fn overlay_state_provider_factory(
+        &self,
+        hash: B256,
+        state: &EngineApiTreeState<N>,
+    ) -> ProviderResult<Option<OverlayStateProviderFactory<P, N>>> {
+        let tree_state = state.tree_state();
+        if !tree_state.contains_hash(&hash) && self.provider.header(hash)?.is_none() {
+            debug!(target: "engine::tree::payload_validator", %hash, "no canonical state found for block");
+            return Ok(None)
+        }
+
+        Ok(Some(OverlayStateProviderFactory::new(
+            self.provider.clone(),
+            hash,
+            tree_state.in_memory_state().clone(),
+            tree_state.overlay_manager.clone(),
+        )))
+    }
+
     /// Called when an invalid block is encountered during validation.
     fn on_invalid_block(
         &self,
@@ -1449,6 +1484,114 @@ where
             return
         }
         self.invalid_block_hook.on_invalid_block(parent_header, block, output, trie_updates);
+    }
+
+    /// Prepares the optional payload-builder state-root handle through the installed
+    /// [`StateRootStrategy`].
+    fn payload_state_root_handle_for(
+        &self,
+        parent_hash: B256,
+        parent_header: &N::BlockHeader,
+        timestamp: u64,
+        state: &mut EngineApiTreeState<N>,
+    ) -> Option<PayloadStateRootHandle> {
+        let state_provider_factory = match self.overlay_state_provider_factory(parent_hash, state) {
+            Ok(Some(state_provider_factory)) => state_provider_factory,
+            Ok(None) => return None,
+            Err(err) => {
+                warn!(
+                    target: "engine::tree::payload_validator",
+                    %err,
+                    %parent_hash,
+                    "failed to prepare payload-builder state-root provider"
+                );
+                return None
+            }
+        };
+        match self.state_root_strategy.prepare_payload_builder(PayloadStateRootJobContext::new(
+            &self.runtime,
+            &self.overlay_manager,
+            parent_hash,
+            parent_header,
+            timestamp,
+            state,
+            state_provider_factory,
+            &self.config,
+        )) {
+            Ok(handle) => handle,
+            Err(err) => {
+                warn!(
+                    target: "engine::tree::payload_validator",
+                    %err,
+                    %parent_hash,
+                    "failed to prepare payload-builder state-root job"
+                );
+                None
+            }
+        }
+    }
+
+    /// Spawns a background task to compute and sort trie data for the executed block.
+    ///
+    /// This function creates a [`LazyTrieData`] handle and spawns a blocking task that:
+    /// 1. Sort the block's hashed state and trie updates
+    /// 2. Publishes the result so subsequent calls return immediately
+    ///
+    /// If the background task hasn't completed when `trie_data()` is called, callers wait for the
+    /// publishing task instead of computing synchronously.
+    ///
+    /// The validation hot path can return immediately after state root verification,
+    /// while consumers (DB writes, overlay providers, proofs) get trie data from the completed
+    /// task.
+    fn spawn_deferred_trie_task(
+        &self,
+        block: Arc<RecoveredBlock<N::Block>>,
+        execution_outcome: Arc<BlockExecutionOutput<N::Receipt>>,
+        hashed_state: LazyHashedPostState,
+        trie_output: Arc<TrieUpdates>,
+    ) -> ExecutedBlock<N> {
+        // Create deferred handle and task that owns the unsorted inputs.
+        // Resolve the lazy handle into Arc<HashedPostState>. By this point the hashed state has
+        // already been computed and used for state root verification, so .get() returns instantly.
+        let hashed_state = match hashed_state.try_into_inner() {
+            Ok(state) => state,
+            Err(handle) => handle.get().clone(),
+        };
+        let (deferred_trie_data, deferred_trie_task) =
+            LazyTrieData::pending(hashed_state, trie_output);
+        let block_validation_metrics = self.metrics.block_validation.clone();
+
+        // Capture block info for tracing.
+        let block_number = block.number();
+
+        // Spawn background task to compute trie data.
+        let compute_trie_input_task = move || {
+            let _span = debug_span!(
+                target: "engine::tree::payload_validator",
+                "compute_trie_input_task",
+                block_number
+            )
+            .entered();
+
+            let compute_start = Instant::now();
+            let computed = deferred_trie_task.compute_and_publish();
+            block_validation_metrics
+                .deferred_trie_compute_duration
+                .record(compute_start.elapsed().as_secs_f64());
+
+            // Record sizes of the computed trie data
+            block_validation_metrics
+                .hashed_post_state_size
+                .record(computed.hashed_state.total_len() as f64);
+            block_validation_metrics
+                .trie_updates_sorted_size
+                .record(computed.trie_updates.total_len() as f64);
+        };
+
+        // Spawn task that computes trie data asynchronously.
+        self.runtime.spawn_blocking_named(DEFERRED_TRIE_WORKER_NAME, compute_trie_input_task);
+
+        ExecutedBlock::with_deferred_trie_data(block, execution_outcome, deferred_trie_data)
     }
 
     fn calculate_timing_stats(
@@ -1709,7 +1852,7 @@ where
         payload: Types::ExecutionData,
     ) -> Result<SealedBlock<N::Block>, NewPayloadError> {
         let block = self.validator.convert_payload_to_block(payload)?;
-        Ok(block)
+        Ok(Arc::unwrap_or_clone(block))
     }
 
     fn validate_payload(
@@ -1821,6 +1964,39 @@ where
             resources = resources.with_lease(txpool_lease);
         }
         resources
+    }
+}
+
+impl<P, Evm, V> WaitForCaches for BasicEngineValidator<P, Evm, V>
+where
+    Evm: ConfigureEvm,
+{
+    fn wait_for_caches(&self) -> CacheWaitDurations {
+        debug!(target: "engine::tree::payload_validator", "Waiting for execution cache and sparse trie locks");
+
+        let execution_cache = self.payload_processor.execution_cache();
+        let overlay_manager = self.overlay_manager.clone();
+        let (execution_tx, execution_rx) = mpsc::channel();
+        let (sparse_trie_tx, sparse_trie_rx) = mpsc::channel();
+
+        self.runtime.spawn_blocking_named("wait-exec-cache", move || {
+            let _ = execution_tx.send(execution_cache.wait_for_availability());
+        });
+        self.runtime.spawn_blocking_named("wait-sparse-tri", move || {
+            let _ = sparse_trie_tx.send(overlay_manager.wait_for_sparse_trie_availability());
+        });
+
+        let execution_cache =
+            execution_rx.recv().expect("execution cache wait task failed to send result");
+        let sparse_trie =
+            sparse_trie_rx.recv().expect("sparse trie wait task failed to send result");
+        debug!(
+            target: "engine::tree::payload_validator",
+            ?execution_cache,
+            ?sparse_trie,
+            "Execution cache and sparse trie locks acquired"
+        );
+        CacheWaitDurations { execution_cache, sparse_trie }
     }
 }
 

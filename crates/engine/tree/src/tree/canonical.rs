@@ -5,13 +5,12 @@ use alloy_consensus::BlockHeader;
 use alloy_eips::NumHash;
 use alloy_primitives::B256;
 use reth_chain_state::{ExecutedBlock, NewCanonicalChain};
+use reth_concurrency::sync::time::FastInstant as Instant;
 use reth_engine_primitives::ConsensusEngineEvent;
 use reth_errors::ProviderResult;
 use reth_evm::{debug_unreachable, ConfigureEvm};
 use reth_payload_primitives::{BuiltPayload, PayloadTypes};
-use reth_primitives_traits::{
-    FastInstant as Instant, NodePrimitives, RecoveredBlock, SealedHeader,
-};
+use reth_primitives_traits::{NodePrimitives, RecoveredBlock, SealedHeader};
 use reth_provider::{
     BalProvider, BlockExecutionOutput, BlockExecutionResult, BlockReader, ChangeSetReader,
     DatabaseProviderFactory, ProviderError, PruneCheckpointReader, StageCheckpointReader,
@@ -41,7 +40,7 @@ where
         + 'static,
     C: ConfigureEvm<Primitives = N> + 'static,
     T: PayloadTypes<BuiltPayload: BuiltPayload<Primitives = N>>,
-    V: EngineValidator<T> + WaitForCaches<N>,
+    V: EngineValidator<T> + WaitForCaches,
 {
     /// Returns the new chain for the given head.
     ///
@@ -382,11 +381,15 @@ where
             number = ?block.number(),
             "computing block trie updates",
         );
-        let trie_updates = self
-            .state
-            .tree_state
-            .overlay_context
-            .compute_block_trie_updates(&self.provider, block.number())?;
+        let tree_state = &self.state.tree_state;
+        let in_memory_state = tree_state.in_memory_state();
+        let db_provider =
+            in_memory_state.snapshot_during(|| self.provider.database_provider_ro()).transpose()?;
+        let trie_updates = tree_state.overlay_manager.compute_block_trie_updates(
+            in_memory_state,
+            &db_provider,
+            block.number(),
+        )?;
 
         let sorted_hashed_state = Arc::new(hashed_state.into_sorted());
         let sorted_trie_updates = Arc::new(trie_updates);

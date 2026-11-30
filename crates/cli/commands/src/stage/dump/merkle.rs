@@ -23,7 +23,7 @@ use reth_stages::{
     },
     ExecutionStageThresholds, Stage, StageCheckpoint, UnwindInput,
 };
-use reth_storage_overlay::OverlayContext;
+use reth_storage_overlay::OverlayManager;
 use tracing::info;
 
 #[expect(clippy::too_many_arguments)]
@@ -67,7 +67,7 @@ where
                 db_tool.chain(),
                 StaticFileProvider::read_write(output_datadir.static_files())?,
                 RocksDBProvider::builder(output_datadir.rocksdb()).build()?,
-                OverlayContext::default(),
+                OverlayManager::default(),
                 runtime,
             )?,
             to,

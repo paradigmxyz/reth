@@ -10,11 +10,15 @@ use crate::{
 use alloy_consensus::BlockHeader;
 use alloy_eips::{BlockNumHash, NumHash};
 use alloy_primitives::B256;
+use reth_concurrency::sync::{
+    channel::{self, TryRecvError},
+    time::FastInstant as Instant,
+};
 use reth_engine_primitives::{ConsensusEngineEvent, SlowBlockInfo};
 use reth_errors::ProviderResult;
 use reth_evm::ConfigureEvm;
 use reth_payload_primitives::{BuiltPayload, PayloadTypes};
-use reth_primitives_traits::{FastInstant as Instant, NodePrimitives};
+use reth_primitives_traits::NodePrimitives;
 use reth_provider::{
     BalProvider, BlockReader, ChangeSetReader, DatabaseProviderFactory, ProviderError,
     PruneCheckpointReader, SaveBlocksInput, StageCheckpointReader, StateProviderFactory,
@@ -42,7 +46,7 @@ where
         + 'static,
     C: ConfigureEvm<Primitives = N> + 'static,
     T: PayloadTypes<BuiltPayload: BuiltPayload<Primitives = N>>,
-    V: EngineValidator<T> + WaitForCaches<N>,
+    V: EngineValidator<T> + WaitForCaches,
 {
     /// How many canonical blocks are retained in memory. A large count means persistence is
     /// falling behind execution.
@@ -72,7 +76,7 @@ where
         if new_tip_num < self.persistence_state.last_persisted_block.number {
             debug!(target: "engine::tree", ?new_tip_num, "Starting remove blocks job");
             self.state.set_pending_sparse_trie_prune(false);
-            let (tx, rx) = crossbeam_channel::bounded(1);
+            let (tx, rx) = channel::bounded(1);
             let _ = self.persistence.remove_blocks_above(new_tip_num, tx);
             self.persistence_state.start_remove(new_tip_num, rx);
         }
@@ -84,7 +88,7 @@ where
         let highest_num_hash = input.last_block();
         debug!(target: "engine::tree", count=input.persist_rest_blocks().len(), blocks = ?input.persist_rest_blocks().iter().map(|block| block.recovered_block().num_hash()).collect::<Vec<_>>(), "Persisting blocks");
 
-        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (tx, rx) = channel::bounded(1);
         let _ = self.persistence.save_blocks(input, tx);
 
         self.persistence_state.start_save(highest_num_hash, rx);
@@ -160,14 +164,12 @@ where
                 self.on_persistence_complete(result, start_time)?;
                 Ok(true)
             }
-            Err(crossbeam_channel::TryRecvError::Empty) => {
+            Err(TryRecvError::Empty) => {
                 // Not ready yet, put it back
                 self.persistence_state.rx = Some((rx, start_time, action));
                 Ok(false)
             }
-            Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                Err(AdvancePersistenceError::ChannelClosed)
-            }
+            Err(TryRecvError::Disconnected) => Err(AdvancePersistenceError::ChannelClosed),
         }
     }
 
@@ -209,7 +211,7 @@ where
             eviction_threshold,
             "Evicting changesets below threshold"
         );
-        self.state.tree_state.overlay_context.evict_cached_changesets(eviction_threshold);
+        self.state.tree_state.overlay_manager.evict_cached_changesets(eviction_threshold);
 
         self.on_new_persisted_block()?;
 
@@ -407,7 +409,8 @@ where
         // Persistence changes the overlay anchor. Prepare the remaining canonical range before
         // the next payload needs to read execution state against the new durable frontier.
         let tree_state = &self.state.tree_state;
-        tree_state.overlay_context.precompute_execution_overlay(
+        tree_state.overlay_manager.precompute_execution_overlay(
+            tree_state.in_memory_state(),
             tree_state.canonical_block_hash(),
             in_memory_persisted_block.hash,
         );

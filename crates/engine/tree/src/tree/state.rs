@@ -6,7 +6,7 @@ use reth_chain_state::{
     BlockState, EthPrimitives, ExecutedBlock, InMemoryState, InMemoryStateBlockCounts,
 };
 use reth_primitives_traits::{NodePrimitives, SealedHeader};
-use reth_storage_overlay::OverlayContext;
+use reth_storage_overlay::OverlayManager;
 
 /// Keeps track of the state of the tree.
 ///
@@ -23,18 +23,21 @@ use reth_storage_overlay::OverlayContext;
 pub struct TreeState<N: NodePrimitives = EthPrimitives> {
     /// Currently tracked canonical head of the chain.
     pub(crate) current_canonical_head: BlockNumHash,
-    /// Holds the tracked blocks and their overlay caches.
-    pub(crate) overlay_context: OverlayContext<N>,
+    /// Tracks the executed blocks, canonical or not.
+    in_memory_state: InMemoryState<N>,
+    /// Manages state trie overlays for in-memory blocks.
+    pub(crate) overlay_manager: OverlayManager,
 }
 
 impl<N: NodePrimitives> TreeState<N> {
     /// Returns a new tree state that points to the given canonical head and reads the executed
-    /// blocks from the given overlay context.
+    /// blocks from the given in-memory state.
     pub const fn new(
         current_canonical_head: BlockNumHash,
-        overlay_context: OverlayContext<N>,
+        in_memory_state: InMemoryState<N>,
+        overlay_manager: OverlayManager,
     ) -> Self {
-        Self { current_canonical_head, overlay_context }
+        Self { current_canonical_head, in_memory_state, overlay_manager }
     }
 
     /// Returns the number of tracked executed blocks, canonical or not.
@@ -92,8 +95,8 @@ impl<N: NodePrimitives> TreeState<N> {
     }
 
     /// Returns the in-memory state that tracks the executed blocks, canonical or not.
-    fn in_memory_state(&self) -> &InMemoryState<N> {
-        self.overlay_context.in_memory_state()
+    pub(crate) const fn in_memory_state(&self) -> &InMemoryState<N> {
+        &self.in_memory_state
     }
 }
 
@@ -113,7 +116,7 @@ mod tests {
         let canonical_in_memory_state_writer =
             test_canonical_in_memory_state_writer(in_memory_state_writer);
         (
-            TreeState::new(BlockNumHash::default(), OverlayContext::new(in_memory_state)),
+            TreeState::new(BlockNumHash::default(), in_memory_state, OverlayManager::default()),
             canonical_in_memory_state_writer.canonical_in_memory_state().clone(),
             canonical_in_memory_state_writer,
         )
@@ -129,8 +132,8 @@ mod tests {
         tree_state.in_memory_state().state_by_hash(hash(block)).unwrap().chain_hashes().collect()
     }
 
-    #[tokio::test]
-    async fn test_tree_state_insert_executed() {
+    #[reth_concurrency::test]
+    fn test_tree_state_insert_executed() {
         let (tree_state, _, mut canonical_in_memory_state_writer) = tree_state();
         let blocks = TestBlockBuilder::eth().get_executed_blocks(1..4).collect::<Vec<_>>();
         let persisted_hash = blocks[0].recovered_block().parent_hash();
@@ -169,8 +172,8 @@ mod tests {
         assert!(tree_state.blocks_by_hash(B256::random()).is_none());
     }
 
-    #[tokio::test]
-    async fn test_tree_state_insert_executed_with_reorg() {
+    #[reth_concurrency::test]
+    fn test_tree_state_insert_executed_with_reorg() {
         let (tree_state, canonical_in_memory_state, mut canonical_in_memory_state_writer) =
             tree_state();
         let mut test_block_builder = TestBlockBuilder::eth();
@@ -274,8 +277,8 @@ mod tests {
         assert_eq!(anchor_hash, hash(&blocks[1]));
     }
 
-    #[tokio::test]
-    async fn test_tree_state_remove_canonical_until() {
+    #[reth_concurrency::test]
+    fn test_tree_state_remove_canonical_until() {
         let (tree_state, canonical_in_memory_state, mut canonical_in_memory_state_writer) =
             tree_state();
         let blocks = TestBlockBuilder::eth().get_executed_blocks(1..6).collect::<Vec<_>>();
@@ -296,8 +299,8 @@ mod tests {
         assert_removed_through_block_2(&tree_state, &canonical_in_memory_state, &blocks);
     }
 
-    #[tokio::test]
-    async fn test_tree_state_remove_canonical_until_finalized() {
+    #[reth_concurrency::test]
+    fn test_tree_state_remove_canonical_until_finalized() {
         let (tree_state, canonical_in_memory_state, mut canonical_in_memory_state_writer) =
             tree_state();
         let blocks = TestBlockBuilder::eth().get_executed_blocks(1..6).collect::<Vec<_>>();
@@ -318,8 +321,8 @@ mod tests {
         assert_removed_through_block_2(&tree_state, &canonical_in_memory_state, &blocks);
     }
 
-    #[tokio::test]
-    async fn test_tree_state_remove_canonical_until_lower_finalized() {
+    #[reth_concurrency::test]
+    fn test_tree_state_remove_canonical_until_lower_finalized() {
         let (tree_state, canonical_in_memory_state, mut canonical_in_memory_state_writer) =
             tree_state();
         let blocks = TestBlockBuilder::eth().get_executed_blocks(1..6).collect::<Vec<_>>();
@@ -340,8 +343,8 @@ mod tests {
         assert_removed_through_block_2(&tree_state, &canonical_in_memory_state, &blocks);
     }
 
-    #[tokio::test]
-    async fn test_tree_state_remove_canonical_until_prunes_finalized_sidechains() {
+    #[reth_concurrency::test]
+    fn test_tree_state_remove_canonical_until_prunes_finalized_sidechains() {
         let (tree_state, canonical_in_memory_state, mut canonical_in_memory_state_writer) =
             tree_state();
         let mut builder = TestBlockBuilder::eth();

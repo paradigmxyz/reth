@@ -9,8 +9,8 @@ use crate::{
 use alloy_consensus::transaction::TransactionMeta;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{TxHash, B256};
-use parking_lot::RwLock;
 use reth_chainspec::ChainInfo;
+use reth_concurrency::sync::parking_lot::RwLock;
 use reth_ethereum_primitives::EthPrimitives;
 use reth_execution_types::RecoveredBlockAndExecutionOutput;
 use reth_metrics::{metrics::Gauge, Metrics};
@@ -87,9 +87,9 @@ impl<N: NodePrimitives> InMemoryState<N> {
         self.inner.blocks.read().contains(hash)
     }
 
-    /// Returns whether both handles read the same tracked blocks.
-    pub fn shares_blocks_with(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
+    /// Returns a snapshot of the currently tracked blocks for lookup after releasing the read lock.
+    pub fn snapshot(&self) -> InMemoryStateSnapshot<N> {
+        self.inner.blocks.read().snapshot()
     }
 
     /// Runs `f` and returns its result with a snapshot of the blocks that were tracked during the
@@ -1133,7 +1133,7 @@ mod tests {
         let fork_hash = fork.recovered_block().hash();
         in_memory_state_writer.update_chain(NewCanonicalChain::Commit { new: blocks.clone() });
         in_memory_state_writer.insert_executed(fork);
-        let snapshot = in_memory_state.snapshot_during(|| ()).into_parts().1;
+        let snapshot = in_memory_state.snapshot();
 
         let persisted = blocks[1].recovered_block().num_hash();
         in_memory_state_writer.on_blocks_persisted(persisted, persisted, None);
@@ -1169,7 +1169,7 @@ mod tests {
         assert!(snapshotted.snapshot().state_by_hash(block_hash).is_some());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_in_memory_state_removal_generation() {
         let mut canonical_in_memory_state_writer =
             test_canonical_in_memory_state_writer(InMemoryState::new().1);
@@ -1231,7 +1231,7 @@ mod tests {
         assert_eq!(in_memory_state.state_by_hash(hash(3)), None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_on_backfill_finished_is_one_update() {
         let mut canonical_in_memory_state_writer =
             test_canonical_in_memory_state_writer(InMemoryState::new().1);
@@ -1260,7 +1260,7 @@ mod tests {
         assert_eq!(in_memory_state.state_by_hash(hash(3)).unwrap().hash(), hash(3));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_on_backfill_finished_at_conflicting_block() {
         let mut canonical_in_memory_state_writer =
             test_canonical_in_memory_state_writer(InMemoryState::new().1);
@@ -1294,7 +1294,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_on_blocks_persisted() {
         let mut canonical_in_memory_state_writer =
             test_canonical_in_memory_state_writer(InMemoryState::new().1);
@@ -1357,7 +1357,7 @@ mod tests {
         assert!(in_memory_state.contains(&fork_hash(4)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_on_blocks_persisted_after_disk_removal() {
         let mut canonical_in_memory_state_writer =
             test_canonical_in_memory_state_writer(InMemoryState::new().1);
@@ -1400,7 +1400,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_in_memory_state_contains_and_block_counts() {
         let mut canonical_in_memory_state_writer =
             test_canonical_in_memory_state_writer(InMemoryState::new().1);
@@ -1424,7 +1424,7 @@ mod tests {
         assert!(!in_memory_state.contains(&B256::random()));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_writer_changes_blocks_of_canonical_state() {
         let mut canonical_in_memory_state_writer =
             test_canonical_in_memory_state_writer(InMemoryState::new().1);
