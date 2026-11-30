@@ -853,7 +853,9 @@ impl RpcInvalidTransactionError {
             Self::NonceTooLow { .. } |
             Self::NonceTooHigh { .. } |
             Self::FeeCapTooLow |
-            Self::FeeCapVeryHigh => EthRpcErrorCode::InvalidInput.code(),
+            Self::FeeCapVeryHigh |
+            Self::BlobTransactionMissingBlobHashes |
+            Self::TxTypeNotSupported => EthRpcErrorCode::InvalidInput.code(),
             Self::Revert(_) => EthRpcErrorCode::ExecutionError.code(),
             _ => EthRpcErrorCode::TransactionRejected.code(),
         }
