@@ -1535,9 +1535,13 @@ where
             }
         }
 
-        // Record the transactions as seen by the peer
+        // Record the transactions as seen by the peer. A blob transaction left here carries its
+        // blobs, so its cells announced by eth/72 peers no longer need fetching.
         for tx in &new_txs {
             self.transactions_by_peers.insert(*tx.hash(), smallvec::smallvec![peer_id]);
+            if tx.is_eip4844() {
+                self.blob_fetcher.remove(tx.hash());
+            }
         }
 
         // 3. import new transactions as a batch to minimize lock contention on the underlying

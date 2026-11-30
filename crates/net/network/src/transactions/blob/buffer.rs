@@ -141,6 +141,13 @@ impl<T: PoolTransaction> BlobBuffer<T> {
         Some(BufferedBlob { peer, transaction, deliveries: entry.deliveries })
     }
 
+    /// Removes the body and cells buffered for `hash`, if any.
+    pub(super) fn remove(&mut self, hash: &B256) {
+        if let Some(entry) = self.entries.remove(hash) {
+            self.bytes -= entry.bytes;
+        }
+    }
+
     // Returns whether `size` more bytes for `hash` fit in the buffer.
     fn has_room(&self, hash: &B256, size: usize) -> bool {
         self.bytes.saturating_add(size) <= MAX_BUFFERED_BYTES &&
@@ -328,7 +335,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn expired_and_overlapping_cells_are_dropped() {
+    fn expired_removed_and_overlapping_cells_are_dropped() {
         let (tx, cells) = fixture();
         let hash = *tx.hash();
         let peer = PeerId::random();
@@ -343,5 +350,9 @@ pub(super) mod tests {
         assert_eq!(buffer.expire(now + BUFFER_TTL), 1);
         assert_eq!(buffer.stats(), (0, 0));
         assert!(buffer.take_ready(hash, mask).is_none());
+
+        assert!(buffer.cells(hash, mask, cells.get_cells(mask).unwrap(), now));
+        buffer.remove(&hash);
+        assert_eq!(buffer.stats(), (0, 0));
     }
 }
