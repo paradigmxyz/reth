@@ -34,6 +34,7 @@ use rocksdb::{
 use std::{
     collections::BTreeMap,
     fmt,
+    hash::Hash,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -48,6 +49,135 @@ fn synced_write_options() -> WriteOptions {
 
 /// Pending `RocksDB` batches type alias.
 pub(crate) type PendingRocksDBBatches = Arc<Mutex<Vec<WriteBatchWithTransaction<true>>>>;
+
+/// Last history shards written by a provider's pending batches, applied to the
+/// [`HistoryShardCache`] when those batches commit.
+pub(crate) type PendingHistoryShards = Arc<Mutex<Option<HistoryShardUpdates>>>;
+
+/// Default number of last history shards [`HistoryShardCache`] keeps per history table.
+///
+/// An entry is an encoded shard and its key, about 130 bytes for the short shards of keys that
+/// change often, so a full table takes about 32 MiB.
+const DEFAULT_HISTORY_SHARD_CACHE_CAPACITY: usize = 1 << 18;
+
+/// Number of keys read with one `MultiGet` when loading last history shards.
+const HISTORY_SHARD_MULTI_GET_CHUNK: usize = 512;
+
+/// The encoded last (`u64::MAX`) shards of recently written history keys.
+///
+/// Persisting blocks appends to the last shard of every changed account and storage slot, which
+/// needs that shard's current value. Keys that change again in a later persistence run read it
+/// from here instead of `RocksDB`.
+///
+/// Only the persistence history writes keep the cache: every other write to a history table (an
+/// unwind, a prune, a pipeline stage, a direct put or delete) empties it when it is staged or
+/// written and keeps it empty until the next commit of pending batches.
+#[derive(Debug)]
+struct HistoryShardCache {
+    /// Maximum number of shards kept per table, `0` disables the cache.
+    capacity: usize,
+    state: Mutex<HistoryShardCacheState>,
+}
+
+#[derive(Debug, Default)]
+struct HistoryShardCacheState {
+    /// Set by a history write the cache does not track, until the next commit of pending batches.
+    dirty: bool,
+    accounts: ShardMap<Address>,
+    storages: ShardMap<(Address, B256)>,
+}
+
+impl HistoryShardCacheState {
+    fn clear(&mut self) {
+        self.accounts.clear();
+        self.storages.clear();
+    }
+}
+
+/// Last shards written by one provider's history writes.
+#[derive(Debug, Default)]
+pub(crate) struct HistoryShardUpdates {
+    accounts: Vec<(Address, Vec<u8>)>,
+    storages: Vec<((Address, B256), Vec<u8>)>,
+}
+
+/// A map in two generations: inserts go to `hot`, which becomes `cold` once it holds half the
+/// capacity, so the map keeps the most recently written keys within the capacity.
+#[derive(Debug)]
+struct ShardMap<K> {
+    hot: HashMap<K, Vec<u8>>,
+    cold: HashMap<K, Vec<u8>>,
+}
+
+impl<K> Default for ShardMap<K> {
+    fn default() -> Self {
+        Self { hot: HashMap::default(), cold: HashMap::default() }
+    }
+}
+
+impl<K: Hash + Eq> ShardMap<K> {
+    fn take(&mut self, key: &K) -> Option<Vec<u8>> {
+        self.hot.remove(key).or_else(|| self.cold.remove(key))
+    }
+
+    fn insert(&mut self, key: K, shard: Vec<u8>, capacity: usize) {
+        if self.hot.len() >= capacity.div_ceil(2) {
+            self.cold = std::mem::take(&mut self.hot);
+        }
+        self.hot.insert(key, shard);
+    }
+
+    fn clear(&mut self) {
+        self.hot = HashMap::default();
+        self.cold = HashMap::default();
+    }
+}
+
+impl HistoryShardCache {
+    fn new(capacity: usize) -> Self {
+        Self { capacity, state: Mutex::default() }
+    }
+
+    /// Takes the cached last shards of `keys` out of the cache, `None` for keys to read from the
+    /// database.
+    fn take<'a, K: Hash + Eq + 'a>(
+        &self,
+        map: fn(&mut HistoryShardCacheState) -> &mut ShardMap<K>,
+        keys: impl ExactSizeIterator<Item = &'a K>,
+    ) -> Vec<Option<Vec<u8>>> {
+        let mut state = self.state.lock();
+        if self.capacity == 0 || state.dirty {
+            return vec![None; keys.len()];
+        }
+        let map = map(&mut state);
+        keys.map(|key| map.take(key)).collect()
+    }
+
+    /// Empties the cache and keeps it empty until the next commit.
+    fn invalidate(&self) {
+        let mut state = self.state.lock();
+        state.clear();
+        state.dirty = true;
+    }
+
+    /// Records a commit of pending batches that wrote the last shards in `updates`, if any.
+    fn committed(&self, updates: Option<HistoryShardUpdates>) {
+        let mut state = self.state.lock();
+        if std::mem::take(&mut state.dirty) {
+            state.clear();
+        } else if let Some(updates) = updates &&
+            self.capacity > 0
+        {
+            let capacity = self.capacity;
+            for (key, shard) in updates.accounts {
+                state.accounts.insert(key, shard, capacity);
+            }
+            for (key, shard) in updates.storages {
+                state.storages.insert(key, shard, capacity);
+            }
+        }
+    }
+}
 
 /// Raw key-value result from a `RocksDB` iterator.
 type RawKVResult = Result<(Box<[u8]>, Box<[u8]>), rocksdb::Error>;
@@ -93,6 +223,8 @@ pub(crate) struct RocksDBWriteCtx {
     pub storage_settings: StorageSettings,
     /// Pending batches to push to after writing.
     pub pending_batches: PendingRocksDBBatches,
+    /// Last history shards the pending batches write.
+    pub pending_history_shards: PendingHistoryShards,
 }
 
 impl fmt::Debug for RocksDBWriteCtx {
@@ -102,6 +234,7 @@ impl fmt::Debug for RocksDBWriteCtx {
             .field("prune_tx_lookup", &self.prune_tx_lookup)
             .field("storage_settings", &self.storage_settings)
             .field("pending_batches", &"<pending batches>")
+            .field("pending_history_shards", &"<pending history shards>")
             .finish()
     }
 }
@@ -178,6 +311,7 @@ pub struct RocksDBBuilder {
     log_level: rocksdb::LogLevel,
     block_cache: Cache,
     read_only: bool,
+    history_shard_cache_capacity: usize,
 }
 
 impl fmt::Debug for RocksDBBuilder {
@@ -202,6 +336,7 @@ impl RocksDBBuilder {
             log_level: rocksdb::LogLevel::Info,
             block_cache: cache,
             read_only: false,
+            history_shard_cache_capacity: DEFAULT_HISTORY_SHARD_CACHE_CAPACITY,
         }
     }
 
@@ -378,6 +513,13 @@ impl RocksDBBuilder {
         }
     }
 
+    /// Sets how many last history shards per history table are kept in memory to skip reading
+    /// them when the next blocks append to them, `0` to disable.
+    pub const fn with_history_shard_cache_capacity(mut self, capacity: usize) -> Self {
+        self.history_shard_cache_capacity = capacity;
+        self
+    }
+
     /// Sets read-only mode.
     ///
     /// Opens the database as a secondary instance, which supports catching up
@@ -495,7 +637,12 @@ impl RocksDBBuilder {
                             code: -1,
                         }))
                     })?;
-            Ok(RocksDBProvider(Arc::new(RocksDBProviderInner::ReadWrite { db, metrics })))
+            let history_shard_cache = HistoryShardCache::new(self.history_shard_cache_capacity);
+            Ok(RocksDBProvider(Arc::new(RocksDBProviderInner::ReadWrite {
+                db,
+                metrics,
+                history_shard_cache,
+            })))
         }
     }
 }
@@ -526,6 +673,8 @@ enum RocksDBProviderInner {
         db: OptimisticTransactionDB,
         /// Metrics latency & operations.
         metrics: Option<RocksDBMetrics>,
+        /// Last history shards of recently written keys.
+        history_shard_cache: HistoryShardCache,
     },
     /// Secondary mode using `DB` opened with `open_cf_descriptors_as_secondary`.
     /// Supports catching up with the primary via `try_catch_up_with_primary`.
@@ -576,6 +725,27 @@ impl RocksDBProviderInner {
         match self {
             Self::ReadWrite { db, .. } => db.get_cf(cf, key),
             Self::Secondary { db, .. } => db.get_cf(cf, key),
+        }
+    }
+
+    /// Reads `keys`, sorted in the column family's order, with one `MultiGet`.
+    fn multi_get_sorted_cf<K: AsRef<[u8]>>(
+        &self,
+        cf: &rocksdb::ColumnFamily,
+        keys: &[K],
+    ) -> Vec<Result<Option<rocksdb::DBPinnableSlice<'_>>, rocksdb::Error>> {
+        debug_assert!(keys.is_sorted_by(|a, b| a.as_ref() < b.as_ref()), "keys must be sorted");
+        match self {
+            Self::ReadWrite { db, .. } => db.batched_multi_get_cf(cf, keys, true),
+            Self::Secondary { db, .. } => db.batched_multi_get_cf(cf, keys, true),
+        }
+    }
+
+    /// Returns the history shard cache, `None` in read-only mode.
+    const fn history_shard_cache(&self) -> Option<&HistoryShardCache> {
+        match self {
+            Self::ReadWrite { history_shard_cache, .. } => Some(history_shard_cache),
+            Self::Secondary { .. } => None,
         }
     }
 
@@ -941,6 +1111,7 @@ impl RocksDBProvider {
             inner: WriteBatchWithTransaction::<true>::default(),
             buf: Vec::with_capacity(DEFAULT_COMPRESS_BUF_CAPACITY),
             auto_commit_threshold: None,
+            invalidated_history_shard_cache: false,
         }
     }
 
@@ -955,6 +1126,7 @@ impl RocksDBProvider {
             inner: WriteBatchWithTransaction::<true>::default(),
             buf: Vec::with_capacity(DEFAULT_COMPRESS_BUF_CAPACITY),
             auto_commit_threshold: Some(DEFAULT_AUTO_COMMIT_THRESHOLD),
+            invalidated_history_shard_cache: false,
         }
     }
 
@@ -1048,7 +1220,9 @@ impl RocksDBProvider {
             let mut buf = Vec::new();
             let value_bytes = compress_to_buf_or_ref!(buf, value).unwrap_or(&buf);
 
-            this.0.put_cf(this.get_cf_handle::<T>()?, key, value_bytes).map_err(|e| {
+            let result = this.0.put_cf(this.get_cf_handle::<T>()?, key, value_bytes);
+            this.invalidate_history_shard_cache::<T>();
+            result.map_err(|e| {
                 ProviderError::Database(DatabaseError::Write(Box::new(DatabaseWriteError {
                     info: DatabaseErrorInfo { message: e.to_string().into(), code: -1 },
                     operation: DatabaseWriteOperation::PutUpsert,
@@ -1065,7 +1239,9 @@ impl RocksDBProvider {
     /// Panics if the provider is in read-only mode.
     pub fn delete<T: Table>(&self, key: T::Key) -> ProviderResult<()> {
         self.execute_with_operation_metric(RocksDBOperation::Delete, T::NAME, |this| {
-            this.0.delete_cf(this.get_cf_handle::<T>()?, key.encode().as_ref()).map_err(|e| {
+            let result = this.0.delete_cf(this.get_cf_handle::<T>()?, key.encode().as_ref());
+            this.invalidate_history_shard_cache::<T>();
+            result.map_err(|e| {
                 ProviderError::Database(DatabaseError::Delete(DatabaseErrorInfo {
                     message: e.to_string().into(),
                     code: -1,
@@ -1082,7 +1258,9 @@ impl RocksDBProvider {
     pub fn clear<T: Table>(&self) -> ProviderResult<()> {
         let cf = self.get_cf_handle::<T>()?;
 
-        self.0.delete_range_cf(cf, &[] as &[u8], &[0xFF; 256]).map_err(|e| {
+        let result = self.0.delete_range_cf(cf, &[] as &[u8], &[0xFF; 256]);
+        self.invalidate_history_shard_cache::<T>();
+        result.map_err(|e| {
             ProviderError::Database(DatabaseError::Delete(DatabaseErrorInfo {
                 message: e.to_string().into(),
                 code: -1,
@@ -1456,6 +1634,111 @@ impl RocksDBProvider {
         })
     }
 
+    /// Commits a provider's pending batches in order, then caches the last history shards they
+    /// wrote (`history_shards`) unless another history write was staged or written meanwhile.
+    pub(crate) fn commit_batches(
+        &self,
+        batches: Vec<WriteBatchWithTransaction<true>>,
+        history_shards: Option<HistoryShardUpdates>,
+    ) -> ProviderResult<()> {
+        let result = batches.into_iter().try_for_each(|batch| self.commit_batch(batch));
+        if let Some(cache) = self.0.history_shard_cache() {
+            if result.is_ok() {
+                cache.committed(history_shards);
+            } else {
+                cache.invalidate();
+            }
+        }
+        result
+    }
+
+    /// Empties the history shard cache if `T` is a history table, for writes that bypass it.
+    fn invalidate_history_shard_cache<T: Table>(&self) {
+        if is_history_table::<T>() &&
+            let Some(cache) = self.0.history_shard_cache()
+        {
+            cache.invalidate();
+        }
+    }
+
+    /// Reads the last shards of `entries` (cached ones from `cached`, the rest with sorted
+    /// `MultiGet`s), appends each entry's block numbers and returns the encoded shards to write for
+    /// each entry, the last (`u64::MAX`) shard last.
+    ///
+    /// `entries` must be sorted by key and `shard_key` must preserve that order.
+    fn history_shards_to_put<T, K>(
+        &self,
+        entries: &[(K, Vec<u64>)],
+        cached: &[Option<Vec<u8>>],
+        shard_key: impl Fn(&K, u64) -> T::Key + Sync,
+    ) -> ProviderResult<Vec<Vec<(T::Key, Vec<u8>)>>>
+    where
+        T: Table<Value = BlockNumberList>,
+        T::Key: Send,
+        K: Sync,
+    {
+        let cf = self.get_cf_handle::<T>()?;
+        let chunks = entries
+            .par_chunks(HISTORY_SHARD_MULTI_GET_CHUNK)
+            .zip(cached.par_chunks(HISTORY_SHARD_MULTI_GET_CHUNK))
+            .map(|(entries, cached)| {
+                let keys = entries
+                    .iter()
+                    .zip(cached)
+                    .filter(|(_, cached)| cached.is_none())
+                    .map(|((key, _), _)| shard_key(key, u64::MAX).encode())
+                    .collect::<Vec<_>>();
+                let mut stored = self.0.multi_get_sorted_cf(cf, &keys).into_iter();
+
+                let mut shards = Vec::with_capacity(entries.len());
+                for ((key, indices), cached) in entries.iter().zip(cached) {
+                    let last_shard = match cached {
+                        Some(shard) => BlockNumberList::decompress(shard).ok(),
+                        None => stored
+                            .next()
+                            .expect("one value per key read")
+                            .map_err(|e| {
+                                ProviderError::Database(DatabaseError::Read(DatabaseErrorInfo {
+                                    message: e.to_string().into(),
+                                    code: -1,
+                                }))
+                            })?
+                            .and_then(|value| BlockNumberList::decompress(&value).ok()),
+                    };
+                    let mut last_shard = last_shard.unwrap_or_else(BlockNumberList::empty);
+                    last_shard.append(indices.iter().copied()).map_err(ProviderError::other)?;
+                    shards
+                        .push(encode_history_shards(last_shard, |highest| shard_key(key, highest)));
+                }
+                Ok(shards)
+            })
+            .collect::<ProviderResult<Vec<_>>>()?;
+        Ok(chunks.into_iter().flatten().collect())
+    }
+
+    /// Writes the encoded shards [`Self::history_shards_to_put`] returned to `batch` and stages
+    /// each key's last shard for the history shard cache.
+    fn put_history_shards<T, K>(
+        batch: &mut RocksDBBatch<'_>,
+        keys: impl IntoIterator<Item = K>,
+        shards: Vec<Vec<(T::Key, Vec<u8>)>>,
+    ) -> ProviderResult<Vec<(K, Vec<u8>)>>
+    where
+        T: Table<Value = BlockNumberList>,
+    {
+        let cf = batch.provider.get_cf_handle::<T>()?;
+        let mut last_shards = Vec::with_capacity(shards.len());
+        for (key, mut shards) in keys.into_iter().zip(shards) {
+            let (last_key, last_shard) = shards.pop().expect("at least the last shard");
+            for (shard_key, shard) in shards {
+                batch.inner.put_cf(cf, shard_key.encode(), shard);
+            }
+            batch.inner.put_cf(cf, last_key.encode(), &last_shard);
+            last_shards.push((key, last_shard));
+        }
+        Ok(last_shards)
+    }
+
     /// Writes all `RocksDB` data for multiple blocks in parallel.
     ///
     /// This handles transaction hash numbers, account history, and storage history based on
@@ -1561,7 +1844,6 @@ impl RocksDBProvider {
         blocks: &[ExecutedBlock<N>],
         ctx: &RocksDBWriteCtx,
     ) -> ProviderResult<()> {
-        let mut batch = self.batch();
         let mut account_history: BTreeMap<Address, Vec<u64>> = BTreeMap::new();
 
         for (block_idx, block) in blocks.iter().enumerate() {
@@ -1577,11 +1859,33 @@ impl RocksDBProvider {
             }
         }
 
-        // Write account history using proper shard append logic
-        for (address, indices) in account_history {
-            batch.append_account_history_shard(address, indices)?;
-        }
+        self.write_account_history_indices(account_history, ctx)
+    }
+
+    /// Appends block numbers to the account history shards of each address.
+    fn write_account_history_indices(
+        &self,
+        account_history: BTreeMap<Address, Vec<u64>>,
+        ctx: &RocksDBWriteCtx,
+    ) -> ProviderResult<()> {
+        let entries = account_history.into_iter().collect::<Vec<_>>();
+        let cached = self.take_cached_history_shards(|state| &mut state.accounts, &entries);
+        let shards = self.history_shards_to_put::<tables::AccountsHistory, _>(
+            &entries,
+            &cached,
+            |address, highest| ShardedKey::new(*address, highest),
+        )?;
+        log_history_shard_reads("account", &cached);
+        drop(cached);
+
+        let mut batch = self.batch();
+        let last_shards = Self::put_history_shards::<tables::AccountsHistory, _>(
+            &mut batch,
+            entries.into_iter().map(|(address, _)| address),
+            shards,
+        )?;
         ctx.pending_batches.lock().push(batch.into_inner());
+        ctx.pending_history_shards.lock().get_or_insert_default().accounts = last_shards;
         Ok(())
     }
 
@@ -1615,21 +1919,46 @@ impl RocksDBProvider {
             }
         }
 
-        let shard_puts = storage_history
-            .into_par_iter()
-            .map(|((address, slot), indices)| {
-                self.storage_history_shards_to_put(address, slot, indices)
-            })
-            .collect::<ProviderResult<Vec<_>>>()?;
+        self.write_storage_history_indices(storage_history, ctx)
+    }
+
+    /// Appends block numbers to the storage history shards of each slot.
+    fn write_storage_history_indices(
+        &self,
+        storage_history: BTreeMap<(Address, B256), Vec<u64>>,
+        ctx: &RocksDBWriteCtx,
+    ) -> ProviderResult<()> {
+        let entries = storage_history.into_iter().collect::<Vec<_>>();
+        let cached = self.take_cached_history_shards(|state| &mut state.storages, &entries);
+        let shards = self.history_shards_to_put::<tables::StoragesHistory, _>(
+            &entries,
+            &cached,
+            |(address, slot), highest| StorageShardedKey::new(*address, *slot, highest),
+        )?;
+        log_history_shard_reads("storage", &cached);
+        drop(cached);
 
         let mut batch = self.batch();
-        for shards in shard_puts {
-            for (key, shard) in shards {
-                batch.put::<tables::StoragesHistory>(key, &shard)?;
-            }
-        }
+        let last_shards = Self::put_history_shards::<tables::StoragesHistory, _>(
+            &mut batch,
+            entries.into_iter().map(|(key, _)| key),
+            shards,
+        )?;
         ctx.pending_batches.lock().push(batch.into_inner());
+        ctx.pending_history_shards.lock().get_or_insert_default().storages = last_shards;
         Ok(())
+    }
+
+    /// Takes the cached last shards of `entries`' keys out of the history shard cache.
+    fn take_cached_history_shards<K: Hash + Eq, V>(
+        &self,
+        map: fn(&mut HistoryShardCacheState) -> &mut ShardMap<K>,
+        entries: &[(K, V)],
+    ) -> Vec<Option<Vec<u8>>> {
+        match self.0.history_shard_cache() {
+            Some(cache) => cache.take(map, entries.iter().map(|(key, _)| key)),
+            None => vec![None; entries.len()],
+        }
     }
 
     /// Prepares storage history shard writes by reading the current last shard and appending
@@ -1678,6 +2007,54 @@ impl RocksDBProvider {
 
         Ok(shards)
     }
+}
+
+/// Splits a last history shard that outgrew [`NUM_OF_INDICES_IN_SHARD`] into full shards and a new
+/// last shard, and encodes them, the last (`u64::MAX`) shard last.
+fn encode_history_shards<K>(
+    last_shard: BlockNumberList,
+    shard_key: impl Fn(u64) -> K,
+) -> Vec<(K, Vec<u8>)> {
+    let encode = |shard: &BlockNumberList| {
+        let mut buf = Vec::new();
+        shard.compress_to_buf(&mut buf);
+        buf
+    };
+
+    if last_shard.len() <= NUM_OF_INDICES_IN_SHARD as u64 {
+        return vec![(shard_key(u64::MAX), encode(&last_shard))];
+    }
+
+    let chunks = last_shard.iter().chunks(NUM_OF_INDICES_IN_SHARD);
+    let mut chunks_peekable = chunks.into_iter().peekable();
+    let mut shards = Vec::new();
+    while let Some(chunk) = chunks_peekable.next() {
+        let shard = BlockNumberList::new_pre_sorted(chunk);
+        let highest_block_number = if chunks_peekable.peek().is_some() {
+            shard.iter().next_back().expect("`chunks` does not return empty list")
+        } else {
+            u64::MAX
+        };
+        shards.push((shard_key(highest_block_number), encode(&shard)));
+    }
+    shards
+}
+
+/// Returns whether `T` is a history index table.
+fn is_history_table<T: Table>() -> bool {
+    T::NAME == tables::AccountsHistory::NAME || T::NAME == tables::StoragesHistory::NAME
+}
+
+/// Logs how many last history shards came from the history shard cache.
+fn log_history_shard_reads(table: &'static str, cached: &[Option<Vec<u8>>]) {
+    let hits = cached.iter().filter(|shard| shard.is_some()).count();
+    tracing::debug!(
+        target: "providers::rocksdb",
+        table,
+        keys = cached.len(),
+        cached = hits,
+        "Loaded last history shards"
+    );
 }
 
 /// A point-in-time read snapshot of the `RocksDB` database.
@@ -2006,6 +2383,8 @@ pub struct RocksDBBatch<'a> {
     buf: Vec<u8>,
     /// If set, batch auto-commits when size exceeds this threshold (in bytes).
     auto_commit_threshold: Option<usize>,
+    /// Whether this batch wrote a history table and emptied the history shard cache.
+    invalidated_history_shard_cache: bool,
 }
 
 impl fmt::Debug for RocksDBBatch<'_> {
@@ -2039,6 +2418,7 @@ impl<'a> RocksDBBatch<'a> {
         key: &<T::Key as Encode>::Encoded,
         value: &T::Value,
     ) -> ProviderResult<()> {
+        self.invalidate_history_shard_cache::<T>();
         let value_bytes = compress_to_buf_or_ref!(self.buf, value).unwrap_or(&self.buf);
         self.inner.put_cf(self.provider.get_cf_handle::<T>()?, key, value_bytes);
         self.maybe_auto_commit()?;
@@ -2049,9 +2429,28 @@ impl<'a> RocksDBBatch<'a> {
     ///
     /// If auto-commit is enabled and the batch exceeds the threshold, commits and resets.
     pub fn delete<T: Table>(&mut self, key: T::Key) -> ProviderResult<()> {
+        self.invalidate_history_shard_cache::<T>();
         self.inner.delete_cf(self.provider.get_cf_handle::<T>()?, key.encode().as_ref());
         self.maybe_auto_commit()?;
         Ok(())
+    }
+
+    /// Empties the history shard cache if `T` is a history table, since this write bypasses it.
+    fn invalidate_history_shard_cache<T: Table>(&mut self) {
+        if !self.invalidated_history_shard_cache && is_history_table::<T>() {
+            self.invalidated_history_shard_cache = true;
+            self.provider.invalidate_history_shard_cache::<T>();
+        }
+    }
+
+    /// Empties the history shard cache again once this batch's history writes are in the
+    /// database, in case history writes read before they landed refilled it.
+    fn invalidate_history_shard_cache_after_write(&self) {
+        if self.invalidated_history_shard_cache &&
+            let Some(cache) = self.provider.0.history_shard_cache()
+        {
+            cache.invalidate();
+        }
     }
 
     /// Commits and resets the batch if it exceeds the auto-commit threshold.
@@ -2069,7 +2468,9 @@ impl<'a> RocksDBBatch<'a> {
                 "Auto-committing RocksDB batch"
             );
             let old_batch = std::mem::take(&mut self.inner);
-            self.provider.0.db_rw().write_opt(old_batch, &synced_write_options()).map_err(|e| {
+            let result = self.provider.0.db_rw().write_opt(old_batch, &synced_write_options());
+            self.invalidate_history_shard_cache_after_write();
+            result.map_err(|e| {
                 ProviderError::Database(DatabaseError::Commit(DatabaseErrorInfo {
                     message: e.to_string().into(),
                     code: -1,
@@ -2087,7 +2488,13 @@ impl<'a> RocksDBBatch<'a> {
     /// Panics if the provider is in read-only mode.
     #[instrument(level = "debug", target = "providers::rocksdb", skip_all, fields(batch_len = self.inner.len(), batch_size = self.inner.size_in_bytes()))]
     pub fn commit(self) -> ProviderResult<()> {
-        self.provider.0.db_rw().write_opt(self.inner, &synced_write_options()).map_err(|e| {
+        let result = self.provider.0.db_rw().write_opt(self.inner, &synced_write_options());
+        if self.invalidated_history_shard_cache &&
+            let Some(cache) = self.provider.0.history_shard_cache()
+        {
+            cache.invalidate();
+        }
+        result.map_err(|e| {
             ProviderError::Database(DatabaseError::Commit(DatabaseErrorInfo {
                 message: e.to_string().into(),
                 code: -1,
@@ -2835,6 +3242,7 @@ impl<'db> RocksTx<'db> {
         let mut buf = Vec::new();
         let value_bytes = compress_to_buf_or_ref!(buf, value).unwrap_or(&buf);
 
+        self.provider.invalidate_history_shard_cache::<T>();
         self.inner.put_cf(cf, key.as_ref(), value_bytes).map_err(|e| {
             ProviderError::Database(DatabaseError::Write(Box::new(DatabaseWriteError {
                 info: DatabaseErrorInfo { message: e.to_string().into(), code: -1 },
@@ -2848,6 +3256,7 @@ impl<'db> RocksTx<'db> {
     /// Deletes a value from the specified table.
     pub fn delete<T: Table>(&self, key: T::Key) -> ProviderResult<()> {
         let cf = self.provider.get_cf_handle::<T>()?;
+        self.provider.invalidate_history_shard_cache::<T>();
         self.inner.delete_cf(cf, key.encode().as_ref()).map_err(|e| {
             ProviderError::Database(DatabaseError::Delete(DatabaseErrorInfo {
                 message: e.to_string().into(),
@@ -3208,6 +3617,164 @@ mod tests {
         let mut bytes = [0u8; 20];
         bytes[12..].copy_from_slice(&i.to_be_bytes());
         Address::from(bytes)
+    }
+
+    fn history_write_ctx() -> RocksDBWriteCtx {
+        RocksDBWriteCtx {
+            first_block_number: 0,
+            prune_tx_lookup: None,
+            storage_settings: StorageSettings::v2(),
+            pending_batches: Default::default(),
+            pending_history_shards: Default::default(),
+        }
+    }
+
+    /// Appends `blocks` to the history of every key in `accounts` and `slots` and commits it.
+    fn write_history(
+        provider: &RocksDBProvider,
+        accounts: &[Address],
+        slots: &[(Address, B256)],
+        blocks: &[u64],
+    ) {
+        let ctx = history_write_ctx();
+        provider
+            .write_account_history_indices(
+                accounts.iter().map(|address| (*address, blocks.to_vec())).collect(),
+                &ctx,
+            )
+            .unwrap();
+        provider
+            .write_storage_history_indices(
+                slots.iter().map(|key| (*key, blocks.to_vec())).collect(),
+                &ctx,
+            )
+            .unwrap();
+        let batches = std::mem::take(&mut *ctx.pending_batches.lock());
+        let history_shards = ctx.pending_history_shards.lock().take();
+        provider.commit_batches(batches, history_shards).unwrap();
+    }
+
+    fn history_contents(provider: &RocksDBProvider) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut contents = Vec::new();
+        for table in [tables::AccountsHistory::NAME, tables::StoragesHistory::NAME] {
+            let cf = provider.0.db_rw().cf_handle(table).unwrap();
+            for entry in provider.0.db_rw().iterator_cf(cf, IteratorMode::Start) {
+                let (key, value) = entry.unwrap();
+                contents.push((key.to_vec(), value.to_vec()));
+            }
+        }
+        contents
+    }
+
+    fn history_shard_cache_len(provider: &RocksDBProvider) -> usize {
+        let state = provider.0.history_shard_cache().unwrap().state.lock();
+        state.accounts.hot.len() +
+            state.accounts.cold.len() +
+            state.storages.hot.len() +
+            state.storages.cold.len()
+    }
+
+    fn history_provider(dir: &TempDir, capacity: usize) -> RocksDBProvider {
+        RocksDBBuilder::new(dir.path())
+            .with_default_tables()
+            .with_history_shard_cache_capacity(capacity)
+            .build()
+            .unwrap()
+    }
+
+    /// History written through the shard cache must equal history written by reading every last
+    /// shard from the database, including shards that split and keys that leave the cache.
+    #[test]
+    fn test_history_shard_cache_matches_uncached_writes() {
+        let (cached_dir, uncached_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        // A capacity of 4 makes keys leave the cache between rounds.
+        let cached = history_provider(&cached_dir, 4);
+        let uncached = history_provider(&uncached_dir, 0);
+
+        let accounts = (0..6).map(address_at).collect::<Vec<_>>();
+        let slots = accounts
+            .iter()
+            .flat_map(|address| (0..3u64).map(|slot| (*address, B256::with_last_byte(slot as u8))))
+            .collect::<Vec<_>>();
+
+        let mut next_block = 0;
+        for round in 0..8usize {
+            // Each round touches a different subset of keys, and the first round grows one shard
+            // past NUM_OF_INDICES_IN_SHARD so it splits.
+            let len = if round == 0 { NUM_OF_INDICES_IN_SHARD as u64 + 5 } else { 3 };
+            let blocks = (next_block..next_block + len).collect::<Vec<_>>();
+            next_block += len;
+            let accounts = &accounts[round % 3..];
+            let slots = &slots[round % 4..slots.len() - round % 2];
+            for provider in [&cached, &uncached] {
+                write_history(provider, accounts, slots, &blocks);
+            }
+            assert_eq!(history_contents(&cached), history_contents(&uncached), "round {round}");
+        }
+        assert!(history_shard_cache_len(&cached) > 0);
+        assert_eq!(history_shard_cache_len(&uncached), 0);
+    }
+
+    /// Writes to history tables that bypass the shard cache must empty it: committed directly,
+    /// staged in a batch, or staged by a batch that never commits.
+    #[test]
+    fn test_history_shard_cache_invalidated_by_other_writes() {
+        let (cached_dir, uncached_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let cached = history_provider(&cached_dir, 1024);
+        let uncached = history_provider(&uncached_dir, 0);
+        let address = address_at(1);
+        let slot = (address, B256::with_last_byte(7));
+
+        let both = |f: &dyn Fn(&RocksDBProvider)| {
+            f(&cached);
+            f(&uncached);
+            assert_eq!(history_contents(&cached), history_contents(&uncached));
+        };
+
+        both(&|provider| write_history(provider, &[address], &[slot], &[1, 2]));
+        assert_eq!(history_shard_cache_len(&cached), 2);
+
+        // A direct write replaces the last shards.
+        both(&|provider| {
+            let list = BlockNumberList::new_pre_sorted([1, 2, 3]);
+            provider
+                .put::<tables::AccountsHistory>(ShardedKey::new(address, u64::MAX), &list)
+                .unwrap();
+            provider
+                .put::<tables::StoragesHistory>(StorageShardedKey::last(slot.0, slot.1), &list)
+                .unwrap();
+        });
+        both(&|provider| write_history(provider, &[address], &[slot], &[4]));
+
+        // An unwind staged in a batch that commits together with other pending batches.
+        both(&|provider| {
+            let ctx = history_write_ctx();
+            let mut batch = provider.batch();
+            batch.unwind_account_history_to(address, 2).unwrap();
+            batch.unwind_storage_history_to(slot.0, slot.1, 2).unwrap();
+            ctx.pending_batches.lock().push(batch.into_inner());
+            let batches = std::mem::take(&mut *ctx.pending_batches.lock());
+            provider.commit_batches(batches, None).unwrap();
+        });
+        assert_eq!(history_shard_cache_len(&cached), 0);
+        both(&|provider| write_history(provider, &[address], &[slot], &[5]));
+
+        // History written by a provider whose batches never commit.
+        both(&|provider| {
+            let ctx = history_write_ctx();
+            provider
+                .write_storage_history_indices([(slot, vec![6])].into_iter().collect(), &ctx)
+                .unwrap();
+        });
+        both(&|provider| {
+            let mut batch = provider.batch();
+            batch.put::<tables::TransactionHashNumbers>(B256::ZERO, &0).unwrap();
+            provider.commit_batches(vec![batch.into_inner()], None).unwrap();
+        });
+        both(&|provider| write_history(provider, &[address], &[slot], &[7]));
+
+        let shard = cached.get::<tables::StoragesHistory>(StorageShardedKey::last(slot.0, slot.1));
+        assert_eq!(shard.unwrap().unwrap().iter().collect::<Vec<_>>(), vec![1, 2, 5, 7]);
     }
 
     /// Looking up the shards of an address whose history was already removed must not scan the
@@ -4407,6 +4974,7 @@ mod tests {
             inner: WriteBatchWithTransaction::<true>::default(),
             buf: Vec::new(),
             auto_commit_threshold: Some(1024), // 1KB
+            invalidated_history_shard_cache: false,
         };
 
         // Write entries until we exceed threshold multiple times
