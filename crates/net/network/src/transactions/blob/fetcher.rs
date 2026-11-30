@@ -49,12 +49,6 @@ const PENDING_TTL: Duration = Duration::from_secs(120);
 /// How often expired transactions are removed.
 const EXPIRY_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Most columns requested from a peer in a burst.
-const PEER_COLUMN_BUDGET: f64 = 256.0;
-
-/// Columns per second a peer's budget refills by.
-const PEER_COLUMN_REFILL_PER_SEC: f64 = 9.0;
-
 /// Fetches the cells of eth/72 blob transactions and checks them against their bodies.
 pub(crate) struct BlobFetcher<T> {
     // Bodies and cells waiting for each other.
@@ -65,8 +59,6 @@ pub(crate) struct BlobFetcher<T> {
     requests: FuturesUnordered<RequestFuture>,
     // Cell checks running off the async threads.
     verifications: FuturesUnordered<VerifyFuture<T>>,
-    // Columns each peer may still be asked for.
-    budgets: HashMap<PeerId, Budget, FbBuildHasher<64>>,
     // When expired transactions were last removed.
     last_expiry: Instant,
     metrics: BlobFetcherMetrics,
@@ -97,7 +89,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             pending: Default::default(),
             requests: Default::default(),
             verifications: Default::default(),
-            budgets: Default::default(),
             last_expiry: Instant::now(),
             metrics: Default::default(),
         }
@@ -127,7 +118,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
 
     /// Stops fetching cells from a disconnected `peer`.
     pub(crate) fn drop_peer(&mut self, peer: &PeerId) {
-        self.budgets.remove(peer);
         for pending in self.pending.values_mut() {
             pending.providers.retain(|(id, _)| id != peer);
         }
@@ -164,7 +154,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         }
 
         let mut queued = self.queue_verifications();
-        queued |= self.send_requests(peers, now);
+        queued |= self.send_requests(peers);
         self.update_gauges();
         // New futures need a first poll to register their wakers.
         if queued {
@@ -229,7 +219,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     fn send_requests<N: NetworkPrimitives>(
         &mut self,
         peers: &HashMap<PeerId, PeerMetadata<N>, FbBuildHasher<64>>,
-        now: Instant,
     ) -> bool {
         let mut queued = false;
         for (&hash, pending) in &mut self.pending {
@@ -253,12 +242,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 if requested.count() == 0 {
                     continue
                 }
-                let budget = self.budgets.entry(peer).or_insert_with(|| Budget::new(now));
-                budget.refill(now);
-                let columns = requested.count() as f64;
-                if budget.columns < columns {
-                    continue
-                }
                 let (tx, rx) = oneshot::channel();
                 let request = PeerRequest::GetCells {
                     request: GetCells {
@@ -271,7 +254,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                     continue
                 }
                 self.metrics.requests.increment(1);
-                budget.columns -= columns;
                 pending.inflight = true;
                 queued = true;
                 self.requests.push(Box::pin(async move {
@@ -350,25 +332,6 @@ impl Pending {
             target |= 1 << index;
         }
         (target.count_ones() as usize == needed).then_some(BlobCellMask::from_bits(target))
-    }
-}
-
-// Columns a peer may be asked for, refilled over time.
-struct Budget {
-    columns: f64,
-    updated: Instant,
-}
-
-impl Budget {
-    const fn new(now: Instant) -> Self {
-        Self { columns: PEER_COLUMN_BUDGET, updated: now }
-    }
-
-    fn refill(&mut self, now: Instant) {
-        let elapsed = now.duration_since(self.updated).as_secs_f64();
-        self.columns =
-            elapsed.mul_add(PEER_COLUMN_REFILL_PER_SEC, self.columns).min(PEER_COLUMN_BUDGET);
-        self.updated = now;
     }
 }
 
@@ -576,15 +539,5 @@ mod tests {
         .unwrap();
         assert_eq!(fetcher.buffer.stats(), (0, 0));
         assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn peer_budget_refills_up_to_its_cap() {
-        let now = Instant::now();
-        let mut budget = Budget { columns: 0.0, updated: now };
-        budget.refill(now + Duration::from_secs(1));
-        assert_eq!(budget.columns, PEER_COLUMN_REFILL_PER_SEC);
-        budget.refill(now + Duration::from_secs(100));
-        assert_eq!(budget.columns, PEER_COLUMN_BUDGET);
     }
 }
