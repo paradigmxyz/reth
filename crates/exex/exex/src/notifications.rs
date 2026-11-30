@@ -1,12 +1,12 @@
 use crate::{BackfillJobFactory, ExExNotification, StreamBackfillJob, WalHandle};
 use alloy_consensus::BlockHeader;
-use alloy_eips::BlockNumHash;
-use futures::{Stream, StreamExt};
+use alloy_eips::{BlockHashOrNumber, BlockNumHash};
+use futures::{Future, Stream, StreamExt};
 use reth_ethereum_primitives::EthPrimitives;
-use reth_evm::ConfigureEvm;
+use reth_evm::{BlockExecutionError, ConfigureEvm};
 use reth_exex_types::ExExHead;
 use reth_node_api::NodePrimitives;
-use reth_provider::{BlockNumReader, BlockReader, Chain, StateProviderFactory};
+use reth_provider::{BlockNumReader, BlockReader, Chain, ProviderError, StateProviderFactory};
 use reth_stages_api::ExecutionStageThresholds;
 use std::{
     collections::VecDeque,
@@ -14,9 +14,13 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{ready, Context, Poll},
+    time::Duration,
 };
 use tokio::sync::mpsc::Receiver;
 use tracing::debug;
+
+/// Maximum time to wait for the reversion following an already-published provider rewind.
+const REWIND_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A stream of [`ExExNotification`]s. The stream will emit notifications for all blocks. If the
 /// stream is configured with a head via [`ExExNotifications::set_with_head`] or
@@ -334,6 +338,8 @@ where
     pending_check_backfill: bool,
     /// The backfill job to run before consuming any notifications.
     backfill_job: Option<StreamBackfillJob<E, P, Chain<E::Primitives>>>,
+    /// A missing-header error observed after the provider rewound, awaiting its notification.
+    pending_backfill_error: Option<(BlockExecutionError, Pin<Box<tokio::time::Sleep>>)>,
     /// Custom thresholds for the backfill job, if set.
     backfill_thresholds: Option<ExecutionStageThresholds>,
     /// Notifications that arrived during backfill and need to be delivered after it completes.
@@ -364,6 +370,7 @@ where
             pending_check_canonical: true,
             pending_check_backfill: true,
             backfill_job: None,
+            pending_backfill_error: None,
             backfill_thresholds: None,
             pending_notifications: VecDeque::new(),
         }
@@ -481,6 +488,21 @@ where
         }
     }
 
+    /// A changed target or an available block proves the missing-header read may be stale.
+    fn backfill_error_can_precede_rewind(
+        &self,
+        error: &BlockExecutionError,
+    ) -> Result<bool, ProviderError> {
+        let Some(ProviderError::HeaderNotFound(block @ BlockHashOrNumber::Number(_))) =
+            error.as_internal().and_then(|error| error.downcast_other::<ProviderError>())
+        else {
+            return Ok(false)
+        };
+        Ok(self.provider.block_hash(self.initial_local_head.number)? !=
+            Some(self.initial_local_head.hash) ||
+            self.provider.block(*block)?.is_some())
+    }
+
     /// Cancels stale backfill and rebuilds its target from the reversion before polling it again.
     /// Only already-delivered blocks need a revert; undelivered buffered events are replaced by
     /// canonical backfill up to the new target.
@@ -490,6 +512,7 @@ where
     ) -> Option<ExExNotification<E::Primitives>> {
         let old = notification.reverted_chain()?;
         self.backfill_job = None;
+        self.pending_backfill_error = None;
         self.pending_notifications.clear();
         self.initial_local_head = notification
             .committed_chain()
@@ -562,7 +585,7 @@ where
         }
 
         // 3. If backfill is in progress yield new notifications
-        if this.backfill_job.is_some() {
+        if this.backfill_job.is_some() || this.pending_backfill_error.is_some() {
             debug!(target: "exex::notifications", "Polling backfill job");
 
             // Drain the notification channel to prevent backpressure from stalling the
@@ -573,7 +596,16 @@ where
             // discarded (they'll be re-delivered by the backfill job), while
             // notifications beyond the backfill range are buffered for delivery after the
             // backfill completes.
-            while let Poll::Ready(Some(notification)) = this.notifications.poll_recv(cx) {
+            let mut notifications_closed = false;
+            loop {
+                let notification = match this.notifications.poll_recv(cx) {
+                    Poll::Ready(Some(notification)) => notification,
+                    Poll::Ready(None) => {
+                        notifications_closed = true;
+                        break
+                    }
+                    Poll::Pending => break,
+                };
                 if notification.reverted_chain().is_some() {
                     if let Some(reverted) = this.rebase_backfill(&notification) {
                         return Poll::Ready(Some(Ok(reverted)))
@@ -591,14 +623,41 @@ where
                 this.pending_notifications.push_back(notification);
             }
 
-            if let Some(backfill_job) = &mut this.backfill_job &&
-                let Some(chain) = ready!(backfill_job.poll_next_unpin(cx)).transpose()?
-            {
-                debug!(target: "exex::notifications", range = ?chain.range(), "Backfill job returned a chain");
-                this.initial_exex_head.block = chain.tip().num_hash();
-                return Poll::Ready(Some(Ok(ExExNotification::ChainCommitted {
-                    new: Arc::new(chain),
-                })))
+            if let Some((error, mut deadline)) = this.pending_backfill_error.take() {
+                if notifications_closed || deadline.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(Some(Err(error.into())))
+                }
+                this.pending_backfill_error = Some((error, deadline));
+                return Poll::Pending
+            }
+            if let Some(backfill_job) = &mut this.backfill_job {
+                match ready!(backfill_job.poll_next_unpin(cx)) {
+                    Some(Ok(chain)) => {
+                        debug!(target: "exex::notifications", range = ?chain.range(), "Backfill job returned a chain");
+                        this.initial_exex_head.block = chain.tip().num_hash();
+                        return Poll::Ready(Some(Ok(ExExNotification::ChainCommitted {
+                            new: Arc::new(chain),
+                        })))
+                    }
+                    Some(Err(error)) => {
+                        // Canonical state is published before the event is delivered. A missing
+                        // header after the target was reorged out can precede its reversion.
+                        if !notifications_closed &&
+                            this.backfill_error_can_precede_rewind(&error)?
+                        {
+                            debug!(target: "exex::notifications", %error, "Waiting for published rewind notification");
+                            this.backfill_job = None;
+                            this.pending_backfill_error = Some((
+                                error,
+                                Box::pin(tokio::time::sleep(REWIND_NOTIFICATION_TIMEOUT)),
+                            ));
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending
+                        }
+                        return Poll::Ready(Some(Err(error.into())))
+                    }
+                    None => {}
+                }
             }
 
             // Backfill job is done, remove it
@@ -645,6 +704,7 @@ mod tests {
     use crate::Wal;
     use alloy_consensus::Header;
     use alloy_eips::BlockNumHash;
+    use alloy_primitives::Bytes;
     use eyre::OptionExt;
     use futures::StreamExt;
     use reth_chain_state::CanonicalInMemoryStateWriter;
@@ -657,7 +717,7 @@ mod tests {
         providers::BlockchainProvider,
         test_utils::{
             create_test_provider_factory, create_test_provider_factory_with_in_memory_state_writer,
-            MockNodeTypesWithDB,
+            MockEthProvider, MockNodeTypesWithDB,
         },
         BlockWriter, Chain, DBProvider, DatabaseProviderFactory,
     };
@@ -1413,7 +1473,9 @@ mod tests {
     #[tokio::test]
     async fn rewind_rebases_backfill_and_keeps_replacement_commits_below_the_old_target(
     ) -> eyre::Result<()> {
-        for partial_backfill in [false, true] {
+        for (partial_backfill, delayed_notification) in
+            [(false, false), (true, false), (false, true)]
+        {
             let temp_dir = tempfile::tempdir()?;
             let wal = Wal::new(temp_dir.path())?;
             let factory = create_test_provider_factory();
@@ -1456,6 +1518,26 @@ mod tests {
                 max_blocks: Some(2),
                 ..Default::default()
             });
+            if delayed_notification {
+                for tip in [2, 4] {
+                    let Some(ExExNotification::ChainCommitted { new }) =
+                        notifications.next().await.transpose()?
+                    else {
+                        panic!("expected retained backfill prefix")
+                    };
+                    assert_eq!(new.tip().number(), tip);
+                }
+                // The provider already ends at 5, but no rewind event has arrived yet.
+                futures::future::poll_fn(|cx| {
+                    assert!(notifications.poll_next_unpin(cx).is_pending());
+                    if notifications.pending_backfill_error.is_some() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+            }
             let retained = if partial_backfill {
                 // Queue a stale commit above the old target before the first backfill batch.
                 tx.send(ExExNotification::ChainCommitted {
@@ -1495,6 +1577,15 @@ mod tests {
                 };
                 assert_eq!(old.len(), 1);
                 assert_eq!(old.tip().num_hash(), blocks[1].num_hash());
+            } else if delayed_notification {
+                // The failed 5..=6 batch was never delivered; backfill resumes from delivered 4.
+                let Some(ExExNotification::ChainCommitted { new }) =
+                    notifications.next().await.transpose()?
+                else {
+                    panic!("expected retained final backfill block")
+                };
+                assert_eq!(new.first().number(), 5);
+                assert_eq!(new.tip().number(), 5);
             } else {
                 // Only blocks 1..=5 exist in the provider: polling the original job through 10
                 // fails.
@@ -1578,6 +1669,87 @@ mod tests {
         };
         assert_eq!(new.tip().num_hash(), b1.num_hash());
         assert_eq!(notifications.next().await.transpose()?, None);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn rewind_error_wait_is_bounded_and_preserves_missing_history_errors() -> eyre::Result<()>
+    {
+        for mode in ["timeout", "closed", "replacement head", "missing history", "recovered block"]
+        {
+            let temp_dir = tempfile::tempdir()?;
+            let wal = Wal::new(temp_dir.path())?;
+            let provider = MockEthProvider::default().with_genesis_block();
+            let genesis = provider.chain_spec.genesis_hash();
+            let target = random_block(
+                &mut generators::rng(),
+                3,
+                BlockParams { parent: Some(genesis), tx_count: Some(0), ..Default::default() },
+            )
+            .try_recover()?;
+            if matches!(mode, "missing history" | "recovered block") {
+                // The canonical tip is still above the missing header: this is not a rewind.
+                provider.add_block(target.hash(), target.sealed_block().clone().into_block());
+            }
+            if mode == "replacement head" {
+                let mut replacement = target.sealed_block().clone().into_block();
+                replacement.header.extra_data = Bytes::from_static(b"replacement");
+                let replacement = replacement.seal_slow();
+                provider.add_block(replacement.hash(), replacement.into_block());
+            }
+            let (sender, receiver) = mpsc::channel(1);
+            let mut notifications = ExExNotificationsWithoutHead::new(
+                target.num_hash(),
+                provider,
+                EthEvmConfig::mainnet(),
+                receiver,
+                wal.handle(),
+            )
+            .with_head(ExExHead { block: BlockNumHash::new(0, genesis) });
+            if mode == "recovered block" {
+                let recovered = random_block(
+                    &mut generators::rng(),
+                    1,
+                    BlockParams { parent: Some(genesis), tx_count: Some(0), ..Default::default() },
+                )
+                .try_recover()?;
+                notifications
+                    .provider
+                    .add_block(recovered.hash(), recovered.sealed_block().clone().into_block());
+                // A rewind followed by readoption may already have restored the target hash.
+                assert!(notifications.backfill_error_can_precede_rewind(
+                    &BlockExecutionError::other(ProviderError::HeaderNotFound(1.into()),)
+                )?);
+                assert!(!notifications.backfill_error_can_precede_rewind(
+                    &BlockExecutionError::other(ProviderError::UnsupportedProvider,)
+                )?);
+                continue
+            }
+            if mode != "missing history" {
+                futures::future::poll_fn(|cx| {
+                    assert!(notifications.poll_next_unpin(cx).is_pending());
+                    if notifications.pending_backfill_error.is_some() {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+            }
+            if matches!(mode, "closed" | "replacement head") {
+                drop(sender);
+            } else if mode == "timeout" {
+                tokio::time::advance(REWIND_NOTIFICATION_TIMEOUT).await;
+            }
+            let error = notifications.next().await.unwrap().unwrap_err();
+            assert!(matches!(
+                error.downcast_ref::<BlockExecutionError>()
+                    .and_then(BlockExecutionError::as_internal)
+                    .and_then(|error| error.downcast_other::<ProviderError>()),
+                Some(ProviderError::HeaderNotFound(block)) if *block == 1.into()
+            ));
+            assert!(notifications.pending_backfill_error.is_none());
+        }
         Ok(())
     }
 }
