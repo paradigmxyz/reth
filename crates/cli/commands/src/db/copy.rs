@@ -1,6 +1,9 @@
 use clap::Parser;
-use reth_db::mdbx::{self, ffi};
+use reth_db::DatabaseEnv;
 use std::path::PathBuf;
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_db::mdbx::ffi;
 
 /// Copies the MDBX database to a new location.
 ///
@@ -25,7 +28,8 @@ pub struct Command {
 
 impl Command {
     /// Execute `db copy` command
-    pub fn execute(self, db: &mdbx::DatabaseEnv) -> eyre::Result<()> {
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    pub fn execute(self, db: &DatabaseEnv) -> eyre::Result<()> {
         let mut flags: ffi::MDBX_copy_flags_t = ffi::MDBX_CP_DEFAULTS;
         if self.compact {
             flags |= ffi::MDBX_CP_COMPACT;
@@ -57,5 +61,11 @@ impl Command {
 
         println!("Done.");
         Ok(())
+    }
+
+    /// Rejects native MDBX copies when the DST backend is selected.
+    #[cfg(all(feature = "fuzz", dst))]
+    pub fn execute(self, _db: &DatabaseEnv) -> eyre::Result<()> {
+        eyre::bail!("db copy is unsupported with the DST database backend")
     }
 }

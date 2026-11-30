@@ -6,16 +6,20 @@ use reth_db_api::{
     cursor::{DbCursorRO, DbDupCursorRO},
     transaction::DbTx,
 };
-use reth_libmdbx::{
-    DatabaseFlags, Environment, EnvironmentFlags, Geometry, Mode, SyncMode, WriteFlags, RO,
-};
 use reth_provider::{DBProvider, ExecutionOutcome};
 use reth_stages_api::StageError;
 use reth_trie::bundle_state::{AccountRevert, RevertToSlot};
 use std::path::Path;
 use tracing::trace;
 
-/// Separate MDBX environment for storing `keccak256(slot) → slot` preimage mappings.
+#[cfg(all(feature = "fuzz", dst))]
+use reth_db::{Database, DatabaseEnv};
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_libmdbx::{
+    DatabaseFlags, Environment, EnvironmentFlags, Geometry, Mode, SyncMode, WriteFlags, RO,
+};
+
+/// Separate database environment for storing `keccak256(slot) → slot` preimage mappings.
 ///
 /// Used during [`super::ExecutionStage`] for pre-Cancun selfdestruct handling where
 /// the original storage slot keys must be recovered from their hashed representation.
@@ -25,11 +29,17 @@ use tracing::trace;
 ///
 /// The database is append-only and not unwound — duplicate inserts are silently skipped.
 /// After Cancun (where `SELFDESTRUCT` no longer destroys storage) the database can be pruned.
+/// With both `fuzz` and `--cfg dst`, this store uses the selected disk-backed database rather
+/// than opening a native MDBX environment.
 #[derive(Debug)]
 pub struct SlotPreimages {
+    #[cfg(not(all(feature = "fuzz", dst)))]
     env: Environment,
+    #[cfg(all(feature = "fuzz", dst))]
+    env: DatabaseEnv,
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 impl SlotPreimages {
     /// Opens (or creates) the slot-preimage MDBX environment at the given directory `path`.
     ///
@@ -108,13 +118,18 @@ impl SlotPreimages {
     }
 }
 
-/// Read-only handle for batch slot-preimage lookups within a single MDBX transaction.
+/// Read-only handle for batch slot-preimage lookups within a single database transaction.
 #[derive(Debug)]
 pub struct SlotPreimagesReader {
+    #[cfg(not(all(feature = "fuzz", dst)))]
     tx: reth_libmdbx::Transaction<RO>,
+    #[cfg(not(all(feature = "fuzz", dst)))]
     dbi: reth_libmdbx::ffi::MDBX_dbi,
+    #[cfg(all(feature = "fuzz", dst))]
+    tx: <DatabaseEnv as Database>::TX,
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 impl SlotPreimagesReader {
     /// Point-lookup of a slot preimage by its keccak256 hash.
     pub fn get(&self, hashed_slot: &B256) -> eyre::Result<Option<B256>> {
@@ -236,4 +251,77 @@ where
     E: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     StageError::Fatal(err.into())
+}
+
+#[cfg(all(feature = "fuzz", dst))]
+mod selected {
+    use super::*;
+    use reth_db::{create_db, mdbx::DatabaseArguments, TableSet};
+    use reth_db_api::{
+        table::{Table, TableInfo},
+        transaction::DbTxMut,
+    };
+
+    #[derive(Debug)]
+    struct Preimages;
+
+    impl Table for Preimages {
+        const NAME: &'static str = "SlotPreimages";
+        const DUPSORT: bool = false;
+        type Key = B256;
+        type Value = B256;
+    }
+
+    impl TableInfo for Preimages {
+        fn name(&self) -> &'static str {
+            Self::NAME
+        }
+
+        fn is_dupsort(&self) -> bool {
+            Self::DUPSORT
+        }
+    }
+
+    impl TableSet for Preimages {
+        fn tables() -> Box<dyn Iterator<Item = Box<dyn TableInfo>>> {
+            Box::new(std::iter::once(Box::new(Self) as Box<dyn TableInfo>))
+        }
+    }
+
+    impl SlotPreimages {
+        /// Opens or creates a selected-backend slot-preimage store at `path`.
+        pub fn open(path: &Path) -> eyre::Result<Self> {
+            let mut env = create_db(path, DatabaseArguments::default()).wrap_err_with(|| {
+                format!("failed to open slot-preimage store at {}", path.display())
+            })?;
+            env.create_and_track_tables_for::<Preimages>()?;
+            trace!(target: "stages::slot_preimages", ?path, "Opened slot-preimage store");
+            Ok(Self { env })
+        }
+
+        /// Durably inserts preimages, preserving the first value for every existing key.
+        pub fn insert_preimages(&self, entries: &[(B256, B256)]) -> eyre::Result<()> {
+            let tx = self.env.tx_mut()?;
+            for (hashed_slot, plain_slot) in entries {
+                if tx.get::<Preimages>(*hashed_slot)?.is_none() {
+                    tx.put::<Preimages>(*hashed_slot, *plain_slot)?;
+                }
+            }
+            tx.commit_durable()?;
+            trace!(target: "stages::slot_preimages", count = entries.len(), "Inserted slot preimages");
+            Ok(())
+        }
+
+        /// Pins a read-only snapshot for batch slot-preimage lookups.
+        pub fn reader(&self) -> eyre::Result<SlotPreimagesReader> {
+            Ok(SlotPreimagesReader { tx: self.env.tx()? })
+        }
+    }
+
+    impl SlotPreimagesReader {
+        /// Looks up a slot preimage in this reader's pinned snapshot.
+        pub fn get(&self, hashed_slot: &B256) -> eyre::Result<Option<B256>> {
+            Ok(self.tx.get::<Preimages>(*hashed_slot)?)
+        }
+    }
 }

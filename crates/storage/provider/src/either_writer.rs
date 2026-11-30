@@ -1148,6 +1148,7 @@ mod rocksdb_tests {
         RocksDBProviderFactory,
     };
     use alloy_primitives::{Address, B256};
+    use reth_db::{Database, DatabaseEnv};
     use reth_db_api::{
         models::{storage_sharded_key::StorageShardedKey, IntegerList, ShardedKey},
         tables,
@@ -1395,13 +1396,13 @@ mod rocksdb_tests {
 
     // Type aliases for cursor types (needed for EitherWriter/EitherReader type inference)
     type AccountsHistoryWriteCursor =
-        reth_db::mdbx::cursor::Cursor<reth_db::mdbx::RW, tables::AccountsHistory>;
+        CursorMutTy<<DatabaseEnv as Database>::TXMut, tables::AccountsHistory>;
     type StoragesHistoryWriteCursor =
-        reth_db::mdbx::cursor::Cursor<reth_db::mdbx::RW, tables::StoragesHistory>;
+        CursorMutTy<<DatabaseEnv as Database>::TXMut, tables::StoragesHistory>;
     type AccountsHistoryReadCursor =
-        reth_db::mdbx::cursor::Cursor<reth_db::mdbx::RO, tables::AccountsHistory>;
+        CursorTy<<DatabaseEnv as Database>::TX, tables::AccountsHistory>;
     type StoragesHistoryReadCursor =
-        reth_db::mdbx::cursor::Cursor<reth_db::mdbx::RO, tables::StoragesHistory>;
+        CursorTy<<DatabaseEnv as Database>::TX, tables::StoragesHistory>;
 
     /// Runs the same account history queries against both MDBX and `RocksDB` backends,
     /// asserting they produce identical results.

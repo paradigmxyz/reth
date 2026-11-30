@@ -96,7 +96,7 @@ struct ListTableViewer<'a, N: NodeTypes> {
 impl<N: NodeTypes> ListTableViewer<'_, N> {
     /// Lists the viewed table, using `json` to dump a filtered list of rows as pretty JSON along
     /// with the number of rows found, and `page` to fetch the rows of a TUI page as strings.
-    fn list(
+    fn list<T: Table>(
         &self,
         json: &dyn Fn(&ListFilter) -> eyre::Result<(String, usize)>,
         page: &dyn Fn(&ListFilter) -> Vec<(String, String)>,
@@ -105,9 +105,7 @@ impl<N: NodeTypes> ListTableViewer<'_, N> {
             // We may be using the tui for a long time
             tx.disable_long_read_transaction_safety();
 
-            let table_db = tx.inner().open_db(Some(self.args.table.name())).wrap_err("Could not open db.")?;
-                    let stats = tx.inner().db_stat(table_db.dbi()).wrap_err(format!("Could not find table: {}", self.args.table.name()))?;
-            let total_entries = stats.entries();
+            let total_entries = tx.entries::<T>()?;
             let final_entry_idx = total_entries.saturating_sub(1);
             if self.args.skip > final_entry_idx {
                 error!(
@@ -149,7 +147,7 @@ impl<N: NodeTypes> TableViewer<()> for ListTableViewer<'_, N> {
     type Error = eyre::Report;
 
     fn view<T: Table>(&self) -> Result<(), Self::Error> {
-        self.list(
+        self.list::<T>(
             &|filter| {
                 let (list, count) = self.tool.list::<T>(filter)?;
 

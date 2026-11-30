@@ -1,13 +1,19 @@
 //! `reth db migrate-v2` command for migrating v1 storage layout to v2.
 
 use crate::common::CliNodeTypes;
-use alloy_primitives::{Address, BlockNumber};
 use clap::Parser;
+use reth_db::DatabaseEnv;
+use reth_node_builder::NodeTypesWithDBAdapter;
+use reth_provider::ProviderFactory;
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use alloy_primitives::{Address, BlockNumber};
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_db::{
     mdbx::{self, ffi},
     models::StorageBeforeTx,
-    DatabaseEnv,
 };
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_db_api::{
     cursor::DbCursorRO,
     database::Database,
@@ -15,23 +21,28 @@ use reth_db_api::{
     tables,
     transaction::{DbTx, DbTxMut},
 };
-use reth_node_builder::NodeTypesWithDBAdapter;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_provider::{
     providers::ProviderNodeTypes, BlockNumReader, DBProvider, DatabaseProviderFactory,
-    MetadataProvider, MetadataWriter, ProviderFactory, PruneCheckpointReader,
-    RocksDBProviderFactory, StageCheckpointWriter, StaticFileProviderFactory, StaticFileWriter,
-    StorageSettings,
+    MetadataProvider, MetadataWriter, PruneCheckpointReader, RocksDBProviderFactory,
+    StageCheckpointWriter, StaticFileProviderFactory, StaticFileWriter, StorageSettings,
 };
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_prune_types::PruneSegment;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_stages_types::{StageCheckpoint, StageId};
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_static_file_types::StaticFileSegment;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_storage_api::StageCheckpointReader;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use tracing::info;
 
 /// `reth db migrate-v2` command
 #[derive(Debug, Parser)]
 pub struct Command;
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 impl Command {
     /// Execute the full v1 → v2 migration:
     ///
@@ -494,7 +505,23 @@ impl Command {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(feature = "fuzz", dst))]
+impl Command {
+    /// Rejects the native MDBX layout migration before modifying any data.
+    pub async fn execute<N: CliNodeTypes>(
+        self,
+        _provider_factory: ProviderFactory<NodeTypesWithDBAdapter<N, DatabaseEnv>>,
+    ) -> eyre::Result<()>
+    where
+        N::Primitives: reth_primitives_traits::NodePrimitives<
+            Receipt: reth_db_api::table::Value + reth_codecs::Compact,
+        >,
+    {
+        eyre::bail!("db migrate-v2 is unsupported with the DST database backend")
+    }
+}
+
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use alloy_primitives::{B256, U256};

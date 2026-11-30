@@ -459,6 +459,7 @@ impl DatabaseEnv {
         kind: DatabaseEnvKind,
         args: DatabaseArguments,
     ) -> Result<Self, DatabaseError> {
+        ensure_native_format(path)?;
         let _lock_file = if kind.is_rw() {
             StorageLock::try_acquire(path)
                 .map_err(|err| DatabaseError::Other(err.to_string()))?
@@ -1829,7 +1830,8 @@ mod tests {
     /// A reader slot left behind by a `SIGKILL`ed process must not block
     /// [`ReaderTxnTracker::wait_for_pre_commit_readers`] forever.
     #[cfg(unix)]
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn wait_for_pre_commit_readers_clears_dead_process_reader() {
         const CHILD_DB_PATH_ENV: &str = "RETH_TEST_STALE_READER_DB_PATH";
 
@@ -1884,22 +1886,30 @@ mod tests {
             "dead reader slot must still be counted before the wait"
         );
 
-        let env = Arc::new(env);
-        let (done_tx, done_rx) = mpsc::channel();
-        let waiter = Arc::clone(&env);
-        std::thread::spawn(move || {
-            waiter.wait_for_pre_commit_readers().unwrap();
-            let _ = done_tx.send(());
-        });
-        done_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("wait_for_pre_commit_readers hung on a dead process's reader slot");
-        // This process's own idle slot may remain, but no slot may predate the last commit.
-        let last_txnid = env.last_txnid().unwrap();
-        assert!(
-            env.oldest_reader_txnid().is_none_or(|oldest| oldest >= last_txnid),
-            "dead reader slot must be cleared"
-        );
+        {
+            #[cfg(all(feature = "fuzz", dst))]
+            use reth_concurrency::sync::{mpsc, thread};
+            #[cfg(not(all(feature = "fuzz", dst)))]
+            use std::{sync::mpsc, thread};
+
+            let env = Arc::new(env);
+            let (done_tx, done_rx) = mpsc::channel();
+            let waiter = Arc::clone(&env);
+            let handle = thread::spawn(move || {
+                waiter.wait_for_pre_commit_readers().unwrap();
+                let _ = done_tx.send(());
+            });
+            done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("wait_for_pre_commit_readers hung on a dead process's reader slot");
+            handle.join().unwrap();
+            // This process's own idle slot may remain, but no slot may predate the last commit.
+            let last_txnid = env.last_txnid().unwrap();
+            assert!(
+                env.oldest_reader_txnid().is_none_or(|oldest| oldest >= last_txnid),
+                "dead reader slot must be cleared"
+            );
+        }
     }
 
     #[test]
@@ -1928,4 +1938,16 @@ mod tests {
         tx.commit_durable().expect(ERROR_COMMIT);
         assert_eq!(info().last_steady_txnid(), Some(info().last_txnid() as u64));
     }
+}
+
+/// Refuses simulation state before opening or creating native database files.
+pub(crate) fn ensure_native_format(path: &Path) -> Result<(), DatabaseError> {
+    for marker in [".reth-dst-db.lock", "reth-dst-db.snapshot"] {
+        if path.join(marker).try_exists().map_err(|cause| DatabaseError::Custom(Arc::new(cause)))? {
+            return Err(DatabaseError::Other(
+                "refusing to open DST database files with the native MDBX backend".into(),
+            ))
+        }
+    }
+    Ok(())
 }

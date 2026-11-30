@@ -1,7 +1,9 @@
 //! MDBX implementation for reth's database abstraction layer.
 //!
 //! This crate is an implementation of `reth-db-api` for MDBX, as well as a few other common
-//! database types.
+//! database types. With both `fuzz` and `--cfg dst`, the root environment and open helpers
+//! select the disk-backed simulation backend in `dst`. `fuzz` alone retains native MDBX;
+//! [`mdbx`] remains available explicitly for differential comparison.
 //!
 //! # Overview
 //!
@@ -15,6 +17,8 @@
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+#[cfg(all(feature = "mdbx", feature = "fuzz"))]
+pub mod dst;
 mod implementation;
 pub mod lockfile;
 #[cfg(feature = "mdbx")]
@@ -31,11 +35,18 @@ pub use reth_storage_errors::db::{DatabaseError, DatabaseWriteOperation};
 #[cfg(feature = "mdbx")]
 pub use utils::is_database_empty;
 
+#[cfg(all(feature = "mdbx", feature = "fuzz", dst))]
+pub use dst::{create_db, init_db, open_db, open_db_read_only, DatabaseEnv};
 #[cfg(feature = "mdbx")]
-pub use mdbx::{create_db, init_db, open_db, open_db_read_only, DatabaseEnv, DatabaseEnvKind};
+pub use mdbx::DatabaseEnvKind;
+#[cfg(all(feature = "mdbx", not(all(feature = "fuzz", dst))))]
+pub use mdbx::{create_db, init_db, open_db, open_db_read_only, DatabaseEnv};
 
 pub use models::ClientVersion;
 pub use reth_db_api::*;
+
+#[cfg(all(feature = "fuzz", not(feature = "mdbx")))]
+use reth_concurrency as _;
 
 /// Collection of database test utilities
 #[cfg(any(test, feature = "test-utils"))]
@@ -260,9 +271,8 @@ pub mod test_utils {
 #[cfg(test)]
 mod tests {
     use crate::{
-        init_db,
-        mdbx::DatabaseArguments,
-        open_db, tables,
+        mdbx::{init_db, open_db, DatabaseArguments},
+        tables,
         version::{db_version_file_path, DatabaseVersionError},
     };
     use assert_matches::assert_matches;
@@ -273,7 +283,8 @@ mod tests {
     use std::time::Duration;
     use tempfile::tempdir;
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_temp_database_cleanup() {
         // Test that TempDatabase properly cleans up its directory when dropped
         let temp_path = {

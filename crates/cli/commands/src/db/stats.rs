@@ -1,16 +1,14 @@
 use crate::{common::CliNodeTypes, db::checksum::ChecksumViewer};
 use clap::Parser;
 use comfy_table::{Cell, Row, Table as ComfyTable};
-use eyre::WrapErr;
 use human_bytes::human_bytes;
 use itertools::Itertools;
 use reth_chainspec::EthereumHardforks;
 use reth_db::{
-    mdbx,
     static_file::{iter_static_files, StaticFileEntry},
     DatabaseEnv,
 };
-use reth_db_api::{database::Database, TableViewer, Tables};
+use reth_db_api::{TableViewer, Tables};
 use reth_db_common::DbTool;
 use reth_fs_util as fs;
 use reth_node_builder::{NodePrimitives, NodeTypesWithDB, NodeTypesWithDBAdapter};
@@ -21,6 +19,11 @@ use reth_provider::{
 };
 use reth_static_file_types::SegmentRangeInclusive;
 use std::time::Duration;
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use eyre::WrapErr;
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_db::{mdbx, Database};
 
 #[derive(Parser, Debug)]
 /// The arguments for the `reth db stats` command
@@ -76,6 +79,7 @@ impl Command {
         Ok(())
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     fn db_stats_table<N: NodeTypesWithDB<DB = DatabaseEnv>>(
         &self,
         tool: &DbTool<N>,
@@ -158,6 +162,14 @@ impl Command {
         })??;
 
         Ok(table)
+    }
+
+    #[cfg(all(feature = "fuzz", dst))]
+    fn db_stats_table<N: NodeTypesWithDB<DB = DatabaseEnv>>(
+        &self,
+        _tool: &DbTool<N>,
+    ) -> eyre::Result<ComfyTable> {
+        eyre::bail!("MDBX page statistics are unsupported with the DST database backend")
     }
 
     fn rocksdb_stats_table<N: NodeTypesWithDB>(&self, tool: &DbTool<N>) -> ComfyTable {

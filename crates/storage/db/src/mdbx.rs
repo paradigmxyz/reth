@@ -78,6 +78,7 @@ fn is_zfs(_path: &Path) -> std::io::Result<bool> {
 /// [`init_db`].
 pub fn create_db<P: AsRef<Path>>(path: P, args: DatabaseArguments) -> eyre::Result<DatabaseEnv> {
     let rpath = path.as_ref();
+    crate::implementation::mdbx::ensure_native_format(rpath)?;
     warn_if_zfs(rpath);
 
     if is_database_empty(rpath) {

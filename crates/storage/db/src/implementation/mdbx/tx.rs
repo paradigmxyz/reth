@@ -506,11 +506,14 @@ impl DbTxMut for Tx<RW> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{mdbx::DatabaseArguments, tables, DatabaseEnv, DatabaseEnvKind};
-    use reth_db_api::{database::Database, models::ClientVersion, transaction::DbTx};
+    use super::*;
+    use crate::{
+        mdbx::{DatabaseArguments, DatabaseEnv},
+        tables, DatabaseEnvKind,
+    };
+    use reth_db_api::{database::Database, models::ClientVersion};
     use reth_libmdbx::MaxReadTransactionDuration;
-    use reth_storage_errors::db::DatabaseError;
-    use std::{sync::atomic::Ordering, thread::sleep, time::Duration};
+    use std::thread::sleep;
     use tempfile::tempdir;
 
     #[test]

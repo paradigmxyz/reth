@@ -127,6 +127,7 @@ fuzz = [
     "reth-trie-common?/fuzz",
     "reth-db/fuzz",
     "reth-prune/fuzz",
+    "reth-db-api/fuzz",
 ]
 arbitrary = [
     "secp256k1/arbitrary",

@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 # reth
 reth-db-api.workspace = true
+reth-concurrency = { workspace = true, optional = true }
 reth-fs-util.workspace = true
 reth-storage-errors.workspace = true
 reth-nippy-jar.workspace = true
@@ -67,7 +68,7 @@ proptest.workspace = true
 assert_matches.workspace = true
 
 [features]
-fuzz = ["reth-libmdbx?/fuzz"]
+fuzz = ["reth-libmdbx?/fuzz", "dep:reth-concurrency", "reth-concurrency/fuzz", "reth-db-api/fuzz"]
 default = ["mdbx"]
 mdbx = [
     "dep:reth-libmdbx",
@@ -80,6 +81,7 @@ mdbx = [
     "dep:rustc-hash",
 ]
 test-utils = [
+    "reth-concurrency?/test-utils",
     "dep:tempfile",
     "mdbx",
     "arbitrary",
@@ -97,3 +99,7 @@ arbitrary = [
     "reth-prune-types/arbitrary",
 ]
 disable-lock = []
+
+[[example]]
+name = "differential"
+required-features = ["fuzz", "mdbx"]

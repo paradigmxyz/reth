@@ -65,8 +65,8 @@ fn page_range(address: usize, len: usize, page_size: usize) -> Option<(usize, us
 mod tests {
     use super::*;
     use crate::{
-        mdbx::DatabaseArguments, tables, test_utils::create_test_rw_db, DatabaseEnv,
-        DatabaseEnvKind,
+        mdbx::{DatabaseArguments, DatabaseEnv},
+        tables, DatabaseEnvKind,
     };
     use alloy_primitives::{Address, B256, U256};
     use reth_db_api::{
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn transaction_and_cursor_prefetch_persist_until_changed() {
-        let db = create_test_rw_db();
+        let (_dir, db) = create_test_db();
         let tx = db.tx_mut().unwrap();
         let key = B256::repeat_byte(1);
         let code = Bytecode::new_raw(vec![0x5b; 6 * page_size::get()].into());
@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn prefetch_covers_cursor_reads_and_walks() {
-        let db = create_test_rw_db();
+        let (_dir, db) = create_test_db();
         let tx = db.tx_mut().unwrap();
         let code = Bytecode::new_raw(vec![0x5b; 6 * page_size::get()].into());
         let keys = [B256::repeat_byte(1), B256::repeat_byte(2), B256::repeat_byte(3)];
@@ -375,7 +375,7 @@ mod tests {
 
     #[test]
     fn prefetch_covers_duplicate_cursor_reads() {
-        let db = create_test_rw_db();
+        let (_dir, db) = create_test_db();
         let tx = db.tx_mut().unwrap();
         let address = Address::repeat_byte(1);
         let next_address = Address::repeat_byte(2);
@@ -429,5 +429,11 @@ mod tests {
             );
             assert_eq!(cursor.next_dup_val().unwrap(), Some(entries[1]));
         });
+    }
+
+    fn create_test_db() -> (tempfile::TempDir, DatabaseEnv) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::mdbx::init_db(dir.path(), DatabaseArguments::test()).unwrap();
+        (dir, db)
     }
 }

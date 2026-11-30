@@ -4293,7 +4293,6 @@ mod tests {
     use crate::{
         test_utils::{
             blocks::BlockchainTestData, create_test_provider_factory,
-            create_test_provider_factory_with_chain_spec_and_db_args,
             create_test_provider_factory_with_in_memory_state_writer,
         },
         BlockWriter,
@@ -4307,7 +4306,6 @@ mod tests {
     use evm2::evm::AccountInfo;
     use reth_chain_state::{test_utils::TestBlockBuilder, ExecutedBlock};
     use reth_chainspec::MAINNET;
-    use reth_db::mdbx::{DatabaseArguments, SyncMode};
     use reth_db_api::models::{SnapAttempt, StorageSettings};
     use reth_ethereum_primitives::Receipt;
     use reth_execution_types::{AccountRevertInit, BlockExecutionOutput, BlockExecutionResult};
@@ -4319,6 +4317,11 @@ mod tests {
         StoredNibbles, StoredNibblesSubKey,
     };
     use std::{sync::mpsc, time::Duration};
+
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    use crate::test_utils::create_test_provider_factory_with_chain_spec_and_db_args;
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    use reth_db::mdbx::{DatabaseArguments, SyncMode};
 
     /// Seeds block zero through the writer core because [`SaveBlocksInput`] only describes
     /// advancing an existing persistence frontier.
@@ -4521,6 +4524,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(all(feature = "fuzz", dst)))]
     fn unwind_commit_syncs_non_durable_db() {
         let factory = create_test_provider_factory_with_chain_spec_and_db_args(
             MAINNET.clone(),

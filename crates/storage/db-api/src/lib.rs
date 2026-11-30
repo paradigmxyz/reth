@@ -61,6 +61,9 @@
 
 extern crate alloc;
 
+#[cfg(all(feature = "fuzz", not(dst)))]
+use reth_concurrency as _;
+
 /// Common types used throughout the abstraction.
 pub mod common;
 
