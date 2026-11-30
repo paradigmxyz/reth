@@ -715,7 +715,7 @@ mod tests {
         // The reply to the expired fetch's request is ignored.
         stale.send(Ok(reply(hash, &cells, DATA_COLUMNS))).unwrap();
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
-        assert_eq!(fetcher.pending[&hash].tx.columns(), BlobCellMask::default());
+        assert!(matches!(fetcher.pending[&hash].state, State::Requested(_)));
         current.send(Ok(reply(hash, &cells, DATA_COLUMNS))).unwrap();
         assert_eq!(next_transactions(&mut fetcher, &peers).await.len(), 1);
     }
