@@ -14,10 +14,7 @@ use alloy_primitives::{
 };
 use futures::{stream::FuturesUnordered, Future, StreamExt};
 use reth_eth_wire::{encode_cell_mask, Cells, GetCells, NetworkPrimitives};
-use reth_metrics::{
-    metrics::{Counter, Gauge},
-    Metrics,
-};
+use reth_metrics::{metrics::Counter, Metrics};
 use reth_network_api::PeerRequest;
 use reth_network_peers::PeerId;
 use reth_transaction_pool::PoolTransaction;
@@ -162,7 +159,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
 
         let mut queued = self.queue_verifications();
         queued |= self.send_requests(peers);
-        self.update_gauges();
         // New futures need a first poll to register their wakers.
         if queued {
             cx.waker().wake_by_ref();
@@ -180,7 +176,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             .position(|(id, _)| *id == peer)
             .map(|index| pending.providers.remove(index));
         let Some(response) = response else {
-            self.metrics.failed_requests.increment(1);
             pending.target = None;
             return
         };
@@ -260,7 +255,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 if metadata.request_tx.try_send(request).is_err() {
                     continue
                 }
-                self.metrics.requests.increment(1);
                 pending.inflight = true;
                 queued = true;
                 self.requests.push(Box::pin(async move {
@@ -275,14 +269,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             }
         }
         queued
-    }
-
-    fn update_gauges(&self) {
-        let (buffered, bytes) = self.buffer.stats();
-        self.metrics.buffered.set(buffered as f64);
-        self.metrics.buffered_bytes.set(bytes as f64);
-        self.metrics.pending.set(self.pending.len() as f64);
-        self.metrics.inflight_requests.set(self.requests.len() as f64);
     }
 }
 
@@ -346,18 +332,6 @@ impl Pending {
 #[derive(Metrics)]
 #[metrics(scope = "network.blob_fetcher")]
 struct BlobFetcherMetrics {
-    /// Transactions waiting for their cells.
-    pending: Gauge,
-    /// Transactions buffered while their body or cells are missing.
-    buffered: Gauge,
-    /// Bytes of buffered bodies and cells.
-    buffered_bytes: Gauge,
-    /// `GetCells` requests in flight.
-    inflight_requests: Gauge,
-    /// `GetCells` requests sent.
-    requests: Counter,
-    /// `GetCells` requests that timed out or whose peer disconnected.
-    failed_requests: Counter,
     /// Transactions whose cells passed the check.
     verified: Counter,
     /// Transactions whose cells failed the check.

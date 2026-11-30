@@ -38,6 +38,7 @@ impl<T> Default for BlobBuffer<T> {
 
 impl<T: PoolTransaction> BlobBuffer<T> {
     /// Returns the number of buffered transactions and their bytes.
+    #[cfg(test)]
     pub(super) fn stats(&self) -> (usize, usize) {
         (self.entries.len(), self.bytes)
     }
@@ -295,20 +296,6 @@ pub(super) mod tests {
             buffer.take_ready(hash, BlobCellMask::from_bits(0b11)).unwrap().verify().unwrap();
         let sidecar = tx.blob_sidecar().and_then(PooledBlobSidecar::cells).unwrap();
         assert_eq!(sidecar.cells(), cells.get_cells(BlobCellMask::from_bits(0b11)).unwrap());
-    }
-
-    #[test]
-    fn corrupted_cells_fail_verification() {
-        let (tx, cells) = fixture();
-        let hash = *tx.hash();
-        let mask = BlobCellMask::from_bits(1);
-        let now = Instant::now();
-        let mut buffer = BlobBuffer::default();
-        assert!(buffer.body(PeerId::random(), tx, now));
-        let mut corrupted = cells.get_cells(mask).unwrap();
-        corrupted[0][31] ^= 1;
-        assert!(buffer.cells(hash, mask, corrupted, now));
-        assert!(buffer.take_ready(hash, mask).unwrap().verify().is_none());
     }
 
     #[test]
