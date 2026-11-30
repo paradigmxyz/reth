@@ -691,6 +691,8 @@ fn on_bodies_request(
 The transactions task listens for, requests, and propagates transactions both from the node's peers, and those that are added locally (e.g., submitted via RPC). Note that this task focuses solely on the network communication involved with Ethereum transactions, we will talk more about the structure of the transaction pool itself
 in the [transaction-pool](https://reth.rs/docs/reth_transaction_pool/index.html) chapter.
 
+The transaction manager can send up to two full-body messages per batch to each peer selected for full propagation. Each message targets 128 KiB. The first can carry one larger transaction on its own. The manager announces any remaining overflow and eligible blob transactions by hash.
+
 Again, like the network management and ETH requests tasks, the transactions task is implemented as an endless future that runs as a background task on a standalone `tokio::task`. It's represented by the `TransactionsManager` struct:
 
 [File: crates/net/network/src/transactions.rs](https://github.com/paradigmxyz/reth/blob/1563506aea09049a85e5cc72c2894f3f7a371581/crates/net/network/src/transactions.rs)

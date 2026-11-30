@@ -930,7 +930,7 @@ where
         }
 
         // send full transactions, if any
-        if let Some(new_full_transactions) = full {
+        for new_full_transactions in full {
             for hash in new_full_transactions.iter_hashes() {
                 propagated.record(*hash, PropagateKind::Full(peer_id));
                 // mark transaction as seen by peer
@@ -1109,7 +1109,7 @@ where
             }
 
             // send full transactions, if any
-            if let Some(new_full_transactions) = full {
+            for new_full_transactions in full {
                 for hash in new_full_transactions.iter_hashes() {
                     propagated.record(*hash, PropagateKind::Full(*peer_id));
                 }
@@ -1987,7 +1987,9 @@ impl PropagateTransactionsBuilder {
     /// Consumes the type and returns the built messages that should be sent to the peer.
     fn build(self) -> PropagateTransactions {
         match self {
-            Self::Pooled(pooled) => PropagateTransactions { pooled: pooled.build(), full: None },
+            Self::Pooled(pooled) => {
+                PropagateTransactions { pooled: pooled.build(), full: SmallVec::new() }
+            }
             Self::Full(full) => full.build(),
         }
     }
@@ -2008,7 +2010,7 @@ struct PropagateTransactions {
     /// The pooled transaction hashes to send.
     pooled: SmallVec<[NewPooledTransactionHashes; 1]>,
     /// The transactions to send in full.
-    full: Option<BroadcastPoolTransactions>,
+    full: SmallVec<[BroadcastPoolTransactions; 2]>,
 }
 
 /// Helper type for constructing the full transaction message that enforces the
@@ -2017,9 +2019,11 @@ struct PropagateTransactions {
 /// broadcasted in full.
 #[derive(Debug, Clone)]
 struct FullTransactionsBuilder {
-    /// The soft limit to enforce for a single broadcast message of full transactions.
+    /// Encoded size of the message currently being filled.
     total_size: usize,
-    /// All transactions to be broadcasted.
+    /// The first completed message, once the second one starts.
+    first: Option<BroadcastPoolTransactions>,
+    /// Transactions in the message currently being filled.
     transactions: Vec<LazyEncodedTransaction>,
     /// Transactions that didn't fit into the broadcast message
     pooled: PooledTransactionsHashesBuilder,
@@ -2028,11 +2032,7 @@ struct FullTransactionsBuilder {
 impl FullTransactionsBuilder {
     /// Create a builder for the negotiated version of the peer's session
     fn new(version: EthVersion) -> Self {
-        Self {
-            total_size: 0,
-            pooled: PooledTransactionsHashesBuilder::new(version),
-            transactions: vec![],
-        }
+        Self::with_capacity(version, 0)
     }
 
     /// Create a builder with capacity for the expected number of full transactions.
@@ -2042,6 +2042,7 @@ impl FullTransactionsBuilder {
     fn with_capacity(version: EthVersion, capacity: usize) -> Self {
         Self {
             total_size: 0,
+            first: None,
             pooled: PooledTransactionsHashesBuilder::new(version),
             transactions: Vec::with_capacity(capacity),
         }
@@ -2055,8 +2056,11 @@ impl FullTransactionsBuilder {
     /// Returns the messages that should be propagated to the peer.
     fn build(self) -> PropagateTransactions {
         let pooled = self.pooled.build();
-        let full =
-            (!self.transactions.is_empty()).then_some(BroadcastPoolTransactions(self.transactions));
+        let mut full = SmallVec::new();
+        full.extend(self.first);
+        if !self.transactions.is_empty() {
+            full.push(BroadcastPoolTransactions(self.transactions));
+        }
         PropagateTransactions { pooled, full }
     }
 
@@ -2073,8 +2077,8 @@ impl FullTransactionsBuilder {
     /// message. The same pattern is followed in filling a [`GetPooledTransactions`] request in
     /// [`TransactionFetcher::dispatch`].
     ///
-    /// If the transaction is unsuitable for broadcast or would exceed the softlimit, it is appended
-    /// to list of pooled transactions, (e.g. 4844 transactions).
+    /// A second message can carry up to one additional soft limit of eligible transactions.
+    /// Further overflow and transactions unsuitable for full broadcast are announced by hash.
     /// See also [`SignedTransaction::is_broadcastable_in_full`].
     fn push(&mut self, transaction: &PropagateTransaction) {
         // Do not send full 4844 transaction hashes to peers.
@@ -2090,16 +2094,23 @@ impl FullTransactionsBuilder {
             return
         }
 
-        let new_size = self.total_size + transaction.propagation_size();
-        if new_size > DEFAULT_SOFT_LIMIT_BYTE_SIZE_TRANSACTIONS_BROADCAST_MESSAGE &&
-            self.total_size > 0
+        let size = transaction.propagation_size();
+        if !self.transactions.is_empty() &&
+            size > DEFAULT_SOFT_LIMIT_BYTE_SIZE_TRANSACTIONS_BROADCAST_MESSAGE
+                .saturating_sub(self.total_size)
         {
-            // transaction does not fit into the message
-            self.pooled.push(transaction);
-            return
+            // Only the first message can exceed the soft limit for a single large transaction.
+            if self.first.is_some() ||
+                size > DEFAULT_SOFT_LIMIT_BYTE_SIZE_TRANSACTIONS_BROADCAST_MESSAGE
+            {
+                self.pooled.push(transaction);
+                return
+            }
+            self.first = Some(BroadcastPoolTransactions(std::mem::take(&mut self.transactions)));
+            self.total_size = 0;
         }
 
-        self.total_size = new_size;
+        self.total_size += size;
         self.transactions.push(transaction.shared());
     }
 }
@@ -3501,7 +3512,7 @@ mod tests {
         assert!(!builder.is_empty());
 
         let txs = builder.build();
-        assert!(txs.full.is_none());
+        assert!(txs.full.is_empty());
         let [txs] = &txs.pooled[..] else { panic!("expected one announcement") };
         assert_eq!(txs.len(), 1);
     }
@@ -3544,7 +3555,7 @@ mod tests {
 
         let txs = builder.clone().build();
         assert!(txs.pooled.is_empty());
-        let txs = txs.full.unwrap();
+        let [txs] = &txs.full[..] else { panic!("expected one full message") };
         assert_eq!(txs.len(), 1);
 
         builder.push(&tx);
@@ -3552,8 +3563,30 @@ mod tests {
         let txs = builder.clone().build();
         let [pooled] = &txs.pooled[..] else { panic!("expected one announcement") };
         assert_eq!(pooled.len(), 1);
-        let txs = txs.full.unwrap();
+        let [txs] = &txs.full[..] else { panic!("expected one full message") };
         assert_eq!(txs.len(), 1);
+    }
+
+    #[test]
+    fn full_gossip_splits_at_the_soft_limit() {
+        let mut generator = TransactionGenerator::new(rand::rng());
+        let mut builder = FullTransactionsBuilder::new(EthVersion::Eth68);
+        let limit = DEFAULT_SOFT_LIMIT_BYTE_SIZE_TRANSACTIONS_BROADCAST_MESSAGE;
+        // Fill both messages exactly, then overflow the second by one byte.
+        let hashes = [limit - 1, 1, 1, limit - 1, 1].map(|size| {
+            let mut tx = generator.gen_eip1559_pooled();
+            tx.encoded_length = size;
+            let hash = *tx.hash();
+            builder.push(&PropagateTransaction::pool_tx(valid_eth_pool_transaction(tx)));
+            hash
+        });
+
+        let PropagateTransactions { pooled, full } = builder.build();
+        let [first, second] = &full[..] else { panic!("expected two full messages") };
+        assert_eq!(first.iter_hashes().copied().collect::<Vec<_>>(), hashes[..2]);
+        assert_eq!(second.iter_hashes().copied().collect::<Vec<_>>(), hashes[2..4]);
+        let [announcement] = &pooled[..] else { panic!("expected an overflow announcement") };
+        assert_eq!(announcement.iter_hashes().copied().collect::<Vec<_>>(), hashes[4..]);
     }
 
     #[test]
@@ -3568,7 +3601,7 @@ mod tests {
         assert!(!builder.is_empty());
 
         let txs = builder.clone().build();
-        assert!(txs.full.is_none());
+        assert!(txs.full.is_empty());
         let [txs] = &txs.pooled[..] else { panic!("expected one announcement") };
         assert_eq!(txs.len(), 1);
 
@@ -3579,7 +3612,7 @@ mod tests {
         let txs = builder.clone().build();
         let [pooled] = &txs.pooled[..] else { panic!("expected one announcement") };
         assert_eq!(pooled.len(), 1);
-        let txs = txs.full.unwrap();
+        let [txs] = &txs.full[..] else { panic!("expected one full message") };
         assert_eq!(txs.len(), 1);
     }
 
