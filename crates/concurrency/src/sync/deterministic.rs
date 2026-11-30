@@ -1,4 +1,4 @@
-//! Private virtual-time driver around Shuttle's fixed scheduler.
+//! Private virtual-time driver around Shuttle's fixed or seeded random scheduler.
 
 #![allow(
     clippy::disallowed_types,
@@ -8,13 +8,15 @@
 
 use crate::sync::time::Instant;
 use shuttle::{
-    scheduler::{RoundRobinScheduler, Schedule, Scheduler, Task, TaskId},
+    scheduler::{RandomScheduler, RoundRobinScheduler, Schedule, Scheduler, Task, TaskId},
     sync::{self, Condvar},
     thread, Config, FailurePersistence, MaxSteps, Runner,
 };
 use std::{
     cell::RefCell,
     collections::HashMap,
+    env,
+    hash::{BuildHasher, RandomState},
     rc::Rc,
     sync::{Arc, Mutex},
     thread_local,
@@ -22,6 +24,12 @@ use std::{
 
 // Provider and EVM workloads need more than Shuttle's 60 KiB default coroutine stack.
 const DEFAULT_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+// Explored workloads run this many random schedules instead of one round-robin execution.
+const ITERATIONS_VAR: &str = "RETH_DST_ITERATIONS";
+
+// Seeds the random schedules, so a failing exploration replays with the same value.
+const SEED_VAR: &str = "RETH_DST_SEED";
 
 // Native TLS is shared by Shuttle's logical tasks but isolated between host threads. ResetClock
 // drops the execution's timers and pool waiters after the runner finishes, including on unwind.
@@ -125,13 +133,15 @@ struct DriverState {
     ready: Vec<Waiter>,
 }
 
-struct ClockScheduler {
-    scheduler: RoundRobinScheduler,
+struct ClockScheduler<S> {
+    scheduler: S,
     clock: Rc<RefCell<Clock>>,
 }
 
-impl Scheduler for ClockScheduler {
+impl<S: Scheduler> Scheduler for ClockScheduler<S> {
     fn new_execution(&mut self) -> Option<Schedule> {
+        // Simulated primitives from a previous execution are invalid in the next one.
+        *self.clock.borrow_mut() = Clock::default();
         self.scheduler.new_execution()
     }
 
@@ -183,30 +193,56 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
+    let work = Mutex::new(Some(work));
+    execute(RoundRobinScheduler::new(1), move || {
+        let work = work.lock().expect("work holder is not poisoned").take();
+        work.expect("one execution")()
+    })
+}
+
+pub(crate) fn explore<F, T>(work: F) -> T
+where
+    F: Fn() -> T + Send + Sync + 'static,
+    T: Send + 'static,
+{
+    let Some(iterations) = env::var(ITERATIONS_VAR).ok() else {
+        return execute(RoundRobinScheduler::new(1), work)
+    };
+    let iterations = iterations.parse().expect("RETH_DST_ITERATIONS is a positive integer");
+    let seed = env::var(SEED_VAR).map_or_else(
+        |_| RandomState::new().hash_one(()),
+        |seed| seed.parse().expect("RETH_DST_SEED is a u64"),
+    );
+    // The test harness shows this only for failing tests, which replay with the same values.
+    eprintln!("{SEED_VAR}={seed} {ITERATIONS_VAR}={iterations}");
+    execute(RandomScheduler::new_from_seed(seed, iterations), work)
+}
+
+fn execute<S, F, T>(scheduler: S, work: F) -> T
+where
+    S: Scheduler + 'static,
+    F: Fn() -> T + Send + Sync + 'static,
+    T: Send + 'static,
+{
     let clock = Rc::new(RefCell::new(Clock::default()));
     CLOCK.with(|slot| {
         assert!(slot.borrow().is_none(), "Runtime::run cannot be nested");
         slot.replace(Some(clock.clone()));
     });
     let reset = ResetClock;
-    let work = Mutex::new(Some(work));
     let result = Arc::new(Mutex::new(None));
     let output = result.clone();
-    let scheduler = ClockScheduler { scheduler: RoundRobinScheduler::new(1), clock };
+    let scheduler = ClockScheduler { scheduler, clock };
     let mut config = Config::default();
     config.stack_size = DEFAULT_STACK_SIZE;
-    // Fixed round-robin executions can be replayed by rerunning the workload; do not clone and
-    // print Shuttle's entire retained schedule on failure. Shuttle still records every step.
+    // Round-robin executions replay by rerunning the workload and random ones by their seed; do
+    // not clone and print Shuttle's entire retained schedule on failure. Shuttle still records
+    // every step.
     config.failure_persistence = FailurePersistence::None;
     // Runtime workloads are not bounded-size Shuttle tests.
     config.max_steps = MaxSteps::None;
     Runner::new(scheduler, config).run(move || {
         let driver = thread::spawn(drive_clock);
-        let work = work
-            .lock()
-            .expect("work holder is not poisoned")
-            .take()
-            .expect("one execution");
         let value = work();
         with_clock(|clock| {
             assert!(
