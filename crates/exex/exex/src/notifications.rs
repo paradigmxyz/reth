@@ -913,13 +913,7 @@ mod tests {
         )
         .with_head(ExExHead { block: a1.num_hash() });
 
-        // The backfill of A2 comes first, and the revert is buffered meanwhile.
-        let Some(ExExNotification::ChainCommitted { new }) =
-            notifications.next().await.transpose()?
-        else {
-            panic!("expected the backfill of A2")
-        };
-        assert_eq!(new.tip().num_hash(), a2.num_hash());
+        // The unread, reverted A2 is no longer backfilled before delivering the revert.
         assert_eq!(notifications.next().await.transpose()?, Some(revert));
 
         notifications_tx.send(commit.clone()).await?;

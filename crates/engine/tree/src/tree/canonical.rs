@@ -281,13 +281,20 @@ where
         {
             return Ok(None)
         }
-        let provider = self.provider.database_provider_ro()?;
-        match crate::persistence::ensure_unwind_history(&provider, ancestor.number()) {
-            Ok(()) => {}
-            Err(ProviderError::StateAtBlockPruned(_)) => return Ok(None),
-            Err(err) => return Err(err),
+        if ancestor.number() < self.persistence_state.last_persisted_block.number ||
+            ancestor.number() < self.persistence_state.last_state_trie_persisted_block.number
+        {
+            let provider = match self.provider.database_provider_ro() {
+                Ok(provider) => provider,
+                Err(ProviderError::ConsistentView(_)) => return Ok(None),
+                Err(err) => return Err(err),
+            };
+            match crate::persistence::ensure_unwind_history(&provider, ancestor.number()) {
+                Ok(()) => {}
+                Err(ProviderError::StateAtBlockPruned(_)) => return Ok(None),
+                Err(err) => return Err(err),
+            }
         }
-        drop(provider);
         let mut old = Vec::new();
         while cursor.number > ancestor.number() {
             let block = match self.canonical_block_by_hash(cursor.hash) {

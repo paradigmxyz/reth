@@ -2201,9 +2201,12 @@ async fn test_fcu_readopting_reverted_head_clears_pending_rewind() {
     let original_head = blocks[3].recovered_block().num_hash();
     harness.tree.persistence_state.last_persisted_block = original_head;
 
-    let rewind = ForkchoiceState { head_block_hash: ancestor.hash(), ..Default::default() };
-    let result = harness.tree.on_forkchoice_updated(rewind, None).unwrap().outcome;
-    assert!(result.await.unwrap().payload_status.is_valid());
+    // Admission of persisted rewinds is tested with real storage. This fixture only checks
+    // that re-adopting a reverted head clears an already-published rewind marker.
+    harness.tree.on_canonical_chain_update(NewCanonicalChain::Revert {
+        tip: Arc::new(ancestor.clone()),
+        old: blocks[2..].to_vec(),
+    });
     assert_eq!(
         harness.tree.canonical_in_memory_state().first_block_in_pending_rewind(),
         Some(first_reverted)
