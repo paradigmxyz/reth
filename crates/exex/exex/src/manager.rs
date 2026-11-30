@@ -350,7 +350,9 @@ where
     /// Updates the current buffer capacity and notifies all `is_ready` watchers of the manager's
     /// readiness to receive notifications.
     fn update_capacity(&self) {
-        let capacity = self.max_capacity.saturating_sub(self.buffer.len());
+        let capacity = self
+            .max_capacity
+            .saturating_sub(self.buffer.len().saturating_add(self.queued_notifications.len()));
         self.current_capacity.store(capacity, Ordering::Relaxed);
         self.metrics.current_capacity.set(capacity as f64);
         self.metrics.buffer_size.set(self.buffer.len() as f64);
@@ -1799,6 +1801,76 @@ mod tests {
             panic!("expected missing WAL entry")
         };
         assert!(matches!(error.downcast_ref::<WalError>(), Some(WalError::FileNotFound(1))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_capacity_accounts_for_queued_notifications() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let wal = Wal::new(temp_dir.path())?;
+        let provider = MockEthProvider::<EthPrimitives>::default();
+        let (exex, _, mut notifications) = ExExHandle::new(
+            "exex".to_string(),
+            Default::default(),
+            provider.clone(),
+            EthEvmConfig::mainnet(),
+            wal.handle(),
+        );
+        let mut manager =
+            ExExManager::new(provider, vec![exex], 2, wal, empty_finalized_header_stream());
+        let mut handle = manager.handle();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let updates = canonical_notifications(4);
+        let expected = updates.iter().cloned().map(ExExNotification::from).collect::<Vec<_>>();
+
+        for update in updates {
+            handle.send(ExExNotificationSource::BlockchainTree, update.into())?;
+        }
+
+        // Two notifications enter the buffer and two are queued. Delivering the first shrinks the
+        // buffer below max_capacity, but capacity must remain zero while notifications are queued.
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        assert_eq!(manager.buffer.len(), 1);
+        assert_eq!(manager.queued_notifications.len(), 2);
+        assert_eq!(handle.capacity(), 0);
+        assert!(!handle.has_capacity());
+        assert!(handle.poll_ready(&mut cx).is_pending());
+
+        // Draining one notification refills the buffer from the queue and delivers the second,
+        // leaving one buffered and one queued (still at max_capacity).
+        assert_eq!(
+            notifications.try_poll_next_unpin(&mut cx)?,
+            Poll::Ready(Some(expected[0].clone()))
+        );
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        assert_eq!(manager.buffer.len(), 1);
+        assert_eq!(manager.queued_notifications.len(), 1);
+        assert_eq!(handle.capacity(), 0);
+        assert!(!handle.has_capacity());
+        assert!(handle.poll_ready(&mut cx).is_pending());
+
+        // Draining another empties the queue and leaves one slot free in the buffer.
+        assert_eq!(
+            notifications.try_poll_next_unpin(&mut cx)?,
+            Poll::Ready(Some(expected[1].clone()))
+        );
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        assert_eq!(manager.buffer.len(), 1);
+        assert!(manager.queued_notifications.is_empty());
+        assert_eq!(handle.capacity(), 1);
+        assert!(handle.has_capacity());
+        assert!(handle.poll_ready(&mut cx).is_ready());
+
+        assert_eq!(
+            notifications.try_poll_next_unpin(&mut cx)?,
+            Poll::Ready(Some(expected[2].clone()))
+        );
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        assert_eq!(handle.capacity(), 2);
+        assert_eq!(
+            notifications.try_poll_next_unpin(&mut cx)?,
+            Poll::Ready(Some(expected[3].clone()))
+        );
         Ok(())
     }
 }
