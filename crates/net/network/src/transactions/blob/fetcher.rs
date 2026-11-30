@@ -28,6 +28,9 @@ use tokio::sync::oneshot;
 /// Most transactions waiting for their cells.
 const MAX_PENDING_TRANSACTIONS: usize = 4096;
 
+/// Most pending transactions one peer can add, so it can't fill the fetcher or the buffer alone.
+const MAX_PENDING_PER_PEER: usize = 64;
+
 /// Most `GetCells` requests in flight.
 const MAX_INFLIGHT_REQUESTS: usize = 16;
 
@@ -94,11 +97,15 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     /// Records that `peer` announced the blob transaction `hash` with the cells in `mask`.
     pub(crate) fn announce(&mut self, hash: B256, peer: PeerId, mask: BlobCellMask) {
         if mask.count() == 0 ||
-            (!self.pending.contains_key(&hash) && self.pending.len() >= MAX_PENDING_TRANSACTIONS)
+            (!self.pending.contains_key(&hash) &&
+                (self.pending.len() >= MAX_PENDING_TRANSACTIONS ||
+                    self.pending.values().filter(|p| p.added_by == peer).count() >=
+                        MAX_PENDING_PER_PEER))
         {
             return
         }
-        let pending = self.pending.entry(hash).or_insert_with(|| Pending::new(Instant::now()));
+        let pending =
+            self.pending.entry(hash).or_insert_with(|| Pending::new(peer, Instant::now()));
         if let Some((_, announced)) = pending.providers.iter_mut().find(|(id, _)| *id == peer) {
             *announced = mask;
         } else if pending.providers.len() < MAX_PROVIDERS_PER_TRANSACTION {
@@ -290,6 +297,8 @@ async fn verify<T: PoolTransaction + 'static>(
 struct Pending {
     // When it was first announced.
     created: Instant,
+    // The peer whose announcement added it.
+    added_by: PeerId,
     // Peers that announced it, with the cells they announced.
     providers: Vec<(PeerId, BlobCellMask)>,
     // Columns to fetch, chosen once the providers announce enough of them.
@@ -303,9 +312,10 @@ struct Pending {
 }
 
 impl Pending {
-    const fn new(created: Instant) -> Self {
+    const fn new(added_by: PeerId, created: Instant) -> Self {
         Self {
             created,
+            added_by,
             providers: Vec::new(),
             target: None,
             received: 0,
@@ -576,5 +586,17 @@ mod tests {
             .unwrap();
         let (_, tx) = next_transaction(&mut fetcher, &peers).await;
         assert_eq!(tx.blob_cell_availability().unwrap().get().count(), CELLS_PER_EXT_BLOB / 2);
+    }
+
+    #[test]
+    fn a_peer_adds_a_bounded_number_of_transactions() {
+        let all = BlobCellMask::from_bits(u128::MAX);
+        let mut fetcher = BlobFetcher::<EthPooledTransaction>::new();
+        let (first, second) = (PeerId::random(), PeerId::random());
+        for _ in 0..=MAX_PENDING_PER_PEER {
+            fetcher.announce(B256::random(), first, all);
+        }
+        fetcher.announce(B256::random(), second, all);
+        assert_eq!(fetcher.pending.len(), MAX_PENDING_PER_PEER + 1);
     }
 }
