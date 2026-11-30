@@ -1,19 +1,164 @@
 //! Contains [Chain], a chain of blocks and their final state.
 
-use crate::{DecodedEvmBal, ExecutionOutcome};
+use crate::{BlockExecutionOutput, ChangedAccount, DecodedEvmBal, ExecutionOutcome};
 use alloc::{borrow::Cow, collections::BTreeMap, sync::Arc, vec::Vec};
 use alloy_consensus::{
     transaction::{Recovered, TxHashRef},
     BlockHeader, TxReceipt,
 };
-use alloy_eips::{eip1898::ForkBlock, BlockNumHash};
+use alloy_eips::{eip1898::ForkBlock, eip7685::Requests, BlockNumHash};
 use alloy_primitives::{map::HashSet, Address, BlockHash, BlockNumber, Log, TxHash};
 use core::{fmt, ops::RangeInclusive};
 use reth_primitives_traits::{
-    transaction::signed::SignedTransaction, Block, BlockBody, IndexedTx, NodePrimitives,
-    RecoveredBlock, SealedHeader,
+    sync::OnceLock, transaction::signed::SignedTransaction, Block, BlockBody, IndexedTx,
+    NodePrimitives, RecoveredBlock, SealedHeader,
 };
-use reth_trie_common::LazyTrieData;
+use reth_trie_common::{bundle_state::BundleState, LazyTrieData};
+#[cfg(feature = "serde")]
+use serde::ser::SerializeStruct;
+
+/// Execution outcome backing a [`Chain`].
+///
+/// Multi-block and deserialized chains store an [`ExecutionOutcome`] behind an [`Arc`].
+/// Single-block chains built via [`Chain::from_arc_block`] share the producer's
+/// [`BlockExecutionOutput`] and lazily materialize an [`ExecutionOutcome`] only when a caller
+/// accesses `&ExecutionOutcome`.
+#[derive(Clone, Debug)]
+enum ChainExecutionOutcome<R> {
+    /// Owned (or cheaply cloned) chain-shaped execution outcome.
+    Owned(Arc<ExecutionOutcome<R>>),
+    /// Shared single-block execution output with a lazily materialized outcome cache.
+    Shared {
+        /// Shared execution output owned by the producer.
+        output: Arc<BlockExecutionOutput<R>>,
+        /// Lazily materialized multi-block [`ExecutionOutcome`] view.
+        outcome: Arc<OnceLock<ExecutionOutcome<R>>>,
+    },
+}
+
+impl<R> Default for ChainExecutionOutcome<R> {
+    fn default() -> Self {
+        Self::from_outcome(ExecutionOutcome::default())
+    }
+}
+
+impl<R> ChainExecutionOutcome<R> {
+    fn from_outcome(outcome: ExecutionOutcome<R>) -> Self {
+        Self::Owned(Arc::new(outcome))
+    }
+
+    fn from_shared(output: Arc<BlockExecutionOutput<R>>) -> Self {
+        Self::Shared { output, outcome: Arc::new(OnceLock::new()) }
+    }
+
+    fn as_outcome(&self, first_block: impl FnOnce() -> BlockNumber) -> &ExecutionOutcome<R>
+    where
+        R: Clone,
+    {
+        match self {
+            Self::Owned(outcome) => outcome,
+            Self::Shared { output, outcome } => outcome
+                .get_or_init(|| ExecutionOutcome::from((output.as_ref().clone(), first_block()))),
+        }
+    }
+
+    fn parts(
+        &self,
+        first_block: impl FnOnce() -> BlockNumber,
+    ) -> (&BundleState, &[Vec<R>], BlockNumber, &[Requests]) {
+        match self {
+            Self::Owned(outcome) => {
+                (&outcome.bundle, &outcome.receipts, outcome.first_block, &outcome.requests)
+            }
+            Self::Shared { output, .. } => (
+                &output.state,
+                core::slice::from_ref(&output.receipts),
+                first_block(),
+                core::slice::from_ref(&output.requests),
+            ),
+        }
+    }
+
+    fn state(&self) -> &BundleState {
+        match self {
+            Self::Owned(outcome) => &outcome.bundle,
+            Self::Shared { output, .. } => &output.state,
+        }
+    }
+
+    fn block_receipts(&self) -> &[Vec<R>] {
+        match self {
+            Self::Owned(outcome) => outcome.receipts(),
+            Self::Shared { output, .. } => core::slice::from_ref(&output.result.receipts),
+        }
+    }
+
+    fn cloned(&self, first_block: impl FnOnce() -> BlockNumber) -> ExecutionOutcome<R>
+    where
+        R: Clone,
+    {
+        match self {
+            Self::Owned(outcome) => outcome.as_ref().clone(),
+            Self::Shared { output, outcome } => outcome.get().cloned().unwrap_or_else(|| {
+                ExecutionOutcome::from((output.as_ref().clone(), first_block()))
+            }),
+        }
+    }
+
+    fn into_outcome(self, first_block: impl FnOnce() -> BlockNumber) -> ExecutionOutcome<R>
+    where
+        R: Clone,
+    {
+        match self {
+            Self::Owned(outcome) => Arc::unwrap_or_clone(outcome),
+            Self::Shared { output, outcome } => {
+                Arc::unwrap_or_clone(outcome).into_inner().unwrap_or_else(|| {
+                    ExecutionOutcome::from((Arc::unwrap_or_clone(output), first_block()))
+                })
+            }
+        }
+    }
+
+    fn make_mut(&mut self, first_block: impl FnOnce() -> BlockNumber) -> &mut ExecutionOutcome<R>
+    where
+        R: Clone,
+    {
+        let converted = match self {
+            Self::Owned(outcome) => return Arc::make_mut(outcome),
+            Self::Shared { output, outcome } => {
+                let materialized =
+                    if let Some(taken) = Arc::get_mut(outcome).and_then(OnceLock::take) {
+                        taken
+                    } else if let Some(cached) = outcome.get() {
+                        cached.clone()
+                    } else if let Some(exclusive) = Arc::get_mut(output) {
+                        ExecutionOutcome::from((core::mem::take(exclusive), first_block()))
+                    } else {
+                        ExecutionOutcome::from((output.as_ref().clone(), first_block()))
+                    };
+                Arc::new(materialized)
+            }
+        };
+        *self = Self::Owned(converted);
+        match self {
+            Self::Owned(outcome) => Arc::get_mut(outcome).expect("just created exclusive Arc"),
+            Self::Shared { .. } => unreachable!(),
+        }
+    }
+
+    #[cfg(test)]
+    const fn is_shared(&self) -> bool {
+        matches!(self, Self::Shared { .. })
+    }
+
+    #[cfg(test)]
+    fn is_materialized(&self) -> bool {
+        match self {
+            Self::Owned(_) => true,
+            Self::Shared { outcome, .. } => outcome.get().is_some(),
+        }
+    }
+}
 
 /// A chain of blocks and their final state.
 ///
@@ -25,8 +170,8 @@ use reth_trie_common::LazyTrieData;
 /// # Warning
 ///
 /// A chain of blocks should not be empty.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
 pub struct Chain<N: NodePrimitives = reth_ethereum_primitives::EthPrimitives> {
     /// All blocks in this chain.
     blocks: BTreeMap<BlockNumber, Arc<RecoveredBlock<N::Block>>>,
@@ -36,7 +181,8 @@ pub struct Chain<N: NodePrimitives = reth_ethereum_primitives::EthPrimitives> {
     /// chain, ranging from the [`Chain::first`] block to the [`Chain::tip`] block, inclusive.
     ///
     /// Additionally, it includes the individual state changes that led to the current state.
-    execution_outcome: ExecutionOutcome<N::Receipt>,
+    #[cfg_attr(feature = "serde", serde(deserialize_with = "deserialize_chain_outcome"))]
+    execution_outcome: ChainExecutionOutcome<N::Receipt>,
     /// Lazy trie data for each block in the chain, keyed by block number.
     ///
     /// Contains handles to lazily-initialized sorted trie updates and hashed state.
@@ -50,6 +196,53 @@ pub struct Chain<N: NodePrimitives = reth_ethereum_primitives::EthPrimitives> {
     /// cache data and not part of the serialized representation.
     #[cfg_attr(feature = "serde", serde(skip))]
     bals: BTreeMap<BlockNumber, Arc<DecodedEvmBal>>,
+}
+
+impl<N: NodePrimitives> PartialEq for Chain<N> {
+    fn eq(&self, other: &Self) -> bool {
+        self.blocks == other.blocks &&
+            self.execution_outcome_parts() == other.execution_outcome_parts() &&
+            self.trie_data == other.trie_data &&
+            self.bals == other.bals
+    }
+}
+
+impl<N: NodePrimitives> Eq for Chain<N> {}
+
+#[cfg(feature = "serde")]
+fn deserialize_chain_outcome<'de, D, R>(
+    deserializer: D,
+) -> Result<ChainExecutionOutcome<R>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    R: serde::Deserialize<'de>,
+{
+    <ExecutionOutcome<R> as serde::Deserialize>::deserialize(deserializer)
+        .map(ChainExecutionOutcome::from_outcome)
+}
+
+/// Borrows the fields of an execution outcome from either chain representation.
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize)]
+#[serde(rename = "ExecutionOutcome")]
+struct ExecutionOutcomeRef<'a, R> {
+    bundle: &'a BundleState,
+    receipts: &'a [Vec<R>],
+    first_block: BlockNumber,
+    requests: &'a [Requests],
+}
+
+#[cfg(feature = "serde")]
+impl<N: NodePrimitives> serde::Serialize for Chain<N> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let (bundle, receipts, first_block, requests) = self.execution_outcome_parts();
+        let outcome = ExecutionOutcomeRef { bundle, receipts, first_block, requests };
+        let mut chain = serializer.serialize_struct("Chain", 3)?;
+        chain.serialize_field("blocks", &self.blocks)?;
+        chain.serialize_field("execution_outcome", &outcome)?;
+        chain.serialize_field("trie_data", &self.trie_data)?;
+        chain.end()
+    }
 }
 
 type ChainTxReceiptMeta<'a, N> = (
@@ -90,7 +283,12 @@ impl<N: NodePrimitives> Chain<N> {
             .collect::<BTreeMap<_, _>>();
         debug_assert!(!blocks.is_empty(), "Chain should have at least one block");
 
-        Self { blocks, execution_outcome, trie_data, bals: Default::default() }
+        Self {
+            blocks,
+            execution_outcome: ChainExecutionOutcome::from_outcome(execution_outcome),
+            trie_data,
+            bals: Default::default(),
+        }
     }
 
     /// Create new Chain from a single block and its state.
@@ -102,6 +300,23 @@ impl<N: NodePrimitives> Chain<N> {
         let block = block.into();
         let block_number = block.header().number();
         Self::new([block], execution_outcome, BTreeMap::from([(block_number, trie_data)]))
+    }
+
+    /// Creates a single-block chain sharing its block, state, and receipts with the producer.
+    pub fn from_arc_block(
+        block: Arc<RecoveredBlock<N::Block>>,
+        execution_output: Arc<BlockExecutionOutput<N::Receipt>>,
+        trie_data: LazyTrieData,
+    ) -> Self {
+        let block_number = block.header().number();
+        let blocks = BTreeMap::from([(block_number, block)]);
+        let trie_data = BTreeMap::from([(block_number, trie_data)]);
+        Self {
+            blocks,
+            execution_outcome: ChainExecutionOutcome::from_shared(execution_output),
+            trie_data,
+            bals: Default::default(),
+        }
     }
 
     /// Get the blocks in this chain.
@@ -157,14 +372,51 @@ impl<N: NodePrimitives> Chain<N> {
         self.bals.insert(block_number, bal);
     }
 
-    /// Get execution outcome of this chain
-    pub const fn execution_outcome(&self) -> &ExecutionOutcome<N::Receipt> {
-        &self.execution_outcome
+    /// Returns the execution outcome of this chain.
+    ///
+    /// # Cost
+    ///
+    /// For a shared single-block output, the first call deep-clones the bundle state, receipts,
+    /// and requests into a cached outcome. The producer's output and the cached copy are retained
+    /// until the last chain sharing them is dropped or consumes or mutates its outcome. Later
+    /// calls reuse the cache. Use [`Self::state`], [`Self::changed_accounts`],
+    /// [`Self::block_receipts_iter`], or [`Self::receipts_iter`] to borrow data without creating
+    /// this copy.
+    pub fn execution_outcome(&self) -> &ExecutionOutcome<N::Receipt> {
+        self.execution_outcome.as_outcome(|| self.first().number())
     }
 
-    /// Get mutable execution outcome of this chain
-    pub const fn execution_outcome_mut(&mut self) -> &mut ExecutionOutcome<N::Receipt> {
-        &mut self.execution_outcome
+    // The logical ExecutionOutcome fields, borrowed from either representation.
+    fn execution_outcome_parts(
+        &self,
+    ) -> (&BundleState, &[Vec<N::Receipt>], BlockNumber, &[Requests]) {
+        self.execution_outcome.parts(|| self.first().number())
+    }
+
+    fn cloned_execution_outcome(&self) -> ExecutionOutcome<N::Receipt> {
+        self.execution_outcome.cloned(|| self.first().number())
+    }
+
+    /// Returns the post-execution bundle without cloning a shared single-block output.
+    pub fn state(&self) -> &BundleState {
+        self.execution_outcome.state()
+    }
+
+    /// Returns changed accounts without materializing a shared execution outcome.
+    pub fn changed_accounts(&self) -> impl Iterator<Item = ChangedAccount> + '_ {
+        self.state().state().iter().filter_map(|(address, account)| {
+            account.info.as_ref().map(|info| ChangedAccount {
+                address: *address,
+                nonce: info.nonce,
+                balance: info.balance,
+            })
+        })
+    }
+
+    /// Returns an owned mutable execution outcome, copying shared data only on mutation.
+    pub fn execution_outcome_mut(&mut self) -> &mut ExecutionOutcome<N::Receipt> {
+        let block_number = self.blocks.first_key_value().map_or(0, |(number, _)| *number);
+        self.execution_outcome.make_mut(|| block_number)
     }
 
     /// Return true if chain is empty and has no blocks.
@@ -190,11 +442,11 @@ impl<N: NodePrimitives> Chain<N> {
         block_number: BlockNumber,
     ) -> Option<ExecutionOutcome<N::Receipt>> {
         if self.tip().number() == block_number {
-            return Some(self.execution_outcome.clone())
+            return Some(self.cloned_execution_outcome())
         }
 
         if self.blocks.contains_key(&block_number) {
-            let mut execution_outcome = self.execution_outcome.clone();
+            let mut execution_outcome = self.cloned_execution_outcome();
             execution_outcome.revert_to(block_number);
             return Some(execution_outcome)
         }
@@ -213,19 +465,32 @@ impl<N: NodePrimitives> Chain<N> {
         ExecutionOutcome<N::Receipt>,
         BTreeMap<BlockNumber, LazyTrieData>,
     ) {
-        (ChainBlocks { blocks: Cow::Owned(self.blocks) }, self.execution_outcome, self.trie_data)
+        let block_number = self.blocks.first_key_value().map_or(0, |(number, _)| *number);
+        let outcome = self.execution_outcome.into_outcome(|| block_number);
+        (ChainBlocks { blocks: Cow::Owned(self.blocks) }, outcome, self.trie_data)
+    }
+
+    /// Borrows the chain's blocks without materializing its execution outcome.
+    pub const fn blocks_view(&self) -> ChainBlocks<'_, N::Block> {
+        ChainBlocks { blocks: Cow::Borrowed(&self.blocks) }
     }
 
     /// Destructure the chain into its inner components:
     /// 1. A reference to the blocks contained in the chain.
     /// 2. A reference to the execution outcome representing the final state.
-    pub const fn inner(&self) -> (ChainBlocks<'_, N::Block>, &ExecutionOutcome<N::Receipt>) {
-        (ChainBlocks { blocks: Cow::Borrowed(&self.blocks) }, &self.execution_outcome)
+    ///
+    /// # Cost
+    ///
+    /// Calls [`Self::execution_outcome`], which deep-clones and caches a shared single-block output
+    /// on first access. Use [`Self::blocks_view`], [`Self::state`], [`Self::changed_accounts`],
+    /// and receipt iterators for borrowed access without materializing the outcome.
+    pub fn inner(&self) -> (ChainBlocks<'_, N::Block>, &ExecutionOutcome<N::Receipt>) {
+        (self.blocks_view(), self.execution_outcome())
     }
 
     /// Returns an iterator over all the receipts of the blocks in the chain.
     pub fn block_receipts_iter(&self) -> impl Iterator<Item = &Vec<N::Receipt>> + '_ {
-        self.execution_outcome.receipts().iter()
+        self.execution_outcome.block_receipts().iter()
     }
 
     /// Returns an iterator over all receipts in the chain.
@@ -346,7 +611,14 @@ impl<N: NodePrimitives> Chain<N> {
     /// Get all receipts for the given block.
     pub fn receipts_by_block_hash(&self, block_hash: BlockHash) -> Option<Vec<&N::Receipt>> {
         let num = self.block_number(block_hash)?;
-        Some(self.execution_outcome.receipts_by_block(num).iter().collect())
+        match &self.execution_outcome {
+            ChainExecutionOutcome::Shared { output, .. } => {
+                Some(output.result.receipts.iter().collect())
+            }
+            ChainExecutionOutcome::Owned(outcome) => {
+                Some(outcome.receipts_by_block(num).iter().collect())
+            }
+        }
     }
 
     /// Get all receipts with attachment.
@@ -387,7 +659,7 @@ impl<N: NodePrimitives> Chain<N> {
         let block = block.into();
         let block_number = block.header().number();
         self.blocks.insert(block_number, block);
-        self.execution_outcome.extend(execution_outcome);
+        self.execution_outcome_mut().extend(execution_outcome);
         self.trie_data.insert(block_number, trie_data);
     }
 
@@ -405,8 +677,10 @@ impl<N: NodePrimitives> Chain<N> {
         }
 
         // Insert blocks from other chain
+        let other_first_block = other.blocks.first_key_value().map_or(0, |(number, _)| *number);
+        let other_outcome = other.execution_outcome.into_outcome(|| other_first_block);
+        self.execution_outcome_mut().extend(other_outcome);
         self.blocks.extend(other.blocks);
-        self.execution_outcome.extend(other.execution_outcome);
         self.trie_data.extend(other.trie_data);
         self.bals.extend(other.bals);
 
@@ -611,6 +885,7 @@ pub(super) mod serde_bincode_compat {
         N: NodePrimitives,
     {
         fn from(value: &'a super::Chain<N>) -> Self {
+            let (bundle, receipts, first_block, requests) = value.execution_outcome_parts();
             Self {
                 _phantom: PhantomData,
                 blocks: value
@@ -622,7 +897,12 @@ pub(super) mod serde_bincode_compat {
                         (*num, RecoveredBlockRepr { rlp, senders })
                     })
                     .collect(),
-                execution_outcome: (&value.execution_outcome).into(),
+                execution_outcome: serde_bincode_compat::ExecutionOutcome::from_parts(
+                    bundle,
+                    receipts,
+                    first_block,
+                    requests,
+                ),
                 trie_updates: value
                     .trie_data
                     .iter()
@@ -669,7 +949,9 @@ pub(super) mod serde_bincode_compat {
             // wire.
             Self {
                 blocks,
-                execution_outcome: value.execution_outcome.into(),
+                execution_outcome: super::ChainExecutionOutcome::from_outcome(
+                    crate::ExecutionOutcome::<N::Receipt>::from(value.execution_outcome),
+                ),
                 trie_data,
                 bals: BTreeMap::new(),
             }
@@ -733,6 +1015,38 @@ pub(super) mod serde_bincode_compat {
             let encoded = bincode::serialize(&data).unwrap();
             let decoded: Data = bincode::deserialize(&encoded).unwrap();
             assert_eq!(decoded, data);
+
+            let block = alloc::sync::Arc::clone(data.chain.blocks().values().next().unwrap());
+            let mut output =
+                crate::BlockExecutionOutput::<reth_ethereum_primitives::Receipt>::default();
+            output.receipts.push(Default::default());
+            output.requests =
+                alloy_eips::eip7685::Requests::new(vec![alloy_primitives::bytes!("0102")]);
+            output.state =
+                reth_trie_common::bundle_state::BundleState::builder(block.number..=block.number)
+                    .state_address(alloy_primitives::Address::repeat_byte(1))
+                    .build();
+            let output = alloc::sync::Arc::new(output);
+            let shared = Data {
+                chain: Chain::from_arc_block(
+                    block.clone(),
+                    output.clone(),
+                    reth_trie_common::LazyTrieData::ready(Default::default()),
+                ),
+            };
+            let owned = Data {
+                chain: Chain::from_block(
+                    block.clone(),
+                    crate::ExecutionOutcome::from((output.as_ref().clone(), block.number)),
+                    reth_trie_common::LazyTrieData::ready(Default::default()),
+                ),
+            };
+            let encoded_shared = bincode::serialize(&shared).unwrap();
+            assert!(!shared.chain.execution_outcome.is_materialized());
+            assert!(core::ptr::eq(shared.chain.state(), core::ptr::from_ref(&output.state)));
+            assert_eq!(encoded_shared, bincode::serialize(&owned).unwrap());
+            assert_eq!(bincode::deserialize::<Data>(&encoded_shared).unwrap(), shared);
+            assert!(!shared.chain.execution_outcome.is_materialized());
         }
     }
 }
@@ -744,7 +1058,232 @@ mod tests {
     use alloy_primitives::{map::HashMap, Address, B256};
     use evm2::evm::AccountInfo;
     use reth_ethereum_primitives::Receipt;
-    use reth_trie_common::bundle_state::BundleState;
+    use reth_trie_common::{bundle_state::BundleState, SortedTrieData};
+
+    #[test]
+    fn single_block_equality_borrows_output_and_compares_all_outcome_fields() {
+        let mut block: RecoveredBlock<reth_ethereum_primitives::Block> = Default::default();
+        block.set_block_number(9);
+        let block = Arc::new(block);
+        let mut output = BlockExecutionOutput::<Receipt>::default();
+        output.receipts.push(Receipt { cumulative_gas_used: 42, ..Default::default() });
+        output.requests =
+            alloy_eips::eip7685::Requests::new(vec![alloy_primitives::bytes!("0102")]);
+        output.state = BundleState::builder(9..=9)
+            .state_present_account_info(Address::repeat_byte(1), AccountInfo::default())
+            .build();
+        let expected = ExecutionOutcome::from((output.clone(), 9));
+        let output = Arc::new(output);
+        let trie_data = LazyTrieData::ready(SortedTrieData::default());
+        let chain: Chain = Chain::from_arc_block(block.clone(), output.clone(), trie_data.clone());
+        let separate: Chain = Chain::from_arc_block(
+            block.clone(),
+            Arc::new(output.as_ref().clone()),
+            trie_data.clone(),
+        );
+        let owned: Chain = Chain::from_block(block.clone(), expected.clone(), trie_data.clone());
+        for equal in [chain.clone(), separate, owned] {
+            assert_eq!(chain, equal);
+            assert_eq!(equal, chain);
+            if equal.execution_outcome.is_shared() {
+                assert!(!equal.execution_outcome.is_materialized());
+            }
+        }
+        assert!(!chain.execution_outcome.is_materialized());
+        assert!(core::ptr::eq(chain.state(), core::ptr::from_ref(&output.state)));
+        assert_eq!(chain.block_receipts_iter().next().unwrap().as_ptr(), output.receipts.as_ptr());
+
+        for field in 0..4 {
+            let mut different = expected.clone();
+            match field {
+                0 => different.bundle.state.clear(),
+                1 => different.receipts[0].clear(),
+                2 => different.first_block += 1,
+                3 => different.requests.clear(),
+                _ => unreachable!(),
+            }
+            let other: Chain = Chain::from_block(block.clone(), different, trie_data.clone());
+            assert_ne!(chain, other);
+            assert_ne!(other, chain);
+        }
+        assert!(!chain.execution_outcome.is_materialized());
+    }
+
+    #[test]
+    fn single_block_mutation_and_consumption_move_exclusive_receipts() {
+        for warm in [false, true] {
+            for shared in [false, true] {
+                for mutate in [false, true] {
+                    let mut block: RecoveredBlock<reth_ethereum_primitives::Block> =
+                        Default::default();
+                    block.set_block_number(9);
+                    let mut output = BlockExecutionOutput::<Receipt>::default();
+                    output.receipts.push(Receipt { cumulative_gas_used: 7, ..Default::default() });
+                    let mut chain: Chain = Chain::from_arc_block(
+                        Arc::new(block),
+                        Arc::new(output),
+                        LazyTrieData::ready(SortedTrieData::default()),
+                    );
+                    let receipts_ptr = if warm {
+                        chain.execution_outcome().receipts[0].as_ptr()
+                    } else {
+                        chain.block_receipts_iter().next().unwrap().as_ptr()
+                    };
+                    let peer = shared.then(|| chain.clone());
+                    if mutate {
+                        chain.execution_outcome_mut().receipts[0][0].cumulative_gas_used = 8;
+                        let ptr = chain.execution_outcome().receipts[0].as_ptr();
+                        chain.execution_outcome_mut().receipts[0][0].cumulative_gas_used = 10;
+                        assert_eq!(ptr, chain.execution_outcome().receipts[0].as_ptr());
+                    }
+                    let (_, outcome, _) = chain.into_inner();
+                    assert_eq!(
+                        outcome.receipts[0][0].cumulative_gas_used,
+                        if mutate { 10 } else { 7 }
+                    );
+                    assert_eq!(outcome.receipts[0].as_ptr() == receipts_ptr, !shared);
+                    if let Some(peer) = peer {
+                        assert_eq!(peer.receipts_iter().next().unwrap().cumulative_gas_used, 7);
+                        assert_eq!(peer.execution_outcome.is_materialized(), warm);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn single_block_serialization_borrows_output_without_ownership_tags() {
+        let mut block: RecoveredBlock<reth_ethereum_primitives::Block> = Default::default();
+        block.set_block_number(9);
+        let block = Arc::new(block);
+        let mut output = BlockExecutionOutput::<Receipt>::default();
+        output.receipts.push(Receipt { cumulative_gas_used: 42, ..Default::default() });
+        output.requests = Requests::new(vec![alloy_primitives::bytes!("0102")]);
+        output.state = BundleState::builder(9..=9)
+            .state_present_account_info(Address::repeat_byte(1), AccountInfo::default())
+            .build();
+        let expected = ExecutionOutcome::from((output.clone(), 9));
+        let output = Arc::new(output);
+        let trie_data = LazyTrieData::ready(SortedTrieData::default());
+        let chain: Chain = Chain::from_arc_block(block.clone(), output.clone(), trie_data.clone());
+        let owned: Chain = Chain::from_block(block, expected.clone(), trie_data);
+
+        let encoded = bincode::serialize(&chain).unwrap();
+        assert_eq!(encoded, bincode::serialize(&owned).unwrap());
+        assert_eq!(
+            encoded,
+            bincode::serialize(&(chain.blocks(), &expected, chain.trie_data())).unwrap(),
+        );
+        assert!(!chain.execution_outcome.is_materialized());
+        assert!(core::ptr::eq(chain.state(), core::ptr::from_ref(&output.state)));
+    }
+
+    #[test]
+    fn shared_block_reads_borrow_output_and_mutation_is_isolated() {
+        let mut block: RecoveredBlock<reth_ethereum_primitives::Block> = Default::default();
+        block.set_block_number(7);
+        block.set_hash(B256::repeat_byte(7));
+        let block = Arc::new(block);
+        let mut output = BlockExecutionOutput::<Receipt>::default();
+        output.result.receipts.push(Receipt {
+            success: true,
+            cumulative_gas_used: 21_000,
+            ..Default::default()
+        });
+        let changed_address = Address::repeat_byte(1);
+        output.state = BundleState::builder(7..=7)
+            .state_present_account_info(
+                changed_address,
+                AccountInfo { nonce: 3, ..Default::default() },
+            )
+            .state_address(Address::repeat_byte(2))
+            .build();
+        let output = Arc::new(output);
+        let chain: Chain = Chain::from_arc_block(
+            block.clone(),
+            output.clone(),
+            LazyTrieData::ready(SortedTrieData::default()),
+        );
+        let mut copy = chain.clone();
+
+        assert!(core::ptr::eq(chain.state(), core::ptr::from_ref(&output.state)));
+        assert!(core::ptr::eq(
+            chain.receipts_iter().next().unwrap(),
+            core::ptr::from_ref(&output.receipts[0])
+        ));
+        assert!(core::ptr::eq(
+            chain.receipts_by_block_hash(block.hash()).unwrap()[0],
+            core::ptr::from_ref(&output.receipts[0]),
+        ));
+        assert!(core::ptr::eq(copy.state(), core::ptr::from_ref(&output.state)));
+        assert!(core::ptr::eq(chain.blocks_view().tip(), block.as_ref()));
+        assert_eq!(
+            chain.changed_accounts().collect::<Vec<_>>(),
+            vec![ChangedAccount {
+                address: changed_address,
+                nonce: 3,
+                balance: Default::default(),
+            }]
+        );
+        assert!(
+            !chain.execution_outcome.is_materialized(),
+            "read APIs must not materialize an outcome"
+        );
+
+        copy.execution_outcome_mut().receipts[0].clear();
+        copy.execution_outcome_mut().bundle.state.clear();
+        assert!(copy.state().state().is_empty());
+        assert_eq!(chain.state().state().len(), 2);
+        assert_eq!(output.state.state().len(), 2);
+        assert_eq!(copy.receipts_iter().count(), 0);
+        assert_eq!(chain.receipts_iter().count(), 1);
+        assert_eq!(output.receipts.len(), 1);
+        assert!(
+            !chain.execution_outcome.is_materialized(),
+            "mutating a clone must not materialize its source"
+        );
+        assert_eq!(chain.execution_outcome().first_block, 7);
+        assert_eq!(chain.execution_outcome().receipts, vec![output.receipts.clone()]);
+        let mut warm_copy = chain.clone();
+        warm_copy.execution_outcome_mut().bundle.state.clear();
+        assert!(warm_copy.state().state().is_empty());
+        assert_eq!(chain.execution_outcome().bundle.state.len(), 2);
+        assert_eq!(output.state.state().len(), 2);
+    }
+
+    #[test]
+    fn shared_block_append_preserves_receipt_order_and_source() {
+        let mut first: RecoveredBlock<reth_ethereum_primitives::Block> = Default::default();
+        first.set_block_number(7);
+        let mut output = BlockExecutionOutput::<Receipt>::default();
+        output.result.receipts.push(Receipt { cumulative_gas_used: 1, ..Default::default() });
+        let output = Arc::new(output);
+        let mut chain: Chain = Chain::from_arc_block(
+            Arc::new(first),
+            output.clone(),
+            LazyTrieData::ready(SortedTrieData::default()),
+        );
+        let mut next: RecoveredBlock<reth_ethereum_primitives::Block> = Default::default();
+        next.set_block_number(8);
+        let next_receipt = Receipt { cumulative_gas_used: 2, ..Default::default() };
+        chain.append_block(
+            Arc::new(next),
+            ExecutionOutcome::new(
+                Default::default(),
+                vec![vec![next_receipt]],
+                8,
+                vec![Default::default()],
+            ),
+            LazyTrieData::ready(SortedTrieData::default()),
+        );
+        assert_eq!(
+            chain.receipts_iter().map(|r| r.cumulative_gas_used).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(chain.execution_outcome().first_block, 7);
+        assert_eq!(output.receipts.len(), 1);
+    }
 
     #[test]
     fn chain_append() {
@@ -837,7 +1376,7 @@ mod tests {
         // return tip state
         assert_eq!(
             chain.execution_outcome_at_block(block2.number),
-            Some(chain.execution_outcome.clone())
+            Some(chain.cloned_execution_outcome())
         );
         // state at unknown block
         assert_eq!(chain.execution_outcome_at_block(100), None);
@@ -892,7 +1431,7 @@ mod tests {
         // including block1_hash and block2_hash, and the execution_outcome
         let chain: Chain = Chain {
             blocks: BTreeMap::from([(10, Arc::new(block1)), (11, Arc::new(block2))]),
-            execution_outcome: execution_outcome.clone(),
+            execution_outcome: ChainExecutionOutcome::from_outcome(execution_outcome.clone()),
             ..Default::default()
         };
 

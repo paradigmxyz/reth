@@ -452,8 +452,7 @@ pub(super) mod serde_bincode_compat {
         bundle: Cow<'a, BundleState>,
         receipts: Vec<Vec<Bytes>>,
         first_block: BlockNumber,
-        #[expect(clippy::owned_cow)]
-        requests: Cow<'a, Vec<Requests>>,
+        requests: Cow<'a, [Requests]>,
     }
 
     impl<'a, T> From<&'a super::ExecutionOutcome<T>> for ExecutionOutcome<'a>
@@ -461,17 +460,27 @@ pub(super) mod serde_bincode_compat {
         T: Receipt,
     {
         fn from(value: &'a super::ExecutionOutcome<T>) -> Self {
-            ExecutionOutcome {
-                bundle: Cow::Borrowed(&value.bundle),
-                receipts: value
-                    .receipts
+            Self::from_parts(&value.bundle, &value.receipts, value.first_block, &value.requests)
+        }
+    }
+
+    impl<'a> ExecutionOutcome<'a> {
+        pub(crate) fn from_parts<T: Receipt>(
+            bundle: &'a BundleState,
+            receipts: &[Vec<T>],
+            first_block: BlockNumber,
+            requests: &'a [Requests],
+        ) -> Self {
+            Self {
+                bundle: Cow::Borrowed(bundle),
+                receipts: receipts
                     .iter()
                     .map(|vec| {
                         vec.iter().map(|receipt| Bytes::from(alloy_rlp::encode(receipt))).collect()
                     })
                     .collect(),
-                first_block: value.first_block,
-                requests: Cow::Borrowed(&value.requests),
+                first_block,
+                requests: Cow::Borrowed(requests),
             }
         }
     }

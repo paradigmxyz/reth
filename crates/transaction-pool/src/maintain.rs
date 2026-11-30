@@ -338,8 +338,8 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
         let Some(event) = event else { continue };
         match event {
             CanonStateNotification::Reorg { old, new } => {
-                let (old_blocks, old_state) = old.inner();
-                let (new_blocks, new_state) = new.inner();
+                let old_blocks = old.blocks_view();
+                let new_blocks = new.blocks_view();
                 let new_tip = new_blocks.tip();
                 let new_first = new_blocks.first();
                 let old_first = old_blocks.first();
@@ -364,12 +364,14 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
 
                 // we know all changed account in the new chain
                 let new_changed_accounts: HashSet<_> =
-                    new_state.changed_accounts().map(ChangedAccountEntry).collect();
+                    new.changed_accounts().map(ChangedAccountEntry).collect();
 
                 // find all accounts that were changed in the old chain but _not_ in the new chain
-                let missing_changed_acc = old_state
-                    .accounts_iter()
-                    .map(|(a, _)| a)
+                let missing_changed_acc = old
+                    .state()
+                    .state()
+                    .keys()
+                    .copied()
                     .filter(|addr| !new_changed_accounts.contains(addr));
 
                 // for these we need to fetch the nonce+balance from the db at the new tip
@@ -456,7 +458,7 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 blob_store_tracker.add_new_chain_blocks(&new_blocks);
             }
             CanonStateNotification::Commit { new } => {
-                let (blocks, state) = new.inner();
+                let blocks = new.blocks_view();
                 let tip = blocks.tip();
                 let chain_spec = client.chain_spec();
 
@@ -501,8 +503,8 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                     continue
                 }
 
-                let mut changed_accounts = Vec::with_capacity(state.state().len());
-                for acc in state.changed_accounts() {
+                let mut changed_accounts = Vec::with_capacity(new.state().state().len());
+                for acc in new.changed_accounts() {
                     // we can always clear the dirty flag for this account
                     dirty_addresses.remove(&acc.address);
                     changed_accounts.push(acc);
