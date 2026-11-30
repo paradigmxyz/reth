@@ -48,10 +48,6 @@ use tracing::{trace, warn};
 /// Bound admission-time throttling independently of long-lived security bans.
 const MAX_INCOMING_IP_THROTTLE_ENTRIES: u32 = 16_384;
 
-/// Maximum number of tracked peers, so discovering fresh identities cannot grow the peer set
-/// without bound.
-const MAX_TRACKED_PEERS: usize = 10_000;
-
 /// Maintains the state of _all_ the peers known to the network.
 ///
 /// This is supposed to be owned by the network itself, but can be reached via the [`PeersHandle`].
@@ -145,8 +141,9 @@ impl PeersManager {
         // We use half of the interval to decrease the max duration to `150%` in worst case
         let unban_interval = ban_duration.min(backoff_durations.low) / 2;
 
+        // Persisted rows are not counted, since filtered ones would keep their space reserved.
         let mut peers: HashMap<PeerId, Peer, FbBuildHasher<64>> = HashMap::with_capacity_and_hasher(
-            trusted_nodes.len() + basic_nodes.len() + persisted_peers.len().min(MAX_TRACKED_PEERS),
+            trusted_nodes.len() + basic_nodes.len(),
             Default::default(),
         );
         let mut trusted_peer_ids: HashSet<PeerId, FbBuildHasher<64>> =
@@ -186,13 +183,6 @@ impl PeersManager {
             }
             if !ip_filter.is_allowed(&address) {
                 trace!(target: "net::peers", ?id, ?address, "Skipping persisted peer from IP not in allowed ranges");
-                continue
-            }
-            if kind.is_basic() &&
-                !trusted_peer_ids.contains(&id) &&
-                peers.len() >= MAX_TRACKED_PEERS
-            {
-                trace!(target: "net::peers", ?id, ?address, "Skipping persisted peer, peer set is full");
                 continue
             }
             peers.entry(id).or_insert_with(|| {
@@ -358,11 +348,6 @@ impl PeersManager {
         self.backed_off_peers.len()
     }
 
-    /// Returns the number of idle trusted peers.
-    fn num_idle_trusted_peers(&self) -> usize {
-        self.peers.iter().filter(|(_, peer)| peer.kind.is_trusted() && peer.state.is_idle()).count()
-    }
-
     /// Invoked when a new _incoming_ tcp connection is accepted.
     ///
     /// returns an error if the inbound ip address is on the ban list
@@ -394,19 +379,16 @@ impl PeersManager {
 
             // there's an edge case here where no incoming connections besides from trusted peers
             // are allowed (max_inbound == 0), in which case we still need to allow new pending
-            // incoming connections until all trusted peers are connected.
-            let num_idle_trusted_peers = self.num_idle_trusted_peers();
-            if num_idle_trusted_peers <= self.trusted_peer_ids.len() {
-                // we still want to limit concurrent pending connections
-                let max_inbound =
-                    self.trusted_peer_ids.len().max(self.connection_info.config.max_inbound);
-                if self.connection_info.num_pending_in < max_inbound {
-                    // Rate limit these admissions as well, otherwise a single host could keep
-                    // the pending slots occupied once the inbound slots are taken.
-                    self.throttle_incoming_ip(addr);
-                    self.connection_info.inc_pending_in();
-                    return Ok(())
-                }
+            // incoming connections until all trusted peers are connected. The identity of a pending
+            // connection is not known yet, so this is bounded by the number of trusted peers.
+            let max_inbound =
+                self.trusted_peer_ids.len().max(self.connection_info.config.max_inbound);
+            if self.connection_info.num_pending_in < max_inbound {
+                // Rate limit these admissions as well, otherwise a single host could keep
+                // the pending slots occupied once the inbound slots are taken.
+                self.throttle_incoming_ip(addr);
+                self.connection_info.inc_pending_in();
+                return Ok(())
             }
 
             // all trusted peers are either connected or connecting
@@ -583,6 +565,20 @@ impl PeersManager {
         }
     }
 
+    /// Clears the peer's unauthenticated dial failures, e.g. after its address changed or it became
+    /// trusted or static, and shortens a pending backoff to the base delay those failures extended.
+    fn reset_unauthenticated_dial_failures(&mut self, peer_id: PeerId) {
+        if let Some(peer) = self.peers.get_mut(&peer_id) &&
+            peer.unauthenticated_dial_failures > 0
+        {
+            peer.unauthenticated_dial_failures = 0;
+            let base = self.backoff_durations.backoff_until(BackoffKind::Low, 0);
+            if let Some(until) = self.backed_off_peers.get_mut(&peer_id) {
+                *until = (*until).min(base);
+            }
+        }
+    }
+
     /// Unbans the peer
     fn unban_peer(&mut self, peer_id: PeerId) {
         self.ban_list.unban_peer(&peer_id);
@@ -686,6 +682,12 @@ impl PeersManager {
             peer.state.is_pending_out()
         {
             self.connection_info.decr_state(peer.state);
+            if peer.is_temporary() {
+                // a temporary peer is removed however its dial ends
+                self.peers.remove(peer_id);
+                self.queued_actions.push_back(PeerAction::PeerRemoved(*peer_id));
+                return
+            }
             peer.state = PeerConnectionState::Idle;
             peer.mark_disconnected();
         }
@@ -714,11 +716,27 @@ impl PeersManager {
             // ACK, transport, and Hello timeout errors can precede the first authenticated frame.
             // The outer timeout carries no handshake phase, so it is also treated conservatively.
             // Back off the attempt without penalizing that identity or its discovery record.
-            if self.peers.get(peer_id).is_some_and(|peer| peer.state.is_pending_out()) {
+            if let Some(peer) = self.peers.get_mut(peer_id) &&
+                peer.state.is_pending_out()
+            {
+                // Basic peers back off longer after each consecutive failure so that repeatedly
+                // failing peers don't keep taking precedence over untried candidates.
+                // A late failure from a previous address says nothing about the current one.
+                let failures = if peer.is_trusted() ||
+                    peer.is_static() ||
+                    self.trusted_peer_ids.contains(peer_id) ||
+                    peer.addr.tcp() != *remote_addr
+                {
+                    0
+                } else {
+                    peer.unauthenticated_dial_failures =
+                        peer.unauthenticated_dial_failures.saturating_add(1);
+                    peer.unauthenticated_dial_failures - 1
+                };
                 self.on_outgoing_pending_session_gracefully_closed(peer_id);
                 self.backoff_peer_until(
                     *peer_id,
-                    self.backoff_durations.backoff_until(BackoffKind::Low, 0),
+                    self.backoff_durations.backoff_until(BackoffKind::Low, failures),
                 );
                 self.fill_outbound_slots();
             }
@@ -774,7 +792,14 @@ impl PeersManager {
             self.connection_info.inc_out();
             peer.state = PeerConnectionState::Out;
             peer.mark_connected();
-            if at_capacity &&
+            if peer.is_temporary() {
+                // `Self::remove_peer` ran during the dial, when there was no session to disconnect.
+                peer.state.disconnect();
+                self.queued_actions.push_back(PeerAction::Disconnect {
+                    peer_id,
+                    reason: Some(DisconnectReason::DisconnectRequested),
+                });
+            } else if at_capacity &&
                 !peer.is_trusted() &&
                 !peer.is_static() &&
                 !self.trusted_peer_ids.contains(&peer_id)
@@ -879,6 +904,9 @@ impl PeersManager {
                         backoff_until = Some(std::time::Instant::now() + backoff);
                         trace!(target: "net::peers", ?peer_id, ?backoff, "backing off trusted peer");
                     } else {
+                        // This backoff replaces any escalated one, so a later reset must not
+                        // shorten it.
+                        peer.unauthenticated_dial_failures = 0;
                         // Increment peer.backoff_counter
                         if kind.is_severe() {
                             peer.severe_backoff_counter =
@@ -951,30 +979,9 @@ impl PeersManager {
 
     /// Called for a newly discovered peer.
     ///
-    /// If the peer already exists, then the address, kind and `fork_id` will be updated. A new
-    /// untrusted peer is skipped once [`MAX_TRACKED_PEERS`] peers are tracked, so it never pushes
-    /// out an existing one.
+    /// If the peer already exists, then the address, kind and `fork_id` will be updated.
     pub(crate) fn add_peer(&mut self, peer_id: PeerId, addr: PeerAddr, fork_id: Option<ForkId>) {
-        if self.is_full_for(&peer_id) {
-            trace!(target: "net::peers", ?peer_id, addr=?addr.tcp(), "Skipping discovered peer, peer set is full");
-            return
-        }
         self.add_peer_kind(peer_id, None, addr, fork_id)
-    }
-
-    /// Returns `true` if keeping the discovered peer would exceed [`MAX_TRACKED_PEERS`].
-    ///
-    /// A trusted or already kept peer always fits. A peer tracked only until its session ends
-    /// starts counting once discovery keeps it, in the place it already takes.
-    fn is_full_for(&self, peer_id: &PeerId) -> bool {
-        if self.trusted_peer_ids.contains(peer_id) {
-            return false
-        }
-        match self.peers.get(peer_id) {
-            Some(peer) if !peer.remove_after_disconnect => false,
-            Some(_) => self.peers.len() > MAX_TRACKED_PEERS,
-            None => self.peers.len() >= MAX_TRACKED_PEERS,
-        }
     }
 
     /// Marks the given peer as trusted.
@@ -983,6 +990,7 @@ impl PeersManager {
         if let Some(peer) = self.peers.get_mut(&peer_id) {
             peer.kind = PeerKind::Trusted;
         }
+        self.reset_unauthenticated_dial_failures(peer_id);
     }
 
     /// Called for a newly discovered trusted peer.
@@ -1028,9 +1036,12 @@ impl PeersManager {
             return
         }
 
+        let mut reset_dial_failures = false;
         match self.peers.entry(peer_id) {
             Entry::Occupied(mut entry) => {
                 let peer = entry.get_mut();
+                reset_dial_failures = peer.addr.tcp() != addr.tcp() ||
+                    kind.is_some_and(|kind| kind.is_trusted() || kind.is_static());
                 peer.fork_id = fork_id.map(Box::new);
                 peer.addr = addr;
 
@@ -1064,6 +1075,10 @@ impl PeersManager {
         if kind.is_some_and(|kind| kind.is_trusted()) {
             // also track the peer in the peer id set
             self.trusted_peer_ids.insert(peer_id);
+        }
+
+        if reset_dial_failures {
+            self.reset_unauthenticated_dial_failures(peer_id);
         }
     }
 
@@ -1412,6 +1427,11 @@ impl PeersManager {
     /// Sets `net_connection_state` to `ShuttingDown`.
     pub const fn on_shutdown(&mut self) {
         self.net_connection_state = NetworkConnectionState::ShuttingDown;
+    }
+
+    /// Returns how long a peer or ip is banned for.
+    pub(crate) const fn ban_duration(&self) -> Duration {
+        self.ban_duration
     }
 
     /// Advances the state.
@@ -2133,7 +2153,7 @@ mod tests {
             &socket_addr,
             &peer,
             &EthStreamError::P2PStreamError(P2PStreamError::Disconnected(
-                DisconnectReason::UselessPeer,
+                DisconnectReason::ProtocolBreach,
             )),
         );
 
@@ -4548,6 +4568,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_incoming_without_inbound_slots_admits_up_to_trusted_count() {
+        let mut peers = PeersManager::new(PeersConfig::test().with_max_inbound(0));
+        // The cap is `max(trusted_peer_ids.len(), max_inbound)` and also counts trusted ids
+        // without a peer entry.
+        peers.add_trusted_peer(
+            PeerId::random(),
+            PeerAddr::from_tcp("127.0.0.1:8008".parse().unwrap()),
+        );
+        peers.add_trusted_peer_id(PeerId::random());
+
+        for i in 1..=2 {
+            assert!(peers.on_incoming_pending_session(Ipv4Addr::new(127, 0, 2, i).into()).is_ok());
+        }
+        assert_eq!(peers.connection_info.num_pending_in, 2);
+        assert!(matches!(
+            peers.on_incoming_pending_session(Ipv4Addr::new(127, 0, 2, 3).into()),
+            Err(InboundConnectionError::ExceedsCapacity)
+        ));
+    }
+
+    #[tokio::test]
     async fn test_unauthenticated_outbound_errors_do_not_ban_identity() {
         for error in [
             PendingSessionHandshakeError::Timeout,
@@ -4619,6 +4660,104 @@ mod tests {
         assert!(until >= before + Duration::from_secs(1));
         assert!(until <= after + Duration::from_secs(1));
         assert_eq!(peers.peers[&peer_id].severe_backoff_counter, 3);
+    }
+
+    #[tokio::test]
+    async fn test_unauthenticated_dial_failures_escalate_backoff() {
+        let mut config = PeersConfig::test();
+        config.backoff_durations.low = Duration::from_secs(10);
+        config.backoff_durations.max = Duration::from_secs(60 * 60);
+        let addr = "8.8.8.8:30303".parse::<SocketAddr>().unwrap();
+        let assert_backoff_after_failure = |peers: &mut PeersManager, peer_id: PeerId, secs| {
+            peers.peers.get_mut(&peer_id).unwrap().state = PeerConnectionState::PendingOut;
+            peers.connection_info.inc_pending_out();
+            let remote_addr = peers.peers[&peer_id].addr.tcp();
+            let before = std::time::Instant::now();
+            peers.on_outgoing_pending_session_dropped(
+                &remote_addr,
+                &peer_id,
+                &PendingSessionHandshakeError::Timeout,
+            );
+            let after = std::time::Instant::now();
+            let until = peers.backed_off_peers[&peer_id];
+            let backoff = Duration::from_secs(secs);
+            assert!(until >= before + backoff && until <= after + backoff);
+        };
+
+        let mut peers = PeersManager::new(config.clone());
+        let peer_id = PeerId::random();
+        peers.add_peer_kind(peer_id, Some(PeerKind::Basic), PeerAddr::from_tcp(addr), None);
+        assert_backoff_after_failure(&mut peers, peer_id, 10);
+        assert_backoff_after_failure(&mut peers, peer_id, 20);
+        assert_backoff_after_failure(&mut peers, peer_id, 30);
+        let peer = &peers.peers[&peer_id];
+        assert_eq!(peer.reputation, DEFAULT_REPUTATION);
+        assert_eq!(peer.severe_backoff_counter, 0);
+
+        // An established session resets the escalation.
+        peers.peers.get_mut(&peer_id).unwrap().state = PeerConnectionState::PendingOut;
+        peers.connection_info.inc_pending_out();
+        peers.on_active_outgoing_established(peer_id);
+        peers.on_active_session_gracefully_closed(peer_id);
+        assert_backoff_after_failure(&mut peers, peer_id, 10);
+
+        // A severe failure replaces the escalated backoff and clears the counter, so a later reset
+        // can't shorten it.
+        peers.peers.get_mut(&peer_id).unwrap().state = PeerConnectionState::PendingOut;
+        peers.connection_info.inc_pending_out();
+        peers.on_outgoing_connection_failure(
+            &addr,
+            &peer_id,
+            &io::Error::new(io::ErrorKind::ConnectionRefused, ""),
+        );
+        assert_eq!(peers.peers[&peer_id].unauthenticated_dial_failures, 0);
+        let until = peers.backed_off_peers[&peer_id];
+        let other_addr = PeerAddr::from_tcp("1.1.1.1:30303".parse().unwrap());
+        peers.add_peer_kind(peer_id, None, other_addr, None);
+        assert_eq!(peers.backed_off_peers[&peer_id], until);
+        peers.add_peer_kind(peer_id, None, PeerAddr::from_tcp(addr), None);
+        assert_backoff_after_failure(&mut peers, peer_id, 10);
+
+        // A new address resets the escalation and shortens the pending backoff.
+        assert_backoff_after_failure(&mut peers, peer_id, 20);
+        let new_addr = PeerAddr::from_tcp("8.8.4.4:30303".parse().unwrap());
+        peers.add_peer_kind(peer_id, None, new_addr, None);
+        assert!(
+            peers.backed_off_peers[&peer_id] <= std::time::Instant::now() + Duration::from_secs(10)
+        );
+        assert_eq!(peers.peers[&peer_id].unauthenticated_dial_failures, 0);
+
+        // A late failure from the previous address isn't counted for the new one.
+        peers.peers.get_mut(&peer_id).unwrap().state = PeerConnectionState::PendingOut;
+        peers.connection_info.inc_pending_out();
+        peers.on_outgoing_pending_session_dropped(
+            &addr,
+            &peer_id,
+            &PendingSessionHandshakeError::Timeout,
+        );
+        assert_eq!(peers.peers[&peer_id].unauthenticated_dial_failures, 0);
+
+        // So does becoming trusted.
+        assert_backoff_after_failure(&mut peers, peer_id, 10);
+        assert_backoff_after_failure(&mut peers, peer_id, 20);
+        peers.add_trusted_peer_id(peer_id);
+        assert!(
+            peers.backed_off_peers[&peer_id] <= std::time::Instant::now() + Duration::from_secs(10)
+        );
+
+        for (kind, trusted_id) in
+            [(PeerKind::Static, false), (PeerKind::Trusted, false), (PeerKind::Basic, true)]
+        {
+            let mut peers = PeersManager::new(config.clone());
+            let peer_id = PeerId::random();
+            peers.add_peer_kind(peer_id, Some(kind), PeerAddr::from_tcp(addr), None);
+            if trusted_id {
+                // DNS-resolved trusted IDs keep their discovered kind.
+                peers.trusted_peer_ids.insert(peer_id);
+            }
+            assert_backoff_after_failure(&mut peers, peer_id, 10);
+            assert_backoff_after_failure(&mut peers, peer_id, 10);
+        }
     }
 
     #[tokio::test]
@@ -4777,59 +4916,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_discovered_peers_limited_in_total() {
-        let mut peers = PeersManager::new(PeersConfig::test());
-        // One host announcing fresh identities.
-        let addr = PeerAddr::from_tcp("1.2.3.4:30303".parse().unwrap());
-        for _ in 0..MAX_TRACKED_PEERS {
-            peers.add_peer(PeerId::random(), addr, None);
-        }
-
-        // a newly discovered peer never pushes out a tracked one
-        let discovered = PeerId::random();
-        peers.add_peer(discovered, addr, None);
-        assert!(!peers.peers.contains_key(&discovered));
-        assert_eq!(peers.peers.len(), MAX_TRACKED_PEERS);
-
-        // a trusted id is still added
-        let trusted = PeerId::random();
-        peers.add_trusted_peer_id(trusted);
-        peers.add_peer(trusted, addr, None);
-        assert!(peers.peers.contains_key(&trusted));
-        assert_eq!(peers.peers.len(), MAX_TRACKED_PEERS + 1);
-
-        // a known peer is still updated, also past the limit
-        let known = *peers.peers.keys().find(|id| **id != trusted).unwrap();
-        let new_addr = PeerAddr::from_tcp("5.6.7.8:30303".parse().unwrap());
-        peers.add_peer(known, new_addr, None);
-        assert_eq!(peers.peers[&known].addr, new_addr);
-    }
-
-    #[tokio::test]
-    async fn test_discovered_inbound_peer_kept_within_budget() {
-        let mut peers = PeersManager::new(PeersConfig::test());
-        let addr = PeerAddr::from_tcp("1.2.3.4:30303".parse().unwrap());
-        for _ in 1..MAX_TRACKED_PEERS {
-            peers.add_peer(PeerId::random(), addr, None);
-        }
-        // an unknown inbound peer is tracked only until it disconnects, and discovering it keeps it
-        // past the session, so it must fit within the budget
-        let mut discover_inbound = |ip: [u8; 4]| {
-            let inbound = PeerId::random();
-            assert!(peers.on_incoming_pending_session(IpAddr::from(ip)).is_ok());
-            peers.on_incoming_session_established(inbound, SocketAddr::from((ip, 40404)));
-            assert!(peers.peers[&inbound].remove_after_disconnect);
-            peers.add_peer(inbound, PeerAddr::from_tcp(SocketAddr::from((ip, 30303))), None);
-            (peers.peers[&inbound].remove_after_disconnect, peers.peers.len())
-        };
-
-        // the entry already counts, so the last free slot is enough to keep it
-        assert_eq!(discover_inbound([5, 6, 7, 8]), (false, MAX_TRACKED_PEERS));
-        // a full set leaves it tracked only for its session
-        assert_eq!(discover_inbound([5, 6, 7, 9]), (true, MAX_TRACKED_PEERS + 1));
-    }
-
-    #[tokio::test]
     async fn test_temporary_peer_removed_after_dropped_session() {
         let mut peers = PeersManager::new(PeersConfig::test());
         let inbound = PeerId::random();
@@ -4891,38 +4977,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_persisted_peers_limited_in_total() {
-        // The trusted node's own address is filtered, so only its basic record can add it.
-        let trusted = PeerId::random();
-        let mut config =
-            PeersConfig::test().with_ip_filter(IpFilter::from_cidr_string("1.2.3.0/24").unwrap());
-        config.trusted_nodes =
-            vec![NodeRecord::new("5.6.7.8:30303".parse().unwrap(), trusted).into()];
-        // Twice as many basic records as fit, then peers that are not limited.
-        config.persisted_peers = (0..2 * MAX_TRACKED_PEERS)
-            .map(|_| PeerId::random())
-            .chain([trusted])
-            .map(|id| {
+    async fn test_skipped_persisted_peers_reserve_no_capacity() {
+        let rows = 10_000;
+        let mut config = PeersConfig::test();
+        config.enforce_enr_fork_id = true;
+        // records without a fork id are skipped when the fork id is enforced
+        config.persisted_peers = (0..rows)
+            .map(|_| {
                 PersistedPeerInfo::from_node_record(NodeRecord::new(
                     "1.2.3.4:30303".parse().unwrap(),
-                    id,
+                    PeerId::random(),
                 ))
             })
             .collect();
-        let static_peer = PeerId::random();
-        config.persisted_peers.push(PersistedPeerInfo {
-            kind: PeerKind::Static,
-            ..PersistedPeerInfo::from_node_record(NodeRecord::new(
-                "1.2.3.4:30303".parse().unwrap(),
-                static_peer,
-            ))
-        });
 
         let peers = PeersManager::new(config);
-        assert!(peers.peers[&trusted].kind.is_trusted());
-        assert!(peers.peers[&static_peer].is_static());
-        assert_eq!(peers.peers.len(), MAX_TRACKED_PEERS + 2);
-        // skipped records don't keep their space reserved
-        assert!(peers.peers.capacity() < 2 * MAX_TRACKED_PEERS);
+        assert!(peers.peers.is_empty());
+        assert!(peers.peers.capacity() < rows);
+    }
+
+    #[tokio::test]
+    async fn test_peer_removed_while_dialed() {
+        let mut peers = PeersManager::new(PeersConfig::test());
+        let addr = "5.6.7.8:30303".parse::<SocketAddr>().unwrap();
+
+        let closed = PeerId::random();
+        peers.add_and_connect_kind(closed, PeerKind::Basic, PeerAddr::from_tcp(addr), None);
+        peers.remove_peer(closed);
+        peers.queued_actions.clear();
+        peers.on_outgoing_pending_session_gracefully_closed(&closed);
+        assert!(matches!(
+            peers.queued_actions.pop_front(),
+            Some(PeerAction::PeerRemoved(peer_id)) if peer_id == closed
+        ));
+
+        let timed_out = PeerId::random();
+        peers.add_and_connect_kind(timed_out, PeerKind::Basic, PeerAddr::from_tcp(addr), None);
+        peers.remove_peer(timed_out);
+        peers.on_outgoing_pending_session_dropped(
+            &addr,
+            &timed_out,
+            &PendingSessionHandshakeError::Timeout,
+        );
+
+        let established = PeerId::random();
+        peers.add_and_connect_kind(established, PeerKind::Basic, PeerAddr::from_tcp(addr), None);
+        peers.remove_peer(established);
+        peers.queued_actions.clear();
+        peers.on_active_outgoing_established(established);
+        assert_eq!(peers.peers[&established].state, PeerConnectionState::DisconnectingOut);
+        assert!(matches!(
+            peers.queued_actions.pop_front(),
+            Some(PeerAction::Disconnect {
+                peer_id,
+                reason: Some(DisconnectReason::DisconnectRequested),
+            }) if peer_id == established
+        ));
+        peers.on_active_session_gracefully_closed(established);
+
+        assert!(peers.peers.is_empty());
+        assert_eq!(peers.num_pending_outbound_connections(), 0);
+        assert_eq!(peers.num_outbound_connections(), 0);
     }
 }
