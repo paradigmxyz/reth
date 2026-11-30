@@ -2019,12 +2019,14 @@ struct PropagateTransactions {
 /// broadcasted in full.
 #[derive(Debug, Clone)]
 struct FullTransactionsBuilder {
-    /// Encoded size of the message currently being filled.
+    /// Encoded size of the first full message.
     total_size: usize,
-    /// The first completed message, once the second one starts.
-    first: Option<BroadcastPoolTransactions>,
-    /// Transactions in the message currently being filled.
+    /// Transactions in the first full message.
     transactions: Vec<LazyEncodedTransaction>,
+    /// Encoded size of the overflow message.
+    overflow_size: usize,
+    /// Transactions that fit in a second full message.
+    overflow: Vec<LazyEncodedTransaction>,
     /// Transactions that didn't fit into the broadcast message
     pooled: PooledTransactionsHashesBuilder,
 }
@@ -2042,7 +2044,8 @@ impl FullTransactionsBuilder {
     fn with_capacity(version: EthVersion, capacity: usize) -> Self {
         Self {
             total_size: 0,
-            first: None,
+            overflow_size: 0,
+            overflow: Vec::new(),
             pooled: PooledTransactionsHashesBuilder::new(version),
             transactions: Vec::with_capacity(capacity),
         }
@@ -2057,9 +2060,10 @@ impl FullTransactionsBuilder {
     fn build(self) -> PropagateTransactions {
         let pooled = self.pooled.build();
         let mut full = SmallVec::new();
-        full.extend(self.first);
-        if !self.transactions.is_empty() {
-            full.push(BroadcastPoolTransactions(self.transactions));
+        for message in [self.transactions, self.overflow] {
+            if !message.is_empty() {
+                full.push(BroadcastPoolTransactions(message));
+            }
         }
         PropagateTransactions { pooled, full }
     }
@@ -2095,23 +2099,17 @@ impl FullTransactionsBuilder {
         }
 
         let size = transaction.propagation_size();
-        if !self.transactions.is_empty() &&
-            size > DEFAULT_SOFT_LIMIT_BYTE_SIZE_TRANSACTIONS_BROADCAST_MESSAGE
-                .saturating_sub(self.total_size)
-        {
-            // Only the first message can exceed the soft limit for a single large transaction.
-            if self.first.is_some() ||
-                size > DEFAULT_SOFT_LIMIT_BYTE_SIZE_TRANSACTIONS_BROADCAST_MESSAGE
-            {
-                self.pooled.push(transaction);
-                return
-            }
-            self.first = Some(BroadcastPoolTransactions(std::mem::take(&mut self.transactions)));
-            self.total_size = 0;
+        let limit = DEFAULT_SOFT_LIMIT_BYTE_SIZE_TRANSACTIONS_BROADCAST_MESSAGE;
+        // Fill gaps in the first message even after starting the overflow message.
+        if self.transactions.is_empty() || size <= limit.saturating_sub(self.total_size) {
+            self.total_size += size;
+            self.transactions.push(transaction.shared());
+        } else if size <= limit - self.overflow_size {
+            self.overflow_size += size;
+            self.overflow.push(transaction.shared());
+        } else {
+            self.pooled.push(transaction);
         }
-
-        self.total_size += size;
-        self.transactions.push(transaction.shared());
     }
 }
 
@@ -3572,8 +3570,8 @@ mod tests {
         let mut generator = TransactionGenerator::new(rand::rng());
         let mut builder = FullTransactionsBuilder::new(EthVersion::Eth68);
         let limit = DEFAULT_SOFT_LIMIT_BYTE_SIZE_TRANSACTIONS_BROADCAST_MESSAGE;
-        // Fill both messages exactly, then overflow the second by one byte.
-        let hashes = [limit - 1, 1, 1, limit - 1, 1].map(|size| {
+        // Fill the second message, then fill the gap in the first before announcing overflow.
+        let hashes = [limit - 1, 2, limit - 2, 1, 1].map(|size| {
             let mut tx = generator.gen_eip1559_pooled();
             tx.encoded_length = size;
             let hash = *tx.hash();
@@ -3583,8 +3581,8 @@ mod tests {
 
         let PropagateTransactions { pooled, full } = builder.build();
         let [first, second] = &full[..] else { panic!("expected two full messages") };
-        assert_eq!(first.iter_hashes().copied().collect::<Vec<_>>(), hashes[..2]);
-        assert_eq!(second.iter_hashes().copied().collect::<Vec<_>>(), hashes[2..4]);
+        assert_eq!(first.iter_hashes().copied().collect::<Vec<_>>(), [hashes[0], hashes[3]]);
+        assert_eq!(second.iter_hashes().copied().collect::<Vec<_>>(), hashes[1..3]);
         let [announcement] = &pooled[..] else { panic!("expected an overflow announcement") };
         assert_eq!(announcement.iter_hashes().copied().collect::<Vec<_>>(), hashes[4..]);
     }
