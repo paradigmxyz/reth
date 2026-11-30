@@ -5,8 +5,8 @@ use crate::{
     providers::{
         database::{chain::ChainStorage, metrics, DatabaseProviderMetrics},
         rocksdb::{
-            OwnedRocksReadSnapshot, PendingRocksDBBatches, RocksDBProvider, RocksDBWriteCtx,
-            RocksReadSnapshot,
+            OwnedRocksReadSnapshot, PendingHistoryShards, PendingRocksDBBatches, RocksDBProvider,
+            RocksDBWriteCtx, RocksReadSnapshot,
         },
         static_file::{StaticFileWriteCtx, StaticFileWriter},
         NodeTypesForProvider, StaticFileProvider,
@@ -220,6 +220,8 @@ pub struct DatabaseProvider<TX, N: NodeTypes> {
     db_path: PathBuf,
     /// Pending `RocksDB` batches to be committed at provider commit time.
     pending_rocksdb_batches: PendingRocksDBBatches,
+    /// Last history shards the pending `RocksDB` batches write.
+    pending_history_shards: PendingHistoryShards,
     /// Commit order for database operations.
     commit_order: CommitOrder,
     /// Minimum distance from tip required for pruning
@@ -296,9 +298,8 @@ impl<TX: DbTx + 'static, N: NodeTypes> DatabaseProvider<TX, N> {
 
         if storage_v2 {
             let batches = std::mem::take(&mut *self.pending_rocksdb_batches.lock());
-            for batch in batches {
-                self.rocksdb_provider.commit_batch(batch)?;
-            }
+            let history_shards = self.pending_history_shards.lock().take();
+            self.rocksdb_provider.commit_batches(batches, history_shards)?;
         }
 
         self.static_file_provider.commit()?;
@@ -349,10 +350,8 @@ impl<TX, N: NodeTypes> RocksDBProviderFactory for DatabaseProvider<TX, N> {
 
     fn commit_pending_rocksdb_batches(&self) -> ProviderResult<()> {
         let batches = std::mem::take(&mut *self.pending_rocksdb_batches.lock());
-        for batch in batches {
-            self.rocksdb_provider.commit_batch(batch)?;
-        }
-        Ok(())
+        let history_shards = self.pending_history_shards.lock().take();
+        self.rocksdb_provider.commit_batches(batches, history_shards)
     }
 }
 
@@ -396,6 +395,7 @@ impl<TX: DbTxMut, N: NodeTypes> DatabaseProvider<TX, N> {
             db_path,
             rocksdb_history_snapshot: OnceLock::new(),
             pending_rocksdb_batches: Default::default(),
+            pending_history_shards: Default::default(),
             commit_order,
             minimum_pruning_distance: MINIMUM_UNWIND_SAFE_DISTANCE,
             metrics,
@@ -529,6 +529,7 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
             prune_tx_lookup: self.prune_modes.transaction_lookup,
             storage_settings: self.cached_storage_settings(),
             pending_batches: self.pending_rocksdb_batches.clone(),
+            pending_history_shards: self.pending_history_shards.clone(),
         }
     }
 
@@ -1041,6 +1042,7 @@ impl<TX: DbTx + 'static, N: NodeTypesForProvider> DatabaseProvider<TX, N> {
             db_path,
             rocksdb_history_snapshot: OnceLock::new(),
             pending_rocksdb_batches: Default::default(),
+            pending_history_shards: Default::default(),
             commit_order: CommitOrder::Normal,
             minimum_pruning_distance: MINIMUM_UNWIND_SAFE_DISTANCE,
             metrics,
@@ -4238,9 +4240,8 @@ impl<TX: DbTx + 'static, N: NodeTypes> DBProvider for DatabaseProvider<TX, N> {
 
             let start = Instant::now();
             let batches = std::mem::take(&mut *self.pending_rocksdb_batches.lock());
-            for batch in batches {
-                self.rocksdb_provider.commit_batch(batch)?;
-            }
+            let history_shards = self.pending_history_shards.lock().take();
+            self.rocksdb_provider.commit_batches(batches, history_shards)?;
             timings.rocksdb = start.elapsed();
 
             let start = Instant::now();
