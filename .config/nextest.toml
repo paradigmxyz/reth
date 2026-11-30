@@ -115,6 +115,8 @@ not (
     test(=backfill::stream::tests::test_single_blocks) or
     test(=manager::tests::exex_handle_new) or
     test(=manager::tests::late_reverted_acknowledgement_does_not_skip_replacement) or
+    test(=manager::tests::manager_retains_a_checkpoint_ahead_of_the_provider) or
+    test(=manager::tests::reverted_checkpoint_history_backpressures_at_its_limit) or
     test(=manager::tests::test_deadlock_manager_wakes_after_buffer_clears) or
     test(=manager::tests::test_exex_wal) or
     test(=manager::tests::test_notification_if_finished_height_gt_chain_tip) or
@@ -132,6 +134,10 @@ not (
     test(=notifications::tests::exex_notifications_same_head_reorg_at_head) or
     test(=notifications::tests::exex_notifications_same_head_skips_reorg_to_head) or
     test(=notifications::tests::rewind_cancels_unread_backfill_before_polling_missing_height) or
+    test(=notifications::tests::backfill_does_not_grow_to_a_later_fork) or
+    test(=notifications::tests::backfill_replay_buffer_applies_backpressure_at_capacity) or
+    test(=notifications::tests::missing_backfill_height_waits_for_the_rewind_notification) or
+    test(=notifications::tests::successive_rewinds_discard_buffered_commits_without_a_parent) or
     test(=notifications::tests::test_notifications_ahead_of_head)
   )) or
   binary_id(=reth-exex-test-utils) or
@@ -329,6 +335,7 @@ not (
     test(=otterscan::tests::trace_methods_wait_for_tracing_permit) or
     test(=otterscan::tests::unknown_transactions_and_unimplemented_history_remain_distinct) or
     test(=reth::tests::balance_changes_ignore_account_existence) or
+    test(=reth::tests::finalized_prefix_is_sent_in_both_rewind_event_orders) or
     test(=trace::tests::genesis_block_has_no_reward_trace) or
     test(=trace::tests::replay_block_shares_byte_limit) or
     test(=trace::tests::replay_block_vmtrace_includes_root_and_callcode_bytecode) or
@@ -420,6 +427,8 @@ not (
     test(=provider::tests::historical_reads_during_genesis_pruning)
   )) or
   (binary_id(=reth-transaction-pool) and (
+    test(=pool::tests::orphan_cleanup_preserves_concurrent_readmission) or
+    test(=pool::tests::orphan_cleanup_waits_for_cached_sidecar_admission) or
     test(=maintain::tests::test_save_local_txs_backup)
   )) or
   (binary_id(=reth-trie) and (

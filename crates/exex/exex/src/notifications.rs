@@ -1,4 +1,7 @@
-use crate::{BackfillJobFactory, ExExNotification, StreamBackfillJob, WalHandle};
+use crate::{
+    manager::DEFAULT_EXEX_MANAGER_CAPACITY, BackfillJobFactory, ExExNotification,
+    StreamBackfillJob, WalHandle,
+};
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
 use futures::{Stream, StreamExt};
@@ -323,7 +326,7 @@ where
     evm_config: E,
     notifications: Receiver<ExExNotification<E::Primitives>>,
     wal_handle: WalHandle<E::Primitives>,
-    /// The last backfilled head, moved to the fork block when a yielded notification reverts it.
+    /// The last head delivered to the extension, including live and buffered notifications.
     initial_exex_head: ExExHead,
 
     /// If true, then we need to check if the ExEx head is on the canonical chain and if not,
@@ -422,16 +425,8 @@ where
             ))
         };
 
-        // Update the head block hash to the parent hash of the first committed block.
-        let committed_chain = notification.committed_chain().unwrap();
-        let new_exex_head =
-            (committed_chain.first().parent_hash(), committed_chain.first().number() - 1).into();
-        debug!(target: "exex::notifications", old_exex_head = ?self.initial_exex_head.block, new_exex_head = ?new_exex_head, "ExEx head updated");
-        self.initial_exex_head.block = new_exex_head;
-
-        // Return an inverted notification. See the documentation for
-        // `ExExNotification::into_inverted`.
-        Ok(Some(notification.into_inverted()))
+        // Startup rollback must obey the same applied-prefix rule as live rewinds.
+        Ok(self.project_notification(notification.into_inverted()))
     }
 
     /// Compares the node head against the ExEx head, and backfills if needed.
@@ -472,12 +467,12 @@ where
         Ok(())
     }
 
-    /// Moves the ExEx head to the fork block if the notification yielded to the ExEx reverts it,
-    /// so that commits of the new branch at or below the old head are not skipped.
-    fn revert_exex_head(&mut self, notification: &ExExNotification<E::Primitives>) {
-        if let Some(reverted) = notification.reverted_chain() {
-            rewind_to_fork_block(&mut self.initial_exex_head.block, &reverted);
-        }
+    /// Projects a notification onto the branch prefix actually delivered to this extension.
+    fn project_notification(
+        &mut self,
+        notification: ExExNotification<E::Primitives>,
+    ) -> Option<ExExNotification<E::Primitives>> {
+        project_notification(&mut self.initial_exex_head.block, notification)
     }
 }
 
@@ -492,6 +487,84 @@ pub(crate) fn rewind_to_fork_block<N: NodePrimitives>(
 ) {
     if reverted.block_number(block.hash) == Some(block.number) {
         *block = reverted.fork_block();
+    }
+}
+
+/// Keeps only blocks in the requested inclusive range, with their execution and cached data.
+fn chain_segment<N: NodePrimitives>(chain: &Arc<Chain<N>>, start: u64, end: u64) -> Arc<Chain<N>> {
+    if start == chain.first().number() && end == chain.tip().number() {
+        return chain.clone()
+    }
+    let mut outcome = chain.execution_outcome().clone();
+    if start > chain.first().number() && !outcome.is_empty() {
+        outcome = outcome.split_at(start).1;
+    }
+    if end < chain.tip().number() {
+        outcome.revert_to(end);
+    }
+    let mut segment = Chain::new(
+        chain.blocks().range(start..=end).map(|(_, block)| block.clone()),
+        outcome,
+        chain
+            .trie_data()
+            .range(start..=end)
+            .map(|(number, data)| (*number, data.clone()))
+            .collect(),
+    );
+    for (number, bal) in chain.bals().range(start..=end) {
+        segment.insert_bal(*number, bal.clone());
+    }
+    Arc::new(segment)
+}
+
+/// Removes a reverted suffix from buffered commits without discarding their rollback sides.
+fn trim_pending<N: NodePrimitives>(pending: &mut VecDeque<ExExNotification<N>>, fork: u64) {
+    pending.retain_mut(|notification| {
+        let old = notification.reverted_chain();
+        let new = notification.committed_chain().and_then(|new| {
+            (new.first().number() <= fork)
+                .then(|| chain_segment(&new, new.first().number(), new.tip().number().min(fork)))
+        });
+        *notification = match (old, new) {
+            (Some(old), Some(new)) => ExExNotification::ChainReorged { old, new },
+            (Some(old), None) => ExExNotification::ChainReverted { old },
+            (None, Some(new)) => ExExNotification::ChainCommitted { new },
+            (None, None) => return false,
+        };
+        true
+    });
+}
+
+/// Reverts only applied blocks and suppresses already delivered commit prefixes.
+fn project_notification<N: NodePrimitives>(
+    head: &mut BlockNumHash,
+    notification: ExExNotification<N>,
+) -> Option<ExExNotification<N>> {
+    // The replacement side may already have been backfilled on the new canonical branch.
+    if notification.committed_chain().is_some_and(|new| new.tip().num_hash() == *head) {
+        return None
+    }
+    let old = notification.reverted_chain().and_then(|old| {
+        if old.block_number(head.hash) != Some(head.number) {
+            return None
+        }
+        let applied = chain_segment(&old, old.first().number(), head.number);
+        *head = old.fork_block();
+        Some(applied)
+    });
+    let new = notification.committed_chain().and_then(|new| {
+        (new.tip().number() > head.number).then(|| {
+            chain_segment(&new, new.first().number().max(head.number + 1), new.tip().number())
+        })
+    });
+    if let Some(new) = &new {
+        *head = new.tip().num_hash();
+    }
+    match (old, new) {
+        (Some(old), Some(new)) => Some(ExExNotification::ChainReorged { old, new }),
+        (Some(old), None) => Some(ExExNotification::ChainReverted { old }),
+        (None, Some(new)) => Some(ExExNotification::ChainCommitted { new }),
+        (None, None) => None,
     }
 }
 
@@ -525,11 +598,17 @@ where
         // yielded to the ExEx and stop at the fork before delivering the buffered revert.
         if this.backfill_job.is_some() {
             let mut restart = false;
-            while let Poll::Ready(Some(notification)) = this.notifications.poll_recv(cx) {
+            while this.pending_notifications.len() < DEFAULT_EXEX_MANAGER_CAPACITY &&
+                let Poll::Ready(Some(notification)) = this.notifications.poll_recv(cx)
+            {
                 if let Some(reverted) = notification.reverted_chain() {
-                    this.initial_local_head = reverted.fork_block();
+                    let fork = reverted.fork_block();
+                    trim_pending(&mut this.pending_notifications, fork.number);
+                    if fork.number < this.initial_local_head.number {
+                        this.initial_local_head = fork;
+                        restart = true;
+                    }
                     this.pending_notifications.push_back(notification);
-                    restart = true;
                 } else if notification
                     .committed_chain()
                     .is_none_or(|chain| chain.tip().number() > this.initial_local_head.number)
@@ -545,45 +624,45 @@ where
             }
         }
         if let Some(backfill_job) = &mut this.backfill_job {
-            if let Some(chain) = ready!(backfill_job.poll_next_unpin(cx)).transpose()? {
-                this.initial_exex_head.block = chain.tip().num_hash();
-                return Poll::Ready(Some(Ok(ExExNotification::ChainCommitted {
-                    new: Arc::new(chain),
-                })))
+            match ready!(backfill_job.poll_next_unpin(cx)) {
+                Some(Ok(chain)) => {
+                    this.initial_exex_head.block = chain.tip().num_hash();
+                    return Poll::Ready(Some(Ok(ExExNotification::ChainCommitted {
+                        new: Arc::new(chain),
+                    })))
+                }
+                Some(Err(err)) => {
+                    // The provider can publish the rewind before its notification reaches us.
+                    // Retry only the retained prefix instead of failing on a removed height.
+                    let head: BlockNumHash = this.provider.chain_info()?.into();
+                    if head.number >= this.initial_local_head.number {
+                        return Poll::Ready(Some(Err(err.into())))
+                    }
+                    trim_pending(&mut this.pending_notifications, head.number);
+                    this.initial_local_head = head;
+                    this.backfill_job = None;
+                    this.pending_check_backfill = true;
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending
+                }
+                None => {}
             }
             this.backfill_job = None;
         }
 
-        // 4. Deliver any notifications that were buffered during backfill
-        if let Some(notification) = this.pending_notifications.pop_front() {
-            this.revert_exex_head(&notification);
-            return Poll::Ready(Some(Ok(notification)))
-        }
-
-        // 5. Otherwise advance the regular event stream
+        // 4. Replay buffered and live notifications against the same delivered cursor.
         loop {
-            let Some(notification) = ready!(this.notifications.poll_recv(cx)) else {
-                return Poll::Ready(None)
-            };
-
-            // 6. Skip notifications the ExEx already has.
-            if let Some(committed) = notification.committed_chain() {
-                let exex_head = this.initial_exex_head.block;
-                let processed = if notification.reverted_chain().is_some() {
-                    // A reorg may unwind blocks the ExEx processed, so skip it only if its new
-                    // chain ends at the ExEx head.
-                    committed.tip().num_hash() == exex_head
-                } else {
-                    // Inclusive check because we should start with `exex.head + 1`.
-                    exex_head.number >= committed.tip().number()
+            let notification = if let Some(notification) = this.pending_notifications.pop_front() {
+                notification
+            } else {
+                let Some(notification) = ready!(this.notifications.poll_recv(cx)) else {
+                    return Poll::Ready(None)
                 };
-                if processed {
-                    continue
-                }
+                notification
+            };
+            if let Some(notification) = this.project_notification(notification) {
+                return Poll::Ready(Some(Ok(notification)))
             }
-            this.revert_exex_head(&notification);
-
-            return Poll::Ready(Some(Ok(notification)))
         }
     }
 }
@@ -594,6 +673,7 @@ mod tests {
     use crate::Wal;
     use alloy_consensus::Header;
     use alloy_eips::BlockNumHash;
+    use alloy_primitives::B256;
     use eyre::OptionExt;
     use futures::StreamExt;
     use reth_chain_state::CanonicalInMemoryStateWriter;
@@ -601,6 +681,7 @@ mod tests {
     use reth_db_common::init::init_genesis;
     use reth_ethereum_primitives::Block;
     use reth_evm_ethereum::EthEvmConfig;
+    use reth_execution_types::ExecutionOutcome;
     use reth_primitives_traits::{Block as _, RecoveredBlock};
     use reth_provider::{
         providers::BlockchainProvider,
@@ -914,7 +995,12 @@ mod tests {
         .with_head(ExExHead { block: a1.num_hash() });
 
         // The unread, reverted A2 is no longer backfilled before delivering the revert.
-        assert_eq!(notifications.next().await.transpose()?, Some(revert));
+        assert_eq!(
+            notifications.next().await.transpose()?,
+            Some(ExExNotification::ChainReverted {
+                old: Arc::new(Chain::new(vec![a1], Default::default(), BTreeMap::new())),
+            })
+        );
 
         notifications_tx.send(commit.clone()).await?;
         drop(notifications_tx);
@@ -999,7 +1085,7 @@ mod tests {
         let reorg = ExExNotification::ChainReorged {
             old: Arc::new(Chain::new(vec![sibling_block], Default::default(), BTreeMap::new())),
             new: Arc::new(Chain::new(
-                vec![head_block, child_block],
+                vec![head_block, child_block.clone()],
                 Default::default(),
                 BTreeMap::new(),
             )),
@@ -1017,7 +1103,12 @@ mod tests {
         )
         .with_head(ExExHead { block: head });
 
-        assert_eq!(notifications.next().await.transpose()?, Some(reorg));
+        assert_eq!(
+            notifications.next().await.transpose()?,
+            Some(ExExNotification::ChainCommitted {
+                new: Arc::new(Chain::new([child_block], Default::default(), Default::default())),
+            })
+        );
 
         Ok(())
     }
@@ -1386,12 +1477,229 @@ mod tests {
             old: Arc::new(Chain::new(vec![old], Default::default(), Default::default())),
         };
         tx.send(revert.clone()).await?;
+        drop(tx);
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
             .await?
             .transpose()?;
-        assert_eq!(result, Some(revert));
+        assert_eq!(result, None);
         assert!(stream.backfill_job.is_none());
         assert_eq!(stream.initial_local_head, fork);
+        Ok(())
+    }
+
+    /// Builds a contiguous segment with a receipt entry for every block.
+    fn segment(first: u64, last: u64, parent: B256, tag: u8) -> Arc<Chain> {
+        let mut parent = parent;
+        let blocks = (first..=last)
+            .map(|number| {
+                let mut block = RecoveredBlock::<Block>::default();
+                block.set_block_number(number);
+                block.set_parent_hash(parent);
+                block.set_hash(B256::with_last_byte(tag + number as u8));
+                parent = block.hash();
+                block
+            })
+            .collect::<Vec<_>>();
+        Arc::new(Chain::new(
+            blocks,
+            ExecutionOutcome {
+                first_block: first,
+                receipts: vec![vec![]; (last - first + 1) as usize],
+                ..Default::default()
+            },
+            Default::default(),
+        ))
+    }
+
+    #[test]
+    fn rollback_is_projected_onto_applied_prefix() {
+        let old = segment(1, 5, B256::ZERO, 0);
+        for applied in 0..=5 {
+            let mut head =
+                if applied == 0 { old.fork_block() } else { old.blocks()[&applied].num_hash() };
+            let result = project_notification(
+                &mut head,
+                ExExNotification::ChainReverted { old: old.clone() },
+            );
+            if applied == 0 {
+                assert!(result.is_none());
+            } else {
+                let reverted = result.unwrap().reverted_chain().unwrap();
+                assert_eq!(reverted.range(), 1..=applied);
+                assert_eq!(reverted.execution_outcome().receipts.len(), applied as usize);
+            }
+            assert_eq!(head, old.fork_block());
+        }
+        // No old blocks were delivered, but the replacement must still be applied.
+        let new = segment(1, 2, B256::ZERO, 10);
+        let mut head = old.fork_block();
+        assert_eq!(
+            project_notification(
+                &mut head,
+                ExExNotification::ChainReorged { old, new: new.clone() }
+            ),
+            Some(ExExNotification::ChainCommitted { new: new.clone() })
+        );
+        assert_eq!(head, new.tip().num_hash());
+    }
+
+    #[test]
+    fn live_commits_advance_cursor_and_duplicate_prefixes_are_skipped() {
+        let chain = segment(1, 5, B256::ZERO, 0);
+        let mut head = chain.blocks()[&2].num_hash();
+        let result = project_notification(
+            &mut head,
+            ExExNotification::ChainCommitted { new: chain.clone() },
+        )
+        .unwrap();
+        let committed = result.committed_chain().unwrap();
+        assert_eq!(committed.range(), 3..=5);
+        assert_eq!(committed.execution_outcome().first_block, 3);
+        assert_eq!(committed.execution_outcome().receipts.len(), 3);
+        assert_eq!(head, chain.tip().num_hash());
+        assert!(project_notification(
+            &mut head,
+            ExExNotification::ChainCommitted { new: chain.clone() }
+        )
+        .is_none());
+        assert!(project_notification(&mut head, ExExNotification::ChainReverted { old: chain })
+            .is_some());
+        assert_eq!(head.number, 0);
+    }
+
+    #[tokio::test]
+    async fn backfill_does_not_grow_to_a_later_fork() -> eyre::Result<()> {
+        let (provider, a1, _) = same_head_setup()?;
+        let temp = tempfile::tempdir()?;
+        let wal = Wal::new(temp.path())?;
+        let a2 = segment(2, 2, a1.hash(), 10);
+        let old = segment(3, 3, a2.tip().hash(), 20);
+        let commit = ExExNotification::ChainCommitted { new: a2 };
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(commit.clone()).await?;
+        tx.send(ExExNotification::ChainReverted { old }).await?;
+        drop(tx);
+        let mut stream = ExExNotificationsWithHead::new(
+            a1.num_hash(),
+            provider,
+            EthEvmConfig::mainnet(),
+            rx,
+            wal.handle(),
+            ExExHead { block: BlockNumHash::new(0, a1.parent_hash()) },
+        );
+        assert_eq!(
+            stream.next().await.transpose()?.unwrap().committed_chain().unwrap().tip().hash(),
+            a1.hash()
+        );
+        assert_eq!(stream.initial_local_head, a1.num_hash());
+        assert_eq!(stream.next().await.transpose()?, Some(commit));
+        assert_eq!(stream.next().await.transpose()?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn successive_rewinds_discard_buffered_commits_without_a_parent() -> eyre::Result<()> {
+        let (provider, a1, _) = same_head_setup()?;
+        let temp = tempfile::tempdir()?;
+        let wal = Wal::new(temp.path())?;
+        let old = segment(2, 3, a1.hash(), 10);
+        let replacement = segment(3, 3, old.blocks()[&2].hash(), 20);
+        let second = old.blocks()[&2].as_ref().clone();
+        let second = Arc::new(Chain::new(
+            [second, replacement.tip().clone()],
+            Default::default(),
+            Default::default(),
+        ));
+        let final_commit = ExExNotification::ChainCommitted { new: segment(2, 2, a1.hash(), 30) };
+        let (tx, rx) = mpsc::channel(4);
+        tx.send(ExExNotification::ChainReverted { old: chain_segment(&old, 3, 3) }).await?;
+        tx.send(ExExNotification::ChainCommitted { new: replacement }).await?;
+        tx.send(ExExNotification::ChainReverted { old: second }).await?;
+        tx.send(final_commit.clone()).await?;
+        drop(tx);
+        let mut stream = ExExNotificationsWithHead::new(
+            old.tip().num_hash(),
+            provider,
+            EthEvmConfig::mainnet(),
+            rx,
+            wal.handle(),
+            ExExHead { block: BlockNumHash::new(0, a1.parent_hash()) },
+        );
+        assert_eq!(
+            stream.next().await.transpose()?.unwrap().committed_chain().unwrap().tip().hash(),
+            a1.hash()
+        );
+        assert_eq!(stream.next().await.transpose()?, Some(final_commit));
+        assert_eq!(stream.next().await.transpose()?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn missing_backfill_height_waits_for_the_rewind_notification() -> eyre::Result<()> {
+        let factory = create_test_provider_factory();
+        let genesis = init_genesis(&factory)?;
+        let provider = BlockchainProvider::new(factory)?;
+        let temp = tempfile::tempdir()?;
+        let wal = Wal::new(temp.path())?;
+        let (tx, rx) = mpsc::channel(1);
+        let old = segment(1, 3, genesis, 10);
+        let mut stream = ExExNotificationsWithHead::new(
+            old.tip().num_hash(),
+            provider,
+            EthEvmConfig::mainnet(),
+            rx,
+            wal.handle(),
+            ExExHead { block: old.fork_block() },
+        );
+        // The provider already exposes the lower head, but the manager has not sent its revert.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            futures::future::poll_fn(|cx| {
+                assert!(stream.poll_next_unpin(cx).is_pending());
+                if stream.initial_local_head.number == 0 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+        )
+        .await?;
+        tx.send(ExExNotification::ChainReverted { old }).await?;
+        drop(tx);
+        assert_eq!(stream.next().await.transpose()?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn backfill_replay_buffer_applies_backpressure_at_capacity() -> eyre::Result<()> {
+        let (provider, a1, _) = same_head_setup()?;
+        let temp = tempfile::tempdir()?;
+        let wal = Wal::new(temp.path())?;
+        let a2 = segment(2, 2, a1.hash(), 10);
+        let buffered = ExExNotification::ChainCommitted { new: a2.clone() };
+        let probe = ExExNotification::ChainCommitted { new: segment(3, 3, a2.tip().hash(), 20) };
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(probe.clone()).await?;
+        let mut stream = ExExNotificationsWithHead::new(
+            a1.num_hash(),
+            provider,
+            EthEvmConfig::mainnet(),
+            rx,
+            wal.handle(),
+            ExExHead { block: BlockNumHash::new(0, a1.parent_hash()) },
+        );
+        stream.pending_notifications =
+            std::iter::repeat_n(buffered.clone(), DEFAULT_EXEX_MANAGER_CAPACITY).collect();
+        assert_eq!(
+            stream.next().await.transpose()?.unwrap().committed_chain().unwrap().tip().hash(),
+            a1.hash()
+        );
+        assert_eq!(stream.pending_notifications.len(), DEFAULT_EXEX_MANAGER_CAPACITY);
+        assert_eq!(tx.capacity(), 0);
+        drop(tx);
+        assert_eq!(stream.next().await.transpose()?, Some(buffered));
+        assert_eq!(stream.next().await.transpose()?, Some(probe));
+        assert_eq!(stream.next().await.transpose()?, None);
         Ok(())
     }
 }

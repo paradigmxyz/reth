@@ -335,7 +335,7 @@ where
     }
 }
 
-/// Buffers committed chain notifications and emits them when a new finalized block is received.
+/// Emits buffered finalized prefixes after either canonical or finality updates.
 async fn finalized_chain_notifications<N>(
     sink: SubscriptionSink,
     mut canon_stream: reth_chain_state::CanonStateNotificationStream<N>,
@@ -344,6 +344,7 @@ async fn finalized_chain_notifications<N>(
     N: NodePrimitives,
 {
     let mut buffered: Vec<CanonStateNotification<N>> = Vec::new();
+    let mut finalized_num = None;
 
     loop {
         tokio::select! {
@@ -389,39 +390,39 @@ async fn finalized_chain_notifications<N>(
             }
             maybe_finalized = finalized_stream.next() => {
                 let Some(finalized_header) = maybe_finalized else { break };
-                let finalized_num = finalized_header.number();
-
-                let mut committed = Vec::new();
-                buffered.retain(|n| {
-                    if *n.committed().range().end() <= finalized_num {
-                        committed.push(n.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-
-                if committed.is_empty() {
-                    continue;
-                }
-
-                committed.sort_by_key(|n| *n.committed().range().start());
-
-                let msg = match SubscriptionMessage::new(
-                    sink.method_name(),
-                    sink.subscription_id(),
-                    &committed,
-                ) {
-                    Ok(msg) => msg,
-                    Err(err) => {
-                        tracing::error!(target: "rpc::reth", %err, "Failed to serialize finalized chain notification");
-                        break
-                    }
-                };
-                if sink.send(msg).await.is_err() {
-                    break;
-                }
+                finalized_num = Some(finalized_header.number());
             }
+        }
+        let Some(finalized_num) = finalized_num else { continue };
+        let mut committed = Vec::new();
+        buffered.retain(|n| {
+            if *n.committed().range().end() <= finalized_num {
+                committed.push(n.clone());
+                false
+            } else {
+                true
+            }
+        });
+
+        if committed.is_empty() {
+            continue;
+        }
+
+        committed.sort_by_key(|n| *n.committed().range().start());
+
+        let msg = match SubscriptionMessage::new(
+            sink.method_name(),
+            sink.subscription_id(),
+            &committed,
+        ) {
+            Ok(msg) => msg,
+            Err(err) => {
+                tracing::error!(target: "rpc::reth", %err, "Failed to serialize finalized chain notification");
+                break
+            }
+        };
+        if sink.send(msg).await.is_err() {
+            break;
         }
     }
 }
@@ -456,11 +457,17 @@ mod tests {
     use alloy_genesis::{Genesis, GenesisAccount};
     use alloy_primitives::Address;
     use evm2::evm::AccountInfo;
-    use reth_chainspec::ChainSpecBuilder;
+    use futures::FutureExt;
+    use reth_chain_state::CanonicalInMemoryStateWriter;
+    use reth_chainspec::{ChainSpecBuilder, MAINNET};
     use reth_db_common::init::init_genesis;
     use reth_primitives_traits::Block as _;
     use reth_provider::{
-        providers::BlockchainProvider, test_utils::create_test_provider_factory_with_chain_spec,
+        providers::BlockchainProvider,
+        test_utils::{
+            create_test_provider_factory_with_chain_spec,
+            create_test_provider_factory_with_in_memory_state_writer,
+        },
         BlockWriter,
     };
     use reth_trie_common::{bundle_state::BundleState, HashedPostState, KeccakKeyHasher};
@@ -551,5 +558,113 @@ mod tests {
                 (Address::with_last_byte(6), U256::ZERO),
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn finalized_prefix_is_sent_in_both_rewind_event_orders() {
+        let timeout = std::time::Duration::from_secs(5);
+        for finality_first in [false, true] {
+            let (sink_tx, mut sink_rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut module = jsonrpsee::RpcModule::new(sink_tx);
+            module
+                .register_subscription(
+                    "subscribe",
+                    "notification",
+                    "unsubscribe",
+                    |_, pending, sender| async move {
+                        sender.send(pending.accept().await.unwrap()).unwrap();
+                        jsonrpsee::core::SubscriptionResult::Ok(())
+                    },
+                )
+                .unwrap();
+            let (_, mut messages) = tokio::time::timeout(
+                timeout,
+                module.raw_json_request(
+                    r#"{"jsonrpc":"2.0","id":1,"method":"subscribe","params":[]}"#,
+                    16,
+                ),
+            )
+            .await
+            .expect("subscription acknowledgement")
+            .unwrap();
+            let sink = tokio::time::timeout(timeout, sink_rx.recv())
+                .await
+                .expect("accepted subscription sink")
+                .unwrap();
+            let (factory, writer) =
+                create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
+            let genesis = init_genesis(&factory).unwrap();
+            let mut source =
+                CanonicalInMemoryStateWriter::new(factory.chain_info_headers().unwrap(), writer);
+            let provider = BlockchainProvider::with_canonical_in_memory_state(
+                factory,
+                source.canonical_in_memory_state().clone(),
+            );
+            let (finalized, rx) = tokio::sync::watch::channel(None);
+            let mut task = Box::pin(finalized_chain_notifications(
+                sink,
+                provider.canonical_state_stream(),
+                reth_chain_state::ForkChoiceStream::new(rx),
+            ));
+            let mut parent = genesis;
+            let blocks = (1..=3)
+                .map(|number| {
+                    let block = reth_primitives_traits::RecoveredBlock::new_unhashed(
+                        Block {
+                            header: Header { number, parent_hash: parent, ..Default::default() },
+                            body: Default::default(),
+                        },
+                        Vec::new(),
+                    );
+                    parent = block.hash();
+                    block
+                })
+                .collect::<Vec<_>>();
+            let chain = Arc::new(Chain::new(
+                blocks.clone(),
+                ExecutionOutcome {
+                    first_block: 1,
+                    receipts: vec![vec![]; 3],
+                    ..Default::default()
+                },
+                Default::default(),
+            ));
+            source.notify_canon_state(CanonStateNotification::Commit { new: chain });
+            assert!(task.as_mut().now_or_never().is_none());
+            let revert = CanonStateNotification::Revert {
+                old: Arc::new(Chain::new(
+                    blocks[1..].iter().cloned(),
+                    Default::default(),
+                    Default::default(),
+                )),
+                tip: Arc::new(blocks[0].clone()),
+            };
+            if finality_first {
+                finalized.send(Some(blocks[0].clone_sealed_header())).unwrap();
+            } else {
+                source.notify_canon_state(revert.clone());
+            }
+            assert!(task.as_mut().now_or_never().is_none());
+            assert!(messages.try_recv().is_err());
+            if finality_first {
+                source.notify_canon_state(revert);
+            } else {
+                finalized.send(Some(blocks[0].clone_sealed_header())).unwrap();
+            }
+            assert!(task.as_mut().now_or_never().is_none());
+            let message: serde_json::Value = serde_json::from_str(
+                &messages
+                    .try_recv()
+                    .expect("finalized prefix emitted without another finality event"),
+            )
+            .unwrap();
+            let notifications: Vec<CanonStateNotification> =
+                serde_json::from_value(message["params"]["result"].clone()).unwrap();
+            assert_eq!(notifications.len(), 1);
+            assert_eq!(notifications[0].committed().range(), 1..=1);
+            assert_eq!(notifications[0].committed().execution_outcome().receipts.len(), 1);
+            assert!(task.as_mut().now_or_never().is_none());
+            assert!(messages.try_recv().is_err());
+        }
     }
 }
