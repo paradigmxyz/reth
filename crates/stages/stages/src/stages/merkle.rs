@@ -1086,19 +1086,35 @@ mod tests {
         .unwrap();
         assert_eq!(rebuild(&db), accounts.len() as u64);
 
-        // One also replaces a bound checkpoint, keeping the binding of the one it replaced.
+        // One also replaces a bound checkpoint with its own toward another block at the same
+        // height, keeping the binding of the one it replaced.
         let checkpoint = pause_rebuild(&db);
         db.commit_with_provider(|provider| {
             stage
                 .save_resumable_execution_checkpoint(provider, &checkpoint, target.hash())
                 .unwrap();
-            let replaced = MerkleCheckpoint { walker_stack: Vec::new(), ..checkpoint.clone() };
+            Ok(())
+        })
+        .unwrap();
+        let first = *accounts.iter().min_by_key(|address| keccak256(address)).unwrap();
+        let (_, original) = db
+            .table::<tables::HashedAccounts>()
+            .unwrap()
+            .into_iter()
+            .find(|(key, _)| *key == keccak256(first))
+            .unwrap();
+        let changed = Account { balance: U256::MAX, ..Default::default() };
+        db.insert_accounts_and_storages([(first, (changed, []))]).unwrap();
+        let replaced = pause_rebuild(&db);
+        assert!(keccak256(first) <= replaced.last_account_key);
+        db.commit_with_provider(|provider| {
             let mut buf = Vec::new();
             replaced.to_compact(&mut buf);
             provider.save_stage_checkpoint_progress(StageId::MerkleExecute, buf).unwrap();
             Ok(())
         })
         .unwrap();
+        db.insert_accounts_and_storages([(first, (original, []))]).unwrap();
         assert_eq!(rebuild(&db), accounts.len() as u64);
 
         // The public writer does not bind its checkpoint either.
