@@ -1571,6 +1571,22 @@ mod tests {
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
     }
 
+    #[reth_concurrency::test]
+    async fn panicking_fetch_reports_cache_service_unavailable() {
+        let (started_tx, _started_rx) = mpsc::sync_channel(1);
+        // The fetch unwraps a receive from this channel, so it panics once the sender is gone.
+        let (_, release_rx) = mpsc::sync_channel(1);
+        let cache = EthStateCache::<EthPrimitives>::spawn_with(
+            TestBalProvider::new_blocking(started_tx, release_rx),
+            EthStateCacheConfig { max_bals: 4, ..Default::default() },
+            Runtime::test(),
+        );
+
+        let err = cache.get_bal(B256::repeat_byte(0x78)).await.unwrap_err();
+
+        assert!(err.is_other::<CacheServiceUnavailable>());
+    }
+
     #[derive(Clone, Debug, Default)]
     struct TestBalProvider {
         bal_store: BalStoreHandle,

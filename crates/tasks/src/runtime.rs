@@ -588,7 +588,10 @@ impl Runtime {
     pub fn spawn_blocking_task_detached(&self, fut: impl Future<Output = ()> + Send + 'static) {
         #[cfg(all(feature = "fuzz", dst))]
         if runtime::Runtime::local_services(self.handle()).is_some() {
-            drop(shuttle::future::spawn(self.regular_task(fut.boxed(), &TaskKind::Blocking)));
+            // The blocking pool keeps a worker's panic in its join handle. A Shuttle task that
+            // unwinds fails the execution, so the panic is caught here instead.
+            let task = self.regular_task(fut.boxed(), &TaskKind::Blocking);
+            drop(shuttle::future::spawn(std::panic::AssertUnwindSafe(task).catch_unwind()));
             return;
         }
         self.spawn_blocking_task(fut);
