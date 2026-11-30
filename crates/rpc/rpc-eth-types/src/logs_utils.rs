@@ -5,7 +5,7 @@
 use crate::EthApiError;
 use alloy_consensus::{transaction::TxHashRef, BlockHeader, TxReceipt};
 use alloy_primitives::TxHash;
-use alloy_rpc_types_eth::{Filter, Log};
+use alloy_rpc_types_eth::{Log, LogFilterMatcher};
 use jsonrpsee_types::ErrorObject;
 use reth_chainspec::ChainInfo;
 use reth_errors::ProviderError;
@@ -18,10 +18,10 @@ use std::sync::Arc;
 use thiserror::Error;
 
 /// Returns all matching and converted logs of a block's receipts when the transaction hashes are
-/// known.
-pub fn matching_block_logs_with_tx_hashes<'a, I, R, C>(
+/// known. Pass a prepared matcher to reuse its address and topic constraints across blocks.
+pub fn matching_block_logs_with_tx_hashes<'a, 'f, I, R, C>(
     converter: &C,
-    filter: &Filter,
+    filter: impl Into<LogFilterMatcher<'f>>,
     header: &SealedHeaderFor<C::Primitives>,
     tx_hashes_and_receipts: I,
     removed: bool,
@@ -31,14 +31,15 @@ where
     R: TxReceipt<Log = alloy_primitives::Log> + 'a,
     C: RpcConvert<Primitives: NodePrimitives<Receipt = R>>,
 {
+    let matcher = filter.into();
     let block_num_hash = header.num_hash();
-    if !filter.matches_block(&block_num_hash) {
+    if !matcher.filter().matches_block(&block_num_hash) {
         return Ok(vec![])
     }
 
     // An empty address/topic set matches any bloom, so this can only skip blocks that have no
     // matching logs.
-    if !filter.matches_bloom(header.logs_bloom()) {
+    if !matcher.filter().matches_bloom(header.logs_bloom()) {
         return Ok(vec![])
     }
 
@@ -49,7 +50,7 @@ where
     // Iterate over transaction hashes and receipts and append matching logs.
     for (receipt_idx, (tx_hash, receipt)) in tx_hashes_and_receipts.into_iter().enumerate() {
         for log in receipt.logs() {
-            if filter.matches(log) {
+            if matcher.matches(log) {
                 let log = Log {
                     inner: log.clone(),
                     block_hash: Some(block_num_hash.hash),
@@ -79,14 +80,15 @@ pub enum ProviderOrBlock<'a, P: BlockReader> {
 }
 
 /// Appends all matching and converted logs of a block's receipts.
-/// If the log matches, look up the corresponding transaction hash.
+/// If the log matches, look up the corresponding transaction hash. Pass a prepared matcher
+/// when scanning multiple blocks with the same filter.
 ///
 /// Returns the total length in bytes of the topics and data of the appended logs.
-pub fn append_matching_block_logs<P, C>(
+pub fn append_matching_block_logs<'f, P, C>(
     all_logs: &mut Vec<RpcLog<C::Network>>,
     converter: &C,
     provider_or_block: ProviderOrBlock<'_, P>,
-    filter: &Filter,
+    filter: impl Into<LogFilterMatcher<'f>>,
     header: &SealedHeaderFor<C::Primitives>,
     receipts: &[P::Receipt],
     removed: bool,
@@ -139,16 +141,17 @@ where
 }
 
 /// Appends all matching and converted logs of a block's receipts, looking up the transaction hash
-/// of a receipt with a matching log through `tx_hash`.
+/// of a receipt with a matching log through `tx_hash`. A prepared matcher can be reused across
+/// calls.
 ///
 /// `tx_hash` is called with the index of the receipt in the block on the first matching log of the
 /// receipt, and again on its next matching log only if it returned `None`.
 ///
 /// Returns the total length in bytes of the topics and data of the appended logs.
-pub fn append_matching_block_logs_with<R, C, F>(
+pub fn append_matching_block_logs_with<'f, R, C, F>(
     all_logs: &mut Vec<RpcLog<C::Network>>,
     converter: &C,
-    filter: &Filter,
+    filter: impl Into<LogFilterMatcher<'f>>,
     header: &SealedHeaderFor<C::Primitives>,
     receipts: &[R],
     removed: bool,
@@ -159,8 +162,9 @@ where
     C: RpcConvert<Primitives: NodePrimitives<Receipt = R>>,
     F: FnMut(usize) -> Result<Option<TxHash>, EthApiError>,
 {
+    let matcher = filter.into();
     let block_num_hash = header.num_hash();
-    if !filter.matches_block(&block_num_hash) {
+    if !matcher.filter().matches_block(&block_num_hash) {
         return Ok(0);
     }
 
@@ -175,7 +179,7 @@ where
         let mut transaction_hash = None;
 
         for log in receipt.logs() {
-            if filter.matches(log) {
+            if matcher.matches(log) {
                 // if this is the first match in the receipt's logs, look up the transaction hash
                 if transaction_hash.is_none() {
                     transaction_hash = tx_hash(receipt_idx)?;

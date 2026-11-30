@@ -35,10 +35,11 @@ pub trait EthSubscriptions:
                 .map(|(block, receipts)| (block, receipts, false));
             let mut all_logs = Vec::new();
 
+            let matcher = filter.matcher();
             for (block, receipts, removed) in reverted.chain(committed) {
                 let result = logs_utils::matching_block_logs_with_tx_hashes(
                     converter,
-                    &filter,
+                    matcher,
                     block.sealed_header(),
                     block
                         .transactions_recovered()
