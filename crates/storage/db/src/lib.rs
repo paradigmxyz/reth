@@ -3,7 +3,7 @@
 //! This crate is an implementation of `reth-db-api` for MDBX, as well as a few other common
 //! database types. With both `fuzz` and `--cfg dst`, the root environment and open helpers
 //! select the disk-backed simulation backend in `dst`. `fuzz` alone retains native MDBX;
-//! [`mdbx`] remains available explicitly for differential comparison.
+//! [`mdbx`] remains available explicitly as the native backend.
 //!
 //! # Overview
 //!

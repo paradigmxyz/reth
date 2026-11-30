@@ -99,7 +99,3 @@ arbitrary = [
     "reth-prune-types/arbitrary",
 ]
 disable-lock = []
-
-[[example]]
-name = "differential"
-required-features = ["fuzz", "mdbx"]
