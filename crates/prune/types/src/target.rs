@@ -196,18 +196,24 @@ impl PruneModes {
                 }
             }
 
-            // History pruned through a block can't be reverted below it, whatever the mode.
-            // The database pruner can stop inside a block and record the block before it. The
-            // checkpoint itself is therefore unsafe: reverting to it needs the partly pruned
-            // changesets of the next block.
-            if let Some(pruned_block) = checkpoint.and_then(|checkpoint| checkpoint.1.block_number) &&
-                target_block <= pruned_block
+            if let Some((_, checkpoint)) = checkpoint &&
+                let Some(pruned_block) = checkpoint.block_number
             {
-                return Err(UnwindTargetPrunedError::TargetBelowPrunedHistory {
-                    target_block,
-                    history_type: history_type.clone(),
-                    pruned_block,
-                })
+                // An interrupted database prune can record the block before the one it deleted.
+                // At a completed Before cutoff, the next block was outside the pruning range.
+                let completed_cutoff = matches!(
+                    checkpoint.prune_mode,
+                    PruneMode::Before(cutoff) if cutoff.checked_sub(1) == Some(pruned_block)
+                );
+                if target_block < pruned_block ||
+                    (target_block == pruned_block && !completed_cutoff)
+                {
+                    return Err(UnwindTargetPrunedError::TargetBelowPrunedHistory {
+                        target_block,
+                        history_type: history_type.clone(),
+                        pruned_block,
+                    })
+                }
             }
         }
         Ok(())
@@ -310,16 +316,28 @@ mod tests {
         let before =
             PruneModes { account_history: Some(PruneMode::Before(500)), ..Default::default() };
         for prune_modes in [before, PruneModes::default()] {
-            assert!(prune_modes.ensure_unwind_target_unpruned(1000, 100, &checkpoints).is_err());
             assert_eq!(
-                prune_modes.ensure_unwind_target_unpruned(1000, 499, &checkpoints),
+                prune_modes.ensure_unwind_target_unpruned(1000, 498, &checkpoints),
+                Err(UnwindTargetPrunedError::TargetBelowPrunedHistory {
+                    target_block: 498,
+                    history_type: HistoryType::AccountHistory,
+                    pruned_block: 499
+                })
+            );
+            assert!(prune_modes.ensure_unwind_target_unpruned(1000, 499, &checkpoints).is_ok());
+
+            let incomplete = [(
+                PruneSegment::AccountHistory,
+                PruneCheckpoint { prune_mode: PruneMode::Before(501), ..checkpoints[0].1 },
+            )];
+            assert_eq!(
+                prune_modes.ensure_unwind_target_unpruned(1000, 499, &incomplete),
                 Err(UnwindTargetPrunedError::TargetBelowPrunedHistory {
                     target_block: 499,
                     history_type: HistoryType::AccountHistory,
                     pruned_block: 499
                 })
             );
-            assert!(prune_modes.ensure_unwind_target_unpruned(1000, 500, &checkpoints).is_ok());
         }
     }
 

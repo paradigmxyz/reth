@@ -778,11 +778,14 @@ mod tests {
     use assert_matches::assert_matches;
     use reth_consensus::ConsensusError;
     use reth_errors::ProviderError;
-    use reth_provider::test_utils::{
-        create_test_provider_factory, create_test_provider_factory_with_genesis_block_number,
-        MockNodeTypesWithDB,
+    use reth_provider::{
+        test_utils::{
+            create_test_provider_factory, create_test_provider_factory_with_genesis_block_number,
+            MockNodeTypesWithDB,
+        },
+        PruneCheckpointWriter,
     };
-    use reth_prune::PruneModes;
+    use reth_prune::{PruneCheckpoint, PruneModes, PruneSegment};
     use reth_testing_utils::generators::{self, random_block_with_parent};
     use tokio_stream::StreamExt;
 
@@ -1376,6 +1379,12 @@ mod tests {
         for target in [0, 2] {
             let factory = create_test_provider_factory();
             let provider = factory.database_provider_rw().unwrap();
+            provider
+                .save_prune_checkpoint(
+                    PruneSegment::AccountHistory,
+                    PruneCheckpoint::pruned_through(target),
+                )
+                .unwrap();
             for id in
                 [StageId::Headers, StageId::Execution, StageId::StorageHashing, StageId::Finish]
             {

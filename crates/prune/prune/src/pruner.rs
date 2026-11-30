@@ -11,7 +11,7 @@ use reth_provider::{
     DBProvider, DatabaseProviderFactory, PruneCheckpointReader, PruneCheckpointWriter,
     StageCheckpointReader,
 };
-use reth_prune_types::{PruneProgress, PrunedSegmentInfo, PrunerOutput, SegmentOutputCheckpoint};
+use reth_prune_types::{PruneProgress, PrunedSegmentInfo, PrunerOutput};
 use reth_stages_types::StageId;
 use reth_tokio_util::{EventSender, EventStream};
 use std::time::Duration;
@@ -244,15 +244,17 @@ where
                     provider,
                     PruneInput { previous_checkpoint, to_block, limiter: limiter.clone() },
                 )?;
-                // A wider retention window can leave no new range to prune. Refresh the stored
-                // policy anyway so availability RPCs do not advertise the previous distance.
-                if let Some(checkpoint) = segment_output.checkpoint.or_else(|| {
-                    previous_checkpoint
-                        .filter(|_| prune_mode.is_distance())
-                        .map(SegmentOutputCheckpoint::from_prune_checkpoint)
-                }) {
+                if let Some(checkpoint) = segment_output.checkpoint {
                     segment
                         .save_checkpoint(provider, checkpoint.as_prune_checkpoint(prune_mode))?;
+                } else if prune_mode.is_distance() &&
+                    let Some(mut checkpoint) = previous_checkpoint &&
+                    checkpoint.prune_mode != prune_mode
+                {
+                    // Refresh only this segment's policy. Saving receipt progress also writes the
+                    // log checkpoint, which must be preserved when no progress was reported.
+                    checkpoint.prune_mode = prune_mode;
+                    provider.save_prune_checkpoint(segment.segment(), checkpoint)?;
                 }
                 self.metrics
                     .get_prune_segment_metrics(segment.segment())

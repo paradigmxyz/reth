@@ -695,11 +695,18 @@ mod tests {
                         panic!("expected {segment} to be pruned through {boundary}");
                     };
                     assert_eq!((target_block, pruned_block), (boundary - 1, boundary));
-                    assert!(
-                        matches!(unwind(boundary), Err(UnwindTargetPrunedError::TargetBelowPrunedHistory {
-                        target_block, pruned_block, ..
-                    }) if target_block == boundary && pruned_block == boundary)
-                    );
+                    if matches!(selection, ComponentSelection::Since(_)) {
+                        unwind(boundary)?;
+                    } else {
+                        assert!(matches!(
+                            unwind(boundary),
+                            Err(UnwindTargetPrunedError::TargetBelowPrunedHistory {
+                                target_block,
+                                pruned_block,
+                                ..
+                            }) if target_block == boundary && pruned_block == boundary
+                        ));
+                    }
                     if boundary < tip {
                         unwind(boundary + 1)?;
                     }
