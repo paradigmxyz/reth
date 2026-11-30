@@ -1,15 +1,15 @@
 //! BAL read-set prewarming pool.
 
 use alloy_primitives::{Address, StorageKey};
+use reth_concurrency::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    channel,
+    channel::{Receiver, Sender},
+    thread::{self, Builder, JoinHandle},
+};
 use reth_execution_cache::{CachedStateProvider, ExecutionCache, TxPoolPrewarmCacheSnapshot};
 use reth_provider::{EvmStateProvider, EvmStateProviderBox, ProviderResult};
-use std::{
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc,
-    },
-    thread::JoinHandle,
-};
+use std::sync::Arc;
 use tokio::sync::oneshot;
 use tracing::{error, trace};
 
@@ -32,9 +32,12 @@ enum PrewarmMsg {
         build: Arc<BuildProviderFn>,
         caches: ExecutionCache,
         txpool_snapshot: Option<TxPoolPrewarmCacheSnapshot>,
+        /// Set for blocks begun with [`BalPrewarmPool::begin_cancellable_block`]: the worker opens
+        /// its read txn on its first warm target instead of now, and skips queued targets once
+        /// the flag is set.
         stop: Option<Arc<AtomicBool>>,
     },
-    /// Warm one target into the held provider's cache. Ignored if no provider is held or the
+    /// Warm one target into the held provider's cache. Ignored if no provider can be built or the
     /// block's stop flag is set.
     Warm(PrewarmTarget),
     /// Drop the held provider (and its read txn).
@@ -45,9 +48,11 @@ enum PrewarmMsg {
 #[derive(Debug)]
 pub struct BalPrewarmPool {
     /// One queue per worker. `BeginBlock`/`EndBlock` are broadcast to all; `Warm`s round-robin.
-    workers: Vec<crossbeam_channel::Sender<PrewarmMsg>>,
+    workers: Vec<Sender<PrewarmMsg>>,
     /// Round-robin cursor for distributing warm requests across workers.
     next: AtomicUsize,
+    /// Number of workers, starting from the first, that take part in the current block.
+    active: AtomicUsize,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -59,17 +64,22 @@ impl BalPrewarmPool {
         let mut workers = Vec::with_capacity(num_threads);
         let mut handles = Vec::with_capacity(num_threads);
         for i in 0..num_threads {
-            let (tx, rx) = crossbeam_channel::unbounded::<PrewarmMsg>();
+            let (tx, rx) = channel::unbounded::<PrewarmMsg>();
             workers.push(tx);
             handles.push(
-                std::thread::Builder::new()
+                Builder::new()
                     .name(format!("bal-prewarm-{i:03}"))
                     .spawn(move || prewarm_loop(rx))
                     .expect("spawn bal-prewarm thread"),
             );
         }
         trace!(target: "engine::tree::bal_prewarm_pool", num_threads, "BalPrewarmPool spawned");
-        Arc::new(Self { workers, next: AtomicUsize::new(0), handles })
+        Arc::new(Self {
+            workers,
+            next: AtomicUsize::new(0),
+            active: AtomicUsize::new(num_threads),
+            handles,
+        })
     }
 
     /// Begins a block: hands every worker the provider builder and shared cache so each opens its
@@ -80,11 +90,12 @@ impl BalPrewarmPool {
         caches: ExecutionCache,
         txpool_snapshot: Option<TxPoolPrewarmCacheSnapshot>,
     ) {
-        self.begin_block_inner(build, caches, txpool_snapshot, None);
+        self.begin_block_inner(build, caches, txpool_snapshot, None, self.workers.len());
     }
 
-    /// Like [`begin_block`](Self::begin_block), but workers skip the block's queued warm
-    /// targets once `stop` is set, so ending the block returns without loading them.
+    /// Begins a block on at most `workers` workers, which open their read txn on their first warm
+    /// target, so a block with few targets opens few read txns. Workers skip the block's queued
+    /// warm targets once `stop` is set, so ending the block returns without loading them.
     ///
     /// The block ends when the returned [`PrewarmBlock`] is dropped, also while unwinding, so the
     /// workers never keep the block's provider and cache.
@@ -94,8 +105,9 @@ impl BalPrewarmPool {
         caches: ExecutionCache,
         txpool_snapshot: Option<TxPoolPrewarmCacheSnapshot>,
         stop: Arc<AtomicBool>,
+        workers: usize,
     ) -> PrewarmBlock<'_> {
-        self.begin_block_inner(build, caches, txpool_snapshot, Some(stop));
+        self.begin_block_inner(build, caches, txpool_snapshot, Some(stop), workers);
         PrewarmBlock { pool: self }
     }
 
@@ -105,8 +117,12 @@ impl BalPrewarmPool {
         caches: ExecutionCache,
         txpool_snapshot: Option<TxPoolPrewarmCacheSnapshot>,
         stop: Option<Arc<AtomicBool>>,
+        workers: usize,
     ) {
-        for worker in &self.workers {
+        let active = workers.clamp(1, self.workers.len());
+        self.active.store(active, Ordering::Relaxed);
+        self.next.store(0, Ordering::Relaxed);
+        for worker in &self.workers[..active] {
             let _ = worker.send(PrewarmMsg::BeginBlock {
                 build: build.clone(),
                 caches: caches.clone(),
@@ -138,12 +154,13 @@ impl BalPrewarmPool {
     /// Ends the block: every worker drops its provider (and read txn) once it has drained the warm
     /// requests queued ahead of this message.
     ///
-    /// Blocks until all workers processed the end block message.
+    /// Blocks until all workers processed the end block message. Completion uses native Tokio in
+    /// all builds, so this wait does not yield to the fuzz scheduler.
     pub fn end_block(&self) {
         let (tx, rx) = oneshot::channel();
         let tx = Arc::new(SendOnDrop { sender: Some(tx) });
 
-        for worker in &self.workers {
+        for worker in &self.workers[..self.active.load(Ordering::Relaxed)] {
             let _ = worker.send(PrewarmMsg::EndBlock(tx.clone()));
         }
 
@@ -152,7 +169,7 @@ impl BalPrewarmPool {
     }
 
     fn send_warm(&self, target: PrewarmTarget) {
-        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
+        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.active.load(Ordering::Relaxed);
         let _ = self.workers[i].send(PrewarmMsg::Warm(target));
     }
 }
@@ -167,7 +184,7 @@ impl Drop for BalPrewarmPool {
     /// would deadlock.
     fn drop(&mut self) {
         self.workers.clear();
-        let current = std::thread::current().id();
+        let current = thread::current().id();
         for handle in self.handles.drain(..) {
             if handle.thread().id() != current &&
                 let Err(err) = handle.join()
@@ -207,10 +224,12 @@ pub const DEFAULT_BAL_PREWARM_THREADS: usize = 128;
 /// the workers on blocks whose read-set is concentrated in a few accounts.
 const WARM_BATCH_SIZE: usize = 8;
 
-fn prewarm_loop(rx: crossbeam_channel::Receiver<PrewarmMsg>) {
+fn prewarm_loop(rx: Receiver<PrewarmMsg>) {
     // The provider (and its MDBX read txn) held for the current block, between `BeginBlock` and
     // `EndBlock`. `None` while idle, so no read txn is pinned across the inter-block gap.
     let mut provider: Option<CachedStateProvider<EvmStateProviderBox>> = None;
+    // The current block's provider inputs, until the worker opens its read txn.
+    let mut pending: Option<PendingProvider> = None;
     // The current block's stop flag, if it can be cancelled.
     let mut stop: Option<Arc<AtomicBool>> = None;
 
@@ -218,23 +237,22 @@ fn prewarm_loop(rx: crossbeam_channel::Receiver<PrewarmMsg>) {
     while let Ok(msg) = rx.recv() {
         match msg {
             PrewarmMsg::BeginBlock { build, caches, txpool_snapshot, stop: block_stop } => {
+                let inputs = PendingProvider { build, caches, txpool_snapshot };
+                if block_stop.is_some() {
+                    pending = Some(inputs);
+                } else {
+                    provider = inputs.open();
+                }
                 stop = block_stop;
-                provider = match (build)() {
-                    Ok(inner) => Some(
-                        CachedStateProvider::new_prewarm(inner, caches)
-                            .with_txpool_snapshot(txpool_snapshot),
-                    ),
-                    Err(err) => {
-                        trace!(target: "engine::tree::bal_prewarm_pool", %err, "failed to build provider");
-                        None
-                    }
-                };
             }
             PrewarmMsg::Warm(target) => {
-                let Some(provider) = provider.as_ref() else { continue };
                 if stop.as_ref().is_some_and(|stop| stop.load(Ordering::Relaxed)) {
                     continue
                 }
+                if let Some(inputs) = pending.take() {
+                    provider = inputs.open();
+                }
+                let Some(provider) = provider.as_ref() else { continue };
                 match target {
                     PrewarmTarget::Account(addr, slots) => {
                         let _ = provider.basic_account(&addr);
@@ -251,8 +269,32 @@ fn prewarm_loop(rx: crossbeam_channel::Receiver<PrewarmMsg>) {
             }
             PrewarmMsg::EndBlock(end_tx) => {
                 provider = None;
+                pending = None;
                 stop = None;
                 drop(end_tx);
+            }
+        }
+    }
+}
+
+/// What a worker needs to open its provider for a block.
+struct PendingProvider {
+    build: Arc<BuildProviderFn>,
+    caches: ExecutionCache,
+    txpool_snapshot: Option<TxPoolPrewarmCacheSnapshot>,
+}
+
+impl PendingProvider {
+    /// Opens a read txn over the parent state, or returns `None` if that fails.
+    fn open(self) -> Option<CachedStateProvider<EvmStateProviderBox>> {
+        match (self.build)() {
+            Ok(inner) => Some(
+                CachedStateProvider::new_prewarm(inner, self.caches)
+                    .with_txpool_snapshot(self.txpool_snapshot),
+            ),
+            Err(err) => {
+                trace!(target: "engine::tree::bal_prewarm_pool", %err, "failed to build provider");
+                None
             }
         }
     }
@@ -290,7 +332,7 @@ mod tests {
     use reth_provider::ProviderError;
     use std::time::{Duration, Instant};
 
-    #[test]
+    #[reth_concurrency::test]
     fn drop_waits_for_the_workers_to_exit() {
         let num_threads = 4;
         let started = Arc::new(AtomicUsize::new(0));
@@ -300,7 +342,7 @@ mod tests {
             let (started, finished) = (started.clone(), finished.clone());
             Arc::new(move || {
                 started.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(50));
+                thread::sleep(Duration::from_millis(50));
                 finished.fetch_add(1, Ordering::SeqCst);
                 Err(ProviderError::UnsupportedProvider)
             })
@@ -309,10 +351,42 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while started.load(Ordering::SeqCst) < num_threads {
             assert!(Instant::now() < deadline, "BAL prewarm workers did not start");
-            std::thread::yield_now();
+            thread::yield_now();
         }
 
         drop(pool);
         assert_eq!(finished.load(Ordering::SeqCst), num_threads);
+    }
+
+    #[reth_concurrency::test]
+    fn cancellable_block_opens_providers_only_on_active_workers_with_targets() {
+        let opened = Arc::new(AtomicUsize::new(0));
+        let pool = BalPrewarmPool::new(8);
+        let build: Arc<BuildProviderFn> = {
+            let opened = opened.clone();
+            Arc::new(move || {
+                opened.fetch_add(1, Ordering::SeqCst);
+                Err(ProviderError::UnsupportedProvider)
+            })
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // No targets: no worker opens a provider.
+        drop(pool.begin_cancellable_block(
+            build.clone(),
+            ExecutionCache::new(1_000),
+            None,
+            stop.clone(),
+            4,
+        ));
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
+
+        // More targets than active workers: only the active workers open a provider.
+        let block = pool.begin_cancellable_block(build, ExecutionCache::new(1_000), None, stop, 3);
+        for i in 0..10u8 {
+            pool.warm_account(Address::repeat_byte(i), []);
+        }
+        drop(block);
+        assert_eq!(opened.load(Ordering::SeqCst), 3);
     }
 }
