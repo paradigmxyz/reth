@@ -4,14 +4,11 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::B256;
 use alloy_provider::Provider;
 use alloy_rpc_types_engine::{
-    ForkchoiceState, ForkchoiceUpdateError, ForkchoiceUpdated, PayloadAttributes, PayloadStatus,
-    PayloadStatusEnum,
+    ForkchoiceState, ForkchoiceUpdateError, ForkchoiceUpdated, PayloadStatus, PayloadStatusEnum,
 };
 use futures::FutureExt;
 use reth_chainspec::EthereumHardfork;
-use reth_e2e_test_utils::{
-    eth_payload_attributes, test_chain_spec, E2ETestSetupExt, NodeHelperType,
-};
+use reth_e2e_test_utils::{eth_payload_attributes, test_chain_spec, E2ETestSetupExt};
 use reth_node_api::BeaconForkChoiceUpdateError;
 use reth_node_ethereum::EthereumNode;
 use reth_provider::{DatabaseProviderFactory, HeaderProvider};
@@ -23,30 +20,27 @@ use std::time::Duration;
 async fn can_update_forkchoice_without_finalized_block() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let chain_spec = test_chain_spec(EthereumHardfork::Cancun);
-    let (node, _) = EthereumNode::test_setup(1, chain_spec.clone())
+    let (mut nodes, _) = EthereumNode::test_setup(2, chain_spec.clone())
+        .with_connect_nodes(false)
         .with_initial_forkchoice(false)
-        .with_rpc_modifier(|rpc| {
-            rpc.with_http_api(RpcModuleSelection::from([
-                RethRpcModule::Eth,
-                RethRpcModule::Testing,
-            ]))
-        })
-        .build_single()
+        .build()
         .await?;
-    let attributes = |timestamp| eth_payload_attributes(&chain_spec, timestamp);
+    let node = nodes.pop().unwrap();
+    let mut producer = nodes.pop().unwrap();
     let engine = node.auth_server_handle().http_client();
     let rpc = node.rpc_provider();
     let canonical = node.inner.provider.canonical_in_memory_state();
     assert!(canonical.get_finalized_num_hash().is_none());
 
     let mut parent = node.block_hash(0);
-    for timestamp in 1..=4 {
-        let hash = submit_cancun_block(&node, parent, attributes(timestamp)).await?;
+    for number in 1..=4 {
+        let payload = producer.advance_block().await?;
+        let hash = node.submit_payload(payload.clone()).await?;
 
         // Exercise both request shapes when advancing and when revisiting the current head.
-        let with_attributes = Some(attributes(timestamp + 1));
-        let cases =
-            if timestamp % 2 == 0 { [with_attributes, None] } else { [None, with_attributes] };
+        let with_attributes =
+            Some(eth_payload_attributes(&chain_spec, payload.block().header().timestamp + 1));
+        let cases = if number % 2 == 0 { [with_attributes, None] } else { [None, with_attributes] };
         for attrs in cases {
             let build_requested = attrs.is_some();
             let response = engine
@@ -454,36 +448,4 @@ async fn advance_block_ignores_foreign_payload_jobs() -> eyre::Result<()> {
     assert_eq!(node.block_hash(1), payload.block().hash());
 
     Ok(())
-}
-
-// Builds an empty Cancun block on `parent` and submits it with newPayload, without a forkchoice
-// update.
-async fn submit_cancun_block(
-    node: &NodeHelperType<EthereumNode>,
-    parent: B256,
-    attributes: PayloadAttributes,
-) -> eyre::Result<B256> {
-    let TestingBuildBlockResponseV1::V5(envelope) = node
-        .testing_build_block_v1(TestingBuildBlockRequestV1 {
-            parent_block_hash: parent,
-            payload_attributes: attributes,
-            transactions: vec![],
-            extra_data: None,
-        })
-        .await?
-    else {
-        panic!("expected a V5 envelope")
-    };
-    let payload = envelope.execution_payload;
-    let hash = payload.payload_inner.payload_inner.block_hash;
-    let status = node
-        .auth_server_handle()
-        .http_client()
-        .request::<_, PayloadStatus>(
-            "engine_newPayloadV3",
-            (payload, Vec::<B256>::new(), B256::ZERO),
-        )
-        .await?;
-    assert_eq!(status.status, PayloadStatusEnum::Valid);
-    Ok(hash)
 }
