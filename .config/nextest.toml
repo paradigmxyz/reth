@@ -281,6 +281,7 @@ not (
     test(=eth::core::tests::estimate_gas_respects_rpc_gas_cap) or
     test(=eth::core::tests::estimate_gas_takes_blocking_io_permit) or
     test(=eth::core::tests::estimate_gas_transfer_respects_rpc_gas_cap) or
+    test(=eth::core::tests::cached_receipts_follow_in_memory_rewinds) or
     test(=eth::core::tests::lookups_by_tx_hash_match_block_lookups) or
     test(=eth::core::tests::pending_block_build_stops_when_cancelled) or
     test(=eth::core::tests::simulate_preserves_state_between_blocks) or
