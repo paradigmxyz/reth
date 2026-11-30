@@ -1686,26 +1686,28 @@ impl Discv4Service {
                     // we received our own node entry
                 }
                 BucketEntry::Present(entry, _) => {
-                    if entry.value().has_endpoint_proof {
-                        if entry
-                            .value()
-                            .exceeds_find_node_failures(self.config.max_find_node_failures)
-                        {
-                            self.try_ping(closest, PingReason::Lookup(closest, ctx.clone()))
+                    let entry = entry.value();
+                    let record = entry.record;
+                    if entry.has_endpoint_proof &&
+                        !self.config.ban_list.is_banned_ip(&record.address.to_canonical())
+                    {
+                        if entry.exceeds_find_node_failures(self.config.max_find_node_failures) {
+                            self.try_ping(record, PingReason::Lookup(record, ctx.clone()))
                         } else {
-                            self.find_node(&closest, ctx.clone());
+                            self.find_node(&record, ctx.clone());
                         }
                     }
                 }
                 BucketEntry::Pending(entry, _) => {
-                    if entry.value().has_endpoint_proof {
-                        if entry
-                            .value()
-                            .exceeds_find_node_failures(self.config.max_find_node_failures)
-                        {
-                            self.try_ping(closest, PingReason::Lookup(closest, ctx.clone()))
+                    let entry = entry.value();
+                    let record = entry.record;
+                    if entry.has_endpoint_proof &&
+                        !self.config.ban_list.is_banned_ip(&record.address.to_canonical())
+                    {
+                        if entry.exceeds_find_node_failures(self.config.max_find_node_failures) {
+                            self.try_ping(record, PingReason::Lookup(record, ctx.clone()))
                         } else {
-                            self.find_node(&closest, ctx.clone());
+                            self.find_node(&record, ctx.clone());
                         }
                     }
                 }
@@ -4281,6 +4283,52 @@ mod tests {
         assert!(request.answered);
         assert_eq!(request.response_count, 1);
         assert_eq!(ctx.inner.closest_nodes.borrow().len(), lookup_nodes + 1);
+    }
+
+    #[tokio::test]
+    async fn test_neighbours_lookup_uses_stored_proven_endpoint() {
+        for (failures, banned) in [(0, false), (u8::MAX, false), (0, true)] {
+            let responder_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
+            let (mut service, responder) = pending_find_node_service(responder_addr).await;
+            let (egress, mut packets) = mpsc::channel(4);
+            service.egress = egress;
+
+            let stored =
+                NodeRecord::new(SocketAddr::from(([10, 0, 0, 2], 30303)), PeerId::random());
+            insert_proven_node(&mut service, stored);
+            let key = kad_key(stored.id);
+            let BucketEntry::Present(mut entry, _) = service.kbuckets.entry(&key) else {
+                panic!("expected a present routing entry");
+            };
+            entry.value_mut().find_node_failures = failures;
+            if banned {
+                service.config.ban_list = BanList::new([], [stored.address]);
+            }
+
+            let referral = NodeRecord::new(SocketAddr::from(([10, 0, 0, 3], 30304)), stored.id);
+            let msg = Neighbours { nodes: vec![referral], expire: service.find_node_expiration() };
+            service.on_neighbours(msg, responder_addr, responder.id);
+
+            if banned {
+                assert_matches::assert_matches!(
+                    packets.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                );
+                continue
+            }
+
+            let (packet, destination) = packets.try_recv().unwrap();
+            assert_eq!(destination, stored.udp_addr());
+            let message = Message::decode(&packet).unwrap().msg;
+            assert_matches::assert_matches!(
+                (failures, message),
+                (0, Message::FindNode(_)) | (u8::MAX, Message::Ping(_))
+            );
+            if failures != 0 {
+                let request = &service.pending_pings[&stored.id];
+                assert_matches::assert_matches!(&request.reason, PingReason::Lookup(record, _) if *record == stored);
+            }
+        }
     }
 
     #[tokio::test]
