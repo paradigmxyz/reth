@@ -365,6 +365,27 @@ pub fn validate_slot_number_presence(
     Ok(())
 }
 
+/// Validates the presence of the `target gas limit` field in payload attributes.
+///
+/// The attributes of `engine_forkchoiceUpdatedV4` and `engine_forkchoiceUpdatedV5` include the
+/// field, so it must be [Some] for them. A missing field is a structural error and fails with
+/// `-38003: Invalid payload attributes`.
+pub fn validate_target_gas_limit_presence(
+    version: EngineApiMessageVersion,
+    message_validation_kind: MessageValidationKind,
+    has_target_gas_limit: bool,
+) -> Result<(), EngineObjectValidationError> {
+    if message_validation_kind == MessageValidationKind::PayloadAttributes &&
+        matches!(version, EngineApiMessageVersion::V4 | EngineApiMessageVersion::V5) &&
+        !has_target_gas_limit
+    {
+        return Err(message_validation_kind
+            .to_error(VersionSpecificValidationError::NoTargetGasLimitPostAmsterdam))
+    }
+
+    Ok(())
+}
+
 /// Validates the presence of `withdrawals` for the engine method version.
 ///
 /// V1 forbids withdrawals. V2 supports both Paris and Shanghai payloads, so withdrawals must be
@@ -584,6 +605,12 @@ where
         version,
         payload_or_attrs.message_validation_kind(),
         payload_or_attrs.slot_number().is_some(),
+    )?;
+
+    validate_target_gas_limit_presence(
+        version,
+        payload_or_attrs.message_validation_kind(),
+        payload_or_attrs.target_gas_limit().is_some(),
     )?;
 
     validate_withdrawals_presence(
@@ -1193,5 +1220,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn validate_target_gas_limit_presence_in_attributes() {
+        // The fcU V4 and V5 attributes require the field.
+        for version in [EngineApiMessageVersion::V4, EngineApiMessageVersion::V5] {
+            let res = validate_target_gas_limit_presence(
+                version,
+                MessageValidationKind::PayloadAttributes,
+                true,
+            );
+            assert_matches!(res, Ok(()));
+            let res = validate_target_gas_limit_presence(
+                version,
+                MessageValidationKind::PayloadAttributes,
+                false,
+            );
+            assert_matches!(
+                res,
+                Err(EngineObjectValidationError::PayloadAttributes(
+                    VersionSpecificValidationError::NoTargetGasLimitPostAmsterdam
+                ))
+            );
+        }
+
+        // Earlier attributes and execution payloads do not carry the field.
+        let res = validate_target_gas_limit_presence(
+            EngineApiMessageVersion::V3,
+            MessageValidationKind::PayloadAttributes,
+            false,
+        );
+        assert_matches!(res, Ok(()));
+        let res = validate_target_gas_limit_presence(
+            EngineApiMessageVersion::V5,
+            MessageValidationKind::Payload,
+            false,
+        );
+        assert_matches!(res, Ok(()));
     }
 }
