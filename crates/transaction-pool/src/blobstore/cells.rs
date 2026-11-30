@@ -3,11 +3,11 @@
 
 use alloy_eips::{
     eip4844::{
-        c_kzg, env_settings::KzgSettings, kzg_to_versioned_hash, AsCkzg, BlobCellsAndProofsV1,
-        BlobTransactionValidationError, Bytes48,
+        c_kzg, env_settings::KzgSettings, kzg_to_versioned_hash, AsCkzg, Blob,
+        BlobCellsAndProofsV1, BlobTransactionValidationError, Bytes48,
     },
     eip7594::{
-        BlobCellMask, BlobCellRecoveryError, BlobTransactionSidecarEip7594, Cell,
+        BlobCellMask, BlobCellRecoveryError, BlobTransactionSidecarEip7594, Cell, BYTES_PER_CELL,
         CELLS_PER_EXT_BLOB,
     },
 };
@@ -143,6 +143,26 @@ impl BlobTxCellSidecar {
             return Err(BlobTransactionValidationError::InvalidProof)
         }
         Ok(())
+    }
+
+    /// Rebuilds the blobs and returns them with the given commitments and proofs, which must then
+    /// be validated like any full sidecar. The first 64 columns are joined when kept, as they hold
+    /// the blobs, and the blobs are recovered from any other 64 columns.
+    pub fn to_full(
+        &self,
+        settings: &KzgSettings,
+    ) -> Result<BlobTransactionSidecarEip7594, BlobTransactionValidationError> {
+        let blobs = if self.mask.bits() as u64 == u64::MAX {
+            self.cells.chunks_exact(self.mask.count()).map(blob_from_data_cells).collect()
+        } else {
+            match self.recover(settings) {
+                Ok(sidecar) => sidecar.blobs,
+                Err(BlobCellRecoveryError::Kzg(err)) => return Err(err.into()),
+                // The rebuilt blobs don't match their commitments.
+                Err(_) => return Err(BlobTransactionValidationError::InvalidProof),
+            }
+        };
+        Ok(BlobTransactionSidecarEip7594::new(blobs, self.commitments.clone(), self.proofs.clone()))
     }
 
     /// Rebuilds the full sidecar, checking each rebuilt blob against its commitment.
@@ -302,6 +322,15 @@ pub(crate) fn missing_hashes<T>(versioned_hashes: &[B256], result: &[Option<T>])
         .zip(result)
         .filter_map(|(hash, found)| found.is_none().then_some(*hash))
         .collect()
+}
+
+// Joins the first 64 cells of a blob, which hold the blob itself.
+fn blob_from_data_cells(cells: &[Cell]) -> Blob {
+    let mut blob = Blob::ZERO;
+    for (chunk, cell) in blob.as_chunks_mut::<BYTES_PER_CELL>().0.iter_mut().zip(cells) {
+        chunk.copy_from_slice(cell.as_slice());
+    }
+    blob
 }
 
 #[cfg(test)]
