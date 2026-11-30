@@ -12,7 +12,7 @@ use alloy_primitives::{
     B256,
 };
 use alloy_rlp::{Decodable, Encodable};
-use metrics::{Gauge, Histogram};
+use metrics::{Counter, Gauge, Histogram};
 use reth_concurrency::sync::{
     channel::{self, mpsc, select_biased, Receiver, Sender},
     rayon,
@@ -1543,6 +1543,10 @@ pub(super) struct SparseTrieTaskMetrics {
 
     /// Number of storage tries retained in the preserved sparse trie cache.
     pub(super) sparse_trie_retained_storage_tries: Gauge,
+    /// Number of account and storage trie nodes retained in the preserved sparse trie cache.
+    pub(super) sparse_trie_retained_nodes: Gauge,
+    /// Number of requested prunes skipped because the trie held at most its node limit.
+    pub(super) sparse_trie_prunes_skipped: Counter,
 }
 
 /// The default max targets, for limiting the number of account and storage proof targets to be
