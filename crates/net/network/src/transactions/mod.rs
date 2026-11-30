@@ -1,7 +1,7 @@
 //! Transactions management for the p2p network.
 
 use alloy_consensus::{constants::EIP4844_TX_TYPE_ID, transaction::TxHashRef};
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use reth_concurrency::sync::rayon::iter::{IntoParallelIterator, ParallelIterator};
 use smallvec::SmallVec;
 
 /// Normalized transaction announcements.
@@ -63,7 +63,7 @@ use alloy_rlp::Encodable;
 use constants::SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE;
 use futures::{stream::FuturesUnordered, Future, StreamExt};
 use reth_eth_wire::{
-    BroadcastPoolTransactions, Cells, EthNetworkPrimitives, EthVersion, GetCells,
+    encode_cell_mask, BroadcastPoolTransactions, Cells, EthNetworkPrimitives, EthVersion, GetCells,
     GetPooledTransactions, LazyEncoded, LazyEncodedTransaction, NetworkPrimitives,
     NewPooledTransactionHashes, NewPooledTransactionHashes66, NewPooledTransactionHashes68,
     NewPooledTransactionHashes72, PooledTransactions, Transactions,
@@ -1006,7 +1006,14 @@ where
                 }
             }
 
-            for new_pooled_hashes in hashes.build() {
+            let messages = hashes.build();
+
+            if messages.is_empty() {
+                // nothing to propagate
+                return
+            }
+
+            for new_pooled_hashes in messages {
                 for hash in new_pooled_hashes.iter_hashes().copied() {
                     propagated.record(hash, PropagateKind::Hash(peer_id));
                     peer.seen_transactions.insert(hash);
@@ -1163,7 +1170,7 @@ where
     fn on_get_pooled_transactions(
         &mut self,
         peer_id: PeerId,
-        request: GetPooledTransactions,
+        mut request: GetPooledTransactions,
         response: oneshot::Sender<RequestResult<PooledTransactions<N::PooledTransaction>>>,
     ) {
         // fast exit if gossip is disabled
@@ -1183,6 +1190,8 @@ where
                     .transaction_fetcher_config
                     .soft_limit_byte_size_pooled_transactions_response,
             );
+            // serve at most the soft limit of hashes, partial responses are allowed
+            request.0.truncate(SOFT_LIMIT_COUNT_HASHES_IN_GET_POOLED_TRANSACTIONS_REQUEST);
             // eth/72 peers fetch blobs with `GetCells`.
             let transactions = if peer.version.is_eth72_or_newer() {
                 self.pool.get_pooled_transaction_elements_without_blobs(request.0, limit)
@@ -1869,7 +1878,7 @@ struct PropagateTransaction {
     propagation_size: usize,
     /// Size advertised to eth/72 peers, which receive blob transactions without their blobs.
     propagation_size_without_blobs: Option<usize>,
-    /// Cells kept for every blob, for blob transactions.
+    // Cells kept for every blob, or `None` if unknown, which is announced as all cells.
     cell_mask: Option<BlobCellMask>,
     transaction: LazyEncodedTransaction,
 }
@@ -1888,7 +1897,7 @@ impl PropagateTransaction {
             is_broadcastable_in_full,
             propagation_size,
             propagation_size_without_blobs: (!transaction.is_eip4844()).then_some(propagation_size),
-            cell_mask: transaction.is_eip4844().then_some(BlobCellMask::from_bits(u128::MAX)),
+            cell_mask: None,
             transaction: LazyEncoded::new(transaction),
         }
     }
@@ -2032,7 +2041,7 @@ impl PropagateTransactionsBuilder {
 /// Represents how the transactions should be sent to a peer if any.
 struct PropagateTransactions {
     /// The pooled transaction hashes to send.
-    pooled: Vec<NewPooledTransactionHashes>,
+    pooled: SmallVec<[NewPooledTransactionHashes; 1]>,
     /// The transactions to send in full.
     full: Option<BroadcastPoolTransactions>,
 }
@@ -2134,10 +2143,12 @@ impl FullTransactionsBuilder {
 /// session with the peer
 #[derive(Debug, Clone)]
 enum PooledTransactionsHashesBuilder {
+    // Hashes only, for eth/66 and eth/67 peers.
     Eth66(NewPooledTransactionHashes66),
+    // Hashes with types and sizes, for eth/68 to eth/71 peers.
     Eth68(NewPooledTransactionHashes68),
-    /// One announcement per cell mask, since an eth/72 announcement has a single mask.
-    Eth72(Vec<NewPooledTransactionHashes72>),
+    // One announcement per cell mask for eth/72 and eth/73 peers, since each carries one mask.
+    Eth72(SmallVec<[NewPooledTransactionHashes72; 1]>),
 }
 
 // === impl PooledTransactionsHashesBuilder ===
@@ -2180,6 +2191,7 @@ impl PooledTransactionsHashesBuilder {
         );
     }
 
+    // Appends a hash, skipping transactions that can't be served at the peer's version.
     fn push_hash(
         &mut self,
         hash: TxHash,
@@ -2198,19 +2210,25 @@ impl PooledTransactionsHashesBuilder {
             Self::Eth66(_) | Self::Eth68(_) => {}
             Self::Eth72(messages) => {
                 let Some(size) = eth72_size else { return };
-                let cell_mask = cell_mask.map(|mask| B128::from(mask.bits().to_le_bytes()));
+                // The mask only describes blob transactions, so others join any announcement.
+                let cell_mask = (ty == EIP4844_TX_TYPE_ID).then(|| {
+                    cell_mask.map_or(NewPooledTransactionHashes72::ALL_CELLS_MASK, encode_cell_mask)
+                });
                 let index = messages
                     .iter()
-                    .position(|msg| msg.cell_mask == cell_mask)
+                    .position(|msg| {
+                        cell_mask.is_none() ||
+                            msg.cell_mask.is_none_or(|mask| Some(mask) == cell_mask)
+                    })
                     .unwrap_or_else(|| {
-                        messages
-                            .push(NewPooledTransactionHashes72 { cell_mask, ..Default::default() });
+                        messages.push(Default::default());
                         messages.len() - 1
                     });
                 let msg = &mut messages[index];
                 msg.hashes.push(hash);
                 msg.sizes.push(size);
                 msg.types.push(ty);
+                msg.cell_mask = msg.cell_mask.or(cell_mask);
             }
         }
     }
@@ -2237,21 +2255,23 @@ impl PooledTransactionsHashesBuilder {
                 Self::Eth68(NewPooledTransactionHashes68::with_capacity(capacity))
             }
             EthVersion::Eth72 | EthVersion::Eth73 => {
-                Self::Eth72(vec![NewPooledTransactionHashes72::with_capacity(capacity)])
+                Self::Eth72(SmallVec::from_buf([NewPooledTransactionHashes72::with_capacity(
+                    capacity,
+                )]))
             }
         }
     }
 
-    /// Returns the non-empty announcements to send.
-    fn build(self) -> Vec<NewPooledTransactionHashes> {
-        let messages = match self {
+    // Returns the non-empty announcements to send.
+    fn build(self) -> SmallVec<[NewPooledTransactionHashes; 1]> {
+        let mut messages = match self {
             Self::Eth66(mut msg) => {
                 msg.shrink_to_fit();
-                vec![msg.into()]
+                SmallVec::from_buf([NewPooledTransactionHashes::from(msg)])
             }
             Self::Eth68(mut msg) => {
                 msg.shrink_to_fit();
-                vec![msg.into()]
+                SmallVec::from_buf([msg.into()])
             }
             Self::Eth72(messages) => messages
                 .into_iter()
@@ -2261,7 +2281,8 @@ impl PooledTransactionsHashesBuilder {
                 })
                 .collect(),
         };
-        messages.into_iter().filter(|msg: &NewPooledTransactionHashes| !msg.is_empty()).collect()
+        messages.retain(|msg| !msg.is_empty());
+        messages
     }
 }
 
@@ -3155,6 +3176,30 @@ mod tests {
                 panic!("error: {e:?}");
             }
         }
+
+        // requests above the hash count soft limit are served up to the limit
+        let mut hashes = vec![*tx.get_hash()];
+        for _ in 0..SOFT_LIMIT_COUNT_HASHES_IN_GET_POOLED_TRANSACTIONS_REQUEST {
+            let tx = MockTransaction::eip1559();
+            hashes.push(*tx.get_hash());
+            transactions
+                .pool
+                .add_transaction(reth_transaction_pool::TransactionOrigin::External, tx)
+                .await
+                .unwrap();
+        }
+
+        let (send, receive) =
+            oneshot::channel::<RequestResult<PooledTransactions<PooledTransactionVariant>>>();
+        transactions.on_network_tx_event(NetworkTransactionEvent::GetPooledTransactions {
+            peer_id: *peer1.peer_id(),
+            request: GetPooledTransactions(hashes.clone()),
+            response: send,
+        });
+
+        let PooledTransactions(served) = receive.await.unwrap().unwrap();
+        let served = served.iter().map(|tx| *tx.tx_hash()).collect::<Vec<_>>();
+        assert_eq!(served, hashes[..SOFT_LIMIT_COUNT_HASHES_IN_GET_POOLED_TRANSACTIONS_REQUEST]);
     }
 
     // Ensure that when the remote peer only returns part of the requested transactions, the
@@ -3390,13 +3435,16 @@ mod tests {
         };
         let all = BlobCellMask::from_bits(u128::MAX);
         let custody = BlobCellMask::from_bits(0b11);
+        let plain =
+            valid_eth_pool_transaction(TransactionGenerator::new(rand::rng()).gen_eip1559_pooled());
         let provider = blob_tx(0, all);
         let sampler = blob_tx(1, custody);
 
-        // eth/72 announcements carry one mask, so each mask gets its own announcement.
+        // An eth/72 announcement has one mask for its blob transactions, so each mask gets its own
+        // announcement, while other transactions join the first one.
         for push in [true, false] {
             let mut builder = PooledTransactionsHashesBuilder::new(EthVersion::Eth72);
-            for tx in [&provider, &sampler] {
+            for tx in [&sampler, &plain, &provider] {
                 if push {
                     builder.push(&PropagateTransaction::pool_tx(tx.clone()));
                 } else {
@@ -3414,8 +3462,8 @@ mod tests {
             assert_eq!(
                 announced,
                 [
-                    (vec![*provider.hash()], Some(B128::from(all.bits().to_le_bytes()))),
-                    (vec![*sampler.hash()], Some(B128::from(custody.bits().to_le_bytes()))),
+                    (vec![*sampler.hash(), *plain.hash()], Some(encode_cell_mask(custody))),
+                    (vec![*provider.hash()], Some(NewPooledTransactionHashes72::ALL_CELLS_MASK)),
                 ]
             );
         }
@@ -3425,12 +3473,12 @@ mod tests {
         assert!(sampler.can_announce_to(EthVersion::Eth72));
         assert!(!sampler.can_announce_to(EthVersion::Eth71));
         let mut builder = PooledTransactionsHashesBuilder::new(EthVersion::Eth68);
-        builder.push(&PropagateTransaction::pool_tx(provider));
+        builder.push(&PropagateTransaction::pool_tx(provider.clone()));
         builder.push(&sampler);
         let [NewPooledTransactionHashes::Eth68(msg)] = &builder.build()[..] else {
             panic!("expected one eth/68 announcement")
         };
-        assert_eq!(msg.hashes.len(), 1);
+        assert_eq!(msg.hashes, vec![*provider.hash()]);
     }
 
     #[test]

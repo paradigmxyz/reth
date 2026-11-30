@@ -778,20 +778,8 @@ where
         // Handle blob sidecar storage and notifications for EIP-4844 transactions
         if let Some(sidecar) = meta.blob_sidecar {
             let hash = *meta.added.hash();
-            if sidecar.cells().is_none() {
-                self.on_new_blob_sidecar(&hash, &sidecar);
-                self.insert_blob(hash, sidecar);
-            } else {
-                let recoverable = sidecar.availability().is_recoverable();
-                self.insert_blob(hash, sidecar);
-                // A sidecar fetched as cells has no blobs, so listeners get it once rebuilt.
-                if recoverable &&
-                    !self.blob_transaction_sidecar_listener.lock().is_empty() &&
-                    let Ok(Some(full)) = self.blob_store.get(hash)
-                {
-                    self.on_new_blob_sidecar(&hash, &full);
-                }
-            }
+            self.on_new_blob_sidecar(&hash, &sidecar);
+            self.insert_blob(hash, sidecar);
         }
 
         // Delete replaced blob sidecar if any
@@ -1390,13 +1378,9 @@ where
     }
 
     /// Inserts a blob transaction into the blob store
-    fn insert_blob(&self, hash: TxHash, mut blob: PooledBlobSidecar) {
+    fn insert_blob(&self, hash: TxHash, blob: PooledBlobSidecar) {
         debug!(target: "txpool", "[{:?}] storing blob sidecar", hash);
-        let result = match blob.take_cells() {
-            Some(cells) => self.blob_store.insert_cells(hash, Arc::unwrap_or_clone(cells)),
-            None => self.blob_store.insert(hash, blob),
-        };
-        if let Err(err) = result {
+        if let Err(err) = self.blob_store.insert(hash, blob) {
             warn!(target: "txpool", %err, "[{:?}] failed to insert blob", hash);
             self.blob_store_metrics.blobstore_failed_inserts.increment(1);
         }
@@ -1778,7 +1762,7 @@ impl<T: PoolTransaction> OnNewCanonicalStateOutcome<T> {
 mod tests {
     use super::{AddedPendingTransaction, AddedTransaction};
     use crate::{
-        blobstore::{BlobStore, InMemoryBlobStore, PooledBlobSidecar},
+        blobstore::{BlobStore, BlobTxCellSidecar, InMemoryBlobStore, PooledBlobSidecar},
         identifier::SenderId,
         test_utils::{
             testing_pool, MockTransaction, MockTransactionFactory, TestPool, TestPoolBuilder,
@@ -1794,8 +1778,8 @@ mod tests {
         eip2718::Encodable2718,
         eip4844::{Blob, BlobTransactionSidecar, Bytes48, BYTES_PER_BLOB},
         eip7594::{
-            BlobSidecarEncoding, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant,
-            CELLS_PER_EXT_BLOB,
+            BlobCellMask, BlobSidecarEncoding, BlobTransactionSidecarEip7594,
+            BlobTransactionSidecarVariant, Cell, CELLS_PER_EXT_BLOB,
         },
     };
     use alloy_primitives::{Address, B256};
@@ -2208,6 +2192,27 @@ mod tests {
         for transaction in &mut expected {
             transaction.clear_eip7594_blobs();
         }
+
+        // Keeping too few cells to rebuild the blob still serves the body without blobs.
+        let blob_store = test_pool.blob_store();
+        blob_store.delete(hashes[1]).unwrap();
+        let mask = BlobCellMask::from_bits(0b11);
+        let cells = BlobTxCellSidecar::new(
+            vec![Bytes48::repeat_byte(2)],
+            vec![Bytes48::repeat_byte(3); CELLS_PER_EXT_BLOB],
+            vec![Cell::repeat_byte(4); mask.count()],
+            mask,
+        )
+        .unwrap();
+        blob_store.insert_cells(hashes[1], cells).unwrap();
+        assert_eq!(
+            test_pool.get_pooled_transaction_elements(
+                hashes.clone(),
+                GetPooledTransactionLimit::None,
+                BlobSidecarEncoding::WithBlobs
+            ),
+            [full[0].clone(), full[2].clone()]
+        );
 
         // The limit counts the transactions as served, so both fit without their blobs.
         let limit = GetPooledTransactionLimit::ResponseSizeSoftLimit(

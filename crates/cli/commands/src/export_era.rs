@@ -2,12 +2,12 @@
 
 use crate::common::{AccessRights, CliNodeTypes, Environment, EnvironmentArgs};
 use clap::{Args, Parser};
-use reth_chainspec::{EthChainSpec, EthereumHardforks};
+use reth_chainspec::{EthChainSpec, EthereumHardfork, EthereumHardforks, ForkCondition};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_era::era1::types::execution::MAX_BLOCKS_PER_ERA1;
 use reth_era_utils as era;
-use reth_provider::DatabaseProviderFactory;
-use std::{path::PathBuf, sync::Arc};
+use reth_provider::{BlockBodyIndicesProvider, BlockNumReader, DatabaseProviderFactory};
+use std::{ops::RangeInclusive, path::PathBuf, sync::Arc};
 use tracing::info;
 
 #[derive(Debug, Parser)]
@@ -26,6 +26,7 @@ pub struct ExportArgs {
     file_type: ExportFileType,
     /// Optional first block number to export from the db.
     /// It is by default 0.
+    /// Blocks before Byzantium can only be exported if they have no receipts.
     #[arg(long, value_name = "first-block-number", verbatim_doc_comment)]
     first_block_number: Option<u64>,
     /// Optional last block number to export from the db.
@@ -134,6 +135,12 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> ExportEraC
         // Only read access is needed for the database provider.
         let provider = provider_factory.database_provider_ro()?;
 
+        ensure_receipts_exportable(
+            &provider,
+            export_config.first_block_number..=export_config.last_block_number,
+            self.env.chain.ethereum_fork_activation(EthereumHardfork::Byzantium),
+        )?;
+
         let exported_files = match file_type {
             ExportFileType::Era1 => era::export::<era::Era1, _>(&provider, &export_config)?,
             ExportFileType::Ere => era::export::<era::Ere, _>(&provider, &export_config)?,
@@ -156,5 +163,68 @@ impl<C: ChainSpecParser> ExportEraCommand<C> {
     /// Returns the underlying chain being used to run this command
     pub fn chain_spec(&self) -> Option<&Arc<C::ChainSpec>> {
         Some(&self.env.chain)
+    }
+}
+
+/// Check the transaction numbers at the two ends of the pre-Byzantium range before writing files.
+/// Equal numbers mean that every block in the range has an empty receipt list.
+fn ensure_receipts_exportable(
+    provider: &(impl BlockBodyIndicesProvider + BlockNumReader),
+    range: RangeInclusive<u64>,
+    byzantium: ForkCondition,
+) -> eyre::Result<()> {
+    let first = *range.start();
+    let mut last = *range.end();
+    if let Some(activation) = byzantium.block_number() {
+        if first >= activation {
+            return Ok(())
+        }
+        last = last.min(activation - 1);
+    }
+    let last = last.min(provider.last_block_number()?);
+    if first > last {
+        return Ok(())
+    }
+    let first_tx = match first.checked_sub(1) {
+        Some(previous) => provider.next_tx_num_after_block(previous)?,
+        None => 0,
+    };
+    if first_tx < provider.next_tx_num_after_block(last)? {
+        eyre::bail!(
+            "cannot export blocks {first}..={last}: the range contains pre-Byzantium receipts, \
+             which require post-state roots. The Reth database stores only success flags"
+        )
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::Header;
+    use reth_db::models::StoredBlockBodyIndices;
+    use reth_provider::test_utils::MockEthProvider;
+
+    #[test]
+    fn checks_only_transactions_in_the_pre_byzantium_part_of_the_range() {
+        let provider = MockEthProvider::default().with_genesis_block();
+        // Only block 2 has a transaction. Block 3 is the last available block.
+        for (number, first_tx_num, tx_count) in [(0, 0, 0), (1, 0, 0), (2, 0, 1), (3, 1, 0)] {
+            provider
+                .add_block_body_indices(number, StoredBlockBodyIndices { first_tx_num, tx_count });
+            let header = Header { number, ..Default::default() };
+            provider.add_header(header.hash_slow(), header);
+        }
+        let byzantium = ForkCondition::Block(3);
+        assert_eq!(
+            ensure_receipts_exportable(&provider, 0..=3, byzantium).unwrap_err().to_string(),
+            "cannot export blocks 0..=2: the range contains pre-Byzantium receipts, \
+             which require post-state roots. The Reth database stores only success flags"
+        );
+        ensure_receipts_exportable(&provider, 0..=1, byzantium).unwrap();
+        ensure_receipts_exportable(&provider, 3..=3, byzantium).unwrap();
+        ensure_receipts_exportable(&provider, 0..=3, ForkCondition::Block(2)).unwrap();
+        ensure_receipts_exportable(&provider, 3..=10, ForkCondition::Never).unwrap();
+        ensure_receipts_exportable(&provider, 4..=10, ForkCondition::Never).unwrap();
     }
 }

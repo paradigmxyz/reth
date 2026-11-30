@@ -305,7 +305,6 @@ pub(super) mod tests {
             }
             let (_, tx) = buffer.take_ready(hash, mask).unwrap().verify().unwrap();
             assert_eq!(tx.blob_cell_availability().unwrap().get(), mask);
-            assert!(!tx.blob_cell_availability().unwrap().is_recoverable());
             assert_eq!(buffer.bytes, 0);
         }
     }

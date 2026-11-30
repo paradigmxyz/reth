@@ -20,6 +20,8 @@
 //!   orphan-only storage changes, and completes with the replacement chain's state root.
 //! - A fresh node downloads state below an optimistic sync head, then executes the remaining blocks
 //!   through the staged pipeline.
+//! - Two contracts share a storage request. The first resumes in a single-account request, and the
+//!   test verifies every seeded slot on both contracts after sync.
 
 use crate::utils::advance_with_random_transactions;
 use alloy_primitives::{bytes, keccak256, Bytes, B256, U256};
@@ -57,6 +59,19 @@ const FINALIZED: u64 = 32;
 // Head of the reorged pivot scenario before the reorg. The optimistic pivot must lie after the fork
 // at block 32.
 const INITIAL_HEAD: u64 = 100;
+
+// Response size that pages each contract's storage while neighbouring accounts share a range.
+const SHARED_RANGE_RESPONSE_BYTES: u64 = 1024;
+
+// Slots per contract, so each contract still needs several storage responses.
+const SHARED_RANGE_SLOTS: u8 = 40;
+
+// Init code of a factory that `CREATE2`-deploys the init code following a 32 byte salt in its
+// calldata: PUSH1 32 CALLDATASIZE SUB PUSH1 32 PUSH0 CALLDATACOPY PUSH0 CALLDATALOAD PUSH1 32
+// CALLDATASIZE SUB PUSH0 PUSH0 CREATE2 STOP, returned by PUSH18 runtime PUSH0 MSTORE PUSH1 18
+// PUSH1 14 RETURN.
+const CREATE2_FACTORY_INIT_CODE: Bytes =
+    bytes!("716020360360205f375f35602036035f5ff5005f526012600ef3");
 
 // Runtime that increments slot 0: PUSH0 SLOAD PUSH1 1 ADD PUSH0 SSTORE STOP.
 const INCREMENTER: Bytes = bytes!("5f546001015f5500");
@@ -115,10 +130,11 @@ async fn syncing_client(
     Ok(client)
 }
 
-// Seeds enough storage to require pagination, then returns the slot-zero incrementer runtime.
-fn incrementer_init_code() -> Bytes {
+// Seeds slots 1 to `slots` so the storage needs pagination, then returns the slot-zero incrementer
+// runtime.
+fn incrementer_init_code(slots: u8) -> Bytes {
     let mut init_code = Vec::new();
-    for slot in 1..=16 {
+    for slot in 1..=slots {
         init_code.extend_from_slice(&[0x60, slot, 0x60, slot, 0x55]);
     }
     init_code.extend_from_slice(&INCREMENTER_INIT_CODE);
@@ -182,7 +198,7 @@ async fn a_snap_synced_node_executes_downloaded_contract_code() -> eyre::Result<
 
     let contract = account.next_contract_address();
     server
-        .mine([account.deploy(incrementer_init_code()).gas_limit(8_000_000).await])
+        .mine([account.deploy(incrementer_init_code(16)).gas_limit(8_000_000).await])
         .await?
         .ensure_success()?;
     server.mine([account.call(contract, Bytes::new()).await]).await?.ensure_success()?;
@@ -272,7 +288,7 @@ async fn partial_storage_resumes_after_restart() -> eyre::Result<()> {
     let (mut server, wallet) = snap_node(EthereumHardfork::Amsterdam).build_single().await?;
     let mut account = wallet.account(0).with_fees(2_000_000_000, 1_000_000_000);
     server
-        .mine([account.deploy(incrementer_init_code()).gas_limit(8_000_000).await])
+        .mine([account.deploy(incrementer_init_code(16)).gas_limit(8_000_000).await])
         .await?
         .ensure_success()?;
     server.advance_blocks(CHAIN_LENGTH - 1).await?;
@@ -696,5 +712,84 @@ async fn a_fresh_node_executes_blocks_after_an_optimistic_snap_pivot() -> eyre::
     );
     assert_eq!(provider.get_transaction_count(account.address()).await?, account.nonce());
     assert_trie_consistency(&client.inner.provider)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn contracts_sharing_a_range_resume_their_storage_alone() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+    let (mut server, wallet) = snap_node(EthereumHardfork::Amsterdam).build_single().await?;
+    let mut account = wallet.account(0).with_fees(2_000_000_000, 1_000_000_000);
+    let init_code = incrementer_init_code(SHARED_RANGE_SLOTS);
+    let first = account.next_contract_address();
+    let deploy_first = account.deploy(init_code.clone()).gas_limit(8_000_000).await;
+    let factory = account.next_contract_address();
+    let deploy_factory = account.deploy(CREATE2_FACTORY_INIT_CODE).await;
+    server.mine([deploy_first, deploy_factory]).await?.ensure_success()?;
+
+    // A salt placing the second contract just after the first in key order, so both land in the
+    // same account range. Other accounts may sit between or before them in its storage batch.
+    let first_hash = keccak256(first);
+    let (salt, second) = (0u64..)
+        .map(|salt| B256::from(U256::from(salt)))
+        .map(|salt| (salt, factory.create2_from_code(salt, &init_code)))
+        .find(|(_, second)| {
+            let second_hash = keccak256(second);
+            second_hash > first_hash && second_hash[0] == first_hash[0]
+        })
+        .expect("a salt exists");
+    let calldata = [salt.as_slice(), &init_code].concat();
+    server
+        .mine([account.call(factory, calldata).gas_limit(8_000_000).await])
+        .await?
+        .ensure_success()?;
+    server.advance_blocks(CHAIN_LENGTH - 2).await?;
+
+    let control = SnapControl::with_response_bytes(SHARED_RANGE_RESPONSE_BYTES);
+    let setup = snap_node(EthereumHardfork::Amsterdam).with_snap_control(&control);
+    let client = syncing_client(&mut server, setup).await?;
+    client
+        .engine
+        .forkchoice_updated(ForkchoiceState::same_hash(server.block_hash(CHAIN_LENGTH)))
+        .await?;
+    client.sync_to(server.block_hash(CHAIN_LENGTH)).await?;
+    client.wait_for_persisted_block(CHAIN_LENGTH).await?;
+
+    let requests: Vec<_> = control
+        .take_requests()
+        .into_iter()
+        .filter_map(|request| match request {
+            SnapProtocolMessage::GetStorageRanges(request) => Some(request),
+            _ => None,
+        })
+        .collect();
+    let second_hash = keccak256(second);
+    assert!(
+        requests.iter().any(|request| {
+            request.account_hashes.contains(&first_hash) &&
+                request.account_hashes.contains(&second_hash)
+        }),
+        "both contracts must share a storage request: {requests:?}"
+    );
+    let resumed: Vec<_> = requests
+        .iter()
+        .filter(|request| request.starting_hash.unwrap_or(B256::ZERO) != B256::ZERO)
+        .map(|request| &request.account_hashes)
+        .collect();
+    // Snap defines a starting slot only for a single-account request.
+    assert!(
+        resumed.iter().all(|accounts| accounts.len() == 1),
+        "a resumed storage request must carry a single account: {resumed:?}"
+    );
+    assert!(resumed.contains(&&vec![first_hash]), "the first contract must resume part way");
+
+    assert!(client.snap_attempt()?.is_verified());
+    assert_trie_consistency(&client.inner.provider)?;
+    let provider = client.rpc_provider();
+    for slot in 1..=SHARED_RANGE_SLOTS {
+        let value = U256::from(slot);
+        assert_eq!(provider.get_storage_at(first, value).await?, value);
+        assert_eq!(provider.get_storage_at(second, value).await?, value);
+    }
     Ok(())
 }

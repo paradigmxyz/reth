@@ -17,6 +17,61 @@ use reth_rpc_server_types::{RethRpcModule, RpcModuleSelection};
 use std::time::Duration;
 
 #[tokio::test]
+async fn can_update_forkchoice_without_finalized_block() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+    let chain_spec = test_chain_spec(EthereumHardfork::Cancun);
+    let (mut nodes, _) = EthereumNode::test_setup(2, chain_spec.clone())
+        .with_connect_nodes(false)
+        .with_initial_forkchoice(false)
+        .build()
+        .await?;
+    let node = nodes.pop().unwrap();
+    let mut producer = nodes.pop().unwrap();
+    let engine = node.auth_server_handle().http_client();
+    let rpc = node.rpc_provider();
+    let canonical = node.inner.provider.canonical_in_memory_state();
+    assert!(canonical.get_finalized_num_hash().is_none());
+
+    for _ in 0..4 {
+        node.submit_payload(producer.advance_block().await?).await?;
+    }
+    let [b1, b2, b3, b4] = [1, 2, 3, 4].map(|number| producer.block_hash(number));
+    // Valid for every head below since it is after the last block.
+    let attributes = eth_payload_attributes(&chain_spec, producer.payload.timestamp + 1);
+
+    // Request a payload on both updates of the second round only.
+    for (attributes, parent, head) in [(None, b1, b2), (Some(attributes), b3, b4)] {
+        // Advance the head with safe at its parent, then move safe to the head.
+        for safe in [parent, head] {
+            let response = engine
+                .request::<_, ForkchoiceUpdated>(
+                    "engine_forkchoiceUpdatedV3",
+                    (
+                        ForkchoiceState {
+                            head_block_hash: head,
+                            safe_block_hash: safe,
+                            finalized_block_hash: B256::ZERO,
+                        },
+                        attributes.clone(),
+                    ),
+                )
+                .await?;
+            assert_eq!(response.payload_status.status, PayloadStatusEnum::Valid);
+            assert_eq!(response.payload_status.latest_valid_hash, Some(head));
+            assert_eq!(response.payload_id.is_some(), attributes.is_some());
+            assert_eq!(
+                rpc.get_block_by_number(BlockNumberOrTag::Latest).await?.unwrap().header.hash,
+                head
+            );
+            assert_eq!(canonical.get_safe_num_hash().map(|block| block.hash), Some(safe));
+            assert!(canonical.get_finalized_num_hash().is_none());
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn invalid_forkchoice_preserves_canonical_state() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
