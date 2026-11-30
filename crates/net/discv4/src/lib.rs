@@ -2315,15 +2315,14 @@ impl ReceiveCache {
     ///
     /// This will decrement the counter for each IP address and remove IPs that have reached 0.
     fn tick_ips(&mut self, tick: usize) {
-        // Take each entry from the old end and put the ones that stay back at the new end. This
-        // visits every entry once and keeps their order.
-        for _ in 0..self.ip_messages.len() {
-            if let Some((ip, count)) = self.ip_messages.pop_oldest() &&
-                let Some(reset) = count.checked_sub(tick)
-            {
-                self.ip_messages.insert(ip, reset);
+        self.ip_messages.retain(|_, count| {
+            if let Some(reset) = count.checked_sub(tick) {
+                *count = reset;
+                true
+            } else {
+                false
             }
-        }
+        });
     }
 
     /// Increases the counter for the given IP address and returns the new count.
