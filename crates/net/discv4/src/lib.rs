@@ -1662,20 +1662,23 @@ impl Discv4Service {
         }
 
         // get the next closest nodes, not yet queried nodes and start over.
-        let closest = ctx.filter_closest(ALPHA, |node| {
+        let closest = ctx.select_closest(ALPHA, |node| {
             if self.pending_find_nodes.contains_key(&node.record.id) {
-                return false
+                return None
             }
-            // A known peer is queried at its stored endpoint. Check that destination before
-            // counting it against the round's parallelism.
-            if let Some(stored) = self.on_entry(node.record.id, |entry| entry.record) {
-                node.record = stored.into_ipv4_mapped();
-            }
-            if self.config.ban_list.is_banned(&node.record.id, &node.record.address) {
+            // Keep the referral until a query is sent. An unproven routing entry can still expire.
+            let record = match self
+                .on_entry(node.record.id, |entry| (entry.record, entry.has_endpoint_proof))
+            {
+                Some((stored, true)) => stored.into_ipv4_mapped(),
+                Some((_, false)) => return None,
+                None => node.record,
+            };
+            if self.config.ban_list.is_banned(&record.id, &record.address) {
                 node.queried = true;
-                return false
+                return None
             }
-            true
+            Some(record)
         });
 
         for closest in closest {
@@ -2491,16 +2494,17 @@ impl LookupContext {
             .collect()
     }
 
-    /// Returns the closest nodes that have not been queried yet.
-    fn filter_closest<P>(&self, num: usize, mut filter: P) -> Vec<NodeRecord>
+    /// Selects up to `num` destinations from unqueried candidates in distance order.
+    fn select_closest<P>(&self, num: usize, select: P) -> Vec<NodeRecord>
     where
-        P: FnMut(&mut QueryNode) -> bool,
+        P: FnMut(&mut QueryNode) -> Option<NodeRecord>,
     {
         self.inner
             .closest_nodes
             .borrow_mut()
             .values_mut()
-            .filter_map(|node| (!node.queried && filter(node)).then_some(node.record))
+            .filter(|node| !node.queried)
+            .filter_map(select)
             .take(num)
             .collect()
     }
@@ -4384,6 +4388,29 @@ mod tests {
         let reply = Neighbours { nodes: referrals, expire: service.find_node_expiration() };
         service.on_neighbours(reply, responder_addr, responder.id);
         assert!(service.pending_find_nodes.contains_key(&eligible.id));
+    }
+
+    #[tokio::test]
+    async fn lookup_retries_referral_when_unproven_stored_endpoint_expires() {
+        let responder_addr = SocketAddr::from(([127, 0, 0, 1], 30303));
+        let (mut service, responder) = pending_find_node_service(responder_addr).await;
+        let stored = NodeRecord::new("127.0.0.2:30303".parse().unwrap(), PeerId::random());
+        let referral = NodeRecord::new("127.0.0.3:30303".parse().unwrap(), stored.id);
+        assert!(service.add_node(stored));
+
+        let expire = service.find_node_expiration();
+        service.on_neighbours(
+            Neighbours { nodes: vec![referral], expire },
+            responder_addr,
+            responder.id,
+        );
+        service.pending_pings.get_mut(&stored.id).unwrap().sent_at -=
+            service.config.ping_expiration * 2;
+        service.evict_expired_requests(Instant::now());
+        assert!(service.on_entry(stored.id, |_| ()).is_none());
+
+        service.on_neighbours(Neighbours { nodes: vec![], expire }, responder_addr, responder.id);
+        assert_eq!(service.pending_pings[&stored.id].node, referral);
     }
 
     #[tokio::test]
