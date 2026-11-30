@@ -866,6 +866,7 @@ where
                     // checks every proof, and kept as a full sidecar.
                     let validation = if let Some(cells) = sidecar.cells() {
                         if !cells.is_recoverable() {
+                            self.validation_metrics.invalid_4844.increment(1);
                             return Err(InvalidPoolTransactionError::Eip4844(
                                 Eip4844PoolTransactionError::TooFewEip7594Cells,
                             ))
