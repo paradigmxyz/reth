@@ -1701,9 +1701,10 @@ impl Discv4Service {
                     let entry = entry.value();
                     // Stored records may be IPv4-mapped, which an IPv4 socket cannot send to.
                     let record = entry.record.into_ipv4_mapped();
-                    if entry.has_endpoint_proof &&
-                        !self.config.ban_list.is_banned_ip(&record.address)
-                    {
+                    if self.config.ban_list.is_banned_ip(&record.address) {
+                        // A skipped candidate must not take a slot in the next round.
+                        ctx.mark_queried(record.id);
+                    } else if entry.has_endpoint_proof {
                         if entry.exceeds_find_node_failures(self.config.max_find_node_failures) {
                             self.try_ping(record, PingReason::Lookup(record, ctx.clone()))
                         } else {
@@ -1715,9 +1716,10 @@ impl Discv4Service {
                     let entry = entry.value();
                     // Stored records may be IPv4-mapped, which an IPv4 socket cannot send to.
                     let record = entry.record.into_ipv4_mapped();
-                    if entry.has_endpoint_proof &&
-                        !self.config.ban_list.is_banned_ip(&record.address)
-                    {
+                    if self.config.ban_list.is_banned_ip(&record.address) {
+                        // A skipped candidate must not take a slot in the next round.
+                        ctx.mark_queried(record.id);
+                    } else if entry.has_endpoint_proof {
                         if entry.exceeds_find_node_failures(self.config.max_find_node_failures) {
                             self.try_ping(record, PingReason::Lookup(record, ctx.clone()))
                         } else {
@@ -4327,6 +4329,7 @@ mod tests {
 
             let referral = NodeRecord::new(SocketAddr::from(([10, 0, 0, 3], 30304)), stored.id);
             let msg = Neighbours { nodes: vec![referral], expire: service.find_node_expiration() };
+            let ctx = service.pending_find_nodes[&responder.id].lookup_context.clone();
             service.on_neighbours(msg, responder_addr, responder.id);
 
             if banned {
@@ -4334,6 +4337,8 @@ mod tests {
                     packets.try_recv(),
                     Err(mpsc::error::TryRecvError::Empty)
                 );
+                // The skipped candidate does not take a slot in the next round.
+                assert!(ctx.filter_closest(ALPHA, |node| node.id == stored.id).is_empty());
                 continue
             }
 
