@@ -818,7 +818,8 @@ impl<N: ProviderNodeTypes> BlockReader for ConsistentProvider<N> {
             let Some(block) = self.get_in_memory_or_storage_by_block(
                 hash.into(),
                 |db_provider| {
-                    if let Some(head) = self.rewind_head &&
+                    if source == BlockSource::Canonical &&
+                        let Some(head) = self.rewind_head &&
                         db_provider
                             .block_number(hash)?
                             .is_some_and(|number| number > head.number)
@@ -1665,6 +1666,10 @@ mod tests {
             assert_eq!(after.block_hash(block.number)?, None);
             assert!(after.block(block.number.into())?.is_none());
             assert!(after.find_block_by_hash(block.hash(), BlockSource::Canonical)?.is_none());
+            assert_eq!(
+                after.find_block_by_hash(block.hash(), BlockSource::Any)?,
+                Some(block.clone().into_block())
+            );
             assert_eq!(after.block(block.hash().into())?, Some(block.clone().into_block()));
         }
         assert_eq!(after.canonical_hashes_range(0, 4)?, [blocks[0].hash(), blocks[1].hash()]);
