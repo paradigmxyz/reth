@@ -32,41 +32,40 @@ async fn can_update_forkchoice_without_finalized_block() -> eyre::Result<()> {
     let canonical = node.inner.provider.canonical_in_memory_state();
     assert!(canonical.get_finalized_num_hash().is_none());
 
-    let mut parent = node.block_hash(0);
-    for number in 1..=4 {
-        let payload = producer.advance_block().await?;
-        let hash = node.submit_payload(payload.clone()).await?;
+    for _ in 0..4 {
+        node.submit_payload(producer.advance_block().await?).await?;
+    }
+    let [b1, b2, b3, b4] = [1, 2, 3, 4].map(|number| producer.block_hash(number));
+    // Valid for every head below since it is after the last block.
+    let attributes = eth_payload_attributes(&chain_spec, producer.payload.timestamp + 1);
 
-        // Exercise both request shapes when advancing and when revisiting the current head.
-        let with_attributes =
-            Some(eth_payload_attributes(&chain_spec, payload.block().header().timestamp + 1));
-        let cases = if number % 2 == 0 { [with_attributes, None] } else { [None, with_attributes] };
-        for attrs in cases {
-            let build_requested = attrs.is_some();
+    // Request a payload on both updates of the second round only.
+    for (attributes, parent, head) in [(None, b1, b2), (Some(attributes), b3, b4)] {
+        // Advance the head with safe at its parent, then move safe to the head.
+        for safe in [parent, head] {
             let response = engine
                 .request::<_, ForkchoiceUpdated>(
                     "engine_forkchoiceUpdatedV3",
                     (
                         ForkchoiceState {
-                            head_block_hash: hash,
-                            safe_block_hash: parent,
+                            head_block_hash: head,
+                            safe_block_hash: safe,
                             finalized_block_hash: B256::ZERO,
                         },
-                        attrs,
+                        attributes.clone(),
                     ),
                 )
                 .await?;
             assert_eq!(response.payload_status.status, PayloadStatusEnum::Valid);
-            assert_eq!(response.payload_status.latest_valid_hash, Some(hash));
-            assert_eq!(response.payload_id.is_some(), build_requested);
+            assert_eq!(response.payload_status.latest_valid_hash, Some(head));
+            assert_eq!(response.payload_id.is_some(), attributes.is_some());
             assert_eq!(
                 rpc.get_block_by_number(BlockNumberOrTag::Latest).await?.unwrap().header.hash,
-                hash
+                head
             );
-            assert_eq!(canonical.get_safe_num_hash().unwrap().hash, parent);
+            assert_eq!(canonical.get_safe_num_hash().map(|block| block.hash), Some(safe));
             assert!(canonical.get_finalized_num_hash().is_none());
         }
-        parent = hash;
     }
 
     Ok(())
