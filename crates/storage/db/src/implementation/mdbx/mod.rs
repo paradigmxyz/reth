@@ -757,6 +757,18 @@ impl Deref for DatabaseEnv {
     }
 }
 
+/// Refuses simulation state before opening or creating native database files.
+pub(crate) fn ensure_native_format(path: &Path) -> Result<(), DatabaseError> {
+    for marker in [".reth-dst-db.lock", "reth-dst-db.snapshot"] {
+        if path.join(marker).try_exists().map_err(|cause| DatabaseError::Custom(Arc::new(cause)))? {
+            return Err(DatabaseError::Other(
+                "refusing to open DST database files with the native MDBX backend".into(),
+            ))
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1938,16 +1950,4 @@ mod tests {
         tx.commit_durable().expect(ERROR_COMMIT);
         assert_eq!(info().last_steady_txnid(), Some(info().last_txnid() as u64));
     }
-}
-
-/// Refuses simulation state before opening or creating native database files.
-pub(crate) fn ensure_native_format(path: &Path) -> Result<(), DatabaseError> {
-    for marker in [".reth-dst-db.lock", "reth-dst-db.snapshot"] {
-        if path.join(marker).try_exists().map_err(|cause| DatabaseError::Custom(Arc::new(cause)))? {
-            return Err(DatabaseError::Other(
-                "refusing to open DST database files with the native MDBX backend".into(),
-            ))
-        }
-    }
-    Ok(())
 }
