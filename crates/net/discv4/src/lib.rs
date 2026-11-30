@@ -1699,9 +1699,10 @@ impl Discv4Service {
                 }
                 BucketEntry::Present(entry, _) => {
                     let entry = entry.value();
-                    let record = entry.record;
+                    // Stored records may be IPv4-mapped, which an IPv4 socket cannot send to.
+                    let record = entry.record.into_ipv4_mapped();
                     if entry.has_endpoint_proof &&
-                        !self.config.ban_list.is_banned_ip(&record.address.to_canonical())
+                        !self.config.ban_list.is_banned_ip(&record.address)
                     {
                         if entry.exceeds_find_node_failures(self.config.max_find_node_failures) {
                             self.try_ping(record, PingReason::Lookup(record, ctx.clone()))
@@ -1712,9 +1713,10 @@ impl Discv4Service {
                 }
                 BucketEntry::Pending(entry, _) => {
                     let entry = entry.value();
-                    let record = entry.record;
+                    // Stored records may be IPv4-mapped, which an IPv4 socket cannot send to.
+                    let record = entry.record.into_ipv4_mapped();
                     if entry.has_endpoint_proof &&
-                        !self.config.ban_list.is_banned_ip(&record.address.to_canonical())
+                        !self.config.ban_list.is_banned_ip(&record.address)
                     {
                         if entry.exceeds_find_node_failures(self.config.max_find_node_failures) {
                             self.try_ping(record, PingReason::Lookup(record, ctx.clone()))
