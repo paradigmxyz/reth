@@ -3,6 +3,17 @@
 #[cfg(all(feature = "fuzz", dst))]
 use super::deterministic;
 
+#[cfg(all(feature = "async-test", feature = "fuzz", dst))]
+use std::rc::Rc;
+#[cfg(all(feature = "async-test", feature = "fuzz", dst))]
+use tokio::{runtime::Handle, task::LocalSet};
+
+#[cfg(all(feature = "async-test", feature = "fuzz", dst))]
+tokio::task_local! {
+    // Scoped around the whole simulation workload so logical workers can enqueue service tasks.
+    static SERVICES: (tokio::runtime::Id, Rc<LocalSet>);
+}
+
 /// Runs a workload using the backend selected by the `fuzz` feature and `dst` cfg.
 ///
 /// Runtime construction exposes no scheduler configuration. Simulation runs one
@@ -47,5 +58,69 @@ impl Runtime {
         {
             deterministic::run(work)
         }
+    }
+
+    /// Runs an in-process async test. Construct the fixture in `work` so its resources live
+    /// within one execution. The future itself may be non-`Send`.
+    ///
+    /// Native tests use a current-thread Tokio runtime. In simulation, Shuttle drives the
+    /// request and the Tokio local set used by Reth's service spawner. Blocking workers run
+    /// as separate logical tasks. The local set cancels unfinished services when the test
+    /// returns. Tokio time stays paused and the test must complete using in-process wakeups.
+    #[cfg(feature = "async-test")]
+    pub fn run_async<F, T>(&self, work: impl FnOnce() -> F + Send + 'static) -> T
+    where
+        F: Future<Output = T>,
+        T: Send + 'static,
+    {
+        self.run(move || {
+            let mut builder = tokio::runtime::Builder::new_current_thread();
+            #[cfg(all(feature = "fuzz", dst))]
+            builder.start_paused(true);
+            let runtime = builder.enable_all().build().unwrap();
+            #[cfg(not(all(feature = "fuzz", dst)))]
+            {
+                runtime.block_on(work())
+            }
+            #[cfg(all(feature = "fuzz", dst))]
+            {
+                let _entered = runtime.enter();
+                let services = Rc::new(LocalSet::new());
+                SERVICES.sync_scope((runtime.handle().id(), services.clone()), || {
+                    shuttle::future::block_on(services.run_until(work()))
+                })
+            }
+        })
+    }
+
+    /// Returns the service executor for `handle` inside its active async simulation.
+    /// Other Tokio runtimes and callers outside that simulation use their own executors.
+    #[cfg(all(feature = "async-test", feature = "fuzz", dst))]
+    pub fn local_services(handle: &Handle) -> Option<Rc<LocalSet>> {
+        SERVICES
+            .try_with(|(id, services)| (*id == handle.id()).then(|| Rc::clone(services)))
+            .ok()
+            .flatten()
+    }
+}
+
+#[cfg(all(test, feature = "async-test", feature = "fuzz", dst))]
+mod tests {
+    use super::*;
+    use std::future::pending;
+
+    #[test]
+    fn local_services_are_scoped_to_the_test_runtime() {
+        let other = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let other_handle = other.handle().clone();
+        let (handle, service) = Runtime::new().run_async(move || async move {
+            assert!(Runtime::local_services(&other_handle).is_none());
+            let handle = Handle::current();
+            let service = Runtime::local_services(&handle).unwrap().spawn_local(pending::<()>());
+            (handle, service)
+        });
+
+        assert!(Runtime::local_services(&handle).is_none());
+        assert!(other.block_on(service).unwrap_err().is_cancelled());
     }
 }

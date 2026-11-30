@@ -399,7 +399,7 @@ where
         match fetch {
             CacheFetch::Block(block_hash) => {
                 let mut action_sender = ActionSender::new(CacheKind::Block, block_hash, action_tx);
-                self.action_task_spawner.spawn_blocking_task(async move {
+                self.action_task_spawner.spawn_blocking_task_detached(async move {
                     let block_sender = provider
                         .sealed_block_with_senders(
                             BlockHashOrNumber::Hash(block_hash),
@@ -413,7 +413,7 @@ where
             CacheFetch::Receipts(block_hash) => {
                 let mut action_sender =
                     ActionSender::new(CacheKind::Receipt, block_hash, action_tx);
-                self.action_task_spawner.spawn_blocking_task(async move {
+                self.action_task_spawner.spawn_blocking_task_detached(async move {
                     let res = provider
                         .receipts_by_block(block_hash.into())
                         .map(|maybe_receipts| maybe_receipts.map(Arc::new));
@@ -423,7 +423,7 @@ where
             }
             CacheFetch::Bal(block_hash) => {
                 let mut action_sender = ActionSender::new(CacheKind::Bal, block_hash, action_tx);
-                self.action_task_spawner.spawn_blocking_task(async move {
+                self.action_task_spawner.spawn_blocking_task_detached(async move {
                     let res = provider
                         .get_bal_by_hash(block_hash)
                         .and_then(|maybe_bal| maybe_bal.map(CachedBal::try_from_raw).transpose());
@@ -1443,7 +1443,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_recovered_block_and_maybe_bal_does_not_fetch_bal() {
         let bal_fetches = Arc::new(AtomicUsize::default());
         let block = test_block();
@@ -1544,7 +1544,7 @@ mod tests {
         assert_eq!(fetches.load(Ordering::SeqCst), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn concurrent_get_bal_requests_share_fetch() {
         let fetches = Arc::new(AtomicUsize::default());
         let provider = TestBalProvider::new(fetches.clone());

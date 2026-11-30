@@ -36,6 +36,9 @@ use reth_concurrency::sync::{
     thread::available_parallelism,
 };
 
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::runtime;
+
 use tokio::runtime::Runtime as TokioRuntime;
 
 /// Default thread keep-alive duration for the tokio runtime.
@@ -522,7 +525,7 @@ impl Runtime {
         F: Future<Output = ()> + Send + 'static,
     {
         match task_kind {
-            TaskKind::Default => self.0.handle.spawn(fut),
+            TaskKind::Default => spawn_async(&self.0.handle, fut),
             TaskKind::Blocking => {
                 let handle = self.0.handle.clone();
                 self.0.handle.spawn_blocking(move || handle.block_on(fut))
@@ -532,6 +535,14 @@ impl Runtime {
 
     /// Spawns a regular task depending on the given [`TaskKind`].
     fn spawn_task_as(&self, fut: BoxFuture<'static, ()>, task_kind: TaskKind) -> JoinHandle<()> {
+        self.spawn_on_rt(self.regular_task(fut, &task_kind), task_kind)
+    }
+
+    fn regular_task(
+        &self,
+        fut: BoxFuture<'static, ()>,
+        task_kind: &TaskKind,
+    ) -> impl Future<Output = ()> + use<> {
         match task_kind {
             TaskKind::Default => self.0.metrics.inc_regular_tasks(),
             TaskKind::Blocking => self.0.metrics.inc_regular_blocking_tasks(),
@@ -543,15 +554,11 @@ impl Runtime {
             TaskKind::Blocking => self.0.metrics.finished_regular_blocking_tasks_total.clone(),
         };
 
-        let task = {
-            async move {
-                let _inc_counter_on_drop = IncCounterOnDrop::new(finished_counter);
-                let _ = select(on_shutdown, fut).await;
-            }
+        async move {
+            let _inc_counter_on_drop = IncCounterOnDrop::new(finished_counter);
+            let _ = select(on_shutdown, fut).await;
         }
-        .in_current_span();
-
-        self.spawn_on_rt(task, task_kind)
+        .in_current_span()
     }
 
     /// Spawns the task onto the runtime.
@@ -574,6 +581,17 @@ impl Runtime {
         F: Future<Output = ()> + Send + 'static,
     {
         self.spawn_task_as(fut.boxed(), TaskKind::Blocking)
+    }
+
+    /// Spawns a shutdown-aware blocking task whose result is delivered separately. An async
+    /// simulation polls it on an independent Shuttle task. Otherwise it uses the blocking pool.
+    pub fn spawn_blocking_task_detached(&self, fut: impl Future<Output = ()> + Send + 'static) {
+        #[cfg(all(feature = "fuzz", dst))]
+        if runtime::Runtime::local_services(self.handle()).is_some() {
+            drop(shuttle::future::spawn(self.regular_task(fut.boxed(), &TaskKind::Blocking)));
+            return;
+        }
+        self.spawn_blocking_task(fut);
     }
 
     /// Spawns a blocking closure directly on the tokio runtime, bypassing shutdown
@@ -600,14 +618,28 @@ impl Runtime {
     where
         F: FnOnce() + Send + 'static,
     {
+        self.spawn_blocking(self.instrument_blocking_task(func))
+    }
+
+    /// Submits a blocking closure whose caller receives its result separately. Dropping
+    /// the request or firing shutdown leaves the closure running. Simulation runs it on
+    /// an independent logical thread in the current execution.
+    pub fn spawn_blocking_task_fn_detached(&self, func: impl FnOnce() + Send + 'static) {
+        #[cfg(not(all(feature = "fuzz", dst)))]
+        self.spawn_blocking_task_fn(func);
+        #[cfg(all(feature = "fuzz", dst))]
+        thread::spawn(self.instrument_blocking_task(func));
+    }
+
+    fn instrument_blocking_task<F: FnOnce()>(&self, func: F) -> impl FnOnce() + use<F> {
         self.0.metrics.inc_regular_blocking_tasks();
         let finished_counter = self.0.metrics.finished_regular_blocking_tasks_total.clone();
         let span = Span::current();
-        self.spawn_blocking(move || {
+        move || {
             let _inc_counter_on_drop = IncCounterOnDrop::new(finished_counter);
             let _enter = span.enter();
             func()
-        })
+        }
     }
 
     /// Moves the given value to a dedicated background thread for deallocation.
@@ -1114,7 +1146,7 @@ impl RuntimeBuilder {
             )
         };
 
-        let task_manager_handle = handle.spawn(async move {
+        let task_manager_handle = spawn_async(&handle, async move {
             let result = task_manager.await;
             if let Err(ref err) = result {
                 debug!("{err}");
@@ -1165,16 +1197,28 @@ impl RuntimeBuilder {
     }
 }
 
+fn spawn_async<F>(handle: &Handle, future: F) -> JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    #[cfg(all(feature = "fuzz", dst))]
+    if let Some(services) = runtime::Runtime::local_services(handle) {
+        return services.spawn_local(future);
+    }
+    handle.spawn(future)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use crate::test_utils;
+    use reth_concurrency::sync::mpsc;
+    use tokio::sync::oneshot;
 
     #[cfg(not(all(feature = "fuzz", dst)))]
-    use std::{future, sync::mpsc};
+    use crate::test_utils;
     #[cfg(not(all(feature = "fuzz", dst)))]
-    use tokio::sync::oneshot;
+    use std::future;
 
     #[test]
     fn test_runtime_config_default() {
@@ -1444,5 +1488,26 @@ mod tests {
         assert_eq!(runtime.proof_account_worker_pool().current_num_threads(), 2);
         assert_eq!(runtime.prewarming_pool().current_num_threads(), 2);
         assert_eq!(runtime.state_trie_overlay_worker_pool().current_num_threads(), 2);
+    }
+
+    #[reth_concurrency::test]
+    async fn service_can_release_a_blocking_worker() {
+        let runtime = Runtime::test();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = oneshot::channel();
+
+        let service = runtime.spawn_critical_task("release worker", async move {
+            started_rx.await.unwrap();
+            release_tx.send(()).unwrap();
+        });
+        runtime.spawn_blocking_task_detached(async move {
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            done_tx.send(()).unwrap();
+        });
+
+        done_rx.await.unwrap();
+        service.await.unwrap();
     }
 }
