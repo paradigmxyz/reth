@@ -159,6 +159,8 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
 
     // keeps track of mined blob transaction so we can clean finalized transactions
     let mut blob_store_tracker = BlobStoreCanonTracker::default();
+    // Retain cleanup candidates across transient provider errors. Pooled sidecars stay pool-owned.
+    let mut reverted_blob_transactions = B256Set::default();
 
     // handle to the pool's blob store, used to skip cleanup while it holds no blobs
     let blob_store = pool.blob_store();
@@ -190,6 +192,43 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
     // Listen for new chain events and derive the update action for the pool
     loop {
         trace!(target: "txpool", state=?maintained_state, "awaiting new block or reorg");
+
+        let mut orphaned = Vec::new();
+        reverted_blob_transactions.retain(|hash| match client.transaction_by_hash(*hash) {
+            Ok(None) => {
+                orphaned.push(*hash);
+                false
+            }
+            Ok(Some(_)) => false,
+            Err(err) => {
+                debug!(target: "txpool", %err, %hash, "Failed to check reverted blob inclusion");
+                true
+            }
+        });
+        if !orphaned.is_empty() {
+            let cleanup_pool = pool.clone();
+            let candidates = orphaned.clone();
+            let span = tracing::Span::current();
+            let cleanup = task_spawner.spawn_blocking(move || {
+                let _guard = span.enter();
+                cleanup_pool.delete_unpooled_blobs(candidates)
+            });
+            let result = tokio::select! {
+                _ = task_spawner.on_shutdown_signal().clone() => return,
+                result = cleanup => result,
+            };
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    error!(target: "txpool", %err, "Failed to clean reverted sidecars");
+                    reverted_blob_transactions.extend(orphaned);
+                }
+                Err(err) => {
+                    error!(target: "txpool", %err, "Reverted sidecar cleanup task failed");
+                    reverted_blob_transactions.extend(orphaned);
+                }
+            }
+        }
 
         metrics.set_dirty_accounts_len(dirty_addresses.len());
         let pool_info = pool.block_info();
@@ -364,9 +403,18 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                     maintained_state = MaintainedPoolState::Drifted;
                 }
 
+                reverted_blob_transactions.extend(
+                    old_blocks
+                        .transactions_with_sender()
+                        .filter(|(_, tx)| tx.is_eip4844())
+                        .map(|(_, tx)| *tx.tx_hash()),
+                );
                 // Remove reverted height entries before any reinsertion can yield.
                 blob_store_tracker.on_reverted_blocks(old.fork_block().number);
                 blob_store_tracker.add_new_chain_blocks(&new_blocks);
+                for hash in new_blocks.transaction_hashes_vec() {
+                    reverted_blob_transactions.remove(&hash);
+                }
                 let chain_spec = client.chain_spec();
 
                 // fees for the next block: `new_tip+1`
@@ -821,9 +869,10 @@ pub async fn backup_local_transactions_task<P>(
 mod tests {
     use super::*;
     use crate::{
-        blobstore::InMemoryBlobStore,
+        blobstore::{BlobStore, InMemoryBlobStore},
         error::{InvalidPoolTransactionError, PoolErrorKind},
-        test_utils::{OkValidator, TransactionBuilder},
+        noop::MockTransactionValidator,
+        test_utils::TransactionBuilder,
         validate::EthTransactionValidatorBuilder,
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin,
     };
@@ -966,13 +1015,23 @@ mod tests {
 
     #[tokio::test]
     async fn rewind_reinserts_transactions_with_tip_from_notification() {
-        for max_update_depth in [0, 1] {
+        for (max_update_depth, is_blob, reject, canonical) in [
+            (0, false, false, false),
+            (1, false, false, false),
+            (0, true, false, false),
+            (1, true, false, false),
+            (1, true, true, false),
+            (1, true, false, true),
+        ] {
             let provider = MockEthProvider::default().with_genesis_block();
             let pool = Pool::new(
-                OkValidator::<EthPooledTransaction>::default(),
+                MockTransactionValidator::<EthPooledTransaction>::default(),
                 CoinbaseTipOrdering::default(),
                 InMemoryBlobStore::default(),
-                Default::default(),
+                crate::PoolConfig {
+                    max_account_slots: if reject { 0 } else { 16 },
+                    ..Default::default()
+                },
             );
 
             let tip = RecoveredBlock::<Block>::new_sealed(
@@ -989,12 +1048,24 @@ mod tests {
                 ),
                 Vec::new(),
             );
-            let tx = TransactionBuilder::default()
+            let builder = TransactionBuilder::default()
+                .nonce(if reject { 1 } else { 0 })
                 .gas_limit(21_000)
                 .max_fee_per_gas(1_000_000_000)
-                .to(Address::ZERO)
-                .into_eip1559();
+                .to(Address::ZERO);
+            let tx = if is_blob { builder.into_eip4844() } else { builder.into_eip1559() };
             let hash = *tx.tx_hash();
+            if is_blob {
+                pool.blob_store()
+                    .insert(
+                        hash,
+                        alloy_eips::eip7594::BlobTransactionSidecarVariant::Eip4844(
+                            Default::default(),
+                        )
+                        .into(),
+                    )
+                    .unwrap();
+            }
             let (tx, signer) = tx.try_into_recovered().unwrap().into_parts();
             let reverted = RecoveredBlock::<Block>::new_sealed(
                 SealedBlock::from_sealed_parts(
@@ -1008,11 +1079,24 @@ mod tests {
             );
 
             // The provider only has genesis. The notification is the source of the rewind tip.
-            let tip_hash = tip.hash();
-            let notification: CanonStateNotification = CanonStateNotification::Revert {
-                tip: Arc::new(tip),
-                old: Arc::new(Chain::new(vec![reverted], Default::default(), Default::default())),
+            let notification: CanonStateNotification = if canonical {
+                let mut replacement = reverted.clone();
+                replacement.set_hash(B256::random());
+                CanonStateNotification::Reorg {
+                    old: Arc::new(Chain::new([reverted], Default::default(), Default::default())),
+                    new: Arc::new(Chain::new(
+                        [replacement],
+                        Default::default(),
+                        Default::default(),
+                    )),
+                }
+            } else {
+                CanonStateNotification::Revert {
+                    tip: Arc::new(tip),
+                    old: Arc::new(Chain::new([reverted], Default::default(), Default::default())),
+                }
             };
+            let tip_hash = notification.tip_checked().unwrap().hash();
             let maintain = maintain_transaction_pool(
                 provider,
                 pool.clone(),
@@ -1023,7 +1107,13 @@ mod tests {
             time::timeout(Duration::from_secs(10), maintain).await.unwrap();
 
             assert_eq!(pool.block_info().last_seen_block_hash, tip_hash);
-            assert_eq!(pool.contains(&hash), max_update_depth != 0);
+            assert_eq!(pool.contains(&hash), max_update_depth != 0 && !reject && !canonical);
+            if is_blob {
+                assert_eq!(
+                    pool.blob_store().contains(hash).unwrap(),
+                    (max_update_depth != 0 && !reject) || canonical
+                );
+            }
         }
     }
 

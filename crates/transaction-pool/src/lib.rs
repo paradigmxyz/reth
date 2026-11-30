@@ -306,6 +306,7 @@ use crate::{identifier::TransactionId, pool::PoolInner};
 use alloy_eips::{
     eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
     eip7594::{BlobCellMask, BlobSidecarEncoding, BlobTransactionSidecarVariant},
+    Typed2718,
 };
 use alloy_primitives::{map::AddressSet, Address, TxHash, B256, U256};
 use aquamarine as _;
@@ -488,6 +489,7 @@ where
         origin: TransactionOrigin,
         transaction: Self::Transaction,
     ) -> PoolResult<TransactionEvents> {
+        let _blob_guard = self.pool.pin_blob_validation(transaction.is_eip4844()).await;
         let tx = self.validate(origin, transaction).await;
         self.pool.add_transaction_and_subscribe(origin, tx)
     }
@@ -497,6 +499,7 @@ where
         origin: TransactionOrigin,
         transaction: Self::Transaction,
     ) -> PoolResult<AddedTransactionOutcome> {
+        let _blob_guard = self.pool.pin_blob_validation(transaction.is_eip4844()).await;
         let tx = self.validate(origin, transaction).await;
         let mut results = self.pool.add_transactions(origin, std::iter::once(tx));
         results.pop().expect("result length is the same as the input")
@@ -510,6 +513,8 @@ where
         if transactions.is_empty() {
             return Vec::new()
         }
+        let _blob_guard =
+            self.pool.pin_blob_validation(transactions.iter().any(|tx| tx.is_eip4844())).await;
         let validated =
             self.pool.validator().validate_transactions_with_origin(origin, transactions).await;
         self.pool.add_transactions(origin, validated)
@@ -522,6 +527,8 @@ where
         if transactions.is_empty() {
             return Vec::new()
         }
+        let _blob_guard =
+            self.pool.pin_blob_validation(transactions.iter().any(|(_, tx)| tx.is_eip4844())).await;
         let origins: Vec<_> = transactions.iter().map(|(origin, _)| *origin).collect();
         let validated = self.pool.validator().validate_transactions(transactions).await;
         self.pool.add_transactions_with_origins(origins.into_iter().zip(validated))
@@ -887,6 +894,13 @@ where
 
     fn delete_blobs(&self, txs: Vec<TxHash>) {
         self.pool.delete_blobs(txs)
+    }
+
+    fn delete_unpooled_blobs(
+        &self,
+        txs: Vec<TxHash>,
+    ) -> Result<(), crate::blobstore::BlobStoreError> {
+        self.pool.delete_unpooled_blobs(txs)
     }
 
     fn cleanup_blobs(&self) {

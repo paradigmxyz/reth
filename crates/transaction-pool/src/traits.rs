@@ -826,6 +826,16 @@ pub trait TransactionPoolExt: TransactionPool {
     /// Deletes multiple blob sidecars from the blob store
     fn delete_blobs(&self, txs: Vec<B256>);
 
+    /// Synchronously removes sidecars for reverted transactions no longer pooled or canonical.
+    ///
+    /// The caller excludes canonical transactions. Implementers must synchronize the pool check
+    /// and sidecar cleanup with concurrent insertion and cached-sidecar validation, so readmission
+    /// retains its sidecar.
+    /// Returns deletion errors so the caller can retry. Call from a blocking thread: this can
+    /// wait for active validations and perform disk IO.
+    fn delete_unpooled_blobs(&self, txs: Vec<B256>)
+        -> Result<(), crate::blobstore::BlobStoreError>;
+
     /// Maintenance function to cleanup blobs that are no longer needed.
     fn cleanup_blobs(&self);
 }

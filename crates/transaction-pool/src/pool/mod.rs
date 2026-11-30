@@ -151,6 +151,10 @@ where
     validator: V,
     /// Storage for blob transactions
     blob_store: S,
+    /// Serializes sidecar insertion with orphan cleanup, without holding the pool lock during IO.
+    blob_store_maintenance: Mutex<()>,
+    /// Pins cached sidecars through asynchronous validation and admission.
+    blob_validation_lock: tokio::sync::RwLock<()>,
     /// The internal pool that manages all transactions.
     pool: RwLock<TxPool<T>>,
     /// Pool settings.
@@ -190,6 +194,8 @@ where
             blob_transaction_sidecar_listener: Default::default(),
             config,
             blob_store,
+            blob_store_maintenance: Default::default(),
+            blob_validation_lock: Default::default(),
             blob_store_metrics: Default::default(),
         }
     }
@@ -1379,6 +1385,7 @@ where
 
     /// Inserts a blob transaction into the blob store
     fn insert_blob(&self, hash: TxHash, blob: PooledBlobSidecar) {
+        let _guard = self.blob_store_maintenance.lock();
         debug!(target: "txpool", "[{:?}] storing blob sidecar", hash);
         if let Err(err) = self.blob_store.insert(hash, blob) {
             warn!(target: "txpool", %err, "[{:?}] failed to insert blob", hash);
@@ -1397,8 +1404,46 @@ where
         let _ = self.blob_store.delete_all(txs);
     }
 
-    /// Cleans up the blob store
+    /// Keeps cached sidecars alive until blob validation and admission complete.
+    pub(crate) async fn pin_blob_validation(
+        &self,
+        has_blobs: bool,
+    ) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
+        if has_blobs {
+            Some(self.blob_validation_lock.read().await)
+        } else {
+            None
+        }
+    }
+
+    /// Deletes unpooled reverted sidecars while serializing against readmission and cleanup.
+    pub fn delete_unpooled_blobs(
+        &self,
+        txs: Vec<TxHash>,
+    ) -> Result<(), crate::blobstore::BlobStoreError> {
+        if txs.is_empty() {
+            return Ok(())
+        }
+        let _validation_guard = self.blob_validation_lock.blocking_write();
+        let _guard = self.blob_store_maintenance.lock();
+        let txs = {
+            let pool = self.pool.read();
+            txs.into_iter().filter(|hash| !pool.contains(hash)).collect()
+        };
+        self.blob_store.delete_all(txs)?;
+        // Finish deletions before a concurrent admission can insert its sidecar.
+        self.cleanup_blob_store();
+        Ok(())
+    }
+
+    /// Cleans up the blob store.
     pub fn cleanup_blobs(&self) {
+        let _guard = self.blob_store_maintenance.lock();
+        self.cleanup_blob_store();
+    }
+
+    /// Performs cleanup while the sidecar maintenance lock is held.
+    fn cleanup_blob_store(&self) {
         let stat = self.blob_store.cleanup();
         self.blob_store_metrics.blobstore_failed_deletes.increment(stat.delete_failed as u64);
         self.update_blob_store_metrics();
@@ -1760,18 +1805,22 @@ impl<T: PoolTransaction> OnNewCanonicalStateOutcome<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AddedPendingTransaction, AddedTransaction};
+    use super::*;
     use crate::{
-        blobstore::{BlobStore, BlobTxCellSidecar, InMemoryBlobStore, PooledBlobSidecar},
+        blobstore::{
+            BlobStore, BlobTxCellSidecar, DiskFileBlobStore, InMemoryBlobStore, PooledBlobSidecar,
+        },
         identifier::SenderId,
+        noop::MockTransactionValidator,
         test_utils::{
-            testing_pool, MockTransaction, MockTransactionFactory, TestPool, TestPoolBuilder,
+            testing_pool, MockOrdering, MockTransaction, MockTransactionFactory, OkValidator,
+            TestPool, TestPoolBuilder,
         },
         validate::ValidTransaction,
-        BlockInfo, FullTransactionEvent, GetPooledTransactionLimit, PoolConfig, SubPool,
-        SubPoolLimit, TransactionEvent, TransactionListenerKind, TransactionOrigin,
-        TransactionPool, TransactionPoolExt, TransactionValidationOutcome, ValidPoolTransaction,
-        U256,
+        BlockInfo, FullTransactionEvent, GetPooledTransactionLimit, Pool, PoolConfig,
+        PoolTransaction, SubPool, SubPoolLimit, TransactionEvent, TransactionListenerKind,
+        TransactionOrigin, TransactionPool, TransactionPoolExt, TransactionValidationOutcome,
+        ValidPoolTransaction, U256,
     };
     use alloy_consensus::Transaction;
     use alloy_eips::{
@@ -1861,6 +1910,84 @@ mod tests {
         assert!(txs.pending.is_empty());
         assert_eq!(nonces(&txs.queued), [0, 1, 9]);
         assert_eq!(nonces(&pool.get_transactions_by_sender(sender)), [0, 1, 9]);
+    }
+
+    #[test]
+    fn orphan_cleanup_preserves_concurrent_readmission() {
+        assert_concurrent_blob_readmission(InMemoryBlobStore::default());
+        let directory = tempfile::tempdir().unwrap();
+        assert_concurrent_blob_readmission(
+            DiskFileBlobStore::open(directory.path(), Default::default()).unwrap(),
+        );
+    }
+
+    fn assert_concurrent_blob_readmission<S: BlobStore + Clone>(store: S) {
+        let pool = Pool::new(
+            MockTransactionValidator::<MockTransaction>::default(),
+            MockOrdering::default(),
+            store,
+            PoolConfig::default(),
+        );
+        for _ in 0..32 {
+            let transaction = MockTransaction::eip4844();
+            let hash = *transaction.hash();
+            pool.pool
+                .blob_store
+                .insert(
+                    hash,
+                    alloy_eips::eip7594::BlobTransactionSidecarVariant::Eip4844(Default::default())
+                        .into(),
+                )
+                .unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let admission = scope.spawn(|| {
+                    barrier.wait();
+                    futures::executor::block_on(pool.add_external_transaction(transaction))
+                        .unwrap();
+                });
+                barrier.wait();
+                pool.delete_unpooled_blobs(vec![hash]).unwrap();
+                pool.cleanup_blobs();
+                admission.join().unwrap();
+            });
+            assert!(pool.contains(&hash));
+            assert!(pool.pool.blob_store.contains(hash).unwrap());
+        }
+    }
+
+    #[test]
+    fn orphan_cleanup_waits_for_cached_sidecar_admission() {
+        let pool = Pool::new(
+            OkValidator::<MockTransaction>::default(),
+            MockOrdering::default(),
+            InMemoryBlobStore::default(),
+            PoolConfig::default(),
+        );
+        let transaction = MockTransaction::eip4844();
+        let hash = *transaction.hash();
+        pool.pool
+            .blob_store
+            .insert(hash, BlobTransactionSidecarVariant::Eip4844(Default::default()).into())
+            .unwrap();
+        let pool_guard = pool.pool.pool.write();
+        std::thread::scope(|scope| {
+            let admission = scope.spawn(|| {
+                futures::executor::block_on(pool.add_external_transaction(transaction)).unwrap()
+            });
+            // Pause admission after it pins its cached sidecar, before it enters the pool.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while pool.pool.blob_validation_lock.try_write().is_ok() {
+                assert!(std::time::Instant::now() < deadline, "blob validation did not start");
+                std::thread::yield_now();
+            }
+            let cleanup = scope.spawn(|| pool.delete_unpooled_blobs(vec![hash]).unwrap());
+            drop(pool_guard);
+            admission.join().unwrap();
+            cleanup.join().unwrap();
+        });
+        assert!(pool.contains(&hash));
+        assert!(pool.pool.blob_store.contains(hash).unwrap());
     }
 
     #[test]

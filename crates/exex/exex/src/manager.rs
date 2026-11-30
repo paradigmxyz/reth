@@ -4,6 +4,7 @@ use crate::{
 };
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
+use alloy_primitives::map::B256Map;
 use futures::StreamExt;
 use itertools::Itertools;
 use metrics::Gauge;
@@ -15,7 +16,7 @@ use reth_node_api::NodePrimitives;
 use reth_primitives_traits::SealedHeader;
 use reth_provider::HeaderProvider;
 use std::{
-    collections::VecDeque,
+    collections::{btree_map::Entry, BTreeMap, VecDeque},
     fmt::Debug,
     future::{poll_fn, Future},
     ops::Not,
@@ -38,6 +39,9 @@ use tracing::{debug, warn};
 /// 1024 notifications in the buffer is 3.5 hours of mainnet blocks,
 /// or 17 minutes of 1-second blocks.
 pub const DEFAULT_EXEX_MANAGER_CAPACITY: usize = 1024;
+
+/// Bounds per-extension reverted checkpoint history; full history backpressures until finality.
+const MAX_REVERTED_CHECKPOINTS: usize = 65_536;
 
 /// Default maximum number of blocks allowed in the WAL before emitting a warning.
 ///
@@ -91,6 +95,10 @@ pub struct ExExHandle<N: NodePrimitives = EthPrimitives> {
     ///
     /// If this is `None`, the `ExEx` has not emitted a `FinishedHeight` event.
     finished_height: Option<BlockNumHash>,
+    /// Reverted checkpoints retained until delivery or a contradictory finalized header.
+    invalidated_blocks: B256Map<(u64, BlockNumHash)>,
+    /// Canonical evidence below finality replaces the retained invalidation history.
+    finalized_height: u64,
 }
 
 impl<N: NodePrimitives> ExExHandle<N> {
@@ -118,6 +126,8 @@ impl<N: NodePrimitives> ExExHandle<N> {
                 receiver: event_rx,
                 next_notification_id: 0,
                 finished_height: None,
+                invalidated_blocks: B256Map::default(),
+                finalized_height: 0,
             },
             event_tx,
             notifications,
@@ -149,6 +159,9 @@ impl<N: NodePrimitives> ExExHandle<N> {
                             "Skipping notification"
                         );
 
+                        for block in new.blocks_iter() {
+                            self.invalidated_blocks.remove(&block.hash());
+                        }
                         self.next_notification_id = notification_id + 1;
                         return Poll::Ready(Ok(()))
                     }
@@ -156,12 +169,19 @@ impl<N: NodePrimitives> ExExHandle<N> {
                 // Always send [ExExNotification::ChainReorged] and
                 // [ExExNotification::ChainReverted], because the ExEx should be aware of the
                 // reorgs and reverts lower than its finished height.
-                ExExNotification::ChainReorged { old, .. } |
-                ExExNotification::ChainReverted { old } => {
-                    let mut finished_height = finished_height;
-                    rewind_to_fork_block(&mut finished_height, old);
-                    self.finished_height = Some(finished_height);
-                }
+                ExExNotification::ChainReorged { .. } | ExExNotification::ChainReverted { .. } => {}
+            }
+        }
+
+        if let Some(old) = notification.reverted_chain() {
+            let additional = old
+                .blocks_iter()
+                .filter(|block| !self.invalidated_blocks.contains_key(&block.hash()))
+                .count();
+            if self.invalidated_blocks.len().saturating_add(additional) > MAX_REVERTED_CHECKPOINTS {
+                // The manager also polls finality, which wakes it when history can be released.
+                debug!(target: "exex::manager", exex_id = %self.id, "Waiting for finality to release reverted checkpoint history");
+                return Poll::Pending
             }
         }
 
@@ -184,6 +204,24 @@ impl<N: NodePrimitives> ExExHandle<N> {
         );
         match self.sender.send_item(notification.clone()) {
             Ok(()) => {
+                if let Some(old) = notification.reverted_chain() {
+                    // Also rewind saved fork checkpoints after successive rewinds.
+                    for (_, fork) in self.invalidated_blocks.values_mut() {
+                        rewind_to_fork_block(fork, &old);
+                    }
+                    for block in old.blocks_iter() {
+                        self.invalidated_blocks
+                            .insert(block.hash(), (block.number(), old.fork_block()));
+                    }
+                    if let Some(finished) = &mut self.finished_height {
+                        rewind_to_fork_block(finished, &old);
+                    }
+                }
+                if let Some(new) = notification.committed_chain() {
+                    for block in new.blocks_iter() {
+                        self.invalidated_blocks.remove(&block.hash());
+                    }
+                }
                 self.next_notification_id = notification_id + 1;
                 self.metrics.notifications_sent_total.increment(1);
                 Poll::Ready(Ok(()))
@@ -376,8 +414,30 @@ where
     ///
     /// This function checks if all ExExes are on the canonical chain and finalizes the WAL if
     /// necessary.
-    fn finalize_wal(&self, finalized_header: SealedHeader<N::BlockHeader>) -> eyre::Result<()> {
+    fn finalize_wal(&mut self, finalized_header: SealedHeader<N::BlockHeader>) -> eyre::Result<()> {
         debug!(target: "exex::manager", header = ?finalized_header.num_hash(), "Received finalized header");
+
+        let mut finalized_hashes = BTreeMap::new();
+        for exex in &mut self.exex_handles {
+            exex.finalized_height = finalized_header.number();
+            let mut removable = Vec::new();
+            for (hash, (number, _)) in &exex.invalidated_blocks {
+                if *number <= finalized_header.number() {
+                    let canonical_hash = match finalized_hashes.entry(*number) {
+                        Entry::Occupied(entry) => *entry.get(),
+                        Entry::Vacant(entry) => *entry.insert(
+                            self.provider.sealed_header(*number)?.map(|header| header.hash()),
+                        ),
+                    };
+                    if canonical_hash.is_some_and(|canonical| canonical != *hash) {
+                        removable.push(*hash);
+                    }
+                }
+            }
+            for hash in removable {
+                exex.invalidated_blocks.remove(&hash);
+            }
+        }
 
         // Check if all ExExes are on the canonical chain
         let exex_finished_heights = self
@@ -469,7 +529,18 @@ where
                 debug!(target: "exex::manager", exex_id = %exex.id, ?event, "Received event from ExEx");
                 exex.metrics.events_sent_total.increment(1);
                 match event {
-                    ExExEvent::FinishedHeight(height) => exex.finished_height = Some(height),
+                    ExExEvent::FinishedHeight(height) => {
+                        exex.finished_height =
+                            Some(exex.invalidated_blocks.get(&height.hash).map_or(
+                                height,
+                                |(_, fork)| {
+                                    // An old-branch acknowledgement must not erase newer progress.
+                                    exex.finished_height
+                                        .filter(|finished| finished.number >= fork.number)
+                                        .unwrap_or(*fork)
+                                },
+                            ));
+                    }
                 }
             }
         }
@@ -521,13 +592,15 @@ where
                 .next_notification_id
                 .checked_sub(this.min_id)
                 .expect("exex expected notification ID outside the manager's range");
-            // A late acknowledgement can refer to the branch reverted after it was sent.
-            // Only a canonical finished hash proves that a replacement commit was processed.
+            // Above finality use delivered revert evidence, not the provider's newest branch:
+            // the provider can be ahead of queued notifications or behind a valid checkpoint.
             if let Some((_, ExExNotification::ChainCommitted { .. })) =
                 this.buffer.get(notification_index) &&
                 let Some(finished) = exex.finished_height &&
-                this.provider.sealed_header(finished.number)?.map(|header| header.hash()) !=
-                    Some(finished.hash)
+                finished.number <= exex.finalized_height &&
+                this.provider
+                    .sealed_header(finished.number)?
+                    .is_some_and(|header| header.hash() != finished.hash)
             {
                 exex.finished_height = None;
             }
@@ -1564,6 +1637,114 @@ mod tests {
 
     #[tokio::test]
     async fn late_reverted_acknowledgement_does_not_skip_replacement() {
+        for successive in [false, true] {
+            let factory = create_test_provider_factory();
+            let genesis = init_genesis(&factory).unwrap();
+            let provider = BlockchainProvider::new(factory.clone()).unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let wal = Wal::new(temp.path()).unwrap();
+            let (handle, events, mut notifications) = ExExHandle::new(
+                "test_exex".to_string(),
+                Default::default(),
+                provider,
+                EthEvmConfig::mainnet(),
+                wal.handle(),
+            );
+            let mut manager = ExExManager::new(
+                factory.clone(),
+                vec![handle],
+                10,
+                wal,
+                empty_finalized_header_stream(),
+            );
+            let mut old = RecoveredBlock::<reth_ethereum_primitives::Block>::default();
+            old.set_block_number(3);
+            old.set_hash(B256::repeat_byte(3));
+            old.set_parent_hash(B256::repeat_byte(2));
+            let revert = ExExNotification::ChainReverted {
+                old: Arc::new(Chain::new(
+                    vec![old.clone()],
+                    Default::default(),
+                    Default::default(),
+                )),
+            };
+            manager.push_notification(revert.clone());
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
+            assert_eq!(notifications.next().await.unwrap().unwrap(), revert);
+            if successive {
+                let mut block = RecoveredBlock::<reth_ethereum_primitives::Block>::default();
+                block.set_block_number(2);
+                block.set_hash(B256::repeat_byte(2));
+                block.set_parent_hash(B256::repeat_byte(1));
+                let revert = ExExNotification::ChainReverted {
+                    old: Arc::new(Chain::new([block], Default::default(), Default::default())),
+                };
+                manager.push_notification(revert.clone());
+                assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
+                assert_eq!(notifications.next().await.unwrap().unwrap(), revert);
+            }
+            let db = factory.provider_rw().unwrap();
+            let mut parent = genesis;
+            for number in 1..3 {
+                let mut block = RecoveredBlock::<reth_ethereum_primitives::Block>::default();
+                block.set_block_number(number);
+                block.set_parent_hash(parent);
+                block.set_hash(B256::repeat_byte(number as u8));
+                parent = block.hash();
+                db.insert_block(&block).unwrap();
+            }
+            db.insert_block(&old).unwrap();
+            db.commit().unwrap();
+            manager.finalize_wal(old.clone_sealed_header()).unwrap();
+            // Even if the provider has re-adopted the old hash, replay has not been delivered yet.
+            // This event was emitted while processing the old branch, before consuming its revert.
+            let stale_head = old.num_hash();
+            events.send(ExExEvent::FinishedHeight(stale_head)).unwrap();
+            let mut replacement = old;
+            replacement.set_hash(B256::repeat_byte(4));
+            if successive {
+                replacement.set_block_number(2);
+                replacement.set_parent_hash(B256::repeat_byte(1));
+            }
+            let replacement_head = replacement.num_hash();
+            let commit = ExExNotification::ChainCommitted {
+                new: Arc::new(Chain::new(
+                    vec![replacement],
+                    Default::default(),
+                    Default::default(),
+                )),
+            };
+            manager.push_notification(commit.clone());
+            assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
+            assert_eq!(
+                notifications
+                    .next()
+                    .now_or_never()
+                    .expect("replacement delivered")
+                    .unwrap()
+                    .unwrap(),
+                commit
+            );
+            let future_head = BlockNumHash::new(5, B256::repeat_byte(55));
+            events.send(ExExEvent::FinishedHeight(future_head)).unwrap();
+            assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
+            events.send(ExExEvent::FinishedHeight(stale_head)).unwrap();
+            let mut next = RecoveredBlock::<reth_ethereum_primitives::Block>::default();
+            next.set_block_number(replacement_head.number + 1);
+            next.set_parent_hash(replacement_head.hash);
+            next.set_hash(B256::repeat_byte(44));
+            manager.push_notification(ExExNotification::ChainCommitted {
+                new: Arc::new(Chain::new([next], Default::default(), Default::default())),
+            });
+            assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
+            assert_eq!(manager.exex_handles[0].finished_height, Some(future_head));
+            assert!(notifications.next().now_or_never().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn manager_retains_a_checkpoint_ahead_of_the_provider() {
         let factory = create_test_provider_factory();
         init_genesis(&factory).unwrap();
         let provider = BlockchainProvider::new(factory.clone()).unwrap();
@@ -1578,28 +1759,68 @@ mod tests {
         );
         let mut manager =
             ExExManager::new(factory, vec![handle], 10, wal, empty_finalized_header_stream());
-        let mut old = RecoveredBlock::<reth_ethereum_primitives::Block>::default();
-        old.set_block_number(3);
-        old.set_hash(B256::repeat_byte(3));
-        let revert = ExExNotification::ChainReverted {
-            old: Arc::new(Chain::new(vec![old.clone()], Default::default(), Default::default())),
-        };
-        manager.push_notification(revert.clone());
+        let checkpoint = BlockNumHash::new(15, B256::repeat_byte(15));
+        events.send(ExExEvent::FinishedHeight(checkpoint)).unwrap();
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
-        assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
-        assert_eq!(notifications.next().await.unwrap().unwrap(), revert);
-        // This event was emitted while processing the old branch, before consuming its revert.
-        events.send(ExExEvent::FinishedHeight(old.num_hash())).unwrap();
-        let mut replacement = old;
-        replacement.set_hash(B256::repeat_byte(4));
-        let commit = ExExNotification::ChainCommitted {
-            new: Arc::new(Chain::new(vec![replacement], Default::default(), Default::default())),
-        };
-        manager.push_notification(commit.clone());
-        assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
-        assert_eq!(
-            notifications.next().now_or_never().expect("replacement delivered").unwrap().unwrap(),
-            commit
+        for number in 10..=16 {
+            let mut block = RecoveredBlock::<reth_ethereum_primitives::Block>::default();
+            block.set_block_number(number);
+            block.set_hash(B256::repeat_byte(number as u8));
+            block.set_parent_hash(B256::repeat_byte((number - 1) as u8));
+            let notification = ExExNotification::ChainCommitted {
+                new: Arc::new(Chain::new([block], Default::default(), Default::default())),
+            };
+            manager.push_notification(notification.clone());
+            assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
+            assert_eq!(manager.exex_handles[0].finished_height, Some(checkpoint));
+            if number <= 15 {
+                assert!(notifications.next().now_or_never().is_none());
+            } else {
+                assert_eq!(notifications.next().await.unwrap().unwrap(), notification);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn reverted_checkpoint_history_backpressures_at_its_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let wal = Wal::new(temp.path()).unwrap();
+        let (handle, _, _notifications) = ExExHandle::new(
+            "test".to_string(),
+            Default::default(),
+            (),
+            EthEvmConfig::mainnet(),
+            wal.handle(),
         );
+        let factory = create_test_provider_factory();
+        init_genesis(&factory).unwrap();
+        let mut manager =
+            ExExManager::new(factory, vec![handle], 10, wal, empty_finalized_header_stream());
+        let handle = &mut manager.exex_handles[0];
+        for number in 0..MAX_REVERTED_CHECKPOINTS {
+            handle.invalidated_blocks.insert(
+                B256::from(alloy_primitives::U256::from(number)),
+                (number as u64, BlockNumHash::default()),
+            );
+        }
+        let mut block = RecoveredBlock::<reth_ethereum_primitives::Block>::default();
+        block.set_block_number(1);
+        block.set_hash(B256::repeat_byte(255));
+        let notification = (
+            0,
+            ExExNotification::ChainReverted {
+                old: Arc::new(Chain::new([block], Default::default(), Default::default())),
+            },
+        );
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(handle.send(&mut cx, &notification).is_pending());
+        assert_eq!(handle.invalidated_blocks.len(), MAX_REVERTED_CHECKPOINTS);
+        assert_eq!(handle.next_notification_id, 0);
+        let finalized = manager.provider.sealed_header(0).unwrap().unwrap();
+        manager.finalize_wal(finalized).unwrap();
+        let handle = &mut manager.exex_handles[0];
+        assert!(matches!(handle.send(&mut cx, &notification), Poll::Ready(Ok(()))));
+        assert_eq!(handle.invalidated_blocks.len(), MAX_REVERTED_CHECKPOINTS);
+        assert_eq!(handle.next_notification_id, 1);
     }
 }
