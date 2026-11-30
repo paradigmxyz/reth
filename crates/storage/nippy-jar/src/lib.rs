@@ -57,7 +57,7 @@ const NIPPY_JAR_VERSION: usize = 1;
 /// The file extension used for index files.
 const INDEX_FILE_EXTENSION: &str = "idx";
 /// The file extension used for offsets files.
-const OFFSETS_FILE_EXTENSION: &str = "off";
+pub const OFFSETS_FILE_EXTENSION: &str = "off";
 /// The file extension used for configuration files.
 pub const CONFIG_FILE_EXTENSION: &str = "conf";
 /// The file extension used for changeset offset sidecar files.
@@ -984,6 +984,52 @@ mod tests {
             1 + 2 * num_columns as u64 * 8 + 8
         );
         assert_jar_rows(file_path.path(), &col1, &col2, 2);
+    }
+
+    #[test]
+    fn test_create_over_leftover_offsets() {
+        let (col1, col2) = test_data(None);
+        let num_columns = 2;
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+
+        // Two committed rows, of which only the offsets are left behind.
+        append_two_rows(num_columns, file_path.path(), &col1, &col2);
+        let nippy = NippyJar::new_without_header(num_columns, file_path.path());
+        reth_fs_util::remove_file(nippy.data_path()).unwrap();
+
+        let mut writer = NippyJarWriter::new(nippy).unwrap();
+        append_row(&mut writer, &col1, &col2, 2);
+        writer.commit().unwrap();
+
+        // All values have the same size, so stale offsets equal the fresh ones and only the length
+        // shows them.
+        assert_eq!(
+            File::open(writer.offsets_path()).unwrap().metadata().unwrap().len(),
+            1 + num_columns as u64 * 8 + 8
+        );
+        assert_jar_rows(file_path.path(), &col1[2..], &col2[2..], 1);
+    }
+
+    #[test]
+    fn test_create_over_leftover_data() {
+        let (col1, col2) = test_data(None);
+        let num_columns = 2;
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+
+        // Two committed rows, of which only the data is left behind.
+        append_two_rows(num_columns, file_path.path(), &col1, &col2);
+        let nippy = NippyJar::new_without_header(num_columns, file_path.path());
+        reth_fs_util::remove_file(nippy.offsets_path()).unwrap();
+
+        let mut writer = NippyJarWriter::new(nippy).unwrap();
+        append_row(&mut writer, &col1, &col2, 2);
+        writer.commit().unwrap();
+
+        assert_eq!(
+            File::open(writer.data_path()).unwrap().metadata().unwrap().len() as usize,
+            col1[2].len() + col2[2].len()
+        );
+        assert_jar_rows(file_path.path(), &col1[2..], &col2[2..], 1);
     }
 
     fn test_append_consistency_partial_commit(
