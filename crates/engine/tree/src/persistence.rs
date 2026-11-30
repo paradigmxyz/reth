@@ -140,18 +140,7 @@ where
             .block_hash(new_tip_num)?
             .ok_or_else(|| ProviderError::HeaderNotFound(new_tip_num.into()))?;
         // Recheck with the write transaction: pruning may have committed since preflight.
-        if provider_rw.get_prune_checkpoints()?.iter().any(|(segment, checkpoint)| {
-            (segment.is_account_history() || segment.is_storage_history()) &&
-                new_tip_num <= checkpoint.block_number.unwrap_or_default()
-        }) || provider_rw
-            .lowest_account_changeset_block()?
-            .is_some_and(|first| new_tip_num < first) ||
-            provider_rw
-                .lowest_storage_changeset_block()?
-                .is_some_and(|first| new_tip_num < first)
-        {
-            return Err(ProviderError::StateAtBlockPruned(new_tip_num).into())
-        }
+        ensure_unwind_history(&provider_rw, new_tip_num)?;
         let frontiers = provider_rw.remove_block_and_execution_above(new_tip_num)?;
         debug_assert_eq!(frontiers.db_tip, new_tip_num);
         let last_block = BlockNumHash::new(new_tip_num, new_tip_hash);
@@ -431,6 +420,22 @@ impl Drop for ServiceGuard {
             let _ = join_handle.join();
         }
     }
+}
+
+/// Rejects a rewind whose execution changesets may be absent or partially pruned.
+pub(crate) fn ensure_unwind_history<P>(provider: &P, target: u64) -> reth_errors::ProviderResult<()>
+where
+    P: PruneCheckpointReader + ChangeSetReader + StorageChangeSetReader,
+{
+    if provider.get_prune_checkpoints()?.iter().any(|(segment, checkpoint)| {
+        (segment.is_account_history() || segment.is_storage_history()) &&
+            target <= checkpoint.block_number.unwrap_or_default()
+    }) || provider.lowest_account_changeset_block()?.is_some_and(|first| target < first) ||
+        provider.lowest_storage_changeset_block()?.is_some_and(|first| target < first)
+    {
+        return Err(ProviderError::StateAtBlockPruned(target))
+    }
+    Ok(())
 }
 
 #[cfg(test)]

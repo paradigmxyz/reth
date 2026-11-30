@@ -282,17 +282,10 @@ where
             return Ok(None)
         }
         let provider = self.provider.database_provider_ro()?;
-        if provider.get_prune_checkpoints()?.iter().any(|(segment, checkpoint)| {
-            (segment.is_account_history() || segment.is_storage_history()) &&
-                ancestor.number() <= checkpoint.block_number.unwrap_or_default()
-        }) || provider
-            .lowest_account_changeset_block()?
-            .is_some_and(|first| ancestor.number() < first) ||
-            provider
-                .lowest_storage_changeset_block()?
-                .is_some_and(|first| ancestor.number() < first)
-        {
-            return Ok(None)
+        match crate::persistence::ensure_unwind_history(&provider, ancestor.number()) {
+            Ok(()) => {}
+            Err(ProviderError::StateAtBlockPruned(_)) => return Ok(None),
+            Err(err) => return Err(err),
         }
         drop(provider);
         let mut old = Vec::new();
