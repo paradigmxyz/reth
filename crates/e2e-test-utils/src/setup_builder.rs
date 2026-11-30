@@ -346,10 +346,9 @@ impl<N: NodeBuilderHelper> E2ETestSetupBuilder<N> {
         self
     }
 
-    /// Sets whether startup makes genesis the head, safe, and finalized block (default: true).
+    /// Sets whether startup makes genesis the head, safe and finalized block (default: true).
     ///
-    /// Set to false to test forkchoice before any finalized block has been recorded. The caller
-    /// must then send the initial forkchoice update. Dev mining always skips this update.
+    /// Disable to test a node with no finalized block. Dev mining always skips this update.
     pub const fn with_initial_forkchoice(mut self, enabled: bool) -> Self {
         self.initial_forkchoice = enabled;
         self
