@@ -268,7 +268,7 @@ where
     /// Prepares a bounded rewind using only retained in-memory execution data.
     ///
     /// Returns `None` if it would cross a durable or in-flight persistence boundary, exceed
-    /// the work limit, or require loading a block from disk.
+    /// the work limit, or require loading execution data from disk.
     pub(super) fn canonical_ancestor_rewind(
         &self,
         ancestor: &SealedHeader<N::BlockHeader>,
@@ -297,10 +297,20 @@ where
         if cursor != ancestor.num_hash() {
             return Ok(None)
         }
-        let Some(tip) = self.canonical_in_memory_state().state_by_hash(ancestor.hash()) else {
-            return Ok(None)
+        // The retained boundary block needs its body, but no persisted execution history.
+        let tip = if let Some(tip) = self.canonical_in_memory_state().state_by_hash(ancestor.hash())
+        {
+            Arc::clone(&tip.block_ref().recovered_block)
+        } else {
+            match self
+                .provider
+                .recovered_block(ancestor.hash().into(), TransactionVariant::WithHash)
+            {
+                Ok(Some(block)) => Arc::new(block),
+                Ok(None) | Err(ProviderError::BlockExpired { .. }) => return Ok(None),
+                Err(err) => return Err(err),
+            }
         };
-        let tip = Arc::clone(&tip.block_ref().recovered_block);
         old.reverse();
         Ok(Some(NewCanonicalChain::Revert { tip, old }))
     }

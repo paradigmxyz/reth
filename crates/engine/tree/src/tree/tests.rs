@@ -11,7 +11,10 @@ use crate::{
         TreeConfig,
     },
 };
-use reth_concurrency::sync::channel::mpsc::{channel, Receiver, Sender};
+use reth_concurrency::sync::channel::{
+    bounded,
+    mpsc::{channel, Receiver, Sender},
+};
 use reth_storage_overlay::OverlayManager;
 
 use alloy_eip7928::bal::DecodedBal;
@@ -4056,11 +4059,11 @@ async fn bounded_rewinds_reject_disk_inflight_and_excessive_depth() {
         match case {
             0 => harness.tree.persistence_state.last_persisted_block = head.num_hash(),
             1 => {
-                let (_, rx) = channel();
+                let (_, rx) = bounded(1);
                 harness.tree.persistence_state.start_save(head.num_hash(), rx);
             }
             2 => {
-                let (_, rx) = channel();
+                let (_, rx) = bounded(1);
                 harness.tree.persistence_state.start_remove(0, rx);
             }
             3 => {}
@@ -4095,7 +4098,7 @@ fn bounded_rewind_can_stay_above_inflight_save() {
     let blocks: Vec<_> = harness.block_builder.get_executed_blocks(0..4).collect();
     harness = harness.with_blocks(blocks.clone());
     let ancestor = blocks[2].recovered_block();
-    let (_, rx) = channel();
+    let (_, rx) = bounded(1);
     harness.tree.persistence_state.start_save(ancestor.num_hash(), rx);
     let rewind =
         harness.tree.canonical_ancestor_rewind(&ancestor.clone_sealed_header()).unwrap().unwrap();
