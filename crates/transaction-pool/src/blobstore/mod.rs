@@ -66,6 +66,12 @@ impl BlobCellAvailability {
     pub fn is_full(&self) -> bool {
         self.get().bits() == u128::MAX
     }
+
+    /// Marks every cell as available, once the missing cells were rebuilt.
+    pub fn set_full(&self) {
+        self.0[Self::LOW_WORD].store(u64::MAX, Ordering::Relaxed);
+        self.0[Self::HIGH_WORD].store(u64::MAX, Ordering::Relaxed);
+    }
 }
 
 impl PartialEq for BlobCellAvailability {
@@ -77,10 +83,14 @@ impl PartialEq for BlobCellAvailability {
 impl Eq for BlobCellAvailability {}
 
 /// A blob sidecar paired with its shared cell availability.
+///
+/// A sidecar fetched as cells keeps them in [`Self::cells`] until validation turns them into a
+/// full sidecar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PooledBlobSidecar {
     sidecar: BlobTransactionSidecarVariant,
     availability: BlobCellAvailability,
+    cells: Option<Arc<BlobTxCellSidecar>>,
 }
 
 impl PooledBlobSidecar {
@@ -89,7 +99,16 @@ impl PooledBlobSidecar {
         sidecar: BlobTransactionSidecarVariant,
         availability: BlobCellAvailability,
     ) -> Self {
-        Self { sidecar, availability }
+        Self { sidecar, availability, cells: None }
+    }
+
+    /// Creates a sidecar from fetched cells, which validation turns into a full sidecar.
+    pub fn from_cells(cells: BlobTxCellSidecar) -> Self {
+        Self {
+            sidecar: cells.without_blobs().into(),
+            availability: BlobCellAvailability::new(cells.mask()),
+            cells: Some(Arc::new(cells)),
+        }
     }
 
     /// Returns the wrapped sidecar.
@@ -110,6 +129,18 @@ impl PooledBlobSidecar {
     /// Consumes the wrapper and returns the sidecar.
     pub fn into_sidecar(self) -> BlobTransactionSidecarVariant {
         self.sidecar
+    }
+
+    /// Returns the fetched cells, if this sidecar was created with [`Self::from_cells`].
+    pub fn cells(&self) -> Option<&BlobTxCellSidecar> {
+        self.cells.as_deref()
+    }
+
+    // Replaces the fetched cells with the full sidecar they rebuild, marking every cell available.
+    pub(crate) fn set_full_sidecar(&mut self, sidecar: BlobTransactionSidecarEip7594) {
+        self.sidecar = BlobTransactionSidecarVariant::Eip7594(sidecar);
+        self.cells = None;
+        self.availability.set_full();
     }
 }
 
@@ -501,6 +532,14 @@ mod tests {
         assert!(mask.contains(0));
         assert!(mask.contains(65));
         assert_eq!(mask.count(), 2);
+    }
+
+    #[test]
+    fn set_full_marks_every_cell_for_every_clone() {
+        let availability = BlobCellAvailability::new(BlobCellMask::from_bits(1));
+        let shared = availability.clone();
+        availability.set_full();
+        assert!(shared.is_full());
     }
 
     #[test]
