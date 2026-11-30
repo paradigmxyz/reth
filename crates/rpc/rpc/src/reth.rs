@@ -601,7 +601,7 @@ mod tests {
                 source.canonical_in_memory_state().clone(),
             );
             let (finalized, rx) = tokio::sync::watch::channel(None);
-            let mut task = Box::pin(finalized_chain_notifications(
+            let mut task = std::pin::pin!(finalized_chain_notifications(
                 sink,
                 provider.canonical_state_stream(),
                 reth_chain_state::ForkChoiceStream::new(rx),
