@@ -42,6 +42,9 @@ const MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
 /// Most `GetCells` requests in flight.
 const MAX_INFLIGHT_REQUESTS: usize = 16;
 
+/// Most `GetCells` requests in flight to one peer, so a slow peer can't hold every request.
+const MAX_INFLIGHT_REQUESTS_PER_PEER: usize = 4;
+
 /// Most cell checks running at once, independent of the requests in flight.
 const MAX_CONCURRENT_VERIFICATIONS: usize = 4;
 
@@ -67,6 +70,8 @@ pub(crate) struct BlobFetcher<T> {
     bytes: usize,
     // `GetCells` requests in flight.
     requests: FuturesUnordered<RequestFuture>,
+    // `GetCells` requests in flight to each peer.
+    requests_by_peer: HashMap<PeerId, usize>,
     // Cell checks running off the async threads.
     verifications: FuturesUnordered<VerifyFuture<T>>,
     // When expired transactions were last removed.
@@ -100,6 +105,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             added_by_peer: Default::default(),
             bytes: 0,
             requests: Default::default(),
+            requests_by_peer: Default::default(),
             verifications: Default::default(),
             last_expiry: Instant::now(),
             metrics: Default::default(),
@@ -159,7 +165,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                     self.added_by_peer.get(id).copied().unwrap_or_default() < MAX_PENDING_PER_PEER
                 });
                 if let Some(heir) = heir {
-                    release_slot(&mut self.added_by_peer, *peer);
+                    decrement(&mut self.added_by_peer, *peer);
                     *self.added_by_peer.entry(heir).or_default() += 1;
                     pending.added_by = heir;
                 } else {
@@ -168,7 +174,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             }
             if !keep {
                 self.bytes -= pending.tx.bytes();
-                release_slot(&mut self.added_by_peer, pending.added_by);
+                decrement(&mut self.added_by_peer, pending.added_by);
             }
             keep
         });
@@ -178,7 +184,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     pub(crate) fn remove(&mut self, hash: &B256) {
         if let Some(pending) = self.pending.remove(hash) {
             self.bytes -= pending.tx.bytes();
-            release_slot(&mut self.added_by_peer, pending.added_by);
+            decrement(&mut self.added_by_peer, pending.added_by);
         }
     }
 
@@ -204,6 +210,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         }
 
         while let Poll::Ready(Some((hash, peer, response))) = self.requests.poll_next_unpin(cx) {
+            decrement(&mut self.requests_by_peer, peer);
             self.on_response(hash, peer, response);
         }
 
@@ -255,7 +262,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             let keep = now.duration_since(pending.created) < PENDING_TTL;
             if !keep {
                 self.bytes -= pending.tx.bytes();
-                release_slot(&mut self.added_by_peer, pending.added_by);
+                decrement(&mut self.added_by_peer, pending.added_by);
             }
             keep
         });
@@ -331,7 +338,10 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             let Some(blobs) = pending.tx.blobs() else { continue };
             let sent = pending.candidates().find_map(|(peer, requested)| {
                 let size = requested.count() * blobs * size_of::<Cell>();
-                if self.bytes + size > MAX_BUFFERED_BYTES {
+                let inflight = self.requests_by_peer.get(&peer).copied().unwrap_or_default();
+                if self.bytes + size > MAX_BUFFERED_BYTES ||
+                    inflight >= MAX_INFLIGHT_REQUESTS_PER_PEER
+                {
                     return None
                 }
                 let (tx, rx) = oneshot::channel();
@@ -346,6 +356,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 Some((peer, rx))
             });
             let Some((peer, rx)) = sent else { continue };
+            *self.requests_by_peer.entry(peer).or_default() += 1;
             pending.state = State::Requested;
             queued = true;
             self.requests.push(Box::pin(async move {
@@ -382,9 +393,9 @@ fn update<T: PoolTransaction>(
     outcome
 }
 
-// Frees the pending slot of a transaction that `peer` added.
-fn release_slot(added_by_peer: &mut HashMap<PeerId, usize>, peer: PeerId) {
-    if let Entry::Occupied(mut entry) = added_by_peer.entry(peer) {
+// Decrements the count of `peer`, removing it at zero.
+fn decrement(counts: &mut HashMap<PeerId, usize>, peer: PeerId) {
+    if let Entry::Occupied(mut entry) = counts.entry(peer) {
         *entry.get_mut() -= 1;
         if *entry.get() == 0 {
             entry.remove();
@@ -777,6 +788,25 @@ mod tests {
         let (request, response) = next_request(&mut rx);
         response.send(Ok(reply(hash, &cells, request.cell_mask(0).unwrap()))).unwrap();
         assert_eq!(next_transactions(&mut fetcher, &peers).await.len(), 1);
+    }
+
+    #[test]
+    fn a_peer_holds_a_bounded_number_of_requests() {
+        let id = PeerId::random();
+        let (metadata, mut rx) = peer(id);
+        let peers = HashMap::from_iter([(id, metadata)]);
+        let mut fetcher = BlobFetcher::new();
+        for blobs in 1..=MAX_INFLIGHT_REQUESTS_PER_PEER as u8 + 1 {
+            let (tx, _) = fixture(blobs);
+            fetcher.announce(*tx.hash(), id, ALL_COLUMNS);
+            assert!(fetcher.body(id, tx));
+        }
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        for _ in 0..MAX_INFLIGHT_REQUESTS_PER_PEER {
+            next_request(&mut rx);
+        }
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
