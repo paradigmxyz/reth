@@ -116,11 +116,13 @@ not (
     test(=manager::tests::exex_handle_new) or
     test(=manager::tests::test_deadlock_manager_wakes_after_buffer_clears) or
     test(=manager::tests::test_exex_wal) or
+    test(=manager::tests::test_ignores_finished_height_sent_before_revert_received) or
     test(=manager::tests::test_notification_if_finished_height_gt_chain_tip) or
     test(=manager::tests::test_sends_chain_reorged_notification) or
     test(=manager::tests::test_sends_chain_reverted_notification) or
     test(=manager::tests::test_sends_commit_on_other_branch_below_finished_height) or
     test(=notifications::tests::catch_up_with_head_after_pause_backfills_missed_blocks) or
+    test(=notifications::tests::exex_notifications_acknowledge_reverts_dropped_on_reconfiguration) or
     test(=notifications::tests::exex_notifications_backfill_drains_channel) or
     test(=notifications::tests::exex_notifications_behind_head_canonical) or
     test(=notifications::tests::exex_notifications_commit_after_revert_buffered_during_backfill) or
