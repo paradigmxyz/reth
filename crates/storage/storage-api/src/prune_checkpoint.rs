@@ -18,8 +18,9 @@ pub trait PruneCheckpointReader: Send {
     /// other storage backends. This does not modify the stored checkpoints.
     ///
     /// The default returns the stored checkpoints. Implementations may lower their block and
-    /// transaction numbers when continuous coverage can be verified, preserving the prune mode.
-    /// Use [`Self::get_prune_checkpoints`] for pruning progress instead.
+    /// transaction numbers when continuous coverage can be verified or report the active
+    /// retention policy before pruning progress is recorded. Use [`Self::get_prune_checkpoints`]
+    /// for pruning progress instead.
     fn get_prune_checkpoints_for_availability(
         &self,
     ) -> ProviderResult<Vec<(PruneSegment, PruneCheckpoint)>> {

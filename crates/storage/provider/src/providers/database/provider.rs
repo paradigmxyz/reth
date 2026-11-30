@@ -4077,6 +4077,21 @@ impl<TX: DbTx + 'static, N: NodeTypes> PruneCheckpointReader for DatabaseProvide
         &self,
     ) -> ProviderResult<Vec<(PruneSegment, PruneCheckpoint)>> {
         let mut checkpoints = self.get_prune_checkpoints()?;
+        // State history keeps its on-disk availability boundary when the configured window changes.
+        for (segment, mode) in [
+            (PruneSegment::AccountHistory, self.prune_modes.account_history),
+            (PruneSegment::StorageHistory, self.prune_modes.storage_history),
+        ] {
+            let Some(prune_mode @ PruneMode::Distance(_)) = mode else { continue };
+            if let Some((_, checkpoint)) = checkpoints.iter_mut().find(|(key, _)| *key == segment) {
+                checkpoint.prune_mode = prune_mode;
+            } else {
+                checkpoints.push((
+                    segment,
+                    PruneCheckpoint { block_number: None, tx_number: None, prune_mode },
+                ));
+            }
+        }
         if let Some((_, bodies)) =
             checkpoints.iter_mut().find(|(segment, _)| *segment == PruneSegment::Bodies)
         {
