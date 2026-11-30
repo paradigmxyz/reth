@@ -378,6 +378,7 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    #[cfg_attr(all(feature = "fuzz", dst), ignore = "ending a block waits on native Tokio")]
     fn cancellable_block_opens_providers_only_on_active_workers_with_targets() {
         let opened = Arc::new(AtomicUsize::new(0));
         let pool = BalPrewarmPool::new(8);
