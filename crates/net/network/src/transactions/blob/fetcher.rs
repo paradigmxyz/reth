@@ -147,7 +147,25 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     pub(crate) fn drop_peer(&mut self, peer: &PeerId) {
         self.pending.retain(|_, pending| {
             pending.providers.retain(|(id, _)| id != peer);
-            let keep = pending.can_finish();
+            let mut keep = pending.can_finish();
+            // A fetch the peer added moves to a provider with room, so a persistent co-provider
+            // can't keep a rotated key's fetches alive outside any quota.
+            if keep &&
+                pending.added_by == *peer &&
+                pending.state != State::Verifying &&
+                !pending.tx.is_ready(DATA_COLUMNS)
+            {
+                let heir = pending.providers.iter().map(|(id, _)| *id).find(|id| {
+                    self.added_by_peer.get(id).copied().unwrap_or_default() < MAX_PENDING_PER_PEER
+                });
+                if let Some(heir) = heir {
+                    release_slot(&mut self.added_by_peer, *peer);
+                    *self.added_by_peer.entry(heir).or_default() += 1;
+                    pending.added_by = heir;
+                } else {
+                    keep = false;
+                }
+            }
             if !keep {
                 self.bytes -= pending.tx.bytes();
                 release_slot(&mut self.added_by_peer, pending.added_by);
@@ -806,11 +824,23 @@ mod tests {
         fetcher.announce(hashes[MAX_PENDING_PER_PEER], first, ALL_COLUMNS);
         assert_eq!(fetcher.pending.len(), MAX_PENDING_PER_PEER + 1);
         assert!(fetcher.pending.contains_key(&hashes[MAX_PENDING_PER_PEER]));
-        // A disconnect drops the transactions only that peer provides, freeing their slots.
+        // A disconnect drops the transactions only that peer provides, and moves the slots of
+        // the others to a remaining provider.
         fetcher.announce(hashes[1], second, ALL_COLUMNS);
         fetcher.drop_peer(&first);
         assert_eq!(fetcher.pending.len(), 2);
         assert!(fetcher.pending.contains_key(&hashes[1]));
-        assert_eq!(fetcher.added_by_peer.get(&first), Some(&1));
+        assert_eq!(fetcher.added_by_peer.get(&first), None);
+        assert_eq!(fetcher.added_by_peer.get(&second), Some(&2));
+        // Without a remaining provider with room, the transaction is dropped.
+        let third = PeerId::random();
+        for _ in 0..MAX_PENDING_PER_PEER {
+            fetcher.announce(B256::random(), third, ALL_COLUMNS);
+        }
+        fetcher.announce(hashes[1], third, ALL_COLUMNS);
+        fetcher.drop_peer(&second);
+        assert!(!fetcher.pending.contains_key(&hashes[1]));
+        assert_eq!(fetcher.added_by_peer.get(&second), None);
+        assert_eq!(fetcher.added_by_peer.get(&third), Some(&MAX_PENDING_PER_PEER));
     }
 }
