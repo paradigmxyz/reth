@@ -1043,7 +1043,6 @@ where
 
             // determine whether to send full tx objects or hashes.
             let mut builder = if num_full_peers < max_num_full {
-                num_full_peers += 1;
                 PropagateTransactionsBuilder::full(peer.version, to_propagate.len())
             } else {
                 PropagateTransactionsBuilder::pooled(peer.version, to_propagate.len())
@@ -1075,6 +1074,11 @@ where
                 continue
             }
 
+            // Known bodies and hash-only announcements do not use a full-broadcast slot.
+            if matches!(&builder, PropagateTransactionsBuilder::Full(full) if !full.transactions.is_empty())
+            {
+                num_full_peers += 1;
+            }
             let PropagateTransactions { pooled, full } = builder.build();
 
             // send hashes if any
@@ -3639,6 +3643,44 @@ mod tests {
             PropagationMode::Basic,
         );
         assert!(propagated.is_empty());
+    }
+
+    #[tokio::test]
+    async fn full_peer_budget_counts_only_peers_receiving_bodies() {
+        let (mut manager, _network) = new_eth_tx_manager().await;
+        manager.config.propagation_mode = TransactionPropagationMode::Max(1);
+        for _ in 0..4 {
+            let id = PeerId::random();
+            let (peer, _rx) = new_mock_session(id, EthVersion::Eth68);
+            manager.peers.insert(id, peer);
+        }
+        // Use the manager's iteration order so the first two candidates have seen the body.
+        let peers = manager.peers.keys().copied().collect::<Vec<_>>();
+        let mut generator = TransactionGenerator::new(rand::rng());
+        let body = PropagateTransaction::pool_tx(valid_eth_pool_transaction(
+            generator.gen_eip1559_pooled(),
+        ));
+        let blob = PropagateTransaction::pool_tx(valid_eth_pool_transaction(
+            generator.gen_eip4844_pooled(),
+        ));
+        let body_hash = *body.tx_hash();
+        let blob_hash = *blob.tx_hash();
+        manager.peers.get_mut(&peers[0]).unwrap().seen_transactions.extend([body_hash, blob_hash]);
+        manager.peers.get_mut(&peers[1]).unwrap().seen_transactions.insert(body_hash);
+
+        let sent = manager.propagate_transactions(vec![body, blob], PropagationMode::Basic);
+        assert_eq!(
+            sent.get(&body_hash).unwrap(),
+            &[PropagateKind::Full(peers[2]), PropagateKind::Hash(peers[3])]
+        );
+        assert_eq!(
+            sent.get(&blob_hash).unwrap(),
+            &[
+                PropagateKind::Hash(peers[1]),
+                PropagateKind::Hash(peers[2]),
+                PropagateKind::Hash(peers[3])
+            ]
+        );
     }
 
     #[test]
