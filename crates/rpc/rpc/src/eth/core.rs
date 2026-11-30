@@ -2396,7 +2396,7 @@ mod tests {
                             Arc::new(block.clone()),
                             Arc::new(BlockExecutionOutput {
                                 result: BlockExecutionResult {
-                                    receipts: receipts.to_vec(),
+                                    receipts: receipts.clone(),
                                     ..Default::default()
                                 },
                                 state: Default::default(),
