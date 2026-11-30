@@ -962,6 +962,7 @@ mod tests {
             "signer nonce at block 2 must reflect reorged execution"
         );
     }
+
     #[reth_concurrency::test]
     fn disk_rewind_checks_pruning_and_commits_markers() {
         for pruned in [false, true] {

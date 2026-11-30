@@ -1563,7 +1563,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio and database harness")]
     async fn late_reverted_acknowledgement_does_not_skip_replacement() {
         let factory = create_test_provider_factory();
         init_genesis(&factory).unwrap();
