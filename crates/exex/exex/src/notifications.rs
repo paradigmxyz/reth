@@ -1478,9 +1478,8 @@ mod tests {
         {
             let temp_dir = tempfile::tempdir()?;
             let wal = Wal::new(temp_dir.path())?;
-            let factory = create_test_provider_factory();
-            let genesis = init_genesis(&factory)?;
-            let provider = BlockchainProvider::new(factory.clone())?;
+            let provider = MockEthProvider::default().with_genesis_block();
+            let genesis = provider.chain_spec.genesis_hash();
             let mut parent = genesis;
             let mut rng = generators::rng();
             let blocks = (1..=11)
@@ -1500,11 +1499,9 @@ mod tests {
                     block
                 })
                 .collect::<Vec<_>>();
-            let rw = factory.provider_rw()?;
             for block in &blocks[..5] {
-                rw.insert_block(block)?;
+                provider.add_block(block.hash(), block.sealed_block().clone().into_block());
             }
-            rw.commit()?;
             let (tx, rx) = mpsc::channel(8);
             let mut notifications = ExExNotificationsWithoutHead::new(
                 blocks[9].num_hash(),
@@ -1623,9 +1620,8 @@ mod tests {
     async fn reorg_during_backfill_rebases_to_the_committed_tip() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir()?;
         let wal = Wal::new(temp_dir.path())?;
-        let factory = create_test_provider_factory();
-        let genesis = init_genesis(&factory)?;
-        let provider = BlockchainProvider::new(factory)?;
+        let provider = MockEthProvider::default().with_genesis_block();
+        let genesis = provider.chain_spec.genesis_hash();
         let mut rng = generators::rng();
         let mut sibling = || {
             random_block(
@@ -1644,9 +1640,7 @@ mod tests {
         )
         .try_recover()?;
         let node_head = a2.num_hash();
-        let rw = provider.database_provider_rw()?;
-        rw.insert_block(&b1)?;
-        rw.commit()?;
+        provider.add_block(b1.hash(), b1.sealed_block().clone().into_block());
         let (tx, rx) = mpsc::channel(1);
         tx.send(ExExNotification::ChainReorged {
             old: Arc::new(Chain::new([a1, a2], Default::default(), BTreeMap::new())),
