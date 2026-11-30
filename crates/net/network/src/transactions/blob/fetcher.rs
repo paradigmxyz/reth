@@ -8,7 +8,7 @@
 use super::unverified::{StoreError, UnverifiedBlobTx};
 use crate::transactions::{announcement::TransactionAnnouncement, PeerMetadata};
 use alloy_consensus::constants::EIP4844_TX_TYPE_ID;
-use alloy_eips::eip7594::{BlobCellMask, Cell, MAX_BLOBS_PER_TX_FUSAKA};
+use alloy_eips::eip7594::{BlobCellMask, Cell};
 use alloy_primitives::{
     map::{hash_map::Entry, B256Map, FbBuildHasher, HashMap},
     B256,
@@ -302,8 +302,10 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             if pending.state != State::Idle {
                 continue
             }
-            // Columns are only requested while the reply fits, so a full buffer isn't the peer's.
-            let blobs = pending.tx.blobs().unwrap_or(MAX_BLOBS_PER_TX_FUSAKA as usize);
+            // Cells are only requested once the body arrived, so a peer can't hold the buffer with
+            // cells of bodies it never sends, and while the reply fits, so a full buffer isn't the
+            // peer's.
+            let Some(blobs) = pending.tx.blobs() else { continue };
             let sent = pending.candidates().find_map(|(peer, requested)| {
                 let size = requested.count() * blobs * size_of::<Cell>();
                 if self.bytes + size > MAX_BUFFERED_BYTES {
@@ -521,7 +523,11 @@ mod tests {
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         assert!(rx.try_recv().is_err());
 
+        // Nor before the body arrives.
         fetcher.announce(hash, id, ALL_COLUMNS);
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        assert!(rx.try_recv().is_err());
+
         assert!(fetcher.body(id, tx));
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut rx);
