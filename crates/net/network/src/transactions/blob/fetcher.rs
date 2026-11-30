@@ -142,15 +142,12 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         }
     }
 
-    /// Stops fetching cells from a disconnected `peer`, and drops the transactions no other peer
-    /// provides, so reconnecting under a new key doesn't leave its slots taken.
+    /// Stops fetching cells from a disconnected `peer`, and drops the transactions the remaining
+    /// peers can't finish, so reconnecting under a new key doesn't leave its slots taken.
     pub(crate) fn drop_peer(&mut self, peer: &PeerId) {
         self.pending.retain(|_, pending| {
             pending.providers.retain(|(id, _)| id != peer);
-            // A transaction being checked, or waiting for a check, no longer needs providers.
-            let keep = !pending.providers.is_empty() ||
-                pending.state == State::Verifying ||
-                pending.tx.is_ready(DATA_COLUMNS);
+            let keep = pending.can_finish();
             if !keep {
                 self.bytes -= pending.tx.bytes();
                 release_slot(&mut self.added_by_peer, pending.added_by);
@@ -258,18 +255,24 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             .iter()
             .position(|(id, _)| *id == peer)
             .map(|index| pending.providers.remove(index));
-        let Some(response) = response else { return };
         // The session checked the reply against the request, so it only holds requested columns
         // with whole cells per blob. EIP-8070 lets a peer leave columns out under load.
-        let mask = response.cell_mask.mask_at(0).map(BlobCellMask::new).unwrap_or_default();
-        let Some(cells) = response.cells.into_iter().next() else { return };
-        let stored = update(&mut self.bytes, &mut pending.tx, |unverified, room| {
-            unverified.cells(mask, cells, room)
-        });
-        // A short reply still made progress and a full buffer isn't the peer's fault, so keep the
-        // peer for the columns left, behind the peers that haven't been asked yet.
-        if matches!(stored, Ok(()) | Err(StoreError::NoRoom)) {
-            pending.providers.extend(provider);
+        if let Some(Cells { cells, cell_mask, .. }) = response &&
+            let Some(cells) = cells.into_iter().next()
+        {
+            let mask = cell_mask.mask_at(0).map(BlobCellMask::new).unwrap_or_default();
+            let stored = update(&mut self.bytes, &mut pending.tx, |unverified, room| {
+                unverified.cells(mask, cells, room)
+            });
+            // A short reply still made progress and a full buffer isn't the peer's fault, so keep
+            // the peer for the columns left, behind the peers that haven't been asked yet.
+            if matches!(stored, Ok(()) | Err(StoreError::NoRoom)) {
+                pending.providers.extend(provider);
+            }
+        }
+        // Nothing else could finish it, so its body and cells would only take room until the TTL.
+        if !pending.can_finish() {
+            self.remove(&hash);
         }
     }
 
@@ -400,17 +403,29 @@ impl<T: PoolTransaction> Pending<T> {
     // the providers announce every data column.
     fn candidates(&self) -> impl Iterator<Item = (PeerId, BlobCellMask)> + '_ {
         let received = self.tx.columns().bits();
-        let announced =
-            self.providers.iter().fold(received, |mask, (_, announced)| mask | announced.bits());
-        let missing = if announced & DATA_COLUMNS.bits() == DATA_COLUMNS.bits() {
-            DATA_COLUMNS.bits() & !received
-        } else {
-            0
-        };
+        let missing = if self.covers_data_columns() { DATA_COLUMNS.bits() & !received } else { 0 };
         self.providers.iter().filter_map(move |&(peer, announced)| {
             let requested = BlobCellMask::from_bits(missing & announced.bits());
             (requested.count() > 0).then_some((peer, requested))
         })
+    }
+
+    // Returns whether it's being checked, waits for a check, or its providers can still send
+    // every missing data column.
+    fn can_finish(&self) -> bool {
+        self.state == State::Verifying ||
+            self.tx.is_ready(DATA_COLUMNS) ||
+            self.covers_data_columns()
+    }
+
+    // Returns whether the received columns and the providers' announced ones cover every data
+    // column.
+    fn covers_data_columns(&self) -> bool {
+        let covered = self
+            .providers
+            .iter()
+            .fold(self.tx.columns().bits(), |mask, (_, announced)| mask | announced.bits());
+        covered & DATA_COLUMNS.bits() == DATA_COLUMNS.bits()
     }
 }
 
@@ -696,6 +711,25 @@ mod tests {
         assert_eq!(request.cell_mask(0).unwrap(), DATA_COLUMNS);
         response.send(Ok(reply(hash, &cells, DATA_COLUMNS))).unwrap();
         assert_eq!(next_transactions(&mut fetcher, &peers).await.len(), 1);
+
+        // Without another peer for the missing columns, the body and cells are dropped.
+        let (tx, _) = fixture(3);
+        let hash = *tx.hash();
+        fetcher.announce(hash, first, ALL_COLUMNS);
+        fetcher.announce(hash, second, BlobCellMask::from_bits(1));
+        assert!(fetcher.body(first, tx));
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut rx1);
+        response
+            .send(Ok(Cells {
+                hashes: vec![hash],
+                cells: vec![fixture(2).1.get_cells(DATA_COLUMNS).unwrap()],
+                cell_mask: request.cell_mask,
+            }))
+            .unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        assert!(fetcher.pending.is_empty());
+        assert_eq!(fetcher.bytes, 0);
     }
 
     #[tokio::test]
