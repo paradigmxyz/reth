@@ -1722,11 +1722,12 @@ where
         if this.has_capacity_for_pending_pool_imports() &&
             let Poll::Ready((peer_id, tx)) = this.blob_fetcher.poll(cx, &this.peers)
         {
-            // An import of the same transaction still in flight keeps its peer, to blame it alone.
-            this.transactions_by_peers
-                .entry(*tx.hash())
-                .or_insert_with(|| smallvec::smallvec![peer_id]);
-            this.import_recovered_transactions(vec![tx]);
+            // An import of the same transaction already in flight decides it, as in
+            // `import_transactions`, so each import keeps its own peer.
+            if !this.transactions_by_peers.contains_key(tx.hash()) {
+                this.transactions_by_peers.insert(*tx.hash(), smallvec::smallvec![peer_id]);
+                this.import_recovered_transactions(vec![tx]);
+            }
             // Other checks may have finished too.
             cx.waker().wake_by_ref();
         }
