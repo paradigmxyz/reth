@@ -1,4 +1,6 @@
-use crate::{BackfillJobFactory, ExExNotification, StreamBackfillJob, WalHandle};
+use crate::{
+    BackfillJobFactory, ExExEvent, ExExNotification, RevertReceipt, StreamBackfillJob, WalHandle,
+};
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
 use futures::{Stream, StreamExt};
@@ -15,7 +17,7 @@ use std::{
     sync::Arc,
     task::{ready, Context, Poll},
 };
-use tokio::sync::mpsc::Receiver;
+use tokio::sync::mpsc::{Receiver, UnboundedSender};
 use tracing::debug;
 
 /// A stream of [`ExExNotification`]s. The stream will emit notifications for all blocks. If the
@@ -126,6 +128,15 @@ where
         }
     }
 
+    /// Makes the stream send [`ExExEvent::RevertReceived`] to the manager over `events`, the
+    /// channel the `ExEx` sends its [`ExExEvent`]s on.
+    pub(crate) fn with_revert_receipts(mut self, events: UnboundedSender<ExExEvent>) -> Self {
+        if let ExExNotificationsInner::WithoutHead(notifications) = &mut self.inner {
+            notifications.notifications.revert_receipts = Some(events);
+        }
+        self
+    }
+
     /// As [`set_with_head`](ExExNotificationsStream::set_with_head), but backfills up to the
     /// node's current canonical head rather than the head captured at construction.
     pub fn catch_up_with_head(&mut self, exex_head: ExExHead) -> eyre::Result<()>
@@ -141,7 +152,8 @@ where
             ExExNotificationsInner::WithoutHead(n) => {
                 (n.provider, n.evm_config, n.notifications, n.wal_handle, None)
             }
-            ExExNotificationsInner::WithHead(n) => {
+            ExExNotificationsInner::WithHead(mut n) => {
+                n.drop_pending_notifications();
                 (n.provider, n.evm_config, n.notifications, n.wal_handle, n.backfill_thresholds)
             }
             ExExNotificationsInner::Invalid => unreachable!(),
@@ -171,13 +183,16 @@ where
         let current = std::mem::replace(&mut self.inner, ExExNotificationsInner::Invalid);
         self.inner = ExExNotificationsInner::WithoutHead(match current {
             ExExNotificationsInner::WithoutHead(notifications) => notifications,
-            ExExNotificationsInner::WithHead(notifications) => ExExNotificationsWithoutHead::new(
-                notifications.initial_local_head,
-                notifications.provider,
-                notifications.evm_config,
-                notifications.notifications,
-                notifications.wal_handle,
-            ),
+            ExExNotificationsInner::WithHead(mut notifications) => {
+                notifications.drop_pending_notifications();
+                ExExNotificationsWithoutHead {
+                    node_head: notifications.initial_local_head,
+                    provider: notifications.provider,
+                    evm_config: notifications.evm_config,
+                    notifications: notifications.notifications,
+                    wal_handle: notifications.wal_handle,
+                }
+            }
             ExExNotificationsInner::Invalid => unreachable!(),
         });
     }
@@ -188,7 +203,8 @@ where
             ExExNotificationsInner::WithoutHead(notifications) => {
                 Box::new(notifications.with_head(exex_head))
             }
-            ExExNotificationsInner::WithHead(notifications) => {
+            ExExNotificationsInner::WithHead(mut notifications) => {
+                notifications.drop_pending_notifications();
                 Box::new(ExExNotificationsWithHead::new(
                     notifications.initial_local_head,
                     notifications.provider,
@@ -248,7 +264,7 @@ where
     node_head: BlockNumHash,
     provider: P,
     evm_config: E,
-    notifications: Receiver<ExExNotification<E::Primitives>>,
+    notifications: ManagerNotifications<E::Primitives>,
     wal_handle: WalHandle<E::Primitives>,
 }
 
@@ -277,7 +293,13 @@ where
         notifications: Receiver<ExExNotification<E::Primitives>>,
         wal_handle: WalHandle<E::Primitives>,
     ) -> Self {
-        Self { node_head, provider, evm_config, notifications, wal_handle }
+        Self {
+            node_head,
+            provider,
+            evm_config,
+            notifications: ManagerNotifications { receiver: notifications, revert_receipts: None },
+            wal_handle,
+        }
     }
 
     /// Subscribe to notifications with the given head.
@@ -300,7 +322,12 @@ where
     type Item = ExExNotification<E::Primitives>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.get_mut().notifications.poll_recv(cx)
+        let notifications = &mut self.get_mut().notifications;
+        let notification = ready!(notifications.poll_recv(cx));
+        if let Some(notification) = &notification {
+            notifications.acknowledge(notification);
+        }
+        Poll::Ready(notification)
     }
 }
 
@@ -321,7 +348,7 @@ where
     initial_local_head: BlockNumHash,
     provider: P,
     evm_config: E,
-    notifications: Receiver<ExExNotification<E::Primitives>>,
+    notifications: ManagerNotifications<E::Primitives>,
     wal_handle: WalHandle<E::Primitives>,
     /// The exex head at launch, moved to the fork block when a notification yielded to the ExEx
     /// reverts it.
@@ -351,7 +378,7 @@ where
         node_head: BlockNumHash,
         provider: P,
         evm_config: E,
-        notifications: Receiver<ExExNotification<E::Primitives>>,
+        notifications: ManagerNotifications<E::Primitives>,
         wal_handle: WalHandle<E::Primitives>,
         exex_head: ExExHead,
     ) -> Self {
@@ -381,6 +408,15 @@ where
     pub const fn with_backfill_thresholds(mut self, thresholds: ExecutionStageThresholds) -> Self {
         self.backfill_thresholds = Some(thresholds);
         self
+    }
+
+    /// Drops the notifications buffered during backfill, acknowledging them to the manager.
+    ///
+    /// Called when the stream is reconfigured, which discards its state.
+    fn drop_pending_notifications(&mut self) {
+        for notification in self.pending_notifications.drain(..) {
+            self.notifications.acknowledge(&notification);
+        }
     }
 }
 
@@ -482,6 +518,33 @@ where
     }
 }
 
+/// Receives the notifications that the [`ExExManager`](crate::ExExManager) sends to one `ExEx`.
+#[derive(Debug)]
+struct ManagerNotifications<N: NodePrimitives> {
+    receiver: Receiver<ExExNotification<N>>,
+    /// The `ExEx`'s event channel to the manager, if the manager tracks revert receipts.
+    revert_receipts: Option<UnboundedSender<ExExEvent>>,
+}
+
+impl<N: NodePrimitives> ManagerNotifications<N> {
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<ExExNotification<N>>> {
+        self.receiver.poll_recv(cx)
+    }
+
+    /// Sends [`ExExEvent::RevertReceived`] if `notification` reverts blocks.
+    ///
+    /// Must be called once for every received notification, when the stream yields it to the
+    /// `ExEx`, skips it or drops it, so that the receipt precedes the `ExEx`'s next events.
+    fn acknowledge(&self, notification: &ExExNotification<N>) {
+        if let Some(events) = &self.revert_receipts &&
+            notification.reverted_chain().is_some() &&
+            events.send(ExExEvent::RevertReceived(RevertReceipt(()))).is_err()
+        {
+            debug!(target: "exex::notifications", "ExEx manager is gone, revert receipt not sent");
+        }
+    }
+}
+
 /// Moves `block` to the fork block of `reverted` if `reverted` contains it.
 ///
 /// A reverted block no longer proves that the ExEx processed the blocks at its height, so it is
@@ -566,6 +629,7 @@ where
 
         // 4. Deliver any notifications that were buffered during backfill
         if let Some(notification) = this.pending_notifications.pop_front() {
+            this.notifications.acknowledge(&notification);
             this.revert_exex_head(&notification);
             return Poll::Ready(Some(Ok(notification)))
         }
@@ -575,6 +639,7 @@ where
             let Some(notification) = ready!(this.notifications.poll_recv(cx)) else {
                 return Poll::Ready(None)
             };
+            this.notifications.acknowledge(&notification);
 
             // 6. Skip notifications the ExEx already has.
             if let Some(committed) = notification.committed_chain() {
@@ -604,8 +669,10 @@ mod tests {
     use crate::Wal;
     use alloy_consensus::Header;
     use alloy_eips::BlockNumHash;
+    use alloy_primitives::B256;
     use eyre::OptionExt;
-    use futures::StreamExt;
+    use futures::{StreamExt, TryStreamExt};
+    use rand::Rng;
     use reth_chain_state::CanonicalInMemoryStateWriter;
     use reth_chainspec::MAINNET;
     use reth_db_common::init::init_genesis;
@@ -914,14 +981,16 @@ mod tests {
         let (notifications_tx, notifications_rx) = mpsc::channel(1);
         notifications_tx.send(revert.clone()).await?;
 
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
         let mut notifications = ExExNotificationsWithoutHead::new(
             a2.num_hash(),
             provider,
             EthEvmConfig::mainnet(),
             notifications_rx,
             wal.handle(),
-        )
-        .with_head(ExExHead { block: a1.num_hash() });
+        );
+        notifications.notifications.revert_receipts = Some(events_tx);
+        let mut notifications = notifications.with_head(ExExHead { block: a1.num_hash() });
 
         // The backfill of A2 comes first, and the revert is buffered meanwhile.
         let Some(ExExNotification::ChainCommitted { new }) =
@@ -930,12 +999,65 @@ mod tests {
             panic!("expected the backfill of A2")
         };
         assert_eq!(new.tip().num_hash(), a2.num_hash());
+        assert!(events_rx.try_recv().is_err());
+        // The revert is acknowledged once it is yielded from the buffer.
         assert_eq!(notifications.next().await.transpose()?, Some(revert));
+        assert_eq!(events_rx.try_recv()?, ExExEvent::RevertReceived(RevertReceipt(())));
 
         notifications_tx.send(commit.clone()).await?;
         drop(notifications_tx);
         assert_eq!(notifications.next().await.transpose()?, Some(commit));
         assert_eq!(notifications.next().await.transpose()?, None);
+
+        Ok(())
+    }
+
+    /// Reconfiguring the stream drops the notifications buffered during backfill, so it must
+    /// acknowledge their reverts, or the manager would ignore the ExEx's finished heights forever.
+    #[tokio::test]
+    async fn exex_notifications_acknowledge_reverts_dropped_on_reconfiguration() -> eyre::Result<()>
+    {
+        for reconfiguration in ["catch_up_with_head", "set_with_head", "set_without_head"] {
+            let temp_dir = tempfile::tempdir()?;
+            let wal = Wal::new(temp_dir.path())?;
+            let (provider, a1, _) = same_head_setup()?;
+            let a2 = block(&mut generators::rng(), 2, a1.hash())?;
+            insert(&provider, &[&a2])?;
+
+            let (notifications_tx, notifications_rx) = mpsc::channel(1);
+            notifications_tx
+                .send(ExExNotification::ChainReverted { old: chain(vec![a2.clone()]) })
+                .await?;
+            let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+            let mut notifications = ExExNotifications::new(
+                a2.num_hash(),
+                provider,
+                EthEvmConfig::mainnet(),
+                notifications_rx,
+                wal.handle(),
+            )
+            .with_revert_receipts(events_tx);
+            let head = ExExHead { block: a1.num_hash() };
+            notifications.set_with_head(head);
+
+            // The backfill of A2 comes first, and the revert is buffered meanwhile.
+            assert!(matches!(
+                notifications.next().await.transpose()?,
+                Some(ExExNotification::ChainCommitted { .. })
+            ));
+            assert!(events_rx.try_recv().is_err());
+
+            match reconfiguration {
+                "catch_up_with_head" => notifications.catch_up_with_head(head)?,
+                "set_with_head" => notifications.set_with_head(head),
+                _ => notifications.set_without_head(),
+            }
+            assert_eq!(
+                events_rx.try_recv(),
+                Ok(ExExEvent::RevertReceived(RevertReceipt(()))),
+                "{reconfiguration}"
+            );
+        }
 
         Ok(())
     }
@@ -966,33 +1088,80 @@ mod tests {
         Ok((provider, head_block, sibling_block))
     }
 
-    /// A queued reorg whose new chain ends at the ExEx head was already applied by the ExEx.
-    #[tokio::test]
-    async fn exex_notifications_same_head_skips_reorg_to_head() -> eyre::Result<()> {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let wal = Wal::new(temp_dir.path()).unwrap();
-        let (provider, head_block, sibling_block) = same_head_setup()?;
-        let head = head_block.num_hash();
+    /// Returns a random empty block at `number` on top of `parent`.
+    fn block(rng: &mut impl Rng, number: u64, parent: B256) -> eyre::Result<RecoveredBlock<Block>> {
+        let block_params =
+            BlockParams { parent: Some(parent), tx_count: Some(0), ..Default::default() };
+        Ok(random_block(rng, number, block_params).try_recover()?)
+    }
 
-        let (notifications_tx, notifications_rx) = mpsc::channel(1);
-        notifications_tx
-            .send(ExExNotification::ChainReorged {
-                old: Arc::new(Chain::new(vec![sibling_block], Default::default(), BTreeMap::new())),
-                new: Arc::new(Chain::new(vec![head_block], Default::default(), BTreeMap::new())),
-            })
-            .await?;
+    /// Returns a chain of `blocks` without state.
+    fn chain(blocks: Vec<RecoveredBlock<Block>>) -> Arc<Chain> {
+        Arc::new(Chain::new(blocks, Default::default(), BTreeMap::new()))
+    }
+
+    /// Writes `blocks` to the database of `provider`, which makes them canonical.
+    fn insert(
+        provider: &BlockchainProvider<MockNodeTypesWithDB>,
+        blocks: &[&RecoveredBlock<Block>],
+    ) -> eyre::Result<()> {
+        let provider_rw = provider.database_provider_rw()?;
+        for block in blocks {
+            provider_rw.insert_block(block)?;
+        }
+        provider_rw.commit()?;
+        Ok(())
+    }
+
+    /// Runs a stream with `exex_head` over `notifications` until they run out, and returns what
+    /// it yields and the number of revert receipts it sends.
+    async fn run_with_head(
+        provider: BlockchainProvider<MockNodeTypesWithDB>,
+        node_head: BlockNumHash,
+        exex_head: BlockNumHash,
+        notifications: Vec<ExExNotification>,
+    ) -> eyre::Result<(Vec<ExExNotification>, usize)> {
+        let temp_dir = tempfile::tempdir()?;
+        let wal = Wal::new(temp_dir.path())?;
+        let (notifications_tx, notifications_rx) = mpsc::channel(notifications.len());
+        for notification in notifications {
+            notifications_tx.send(notification).await?;
+        }
         drop(notifications_tx);
 
-        let mut notifications = ExExNotificationsWithoutHead::new(
-            head,
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let mut stream = ExExNotificationsWithoutHead::new(
+            node_head,
             provider,
             EthEvmConfig::mainnet(),
             notifications_rx,
             wal.handle(),
-        )
-        .with_head(ExExHead { block: head });
+        );
+        stream.notifications.revert_receipts = Some(events_tx);
+        let yielded = stream.with_head(ExExHead { block: exex_head }).try_collect().await?;
 
-        assert_eq!(notifications.next().await.transpose()?, None);
+        let mut receipts = 0;
+        while events_rx.try_recv().is_ok() {
+            receipts += 1;
+        }
+        Ok((yielded, receipts))
+    }
+
+    /// A queued reorg whose new chain ends at the ExEx head was already applied by the ExEx, so it
+    /// is skipped, but still acknowledged.
+    #[tokio::test]
+    async fn exex_notifications_same_head_skips_reorg_to_head() -> eyre::Result<()> {
+        let (provider, head_block, sibling_block) = same_head_setup()?;
+        let head = head_block.num_hash();
+
+        let sequence = vec![ExExNotification::ChainReorged {
+            old: chain(vec![sibling_block]),
+            new: chain(vec![head_block]),
+        }];
+        let (yielded, receipts) = run_with_head(provider, head, head, sequence).await?;
+        assert_eq!(yielded, vec![]);
+        // The skipped reorg is still acknowledged, so the manager accepts later finished heights.
+        assert_eq!(receipts, 1);
 
         Ok(())
     }

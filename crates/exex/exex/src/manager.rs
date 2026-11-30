@@ -91,6 +91,12 @@ pub struct ExExHandle<N: NodePrimitives = EthPrimitives> {
     ///
     /// If this is `None`, the `ExEx` has not emitted a `FinishedHeight` event.
     finished_height: Option<BlockNumHash>,
+    /// The number of sent notifications that revert blocks and that the `ExEx`'s notification
+    /// stream has not acknowledged with [`ExExEvent::RevertReceived`] yet.
+    ///
+    /// While it's not zero, [`ExExEvent::FinishedHeight`] events are stale: the `ExEx` sent them
+    /// before receiving a revert, so they may name a reverted block.
+    unacknowledged_reverts: usize,
 }
 
 impl<N: NodePrimitives> ExExHandle<N> {
@@ -108,7 +114,8 @@ impl<N: NodePrimitives> ExExHandle<N> {
         let (notification_tx, notification_rx) = mpsc::channel(1);
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let notifications =
-            ExExNotifications::new(node_head, provider, evm_config, notification_rx, wal_handle);
+            ExExNotifications::new(node_head, provider, evm_config, notification_rx, wal_handle)
+                .with_revert_receipts(event_tx.clone());
 
         (
             Self {
@@ -118,6 +125,7 @@ impl<N: NodePrimitives> ExExHandle<N> {
                 receiver: event_rx,
                 next_notification_id: 0,
                 finished_height: None,
+                unacknowledged_reverts: 0,
             },
             event_tx,
             notifications,
@@ -133,36 +141,26 @@ impl<N: NodePrimitives> ExExHandle<N> {
         cx: &mut Context<'_>,
         (notification_id, notification): &(usize, ExExNotification<N>),
     ) -> Poll<Result<(), PollSendError<ExExNotification<N>>>> {
-        if let Some(finished_height) = self.finished_height {
-            match notification {
-                ExExNotification::ChainCommitted { new } => {
-                    // Skip the chain commit notification if the finished height of the ExEx is
-                    // higher than or equal to the tip of the new notification.
-                    // I.e., the ExEx has already processed the notification.
-                    if finished_height.number >= new.tip().number() {
-                        debug!(
-                            target: "exex::manager",
-                            exex_id = %self.id,
-                            %notification_id,
-                            ?finished_height,
-                            new_tip = %new.tip().number(),
-                            "Skipping notification"
-                        );
+        // Skip the chain commit notification if the finished height of the ExEx is higher than
+        // or equal to the tip of the new notification. I.e., the ExEx has already processed the
+        // notification. Always send [ExExNotification::ChainReorged] and
+        // [ExExNotification::ChainReverted], because the ExEx should be aware of the reorgs and
+        // reverts lower than its finished height.
+        if let Some(finished_height) = self.finished_height &&
+            let ExExNotification::ChainCommitted { new } = notification &&
+            finished_height.number >= new.tip().number()
+        {
+            debug!(
+                target: "exex::manager",
+                exex_id = %self.id,
+                %notification_id,
+                ?finished_height,
+                new_tip = %new.tip().number(),
+                "Skipping notification"
+            );
 
-                        self.next_notification_id = notification_id + 1;
-                        return Poll::Ready(Ok(()))
-                    }
-                }
-                // Always send [ExExNotification::ChainReorged] and
-                // [ExExNotification::ChainReverted], because the ExEx should be aware of the
-                // reorgs and reverts lower than its finished height.
-                ExExNotification::ChainReorged { old, .. } |
-                ExExNotification::ChainReverted { old } => {
-                    let mut finished_height = finished_height;
-                    rewind_to_fork_block(&mut finished_height, old);
-                    self.finished_height = Some(finished_height);
-                }
-            }
+            self.next_notification_id = notification_id + 1;
+            return Poll::Ready(Ok(()))
         }
 
         debug!(
@@ -186,6 +184,13 @@ impl<N: NodePrimitives> ExExHandle<N> {
             Ok(()) => {
                 self.next_notification_id = notification_id + 1;
                 self.metrics.notifications_sent_total.increment(1);
+                // Only once the revert is sent: until then, the ExEx's finished height is valid.
+                if let Some(reverted) = notification.reverted_chain() {
+                    self.unacknowledged_reverts += 1;
+                    if let Some(finished_height) = &mut self.finished_height {
+                        rewind_to_fork_block(finished_height, &reverted);
+                    }
+                }
                 Poll::Ready(Ok(()))
             }
             Err(err) => Poll::Ready(Err(err)),
@@ -469,7 +474,24 @@ where
                 debug!(target: "exex::manager", exex_id = %exex.id, ?event, "Received event from ExEx");
                 exex.metrics.events_sent_total.increment(1);
                 match event {
-                    ExExEvent::FinishedHeight(height) => exex.finished_height = Some(height),
+                    ExExEvent::FinishedHeight(height) if exex.unacknowledged_reverts == 0 => {
+                        exex.finished_height = Some(height)
+                    }
+                    ExExEvent::FinishedHeight(height) => {
+                        debug!(
+                            target: "exex::manager",
+                            exex_id = %exex.id,
+                            ?height,
+                            unacknowledged_reverts = exex.unacknowledged_reverts,
+                            "Ignoring finished height sent before the ExEx received a revert"
+                        );
+                    }
+                    ExExEvent::RevertReceived(_) => {
+                        // Only the stream of this ExEx sends receipts, once per revert it
+                        // receives from the manager.
+                        debug_assert!(exex.unacknowledged_reverts > 0, "unexpected revert receipt");
+                        exex.unacknowledged_reverts = exex.unacknowledged_reverts.saturating_sub(1);
+                    }
                 }
             }
         }
@@ -1277,6 +1299,87 @@ mod tests {
         assert!(exex_handle.send(&mut cx, &(1, commit.clone())).is_ready());
         let received = notifications.next().now_or_never().expect("B4 must be delivered");
         assert_eq!(received.unwrap().unwrap(), commit);
+    }
+
+    /// A `FinishedHeight` the ExEx sent before receiving a reorg names a reverted block, so the
+    /// manager must ignore it rather than skip the next commit of the new branch.
+    #[tokio::test]
+    async fn test_ignores_finished_height_sent_before_revert_received() -> eyre::Result<()> {
+        let provider_factory = create_test_provider_factory();
+        init_genesis(&provider_factory)?;
+        let provider = BlockchainProvider::new(provider_factory)?;
+
+        let temp_dir = tempfile::tempdir()?;
+        let wal = Wal::new(temp_dir.path())?;
+
+        let (exex_handle, events_tx, mut notifications) = ExExHandle::new(
+            "test_exex".to_string(),
+            Default::default(),
+            provider.clone(),
+            EthEvmConfig::mainnet(),
+            wal.handle(),
+        );
+        let mut exex_manager = std::pin::pin!(ExExManager::new(
+            provider,
+            vec![exex_handle],
+            10,
+            wal,
+            empty_finalized_header_stream()
+        ));
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+
+        let block = |number, hash, parent_hash| {
+            let mut block = RecoveredBlock::<reth_ethereum_primitives::Block>::default();
+            block.set_block_number(number);
+            block.set_hash(hash);
+            block.set_parent_hash(parent_hash);
+            block
+        };
+        let chain = |blocks| Arc::new(Chain::new(blocks, Default::default(), Default::default()));
+        let a2 = B256::repeat_byte(0xa2);
+        let a3 = block(3, B256::repeat_byte(0xa3), a2);
+        let a4 = block(4, B256::repeat_byte(0xa4), a3.hash());
+        let b3 = block(3, B256::repeat_byte(0xb3), a2);
+        let b4 = block(4, B256::repeat_byte(0xb4), b3.hash());
+        let b3_num_hash = b3.num_hash();
+
+        // The ExEx processes A3 and reports it.
+        let commit_a3 = ExExNotification::ChainCommitted { new: chain(vec![a3.clone()]) };
+        exex_manager.handle().send(ExExNotificationSource::Pipeline, commit_a3.clone())?;
+        assert!(exex_manager.as_mut().poll(&mut cx)?.is_pending());
+        assert_eq!(notifications.try_poll_next_unpin(&mut cx)?, Poll::Ready(Some(commit_a3)));
+        events_tx.send(ExExEvent::FinishedHeight(a3.num_hash()))?;
+
+        // A4 fills the channel, so the reorg of A3..A4 to B3 waits for a slot.
+        let commit_a4 = ExExNotification::ChainCommitted { new: chain(vec![a4.clone()]) };
+        let reorg = ExExNotification::ChainReorged {
+            old: chain(vec![a3, a4.clone()]),
+            new: chain(vec![b3]),
+        };
+        exex_manager.handle().send(ExExNotificationSource::Pipeline, commit_a4.clone())?;
+        exex_manager.handle().send(ExExNotificationSource::Pipeline, reorg.clone())?;
+        assert!(exex_manager.as_mut().poll(&mut cx)?.is_pending());
+
+        // The ExEx takes A4, which frees the slot for the reorg, and reports A4 before taking the
+        // reorg.
+        assert_eq!(notifications.try_poll_next_unpin(&mut cx)?, Poll::Ready(Some(commit_a4)));
+        assert!(exex_manager.as_mut().poll(&mut cx)?.is_pending());
+        events_tx.send(ExExEvent::FinishedHeight(a4.num_hash()))?;
+        let commit_b4 = ExExNotification::ChainCommitted { new: chain(vec![b4]) };
+        exex_manager.handle().send(ExExNotificationSource::Pipeline, commit_b4.clone())?;
+        assert!(exex_manager.as_mut().poll(&mut cx)?.is_pending());
+
+        // B4 is at the height of the stale A4, so accepting A4 would skip it.
+        assert_eq!(notifications.try_poll_next_unpin(&mut cx)?, Poll::Ready(Some(reorg)));
+        assert!(exex_manager.as_mut().poll(&mut cx)?.is_pending());
+        assert_eq!(notifications.try_poll_next_unpin(&mut cx)?, Poll::Ready(Some(commit_b4)));
+
+        // Once the ExEx has taken the reorg, its finished heights count again.
+        events_tx.send(ExExEvent::FinishedHeight(b3_num_hash))?;
+        assert!(exex_manager.as_mut().poll(&mut cx)?.is_pending());
+        assert_eq!(exex_manager.exex_handles[0].finished_height, Some(b3_num_hash));
+
+        Ok(())
     }
 
     #[tokio::test]
