@@ -817,7 +817,7 @@ mod tests {
     use alloy_consensus::Header;
     use alloy_eips::{eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M, eip2718::Decodable2718};
     use alloy_primitives::{address, hex, B256, U256};
-    use reth_ethereum_primitives::{Block, PooledTransactionVariant};
+    use reth_ethereum_primitives::{Block, EthPrimitives, PooledTransactionVariant};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_execution_types::Chain;
     use reth_fs_util as fs;
@@ -1030,8 +1030,11 @@ mod tests {
                 blob_store,
                 Default::default(),
             );
-            let old =
-                Arc::new(Chain::new(vec![removed.clone()], Default::default(), Default::default()));
+            let old = Arc::new(Chain::<EthPrimitives>::new(
+                vec![removed.clone()],
+                Default::default(),
+                Default::default(),
+            ));
             let mut events = vec![
                 CanonStateNotification::Commit { new: old.clone() },
                 CanonStateNotification::Reorg { old, new: Default::default() },
