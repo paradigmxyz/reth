@@ -66,8 +66,10 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         let Some(hashes) = tx.blob_versioned_hashes() else { return Err(StoreError::Invalid) };
         // The commitments are bound to the transaction hash through the versioned hashes, while
         // the proofs are only checked against the cells.
+        // Cells can't cover more blobs than a transaction carries, so such a body never finishes.
         if !sidecar.blobs.is_empty() ||
             hashes.is_empty() ||
+            hashes.len() > MAX_BLOBS_PER_TX_FUSAKA as usize ||
             sidecar.cell_proofs.len() != hashes.len() * CELLS_PER_EXT_BLOB ||
             !sidecar.versioned_hashes().eq(hashes.iter().copied())
         {
@@ -257,6 +259,12 @@ mod tests {
         )));
         assert_eq!(
             unverified.body(PeerId::random(), wrong_commitment, usize::MAX),
+            Err(StoreError::Invalid)
+        );
+        // A body with more blobs than a transaction can carry.
+        let (too_many, _) = fixture(MAX_BLOBS_PER_TX_FUSAKA as u8 + 1);
+        assert_eq!(
+            unverified.body(PeerId::random(), too_many, usize::MAX),
             Err(StoreError::Invalid)
         );
         assert_eq!(unverified.bytes(), 0);
