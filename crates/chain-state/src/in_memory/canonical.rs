@@ -1547,13 +1547,13 @@ mod tests {
         assert_eq!(state.get_canonical_head().num_hash(), blocks[3].recovered_block().num_hash());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn rewind_snapshots_keep_the_public_head_and_canonical_blocks_coherent() {
         let mut writer = test_canonical_in_memory_state_writer(InMemoryState::new().1);
         let state = writer.canonical_in_memory_state().clone();
         let blocks = TestBlockBuilder::eth().get_executed_blocks(1..5).collect::<Vec<_>>();
         writer.update_chain(NewCanonicalChain::Commit { new: blocks.clone() });
-        std::thread::scope(|scope| {
+        reth_concurrency::sync::thread::scope(|scope| {
             scope.spawn(|| {
                 for _ in 0..64 {
                     writer.update_chain_with_head(

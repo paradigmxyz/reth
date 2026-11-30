@@ -130,6 +130,8 @@ not (
     test(=notifications::tests::exex_notifications_same_head_reorg_above_head) or
     test(=notifications::tests::exex_notifications_same_head_reorg_at_head) or
     test(=notifications::tests::exex_notifications_same_head_skips_reorg_to_head) or
+    test(=notifications::tests::reorg_during_backfill_rebases_to_the_committed_tip) or
+    test(=notifications::tests::rewind_rebases_backfill_and_keeps_replacement_commits_below_the_old_target) or
     test(=notifications::tests::test_notifications_ahead_of_head)
   )) or
   binary_id(=reth-exex-test-utils) or
@@ -300,6 +302,7 @@ not (
     test(=eth::helpers::state::tests::pending_transaction_count_skips_local_pending_block) or
     test(=eth::helpers::state::tests::test_get_account_missing) or
     test(=eth::helpers::state::tests::test_storage) or
+    test(=eth::helpers::transaction::tests::send_transaction_takes_blocking_io_permit) or
     test(=eth::helpers::transaction::tests::send_transaction_accepts_matching_chain_id) or
     test(=eth::helpers::transaction::tests::send_transaction_assigns_distinct_nonces_to_concurrent_requests) or
     test(=eth::helpers::transaction::tests::send_transaction_fills_missing_fee_fields) or

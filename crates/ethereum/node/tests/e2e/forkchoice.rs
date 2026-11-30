@@ -404,7 +404,9 @@ async fn advance_block_ignores_foreign_payload_jobs() -> eyre::Result<()> {
 async fn canonical_rewind_invalidates_warm_mined_transaction_and_receipt_cache() -> eyre::Result<()>
 {
     let (mut node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Cancun)
-        .with_tree_config_modifier(|config| config.with_persistence_threshold(100))
+        .with_tree_config_modifier(|config| {
+            config.with_persistence_backpressure_threshold(200).with_persistence_threshold(100)
+        })
         .build_single()
         .await?;
     node.set_finality(Finality::Keep);

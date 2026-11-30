@@ -3868,8 +3868,8 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for EngineSpanParents {
     }
 }
 
-#[tokio::test]
-async fn canonical_rewind_publishes_retained_prefix_and_readopts_suffix() {
+#[reth_concurrency::test]
+fn canonical_rewind_publishes_retained_prefix_and_readopts_suffix() {
     for with_finality in [false, true] {
         let blocks = TestBlockBuilder::eth().get_executed_blocks(1..5).collect::<Vec<_>>();
         let mut harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
@@ -3894,7 +3894,7 @@ async fn canonical_rewind_publishes_retained_prefix_and_readopts_suffix() {
                 None,
             )
             .unwrap();
-        assert!(outcome.outcome.await.unwrap().payload_status.is_valid());
+        assert!(outcome.outcome.now_or_never().unwrap().unwrap().payload_status.is_valid());
         assert_eq!(harness.tree.state.tree_state.canonical_head(), &ancestor.num_hash());
         assert_eq!(
             harness.tree.canonical_in_memory_state().get_canonical_head().num_hash(),
@@ -3945,7 +3945,7 @@ async fn canonical_rewind_publishes_retained_prefix_and_readopts_suffix() {
                 None,
             )
             .unwrap();
-        assert!(outcome.outcome.await.unwrap().payload_status.is_valid());
+        assert!(outcome.outcome.now_or_never().unwrap().unwrap().payload_status.is_valid());
         assert_eq!(
             harness.tree.canonical_in_memory_state().get_canonical_head().num_hash(),
             head.num_hash()
@@ -3961,8 +3961,8 @@ async fn canonical_rewind_publishes_retained_prefix_and_readopts_suffix() {
     }
 }
 
-#[tokio::test]
-async fn canonical_rewind_rejects_unsupported_history_without_mutation() {
+#[reth_concurrency::test]
+fn canonical_rewind_rejects_unsupported_history_without_mutation() {
     for case in
         ["block boundary", "trie boundary", "save above", "removal", "missing execution", "depth"]
     {
@@ -4022,7 +4022,8 @@ async fn canonical_rewind_rejects_unsupported_history_without_mutation() {
                 )
                 .unwrap()
                 .outcome
-                .await
+                .now_or_never()
+                .unwrap()
                 .unwrap_err();
             assert_matches!(
                 err,
@@ -4051,8 +4052,8 @@ async fn canonical_rewind_rejects_unsupported_history_without_mutation() {
     }
 }
 
-#[tokio::test]
-async fn canonical_rewind_accepts_depth_limit_and_compatible_saves() {
+#[reth_concurrency::test]
+fn canonical_rewind_accepts_depth_limit_and_compatible_saves() {
     for save_number in [0, 1, 2] {
         let blocks = TestBlockBuilder::eth().get_executed_blocks(1..67).collect::<Vec<_>>();
         let mut harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
@@ -4085,7 +4086,7 @@ async fn canonical_rewind_accepts_depth_limit_and_compatible_saves() {
                 None,
             )
             .unwrap();
-        assert!(outcome.outcome.await.unwrap().payload_status.is_valid());
+        assert!(outcome.outcome.now_or_never().unwrap().unwrap().payload_status.is_valid());
         assert_eq!(
             harness.tree.canonical_in_memory_state().get_canonical_head().num_hash(),
             ancestor.num_hash()
@@ -4108,8 +4109,8 @@ async fn canonical_rewind_accepts_depth_limit_and_compatible_saves() {
     }
 }
 
-#[tokio::test]
-async fn canonical_rewind_rejects_inconsistent_markers_before_building() {
+#[reth_concurrency::test]
+fn canonical_rewind_rejects_inconsistent_markers_before_building() {
     for case in
         ["retained safe", "safe above", "finalized above", "unknown safe", "unknown finalized"]
     {
@@ -4152,7 +4153,8 @@ async fn canonical_rewind_rejects_inconsistent_markers_before_building() {
                 .on_forkchoice_updated(state, attrs)
                 .unwrap()
                 .outcome
-                .await
+                .now_or_never()
+                .unwrap()
                 .unwrap_err();
             assert_matches!(
                 err,
@@ -4185,7 +4187,7 @@ async fn canonical_rewind_rejects_inconsistent_markers_before_building() {
     }
 }
 
-#[test]
+#[reth_concurrency::test]
 fn retained_rewind_checks_ancestor_hash_and_cursor_number() {
     let blocks = TestBlockBuilder::eth().get_executed_blocks(1..5).collect::<Vec<_>>();
     let mut harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
@@ -4205,8 +4207,8 @@ fn retained_rewind_checks_ancestor_hash_and_cursor_number() {
     assert_eq!(harness.tree.canonical_in_memory_state().canonical_chain().count(), 4);
 }
 
-#[tokio::test]
-async fn canonical_rewind_lowers_explicit_safe_marker_before_publication() {
+#[reth_concurrency::test]
+fn canonical_rewind_lowers_explicit_safe_marker_before_publication() {
     let blocks = TestBlockBuilder::eth().get_executed_blocks(1..5).collect::<Vec<_>>();
     let mut harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
     let ancestor = blocks[1].recovered_block();

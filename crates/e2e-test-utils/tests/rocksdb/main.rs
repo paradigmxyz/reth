@@ -10,6 +10,7 @@ use reth_e2e_test_utils::{node::Finality, wait::poll_until, E2ETestSetupExt};
 use reth_node_ethereum::EthereumNode;
 use reth_provider::RocksDBProviderFactory;
 use reth_prune_types::PruneSegment;
+use reth_transaction_pool::TransactionPool;
 use std::time::Duration;
 
 /// Polls `RocksDB` until the given `tx_hash` appears in `TransactionHashNumbers` and returns its
@@ -336,12 +337,18 @@ async fn test_rocksdb_reorg_unwind() -> Result<()> {
     let tx_hash1 = node.rpc.inject_tx(raw_tx1).await?;
 
     let payload1 = node.advance_block().await?;
-    let block1_hash = payload1.block().hash();
     assert_eq!(payload1.block().number(), 1);
 
     // Poll until tx1 appears in RocksDB (ensures persistence happened)
     let tx_number1 = poll_tx_in_rocksdb(&node.inner.provider, tx_hash1).await?;
     assert_eq!(tx_number1, 0, "First tx should have tx_number 0");
+
+    // Prepare the replacement before the old suffix is persisted. Building on block 1 later
+    // would first request a pure rewind across durable history, which is unsupported.
+    let raw_alt_tx = account2.transfer(Address::random(), U256::from(100)).await;
+    let alt_tx_hash = node.rpc.inject_tx(raw_alt_tx).await?;
+    let alt_payload = node.new_payload().await?;
+    node.inner.pool.remove_transactions(vec![alt_tx_hash]);
 
     // Mine block 2 with transaction from account1 (nonce 1)
     let raw_tx2 = account1.transfer(Address::random(), U256::from(100)).await;
@@ -372,9 +379,7 @@ async fn test_rocksdb_reorg_unwind() -> Result<()> {
 
     // Reorg blocks 2 and 3 out with an alternate block 2 on block 1, which only includes a tx
     // from account2 (nonce 0).
-    let raw_alt_tx = account2.transfer(Address::random(), U256::from(100)).await;
-    let alt_tx_hash = node.rpc.inject_tx(raw_alt_tx).await?;
-    let alt_payload = node.advance_block_on(block1_hash).await?;
+    node.import_payload(alt_payload.clone()).await?;
     let alt_block_hash = alt_payload.block().hash();
     assert_eq!(alt_payload.block().number(), 2);
     assert_eq!(
