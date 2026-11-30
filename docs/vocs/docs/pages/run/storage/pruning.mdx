@@ -58,6 +58,13 @@ Full mode configures:
 -   storage history pruning: retain the last 262,144 blocks (EIP-8252 reorg retention window)
 -   bodies pruning: prune pre-Merge bodies on chains with a Paris activation
 
+On upgrade, Reth continues to use the pruning settings saved in `reth.toml` when
+started without pruning flags. Start with `--full` to apply the new preset. If
+you use custom pruning settings, set the `receipts`, `account_history`, and
+`storage_history` distances to `262145` in `[prune.segments]` to adopt the wider
+window while keeping your other settings. Previously pruned history stays
+unavailable. The retained window grows as new blocks arrive.
+
 ### Minimal Storage Mode
 
 Use [`--minimal`](/run/storage/minimal) to run the most aggressive built-in

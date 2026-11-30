@@ -197,11 +197,11 @@ impl PruneModes {
             }
 
             // History pruned through a block can't be reverted below it, whatever the mode.
-            // Unwinding to the checkpoint itself only needs the changesets above it. The database
-            // pruner can stop inside a block and then records the block before it, so the block
-            // right above the checkpoint may be partly pruned.
+            // The database pruner can stop inside a block and record the block before it. The
+            // checkpoint itself is therefore unsafe: reverting to it needs the partly pruned
+            // changesets of the next block.
             if let Some(pruned_block) = checkpoint.and_then(|checkpoint| checkpoint.1.block_number) &&
-                target_block < pruned_block
+                target_block <= pruned_block
             {
                 return Err(UnwindTargetPrunedError::TargetBelowPrunedHistory {
                     target_block,
@@ -311,7 +311,15 @@ mod tests {
             PruneModes { account_history: Some(PruneMode::Before(500)), ..Default::default() };
         for prune_modes in [before, PruneModes::default()] {
             assert!(prune_modes.ensure_unwind_target_unpruned(1000, 100, &checkpoints).is_err());
-            assert!(prune_modes.ensure_unwind_target_unpruned(1000, 499, &checkpoints).is_ok());
+            assert_eq!(
+                prune_modes.ensure_unwind_target_unpruned(1000, 499, &checkpoints),
+                Err(UnwindTargetPrunedError::TargetBelowPrunedHistory {
+                    target_block: 499,
+                    history_type: HistoryType::AccountHistory,
+                    pruned_block: 499
+                })
+            );
+            assert!(prune_modes.ensure_unwind_target_unpruned(1000, 500, &checkpoints).is_ok());
         }
     }
 
@@ -459,7 +467,15 @@ mod tests {
             },
         )];
         // Distance is exactly 100, checkpoint at exactly the target block
-        assert!(prune_modes.ensure_unwind_target_unpruned(1000, 900, &checkpoints).is_ok());
+        assert_eq!(
+            prune_modes.ensure_unwind_target_unpruned(1000, 900, &checkpoints),
+            Err(UnwindTargetPrunedError::TargetBelowPrunedHistory {
+                target_block: 900,
+                history_type: HistoryType::AccountHistory,
+                pruned_block: 900,
+            })
+        );
+        assert!(prune_modes.ensure_unwind_target_unpruned(1000, 901, &checkpoints).is_ok());
 
         // Test case 9: Full pruning mode - should succeed (no distance check)
         let prune_modes = PruneModes {

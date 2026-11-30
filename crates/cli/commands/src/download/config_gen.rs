@@ -578,15 +578,15 @@ mod tests {
         // retention window so any block inside it can be unwound to and reconstructed.
         assert_eq!(
             config.prune.segments.receipts,
-            Some(PruneMode::Distance(REORG_RETENTION_WINDOW))
+            Some(PruneMode::Distance(REORG_RETENTION_WINDOW + 1))
         );
         assert_eq!(
             config.prune.segments.account_history,
-            Some(PruneMode::Distance(REORG_RETENTION_WINDOW))
+            Some(PruneMode::Distance(REORG_RETENTION_WINDOW + 1))
         );
         assert_eq!(
             config.prune.segments.storage_history,
-            Some(PruneMode::Distance(REORG_RETENTION_WINDOW))
+            Some(PruneMode::Distance(REORG_RETENTION_WINDOW + 1))
         );
 
         let paris_block = chain_spec
@@ -695,7 +695,14 @@ mod tests {
                         panic!("expected {segment} to be pruned through {boundary}");
                     };
                     assert_eq!((target_block, pruned_block), (boundary - 1, boundary));
-                    unwind(boundary)?;
+                    assert!(
+                        matches!(unwind(boundary), Err(UnwindTargetPrunedError::TargetBelowPrunedHistory {
+                        target_block, pruned_block, ..
+                    }) if target_block == boundary && pruned_block == boundary)
+                    );
+                    if boundary < tip {
+                        unwind(boundary + 1)?;
+                    }
                 }
             }
         }

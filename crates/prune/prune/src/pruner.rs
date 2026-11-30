@@ -11,7 +11,7 @@ use reth_provider::{
     DBProvider, DatabaseProviderFactory, PruneCheckpointReader, PruneCheckpointWriter,
     StageCheckpointReader,
 };
-use reth_prune_types::{PruneProgress, PrunedSegmentInfo, PrunerOutput};
+use reth_prune_types::{PruneProgress, PrunedSegmentInfo, PrunerOutput, SegmentOutputCheckpoint};
 use reth_stages_types::StageId;
 use reth_tokio_util::{EventSender, EventStream};
 use std::time::Duration;
@@ -244,7 +244,13 @@ where
                     provider,
                     PruneInput { previous_checkpoint, to_block, limiter: limiter.clone() },
                 )?;
-                if let Some(checkpoint) = segment_output.checkpoint {
+                // A wider retention window can leave no new range to prune. Refresh the stored
+                // policy anyway so availability RPCs do not advertise the previous distance.
+                if let Some(checkpoint) = segment_output.checkpoint.or_else(|| {
+                    previous_checkpoint
+                        .filter(|_| prune_mode.is_distance())
+                        .map(SegmentOutputCheckpoint::from_prune_checkpoint)
+                }) {
                     segment
                         .save_checkpoint(provider, checkpoint.as_prune_checkpoint(prune_mode))?;
                 }
@@ -385,7 +391,37 @@ mod tests {
     use super::*;
     use crate::segments::AccountHistory;
     use reth_provider::test_utils::create_test_provider_factory;
-    use reth_prune_types::{PruneMode, PruneSegment, MINIMUM_UNWIND_SAFE_DISTANCE};
+    use reth_prune_types::{
+        PruneCheckpoint, PruneMode, PruneSegment, MINIMUM_UNWIND_SAFE_DISTANCE,
+        REORG_RETENTION_WINDOW,
+    };
+
+    #[test]
+    fn retention_upgrade_refreshes_checkpoint_without_pruning() {
+        let factory = create_test_provider_factory();
+        let provider = factory.database_provider_rw().unwrap();
+        let checkpoint = PruneCheckpoint {
+            block_number: Some(500),
+            tx_number: None,
+            prune_mode: PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE),
+        };
+        provider.save_prune_checkpoint(PruneSegment::AccountHistory, checkpoint).unwrap();
+        provider.commit().unwrap();
+        let distance = REORG_RETENTION_WINDOW + 1;
+        let mut pruner = Pruner::new_with_factory(
+            factory.clone(),
+            vec![Box::new(AccountHistory::new(PruneMode::Distance(distance)))],
+            1,
+            100,
+            None,
+            tokio::sync::watch::channel(FinishedExExHeight::NoExExs).1,
+        );
+        pruner.run(distance + 100).unwrap();
+        assert_eq!(
+            factory.provider().unwrap().get_prune_checkpoint(PruneSegment::AccountHistory).unwrap(),
+            Some(PruneCheckpoint { prune_mode: PruneMode::Distance(distance), ..checkpoint })
+        );
+    }
 
     #[test]
     fn is_pruning_needed() {

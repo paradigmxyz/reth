@@ -77,9 +77,11 @@ impl Default for DefaultPruningValues {
                 // above that block, which would otherwise fail against the pruned receipts anchor.
                 // This is decoupled from the much smaller `MINIMUM_UNWIND_SAFE_DISTANCE`
                 // reorg-safety margin used for other segments.
-                receipts: Some(PruneMode::Distance(REORG_RETENTION_WINDOW)),
-                account_history: Some(PruneMode::Distance(REORG_RETENTION_WINDOW)),
-                storage_history: Some(PruneMode::Distance(REORG_RETENTION_WINDOW)),
+                // Keep the boundary block's changesets too: history readers and unwind guards
+                // reserve the block at the pruning boundary.
+                receipts: Some(PruneMode::Distance(REORG_RETENTION_WINDOW + 1)),
+                account_history: Some(PruneMode::Distance(REORG_RETENTION_WINDOW + 1)),
+                storage_history: Some(PruneMode::Distance(REORG_RETENTION_WINDOW + 1)),
                 // This field is ignored when full_bodies_history_use_pre_merge is true
                 bodies_history: None,
                 receipts_log_filter: Default::default(),
@@ -153,6 +155,7 @@ pub struct PruningArgs {
     /// Run full node. Account and storage history are retained for the most recent
     /// [`REORG_RETENTION_WINDOW`] blocks (EIP-8252), so the post-state of any block within that
     /// window can be reconstructed without re-syncing.
+    /// Previously pruned history is not restored; upgraded nodes accumulate the wider window.
     #[arg(long, default_value_t = false, conflicts_with = "minimal")]
     pub full: bool,
 
@@ -499,15 +502,15 @@ mod tests {
         // not fail against the pruned receipts anchor.
         assert_eq!(
             full_config.segments.account_history,
-            Some(PruneMode::Distance(REORG_RETENTION_WINDOW))
+            Some(PruneMode::Distance(REORG_RETENTION_WINDOW + 1))
         );
         assert_eq!(
             full_config.segments.storage_history,
-            Some(PruneMode::Distance(REORG_RETENTION_WINDOW))
+            Some(PruneMode::Distance(REORG_RETENTION_WINDOW + 1))
         );
         assert_eq!(
             full_config.segments.receipts,
-            Some(PruneMode::Distance(REORG_RETENTION_WINDOW))
+            Some(PruneMode::Distance(REORG_RETENTION_WINDOW + 1))
         );
 
         for mode in [full_config.segments.account_history, full_config.segments.storage_history] {

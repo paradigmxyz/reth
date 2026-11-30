@@ -2432,4 +2432,61 @@ mod tests {
         let bytes = serde_json::to_vec(&settings).unwrap();
         tx.put::<tables::Metadata>(keys::STORAGE_SETTINGS.to_owned(), bytes).unwrap();
     }
+
+    #[tokio::test]
+    async fn retention_snapshot_preserves_boundary_state() -> Result<()> {
+        let window = reth_prune_types::REORG_RETENTION_WINDOW;
+        let tip = 2 * window - 1;
+        let source = tempdir()?;
+        snapshot_db(&source)?.update(|tx| set_layout(tx, StorageSettings::v2()))?;
+        {
+            let files = StaticFileProviderBuilder::read_write(source.path().join("static_files"))
+                .with_blocks_per_file(window)
+                .build::<<MockNodeTypes as NodeTypes>::Primitives>()?;
+            for segment in
+                [StaticFileSegment::AccountChangeSets, StaticFileSegment::StorageChangeSets]
+            {
+                let mut writer = files.get_writer(0, segment)?;
+                for block in 0..=tip {
+                    writer.increment_block(block)?;
+                }
+                writer.commit()?;
+            }
+        }
+        let archives = tempdir()?;
+        let manifest =
+            generate_manifest(source.path(), archives.path(), None, tip, 1, window, None, false)?;
+        let manifest_path = archives.path().join("manifest.json");
+        fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+        let target = tempdir()?;
+        DownloadCommand::<EthereumChainSpecParser>::parse_from([
+            "reth",
+            "--manifest-path",
+            manifest_path.to_str().unwrap(),
+            "--datadir",
+            target.path().to_str().unwrap(),
+            "--full",
+        ])
+        .execute::<MockNodeTypes>()
+        .await?;
+        let restored = Config::from_path(target.path().join("reth.toml"))?;
+        assert_eq!(restored.prune.segments.account_history, Some(PruneMode::Distance(window + 1)));
+        let files = StaticFileProviderBuilder::read_write(target.path().join("static_files"))
+            .with_blocks_per_file(window)
+            .build::<<MockNodeTypes as NodeTypes>::Primitives>()?;
+        for segment in [StaticFileSegment::AccountChangeSets, StaticFileSegment::StorageChangeSets]
+        {
+            let lowest = files.get_lowest_range_start(segment).unwrap();
+            assert_eq!(lowest, 0);
+            let boundary = tip - window;
+            let mut writer = files.latest_writer(segment)?;
+            if segment == StaticFileSegment::AccountChangeSets {
+                writer.prune_account_changesets(boundary)?;
+            } else {
+                writer.prune_storage_changesets(boundary)?;
+            }
+            writer.commit()?;
+        }
+        Ok(())
+    }
 }
