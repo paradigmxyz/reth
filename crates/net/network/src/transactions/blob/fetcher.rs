@@ -208,6 +208,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                     // A short reply still made progress, so keep the peer for the columns it
                     // left out, behind the peers that haven't been asked yet.
                     pending.providers.extend(provider);
+                } else {
+                    // The columns may have been only this peer's.
+                    pending.target = None;
                 }
             }
             // The columns this peer announced are no longer available from it.
@@ -364,6 +367,7 @@ struct BlobFetcherMetrics {
 mod tests {
     use super::*;
     use crate::transactions::blob::buffer::tests::fixture;
+    use alloy_eips::eip7594::{Cell, MAX_BLOBS_PER_TX_FUSAKA};
     use futures::task::noop_waker_ref;
     use reth_eth_wire::{EthNetworkPrimitives, EthVersion};
     use reth_network_api::{PeerKind, PeerRequestSender};
@@ -563,47 +567,64 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disconnected_provider_changes_the_columns_to_fetch() {
-        let (tx, cells) = fixture();
-        let hash = *tx.hash();
-        let (first, second) = (PeerId::random(), PeerId::random());
-        let (p1, mut rx1) = peer(first);
-        let (p2, mut rx2) = peer(second);
-        let mut peers = HashMap::from_iter([(first, p1), (second, p2)]);
-        let mut fetcher = BlobFetcher::new();
-        let upper = BlobCellMask::from_bits(u128::MAX << 64);
-        fetcher.announce(hash, first, BlobCellMask::from_bits(u128::MAX));
-        fetcher.announce(hash, second, upper);
-        assert!(fetcher.body(first, tx));
-        let mut cx = Context::from_waker(noop_waker_ref());
-        assert!(fetcher.poll(&mut cx, &peers).is_pending());
-        let (_, response) = next_request(&mut rx1);
-        let sent = BlobCellMask::from_bits(1);
-        response
-            .send(Ok(Cells {
-                hashes: vec![hash],
-                cells: vec![cells.get_cells(sent).unwrap()],
-                cell_mask: encode_cell_mask(sent).into(),
-            }))
-            .unwrap();
+    async fn lost_provider_changes_the_columns_to_fetch() {
+        for leaves in [true, false] {
+            let (tx, cells) = fixture();
+            let hash = *tx.hash();
+            let (first, second) = (PeerId::random(), PeerId::random());
+            let (p1, mut rx1) = peer(first);
+            let (p2, mut rx2) = peer(second);
+            let mut peers = HashMap::from_iter([(first, p1), (second, p2)]);
+            let mut fetcher = BlobFetcher::new();
+            let upper = BlobCellMask::from_bits(u128::MAX << 64);
+            fetcher.announce(hash, first, BlobCellMask::from_bits(u128::MAX));
+            fetcher.announce(hash, second, upper);
+            assert!(fetcher.body(first, tx));
+            let mut cx = Context::from_waker(noop_waker_ref());
+            assert!(fetcher.poll(&mut cx, &peers).is_pending());
+            let (_, response) = next_request(&mut rx1);
+            let sent = BlobCellMask::from_bits(1);
+            response
+                .send(Ok(Cells {
+                    hashes: vec![hash],
+                    cells: vec![cells.get_cells(sent).unwrap()],
+                    cell_mask: encode_cell_mask(sent).into(),
+                }))
+                .unwrap();
 
-        // The rest of the first columns was only announced by the peer that left.
-        fetcher.drop_peer(&first);
-        peers.remove(&first);
-        assert!(fetcher.poll(&mut cx, &peers).is_pending());
-        let (request, response) = next_request(&mut rx2);
-        let rest = request.cell_mask(0).unwrap();
-        assert_eq!(rest.count(), CELLS_PER_EXT_BLOB / 2 - 1);
-        assert_eq!(rest.bits() & !upper.bits(), 0);
-        response
-            .send(Ok(Cells {
-                hashes: vec![hash],
-                cells: vec![cells.get_cells(rest).unwrap()],
-                cell_mask: request.cell_mask,
-            }))
-            .unwrap();
-        let (_, tx) = next_transaction(&mut fetcher, &peers).await;
-        assert_eq!(tx.blob_cell_availability().unwrap().get().count(), CELLS_PER_EXT_BLOB / 2);
+            // The rest of the first columns was only announced by the peer that leaves, or sends a
+            // reply too large to buffer.
+            if leaves {
+                fetcher.drop_peer(&first);
+                peers.remove(&first);
+            } else {
+                assert!(fetcher.poll(&mut cx, &peers).is_pending());
+                let (request, response) = next_request(&mut rx1);
+                let count =
+                    (MAX_BLOBS_PER_TX_FUSAKA as usize + 1) * request.cell_mask(0).unwrap().count();
+                response
+                    .send(Ok(Cells {
+                        hashes: vec![hash],
+                        cells: vec![vec![Cell::ZERO; count]],
+                        cell_mask: request.cell_mask,
+                    }))
+                    .unwrap();
+            }
+            assert!(fetcher.poll(&mut cx, &peers).is_pending());
+            let (request, response) = next_request(&mut rx2);
+            let rest = request.cell_mask(0).unwrap();
+            assert_eq!(rest.count(), CELLS_PER_EXT_BLOB / 2 - 1);
+            assert_eq!(rest.bits() & !upper.bits(), 0);
+            response
+                .send(Ok(Cells {
+                    hashes: vec![hash],
+                    cells: vec![cells.get_cells(rest).unwrap()],
+                    cell_mask: request.cell_mask,
+                }))
+                .unwrap();
+            let (_, tx) = next_transaction(&mut fetcher, &peers).await;
+            assert_eq!(tx.blob_cell_availability().unwrap().get().count(), CELLS_PER_EXT_BLOB / 2);
+        }
     }
 
     #[test]
