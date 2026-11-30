@@ -221,7 +221,8 @@ pub enum Eip4844PoolTransactionError {
     /// Thrown if blob transaction has an EIP-7594 style sidecar but EIP-7594 support is disabled.
     #[error("eip-7594 sidecar disallowed")]
     Eip7594SidecarDisallowed,
-    /// Thrown if a blob transaction fetched as cells has too few of them to rebuild its blobs.
+    /// Thrown if a blob transaction fetched as cells keeps fewer than the 64 columns needed to
+    /// rebuild its blobs, since the pool doesn't hold partial sidecars yet.
     #[error("too few eip-7594 cells to rebuild the blobs")]
     TooFewEip7594Cells,
 }
