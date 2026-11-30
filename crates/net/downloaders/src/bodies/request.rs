@@ -316,13 +316,15 @@ mod tests {
 
     #[tokio::test]
     async fn empty_responses_are_not_penalized() {
-        // Generate some random blocks
-        let (headers, mut bodies) = generate_bodies(0..=19);
-
+        let blocks = generators::random_block_range(
+            &mut generators::rng(),
+            0..=1,
+            generators::BlockRangeParams { tx_count: 1..2, ..Default::default() },
+        );
         let client = Arc::new(
             TestBodiesClient::default()
-                .with_bodies(bodies.clone())
-                .with_max_batch_size(5)
+                .with_bodies(blocks.iter().map(|b| (b.hash(), b.body().clone())).collect())
+                .with_max_batch_size(1)
                 .with_empty_responses(2),
         );
         let fut = BodiesRequestFuture::<Block, _>::new(
@@ -330,10 +332,13 @@ mod tests {
             Arc::new(TestConsensus::default()),
             BodyDownloaderMetrics::default(),
         )
-        .with_headers(headers.clone());
+        .with_headers(blocks.iter().map(SealedBlock::clone_sealed_header).collect());
 
-        assert_eq!(fut.await.unwrap(), zip_blocks(headers.iter(), &mut bodies));
-        assert!(client.times_requested() > 1);
+        assert_eq!(
+            fut.await.unwrap(),
+            blocks.into_iter().map(BlockResponse::Full).collect::<Vec<_>>()
+        );
+        assert_eq!(client.times_requested(), 3);
         assert_eq!(client.bad_messages(), 0);
     }
 }
