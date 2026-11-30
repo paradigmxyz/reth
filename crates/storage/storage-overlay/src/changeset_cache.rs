@@ -1213,6 +1213,19 @@ mod tests {
         assert_eq!(manager.compute_block_trie_updates(&*provider, 1).unwrap(), second);
         assert_eq!(manager.compute_block_trie_updates(&*provider, 2).unwrap(), first);
 
+        // Blocks from the highest down continue one rewind, any other order starts a new one.
+        let mut rewind = None;
+        for (block, expected) in [(2, &first), (1, &second), (2, &first)] {
+            assert_eq!(
+                manager.rewind_block_trie_updates(&*provider, &mut rewind, block).unwrap(),
+                *expected
+            );
+        }
+        assert!(matches!(
+            manager.rewind_block_trie_updates(&*provider, &mut None, 3),
+            Err(ProviderError::InsufficientChangesets { requested: 3, available }) if available == (0..=2)
+        ));
+
         // Recompute block 1 against its own tip instead of a later tip. Its changeset is identical.
         let at_first = OverlayStateProvider::<&_, reth_ethereum_primitives::EthPrimitives>::new_with_state_trie(
             &*provider,
