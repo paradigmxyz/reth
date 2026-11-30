@@ -1036,6 +1036,94 @@ fn backfill_request_is_preserved_while_persistence_is_in_flight() {
 }
 
 #[reth_concurrency::test]
+fn backfill_tracks_forkchoice_racing_persistence() {
+    let (mut harness, blocks, original_start) = deferred_backfill_harness();
+    let BackfillAction::Start(target) = &original_start else {
+        panic!("expected a backfill start")
+    };
+    let original_hash = target.sync_target().unwrap();
+    let original_block = harness.tree.state.buffer.block(&original_hash).unwrap();
+    let new_block = harness
+        .block_builder
+        .generate_random_block(original_block.number(), original_block.parent_hash());
+    let new_hash = new_block.hash();
+    harness.tree.state.buffer.insert_block(new_block.into());
+
+    let persisted = blocks.last().unwrap().recovered_block().num_hash();
+    let (persistence_tx, persistence_rx) = channel::bounded(1);
+    harness.tree.persistence_state.start_save(persisted, persistence_rx);
+    harness.tree.emit_event(EngineApiEvent::BackfillAction(original_start.clone()));
+
+    let state = harness.fcu_state(new_hash);
+    // The in-flight save covers the full local chain. Disconnect the service so an unexpected
+    // second save cannot block shutdown.
+    drop(harness.action_rx);
+    let engine = spawn_thread("engine", move || harness.tree.run());
+    let (fcu_tx, mut fcu_rx) = oneshot::channel();
+    harness
+        .to_tree_tx
+        .send(FromEngine::Request(
+            BeaconEngineMessage::ForkchoiceUpdated {
+                cause: Span::none(),
+                state,
+                payload_attrs: None,
+                tx: fcu_tx,
+            }
+            .into(),
+        ))
+        .unwrap();
+
+    // Both events can be ready on the next engine iteration. Completion wins if both are queued.
+    persistence_tx
+        .send(PersistenceResult {
+            last_block: persisted,
+            last_state_trie_block: persisted,
+            commit_duration: Some(Duration::ZERO),
+        })
+        .unwrap();
+    let (terminate_tx, mut terminate_rx) = oneshot::channel();
+    harness
+        .to_tree_tx
+        .send(FromEngine::Event(FromOrchestrator::Terminate { tx: terminate_tx }))
+        .unwrap();
+    engine.join().unwrap();
+    terminate_rx.try_recv().unwrap();
+    assert_eq!(fcu_rx.try_recv().unwrap().unwrap().forkchoice_status(), ForkchoiceStatus::Syncing);
+
+    let mut actions = Vec::new();
+    let mut actions_at_forkchoice = None;
+    while let Ok(event) = harness.from_tree_rx.try_recv() {
+        match event {
+            EngineApiEvent::BackfillAction(action) => actions.push(action),
+            EngineApiEvent::BeaconConsensus(ConsensusEngineEvent::ForkchoiceUpdated(..)) => {
+                assert_eq!(actions_at_forkchoice.replace(actions.len()), None);
+            }
+            event => panic!("unexpected engine event: {event:?}"),
+        }
+    }
+
+    // Forkchoice either updates a started backfill or supplies the target for its start.
+    let (before, after) = actions.split_at(actions_at_forkchoice.unwrap());
+    if before.is_empty() {
+        assert_eq!(
+            after,
+            [BackfillAction::UpdateFinalized(new_hash), BackfillAction::Start(new_hash.into())]
+        );
+    } else {
+        assert_eq!(
+            before,
+            [
+                BackfillAction::UpdateFinalized(original_hash),
+                original_start,
+                BackfillAction::UpdateTarget(new_hash),
+                BackfillAction::UpdateFinalized(new_hash),
+            ]
+        );
+        assert!(after.is_empty());
+    }
+}
+
+#[reth_concurrency::test]
 fn a_backfill_starts_with_the_latest_finalized_block() {
     let mut harness = TestHarness::with_config(MAINNET.clone(), TreeConfig::default());
     let finalized = B256::repeat_byte(0x41);
