@@ -553,7 +553,7 @@ mod tests {
     use rand::Rng;
     use reth_chain_state::{
         CanonStateNotification, CanonStateSubscriptions, CanonicalInMemoryStateWriter,
-        InMemoryState,
+        ExecutedBlock, InMemoryState, NewCanonicalChain,
     };
     use reth_chainspec::{ChainSpec, ChainSpecBuilder, ChainSpecProvider, EthChainSpec};
     use reth_db_api::{tables, transaction::DbTxMut};
@@ -572,9 +572,9 @@ mod tests {
             create_test_provider_factory_with_chain_spec, ExtendedAccount, MockEthProvider,
             NoopProvider,
         },
-        BlockReader, BlockWriter, ExecutionOutcome, PruneCheckpointReader, ReceiptProvider,
-        StageCheckpointReader, StageCheckpointWriter, StaticFileProviderFactory, StaticFileSegment,
-        StaticFileWriter,
+        BlockExecutionOutput, BlockExecutionResult, BlockReader, BlockSource, BlockWriter,
+        ExecutionOutcome, PruneCheckpointReader, ReceiptProvider, StageCheckpointReader,
+        StageCheckpointWriter, StaticFileProviderFactory, StaticFileSegment, StaticFileWriter,
     };
     use reth_rpc_convert::{EthTxEnvError, TryIntoTxEnv};
     use reth_rpc_eth_api::{
@@ -2428,6 +2428,124 @@ mod tests {
                 );
                 assert!(before.receipt_by_hash(reverted).unwrap().is_some());
                 assert!(api.provider().block(blocks[1].hash().into()).unwrap().is_some());
+                assert!(api.provider().transaction_id(reverted).unwrap().is_none());
+                assert!(api.provider().transaction_by_hash(reverted).unwrap().is_none());
+                assert!(api.provider().transaction_by_hash_with_meta(reverted).unwrap().is_none());
+                assert!(api
+                    .provider()
+                    .transaction_by_hash_with_meta_and_sender(reverted)
+                    .unwrap()
+                    .is_none());
+                assert!(api.provider().receipt_by_hash(reverted).unwrap().is_none());
+                assert_eq!(
+                    EthTransactions::transaction_receipt(&api, reverted).await.unwrap(),
+                    None
+                );
+                assert!(EthTransactions::transaction_by_hash(&api, reverted)
+                    .await
+                    .unwrap()
+                    .is_none());
+                assert!(EthTransactions::transaction_receipt(&api, retained)
+                    .await
+                    .unwrap()
+                    .is_some());
+            }
+        }
+    }
+    #[tokio::test]
+    async fn cached_receipts_follow_in_memory_rewinds() {
+        let chain_spec = Arc::new(ChainSpecBuilder::mainnet().genesis(Genesis::default()).build());
+        let mut rng = generators::rng();
+        for settings in [StorageSettings::v1(), StorageSettings::v2()] {
+            for cached in [false, true] {
+                let factory = create_test_provider_factory_with_chain_spec(chain_spec.clone());
+                let mut parent = init_genesis_with_settings(&factory, settings).unwrap();
+                let blocks = (1..=2)
+                    .map(|number| {
+                        let block = random_block(
+                            &mut rng,
+                            number,
+                            BlockParams {
+                                parent: Some(parent),
+                                tx_count: Some(1),
+                                ommers_count: Some(0),
+                                ..Default::default()
+                            },
+                        );
+                        parent = block.hash();
+                        block.try_recover().unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                let receipts = blocks
+                    .iter()
+                    .map(|block| {
+                        block
+                            .body()
+                            .transactions
+                            .iter()
+                            .map(|tx| random_receipt(&mut rng, tx, Some(2), None))
+                            .collect()
+                    })
+                    .collect();
+                let outcome = ExecutionOutcome { first_block: 1, receipts, ..Default::default() };
+                let mut state_writer = CanonicalInMemoryStateWriter::new(
+                    factory.chain_info_headers().unwrap(),
+                    InMemoryState::new().1,
+                );
+                let executed = blocks
+                    .iter()
+                    .zip(outcome.receipts())
+                    .map(|(block, receipts)| {
+                        ExecutedBlock::new(
+                            Arc::new(block.clone()),
+                            Arc::new(BlockExecutionOutput {
+                                result: BlockExecutionResult {
+                                    receipts: receipts.to_vec(),
+                                    ..Default::default()
+                                },
+                                state: Default::default(),
+                            }),
+                            Default::default(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                state_writer.update_chain(NewCanonicalChain::Commit { new: executed.clone() });
+                let provider = BlockchainProvider::with_canonical_in_memory_state(
+                    factory,
+                    state_writer.canonical_in_memory_state().clone(),
+                );
+                let before = provider.consistent_provider().unwrap();
+                let api = build_test_eth_api(provider);
+                let retained = *blocks[0].body().transactions[0].tx_hash();
+                let reverted = *blocks[1].body().transactions[0].tx_hash();
+                if cached {
+                    cache_new_blocks_task(
+                        api.cache().clone(),
+                        futures::stream::iter([CanonStateNotification::Commit {
+                            new: Arc::new(Chain::new(blocks.clone(), outcome, Default::default())),
+                        }]),
+                    )
+                    .await;
+                    assert!(api.cache().get_transaction_by_hash(reverted).await.is_some());
+                } else {
+                    assert!(api.cache().get_transaction_by_hash(reverted).await.is_none());
+                }
+                assert!(EthTransactions::transaction_receipt(&api, reverted)
+                    .await
+                    .unwrap()
+                    .is_some());
+
+                // Publish the memory rewind without allowing the cache listener to evict it.
+                state_writer.update_chain(NewCanonicalChain::Revert {
+                    tip: Arc::new(blocks[0].clone()),
+                    old: vec![executed[1].clone()],
+                });
+                assert!(before.receipt_by_hash(reverted).unwrap().is_some());
+                assert!(api
+                    .provider()
+                    .find_block_by_hash(blocks[1].hash(), BlockSource::Any)
+                    .unwrap()
+                    .is_some());
                 assert!(api.provider().transaction_id(reverted).unwrap().is_none());
                 assert!(api.provider().transaction_by_hash(reverted).unwrap().is_none());
                 assert!(api.provider().transaction_by_hash_with_meta(reverted).unwrap().is_none());
