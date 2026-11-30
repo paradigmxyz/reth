@@ -125,6 +125,8 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 self.announce(tx.hash, peer, mask);
             }
         }
+        #[cfg(test)]
+        self.assert_consistent();
     }
 
     /// Stores the body of a blob transaction that `peer` sent without blobs, if its cells are
@@ -139,7 +141,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         if pending.state == State::Verifying {
             return true
         }
-        match update(&mut self.bytes, &mut pending.tx, |unverified, room| {
+        let valid = match update(&mut self.bytes, &mut pending.tx, |unverified, room| {
             unverified.body(peer, tx, room)
         }) {
             Err(StoreError::Invalid) => false,
@@ -148,13 +150,17 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 true
             }
             Ok(()) | Err(StoreError::Duplicate) => true,
-        }
+        };
+        #[cfg(test)]
+        self.assert_consistent();
+        valid
     }
 
     /// Stops fetching cells from a disconnected `peer`, and drops the transactions the remaining
     /// peers can't finish, so reconnecting under a new key doesn't leave its slots taken.
     pub(crate) fn drop_peer(&mut self, peer: &PeerId) {
-        self.pending.retain(|_, pending| {
+        let mut dropped = Vec::new();
+        for (&hash, pending) in &mut self.pending {
             pending.providers.retain(|(id, _)| id != peer);
             let mut keep = pending.can_finish();
             // A fetch the peer added moves to a provider with room, so a persistent co-provider
@@ -176,14 +182,19 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 }
             }
             if !keep {
-                self.bytes -= pending.tx.bytes();
-                decrement(&mut self.added_by_peer, pending.added_by);
+                dropped.push(hash);
             }
-            keep
-        });
+        }
+        for hash in &dropped {
+            self.remove(hash);
+        }
+        #[cfg(test)]
+        self.assert_consistent();
     }
 
     /// Stops fetching the cells of `hash` and drops its body and cells, if any.
+    ///
+    /// Every dropped fetch goes through here, which releases its bytes and its peer's slot.
     pub(crate) fn remove(&mut self, hash: &B256) {
         if let Some(pending) = self.pending.remove(hash) {
             self.bytes -= pending.tx.bytes();
@@ -231,6 +242,8 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         if queued {
             cx.waker().wake_by_ref();
         }
+        #[cfg(test)]
+        self.assert_consistent();
         if verified.is_empty() {
             Poll::Pending
         } else {
@@ -261,16 +274,16 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
 
     // Removes the transactions pending for longer than `PENDING_TTL` and returns how many.
     fn expire(&mut self, now: Instant) -> usize {
-        let len = self.pending.len();
-        self.pending.retain(|_, pending| {
-            let keep = now.duration_since(pending.created) < PENDING_TTL;
-            if !keep {
-                self.bytes -= pending.tx.bytes();
-                decrement(&mut self.added_by_peer, pending.added_by);
-            }
-            keep
-        });
-        len - self.pending.len()
+        let expired = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| now.duration_since(pending.created) >= PENDING_TTL)
+            .map(|(hash, _)| *hash)
+            .collect::<Vec<_>>();
+        for hash in &expired {
+            self.remove(hash);
+        }
+        expired.len()
     }
 
     // Stores the cells of a reply, keeping `peer` as a provider of the columns it didn't send.
@@ -493,7 +506,7 @@ struct BlobFetcherMetrics {
 mod tests {
     use super::*;
     use crate::transactions::blob::tests::fixture;
-    use alloy_eips::eip7594::CELLS_PER_EXT_BLOB;
+    use alloy_eips::eip7594::{CELLS_PER_EXT_BLOB, MAX_BLOBS_PER_TX_FUSAKA};
     use futures::task::noop_waker_ref;
     use reth_eth_wire::{EthNetworkPrimitives, EthVersion};
     use reth_network_api::{PeerKind, PeerRequestSender};
@@ -525,6 +538,48 @@ mod tests {
             panic!("expected a GetCells request")
         };
         (request, response)
+    }
+
+    impl<T: PoolTransaction + 'static> BlobFetcher<T> {
+        // Checks the counters against the pending fetches they're derived from.
+        pub(super) fn assert_consistent(&self) {
+            let bytes = self.pending.values().map(|pending| pending.tx.bytes()).sum::<usize>();
+            assert_eq!(self.bytes, bytes);
+            let mut added_by_peer = HashMap::<PeerId, usize>::default();
+            for pending in self.pending.values() {
+                *added_by_peer.entry(pending.added_by).or_default() += 1;
+            }
+            assert_eq!(self.added_by_peer, added_by_peer);
+            assert_eq!(self.requests_by_peer.values().sum::<usize>(), self.requests.len());
+            assert!(self.requests_by_peer.values().all(|&count| count > 0));
+        }
+    }
+
+    // Fills the buffer with fetches holding cells but no body until less than `room` bytes are
+    // left, and returns their hashes.
+    fn fill(fetcher: &mut BlobFetcher<EthPooledTransaction>, room: usize) -> Vec<B256> {
+        let filler = PeerId::random();
+        let mut hashes = Vec::new();
+        while MAX_BUFFERED_BYTES - fetcher.bytes >= room {
+            let cells = (MAX_BUFFERED_BYTES - fetcher.bytes - room) / size_of::<Cell>() + 1;
+            // Every column of the most blobs, then one blob at fewer columns.
+            let max = CELLS_PER_EXT_BLOB * MAX_BLOBS_PER_TX_FUSAKA as usize;
+            let (mask, cells) = if cells >= max {
+                (ALL_COLUMNS, max)
+            } else {
+                let columns = cells.min(CELLS_PER_EXT_BLOB);
+                (BlobCellMask::from_bits(u128::MAX >> (CELLS_PER_EXT_BLOB - columns)), columns)
+            };
+            let hash = B256::random();
+            fetcher.announce(hash, filler, ALL_COLUMNS);
+            let pending = fetcher.pending.get_mut(&hash).unwrap();
+            update(&mut fetcher.bytes, &mut pending.tx, |tx, room| {
+                tx.cells(mask, vec![Cell::ZERO; cells], room)
+            })
+            .unwrap();
+            hashes.push(hash);
+        }
+        hashes
     }
 
     // Returns a reply with the cells of `hash` at the columns in `mask`.
@@ -814,14 +869,15 @@ mod tests {
         let (request, response) = next_request(&mut rx);
 
         // The buffer fills while the request is in flight, so the reply doesn't fit.
-        let body = fetcher.bytes;
-        fetcher.bytes = MAX_BUFFERED_BYTES;
+        let fillers = fill(&mut fetcher, DATA_COLUMNS.count() * size_of::<Cell>());
         response.send(Ok(reply(hash, &cells, request.cell_mask(0).unwrap()))).unwrap();
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         assert!(rx.try_recv().is_err());
 
         // Once there is room again, the same peer is asked.
-        fetcher.bytes = body;
+        for hash in &fillers {
+            fetcher.remove(hash);
+        }
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut rx);
         response.send(Ok(reply(hash, &cells, request.cell_mask(0).unwrap()))).unwrap();
@@ -853,10 +909,10 @@ mod tests {
         let id = PeerId::random();
         let mut fetcher = BlobFetcher::new();
         fetcher.announce(*tx.hash(), id, ALL_COLUMNS);
-        fetcher.bytes = MAX_BUFFERED_BYTES;
-        assert!(fetcher.body(id, tx));
-        assert!(fetcher.pending.is_empty());
-        assert!(fetcher.added_by_peer.is_empty());
+        fill(&mut fetcher, size_of::<Cell>());
+        assert!(fetcher.body(id, tx.clone()));
+        assert!(!fetcher.pending.contains_key(tx.hash()));
+        assert!(!fetcher.added_by_peer.contains_key(&id));
     }
 
     #[test]
