@@ -11,7 +11,7 @@ use reth_provider::{
     DBProvider, DatabaseProviderFactory, PruneCheckpointReader, PruneCheckpointWriter,
     StageCheckpointReader,
 };
-use reth_prune_types::{PruneProgress, PrunedSegmentInfo, PrunerOutput};
+use reth_prune_types::{PruneProgress, PrunedSegmentInfo, PrunerOutput, SegmentOutputCheckpoint};
 use reth_stages_types::StageId;
 use reth_tokio_util::{EventSender, EventStream};
 use std::time::Duration;
@@ -244,17 +244,16 @@ where
                     provider,
                     PruneInput { previous_checkpoint, to_block, limiter: limiter.clone() },
                 )?;
-                if let Some(checkpoint) = segment_output.checkpoint {
+                // A segment can return its previous coordinates without deleting anything.
+                // Preserve the recorded mode as well, which can prove a safe unwind boundary.
+                if let Some(checkpoint) = segment_output.checkpoint &&
+                    (segment_output.pruned > 0 ||
+                        previous_checkpoint.is_none_or(|previous| {
+                            checkpoint != SegmentOutputCheckpoint::from_prune_checkpoint(previous)
+                        }))
+                {
                     segment
                         .save_checkpoint(provider, checkpoint.as_prune_checkpoint(prune_mode))?;
-                } else if prune_mode.is_distance() &&
-                    let Some(mut checkpoint) = previous_checkpoint &&
-                    checkpoint.prune_mode != prune_mode
-                {
-                    // Refresh only this segment's policy. Saving receipt progress also writes the
-                    // log checkpoint, which must be preserved when no progress was reported.
-                    checkpoint.prune_mode = prune_mode;
-                    provider.save_prune_checkpoint(segment.segment(), checkpoint)?;
                 }
                 self.metrics
                     .get_prune_segment_metrics(segment.segment())
@@ -392,37 +391,49 @@ fn is_stage_finished<Provider: StageCheckpointReader>(
 mod tests {
     use super::*;
     use crate::segments::AccountHistory;
-    use reth_provider::test_utils::create_test_provider_factory;
+    use reth_provider::{
+        test_utils::create_test_provider_factory, StorageSettings, StorageSettingsCache,
+    };
     use reth_prune_types::{
-        PruneCheckpoint, PruneMode, PruneSegment, MINIMUM_UNWIND_SAFE_DISTANCE,
-        REORG_RETENTION_WINDOW,
+        PruneCheckpoint, PruneInterruptReason, PruneMode, PruneModes, PruneSegment,
+        MINIMUM_UNWIND_SAFE_DISTANCE, REORG_RETENTION_WINDOW,
     };
 
     #[test]
-    fn retention_upgrade_refreshes_checkpoint_without_pruning() {
+    fn retention_upgrade_preserves_completed_cutoff_without_pruning() {
         let factory = create_test_provider_factory();
+        factory.set_storage_settings_cache(StorageSettings::v1());
         let provider = factory.database_provider_rw().unwrap();
-        let checkpoint = PruneCheckpoint {
-            block_number: Some(500),
-            tx_number: None,
-            prune_mode: PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE),
-        };
+        let cutoff = 500;
+        let checkpoint = PruneCheckpoint::pruned_through(cutoff);
         provider.save_prune_checkpoint(PruneSegment::AccountHistory, checkpoint).unwrap();
         provider.commit().unwrap();
         let distance = REORG_RETENTION_WINDOW + 1;
-        let mut pruner = Pruner::new_with_factory(
-            factory.clone(),
-            vec![Box::new(AccountHistory::new(PruneMode::Distance(distance)))],
-            1,
-            100,
-            None,
-            tokio::sync::watch::channel(FinishedExExHeight::NoExExs).1,
-        );
-        pruner.run(distance + 100).unwrap();
-        assert_eq!(
-            factory.provider().unwrap().get_prune_checkpoint(PruneSegment::AccountHistory).unwrap(),
-            Some(PruneCheckpoint { prune_mode: PruneMode::Distance(distance), ..checkpoint })
-        );
+        let prune_modes = PruneModes {
+            account_history: Some(PruneMode::Distance(distance)),
+            ..Default::default()
+        };
+        for (target, limit, progress) in [
+            (100, 100, PruneProgress::Finished),
+            (
+                cutoff + 1,
+                1,
+                PruneProgress::HasMoreData(PruneInterruptReason::DeletedEntriesLimitReached),
+            ),
+        ] {
+            let mut pruner = Pruner::new_with_factory(
+                factory.clone(),
+                vec![Box::new(AccountHistory::new(PruneMode::Distance(distance)))],
+                1,
+                limit,
+                None,
+                tokio::sync::watch::channel(FinishedExExHeight::NoExExs).1,
+            );
+            assert_eq!(pruner.run(distance + target).unwrap().progress, progress);
+            let stored = factory.provider().unwrap().get_prune_checkpoints().unwrap();
+            assert_eq!(stored, [(PruneSegment::AccountHistory, checkpoint)]);
+            prune_modes.ensure_unwind_target_unpruned(distance + 100, cutoff, &stored).unwrap();
+        }
     }
 
     #[test]

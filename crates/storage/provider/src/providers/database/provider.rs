@@ -4077,7 +4077,7 @@ impl<TX: DbTx + 'static, N: NodeTypes> PruneCheckpointReader for DatabaseProvide
         &self,
     ) -> ProviderResult<Vec<(PruneSegment, PruneCheckpoint)>> {
         let mut checkpoints = self.get_prune_checkpoints()?;
-        // State history keeps its on-disk availability boundary when the configured window changes.
+        // Report the active window independently of the persisted availability boundary.
         for (segment, mode) in [
             (PruneSegment::AccountHistory, self.prune_modes.account_history),
             (PruneSegment::StorageHistory, self.prune_modes.storage_history),
@@ -4090,6 +4090,19 @@ impl<TX: DbTx + 'static, N: NodeTypes> PruneCheckpointReader for DatabaseProvide
                     segment,
                     PruneCheckpoint { block_number: None, tx_number: None, prune_mode },
                 ));
+            }
+        }
+        // Receipt pruning mirrors its distance policy into the log checkpoint when it saves
+        // progress. Without a separate log filter, both report the active receipt distance.
+        if let Some(prune_mode @ PruneMode::Distance(_)) = self.prune_modes.receipts {
+            let mirrors_receipts = self.prune_modes.receipts_log_filter.is_empty();
+            for (segment, checkpoint) in &mut checkpoints {
+                if checkpoint.prune_mode.is_distance() &&
+                    (*segment == PruneSegment::Receipts ||
+                        (*segment == PruneSegment::ContractLogs && mirrors_receipts))
+                {
+                    checkpoint.prune_mode = prune_mode;
+                }
             }
         }
         if let Some((_, bodies)) =

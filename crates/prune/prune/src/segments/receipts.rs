@@ -352,7 +352,7 @@ mod tests {
         let provider = db.factory.provider().unwrap();
         assert_eq!(
             provider.get_prune_checkpoint(PruneSegment::Receipts).unwrap(),
-            Some(PruneCheckpoint { prune_mode, ..receipts_checkpoint.unwrap() })
+            receipts_checkpoint
         );
         assert_eq!(
             provider.get_prune_checkpoint(PruneSegment::ContractLogs).unwrap(),
