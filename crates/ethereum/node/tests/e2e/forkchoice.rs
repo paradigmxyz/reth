@@ -32,16 +32,19 @@ async fn can_update_forkchoice_without_finalized_block() -> eyre::Result<()> {
     let canonical = node.inner.provider.canonical_in_memory_state();
     assert!(canonical.get_finalized_num_hash().is_none());
 
-    let mut parent = node.block_hash(0);
+    let mut safe = None;
     for number in 1..=4 {
         let payload = producer.advance_block().await?;
-        let hash = node.submit_payload(payload.clone()).await?;
+        let timestamp = payload.block().header().timestamp;
+        let hash = node.submit_payload(payload).await?;
 
-        // Exercise both request shapes when advancing and when revisiting the current head.
-        let with_attributes =
-            Some(eth_payload_attributes(&chain_spec, payload.block().header().timestamp + 1));
-        let cases = if number % 2 == 0 { [with_attributes, None] } else { [None, with_attributes] };
-        for attrs in cases {
+        // Advancing the head with a zero safe hash keeps the safe marker, revisiting the current
+        // head moves it to the head. Alternate the payload attributes to cover both request
+        // shapes on both paths.
+        let with_attributes = Some(eth_payload_attributes(&chain_spec, timestamp + 1));
+        let (advance_attrs, revisit_attrs) =
+            if number % 2 == 0 { (with_attributes, None) } else { (None, with_attributes) };
+        for (safe_hash, attrs) in [(B256::ZERO, advance_attrs), (hash, revisit_attrs)] {
             let build_requested = attrs.is_some();
             let response = engine
                 .request::<_, ForkchoiceUpdated>(
@@ -49,13 +52,16 @@ async fn can_update_forkchoice_without_finalized_block() -> eyre::Result<()> {
                     (
                         ForkchoiceState {
                             head_block_hash: hash,
-                            safe_block_hash: parent,
+                            safe_block_hash: safe_hash,
                             finalized_block_hash: B256::ZERO,
                         },
                         attrs,
                     ),
                 )
                 .await?;
+            if !safe_hash.is_zero() {
+                safe = Some(safe_hash);
+            }
             assert_eq!(response.payload_status.status, PayloadStatusEnum::Valid);
             assert_eq!(response.payload_status.latest_valid_hash, Some(hash));
             assert_eq!(response.payload_id.is_some(), build_requested);
@@ -63,10 +69,9 @@ async fn can_update_forkchoice_without_finalized_block() -> eyre::Result<()> {
                 rpc.get_block_by_number(BlockNumberOrTag::Latest).await?.unwrap().header.hash,
                 hash
             );
-            assert_eq!(canonical.get_safe_num_hash().unwrap().hash, parent);
+            assert_eq!(canonical.get_safe_num_hash().map(|safe| safe.hash), safe);
             assert!(canonical.get_finalized_num_hash().is_none());
         }
-        parent = hash;
     }
 
     Ok(())
