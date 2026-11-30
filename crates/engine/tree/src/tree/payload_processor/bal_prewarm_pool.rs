@@ -51,8 +51,6 @@ pub struct BalPrewarmPool {
     workers: Vec<Sender<PrewarmMsg>>,
     /// Round-robin cursor for distributing warm requests across workers.
     next: AtomicUsize,
-    /// Number of workers, starting from the first, that take part in the current block.
-    active: AtomicUsize,
     handles: Vec<JoinHandle<()>>,
 }
 
@@ -74,12 +72,7 @@ impl BalPrewarmPool {
             );
         }
         trace!(target: "engine::tree::bal_prewarm_pool", num_threads, "BalPrewarmPool spawned");
-        Arc::new(Self {
-            workers,
-            next: AtomicUsize::new(0),
-            active: AtomicUsize::new(num_threads),
-            handles,
-        })
+        Arc::new(Self { workers, next: AtomicUsize::new(0), handles })
     }
 
     /// Begins a block: hands every worker the provider builder and shared cache so each opens its
@@ -107,8 +100,9 @@ impl BalPrewarmPool {
         stop: Arc<AtomicBool>,
         workers: usize,
     ) -> PrewarmBlock<'_> {
+        let workers = workers.clamp(1, self.workers.len());
         self.begin_block_inner(build, caches, txpool_snapshot, Some(stop), workers);
-        PrewarmBlock { pool: self }
+        PrewarmBlock { pool: self, workers, next: AtomicUsize::new(0) }
     }
 
     fn begin_block_inner(
@@ -119,10 +113,7 @@ impl BalPrewarmPool {
         stop: Option<Arc<AtomicBool>>,
         workers: usize,
     ) {
-        let active = workers.clamp(1, self.workers.len());
-        self.active.store(active, Ordering::Relaxed);
-        self.next.store(0, Ordering::Relaxed);
-        for worker in &self.workers[..active] {
+        for worker in &self.workers[..workers] {
             let _ = worker.send(PrewarmMsg::BeginBlock {
                 build: build.clone(),
                 caches: caches.clone(),
@@ -138,16 +129,27 @@ impl BalPrewarmPool {
     /// so a single account with a large read-set does not serialize onto one worker;
     /// [`end_block`](Self::end_block) waits for the slowest queue.
     pub fn warm_account(&self, addr: Address, slots: impl IntoIterator<Item = StorageKey>) {
+        self.warm_account_on(self.workers.len(), &self.next, addr, slots);
+    }
+
+    /// Dispatches an account and its slots round-robin across the first `workers` workers.
+    fn warm_account_on(
+        &self,
+        workers: usize,
+        next: &AtomicUsize,
+        addr: Address,
+        slots: impl IntoIterator<Item = StorageKey>,
+    ) {
         let mut slots = slots.into_iter();
         let mut batch: Box<[StorageKey]> = slots.by_ref().take(WARM_BATCH_SIZE).collect();
-        self.send_warm(PrewarmTarget::Account(addr, batch));
+        self.send_warm(workers, next, PrewarmTarget::Account(addr, batch));
 
         loop {
             batch = slots.by_ref().take(WARM_BATCH_SIZE).collect();
             if batch.is_empty() {
                 break
             }
-            self.send_warm(PrewarmTarget::Storage(addr, batch));
+            self.send_warm(workers, next, PrewarmTarget::Storage(addr, batch));
         }
     }
 
@@ -157,10 +159,15 @@ impl BalPrewarmPool {
     /// Blocks until all workers processed the end block message. Completion uses native Tokio in
     /// all builds, so this wait does not yield to the fuzz scheduler.
     pub fn end_block(&self) {
+        self.end_block_on(self.workers.len());
+    }
+
+    /// Ends the block on the first `workers` workers.
+    fn end_block_on(&self, workers: usize) {
         let (tx, rx) = oneshot::channel();
         let tx = Arc::new(SendOnDrop { sender: Some(tx) });
 
-        for worker in &self.workers[..self.active.load(Ordering::Relaxed)] {
+        for worker in &self.workers[..workers] {
             let _ = worker.send(PrewarmMsg::EndBlock(tx.clone()));
         }
 
@@ -168,8 +175,8 @@ impl BalPrewarmPool {
         rx.blocking_recv().expect("BAL prewarm pool dropped without signaling completion");
     }
 
-    fn send_warm(&self, target: PrewarmTarget) {
-        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.active.load(Ordering::Relaxed);
+    fn send_warm(&self, workers: usize, next: &AtomicUsize, target: PrewarmTarget) {
+        let i = next.fetch_add(1, Ordering::Relaxed) % workers;
         let _ = self.workers[i].send(PrewarmMsg::Warm(target));
     }
 }
@@ -300,17 +307,29 @@ impl PendingProvider {
     }
 }
 
-/// A block begun with [`BalPrewarmPool::begin_cancellable_block`]. Dropping it ends the block with
-/// [`BalPrewarmPool::end_block`].
+/// A block begun with [`BalPrewarmPool::begin_cancellable_block`] on the pool's first `workers`
+/// workers. Dropping it ends the block on those workers.
+///
+/// The block keeps its own worker count and cursor, so blocks that overlap on the pool never send
+/// targets to, or skip ending, each other's workers.
 #[derive(Debug)]
 #[must_use = "dropping the block ends it"]
 pub struct PrewarmBlock<'a> {
     pool: &'a BalPrewarmPool,
+    workers: usize,
+    next: AtomicUsize,
+}
+
+impl PrewarmBlock<'_> {
+    /// Fire-and-forget: warm an account and its storage slots on this block's workers.
+    pub fn warm_account(&self, addr: Address, slots: impl IntoIterator<Item = StorageKey>) {
+        self.pool.warm_account_on(self.workers, &self.next, addr, slots);
+    }
 }
 
 impl Drop for PrewarmBlock<'_> {
     fn drop(&mut self) {
-        self.pool.end_block();
+        self.pool.end_block_on(self.workers);
     }
 }
 
@@ -384,7 +403,7 @@ mod tests {
         // More targets than active workers: only the active workers open a provider.
         let block = pool.begin_cancellable_block(build, ExecutionCache::new(1_000), None, stop, 3);
         for i in 0..10u8 {
-            pool.warm_account(Address::repeat_byte(i), []);
+            block.warm_account(Address::repeat_byte(i), []);
         }
         drop(block);
         assert_eq!(opened.load(Ordering::SeqCst), 3);
