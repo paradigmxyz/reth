@@ -4,13 +4,15 @@ use crate::{
     helpers::{
         Call, EthApiSpec, EthBlocks, EthCall, EthFees, EthState, EthTransactions, FullEthApi,
     },
-    CallManyRequest, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction, SimulateV1Request,
+    AsEthApiError, CallManyRequest, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
+    SimulateV1Request,
 };
 use alloy_dyn_abi::TypedData;
 use alloy_eips::{eip2930::AccessListResult, eip7928::BlockAccessList, BlockId, BlockNumberOrTag};
 use alloy_json_rpc::RpcObject;
 use alloy_primitives::{Address, Bytes, B256, B64, U256, U64};
 use alloy_rpc_types_eth::{
+    error::EthRpcErrorCode,
     simulate::SimulatedBlock,
     state::{EvmOverrides, StateOverride},
     BlockOverrides, Bundle, EIP1186AccountProofResponse, EthCallResponse, FeeHistory, Index,
@@ -18,9 +20,12 @@ use alloy_rpc_types_eth::{
 };
 use alloy_serde::JsonStorageKey;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
+use jsonrpsee_types::ErrorObjectOwned;
 use reth_primitives_traits::TxTy;
 use reth_rpc_convert::RpcTxReq;
-use reth_rpc_eth_types::{EthCapabilities, FillTransaction};
+use reth_rpc_eth_types::{
+    EthApiError, EthCapabilities, FillTransaction, RpcInvalidTransactionError,
+};
 use reth_rpc_server_types::{result::internal_rpc_err, ToRpcResult};
 use std::collections::HashMap;
 use tracing::trace;
@@ -777,13 +782,14 @@ where
         block_overrides: Option<Box<BlockOverrides>>,
     ) -> RpcResult<Bytes> {
         trace!(target: "rpc::eth", ?request, ?block_number, ?state_overrides, ?block_overrides, "Serving eth_call");
-        Ok(EthCall::call(
+        EthCall::call(
             self,
             request,
             block_number,
             EvmOverrides::new(state_overrides, block_overrides),
         )
-        .await?)
+        .await
+        .map_err(call_rpc_error)
     }
 
     /// Handler for: `eth_fillTransaction`
@@ -816,7 +822,9 @@ where
         state_override: Option<StateOverride>,
     ) -> RpcResult<AccessListResult> {
         trace!(target: "rpc::eth", ?request, ?block_number, ?state_override, "Serving eth_createAccessList");
-        Ok(EthCall::create_access_list_at(self, request, block_number, state_override).await?)
+        EthCall::create_access_list_at(self, request, block_number, state_override)
+            .await
+            .map_err(call_rpc_error)
     }
 
     /// Handler for: `eth_estimateGas`
@@ -829,13 +837,14 @@ where
     ) -> RpcResult<U256> {
         trace!(target: "rpc::eth", ?request, ?block_number, "Serving eth_estimateGas");
         let _permit = self.acquire_owned_blocking_io().await;
-        Ok(EthCall::estimate_gas_at(
+        EthCall::estimate_gas_at(
             self,
             request,
             block_number.unwrap_or_default(),
             EvmOverrides::new(state_override, block_overrides),
         )
-        .await?)
+        .await
+        .map_err(call_rpc_error)
     }
 
     /// Handler for: `eth_gasPrice`
@@ -1024,5 +1033,22 @@ where
         trace!(target: "rpc::eth", ?block, "Serving eth_getBlockAccessListRaw");
 
         Ok(self.get_raw_block_access_list(block).await?)
+    }
+}
+
+/// Maps call validation failures without changing transaction submission errors.
+fn call_rpc_error(error: impl AsEthApiError + Into<ErrorObjectOwned>) -> ErrorObjectOwned {
+    let invalid_input = matches!(
+        error.as_err(),
+        Some(EthApiError::InvalidTransaction(
+            RpcInvalidTransactionError::BlobTransactionMissingBlobHashes |
+                RpcInvalidTransactionError::TxTypeNotSupported
+        ))
+    );
+    let error = error.into();
+    if invalid_input {
+        ErrorObjectOwned::owned(EthRpcErrorCode::InvalidInput.code(), error.message(), error.data())
+    } else {
+        error
     }
 }
