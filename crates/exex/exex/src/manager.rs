@@ -1,5 +1,6 @@
 use crate::{
-    wal::Wal, ExExEvent, ExExNotification, ExExNotifications, FinishedExExHeight, WalHandle,
+    event::RevertReceiptKind, wal::Wal, ExExEvent, ExExNotification, ExExNotifications,
+    FinishedExExHeight, RevertReceipt, WalHandle,
 };
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
@@ -90,8 +91,9 @@ pub struct ExExHandle<N: NodePrimitives = EthPrimitives> {
     ///
     /// If this is `None`, the `ExEx` has not emitted a `FinishedHeight` event.
     finished_height: Option<BlockNumHash>,
-    /// The number of sent notifications that revert blocks and that the `ExEx`'s notification
-    /// stream has not acknowledged with [`ExExEvent::RevertReceived`] yet.
+    /// The number of sent notifications that revert blocks, plus unfinished checks of the `ExEx`
+    /// head, that the `ExEx`'s notification stream has not acknowledged with
+    /// [`ExExEvent::RevertReceived`] yet.
     ///
     /// While it's not zero, [`ExExEvent::FinishedHeight`] events are stale: the `ExEx` sent them
     /// before receiving a revert, so they may name a reverted block.
@@ -518,6 +520,9 @@ where
                             "Ignoring finished height sent before the ExEx received a revert"
                         );
                     }
+                    ExExEvent::RevertReceived(RevertReceipt(
+                        RevertReceiptKind::HeadCheckStarted,
+                    )) => exex.unacknowledged_reverts += 1,
                     ExExEvent::RevertReceived(_) => {
                         // Only the stream of this ExEx sends receipts, once per revert it
                         // receives from the manager.
@@ -774,7 +779,10 @@ enum QueuedNotification<N: NodePrimitives> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wal::{WalError, WalResult};
+    use crate::{
+        wal::{WalError, WalResult},
+        ExExHead, ExExNotificationsStream,
+    };
     use alloy_primitives::B256;
     use futures::{FutureExt, StreamExt, TryStreamExt};
     use rand::Rng;
@@ -1532,6 +1540,79 @@ mod tests {
         }
 
         assert_eq!(exex.await?, sent);
+        Ok(())
+    }
+
+    /// After a restart from a checkpoint on a dropped fork, a `FinishedHeight` the ExEx reports
+    /// before taking the revert rebuilt from the WAL must not skip the canonical commit.
+    #[reth_concurrency::test]
+    async fn restart_stale_finished_height_does_not_skip_canonical_commit() -> eyre::Result<()> {
+        let mut rng = generators::rng();
+        let provider_factory = create_test_provider_factory();
+        let genesis_hash = init_genesis(&provider_factory)?;
+        let genesis = BlockNumHash::new(0, genesis_hash);
+        let provider = BlockchainProvider::new(provider_factory)?;
+        let temp_dir = tempfile::tempdir()?;
+        let wal = Wal::new(temp_dir.path())?;
+
+        // The ExEx processed A1..A2 before the node dropped that fork.
+        let fork = random_block_range(
+            &mut rng,
+            1..=2,
+            BlockRangeParams { parent: Some(genesis_hash), tx_count: 0..1, ..Default::default() },
+        );
+        let fork = Arc::new(Chain::<EthPrimitives>::new(
+            fork.into_iter()
+                .map(|block| block.try_recover().map_err(Into::into))
+                .collect::<eyre::Result<Vec<_>>>()?,
+            Default::default(),
+            Default::default(),
+        ));
+        let checkpoint = fork.tip().num_hash();
+        let fork_commit = ExExNotification::ChainCommitted { new: fork };
+        wal.commit(&fork_commit)?;
+
+        let (exex_handle, events_tx, mut notifications) = ExExHandle::new(
+            "test_exex".to_string(),
+            genesis,
+            provider.clone(),
+            EthEvmConfig::mainnet(),
+            wal.handle(),
+        );
+        notifications.set_with_head(ExExHead { block: checkpoint });
+        let exex_manager =
+            ExExManager::new(provider, vec![exex_handle], 10, wal, empty_finalized_header_stream());
+        let manager_handle = exex_manager.handle();
+
+        // The canonical chain B1..B2 reaches the tip of the dropped checkpoint.
+        let canonical = random_block_range(
+            &mut rng,
+            1..=2,
+            BlockRangeParams { parent: Some(genesis_hash), tx_count: 0..1, ..Default::default() },
+        );
+        let canonical_commit = ExExNotification::ChainCommitted {
+            new: Arc::new(Chain::new(
+                canonical
+                    .into_iter()
+                    .map(|block| block.try_recover().map_err(Into::into))
+                    .collect::<eyre::Result<Vec<_>>>()?,
+                Default::default(),
+                Default::default(),
+            )),
+        };
+
+        let _manager = Runtime::spawn(exex_manager);
+        // The restored ExEx reports its checkpoint before reading notifications.
+        events_tx.send(ExExEvent::FinishedHeight(checkpoint))?;
+        manager_handle.send(ExExNotificationSource::Pipeline, canonical_commit.clone())?;
+
+        let received = tokio::time::timeout(Duration::from_secs(10), async {
+            let revert = notifications.try_next().await?;
+            let commit = notifications.try_next().await?;
+            eyre::Ok([revert, commit])
+        })
+        .await??;
+        assert_eq!(received, [Some(fork_commit.into_inverted()), Some(canonical_commit)]);
         Ok(())
     }
 
