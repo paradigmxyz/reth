@@ -96,13 +96,14 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
 
     /// Records that `peer` announced the blob transaction `hash` with the cells in `mask`.
     pub(crate) fn announce(&mut self, hash: B256, peer: PeerId, mask: BlobCellMask) {
-        if mask.count() == 0 ||
-            (!self.pending.contains_key(&hash) &&
-                (self.pending.len() >= MAX_PENDING_TRANSACTIONS ||
-                    self.pending.values().filter(|p| p.added_by == peer).count() >=
-                        MAX_PENDING_PER_PEER))
-        {
+        if mask.count() == 0 {
             return
+        }
+        if !self.pending.contains_key(&hash) {
+            let added = self.pending.values().filter(|pending| pending.added_by == peer).count();
+            if self.pending.len() >= MAX_PENDING_TRANSACTIONS || added >= MAX_PENDING_PER_PEER {
+                return
+            }
         }
         let pending =
             self.pending.entry(hash).or_insert_with(|| Pending::new(peer, Instant::now()));
@@ -181,7 +182,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     // Buffers the cells of a reply, keeping `peer` as a provider of the columns it didn't send.
     fn on_response(&mut self, hash: B256, peer: PeerId, response: Option<Cells>) {
         let Some(pending) = self.pending.get_mut(&hash) else { return };
-        pending.inflight = false;
+        if pending.state == State::Requested {
+            pending.state = State::Idle;
+        }
         let provider = pending
             .providers
             .iter()
@@ -197,7 +200,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         match response.cells.into_iter().next() {
             Some(cells) if mask.count() > 0 => {
                 if self.buffer.cells(hash, mask, cells, Instant::now()) {
-                    pending.received |= mask.bits();
                     // A short reply still made progress, so keep the peer for the columns it
                     // left out, behind the peers that haven't been asked yet.
                     pending.providers.extend(provider);
@@ -215,13 +217,13 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             if self.verifications.len() >= MAX_CONCURRENT_VERIFICATIONS {
                 break
             }
-            if pending.verifying {
+            if pending.state == State::Verifying {
                 continue
             }
             if let Some(target) = pending.target &&
                 let Some(job) = self.buffer.take_ready(hash, target)
             {
-                pending.verifying = true;
+                pending.state = State::Verifying;
                 queued = true;
                 self.verifications.push(Box::pin(verify(hash, job)));
             }
@@ -239,14 +241,15 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             if self.requests.len() >= MAX_INFLIGHT_REQUESTS {
                 break
             }
-            if pending.inflight || pending.verifying {
+            if pending.state != State::Idle {
                 continue
             }
+            let received = self.buffer.columns(&hash);
             if pending.target.is_none() {
-                pending.target = pending.recoverable_target();
+                pending.target = pending.recoverable_target(received);
             }
             let Some(target) = pending.target else { continue };
-            let missing = target.bits() & !pending.received;
+            let missing = target.bits() & !received;
             if missing == 0 {
                 continue
             }
@@ -267,7 +270,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 if metadata.request_tx.try_send(request).is_err() {
                     continue
                 }
-                pending.inflight = true;
+                pending.state = State::Requested;
                 queued = true;
                 self.requests.push(Box::pin(async move {
                     let response = tokio::time::timeout(REQUEST_TIMEOUT, rx)
@@ -303,44 +306,41 @@ struct Pending {
     providers: Vec<(PeerId, BlobCellMask)>,
     // Columns to fetch, chosen once the providers announce enough of them.
     target: Option<BlobCellMask>,
-    // Columns received.
-    received: u128,
-    // Whether a request is in flight.
-    inflight: bool,
-    // Whether its cells are being checked.
-    verifying: bool,
+    // Whether a request is in flight or its cells are being checked.
+    state: State,
 }
 
 impl Pending {
     const fn new(added_by: PeerId, created: Instant) -> Self {
-        Self {
-            created,
-            added_by,
-            providers: Vec::new(),
-            target: None,
-            received: 0,
-            inflight: false,
-            verifying: false,
-        }
+        Self { created, added_by, providers: Vec::new(), target: None, state: State::Idle }
     }
 
-    // Returns the received columns plus announced ones, up to the half needed to rebuild every
+    // Returns the `received` columns plus announced ones, up to the half needed to rebuild every
     // blob, or `None` if the providers don't announce enough of them yet.
-    fn recoverable_target(&self) -> Option<BlobCellMask> {
+    fn recoverable_target(&self, received: u128) -> Option<BlobCellMask> {
         let needed = CELLS_PER_EXT_BLOB / 2;
-        let announced = self
-            .providers
-            .iter()
-            .fold(self.received, |mask, (_, announced)| mask | announced.bits());
-        let mut target = self.received;
-        for index in BlobCellMask::from_bits(announced & !self.received)
+        let announced =
+            self.providers.iter().fold(received, |mask, (_, announced)| mask | announced.bits());
+        let mut target = received;
+        for index in BlobCellMask::from_bits(announced & !received)
             .selected_indices()
-            .take(needed.saturating_sub(self.received.count_ones() as usize))
+            .take(needed.saturating_sub(received.count_ones() as usize))
         {
             target |= 1 << index;
         }
         (target.count_ones() as usize == needed).then_some(BlobCellMask::from_bits(target))
     }
+}
+
+// What a pending transaction is waiting on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    // Nothing: its cells can be requested.
+    Idle,
+    // A `GetCells` reply.
+    Requested,
+    // The check of its cells.
+    Verifying,
 }
 
 /// Metrics of the eth/72 cell fetcher.
@@ -465,7 +465,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn short_reply_requests_the_rest() {
+    async fn short_and_dropped_replies_request_the_rest() {
         let (tx, cells) = fixture();
         let hash = *tx.hash();
         let id = PeerId::random();
@@ -473,7 +473,7 @@ mod tests {
         let peers = HashMap::from_iter([(id, metadata)]);
         let mut fetcher = BlobFetcher::new();
         fetcher.announce(hash, id, BlobCellMask::from_bits(u128::MAX));
-        assert!(fetcher.body(id, tx));
+        assert!(fetcher.body(id, tx.clone()));
         let mut cx = Context::from_waker(noop_waker_ref());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (_, response) = next_request(&mut rx);
@@ -489,10 +489,23 @@ mod tests {
         let (request, response) = next_request(&mut rx);
         let rest = request.cell_mask(0).unwrap();
         assert_eq!(rest, BlobCellMask::from_bits(u128::from(u64::MAX) & !1));
+        // Cells the buffer drops, as on expiry, are requested again.
+        fetcher.buffer.remove(&hash);
+        assert!(fetcher.body(id, tx));
         response
             .send(Ok(Cells {
                 hashes: vec![hash],
                 cells: vec![cells.get_cells(rest).unwrap()],
+                cell_mask: request.cell_mask,
+            }))
+            .unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut rx);
+        assert_eq!(request.cell_mask(0).unwrap(), sent);
+        response
+            .send(Ok(Cells {
+                hashes: vec![hash],
+                cells: vec![cells.get_cells(sent).unwrap()],
                 cell_mask: request.cell_mask,
             }))
             .unwrap();

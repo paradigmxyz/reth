@@ -1,7 +1,7 @@
 //! Bounded rendezvous between eth/72 transaction bodies and their separately fetched cells.
 
 use alloy_eips::{
-    eip4844::{env_settings::EnvKzgSettings, kzg_to_versioned_hash},
+    eip4844::env_settings::EnvKzgSettings,
     eip7594::{BlobCellMask, Cell, CELLS_PER_EXT_BLOB, MAX_BLOBS_PER_TX_FUSAKA},
 };
 use alloy_primitives::{map::B256Map, B256};
@@ -69,13 +69,8 @@ impl<T: PoolTransaction> BlobBuffer<T> {
         // the proofs are only checked against the cells.
         if !sidecar.blobs.is_empty() ||
             hashes.is_empty() ||
-            sidecar.commitments.len() != hashes.len() ||
             sidecar.cell_proofs.len() != hashes.len() * CELLS_PER_EXT_BLOB ||
-            sidecar
-                .commitments
-                .iter()
-                .zip(hashes)
-                .any(|(commitment, hash)| kzg_to_versioned_hash(commitment.as_slice()) != *hash)
+            !sidecar.versioned_hashes().eq(hashes.iter().copied())
         {
             return false
         }
@@ -142,6 +137,11 @@ impl<T: PoolTransaction> BlobBuffer<T> {
         self.bytes -= entry.bytes;
         let (peer, transaction) = entry.body?;
         Some(BufferedBlob { peer, transaction, deliveries: entry.deliveries })
+    }
+
+    /// Returns the columns buffered for `hash`.
+    pub(super) fn columns(&self, hash: &B256) -> u128 {
+        self.entries.get(hash).map_or(0, |entry| entry.mask)
     }
 
     /// Removes the body and cells buffered for `hash`, if any.
