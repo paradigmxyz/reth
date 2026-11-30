@@ -2,7 +2,7 @@
 
 use alloy_eips::{
     eip4844::{env_settings::EnvKzgSettings, kzg_to_versioned_hash},
-    eip7594::{BlobCellMask, Cell, CELLS_PER_EXT_BLOB},
+    eip7594::{BlobCellMask, Cell, CELLS_PER_EXT_BLOB, MAX_BLOBS_PER_TX_FUSAKA},
 };
 use alloy_primitives::{map::B256Map, B256};
 use reth_network_peers::PeerId;
@@ -95,8 +95,9 @@ impl<T: PoolTransaction> BlobBuffer<T> {
 
     /// Buffers the `cells` of `hash` at the columns in `mask`.
     ///
-    /// Returns `false` if they were dropped: the buffer is full, or they overlap columns already
-    /// buffered, which only a stale reply can do since requests ask for missing columns.
+    /// Returns `false` if they were dropped: the buffer is full, they cover more blobs than a
+    /// transaction can carry, or they overlap columns already buffered, which only a stale reply
+    /// can do since requests ask for missing columns.
     pub(super) fn cells(
         &mut self,
         hash: B256,
@@ -108,6 +109,7 @@ impl<T: PoolTransaction> BlobBuffer<T> {
         if mask.count() == 0 ||
             cells.is_empty() ||
             !cells.len().is_multiple_of(mask.count()) ||
+            cells.len() > mask.count() * MAX_BLOBS_PER_TX_FUSAKA as usize ||
             !self.has_room(&hash, size)
         {
             return false
@@ -322,7 +324,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn expired_removed_and_overlapping_cells_are_dropped() {
+    fn expired_removed_overlapping_and_oversized_cells_are_dropped() {
         let (tx, cells) = fixture();
         let hash = *tx.hash();
         let peer = PeerId::random();
@@ -333,6 +335,8 @@ pub(super) mod tests {
         assert!(buffer.cells(hash, mask, cells.get_cells(mask).unwrap(), now));
         let stats = buffer.stats();
         assert!(!buffer.cells(hash, mask, cells.get_cells(mask).unwrap(), now));
+        let oversized = vec![Cell::ZERO; MAX_BLOBS_PER_TX_FUSAKA as usize + 1];
+        assert!(!buffer.cells(B256::ZERO, mask, oversized, now));
         assert_eq!(buffer.stats(), stats);
         assert_eq!(buffer.expire(now + BUFFER_TTL), 1);
         assert_eq!(buffer.stats(), (0, 0));
