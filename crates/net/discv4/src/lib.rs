@@ -1264,7 +1264,8 @@ impl Discv4Service {
                     // should be sent in addition to pong in order to receive an endpoint proof.
                     needs_bond = true;
                 } else {
-                    is_proven = entry.value().has_endpoint_proof;
+                    is_proven = entry.value().has_endpoint_proof &&
+                        entry.value().matches_udp_endpoint(&record);
                 }
                 entry.value_mut().update_on_ping(&record, ping.enr_sq)
             }
@@ -1274,7 +1275,8 @@ impl Discv4Service {
                     // should be sent in addition to pong in order to receive an endpoint proof.
                     needs_bond = true;
                 } else {
-                    is_proven = entry.value().has_endpoint_proof;
+                    is_proven = entry.value().has_endpoint_proof &&
+                        entry.value().matches_udp_endpoint(&record);
                 }
                 entry.value_mut().update_on_ping(&record, ping.enr_sq)
             }
