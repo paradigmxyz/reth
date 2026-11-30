@@ -329,8 +329,8 @@ where
         let conn = self.conn.read().await;
         let conn = conn.as_ref().ok_or(EthStatsError::NotConnected)?;
 
-        let block_number = if let Some(head) = head {
-            head.tip().header().number()
+        let block_number = if let Some(tip) = head.as_ref().and_then(|head| head.tip_checked()) {
+            tip.header().number()
         } else {
             self.provider
                 .best_block_number()
@@ -913,6 +913,28 @@ mod tests {
         drop(last_ping_guard);
 
         let _ = report_latency.await;
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn empty_committed_segment_uses_provider_fallback() {
+        let (server_url, server_handle) = setup_mock_server().await;
+        let service = EthStatsService::new(
+            &format!("test-node:test-secret@{server_url}"),
+            NoopNetwork::default(),
+            NoopProvider::default(),
+            NoopTransactionPool::default(),
+        )
+        .await
+        .unwrap();
+        let notification =
+            CanonStateNotification::Reorg { old: Default::default(), new: Default::default() };
+        // The noop provider has no block; reporting still resolves through the fallback without a
+        // tip panic.
+        assert!(matches!(
+            service.report_block(Some(notification)).await,
+            Err(EthStatsError::BlockNotFound(0))
+        ));
         server_handle.abort();
     }
 }

@@ -25,7 +25,9 @@ use reth_fs_util::FsPathError;
 use reth_primitives_traits::{
     transaction::signed::SignedTransaction, NodePrimitives, SealedHeader,
 };
-use reth_storage_api::{errors::provider::ProviderError, BlockReaderIdExt, StateProviderFactory};
+use reth_storage_api::{
+    errors::provider::ProviderError, BlockReaderIdExt, StateProviderFactory, TransactionVariant,
+};
 use reth_tasks::Runtime;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -104,7 +106,7 @@ pub fn maintain_transaction_pool_future<N, Client, P, St>(
 where
     N: NodePrimitives,
     Client: StateProviderFactory
-        + BlockReaderIdExt<Header = N::BlockHeader>
+        + BlockReaderIdExt<Block = N::Block, Header = N::BlockHeader>
         + ChainSpecProvider<ChainSpec: EthChainSpec<Header = N::BlockHeader> + EthereumHardforks>
         + Clone
         + 'static,
@@ -130,7 +132,7 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
 ) where
     N: NodePrimitives,
     Client: StateProviderFactory
-        + BlockReaderIdExt<Header = N::BlockHeader>
+        + BlockReaderIdExt<Block = N::Block, Header = N::BlockHeader>
         + ChainSpecProvider<ChainSpec: EthChainSpec<Header = N::BlockHeader> + EthereumHardforks>
         + Clone
         + 'static,
@@ -336,17 +338,30 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
 
         // handle the new block or reorg
         let Some(event) = event else { continue };
-        match event {
+        match &event {
             CanonStateNotification::Reorg { old, new } => {
                 let (old_blocks, old_state) = old.inner();
                 let (new_blocks, new_state) = new.inner();
-                let new_tip = new_blocks.tip();
-                let new_first = new_blocks.first();
-                let old_first = old_blocks.first();
+                let fork_hash = old_blocks.first().parent_hash();
+                let rewind_tip;
+                let (new_tip, new_parent_hash) = if let Some(tip) = event.tip_checked() {
+                    (tip, new_blocks.first().parent_hash())
+                } else {
+                    // Resolve the event's retained head, even if the provider has advanced again.
+                    match client.recovered_block(fork_hash.into(), TransactionVariant::WithHash) {
+                        Ok(Some(block)) => rewind_tip = block,
+                        result => {
+                            debug!(target: "txpool", ?fork_hash, ?result, "failed to load retained reorg tip");
+                            maintained_state = MaintainedPoolState::Drifted;
+                            continue
+                        }
+                    }
+                    (&rewind_tip, fork_hash)
+                };
 
                 // check if the reorg is not canonical with the pool's block
-                if !(old_first.parent_hash() == pool_info.last_seen_block_hash ||
-                    new_first.parent_hash() == pool_info.last_seen_block_hash)
+                if !(fork_hash == pool_info.last_seen_block_hash ||
+                    new_parent_hash == pool_info.last_seen_block_hash)
                 {
                     // the new block points to a higher block than the oldest block in the old chain
                     maintained_state = MaintainedPoolState::Drifted;
@@ -977,5 +992,75 @@ mod tests {
         let mut tracker = FinalizedBlockTracker::new(None);
         assert_eq!(tracker.update(None), None);
         assert_eq!(tracker.last_finalized_block, None);
+    }
+
+    #[tokio::test]
+    async fn pure_rewind_uses_event_parent_and_recovers_when_it_is_missing() {
+        for retained_available in [true, false] {
+            let provider = MockEthProvider::default().with_genesis_block();
+            let block = |number, parent_hash| {
+                RecoveredBlock::<Block>::new_sealed(
+                    SealedBlock::from_sealed_parts(
+                        SealedHeader::seal_slow(Header {
+                            number,
+                            parent_hash,
+                            gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
+                            ..Default::default()
+                        }),
+                        Default::default(),
+                    ),
+                    Default::default(),
+                )
+            };
+            let retained = block(1, B256::ZERO);
+            let removed = block(2, retained.hash());
+            let later = block(3, removed.hash());
+            if retained_available {
+                provider.add_block(retained.hash(), retained.sealed_block().clone().into_block());
+            }
+            // The provider has already advanced past the queued rewind.
+            provider.add_block(later.hash(), later.sealed_block().clone().into_block());
+            let blob_store = InMemoryBlobStore::default();
+            let validator =
+                EthTransactionValidatorBuilder::new(provider.clone(), EthEvmConfig::mainnet())
+                    .build(blob_store.clone());
+            let pool = Pool::new(
+                validator,
+                CoinbaseTipOrdering::default(),
+                blob_store,
+                Default::default(),
+            );
+            let old =
+                Arc::new(Chain::new(vec![removed.clone()], Default::default(), Default::default()));
+            let mut events = vec![
+                CanonStateNotification::Commit { new: old.clone() },
+                CanonStateNotification::Reorg { old, new: Default::default() },
+            ];
+            if !retained_available {
+                // A missing retained block takes the drift path; a subsequent event recovers.
+                events.push(CanonStateNotification::Commit {
+                    new: Arc::new(Chain::new(
+                        vec![later.clone()],
+                        Default::default(),
+                        Default::default(),
+                    )),
+                });
+            }
+            time::timeout(
+                Duration::from_secs(10),
+                maintain_transaction_pool(
+                    provider,
+                    pool.clone(),
+                    futures::stream::iter(events),
+                    Runtime::test(),
+                    Default::default(),
+                ),
+            )
+            .await
+            .unwrap();
+            let expected = if retained_available { retained } else { later };
+            assert_eq!(pool.block_info().last_seen_block_hash, expected.hash());
+            assert_eq!(pool.block_info().last_seen_block_number, expected.number());
+        }
     }
 }

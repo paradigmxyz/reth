@@ -143,6 +143,37 @@ impl<Client, Builder> BasicPayloadJobGenerator<Client, Builder> {
             .filter(|info| info.block == parent)
             .map(|info| info.parent_block_info)
     }
+
+    fn update_pre_cached<N: NodePrimitives>(&mut self, new_state: CanonStateNotification<N>) {
+        let committed = new_state.committed();
+        let Some(tip) = new_state.tip_checked().filter(|_| self.config.pre_cache_state) else {
+            self.pre_cached = None;
+            self.pre_cached_parent_block_info = None;
+            return
+        };
+
+        let mut cached = CachedReads::default();
+
+        // extract the state from the notification and put it into the cache
+        let new_execution_outcome = committed.execution_outcome();
+        for (addr, acc) in new_execution_outcome.bundle_accounts_iter() {
+            if let Some(info) = acc.info.clone() {
+                // we want pre cache existing accounts and their storage
+                // this only includes changed accounts and storage but is better than nothing
+                let storage =
+                    acc.storage.iter().map(|(key, slot)| (*key, slot.present_value)).collect();
+                cached.insert_account(addr, info, storage);
+            }
+        }
+
+        let block = tip.hash();
+        let parent_block_info =
+            PayloadParentBlockInfo { transaction_count: tip.transaction_count() };
+
+        self.pre_cached = Some(PrecachedState { block, cached });
+        self.pre_cached_parent_block_info =
+            Some(PrecachedParentBlockInfo { block, parent_block_info });
+    }
 }
 
 // === impl BasicPayloadJobGenerator ===
@@ -212,34 +243,7 @@ where
     }
 
     fn on_new_state<N: NodePrimitives>(&mut self, new_state: CanonStateNotification<N>) {
-        if !self.config.pre_cache_state {
-            self.pre_cached = None;
-            return
-        }
-
-        let mut cached = CachedReads::default();
-
-        // extract the state from the notification and put it into the cache
-        let committed = new_state.committed();
-        let new_execution_outcome = committed.execution_outcome();
-        for (addr, acc) in new_execution_outcome.bundle_accounts_iter() {
-            if let Some(info) = acc.info.clone() {
-                // we want pre cache existing accounts and their storage
-                // this only includes changed accounts and storage but is better than nothing
-                let storage =
-                    acc.storage.iter().map(|(key, slot)| (*key, slot.present_value)).collect();
-                cached.insert_account(addr, info, storage);
-            }
-        }
-
-        let tip = committed.tip();
-        let block = tip.hash();
-        let parent_block_info =
-            PayloadParentBlockInfo { transaction_count: tip.transaction_count() };
-
-        self.pre_cached = Some(PrecachedState { block, cached });
-        self.pre_cached_parent_block_info =
-            Some(PrecachedParentBlockInfo { block, parent_block_info });
+        self.update_pre_cached(new_state);
     }
 }
 
@@ -1066,4 +1070,36 @@ fn duration_until(unix_timestamp_secs: u64) -> Duration {
     let unix_now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     let timestamp = Duration::from_secs(unix_timestamp_secs);
     timestamp.saturating_sub(unix_now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reth_chain_state::EthPrimitives;
+
+    #[test]
+    fn pure_rewind_clears_cached_state_and_parent_metadata() {
+        for pre_cache_state in [true, false] {
+            let mut generator = BasicPayloadJobGenerator::with_builder(
+                (),
+                Runtime::test(),
+                BasicPayloadJobGeneratorConfig { pre_cache_state, ..Default::default() },
+                (),
+            );
+            let block = B256::repeat_byte(1);
+            generator.pre_cached = Some(PrecachedState { block, cached: CachedReads::default() });
+            generator.pre_cached_parent_block_info = Some(PrecachedParentBlockInfo {
+                block,
+                parent_block_info: PayloadParentBlockInfo { transaction_count: 1 },
+            });
+            generator.update_pre_cached(CanonStateNotification::<EthPrimitives>::Reorg {
+                old: Default::default(),
+                new: Default::default(),
+            });
+            assert!(generator.pre_cached.is_none());
+            assert!(generator.pre_cached_parent_block_info.is_none());
+            assert!(generator.maybe_pre_cached(block).is_none());
+            assert!(generator.maybe_parent_block_info(block).is_none());
+        }
+    }
 }

@@ -65,6 +65,9 @@ impl<P: NodePrimitives> From<CanonStateNotification<P>> for ExExNotification<P> 
     fn from(notification: CanonStateNotification<P>) -> Self {
         match notification {
             CanonStateNotification::Commit { new } => Self::ChainCommitted { new },
+            CanonStateNotification::Reorg { old, new } if new.is_empty() => {
+                Self::ChainReverted { old }
+            }
             CanonStateNotification::Reorg { old, new } => Self::ChainReorged { old, new },
         }
     }
@@ -237,5 +240,26 @@ pub(super) mod serde_bincode_compat {
             let decoded: Data = bincode::deserialize(&encoded).unwrap();
             assert_eq!(decoded, data);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reth_chain_state::EthPrimitives;
+
+    #[test]
+    fn empty_reorg_converts_to_chain_reverted() {
+        let old = Arc::new(Chain::default());
+        let notification = CanonStateNotification::<EthPrimitives>::Reorg {
+            old: old.clone(),
+            new: Default::default(),
+        };
+        let ExExNotification::ChainReverted { old: reverted } =
+            ExExNotification::from(notification)
+        else {
+            panic!("expected a chain revert")
+        };
+        assert!(Arc::ptr_eq(&old, &reverted));
     }
 }

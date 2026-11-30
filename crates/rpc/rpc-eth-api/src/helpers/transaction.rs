@@ -25,13 +25,13 @@ use reth_primitives_traits::{
 };
 use reth_rpc_convert::{transaction::RpcConvert, RpcTxReq, TransactionConversionError};
 use reth_rpc_eth_types::{
-    block::convert_transaction_receipt,
+    block::{convert_transaction_receipt, CachedTransaction},
     utils::{binary_search, decode_raw_transaction},
     EthApiError::{self, TransactionConfirmationTimeout},
     EthResult, FillTransaction, SignError, TransactionSource,
 };
 use reth_storage_api::{
-    BlockNumReader, BlockReaderIdExt, ProviderBlock, ProviderReceipt, ProviderTx,
+    BlockHashReader, BlockNumReader, BlockReaderIdExt, ProviderBlock, ProviderReceipt, ProviderTx,
     TransactionsProvider,
 };
 use reth_transaction_pool::{
@@ -317,7 +317,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
         Self: 'static,
     {
         async move {
-            if let Some(cached) = self.cache().get_transaction_by_hash(hash).await &&
+            if let Some(cached) = self.canonical_cached_transaction_by_hash(hash).await? &&
                 let Some(tx) = cached.recovered_transaction().map(|tx| tx.cloned())
             {
                 let meta = cached.transaction_meta(hash);
@@ -872,7 +872,7 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
     > + Send {
         async move {
             // First, try the RPC cache
-            if let Some(cached) = self.cache().get_transaction_by_hash(hash).await &&
+            if let Some(cached) = self.canonical_cached_transaction_by_hash(hash).await? &&
                 let Some(source) = cached.to_transaction_source()
             {
                 return Ok(Some(source));
@@ -900,6 +900,39 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
             }
 
             Ok(None)
+        }
+    }
+
+    /// Returns a cached mined transaction only while its block is still canonical.
+    ///
+    /// Cache eviction follows canonical notifications asynchronously. Check the provider before
+    /// serving a mined transaction or receipt so a queued rewind cannot expose a removed block.
+    fn canonical_cached_transaction_by_hash(
+        &self,
+        hash: B256,
+    ) -> impl Future<
+        Output = Result<
+            Option<
+                CachedTransaction<ProviderBlock<Self::Provider>, ProviderReceipt<Self::Provider>>,
+            >,
+            Self::Error,
+        >,
+    > + Send {
+        async move {
+            let Some(cached) = self.cache().get_transaction_by_hash(hash).await else {
+                return Ok(None)
+            };
+            let number = cached.block.number();
+            let block_hash = cached.block.hash();
+            let canonical = self
+                .spawn_blocking_io(move |this| {
+                    this.provider()
+                        .block_hash(number)
+                        .map(|hash| hash == Some(block_hash))
+                        .map_err(Self::Error::from_eth_err)
+                })
+                .await?;
+            Ok(canonical.then_some(cached))
         }
     }
 

@@ -130,12 +130,26 @@ impl<N: NodePrimitives> InMemoryBlocks<N> {
 
     /// Makes the new blocks of `new_chain` the top of the canonical chain, see
     /// [`Self::set_canonical_chain`], and inserts the blocks a reorg replaced that are not tracked
-    /// into the non-canonical section.
+    /// into the non-canonical section. An empty replacement demotes only the listed old blocks,
+    /// preserving the canonical prefix and clearing the pending selection.
     pub(super) fn update_chain(&mut self, new_chain: NewCanonicalChain<N>) {
         match new_chain {
             NewCanonicalChain::Commit { new } => self.set_canonical_chain(new),
             NewCanonicalChain::Reorg { new, old } => {
-                self.set_canonical_chain(new);
+                if new.is_empty() {
+                    for block in &old {
+                        let hash = block.recovered_block().hash();
+                        if self.canonical.blocks.contains_key(&hash) {
+                            let state = self.canonical.remove(&hash);
+                            self.queue_moved(&state);
+                            self.non_canonical.insert(state);
+                        }
+                    }
+                    self.pending_hash = None;
+                    self.relink();
+                } else {
+                    self.set_canonical_chain(new);
+                }
                 // The tracked ones were moved to the non-canonical section above.
                 for block in old {
                     self.insert_executed(block);
@@ -888,6 +902,37 @@ mod tests {
         assert!(blocks.contains(&hash(&fork_c)));
         assert!(blocks.pending_state().is_none(), "the removed block is still pending");
         assert_eq!(counts(&blocks), (4, 1), "canonical blocks are removed separately");
+        blocks.assert_invariants();
+    }
+
+    #[test]
+    fn pure_rewind_preserves_prefix_links_and_untracked_execution() {
+        let chain = TestBlockBuilder::eth().get_executed_blocks(1..5).collect::<Vec<_>>();
+        let mut blocks = InMemoryBlocks::<EthPrimitives>::default();
+        // The notification can include an executed block not already tracked by this store.
+        blocks.set_canonical_chain(chain[..3].to_vec());
+        blocks.insert_pending(chain[3].clone());
+        blocks.update_chain(NewCanonicalChain::Reorg { new: Vec::new(), old: chain[2..].to_vec() });
+        assert_eq!(counts(&blocks), (2, 2));
+        assert_eq!(blocks.canonical().head().unwrap().hash(), hash(&chain[1]));
+        assert!(blocks.pending_state().is_none());
+        assert_eq!(blocks.get(&hash(&chain[3])).unwrap().chain().count(), 4);
+        assert_eq!(
+            non_canonical_children(&blocks, &chain[1]),
+            B256Set::from_iter([hash(&chain[2])])
+        );
+        blocks.assert_invariants();
+        blocks.set_canonical_chain(chain[2..].to_vec());
+        assert_eq!(counts(&blocks), (4, 0));
+        assert_eq!(blocks.canonical().head().unwrap().hash(), hash(&chain[3]));
+        blocks.assert_invariants();
+
+        let mut blocks = InMemoryBlocks::<EthPrimitives>::default();
+        blocks.set_canonical_chain(chain[..3].to_vec());
+        assert!(!blocks.contains(&hash(&chain[3])));
+        blocks.update_chain(NewCanonicalChain::Reorg { new: Vec::new(), old: chain[2..].to_vec() });
+        assert_eq!(counts(&blocks), (2, 2));
+        assert_eq!(blocks.get(&hash(&chain[3])).unwrap().chain().count(), 4);
         blocks.assert_invariants();
     }
 }

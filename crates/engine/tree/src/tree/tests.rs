@@ -2024,6 +2024,8 @@ async fn test_fcu_with_canonical_ancestor_below_finalized_is_rejected() {
         .canonical_in_memory_state_writer
         .set_finalized(finalized.clone_sealed_header());
 
+    let mut notifications = test_harness.tree.canonical_in_memory_state().subscribe_canon_state();
+
     // An FCU to an ancestor below the latest known finalized block would reorg out the
     // finalized block and is rejected, with or without payload attributes.
     let payload_attributes = EthPayloadAttributes {
@@ -2060,6 +2062,17 @@ async fn test_fcu_with_canonical_ancestor_below_finalized_is_rejected() {
     // no payload build is started and the canonical head remains untouched
     assert!(test_harness.payload_command_rx.try_recv().is_err());
     assert_eq!(test_harness.tree.state.tree_state.canonical_block_hash(), current_head.hash());
+
+    assert_eq!(
+        test_harness.tree.canonical_in_memory_state().get_canonical_head().num_hash(),
+        current_head.num_hash()
+    );
+    assert_eq!(
+        test_harness.tree.canonical_in_memory_state().get_finalized_num_hash(),
+        Some(finalized.num_hash())
+    );
+    assert_eq!(test_harness.tree.canonical_in_memory_state().get_safe_num_hash(), None);
+    assert!(notifications.try_recv().is_err());
 
     // the finalized block itself is not below finality and can become the parent of the next
     // block
@@ -2101,7 +2114,6 @@ async fn test_fcu_with_canonical_ancestor_above_finalized_starts_payload_build()
     let blocks: Vec<_> = test_block_builder.get_executed_blocks(1..5).collect();
     test_harness = test_harness.with_blocks(blocks.clone());
 
-    let current_head = blocks[3].recovered_block();
     let finalized = blocks[0].recovered_block();
     let ancestor = blocks[2].recovered_block();
     test_harness
@@ -2139,11 +2151,11 @@ async fn test_fcu_with_canonical_ancestor_above_finalized_starts_payload_build()
     };
     assert_eq!(input.parent_hash, ancestor.hash());
 
-    // the canonical chain remains untouched, only the built block reorgs it eventually
-    assert_eq!(test_harness.tree.state.tree_state.canonical_block_hash(), current_head.hash());
+    // The rewind is published before the payload command can be consumed.
+    assert_eq!(test_harness.tree.state.tree_state.canonical_block_hash(), ancestor.hash());
     assert_eq!(
         test_harness.tree.canonical_in_memory_state().get_canonical_head().hash(),
-        current_head.hash()
+        ancestor.hash()
     );
 }
 
@@ -3835,4 +3847,388 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for EngineSpanParents {
             self.0.lock().unwrap().push(ctx.span(id).unwrap().parent().map(|parent| parent.id()));
         }
     }
+}
+
+#[tokio::test]
+async fn canonical_rewind_publishes_retained_prefix_and_readopts_suffix() {
+    for with_finality in [false, true] {
+        let blocks = TestBlockBuilder::eth().get_executed_blocks(1..5).collect::<Vec<_>>();
+        let mut harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
+        let ancestor = blocks[1].recovered_block();
+        let finalized = blocks[0].recovered_block();
+        if with_finality {
+            harness
+                .tree
+                .canonical_in_memory_state_writer
+                .set_finalized(finalized.clone_sealed_header());
+            harness.tree.canonical_in_memory_state_writer.set_safe(finalized.clone_sealed_header());
+        }
+        let mut notifications = harness.tree.canonical_in_memory_state().subscribe_canon_state();
+        let outcome = harness
+            .tree
+            .on_forkchoice_updated(
+                ForkchoiceState {
+                    head_block_hash: ancestor.hash(),
+                    safe_block_hash: B256::ZERO,
+                    finalized_block_hash: B256::ZERO,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(outcome.outcome.await.unwrap().payload_status.is_valid());
+        assert_eq!(harness.tree.state.tree_state.canonical_head(), &ancestor.num_hash());
+        assert_eq!(
+            harness.tree.canonical_in_memory_state().get_canonical_head().num_hash(),
+            ancestor.num_hash()
+        );
+        assert_eq!(
+            harness.tree.canonical_in_memory_state().get_finalized_num_hash(),
+            with_finality.then_some(finalized.num_hash())
+        );
+        assert_eq!(
+            harness.tree.canonical_in_memory_state().get_safe_num_hash(),
+            with_finality.then_some(finalized.num_hash())
+        );
+        for (index, block) in blocks.iter().enumerate() {
+            assert_eq!(
+                harness
+                    .tree
+                    .canonical_in_memory_state()
+                    .state_by_number(block.block_number())
+                    .is_some(),
+                index < 2
+            );
+            assert!(harness
+                .tree
+                .state
+                .tree_state
+                .executed_block_by_hash(block.recovered_block().hash())
+                .is_some());
+        }
+        let notification = notifications.try_recv().unwrap();
+        assert!(notification.committed().is_empty());
+        assert_eq!(
+            notification.reverted().unwrap().blocks_iter().map(|b| b.hash()).collect::<Vec<_>>(),
+            blocks[2..].iter().map(|b| b.recovered_block().hash()).collect::<Vec<_>>()
+        );
+        assert!(notifications.try_recv().is_err());
+        assert!(harness.payload_command_rx.try_recv().is_err());
+
+        let head = blocks[3].recovered_block();
+        let outcome = harness
+            .tree
+            .on_forkchoice_updated(
+                ForkchoiceState {
+                    head_block_hash: head.hash(),
+                    safe_block_hash: B256::ZERO,
+                    finalized_block_hash: B256::ZERO,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(outcome.outcome.await.unwrap().payload_status.is_valid());
+        assert_eq!(
+            harness.tree.canonical_in_memory_state().get_canonical_head().num_hash(),
+            head.num_hash()
+        );
+        for block in &blocks {
+            assert_eq!(
+                harness.tree.canonical_in_memory_state().hash_by_number(block.block_number()),
+                Some(block.recovered_block().hash())
+            );
+        }
+        assert_eq!(notifications.try_recv().unwrap().committed().len(), 2);
+        assert!(notifications.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn canonical_rewind_rejects_unsupported_history_without_mutation() {
+    for case in
+        ["block boundary", "trie boundary", "save above", "removal", "missing execution", "depth"]
+    {
+        for with_attributes in [false, true] {
+            let end = if case == "depth" { 68 } else { 5 };
+            let blocks = TestBlockBuilder::eth().get_executed_blocks(1..end).collect::<Vec<_>>();
+            let mut harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
+            let ancestor = blocks[1].recovered_block();
+            let head = blocks.last().unwrap().recovered_block();
+            let (sender, receiver) = crossbeam_channel::unbounded();
+            match case {
+                "block boundary" => {
+                    harness.tree.persistence_state.last_persisted_block =
+                        blocks[2].recovered_block().num_hash()
+                }
+                "trie boundary" => {
+                    harness.tree.persistence_state.last_state_trie_persisted_block =
+                        blocks[2].recovered_block().num_hash()
+                }
+                "save above" => {
+                    harness.tree.persistence_state.start_save(head.num_hash(), receiver)
+                }
+                "removal" => {
+                    harness.tree.persistence_state.start_remove(ancestor.number(), receiver)
+                }
+                "missing execution" => {
+                    harness
+                        .tree
+                        .canonical_in_memory_state_writer
+                        .clear_state(head.clone_sealed_header());
+                    harness.tree.canonical_in_memory_state_writer.update_chain_with_head(
+                        NewCanonicalChain::Commit { new: blocks[..3].to_vec() },
+                        head.clone_sealed_header(),
+                    );
+                }
+                "depth" => {}
+                _ => unreachable!(),
+            }
+            let mut notifications =
+                harness.tree.canonical_in_memory_state().subscribe_canon_state();
+            let before = (1..end)
+                .map(|number| harness.tree.canonical_in_memory_state().hash_by_number(number))
+                .collect::<Vec<_>>();
+            let attrs = with_attributes.then(|| EthPayloadAttributes {
+                timestamp: ancestor.timestamp() + 1,
+                ..Default::default()
+            });
+            let err = harness
+                .tree
+                .on_forkchoice_updated(
+                    ForkchoiceState {
+                        head_block_hash: ancestor.hash(),
+                        safe_block_hash: blocks[0].recovered_block().hash(),
+                        finalized_block_hash: blocks[0].recovered_block().hash(),
+                    },
+                    attrs,
+                )
+                .unwrap()
+                .outcome
+                .await
+                .unwrap_err();
+            assert_matches!(
+                err,
+                BeaconForkChoiceUpdateError::ForkchoiceUpdateError(
+                    ForkchoiceUpdateError::TooDeepReorg
+                )
+            );
+            assert_eq!(harness.tree.state.tree_state.canonical_head(), &head.num_hash(), "{case}");
+            assert_eq!(
+                harness.tree.canonical_in_memory_state().get_canonical_head().num_hash(),
+                head.num_hash(),
+                "{case}"
+            );
+            assert_eq!(harness.tree.canonical_in_memory_state().get_safe_num_hash(), None);
+            assert_eq!(harness.tree.canonical_in_memory_state().get_finalized_num_hash(), None);
+            assert_eq!(
+                (1..end)
+                    .map(|number| harness.tree.canonical_in_memory_state().hash_by_number(number))
+                    .collect::<Vec<_>>(),
+                before
+            );
+            assert!(notifications.try_recv().is_err());
+            assert!(harness.payload_command_rx.try_recv().is_err());
+            drop(sender);
+        }
+    }
+}
+
+#[tokio::test]
+async fn canonical_rewind_accepts_depth_limit_and_compatible_saves() {
+    for save_number in [0, 1, 2] {
+        let blocks = TestBlockBuilder::eth().get_executed_blocks(1..67).collect::<Vec<_>>();
+        let mut harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
+        let ancestor = blocks[1].recovered_block();
+        let (_sender, receiver) = crossbeam_channel::unbounded();
+        if save_number != 0 {
+            harness
+                .tree
+                .persistence_state
+                .start_save(blocks[save_number - 1].recovered_block().num_hash(), receiver);
+        }
+        // The ancestor can sit exactly at both durable frontiers without retained execution data.
+        harness.tree.persistence_state.last_persisted_block = ancestor.num_hash();
+        harness.tree.persistence_state.last_state_trie_persisted_block = ancestor.num_hash();
+        harness.tree.canonical_in_memory_state_writer.on_blocks_persisted(
+            ancestor.num_hash(),
+            ancestor.num_hash(),
+            None,
+        );
+        assert!(harness.tree.canonical_in_memory_state().state_by_hash(ancestor.hash()).is_none());
+        let mut notifications = harness.tree.canonical_in_memory_state().subscribe_canon_state();
+        let outcome = harness
+            .tree
+            .on_forkchoice_updated(
+                ForkchoiceState {
+                    head_block_hash: ancestor.hash(),
+                    safe_block_hash: B256::ZERO,
+                    finalized_block_hash: B256::ZERO,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(outcome.outcome.await.unwrap().payload_status.is_valid());
+        assert_eq!(
+            harness.tree.canonical_in_memory_state().get_canonical_head().num_hash(),
+            ancestor.num_hash()
+        );
+        assert_eq!(notifications.try_recv().unwrap().reverted().unwrap().len(), 64);
+        assert!(notifications.try_recv().is_err());
+        for block in &blocks[2..] {
+            assert!(harness
+                .tree
+                .canonical_in_memory_state()
+                .state_by_hash(block.recovered_block().hash())
+                .is_none());
+            assert!(harness
+                .tree
+                .state
+                .tree_state
+                .executed_block_by_hash(block.recovered_block().hash())
+                .is_some());
+        }
+    }
+}
+
+#[tokio::test]
+async fn canonical_rewind_rejects_inconsistent_markers_before_building() {
+    for case in
+        ["retained safe", "safe above", "finalized above", "unknown safe", "unknown finalized"]
+    {
+        for with_attributes in [false, true] {
+            let blocks = TestBlockBuilder::eth().get_executed_blocks(1..5).collect::<Vec<_>>();
+            let mut harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
+            let ancestor = blocks[1].recovered_block();
+            let head = blocks[3].recovered_block();
+            let marker = blocks[0].recovered_block();
+            harness
+                .tree
+                .canonical_in_memory_state_writer
+                .set_finalized(marker.clone_sealed_header());
+            let recorded_safe = if case == "retained safe" { head } else { marker };
+            harness
+                .tree
+                .canonical_in_memory_state_writer
+                .set_safe(recorded_safe.clone_sealed_header());
+            let mut state = ForkchoiceState {
+                head_block_hash: ancestor.hash(),
+                safe_block_hash: marker.hash(),
+                finalized_block_hash: marker.hash(),
+            };
+            match case {
+                "retained safe" => state.safe_block_hash = B256::ZERO,
+                "safe above" => state.safe_block_hash = head.hash(),
+                "finalized above" => state.finalized_block_hash = head.hash(),
+                "unknown safe" => state.safe_block_hash = B256::repeat_byte(0xff),
+                "unknown finalized" => state.finalized_block_hash = B256::repeat_byte(0xff),
+                _ => unreachable!(),
+            }
+            let mut notifications =
+                harness.tree.canonical_in_memory_state().subscribe_canon_state();
+            let attrs = with_attributes.then(|| EthPayloadAttributes {
+                timestamp: ancestor.timestamp() + 1,
+                ..Default::default()
+            });
+            let err = harness
+                .tree
+                .on_forkchoice_updated(state, attrs)
+                .unwrap()
+                .outcome
+                .await
+                .unwrap_err();
+            assert_matches!(
+                err,
+                BeaconForkChoiceUpdateError::ForkchoiceUpdateError(
+                    ForkchoiceUpdateError::InvalidState
+                )
+            );
+            assert_eq!(harness.tree.state.tree_state.canonical_head(), &head.num_hash());
+            assert_eq!(
+                harness.tree.canonical_in_memory_state().get_canonical_head().num_hash(),
+                head.num_hash()
+            );
+            assert_eq!(
+                harness.tree.canonical_in_memory_state().get_safe_num_hash(),
+                Some(recorded_safe.num_hash())
+            );
+            assert_eq!(
+                harness.tree.canonical_in_memory_state().get_finalized_num_hash(),
+                Some(marker.num_hash())
+            );
+            for block in &blocks {
+                assert_eq!(
+                    harness.tree.canonical_in_memory_state().hash_by_number(block.block_number()),
+                    Some(block.recovered_block().hash())
+                );
+            }
+            assert!(notifications.try_recv().is_err());
+            assert!(harness.payload_command_rx.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn retained_rewind_checks_ancestor_hash_and_cursor_number() {
+    let blocks = TestBlockBuilder::eth().get_executed_blocks(1..5).collect::<Vec<_>>();
+    let mut harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
+    let ancestor = blocks[1].recovered_block().clone_sealed_header();
+    assert!(harness
+        .tree
+        .retained_canonical_rewind(&blocks[3].recovered_block().clone_sealed_header())
+        .is_none());
+    let wrong_hash = SealedHeader::new(ancestor.header().clone(), B256::repeat_byte(0xff));
+    assert!(harness.tree.retained_canonical_rewind(&wrong_hash).is_none());
+    harness.tree.state.tree_state.current_canonical_head.number += 1;
+    assert!(harness.tree.retained_canonical_rewind(&ancestor).is_none());
+    assert_eq!(
+        harness.tree.canonical_in_memory_state().get_canonical_head().num_hash(),
+        blocks[3].recovered_block().num_hash()
+    );
+    assert_eq!(harness.tree.canonical_in_memory_state().canonical_chain().count(), 4);
+}
+
+#[tokio::test]
+async fn canonical_rewind_lowers_explicit_safe_marker_before_publication() {
+    let blocks = TestBlockBuilder::eth().get_executed_blocks(1..5).collect::<Vec<_>>();
+    let mut harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
+    let ancestor = blocks[1].recovered_block();
+    harness
+        .tree
+        .canonical_in_memory_state_writer
+        .set_safe(blocks[3].recovered_block().clone_sealed_header());
+    let mut notifications = harness.tree.canonical_in_memory_state().subscribe_canon_state();
+    let outcome = harness
+        .tree
+        .on_forkchoice_updated(
+            ForkchoiceState {
+                head_block_hash: ancestor.hash(),
+                safe_block_hash: ancestor.hash(),
+                finalized_block_hash: blocks[0].recovered_block().hash(),
+            },
+            Some(EthPayloadAttributes {
+                timestamp: ancestor.timestamp() + 1,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    assert_eq!(outcome.outcome.forkchoice_status(), ForkchoiceStatus::Valid);
+    assert_eq!(
+        harness.tree.canonical_in_memory_state().get_safe_num_hash(),
+        Some(ancestor.num_hash())
+    );
+    assert_eq!(
+        harness.tree.canonical_in_memory_state().get_finalized_num_hash(),
+        Some(blocks[0].recovered_block().num_hash())
+    );
+    assert!(notifications.try_recv().unwrap().committed().is_empty());
+    assert!(notifications.try_recv().is_err());
+    assert_eq!(
+        harness.tree.canonical_in_memory_state().get_canonical_head().num_hash(),
+        ancestor.num_hash()
+    );
+    let PayloadServiceCommand::BuildNewPayload(input, _, _) =
+        harness.payload_command_rx.try_recv().unwrap()
+    else {
+        panic!("expected build command")
+    };
+    assert_eq!(input.parent_hash, ancestor.hash());
 }

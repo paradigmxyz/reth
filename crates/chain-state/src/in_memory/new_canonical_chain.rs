@@ -6,7 +6,7 @@ use reth_execution_types::{Chain, ExecutionOutcome};
 use reth_primitives_traits::{NodePrimitives, RecoveredBlock, SignedTransaction};
 use std::sync::Arc;
 
-/// Non-empty chain of blocks.
+/// A canonical chain update, including a pure rewind with an empty replacement segment.
 #[derive(Debug)]
 pub enum NewCanonicalChain<N: NodePrimitives = EthPrimitives> {
     /// A simple append to the current canonical head
@@ -17,9 +17,10 @@ pub enum NewCanonicalChain<N: NodePrimitives = EthPrimitives> {
     /// A reorged chain consists of two chains that trace back to a shared ancestor block at which
     /// point they diverge.
     Reorg {
-        /// All blocks of the _new_ chain
+        /// All blocks of the _new_ chain, in ascending order. Empty for a pure rewind to the
+        /// parent of the first old block; the retained head must then be supplied separately.
         new: Vec<ExecutedBlock<N>>,
-        /// All blocks of the _old_ chain
+        /// All removed blocks of the _old_ chain, in ascending order.
         old: Vec<ExecutedBlock<N>>,
     },
 }
@@ -91,6 +92,10 @@ impl<N: NodePrimitives<SignedTx: SignedTransaction>> NewCanonicalChain<N> {
     ///
     /// Returns the new tip for [`Self::Reorg`] and [`Self::Commit`] variants which commit at least
     /// 1 new block.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the new segment is empty, as in a pure rewind.
     pub fn tip(&self) -> &RecoveredBlock<N::Block> {
         self.new_blocks().last().expect("non empty blocks").recovered_block()
     }
@@ -228,5 +233,25 @@ mod tests {
         assert_eq!(block.hash(), block1.recovered_block.hash());
         assert_eq!(Some(bal), block1.bal());
         assert!(blocks_and_bals.next().is_none());
+    }
+
+    #[test]
+    fn pure_rewind_notification_has_only_removed_blocks() {
+        let blocks = TestBlockBuilder::eth().get_executed_blocks(1..3).collect::<Vec<_>>();
+        let update = NewCanonicalChain::Reorg { new: Vec::new(), old: blocks.clone() };
+        assert_eq!(update.new_block_count(), 0);
+        assert_eq!(update.reorged_block_count(), 2);
+        let notification = update.to_chain_notification();
+        assert!(notification.tip_checked().is_none());
+        assert!(notification.committed().is_empty());
+        assert_eq!(
+            notification
+                .reverted()
+                .unwrap()
+                .blocks_iter()
+                .map(|block| block.hash())
+                .collect::<Vec<_>>(),
+            blocks.iter().map(|block| block.recovered_block().hash()).collect::<Vec<_>>()
+        );
     }
 }

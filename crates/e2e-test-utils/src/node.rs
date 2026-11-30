@@ -348,10 +348,9 @@ where
     ///
     /// The payload job is started with a forkchoice update to `parent` that keeps the safe and
     /// finalized blocks of the node. Its effect depends on `parent`:
-    /// - The head, or a canonical ancestor of it that is not below the finalized block: the head
-    ///   stays, the engine builds on `parent` without changing the canonical chain. The exception
-    ///   is a tree config with both `always_process_payload_attributes_on_canonical_head` and
-    ///   `unwind_canonical_header`, under which the engine moves the head back to an ancestor.
+    /// - The head, or a supported retained canonical ancestor that is not below the finalized
+    ///   block: the engine applies forkchoice first and then builds on `parent`. An ancestor rewind
+    ///   is bounded to 64 retained blocks and cannot cross either durable frontier.
     /// - A block on a side chain: the engine first makes the side chain canonical, so `parent`
     ///   becomes the head, reorging the chain.
     /// - A canonical block below the finalized block, or a side chain block that does not descend
@@ -1209,9 +1208,8 @@ where
     /// chain the node left with [`Self::advance_fork`]. This requires the block to descend from
     /// the finalized block, so blocks imported under [`Finality::Head`] can't be reorged away
     /// from, import them under [`Finality::Keep`] or [`Finality::Lag`], see
-    /// [`Self::set_finality`]. The engine does not move the head back to a canonical ancestor, so
-    /// this returns an error for those, build a block on the ancestor with
-    /// [`Self::advance_block_on`] instead.
+    /// [`Self::set_finality`]. A canonical ancestor is supported when the removed execution
+    /// data is retained and the rewind stays within the engine's in-memory boundaries.
     ///
     /// The transaction pool processes the reorg in the background: once
     /// [`Self::wait_for_pool_head`] returns for the block, the pool has removed the transactions
@@ -1232,8 +1230,7 @@ where
             .ok_or_else(|| eyre!("latest block not found"))?;
         ensure!(
             latest.hash() == hash,
-            "block {hash} is a canonical ancestor of the head {}, which the engine does not move \
-             the head back to, build a block on it with `advance_block_on` instead",
+            "forkchoice accepted block {hash} but the canonical head is {}",
             latest.hash()
         );
 
