@@ -16,7 +16,7 @@ use reth_transaction_pool::{
     CanonicalStateUpdate, PoolConfig, PoolUpdateKind, SubPoolLimit, TransactionListenerKind,
     TransactionOrigin, TransactionValidationOutcome,
 };
-use std::time::{Duration, Instant};
+use std::cell::Cell;
 
 type BenchPool =
     PoolInner<MockTransactionValidator<MockTransaction>, MockOrdering, InMemoryBlobStore>;
@@ -391,19 +391,12 @@ fn bench_append_depth(c: &mut Criterion) {
         for (senders, depth) in senders.iter().zip(depths) {
             let mut rotation = 0;
             group.bench_function(BenchmarkId::new(format!("batch_{width}"), depth), |b| {
-                b.iter_custom(|iters| {
-                    let mut elapsed = Duration::ZERO;
-                    for _ in 0..iters {
-                        let batch = (0..width)
-                            .map(|i| {
-                                let sender = senders[(rotation + i) % SENDERS_PER_DEPTH];
-                                outcome(make_tx(sender, depth, 200, 20), 0)
-                            })
-                            .collect::<Vec<_>>();
-                        rotation = (rotation + 1) % SENDERS_PER_DEPTH;
-                        let start = Instant::now();
-                        let added = pool.add_transactions(TransactionOrigin::External, batch);
-                        elapsed += start.elapsed();
+                let previous = Cell::new(None);
+                let append = |batch: Vec<_>| {
+                    previous.set(Some(pool.add_transactions(TransactionOrigin::External, batch)));
+                };
+                let mut restore_pool = || {
+                    if let Some(added) = previous.take() {
                         let hashes = added
                             .into_iter()
                             .map(|res| {
@@ -415,9 +408,24 @@ fn bench_append_depth(c: &mut Criterion) {
                             .collect::<Vec<_>>();
                         assert_eq!(pool.remove_transactions(hashes).len(), width);
                     }
-                    assert_eq!(pool.size().pending, expected);
-                    elapsed
-                })
+                };
+                b.iter_batched(
+                    || {
+                        restore_pool();
+                        let batch = (0..width)
+                            .map(|i| {
+                                let sender = senders[(rotation + i) % SENDERS_PER_DEPTH];
+                                outcome(make_tx(sender, depth, 200, 20), 0)
+                            })
+                            .collect::<Vec<_>>();
+                        rotation = (rotation + 1) % SENDERS_PER_DEPTH;
+                        batch
+                    },
+                    append,
+                    BatchSize::PerIteration,
+                );
+                restore_pool();
+                assert_eq!(pool.size().pending, expected);
             });
         }
     }
