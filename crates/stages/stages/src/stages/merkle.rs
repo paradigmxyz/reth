@@ -469,16 +469,32 @@ fn validate_state_root<H: BlockHeader + Sealable + Debug>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::{
-        stage_test_suite_ext, ExecuteStageTestRunner, StageTestRunner, StorageKind,
-        TestRunnerError, TestStageDB, UnwindStageTestRunner,
+    use crate::{
+        stages::AccountHashingStage,
+        test_utils::{
+            stage_test_suite_ext, ExecuteStageTestRunner, StageTestRunner, StorageKind,
+            TestRunnerError, TestStageDB, UnwindStageTestRunner,
+        },
     };
-    use alloy_primitives::{keccak256, U256};
+    use alloy_primitives::{keccak256, Address, U256};
     use assert_matches::assert_matches;
-    use reth_db_api::cursor::{DbCursorRO, DbCursorRW, DbDupCursorRO};
-    use reth_primitives_traits::{SealedBlock, StorageEntry};
-    use reth_provider::{providers::StaticFileWriter, StaticFileProviderFactory};
-    use reth_stages_api::StageUnitCheckpoint;
+    use reth_config::PruneConfig;
+    use reth_db_api::{
+        cursor::{DbCursorRO, DbCursorRW, DbDupCursorRO},
+        models::{AccountBeforeTx, StorageSettings},
+    };
+    use reth_primitives_traits::{Account, Header, SealedBlock, StorageEntry};
+    use reth_provider::{
+        providers::StaticFileWriter, DatabaseProviderFactory, MetadataProvider,
+        PruneCheckpointReader, StageCheckpointReader, StageCheckpointWriter,
+        StaticFileProviderFactory,
+    };
+    use reth_prune::PrunerBuilder;
+    use reth_prune_types::{
+        PruneMode, PruneModes, PruneSegment, MINIMUM_UNWIND_SAFE_DISTANCE, REORG_RETENTION_WINDOW,
+    };
+    use reth_stages_api::{Pipeline, StageUnitCheckpoint};
+    use reth_static_file::StaticFileProducer;
     use reth_static_file_types::StaticFileSegment;
     use reth_testing_utils::generators::{
         self, random_block, random_block_range, random_changeset_range,
@@ -866,6 +882,119 @@ mod tests {
                 })
                 .unwrap();
             Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn retention_unwind_rejects_partly_pruned_changesets() {
+        let target = 1;
+        let head = MINIMUM_UNWIND_SAFE_DISTANCE + 2;
+        for prune in [false, true] {
+            let db = TestStageDB::default();
+            let old_modes = PruneModes {
+                account_history: Some(PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE)),
+                ..Default::default()
+            };
+            let new_modes = PruneModes {
+                account_history: Some(PruneMode::Distance(REORG_RETENTION_WINDOW)),
+                ..Default::default()
+            };
+            db.factory.set_storage_settings_cache(StorageSettings::default());
+            let before = Account { nonce: 0, balance: U256::from(10), ..Default::default() };
+            let after = Account { nonce: 1, balance: U256::from(10), ..Default::default() };
+            let addresses = [Address::with_last_byte(1), Address::with_last_byte(2)];
+            let root = state_root(
+                addresses.into_iter().map(|address| (address, (before, std::iter::empty()))),
+            );
+            let head_root = state_root(
+                addresses.into_iter().map(|address| (address, (after, std::iter::empty()))),
+            );
+            let headers = (0..=head)
+                .map(|number| {
+                    SealedHeader::seal_slow(Header {
+                        number,
+                        state_root: if number <= target { root } else { head_root },
+                        ..Default::default()
+                    })
+                })
+                .collect::<Vec<_>>();
+            db.insert_headers(headers.iter()).unwrap();
+            db.insert_accounts_and_storages(
+                addresses.into_iter().map(|address| (address, (after, std::iter::empty()))),
+            )
+            .unwrap();
+            db.commit(|tx| {
+                for address in addresses {
+                    tx.put::<tables::AccountChangeSets>(
+                        2,
+                        AccountBeforeTx { address, info: Some(before) },
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let mut merkle = MerkleStage::new_execution(0, u64::MAX);
+            let input = ExecInput { target: Some(head), checkpoint: Some(StageCheckpoint::new(0)) };
+            let provider = db.factory.database_provider_rw().unwrap();
+            merkle.execute(&provider, input).unwrap();
+            provider.commit().unwrap();
+            if prune {
+                let mut pruner = PrunerBuilder::new(PruneConfig {
+                    segments: old_modes.clone(),
+                    ..Default::default()
+                })
+                .delete_limit(2)
+                .build_with_provider_factory(db.factory.clone());
+                pruner.run(head).unwrap();
+                let checkpoint = db
+                    .factory
+                    .provider()
+                    .unwrap()
+                    .get_prune_checkpoint(PruneSegment::AccountHistory)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(checkpoint.block_number, Some(target));
+                let remaining = db.table::<tables::AccountChangeSets>().unwrap();
+                assert_eq!(remaining.len(), 1);
+                let checkpoints = [(PruneSegment::AccountHistory, checkpoint)];
+                assert!(old_modes
+                    .ensure_unwind_target_unpruned(head, target, &checkpoints)
+                    .is_err());
+                assert_matches!(
+                    new_modes.ensure_unwind_target_unpruned(head, target, &checkpoints),
+                    Err(reth_prune_types::UnwindTargetPrunedError::TargetBelowPrunedHistory {
+                        target_block, pruned_block, ..
+                    }) if target_block == target && pruned_block == target
+                );
+            }
+            let factory = db.factory.with_prune_modes(new_modes.clone());
+            let provider = factory.provider_rw().unwrap();
+            for id in [StageId::MerkleUnwind, StageId::AccountHashing] {
+                provider.save_stage_checkpoint(id, StageCheckpoint::new(head)).unwrap();
+            }
+            provider.commit().unwrap();
+            let mut pipeline = Pipeline::builder()
+                .add_stage(MerkleStage::default_unwind())
+                .add_stage(AccountHashingStage::default())
+                .build(factory.clone(), StaticFileProducer::new(factory.clone(), new_modes));
+            if prune {
+                let error = pipeline.unwind(target, None).unwrap_err();
+                assert_matches!(error, reth_stages_api::PipelineError::UnwindTargetPruned(_));
+                let provider = factory.provider().unwrap();
+                assert_eq!(
+                    provider
+                        .get_stage_checkpoint(StageId::AccountHashing)
+                        .unwrap()
+                        .unwrap()
+                        .block_number,
+                    head
+                );
+                assert_eq!(provider.pipeline_unwind().unwrap(), None);
+                drop(provider);
+                pipeline.resume_unwind().unwrap();
+            } else {
+                pipeline.unwind(target, None).unwrap();
+            }
         }
     }
 }

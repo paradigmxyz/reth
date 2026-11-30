@@ -1090,7 +1090,7 @@ mod tests {
     use reth_db_api::{models::SnapAttempt, tables, transaction::DbTxMut};
     use reth_ethereum_primitives::Receipt;
     use reth_primitives_traits::SignerRecoverable;
-    use reth_prune_types::{PruneMode, PruneModes};
+    use reth_prune_types::{PruneMode, PruneModes, ReceiptsLogPruneConfig, REORG_RETENTION_WINDOW};
     use reth_storage_api::{metadata::keys, MetadataWriter};
     use reth_storage_errors::provider::ProviderError;
     use reth_testing_utils::generators::{self, random_block, random_header, BlockParams};
@@ -1525,6 +1525,86 @@ mod tests {
             factory.get_prune_checkpoints_for_availability().unwrap(),
             factory.get_prune_checkpoints().unwrap(),
         );
+    }
+
+    #[test]
+    fn state_availability_uses_configured_retention_before_pruning() {
+        let prune_mode = PruneMode::Distance(REORG_RETENTION_WINDOW + 1);
+        let factory = create_test_provider_factory().with_prune_modes(PruneModes {
+            account_history: Some(prune_mode),
+            storage_history: Some(prune_mode),
+            ..Default::default()
+        });
+        let segments = [PruneSegment::AccountHistory, PruneSegment::StorageHistory];
+        assert_eq!(
+            factory.get_prune_checkpoints_for_availability().unwrap(),
+            segments.map(|segment| (
+                segment,
+                PruneCheckpoint { block_number: None, tx_number: None, prune_mode },
+            ))
+        );
+        assert!(factory.get_prune_checkpoints().unwrap().is_empty());
+
+        let stored = [(PruneSegment::AccountHistory, 500), (PruneSegment::StorageHistory, 700)]
+            .map(|(segment, block)| {
+                (
+                    segment,
+                    PruneCheckpoint {
+                        block_number: Some(block),
+                        tx_number: None,
+                        prune_mode: PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE),
+                    },
+                )
+            });
+        let provider = factory.provider_rw().unwrap();
+        for (segment, checkpoint) in stored {
+            provider.save_prune_checkpoint(segment, checkpoint).unwrap();
+        }
+        provider.commit().unwrap();
+
+        assert_eq!(
+            factory.get_prune_checkpoints_for_availability().unwrap(),
+            stored.map(|(segment, checkpoint)| (
+                segment,
+                PruneCheckpoint { prune_mode, ..checkpoint }
+            ))
+        );
+        assert_eq!(factory.get_prune_checkpoints().unwrap(), stored);
+    }
+
+    #[test]
+    fn log_availability_uses_receipt_window_without_independent_filter() {
+        let old_mode = PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE);
+        let new_mode = PruneMode::Distance(REORG_RETENTION_WINDOW + 1);
+        let receipts =
+            PruneCheckpoint { block_number: Some(100), tx_number: Some(199), prune_mode: old_mode };
+        let logs = PruneCheckpoint { block_number: Some(200), tx_number: Some(399), ..receipts };
+        let stored = [(PruneSegment::Receipts, receipts), (PruneSegment::ContractLogs, logs)];
+        for (receipts_log_filter, log_mode) in [
+            (ReceiptsLogPruneConfig::default(), new_mode),
+            (ReceiptsLogPruneConfig([(Address::ZERO, old_mode)].into()), old_mode),
+        ] {
+            let factory = create_test_provider_factory().with_prune_modes(PruneModes {
+                receipts: Some(new_mode),
+                receipts_log_filter,
+                ..Default::default()
+            });
+            factory.set_storage_settings_cache(StorageSettings::v1());
+            let provider = factory.provider_rw().unwrap();
+            for (segment, checkpoint) in stored {
+                provider.save_prune_checkpoint(segment, checkpoint).unwrap();
+            }
+            provider.commit().unwrap();
+
+            assert_eq!(
+                factory.get_prune_checkpoints_for_availability().unwrap(),
+                [
+                    (PruneSegment::Receipts, PruneCheckpoint { prune_mode: new_mode, ..receipts }),
+                    (PruneSegment::ContractLogs, PruneCheckpoint { prune_mode: log_mode, ..logs }),
+                ]
+            );
+            assert_eq!(factory.get_prune_checkpoints().unwrap(), stored);
+        }
     }
 
     #[test]

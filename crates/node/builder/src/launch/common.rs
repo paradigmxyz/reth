@@ -521,8 +521,9 @@ where
         if blocks_per_file.get(StaticFileSegment::Receipts).is_none() &&
             let Some(PruneMode::Distance(distance)) = prune_config.segments.receipts
         {
-            blocks_per_file
-                .insert(StaticFileSegment::Receipts, blocks_per_file_for_prune_distance(distance));
+            // Reuse the recorded width on upgrades so appends do not create mixed-width files.
+            let width = receipt_file_width(&self.data_dir().static_files(), distance)?;
+            blocks_per_file.insert(StaticFileSegment::Receipts, width);
         }
 
         // Apply per-segment blocks_per_file configuration
@@ -1534,18 +1535,47 @@ fn write_partial_trie_unwind_marker(
     )
 }
 
+fn receipt_file_width(path: &std::path::Path, distance: u64) -> eyre::Result<u64> {
+    if path.exists() &&
+        let Some(files) =
+            reth_db::static_file::iter_static_files(path)?.get(StaticFileSegment::Receipts) &&
+        let Some(last) = files.last()
+    {
+        return Ok(last.file_range.len())
+    }
+    Ok(blocks_per_file_for_prune_distance(distance))
+}
+
 fn delete_partial_trie_unwind_marker(provider: &impl MetadataWriter) -> ProviderResult<()> {
     provider.delete_metadata(PARTIAL_STATE_TRIE_UNWIND_METADATA_KEY)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{get_partial_trie_unwind_marker, LaunchContext, NodeConfig};
+    use super::*;
     use reth_config::Config;
     use reth_db_api::models::PartialStateTrieUnwindMarker;
     use reth_node_core::args::PruningArgs;
-    use reth_provider::{MetadataProvider, ProviderResult, StageCheckpointReader};
+    use reth_provider::{
+        MetadataProvider, ProviderResult, StageCheckpointReader, StaticFileWriter,
+    };
+    use reth_prune::REORG_RETENTION_WINDOW;
     use reth_stages::{FinishCheckpoint, StageCheckpoint, StageId};
+
+    #[test]
+    fn receipt_width_survives_retention_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(receipt_file_width(dir.path(), REORG_RETENTION_WINDOW + 1).unwrap(), 65_536);
+        let files = StaticFileProviderBuilder::read_write(dir.path())
+            .with_blocks_per_file(2_516)
+            .build::<<reth_provider::test_utils::MockNodeTypes as reth_node_api::NodeTypes>::Primitives>()
+            .unwrap();
+        let mut writer = files.get_writer(0, StaticFileSegment::Receipts).unwrap();
+        writer.increment_block(0).unwrap();
+        writer.commit().unwrap();
+        drop(writer);
+        assert_eq!(receipt_file_width(dir.path(), REORG_RETENTION_WINDOW + 1).unwrap(), 2_516);
+    }
 
     const EXTENSION: &str = "toml";
 

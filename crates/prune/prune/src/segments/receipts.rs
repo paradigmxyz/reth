@@ -318,7 +318,7 @@ mod tests {
             1,
             usize::MAX,
             None,
-            finished_height_rx,
+            finished_height_rx.clone(),
         )
         .with_minimum_pruning_distance(0);
         let output = pruner.run(10).unwrap();
@@ -333,6 +333,32 @@ mod tests {
             provider.get_prune_checkpoint(PruneSegment::ContractLogs).unwrap(),
             Some(contract_logs)
         );
+
+        drop(provider);
+
+        let prune_mode = PruneMode::Distance(8);
+        let mut pruner = Pruner::new_with_factory(
+            db.factory.clone(),
+            vec![Box::new(UserReceipts::new(prune_mode))],
+            1,
+            usize::MAX,
+            None,
+            finished_height_rx,
+        )
+        .with_minimum_pruning_distance(0);
+        let output = pruner.run(10).unwrap();
+        assert_eq!(output.progress, PruneProgress::Finished);
+        assert_eq!(db.table::<tables::Receipts>().unwrap().len(), rows);
+        let provider = db.factory.provider().unwrap();
+        assert_eq!(
+            provider.get_prune_checkpoint(PruneSegment::Receipts).unwrap(),
+            receipts_checkpoint
+        );
+        assert_eq!(
+            provider.get_prune_checkpoint(PruneSegment::ContractLogs).unwrap(),
+            Some(contract_logs)
+        );
+        drop(provider);
 
         test_prune(6, (PruneProgress::Finished, 2));
         test_prune(10, (PruneProgress::Finished, 8));

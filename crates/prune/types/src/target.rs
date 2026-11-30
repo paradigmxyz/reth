@@ -16,6 +16,26 @@ pub const MINIMUM_UNWIND_SAFE_DISTANCE: u64 = 32 * 2 + 10_000;
 /// specifically when `canonical_block_by_hash` needs to reconstruct `ExecutedBlock` from disk.
 pub const MINIMUM_DISTANCE: u64 = 64;
 
+/// EIP-8252 reorg state retention window, measured in blocks.
+///
+/// EIP-8252 ("Execution-Layer Reorg State Retention Window") mandates that, for every canonical
+/// block with number `n` in `[head - REORG_RETENTION_WINDOW, head]`, an execution-layer client
+/// MUST be able to reconstruct that block's post-state without re-syncing. The window is measured
+/// from the chain head (not from the finalized block) and spans the maximum non-finality period
+/// bounded by the consensus-layer inactivity leak:
+///
+/// `8192 epochs * 32 slots/epoch = 262_144 blocks` (= 2^18, ~36.4 days at 12s slots).
+///
+/// This is the default amount of account and storage history a full node retains, so that it can
+/// unwind to and reconstruct the post-state of any block inside the window. State older than this
+/// window MAY be discarded.
+///
+/// It is intentionally decoupled from [`MINIMUM_UNWIND_SAFE_DISTANCE`], which is only the minimum
+/// reorg / manual-unwind safety margin (a much smaller value) and serves a different purpose.
+///
+/// See <https://eips.ethereum.org/EIPS/eip-8252>.
+pub const REORG_RETENTION_WINDOW: u64 = 8192 * 32;
+
 /// Type of history that can be pruned
 #[derive(Debug, Error, PartialEq, Eq, Clone)]
 pub enum UnwindTargetPrunedError {
@@ -176,18 +196,24 @@ impl PruneModes {
                 }
             }
 
-            // History pruned through a block can't be reverted below it, whatever the mode.
-            // Unwinding to the checkpoint itself only needs the changesets above it. The database
-            // pruner can stop inside a block and then records the block before it, so the block
-            // right above the checkpoint may be partly pruned.
-            if let Some(pruned_block) = checkpoint.and_then(|checkpoint| checkpoint.1.block_number) &&
-                target_block < pruned_block
+            if let Some((_, checkpoint)) = checkpoint &&
+                let Some(pruned_block) = checkpoint.block_number
             {
-                return Err(UnwindTargetPrunedError::TargetBelowPrunedHistory {
-                    target_block,
-                    history_type: history_type.clone(),
-                    pruned_block,
-                })
+                // An interrupted database prune can record the block before the one it deleted.
+                // At a completed Before cutoff, the next block was outside the pruning range.
+                let completed_cutoff = matches!(
+                    checkpoint.prune_mode,
+                    PruneMode::Before(cutoff) if cutoff.checked_sub(1) == Some(pruned_block)
+                );
+                if target_block < pruned_block ||
+                    (target_block == pruned_block && !completed_cutoff)
+                {
+                    return Err(UnwindTargetPrunedError::TargetBelowPrunedHistory {
+                        target_block,
+                        history_type: history_type.clone(),
+                        pruned_block,
+                    })
+                }
             }
         }
         Ok(())
@@ -251,6 +277,13 @@ mod tests {
     use serde::Deserialize;
 
     #[test]
+    fn reorg_retention_window_matches_eip8252() {
+        // EIP-8252: 8192 epochs * 32 slots/epoch = 2^18 = 262_144 blocks.
+        assert_eq!(REORG_RETENTION_WINDOW, 262_144);
+        assert_eq!(REORG_RETENTION_WINDOW, 1 << 18);
+    }
+
+    #[test]
     fn test_deserialize_opt_prune_mode_with_min_blocks() {
         #[derive(Debug, Deserialize, PartialEq, Eq)]
         struct V(
@@ -283,8 +316,28 @@ mod tests {
         let before =
             PruneModes { account_history: Some(PruneMode::Before(500)), ..Default::default() };
         for prune_modes in [before, PruneModes::default()] {
-            assert!(prune_modes.ensure_unwind_target_unpruned(1000, 100, &checkpoints).is_err());
+            assert_eq!(
+                prune_modes.ensure_unwind_target_unpruned(1000, 498, &checkpoints),
+                Err(UnwindTargetPrunedError::TargetBelowPrunedHistory {
+                    target_block: 498,
+                    history_type: HistoryType::AccountHistory,
+                    pruned_block: 499
+                })
+            );
             assert!(prune_modes.ensure_unwind_target_unpruned(1000, 499, &checkpoints).is_ok());
+
+            let incomplete = [(
+                PruneSegment::AccountHistory,
+                PruneCheckpoint { prune_mode: PruneMode::Before(501), ..checkpoints[0].1 },
+            )];
+            assert_eq!(
+                prune_modes.ensure_unwind_target_unpruned(1000, 499, &incomplete),
+                Err(UnwindTargetPrunedError::TargetBelowPrunedHistory {
+                    target_block: 499,
+                    history_type: HistoryType::AccountHistory,
+                    pruned_block: 499
+                })
+            );
         }
     }
 
@@ -432,7 +485,15 @@ mod tests {
             },
         )];
         // Distance is exactly 100, checkpoint at exactly the target block
-        assert!(prune_modes.ensure_unwind_target_unpruned(1000, 900, &checkpoints).is_ok());
+        assert_eq!(
+            prune_modes.ensure_unwind_target_unpruned(1000, 900, &checkpoints),
+            Err(UnwindTargetPrunedError::TargetBelowPrunedHistory {
+                target_block: 900,
+                history_type: HistoryType::AccountHistory,
+                pruned_block: 900,
+            })
+        );
+        assert!(prune_modes.ensure_unwind_target_unpruned(1000, 901, &checkpoints).is_ok());
 
         // Test case 9: Full pruning mode - should succeed (no distance check)
         let prune_modes = PruneModes {

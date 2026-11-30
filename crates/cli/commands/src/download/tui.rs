@@ -202,7 +202,12 @@ impl SelectorApp {
         minimal_preset: BTreeMap<SnapshotComponentType, ComponentSelection>,
         full_preset: BTreeMap<SnapshotComponentType, ComponentSelection>,
     ) -> Self {
-        let groups = build_groups(&manifest, &minimal_preset);
+        let mut groups = build_groups(&manifest, &minimal_preset);
+        for group in &mut groups {
+            if let Some(configured) = full_preset.get(&group.types[0]) {
+                group.presets = presets_with_configured(&group.presets, *configured);
+            }
+        }
 
         // Default to the minimal preset (matches --minimal prune config)
         let selections = groups
@@ -501,6 +506,46 @@ fn render(f: &mut Frame<'_>, app: &mut SelectorApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::download::{
+        manifest::{ComponentManifest, SingleArchive},
+        tests::empty_manifest,
+    };
+    use reth_prune_types::REORG_RETENTION_WINDOW;
+
+    #[test]
+    fn full_preset_cycles_in_both_directions() {
+        let mut manifest = empty_manifest();
+        let mut minimal = BTreeMap::new();
+        let mut full = BTreeMap::new();
+        for ty in [SnapshotComponentType::Receipts, SnapshotComponentType::AccountChangesets] {
+            manifest.components.insert(
+                ty.key().to_string(),
+                ComponentManifest::Single(SingleArchive {
+                    file: String::new(),
+                    size: 0,
+                    decompressed_size: 0,
+                    blake3: None,
+                    output_files: Vec::new(),
+                }),
+            );
+            minimal.insert(ty, ComponentSelection::Distance(MINIMUM_UNWIND_SAFE_DISTANCE));
+            full.insert(ty, ComponentSelection::Distance(REORG_RETENTION_WINDOW + 1));
+        }
+        let mut app = SelectorApp::new(manifest, minimal, full);
+        for cursor in 0..app.groups.len() {
+            app.cursor = cursor;
+            app.select_full();
+            app.cycle_right();
+            assert_eq!(app.selections[cursor], ComponentSelection::Distance(1_000_000));
+            app.cycle_left();
+            assert_eq!(
+                app.selections[cursor],
+                ComponentSelection::Distance(REORG_RETENTION_WINDOW + 1)
+            );
+            app.cycle_left();
+            assert_eq!(app.selections[cursor], ComponentSelection::Distance(100_000));
+        }
+    }
 
     #[test]
     fn configured_distance_is_an_ordered_tui_choice() {
