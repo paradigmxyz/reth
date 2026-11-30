@@ -218,12 +218,12 @@ where
                         }
 
                         tx_count += 1;
-                        if let Some((warm_pool, _)) = warm_pool {
+                        if let Some(warm_block) = &warm_block {
                             ctx.evm_config.tx_warm_targets(
                                 tx.tx(),
                                 *tx.signer(),
                                 &mut |address, slots| {
-                                    warm_pool.warm_account(address, slots.iter().copied())
+                                    warm_block.warm_account(address, slots.iter().copied())
                                 },
                             );
                         }
