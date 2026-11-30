@@ -526,7 +526,8 @@ where
             if let Some((_, ExExNotification::ChainCommitted { .. })) =
                 this.buffer.get(notification_index) &&
                 let Some(finished) = exex.finished_height &&
-                this.provider.block_hash(finished.number)? != Some(finished.hash)
+                this.provider.sealed_header(finished.number)?.map(|header| header.hash()) !=
+                    Some(finished.hash)
             {
                 exex.finished_height = None;
             }
@@ -1560,6 +1561,7 @@ mod tests {
             "Deadlock detected! Manager failed to wake up and process Pending Item #100."
         );
     }
+
     #[tokio::test]
     #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio and database harness")]
     async fn late_reverted_acknowledgement_does_not_skip_replacement() {

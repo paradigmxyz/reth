@@ -1358,6 +1358,7 @@ mod tests {
 
         Ok(())
     }
+
     #[tokio::test]
     #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio and database harness")]
     async fn rewind_cancels_unread_backfill_before_polling_missing_height() -> eyre::Result<()> {

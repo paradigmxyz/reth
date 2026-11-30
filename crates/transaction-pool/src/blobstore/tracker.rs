@@ -74,6 +74,7 @@ impl BlobStoreCanonTracker {
             BlobStoreUpdates::Finalized(finalized)
         }
     }
+
     /// Stops treating transactions above the fork block as mined, retaining their sidecars
     /// for reinsertion and possible inclusion in the replacement chain.
     pub fn on_reverted_blocks(&mut self, fork_block: BlockNumber) {
@@ -190,6 +191,7 @@ mod tests {
         // No transactions should be in the block containing non-EIP-4844 transactions
         assert!(tracker.blob_txs_in_blocks.get(&11).unwrap().is_empty());
     }
+
     #[test]
     fn finalizing_replacement_height_keeps_reverted_blob() {
         let mut tracker = BlobStoreCanonTracker::default();
