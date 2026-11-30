@@ -747,7 +747,7 @@ impl Runtime {
     {
         let on_shutdown = self.0.on_shutdown.clone();
         let fut = f(on_shutdown);
-        self.0.handle.spawn(fut.boxed().in_current_span())
+        spawn_async(&self.0.handle, fut.boxed().in_current_span())
     }
 
     /// Spawns a critical task depending on the given [`TaskKind`].
@@ -911,7 +911,7 @@ impl Runtime {
             .map(drop)
             .in_current_span();
 
-        self.0.handle.spawn(task)
+        spawn_async(&self.0.handle, task)
     }
 
     /// This spawns a regular task onto the runtime.
@@ -944,7 +944,7 @@ impl Runtime {
             self.0.on_shutdown.clone(),
             GracefulShutdownGuard::new(Arc::clone(&self.0.graceful_tasks)),
         );
-        self.0.handle.spawn(f(on_shutdown).boxed())
+        spawn_async(&self.0.handle, f(on_shutdown).boxed())
     }
 
     /// Sends a request to the `TaskManager` to initiate a graceful shutdown.
@@ -1509,5 +1509,24 @@ mod tests {
 
         done_rx.await.unwrap();
         service.await.unwrap();
+    }
+
+    #[reth_concurrency::test]
+    async fn signal_tasks_run_in_async_tests() {
+        let runtime = Runtime::test();
+        let (signal_tx, signal_rx) = oneshot::channel();
+        let (graceful_tx, graceful_rx) = oneshot::channel();
+        let (critical_tx, critical_rx) = oneshot::channel();
+
+        runtime.spawn_with_signal(|_| async move { signal_tx.send(()).unwrap() });
+        runtime
+            .spawn_with_graceful_shutdown_signal(|_| async move { graceful_tx.send(()).unwrap() });
+        runtime.spawn_critical_with_graceful_shutdown_signal("critical", |_| async move {
+            critical_tx.send(()).unwrap()
+        });
+
+        signal_rx.await.unwrap();
+        graceful_rx.await.unwrap();
+        critical_rx.await.unwrap();
     }
 }

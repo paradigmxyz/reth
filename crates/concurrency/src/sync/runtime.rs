@@ -80,7 +80,7 @@ impl Runtime {
             let runtime = builder.enable_all().build().unwrap();
             #[cfg(not(all(feature = "fuzz", dst)))]
             {
-                runtime.block_on(work())
+                runtime.block_on(async move { work().await })
             }
             #[cfg(all(feature = "fuzz", dst))]
             {
