@@ -1360,7 +1360,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio and database harness")]
     async fn rewind_cancels_unread_backfill_before_polling_missing_height() -> eyre::Result<()> {
         let factory = create_test_provider_factory();
         let genesis = init_genesis(&factory)?;

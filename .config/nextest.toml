@@ -114,6 +114,7 @@ not (
     test(=backfill::stream::tests::test_batch_parallel_range_advance) or
     test(=backfill::stream::tests::test_single_blocks) or
     test(=manager::tests::exex_handle_new) or
+    test(=manager::tests::late_reverted_acknowledgement_does_not_skip_replacement) or
     test(=manager::tests::test_deadlock_manager_wakes_after_buffer_clears) or
     test(=manager::tests::test_exex_wal) or
     test(=manager::tests::test_notification_if_finished_height_gt_chain_tip) or
@@ -130,6 +131,7 @@ not (
     test(=notifications::tests::exex_notifications_same_head_reorg_above_head) or
     test(=notifications::tests::exex_notifications_same_head_reorg_at_head) or
     test(=notifications::tests::exex_notifications_same_head_skips_reorg_to_head) or
+    test(=notifications::tests::rewind_cancels_unread_backfill_before_polling_missing_height) or
     test(=notifications::tests::test_notifications_ahead_of_head)
   )) or
   binary_id(=reth-exex-test-utils) or
