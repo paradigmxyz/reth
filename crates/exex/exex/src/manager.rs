@@ -477,7 +477,10 @@ where
         for exex in &mut this.exex_handles {
             while let Poll::Ready(Some(event)) = exex.receiver.poll_recv(cx) {
                 debug!(target: "exex::manager", exex_id = %exex.id, ?event, "Received event from ExEx");
-                exex.metrics.events_sent_total.increment(1);
+                // Revert receipts come from the notification stream, not from the ExEx.
+                if !matches!(event, ExExEvent::RevertReceived(_)) {
+                    exex.metrics.events_sent_total.increment(1);
+                }
                 match event {
                     ExExEvent::FinishedHeight(height) if exex.unacknowledged_reverts == 0 => {
                         exex.finished_height = Some(height)
