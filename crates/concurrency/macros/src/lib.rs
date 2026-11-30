@@ -14,7 +14,8 @@ use syn::{parse_macro_input, spanned::Spanned, Error, ItemFn};
 ///
 /// Async tests require the `async-test` feature. They run on current-thread Tokio natively.
 /// In simulation their future and blocking workers run under Shuttle. See
-/// `reth_concurrency::sync::Runtime::run_async` for supported wakeups.
+/// `reth_concurrency::sync::Runtime::run_async` for supported wakeups. Spawn futures with
+/// `reth_concurrency::sync::Runtime::spawn` to interleave them with the test.
 #[proc_macro_attribute]
 pub fn test(args: TokenStream, item: TokenStream) -> TokenStream {
     if !args.is_empty() {

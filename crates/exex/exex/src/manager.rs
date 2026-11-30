@@ -688,6 +688,7 @@ mod tests {
     use alloy_primitives::B256;
     use futures::{FutureExt, StreamExt, TryStreamExt};
     use rand::Rng;
+    use reth_concurrency::sync::Runtime;
     use reth_db_common::init::init_genesis;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_primitives_traits::RecoveredBlock;
@@ -1277,6 +1278,71 @@ mod tests {
         assert!(exex_handle.send(&mut cx, &(1, commit.clone())).is_ready());
         let received = notifications.next().now_or_never().expect("B4 must be delivered");
         assert_eq!(received.unwrap().unwrap(), commit);
+    }
+
+    /// The manager and an ExEx that reports every commit run as separate tasks, so a stale
+    /// `FinishedHeight` for a reverted block can race the reorg without skipping the next commit.
+    #[reth_concurrency::test]
+    async fn concurrent_exex_receives_commit_after_reorg() -> eyre::Result<()> {
+        let provider_factory = create_test_provider_factory();
+        init_genesis(&provider_factory)?;
+        let provider = BlockchainProvider::new(provider_factory)?;
+        let temp_dir = tempfile::tempdir()?;
+        let wal = Wal::new(temp_dir.path())?;
+        let (exex_handle, events_tx, mut notifications) = ExExHandle::new(
+            "test_exex".to_string(),
+            Default::default(),
+            provider.clone(),
+            EthEvmConfig::mainnet(),
+            wal.handle(),
+        );
+        let exex_manager =
+            ExExManager::new(provider, vec![exex_handle], 10, wal, empty_finalized_header_stream());
+        let manager_handle = exex_manager.handle();
+
+        let block = |number, hash, parent_hash| {
+            let mut block = RecoveredBlock::<reth_ethereum_primitives::Block>::default();
+            block.set_block_number(number);
+            block.set_hash(hash);
+            block.set_parent_hash(parent_hash);
+            block
+        };
+        let chain = |blocks| Arc::new(Chain::new(blocks, Default::default(), Default::default()));
+        let a2 = B256::repeat_byte(0xa2);
+        let a3 = block(3, B256::repeat_byte(0xa3), a2);
+        let a4 = block(4, B256::repeat_byte(0xa4), a3.hash());
+        let b3 = block(3, B256::repeat_byte(0xb3), a2);
+        let b4 = block(4, B256::repeat_byte(0xb4), b3.hash());
+        let sent = vec![
+            ExExNotification::ChainCommitted { new: chain(vec![a3.clone()]) },
+            ExExNotification::ChainCommitted { new: chain(vec![a4.clone()]) },
+            ExExNotification::ChainReorged { old: chain(vec![a3, a4]), new: chain(vec![b3]) },
+            ExExNotification::ChainCommitted { new: chain(vec![b4]) },
+        ];
+
+        let _manager = Runtime::spawn(exex_manager);
+        let expected = sent.len();
+        let exex = Runtime::spawn(async move {
+            let mut received = Vec::new();
+            while received.len() < expected &&
+                let Some(notification) = notifications.try_next().await?
+            {
+                if let Some(committed) = notification.committed_chain() {
+                    // A real ExEx awaits its own work before reporting, so the manager may send
+                    // the reorg first.
+                    tokio::task::yield_now().await;
+                    events_tx.send(ExExEvent::FinishedHeight(committed.tip().num_hash()))?;
+                }
+                received.push(notification);
+            }
+            eyre::Ok(received)
+        });
+        for notification in sent.clone() {
+            manager_handle.send(ExExNotificationSource::Pipeline, notification)?;
+        }
+
+        assert_eq!(exex.await?, sent);
+        Ok(())
     }
 
     #[tokio::test]

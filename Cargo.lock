@@ -9271,6 +9271,7 @@ dependencies = [
  "rand 0.9.5",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-config",
  "reth-db-common",
  "reth-ethereum-primitives",
