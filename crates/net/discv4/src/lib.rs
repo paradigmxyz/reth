@@ -1017,18 +1017,16 @@ impl Discv4Service {
         let removed = self.kbuckets.remove(&key);
         if removed {
             // A ping sent for the removed entry must not stand in for the proof ping of a later
-            // entry of the same node, which its reason doesn't cover. A bond ping is about the
-            // address the node pinged us from rather than the entry, so it is kept.
-            if self
-                .pending_pings
-                .get(&node_id)
-                .is_some_and(|ping| !matches!(ping.reason, PingReason::EstablishBond))
-            {
+            // entry of the same node, which its reason doesn't cover. Bond and at-capacity pings
+            // are about an endpoint rather than the entry, so they are kept.
+            let owned_by_entry = |reason: &PingReason| {
+                !matches!(reason, PingReason::EstablishBond | PingReason::AtCapacity)
+            };
+            if self.pending_pings.get(&node_id).is_some_and(|ping| owned_by_entry(&ping.reason)) {
                 self.pending_pings.remove(&node_id);
             }
-            self.queued_pings.retain(|(node, reason)| {
-                node.id != node_id || matches!(reason, PingReason::EstablishBond)
-            });
+            self.queued_pings
+                .retain(|(node, reason)| node.id != node_id || !owned_by_entry(reason));
             trace!(target: "discv4", ?node_id, "removed node");
             self.notify(DiscoveryUpdate::Removed(node_id));
         }
@@ -1378,7 +1376,10 @@ impl Discv4Service {
             return
         }
 
-        if self.queued_pings.iter().any(|(n, _)| n.id == node.id && n.address == node.address) {
+        // Queued pings are told apart by UDP endpoint, so a ping to a node's new port isn't
+        // dropped in favour of one to a port it no longer answers on.
+        if self.queued_pings.iter().any(|(n, _)| n.id == node.id && n.udp_addr() == node.udp_addr())
+        {
             return
         }
 
@@ -4495,5 +4496,55 @@ mod tests {
         let request = &service.pending_pings[&record.id];
         assert_eq!(request.node.address, other.address);
         assert!(matches!(request.reason, PingReason::EstablishBond));
+    }
+
+    #[tokio::test]
+    async fn test_bond_ping_to_new_port_is_queued() {
+        let (_discv4, mut service) = create_discv4().await;
+        let record = NodeRecord::new("10.0.0.2:30303".parse().unwrap(), PeerId::random());
+        assert!(service.add_node(record));
+        let pong = Pong {
+            to: service.local_node_record.into(),
+            echo: service.pending_pings[&record.id].echo_hash,
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+        service.on_pong(pong, record.udp_addr(), record.id);
+
+        // the node is removed while a lookup's FindNode to it is in flight
+        service.lookup(PeerId::random());
+        assert!(service.pending_find_nodes.contains_key(&record.id));
+        assert!(service.remove_node(record.id));
+
+        // it pings from a new address, then from another port at that address
+        let first = NodeRecord::new("10.0.0.3:30303".parse().unwrap(), record.id);
+        let second = NodeRecord::new("10.0.0.3:30304".parse().unwrap(), record.id);
+        for from in [first, second] {
+            let ping = Ping {
+                from: from.into(),
+                to: service.local_node_record.into(),
+                expire: service.ping_expiration(),
+                enr_sq: None,
+            };
+            service.on_ping(ping, from.udp_addr(), from.id, B256::random());
+        }
+
+        assert!(service.queued_pings.iter().any(|(node, _)| node.udp_addr() == second.udp_addr()));
+    }
+
+    #[tokio::test]
+    async fn test_remove_node_keeps_at_capacity_ping() {
+        let (_discv4, mut service) = create_discv4().await;
+        let stored = NodeRecord::new("10.0.0.2:30303".parse().unwrap(), PeerId::random());
+        let other = NodeRecord::new("10.0.0.3:30303".parse().unwrap(), stored.id);
+
+        // an at-capacity ping to one endpoint is pending when the node is added at another
+        service.try_ping(other, PingReason::AtCapacity);
+        assert!(service.add_node(stored));
+        assert!(service.remove_node(stored.id));
+
+        let request = &service.pending_pings[&stored.id];
+        assert_eq!(request.node.udp_addr(), other.udp_addr());
+        assert!(matches!(request.reason, PingReason::AtCapacity));
     }
 }
