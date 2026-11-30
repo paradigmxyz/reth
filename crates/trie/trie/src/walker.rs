@@ -276,6 +276,16 @@ impl<C: TrieCursor, K: AsRef<AddedRemovedKeys>> TrieWalker<C, K> {
     ///
     /// * `Result<(), Error>` - Unit on success or an error.
     pub fn advance(&mut self) -> Result<(), DatabaseError> {
+        // The root is loaded by `new`, not `consume_node`, so collect its hidden descendants
+        // before the walker first steps away from it.
+        if let [root] = self.stack.as_slice() &&
+            root.position().is_parent() &&
+            let Some(tree_mask) = root.node.as_ref().map(|node| node.tree_mask)
+        {
+            let key = *root.full_key();
+            self.remove_orphaned_descendants(key, key, tree_mask)?;
+        }
+
         if let Some(last) = self.stack.last() {
             if !self.can_skip_current_node && self.children_are_in_trie() {
                 trace!(
