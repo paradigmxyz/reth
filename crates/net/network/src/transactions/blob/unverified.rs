@@ -189,7 +189,9 @@ impl CellReply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transactions::blob::{fetcher::DATA_COLUMNS, tests::fixture};
+    use crate::{
+        test_utils::transactions::blob_tx_without_blobs, transactions::blob::fetcher::DATA_COLUMNS,
+    };
     use alloy_eips::{
         eip4844::Blob,
         eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant},
@@ -200,7 +202,7 @@ mod tests {
     #[test]
     fn body_and_cells_meet_in_either_order() {
         for body_first in [true, false] {
-            let (tx, cells) = fixture(1);
+            let (tx, cells) = blob_tx_without_blobs(1);
             let peer = PeerId::random();
             let mut unverified = UnverifiedBlobTx::default();
             if body_first {
@@ -223,7 +225,7 @@ mod tests {
 
     #[test]
     fn cells_of_several_blobs_from_several_replies_are_merged() {
-        let (tx, cells) = fixture(3);
+        let (tx, cells) = blob_tx_without_blobs(3);
         let mut unverified = UnverifiedBlobTx::default();
         assert_eq!(unverified.body(PeerId::random(), tx, usize::MAX), Ok(()));
         let (low, high) = (BlobCellMask::from_bits(0b0011), BlobCellMask::from_bits(0b1100));
@@ -238,7 +240,7 @@ mod tests {
 
     #[test]
     fn malformed_bodies_are_rejected() {
-        let (tx, cells) = fixture(1);
+        let (tx, cells) = blob_tx_without_blobs(1);
         let mut unverified = UnverifiedBlobTx::default();
         // A body with its blobs isn't an eth/72 body.
         let mut with_blobs = tx.clone();
@@ -262,7 +264,7 @@ mod tests {
             Err(StoreError::Invalid)
         );
         // A body with more blobs than a transaction can carry.
-        let (too_many, _) = fixture(MAX_BLOBS_PER_TX_FUSAKA as u8 + 1);
+        let (too_many, _) = blob_tx_without_blobs(MAX_BLOBS_PER_TX_FUSAKA as u8 + 1);
         assert_eq!(
             unverified.body(PeerId::random(), too_many, usize::MAX),
             Err(StoreError::Invalid)
@@ -272,7 +274,7 @@ mod tests {
 
     #[test]
     fn only_the_first_body_is_kept() {
-        let (tx, _) = fixture(1);
+        let (tx, _) = blob_tx_without_blobs(1);
         let (first, second) = (PeerId::random(), PeerId::random());
         let mut unverified = UnverifiedBlobTx::default();
         assert_eq!(unverified.body(first, tx.clone(), usize::MAX), Ok(()));
@@ -283,7 +285,7 @@ mod tests {
 
     #[test]
     fn overlapping_cells_are_redundant() {
-        let (_, cells) = fixture(1);
+        let (_, cells) = blob_tx_without_blobs(1);
         let mask = BlobCellMask::from_bits(1);
         let mut unverified = UnverifiedBlobTx::<EthPooledTransaction>::default();
         assert_eq!(unverified.cells(mask, cells.get_cells(mask).unwrap(), usize::MAX), Ok(()));
@@ -306,8 +308,8 @@ mod tests {
 
     #[test]
     fn cells_for_another_blob_count_are_malformed() {
-        let (tx, cells) = fixture(2);
-        let (_, single) = fixture(1);
+        let (tx, cells) = blob_tx_without_blobs(2);
+        let (_, single) = blob_tx_without_blobs(1);
         let mask = BlobCellMask::from_bits(1);
         let mut unverified = UnverifiedBlobTx::default();
         // Cells stored before the body are dropped once it shows the blob count differs.
@@ -324,7 +326,7 @@ mod tests {
 
     #[test]
     fn parts_larger_than_the_room_are_not_stored() {
-        let (tx, cells) = fixture(1);
+        let (tx, cells) = blob_tx_without_blobs(1);
         let mask = BlobCellMask::from_bits(1);
         let mut unverified = UnverifiedBlobTx::default();
         assert_eq!(unverified.body(PeerId::random(), tx, 0), Err(StoreError::NoRoom));

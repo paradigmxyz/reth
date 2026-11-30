@@ -11,14 +11,25 @@ use crate::{
     },
     NetworkConfigBuilder, NetworkManager,
 };
-use alloy_primitives::TxHash;
+use alloy_consensus::{Signed, TxEip4844, TxEip4844WithSidecar};
+use alloy_eips::{
+    eip4844::{env_settings::EnvKzgSettings, Blob},
+    eip7594::BlobTransactionSidecarEip7594,
+};
+use alloy_primitives::{Signature, TxHash};
 use reth_eth_wire::EthVersion;
 use reth_eth_wire_types::EthNetworkPrimitives;
+use reth_ethereum_primitives::PooledTransactionVariant;
 use reth_network_api::{PeerKind, PeerRequest, PeerRequestSender};
 use reth_network_peers::PeerId;
+use reth_primitives_traits::SignerRecoverable;
 use reth_storage_api::noop::NoopProvider;
 use reth_tasks::Runtime;
-use reth_transaction_pool::test_utils::{testing_pool, TestPool};
+use reth_transaction_pool::{
+    blobstore::BlobTxCellSidecar,
+    test_utils::{testing_pool, TestPool},
+    EthPooledTransaction, PoolTransaction,
+};
 use secp256k1::SecretKey;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -97,4 +108,34 @@ pub fn new_mock_session_with_capacity(
         ),
         to_mock_session_rx,
     )
+}
+
+/// Returns an eth/72 blob transaction without blobs and all the cells of its `blobs` distinct
+/// blobs. The same `blobs` always gives the same transaction and cells.
+pub fn blob_tx_without_blobs(blobs: u8) -> (EthPooledTransaction, BlobTxCellSidecar) {
+    let blobs = (0..blobs)
+        .map(|index| {
+            // The last byte of the first field element keeps it below the modulus.
+            let mut blob = Blob::default();
+            blob[31] = index;
+            blob
+        })
+        .collect();
+    let full = BlobTransactionSidecarEip7594::try_from_blobs(blobs).unwrap();
+    let cells = BlobTxCellSidecar::from_full(&full, EnvKzgSettings::Default.get()).unwrap();
+    let tx = TxEip4844 {
+        chain_id: 1,
+        gas_limit: 100_000,
+        max_fee_per_gas: 20_000_000_000,
+        max_priority_fee_per_gas: 1_000_000_000,
+        max_fee_per_blob_gas: 20_000_000_000,
+        blob_versioned_hashes: cells.versioned_hashes().collect(),
+        ..Default::default()
+    };
+    let tx = Signed::new_unhashed(
+        TxEip4844WithSidecar { tx, sidecar: cells.without_blobs().into() },
+        Signature::test_signature(),
+    );
+    let pooled = PooledTransactionVariant::Eip4844(tx).try_into_recovered().unwrap();
+    (EthPooledTransaction::from_pooled(pooled), cells)
 }

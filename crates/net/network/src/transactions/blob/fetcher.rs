@@ -505,7 +505,7 @@ struct BlobFetcherMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transactions::blob::tests::fixture;
+    use crate::test_utils::transactions::blob_tx_without_blobs;
     use alloy_eips::eip7594::{CELLS_PER_EXT_BLOB, MAX_BLOBS_PER_TX_FUSAKA};
     use futures::task::noop_waker_ref;
     use reth_eth_wire::{EthNetworkPrimitives, EthVersion};
@@ -619,7 +619,7 @@ mod tests {
 
     #[tokio::test]
     async fn fetches_the_cells_needed_to_rebuild_the_blobs() {
-        let (tx, cells) = fixture(2);
+        let (tx, cells) = blob_tx_without_blobs(2);
         let hash = *tx.hash();
         let id = PeerId::random();
         let (metadata, mut rx) = peer(id);
@@ -650,7 +650,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_reply_falls_back_to_another_peer() {
-        let (tx, cells) = fixture(1);
+        let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
         let (first, second) = (PeerId::random(), PeerId::random());
         let (p1, mut rx1) = peer(first);
@@ -673,7 +673,7 @@ mod tests {
 
     #[tokio::test]
     async fn short_reply_requests_the_rest() {
-        let (tx, cells) = fixture(1);
+        let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
         let id = PeerId::random();
         let (metadata, mut rx) = peer(id);
@@ -697,7 +697,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_cells_drop_the_transaction() {
-        let (tx, cells) = fixture(1);
+        let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
         let id = PeerId::random();
         let (metadata, mut rx) = peer(id);
@@ -720,7 +720,7 @@ mod tests {
 
     #[tokio::test]
     async fn checks_that_finish_together_are_returned_together() {
-        let txs = [fixture(1).0, fixture(2).0];
+        let txs = [blob_tx_without_blobs(1).0, blob_tx_without_blobs(2).0];
         let id = PeerId::random();
         let mut fetcher = BlobFetcher::new();
         fetcher.verifications.push(Box::pin(async move { (B256::ZERO, None) }));
@@ -733,7 +733,7 @@ mod tests {
 
     #[tokio::test]
     async fn complete_transaction_outlives_its_last_provider() {
-        let (tx, cells) = fixture(1);
+        let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
         let id = PeerId::random();
         let mut fetcher = BlobFetcher::new();
@@ -748,7 +748,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_reply_does_not_advance_a_newer_fetch() {
-        let (tx, cells) = fixture(1);
+        let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
         let id = PeerId::random();
         let (metadata, mut rx) = peer(id);
@@ -777,7 +777,7 @@ mod tests {
 
     #[tokio::test]
     async fn disconnected_provider_leaves_the_rest_to_another_peer() {
-        let (tx, cells) = fixture(1);
+        let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
         let (first, second) = (PeerId::random(), PeerId::random());
         let (p1, mut rx1) = peer(first);
@@ -806,7 +806,7 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_reply_leaves_the_rest_to_another_peer() {
-        let (tx, cells) = fixture(1);
+        let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
         let (first, second) = (PeerId::random(), PeerId::random());
         let (p1, mut rx1) = peer(first);
@@ -820,7 +820,7 @@ mod tests {
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut rx1);
         // The first peer sends the cells of two blobs for a one-blob transaction.
-        let cells_of_two = fixture(2).1.get_cells(DATA_COLUMNS).unwrap();
+        let cells_of_two = blob_tx_without_blobs(2).1.get_cells(DATA_COLUMNS).unwrap();
         response
             .send(Ok(Cells {
                 hashes: vec![hash],
@@ -835,7 +835,7 @@ mod tests {
         assert_eq!(next_transactions(&mut fetcher, &peers).await.len(), 1);
 
         // Without another peer for the missing columns, the body and cells are dropped.
-        let (tx, _) = fixture(3);
+        let (tx, _) = blob_tx_without_blobs(3);
         let hash = *tx.hash();
         fetcher.announce(hash, first, ALL_COLUMNS);
         fetcher.announce(hash, second, BlobCellMask::from_bits(1));
@@ -845,7 +845,7 @@ mod tests {
         response
             .send(Ok(Cells {
                 hashes: vec![hash],
-                cells: vec![fixture(2).1.get_cells(DATA_COLUMNS).unwrap()],
+                cells: vec![blob_tx_without_blobs(2).1.get_cells(DATA_COLUMNS).unwrap()],
                 cell_mask: request.cell_mask,
             }))
             .unwrap();
@@ -856,7 +856,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_buffer_defers_requests_and_keeps_providers() {
-        let (tx, cells) = fixture(1);
+        let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
         let id = PeerId::random();
         let (metadata, mut rx) = peer(id);
@@ -891,7 +891,7 @@ mod tests {
         let peers = HashMap::from_iter([(id, metadata)]);
         let mut fetcher = BlobFetcher::new();
         for blobs in 1..=MAX_INFLIGHT_REQUESTS_PER_PEER as u8 + 1 {
-            let (tx, _) = fixture(blobs);
+            let (tx, _) = blob_tx_without_blobs(blobs);
             fetcher.announce(*tx.hash(), id, ALL_COLUMNS);
             assert!(fetcher.body(id, tx));
         }
@@ -905,7 +905,7 @@ mod tests {
 
     #[test]
     fn body_that_does_not_fit_stops_the_fetch() {
-        let (tx, _) = fixture(1);
+        let (tx, _) = blob_tx_without_blobs(1);
         let id = PeerId::random();
         let mut fetcher = BlobFetcher::new();
         fetcher.announce(*tx.hash(), id, ALL_COLUMNS);
@@ -917,7 +917,7 @@ mod tests {
 
     #[test]
     fn expiry_drops_bodies_cells_and_slots() {
-        let (tx, _) = fixture(1);
+        let (tx, _) = blob_tx_without_blobs(1);
         let id = PeerId::random();
         let mut fetcher = BlobFetcher::new();
         fetcher.announce(*tx.hash(), id, ALL_COLUMNS);
@@ -941,7 +941,7 @@ mod tests {
         fetcher.announce(B256::random(), second, ALL_COLUMNS);
         assert_eq!(fetcher.pending.len(), MAX_PENDING_PER_PEER + 1);
         // Bodies of transactions that aren't pending aren't stored.
-        assert!(fetcher.body(first, fixture(1).0));
+        assert!(fetcher.body(first, blob_tx_without_blobs(1).0));
         assert_eq!(fetcher.bytes, 0);
         // A removed transaction frees a slot for its peer.
         fetcher.remove(&hashes[0]);
