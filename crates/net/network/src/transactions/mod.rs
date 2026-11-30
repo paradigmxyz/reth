@@ -840,14 +840,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         }
 
         // eth/72 peers announce the cells they keep of each blob transaction.
-        if let Some(mask) = announcement.cell_mask() {
-            let mask = BlobCellMask::new(mask);
-            for tx in announcement.iter() {
-                if tx.metadata.is_some_and(|metadata| metadata.tx_type == EIP4844_TX_TYPE_ID) {
-                    self.blob_fetcher.announce(tx.hash, peer_id, mask);
-                }
-            }
-        }
+        self.blob_fetcher.on_announcement(peer_id, &announcement);
 
         trace!(target: "net::tx::propagation",
             peer_id=format!("{peer_id:#}"),
@@ -1610,6 +1603,25 @@ where
         }
     }
 
+    /// Queues the blob transactions whose cells passed their check, each with the peer that sent
+    /// its body, skipping those with an import already in flight.
+    fn import_verified_blob_transactions(&mut self, verified: Vec<(PeerId, Pool::Transaction)>) {
+        // An import of the same transaction already in flight decides it, as in
+        // `import_transactions`, so each import keeps its own peer.
+        let txs = verified
+            .into_iter()
+            .filter(|(peer_id, tx)| match self.transactions_by_peers.entry(*tx.hash()) {
+                Entry::Occupied(_) => false,
+                Entry::Vacant(entry) => {
+                    entry.insert(smallvec::smallvec![*peer_id]);
+                    true
+                }
+            })
+            .map(|(_, tx)| tx)
+            .collect();
+        self.import_recovered_transactions(txs);
+    }
+
     /// Processes a [`FetchEvent`].
     fn on_fetch_event(&mut self, fetch_event: FetchEvent<N::PooledTransaction>) {
         match fetch_event {
@@ -1720,16 +1732,9 @@ where
 
         // Import blob transactions whose cells passed their check.
         if this.has_capacity_for_pending_pool_imports() &&
-            let Poll::Ready((peer_id, tx)) = this.blob_fetcher.poll(cx, &this.peers)
+            let Poll::Ready(verified) = this.blob_fetcher.poll(cx, &this.peers)
         {
-            // An import of the same transaction already in flight decides it, as in
-            // `import_transactions`, so each import keeps its own peer.
-            if !this.transactions_by_peers.contains_key(tx.hash()) {
-                this.transactions_by_peers.insert(*tx.hash(), smallvec::smallvec![peer_id]);
-                this.import_recovered_transactions(vec![tx]);
-            }
-            // Other checks may have finished too.
-            cx.waker().wake_by_ref();
+            this.import_verified_blob_transactions(verified);
         }
 
         // Remember whether response polling stopped at capacity so imports completing below
