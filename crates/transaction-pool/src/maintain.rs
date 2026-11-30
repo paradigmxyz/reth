@@ -10,8 +10,8 @@ use crate::{
 use alloy_consensus::{transaction::TxHashRef, BlockHeader, Typed2718};
 use alloy_eips::{BlockNumberOrTag, Decodable2718};
 use alloy_primitives::{
-    map::{AddressSet, B256Set, HashSet},
-    Address, BlockHash, BlockNumber, Bytes,
+    map::{AddressSet, HashSet},
+    Address, BlockHash, BlockNumber, Bytes, TxHash,
 };
 use alloy_rlp::Encodable;
 use futures_util::{
@@ -185,6 +185,11 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
     // eviction interval for stale non local txs
     let mut stale_eviction_interval = time::interval(config.max_tx_lifetime);
 
+    // Failed pure-rewind lookups retain transactions until the next usable canonical event.
+    // Consecutive failures only remove more of the retained chain; a nonempty commit supplies a
+    // tip.
+    let mut reverted_transactions = Vec::new();
+
     // toggle for the first notification
     let mut first_event = true;
 
@@ -248,9 +253,7 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
             if let BlobStoreUpdates::Finalized(blobs) =
                 blob_store_tracker.on_finalized_block(finalized)
             {
-                metrics.inc_deleted_tracked_blobs(blobs.len());
-                // remove all finalized blobs from the blob store
-                pool.delete_blobs(blobs);
+                metrics.inc_deleted_tracked_blobs(delete_finalized_blobs(&pool, blobs));
             }
             // and also do periodic cleanup, deletions of replaced or evicted blobs are only queued
             // in the blob store until this runs, and queued blobs still count towards its length
@@ -342,6 +345,32 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
             CanonStateNotification::Reorg { old, new } => {
                 let (old_blocks, old_state) = old.inner();
                 let (new_blocks, new_state) = new.inner();
+                blob_store_tracker.remove_blocks(old_blocks.iter().map(|(number, _)| *number));
+                // Retain removed transactions before any fallible retained-tip lookup.
+                reverted_transactions.extend(old_blocks.transactions_with_sender().filter_map(
+                    |(signer, tx)| {
+                        let tx = tx.clone().with_signer(*signer);
+                        if tx.is_eip4844() {
+                            // reorged blobs no longer include the blob, which is necessary for
+                            // validating the transaction. Even though the transaction could have
+                            // been validated previously, we still need the blob in order to
+                            // accurately set the transaction's
+                            // encoded-length which is propagated over the network.
+                            pool.get_blob(*tx.tx_hash())
+                                .ok()
+                                .flatten()
+                                .map(Arc::unwrap_or_clone)
+                                .and_then(|sidecar| {
+                                    <P as TransactionPool>::Transaction::try_from_eip4844(
+                                        tx, sidecar,
+                                    )
+                                })
+                        } else {
+                            <P as TransactionPool>::Transaction::try_from_consensus(tx).ok()
+                        }
+                    },
+                ));
+
                 let fork_hash = old_blocks.first().parent_hash();
                 let rewind_tip;
                 let (new_tip, new_parent_hash) = if let Some(tip) = event.tip_checked() {
@@ -413,38 +442,8 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 // we can use extend here because they are unique
                 changed_accounts.extend(new_changed_accounts.into_iter().map(|entry| entry.0));
 
-                // all transactions mined in the new chain
+                // All transactions mined in the new chain are removed from the pool.
                 let mined_transactions = new_blocks.transaction_hashes_vec();
-                let new_mined_transactions =
-                    mined_transactions.iter().copied().collect::<B256Set>();
-
-                // update the pool then re-inject the pruned transactions
-                // find all transactions that were mined in the old chain but not in the new chain
-                let pruned_old_transactions = old_blocks
-                    .transactions_with_sender()
-                    .filter(|(_, tx)| !new_mined_transactions.contains(tx.tx_hash()))
-                    .filter_map(|(signer, tx)| {
-                        let tx = tx.clone().with_signer(*signer);
-                        if tx.is_eip4844() {
-                            // reorged blobs no longer include the blob, which is necessary for
-                            // validating the transaction. Even though the transaction could have
-                            // been validated previously, we still need the blob in order to
-                            // accurately set the transaction's
-                            // encoded-length which is propagated over the network.
-                            pool.get_blob(*tx.tx_hash())
-                                .ok()
-                                .flatten()
-                                .map(Arc::unwrap_or_clone)
-                                .and_then(|sidecar| {
-                                    <P as TransactionPool>::Transaction::try_from_eip4844(
-                                        tx, sidecar,
-                                    )
-                                })
-                        } else {
-                            <P as TransactionPool>::Transaction::try_from_consensus(tx).ok()
-                        }
-                    })
-                    .collect::<Vec<_>>();
 
                 // update the pool first
                 let update = CanonicalStateUpdate {
@@ -457,15 +456,6 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                     update_kind: PoolUpdateKind::Reorg,
                 };
                 pool.on_canonical_state_change(update);
-
-                // all transactions that were mined in the old chain but not in the new chain need
-                // to be re-injected
-                //
-                // Note: we no longer know if the tx was local or external
-                // Because the transactions are not finalized, the corresponding blobs are still in
-                // blob store (if we previously received them from the network)
-                metrics.inc_reinserted_transactions(pruned_old_transactions.len());
-                let _ = pool.add_external_transactions(pruned_old_transactions).await;
 
                 // keep track of new mined blob transactions
                 blob_store_tracker.add_new_chain_blocks(&new_blocks);
@@ -509,46 +499,56 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                         update_kind: PoolUpdateKind::Commit,
                     };
                     pool.on_canonical_state_change(update);
+                } else {
+                    let mut changed_accounts = Vec::with_capacity(state.state().len());
+                    for acc in state.changed_accounts() {
+                        // we can always clear the dirty flag for this account
+                        dirty_addresses.remove(&acc.address);
+                        changed_accounts.push(acc);
+                    }
 
-                    // keep track of mined blob transactions
-                    blob_store_tracker.add_new_chain_blocks(&blocks);
+                    let mined_transactions = blocks.transaction_hashes_vec();
 
-                    continue
+                    // check if the range of the commit is canonical with the pool's block
+                    if first_block.parent_hash() != pool_info.last_seen_block_hash {
+                        // we received a new canonical chain commit but the commit is not canonical
+                        // with the pool's block, this could happen after
+                        // initial sync or long re-sync
+                        maintained_state = MaintainedPoolState::Drifted;
+                    }
+
+                    // Canonical update
+                    let update = CanonicalStateUpdate {
+                        new_tip: tip.sealed_block(),
+                        pending_block_base_fee,
+                        pending_block_blob_fee,
+                        changed_accounts,
+                        mined_transactions,
+                        update_kind: PoolUpdateKind::Commit,
+                    };
+                    pool.on_canonical_state_change(update);
                 }
-
-                let mut changed_accounts = Vec::with_capacity(state.state().len());
-                for acc in state.changed_accounts() {
-                    // we can always clear the dirty flag for this account
-                    dirty_addresses.remove(&acc.address);
-                    changed_accounts.push(acc);
-                }
-
-                let mined_transactions = blocks.transaction_hashes_vec();
-
-                // check if the range of the commit is canonical with the pool's block
-                if first_block.parent_hash() != pool_info.last_seen_block_hash {
-                    // we received a new canonical chain commit but the commit is not canonical with
-                    // the pool's block, this could happen after initial sync or
-                    // long re-sync
-                    maintained_state = MaintainedPoolState::Drifted;
-                }
-
-                // Canonical update
-                let update = CanonicalStateUpdate {
-                    new_tip: tip.sealed_block(),
-                    pending_block_base_fee,
-                    pending_block_blob_fee,
-                    changed_accounts,
-                    mined_transactions,
-                    update_kind: PoolUpdateKind::Commit,
-                };
-                pool.on_canonical_state_change(update);
-
                 // keep track of mined blob transactions
                 blob_store_tracker.add_new_chain_blocks(&blocks);
             }
         }
+
+        if !reverted_transactions.is_empty() {
+            let mined = event.committed().inner().0.transaction_hashes_set();
+            reverted_transactions.retain(|tx| !mined.contains(tx.hash()));
+            metrics.inc_reinserted_transactions(reverted_transactions.len());
+            let _ =
+                pool.add_external_transactions(std::mem::take(&mut reverted_transactions)).await;
+        }
     }
+}
+
+/// Finality can advance before the queued replacement commit is consumed.
+fn delete_finalized_blobs(pool: &impl TransactionPoolExt, blobs: Vec<TxHash>) -> usize {
+    let blobs = blobs.into_iter().filter(|hash| pool.get(hash).is_none()).collect::<Vec<_>>();
+    let deleted = blobs.len();
+    pool.delete_blobs(blobs);
+    deleted
 }
 
 struct FinalizedBlockTracker {
@@ -810,7 +810,7 @@ mod tests {
     use crate::{
         blobstore::InMemoryBlobStore,
         error::{InvalidPoolTransactionError, PoolErrorKind},
-        test_utils::TransactionBuilder,
+        test_utils::{testing_pool, MockTransaction, TransactionBuilder},
         validate::EthTransactionValidatorBuilder,
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin,
     };
@@ -1065,5 +1065,120 @@ mod tests {
             assert_eq!(pool.block_info().last_seen_block_hash, expected.hash());
             assert_eq!(pool.block_info().last_seen_block_number, expected.number());
         }
+    }
+
+    #[tokio::test]
+    async fn failed_rewind_tip_lookup_reinserts_transactions_after_replacement_commit() {
+        let provider = MockEthProvider::default().with_genesis_block();
+        let tx = TransactionBuilder::default()
+            .gas_limit(21_000)
+            .max_fee_per_gas(1_000_000_000)
+            .to(Address::ZERO)
+            .into_eip1559()
+            .try_into_recovered()
+            .unwrap();
+        let hash = *tx.tx_hash();
+        provider.add_account(tx.signer(), ExtendedAccount::new(0, U256::MAX));
+        let retained_hash = B256::repeat_byte(0x11);
+        let block = |transactions, extra_data| {
+            RecoveredBlock::<Block>::new_unhashed(
+                Block {
+                    header: Header {
+                        number: 2,
+                        parent_hash: retained_hash,
+                        gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
+                        extra_data,
+                        ..Default::default()
+                    },
+                    body: alloy_consensus::BlockBody { transactions, ..Default::default() },
+                },
+                vec![tx.signer()],
+            )
+        };
+        let removed = block(vec![tx.clone().into_inner()], Default::default());
+        let replacement = RecoveredBlock::<Block>::new_unhashed(
+            Block {
+                header: Header {
+                    number: 2,
+                    parent_hash: retained_hash,
+                    gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
+                    extra_data: Bytes::from_static(b"B"),
+                    ..Default::default()
+                },
+                body: Default::default(),
+            },
+            Default::default(),
+        );
+        provider.add_block(replacement.hash(), replacement.sealed_block().clone().into_block());
+        let blob_store = InMemoryBlobStore::default();
+        let validator =
+            EthTransactionValidatorBuilder::new(provider.clone(), EthEvmConfig::mainnet())
+                .build::<EthPooledTransaction, _>(blob_store.clone());
+        let pool =
+            Pool::new(validator, CoinbaseTipOrdering::default(), blob_store, Default::default());
+        pool.add_transaction(
+            TransactionOrigin::External,
+            EthPooledTransaction::try_from_consensus(tx).unwrap(),
+        )
+        .await
+        .unwrap();
+        let old = Arc::new(Chain::<EthPrimitives>::new(
+            [removed],
+            Default::default(),
+            Default::default(),
+        ));
+        let events = [
+            CanonStateNotification::Commit { new: old.clone() },
+            CanonStateNotification::Reorg { old, new: Default::default() },
+            CanonStateNotification::Commit {
+                new: Arc::new(Chain::new([replacement], Default::default(), Default::default())),
+            },
+        ];
+        let observed_pool = pool.clone();
+        let stream =
+            futures::stream::iter(events.into_iter().enumerate()).map(move |(index, event)| {
+                if index == 1 {
+                    assert!(observed_pool.get(&hash).is_none(), "A2 mined the transaction");
+                }
+                event
+            });
+        time::timeout(
+            Duration::from_secs(10),
+            maintain_transaction_pool(
+                provider,
+                pool.clone(),
+                stream,
+                Runtime::test(),
+                Default::default(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            pool.get(&hash).is_some(),
+            "the failed lookup must not discard the reverted transaction"
+        );
+    }
+
+    #[tokio::test]
+    async fn finalization_does_not_delete_a_reinserted_pooled_sidecar() {
+        let pool = testing_pool();
+        let tx = MockTransaction::eip4844();
+        let hash = *tx.hash();
+        pool.add_transaction(TransactionOrigin::External, tx).await.unwrap();
+        assert!(pool.get_blob(hash).unwrap().is_some());
+        let mut tracker = BlobStoreCanonTracker::default();
+        tracker.add_block(2, [hash]);
+        let BlobStoreUpdates::Finalized(blobs) = tracker.on_finalized_block(2) else {
+            panic!("expected finalized candidates")
+        };
+        assert_eq!(delete_finalized_blobs(&pool, blobs), 0);
+        pool.cleanup_blobs();
+        assert!(pool.get(&hash).is_some());
+        assert!(pool.get_blob(hash).unwrap().is_some());
+        pool.remove_transactions(vec![hash]);
+        assert_eq!(delete_finalized_blobs(&pool, vec![hash]), 1);
+        pool.cleanup_blobs();
+        assert!(pool.get_blob(hash).unwrap().is_none());
     }
 }

@@ -74,6 +74,14 @@ impl BlobStoreCanonTracker {
             BlobStoreUpdates::Finalized(finalized)
         }
     }
+
+    /// Stops tracking reverted blocks without deleting their sidecars, which may return to the
+    /// pool.
+    pub(crate) fn remove_blocks(&mut self, numbers: impl IntoIterator<Item = BlockNumber>) {
+        for number in numbers {
+            self.blob_txs_in_blocks.remove(&number);
+        }
+    }
 }
 
 /// Updates that should be applied to the blob store.
@@ -184,5 +192,19 @@ mod tests {
         assert_eq!(tracker.blob_txs_in_blocks.get(&10).unwrap(), &vec![tx1_hash, tx2_hash]);
         // No transactions should be in the block containing non-EIP-4844 transactions
         assert!(tracker.blob_txs_in_blocks.get(&11).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pure_rewind_removes_old_sidecars_from_finalization_tracking() {
+        let mut tracker = BlobStoreCanonTracker::default();
+        let retained = B256::repeat_byte(1);
+        let reverted = B256::repeat_byte(2);
+        tracker.add_block(1, [retained]);
+        tracker.add_block(2, [reverted]);
+        tracker.remove_blocks([2]);
+        // Replacement-chain finality arrives before its queued commit is consumed.
+        assert_eq!(tracker.on_finalized_block(2), BlobStoreUpdates::Finalized(vec![retained]));
+        tracker.add_block(2, [reverted]);
+        assert_eq!(tracker.on_finalized_block(2), BlobStoreUpdates::Finalized(vec![reverted]));
     }
 }

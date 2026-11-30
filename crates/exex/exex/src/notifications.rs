@@ -317,14 +317,13 @@ pub struct ExExNotificationsWithHead<P, E>
 where
     E: ConfigureEvm,
 {
-    /// The node's local head at launch.
+    /// The catch-up target, initialized at launch and rebased when a reversion arrives.
     initial_local_head: BlockNumHash,
     provider: P,
     evm_config: E,
     notifications: Receiver<ExExNotification<E::Primitives>>,
     wal_handle: WalHandle<E::Primitives>,
-    /// The exex head at launch, moved to the fork block when a notification yielded to the ExEx
-    /// reverts it.
+    /// The last head delivered to the ExEx, initialized from its launch checkpoint.
     initial_exex_head: ExExHead,
 
     /// If true, then we need to check if the ExEx head is on the canonical chain and if not,
@@ -473,12 +472,52 @@ where
         Ok(())
     }
 
-    /// Moves the ExEx head to the fork block if the notification yielded to the ExEx reverts it,
-    /// so that commits of the new branch at or below the old head are not skipped.
-    fn revert_exex_head(&mut self, notification: &ExExNotification<E::Primitives>) {
-        if let Some(reverted) = notification.reverted_chain() {
+    /// Tracks the head actually delivered, including progress made by backfill.
+    fn update_exex_head(&mut self, notification: &ExExNotification<E::Primitives>) {
+        if let Some(committed) = notification.committed_chain() {
+            self.initial_exex_head.block = committed.tip().num_hash();
+        } else if let Some(reverted) = notification.reverted_chain() {
             rewind_to_fork_block(&mut self.initial_exex_head.block, &reverted);
         }
+    }
+
+    /// Cancels stale backfill and rebuilds its target from the reversion before polling it again.
+    /// Only already-delivered blocks need a revert; undelivered buffered events are replaced by
+    /// canonical backfill up to the new target.
+    fn rebase_backfill(
+        &mut self,
+        notification: &ExExNotification<E::Primitives>,
+    ) -> Option<ExExNotification<E::Primitives>> {
+        let old = notification.reverted_chain()?;
+        self.backfill_job = None;
+        self.pending_notifications.clear();
+        self.initial_local_head = notification
+            .committed_chain()
+            .map_or_else(|| old.fork_block(), |new| new.tip().num_hash());
+        self.pending_check_backfill = true;
+
+        let delivered = self.initial_exex_head.block;
+        if old.block_number(delivered.hash) != Some(delivered.number) {
+            return None
+        }
+        let old = if old.tip().number() == delivered.number {
+            old
+        } else {
+            let mut prefix = Chain::new(
+                old.blocks().range(..=delivered.number).map(|(_, block)| Arc::clone(block)),
+                old.execution_outcome_at_block(delivered.number)?,
+                old.trie_data()
+                    .range(..=delivered.number)
+                    .map(|(number, data)| (*number, data.clone()))
+                    .collect(),
+            );
+            for (number, bal) in old.bals().range(..=delivered.number) {
+                prefix.insert_bal(*number, Arc::clone(bal));
+            }
+            Arc::new(prefix)
+        };
+        self.initial_exex_head.block = old.fork_block();
+        Some(ExExNotification::ChainReverted { old })
     }
 }
 
@@ -523,7 +562,7 @@ where
         }
 
         // 3. If backfill is in progress yield new notifications
-        if let Some(backfill_job) = &mut this.backfill_job {
+        if this.backfill_job.is_some() {
             debug!(target: "exex::notifications", "Polling backfill job");
 
             // Drain the notification channel to prevent backpressure from stalling the
@@ -535,13 +574,12 @@ where
             // notifications beyond the backfill range are buffered for delivery after the
             // backfill completes.
             while let Poll::Ready(Some(notification)) = this.notifications.poll_recv(cx) {
-                // Always buffer revert-containing notifications (ChainReverted,
-                // ChainReorged) because the backfill job only re-delivers
-                // ChainCommitted from the database. Discarding a reorg here would
-                // leave the ExEx unaware of the fork switch.
                 if notification.reverted_chain().is_some() {
-                    this.pending_notifications.push_back(notification);
-                    continue;
+                    if let Some(reverted) = this.rebase_backfill(&notification) {
+                        return Poll::Ready(Some(Ok(reverted)))
+                    }
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending
                 }
                 if let Some(committed) = notification.committed_chain() &&
                     committed.tip().number() <= this.initial_local_head.number
@@ -553,8 +591,11 @@ where
                 this.pending_notifications.push_back(notification);
             }
 
-            if let Some(chain) = ready!(backfill_job.poll_next_unpin(cx)).transpose()? {
+            if let Some(backfill_job) = &mut this.backfill_job &&
+                let Some(chain) = ready!(backfill_job.poll_next_unpin(cx)).transpose()?
+            {
                 debug!(target: "exex::notifications", range = ?chain.range(), "Backfill job returned a chain");
+                this.initial_exex_head.block = chain.tip().num_hash();
                 return Poll::Ready(Some(Ok(ExExNotification::ChainCommitted {
                     new: Arc::new(chain),
                 })))
@@ -566,7 +607,7 @@ where
 
         // 4. Deliver any notifications that were buffered during backfill
         if let Some(notification) = this.pending_notifications.pop_front() {
-            this.revert_exex_head(&notification);
+            this.update_exex_head(&notification);
             return Poll::Ready(Some(Ok(notification)))
         }
 
@@ -591,7 +632,7 @@ where
                     continue
                 }
             }
-            this.revert_exex_head(&notification);
+            this.update_exex_head(&notification);
 
             return Poll::Ready(Some(Ok(notification)))
         }
@@ -923,14 +964,14 @@ mod tests {
         )
         .with_head(ExExHead { block: a1.num_hash() });
 
-        // The backfill of A2 comes first, and the revert is buffered meanwhile.
-        let Some(ExExNotification::ChainCommitted { new }) =
+        // Cancel A2's backfill before reading it. Only the already-delivered A1 is reverted.
+        let Some(ExExNotification::ChainReverted { old }) =
             notifications.next().await.transpose()?
         else {
-            panic!("expected the backfill of A2")
+            panic!("expected the revert of A1")
         };
-        assert_eq!(new.tip().num_hash(), a2.num_hash());
-        assert_eq!(notifications.next().await.transpose()?, Some(revert));
+        assert_eq!(old.first().num_hash(), a1.num_hash());
+        assert_eq!(old.tip().num_hash(), a1.num_hash());
 
         notifications_tx.send(commit.clone()).await?;
         drop(notifications_tx);
@@ -1366,6 +1407,177 @@ mod tests {
         let probe = notifications.next().await.transpose()?;
         assert_eq!(probe, Some(probe_notification));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rewind_rebases_backfill_and_keeps_replacement_commits_below_the_old_target(
+    ) -> eyre::Result<()> {
+        for partial_backfill in [false, true] {
+            let temp_dir = tempfile::tempdir()?;
+            let wal = Wal::new(temp_dir.path())?;
+            let factory = create_test_provider_factory();
+            let genesis = init_genesis(&factory)?;
+            let provider = BlockchainProvider::new(factory.clone())?;
+            let mut parent = genesis;
+            let mut rng = generators::rng();
+            let blocks = (1..=11)
+                .map(|number| {
+                    let block = random_block(
+                        &mut rng,
+                        number,
+                        BlockParams {
+                            parent: Some(parent),
+                            tx_count: Some(0),
+                            ..Default::default()
+                        },
+                    )
+                    .try_recover()
+                    .unwrap();
+                    parent = block.hash();
+                    block
+                })
+                .collect::<Vec<_>>();
+            let rw = factory.provider_rw()?;
+            for block in &blocks[..5] {
+                rw.insert_block(block)?;
+            }
+            rw.commit()?;
+            let (tx, rx) = mpsc::channel(8);
+            let mut notifications = ExExNotificationsWithoutHead::new(
+                blocks[9].num_hash(),
+                provider,
+                EthEvmConfig::mainnet(),
+                rx,
+                wal.handle(),
+            )
+            .with_head(ExExHead { block: BlockNumHash::new(0, genesis) })
+            .with_backfill_thresholds(ExecutionStageThresholds {
+                max_blocks: Some(2),
+                ..Default::default()
+            });
+            let retained = if partial_backfill {
+                // Queue a stale commit above the old target before the first backfill batch.
+                tx.send(ExExNotification::ChainCommitted {
+                    new: Arc::new(Chain::new(
+                        [blocks[10].clone()],
+                        Default::default(),
+                        BTreeMap::new(),
+                    )),
+                })
+                .await?;
+                let Some(ExExNotification::ChainCommitted { new }) =
+                    notifications.next().await.transpose()?
+                else {
+                    panic!("expected initial backfill")
+                };
+                assert_eq!(new.tip().number(), 2);
+                &blocks[0]
+            } else {
+                &blocks[4]
+            };
+            let removed = blocks
+                .iter()
+                .filter(|block| {
+                    block.number() > retained.number() && (partial_backfill || block.number() <= 10)
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            tx.send(ExExNotification::ChainReverted {
+                old: Arc::new(Chain::new(removed, Default::default(), BTreeMap::new())),
+            })
+            .await?;
+            if partial_backfill {
+                let Some(ExExNotification::ChainReverted { old }) =
+                    notifications.next().await.transpose()?
+                else {
+                    panic!("expected delivered prefix revert")
+                };
+                assert_eq!(old.len(), 1);
+                assert_eq!(old.tip().num_hash(), blocks[1].num_hash());
+            } else {
+                // Only blocks 1..=5 exist in the provider: polling the original job through 10
+                // fails.
+                for tip in [2, 4, 5] {
+                    let Some(ExExNotification::ChainCommitted { new }) =
+                        notifications.next().await.transpose()?
+                    else {
+                        panic!("expected rebased backfill")
+                    };
+                    assert_eq!(new.tip().number(), tip);
+                }
+            }
+            let replacement = random_block(
+                &mut rng,
+                retained.number() + 1,
+                BlockParams {
+                    parent: Some(retained.hash()),
+                    tx_count: Some(0),
+                    ..Default::default()
+                },
+            )
+            .try_recover()?;
+            let committed = ExExNotification::ChainCommitted {
+                new: Arc::new(Chain::new([replacement], Default::default(), BTreeMap::new())),
+            };
+            tx.send(committed.clone()).await?;
+            drop(tx);
+            assert_eq!(notifications.next().await.transpose()?, Some(committed));
+            assert_eq!(notifications.next().await.transpose()?, None);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reorg_during_backfill_rebases_to_the_committed_tip() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let wal = Wal::new(temp_dir.path())?;
+        let factory = create_test_provider_factory();
+        let genesis = init_genesis(&factory)?;
+        let provider = BlockchainProvider::new(factory)?;
+        let mut rng = generators::rng();
+        let mut sibling = || {
+            random_block(
+                &mut rng,
+                1,
+                BlockParams { parent: Some(genesis), tx_count: Some(0), ..Default::default() },
+            )
+            .try_recover()
+        };
+        let a1 = sibling()?;
+        let b1 = sibling()?;
+        let a2 = random_block(
+            &mut generators::rng(),
+            2,
+            BlockParams { parent: Some(a1.hash()), tx_count: Some(0), ..Default::default() },
+        )
+        .try_recover()?;
+        let node_head = a2.num_hash();
+        let rw = provider.database_provider_rw()?;
+        rw.insert_block(&b1)?;
+        rw.commit()?;
+        let (tx, rx) = mpsc::channel(1);
+        tx.send(ExExNotification::ChainReorged {
+            old: Arc::new(Chain::new([a1, a2], Default::default(), BTreeMap::new())),
+            new: Arc::new(Chain::new([b1.clone()], Default::default(), BTreeMap::new())),
+        })
+        .await?;
+        drop(tx);
+        let mut notifications = ExExNotificationsWithoutHead::new(
+            node_head,
+            provider,
+            EthEvmConfig::mainnet(),
+            rx,
+            wal.handle(),
+        )
+        .with_head(ExExHead { block: BlockNumHash::new(0, genesis) });
+        let Some(ExExNotification::ChainCommitted { new }) =
+            notifications.next().await.transpose()?
+        else {
+            panic!("expected replacement backfill")
+        };
+        assert_eq!(new.tip().num_hash(), b1.num_hash());
+        assert_eq!(notifications.next().await.transpose()?, None);
         Ok(())
     }
 }
