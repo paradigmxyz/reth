@@ -157,8 +157,13 @@ where
         // Deprioritize background threads spawned by tracing/OTel libraries.
         reth_tasks::utils::deprioritize_background_threads();
 
-        // Install the prometheus recorder to be sure to record all metrics
-        install_prometheus_recorder();
+        // Install the prometheus recorder to be sure to record all metrics. Its histograms keep
+        // every sample until an upkeep pass drains them, and the node is the only command that
+        // would otherwise start the upkeep, so long-running commands such as `init-state` or
+        // `stage run` would hold every sample until they exit. `spawn_upkeep` spawns onto the
+        // Tokio runtime, so it has to be called from inside it.
+        let recorder = install_prometheus_recorder();
+        runner.block_on(async { recorder.spawn_upkeep() });
 
         run_commands_with::<C, Ext, Rpc, N, SubCmd>(self.cli, runner, components, launcher)
     }
