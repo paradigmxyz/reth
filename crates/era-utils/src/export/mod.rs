@@ -159,7 +159,8 @@ type BodyOf<P> = <<P as BlockReader>::Block as Block>::Body;
 /// [`ExportConfig::max_blocks_per_file`].
 ///
 /// Returns the paths of the files that were created. A receipt mismatch with the block header
-/// returns an error before the affected chunk is written.
+/// returns an error before the affected chunk is written. Files from earlier chunks remain in
+/// the output directory.
 pub fn export<W, P>(provider: &P, config: &ExportConfig) -> Result<Vec<PathBuf>>
 where
     W: EraBlockWriter,
