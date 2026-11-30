@@ -377,7 +377,10 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                     chain_spec.blob_params_at_timestamp(new_tip.timestamp()),
                 );
 
-                if new_tip.number().abs_diff(pool_info.last_seen_block_number) > max_update_depth {
+                if old.tip().number().saturating_sub(old.fork_block().number) > max_update_depth ||
+                    new_tip.number().abs_diff(pool_info.last_seen_block_number) >
+                        max_update_depth
+                {
                     maintained_state = MaintainedPoolState::Drifted;
                     pool.on_canonical_state_change(CanonicalStateUpdate {
                         new_tip: new_tip.sealed_block(),
@@ -963,63 +966,65 @@ mod tests {
 
     #[tokio::test]
     async fn rewind_reinserts_transactions_with_tip_from_notification() {
-        let provider = MockEthProvider::default().with_genesis_block();
-        let pool = Pool::new(
-            OkValidator::<EthPooledTransaction>::default(),
-            CoinbaseTipOrdering::default(),
-            InMemoryBlobStore::default(),
-            Default::default(),
-        );
-
-        let tip = RecoveredBlock::<Block>::new_sealed(
-            SealedBlock::from_sealed_parts(
-                SealedHeader::new(
-                    Header {
-                        number: 1,
-                        gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
-                        ..Default::default()
-                    },
-                    B256::random(),
-                ),
+        for max_update_depth in [0, 1] {
+            let provider = MockEthProvider::default().with_genesis_block();
+            let pool = Pool::new(
+                OkValidator::<EthPooledTransaction>::default(),
+                CoinbaseTipOrdering::default(),
+                InMemoryBlobStore::default(),
                 Default::default(),
-            ),
-            Vec::new(),
-        );
-        let tx = TransactionBuilder::default()
-            .gas_limit(21_000)
-            .max_fee_per_gas(1_000_000_000)
-            .to(Address::ZERO)
-            .into_eip1559();
-        let hash = *tx.tx_hash();
-        let (tx, signer) = tx.try_into_recovered().unwrap().into_parts();
-        let reverted = RecoveredBlock::<Block>::new_sealed(
-            SealedBlock::from_sealed_parts(
-                SealedHeader::new(
-                    Header { number: 2, parent_hash: tip.hash(), ..Default::default() },
-                    B256::random(),
+            );
+
+            let tip = RecoveredBlock::<Block>::new_sealed(
+                SealedBlock::from_sealed_parts(
+                    SealedHeader::new(
+                        Header {
+                            number: 0,
+                            gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
+                            ..Default::default()
+                        },
+                        B256::random(),
+                    ),
+                    Default::default(),
                 ),
-                BlockBody { transactions: vec![tx], ..Default::default() },
-            ),
-            vec![signer],
-        );
+                Vec::new(),
+            );
+            let tx = TransactionBuilder::default()
+                .gas_limit(21_000)
+                .max_fee_per_gas(1_000_000_000)
+                .to(Address::ZERO)
+                .into_eip1559();
+            let hash = *tx.tx_hash();
+            let (tx, signer) = tx.try_into_recovered().unwrap().into_parts();
+            let reverted = RecoveredBlock::<Block>::new_sealed(
+                SealedBlock::from_sealed_parts(
+                    SealedHeader::new(
+                        Header { number: 1, parent_hash: tip.hash(), ..Default::default() },
+                        B256::random(),
+                    ),
+                    BlockBody { transactions: vec![tx], ..Default::default() },
+                ),
+                vec![signer],
+            );
 
-        // The provider only has genesis. The notification is the source of the rewind tip.
-        let tip_hash = tip.hash();
-        let notification: CanonStateNotification = CanonStateNotification::Revert {
-            tip: Arc::new(tip),
-            old: Arc::new(Chain::new(vec![reverted], Default::default(), Default::default())),
-        };
-        let maintain = maintain_transaction_pool(
-            provider,
-            pool.clone(),
-            futures::stream::iter([notification]),
-            Runtime::test(),
-            MaintainPoolConfig::default(),
-        );
-        time::timeout(Duration::from_secs(10), maintain).await.unwrap();
+            // The provider only has genesis. The notification is the source of the rewind tip.
+            let tip_hash = tip.hash();
+            let notification: CanonStateNotification = CanonStateNotification::Revert {
+                tip: Arc::new(tip),
+                old: Arc::new(Chain::new(vec![reverted], Default::default(), Default::default())),
+            };
+            let maintain = maintain_transaction_pool(
+                provider,
+                pool.clone(),
+                futures::stream::iter([notification]),
+                Runtime::test(),
+                MaintainPoolConfig { max_update_depth, ..Default::default() },
+            );
+            time::timeout(Duration::from_secs(10), maintain).await.unwrap();
 
-        assert_eq!(pool.block_info().last_seen_block_hash, tip_hash);
-        assert!(pool.contains(&hash));
+            assert_eq!(pool.block_info().last_seen_block_hash, tip_hash);
+            assert_eq!(pool.contains(&hash), max_update_depth != 0);
+        }
     }
 
     #[test]
