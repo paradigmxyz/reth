@@ -1111,7 +1111,7 @@ impl Discv4Service {
         let key = kad_key(record.id);
         match self.kbuckets.entry(&key) {
             kbucket::Entry::Present(mut entry, old_status)
-                if entry.value().record.udp_addr() == record.udp_addr() =>
+                if entry.value().matches_udp_endpoint(&record) =>
             {
                 // endpoint is now proven
                 entry.value_mut().establish_proof();
@@ -1129,7 +1129,7 @@ impl Discv4Service {
                 }
             }
             kbucket::Entry::Pending(mut entry, mut status)
-                if entry.value().record.udp_addr() == record.udp_addr() =>
+                if entry.value().matches_udp_endpoint(&record) =>
             {
                 // endpoint is now proven
                 entry.value_mut().establish_proof();
@@ -2717,7 +2717,7 @@ impl NodeEntry {
     /// Only a ping from the stored endpoint (IP and UDP port) updates the last timestamp, so that
     /// pings from another endpoint do not defer the re-ping of the stored one.
     fn update_on_ping(&mut self, from: &NodeRecord, last_enr_seq: Option<u64>) -> Option<u64> {
-        if self.record.udp_addr() == from.udp_addr() {
+        if self.matches_udp_endpoint(from) {
             return self.update_with_enr(last_enr_seq)
         }
         std::mem::replace(&mut self.last_enr_seq, last_enr_seq)
@@ -2749,6 +2749,12 @@ impl NodeEntry {
     /// Returns true if the node should be re-pinged.
     fn is_expired(&self) -> bool {
         self.last_seen.elapsed() > (ENDPOINT_PROOF_EXPIRATION / 2)
+    }
+
+    // IPv4 and IPv4-mapped IPv6 addresses can represent the same UDP endpoint.
+    fn matches_udp_endpoint(&self, record: &NodeRecord) -> bool {
+        self.record.udp_port == record.udp_port &&
+            self.record.address.to_canonical() == record.address.to_canonical()
     }
 }
 
@@ -3874,11 +3880,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_ping_from_other_endpoint_does_not_defer_reping() {
-        let (_discv4, mut service) = create_discv4().await;
-
         // Neither another IP nor another UDP port on the stored IP is the stored endpoint.
-        for other in ["127.0.0.2:30303", "127.0.0.1:30304"] {
-            let record = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
+        for (stored, other) in [
+            ("127.0.0.1:30303", "127.0.0.2:30303"),
+            ("127.0.0.1:30303", "127.0.0.1:30304"),
+            ("[::ffff:127.0.0.1]:30303", "127.0.0.1:30304"),
+        ] {
+            let (_discv4, mut service) = create_discv4().await;
+            let record = NodeRecord::new(stored.parse().unwrap(), PeerId::random());
             let other = NodeRecord::new(other.parse().unwrap(), record.id);
             let ping = Ping {
                 from: other.into(),
@@ -3910,6 +3919,33 @@ mod tests {
             service.on_ping(ping, record.udp_addr(), record.id, B256::random());
             assert_eq!(service.on_entry(record.id, NodeEntry::is_expired), Some(false));
         }
+    }
+
+    #[tokio::test]
+    async fn test_ipv4_pong_proves_ipv4_mapped_stored_endpoint() {
+        let (_discv4, mut service) = create_discv4().await;
+        let record = NodeRecord::new("[::ffff:127.0.0.1]:30303".parse().unwrap(), PeerId::random());
+        assert!(service.add_node(record));
+
+        // Model an initial ping that was dropped before it could prove the entry.
+        service.pending_pings.remove(&record.id).unwrap();
+
+        let ipv4_addr = record.into_ipv4_mapped().udp_addr();
+        let ping = Ping {
+            from: record.into(),
+            to: service.local_node_record.into(),
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+        service.on_ping(ping, ipv4_addr, record.id, B256::random());
+        let request = &service.pending_pings[&record.id];
+        assert_eq!(request.node.udp_addr(), ipv4_addr);
+        service.on_pong(make_pong(&service, request.echo_hash), ipv4_addr, record.id);
+
+        assert_eq!(
+            service.on_entry(record.id, |entry| (entry.record, entry.has_endpoint_proof)),
+            Some((record, true))
+        );
     }
 
     #[tokio::test]
