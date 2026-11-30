@@ -147,8 +147,10 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     pub(crate) fn drop_peer(&mut self, peer: &PeerId) {
         self.pending.retain(|_, pending| {
             pending.providers.retain(|(id, _)| id != peer);
-            // A transaction being checked no longer needs providers.
-            let keep = !pending.providers.is_empty() || pending.state == State::Verifying;
+            // A transaction being checked, or waiting for a check, no longer needs providers.
+            let keep = !pending.providers.is_empty() ||
+                pending.state == State::Verifying ||
+                pending.tx.is_ready(DATA_COLUMNS);
             if !keep {
                 self.bytes -= pending.tx.bytes();
                 release_slot(&mut self.added_by_peer, pending.added_by);
@@ -620,6 +622,20 @@ mod tests {
         }
         let verified = next_transactions(&mut fetcher, &Peers::default()).await;
         assert_eq!(verified.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn complete_transaction_outlives_its_last_provider() {
+        let (tx, cells) = fixture(1);
+        let hash = *tx.hash();
+        let id = PeerId::random();
+        let mut fetcher = BlobFetcher::new();
+        fetcher.announce(hash, id, ALL_COLUMNS);
+        assert!(fetcher.body(id, tx));
+        // The last cells arrive, but the provider leaves before a check slot frees up.
+        fetcher.on_response(hash, id, Some(reply(hash, &cells, DATA_COLUMNS)));
+        fetcher.drop_peer(&id);
+        assert_eq!(next_transactions(&mut fetcher, &Peers::default()).await.len(), 1);
     }
 
     #[tokio::test]
