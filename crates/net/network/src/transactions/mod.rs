@@ -584,6 +584,8 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
     /// Clear the transaction
     fn on_good_import(&mut self, hash: TxHash) {
         self.transactions_by_peers.remove(&hash);
+        // An imported blob transaction no longer needs the cells eth/72 peers announced.
+        self.blob_fetcher.remove(&hash);
     }
 
     /// Handles a failed transaction import.
@@ -623,8 +625,8 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             // Using regular penalties means repeated offenders still get disconnected.
             //
             // Eth/72 peers cannot reach this path with an elided sidecar: their blob
-            // transactions are dropped before import in `import_transactions`, so any sidecar
-            // failure here means actual blob data failed validation.
+            // transactions wait in the blob fetcher until their cells pass a check, so any
+            // sidecar failure here means actual blob data failed validation.
             if let Some(peers) = peers {
                 for peer_id in peers {
                     self.report_peer_bad_transactions(peer_id);
@@ -1535,13 +1537,9 @@ where
             }
         }
 
-        // Record the transactions as seen by the peer. A blob transaction left here carries its
-        // blobs, so its cells announced by eth/72 peers no longer need fetching.
+        // Record the transactions as seen by the peer
         for tx in &new_txs {
             self.transactions_by_peers.insert(*tx.hash(), smallvec::smallvec![peer_id]);
-            if tx.is_eip4844() {
-                self.blob_fetcher.remove(tx.hash());
-            }
         }
 
         // 3. import new transactions as a batch to minimize lock contention on the underlying

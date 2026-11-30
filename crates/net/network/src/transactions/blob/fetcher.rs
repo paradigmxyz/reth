@@ -132,8 +132,8 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         }
     }
 
-    /// Stops fetching the cells of `hash`, whose transaction arrived with its blobs, and drops
-    /// what was buffered for it.
+    /// Stops fetching the cells of `hash`, whose transaction was imported, and drops what was
+    /// buffered for it.
     pub(crate) fn remove(&mut self, hash: &B256) {
         self.pending.remove(hash);
         self.buffer.remove(hash);
