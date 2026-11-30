@@ -21,8 +21,11 @@ use alloy_consensus::{
     BlockHeader,
 };
 use alloy_eips::{
-    eip4844::env_settings::EnvKzgSettings, eip7594::CELLS_PER_EXT_BLOB, eip7840::BlobParams,
-    merge::SLOT_DURATION_SECS, BlockId,
+    eip4844::{env_settings::EnvKzgSettings, BlobTransactionValidationError},
+    eip7594::BlobCellRecoveryError,
+    eip7840::BlobParams,
+    merge::SLOT_DURATION_SECS,
+    BlockId,
 };
 use alloy_primitives::U256;
 use alloy_rlp::Encodable;
@@ -862,39 +865,36 @@ where
                         }
                     }
 
-                    // Fetched cells must rebuild the blobs. They are extended to all cells, which
-                    // checks every proof, and kept as a full sidecar.
-                    let validation = if let Some(cells) = sidecar.cells() {
+                    // Fetched cells must rebuild the blobs, which are then validated like any full
+                    // sidecar.
+                    if let Some(cells) = sidecar.cells() {
                         if !cells.is_recoverable() {
                             self.validation_metrics.invalid_4844.increment(1);
                             return Err(InvalidPoolTransactionError::Eip4844(
                                 Eip4844PoolTransactionError::TooFewEip7594Cells,
                             ))
                         }
-                        let settings = self.kzg_settings.get();
-                        cells
-                            .validate(
-                                transaction.blob_versioned_hashes().unwrap_or_default(),
-                                settings,
-                            )
-                            .and_then(|()| {
-                                let extended = (cells.mask().count() < CELLS_PER_EXT_BLOB)
-                                    .then(|| cells.extend(settings))
-                                    .transpose()?;
-                                Ok(extended.as_ref().unwrap_or(cells).to_full())
-                            })
-                    } else {
-                        transaction.validate_blob(&sidecar, self.kzg_settings.get()).map(|()| None)
-                    };
-                    match validation {
-                        Ok(Some(full)) => sidecar.set_full_sidecar(full),
-                        Ok(None) => {}
-                        Err(err) => {
-                            self.validation_metrics.invalid_4844.increment(1);
-                            return Err(InvalidPoolTransactionError::Eip4844(
-                                Eip4844PoolTransactionError::InvalidEip4844Blob(err),
-                            ))
+                        match cells.to_full(self.kzg_settings.get()) {
+                            Ok(full) => sidecar.set_full_sidecar(full),
+                            Err(err) => {
+                                self.validation_metrics.invalid_4844.increment(1);
+                                return Err(InvalidPoolTransactionError::Eip4844(
+                                    Eip4844PoolTransactionError::InvalidEip4844Blob(match err {
+                                        BlobCellRecoveryError::Kzg(err) => err.into(),
+                                        // The rebuilt blobs don't match their commitments.
+                                        _ => BlobTransactionValidationError::InvalidProof,
+                                    }),
+                                ))
+                            }
                         }
+                    }
+
+                    // validate the blob
+                    if let Err(err) = transaction.validate_blob(&sidecar, self.kzg_settings.get()) {
+                        self.validation_metrics.invalid_4844.increment(1);
+                        return Err(InvalidPoolTransactionError::Eip4844(
+                            Eip4844PoolTransactionError::InvalidEip4844Blob(err),
+                        ))
                     }
                     // Record the duration of successful blob validation as histogram
                     self.validation_metrics.blob_validation_duration.record(now.elapsed());
@@ -1641,8 +1641,8 @@ mod tests {
         eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M,
         eip2718::{Decodable2718, Encodable2718},
         eip2930::{AccessList, AccessListItem},
-        eip4844::{env_settings::EnvKzgSettings, Blob, BlobTransactionValidationError},
-        eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, Cell},
+        eip4844::{env_settings::EnvKzgSettings, Blob},
+        eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, Cell, CELLS_PER_EXT_BLOB},
         eip7702::Authorization,
     };
     use alloy_primitives::{hex, Address, Bytes, Signature, B256, U256};
@@ -2583,18 +2583,21 @@ mod tests {
             ))
         ));
 
-        let mut bad = all.get_cells(data).unwrap();
-        bad[0] = Cell::repeat_byte(1);
-        assert!(matches!(
-            validate(sidecar(data, bad, all.proofs().to_vec())),
-            Err(InvalidPoolTransactionError::Eip4844(
-                Eip4844PoolTransactionError::InvalidEip4844Blob(_)
-            ))
-        ));
+        // A bad cell rebuilds a wrong blob, whether joined from the data columns or recovered.
+        let half = BlobCellMask::from_bits(u128::MAX / 3);
+        for mask in [data, half] {
+            let mut bad = all.get_cells(mask).unwrap();
+            bad[0] = Cell::repeat_byte(1);
+            assert!(matches!(
+                validate(sidecar(mask, bad, all.proofs().to_vec())),
+                Err(InvalidPoolTransactionError::Eip4844(
+                    Eip4844PoolTransactionError::InvalidEip4844Blob(_)
+                ))
+            ));
+        }
 
         // Cells that can rebuild the blob, from the data columns, any other half or every column,
         // become the full sidecar.
-        let half = BlobCellMask::from_bits(u128::MAX / 3);
         for mask in [data, half, BlobCellMask::from_bits(u128::MAX)] {
             let sidecar =
                 validate(sidecar(mask, all.get_cells(mask).unwrap(), all.proofs().to_vec()))
