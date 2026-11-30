@@ -10,7 +10,8 @@ use reth_ethereum_primitives::EthPrimitives;
 use reth_primitives_traits::NodePrimitives;
 use reth_provider::{
     providers::ProviderNodeTypes, BalProvider, BlockExecutionWriter, BlockHashReader,
-    ChainStateBlockWriter, DBProvider, DatabaseProviderFactory, ProviderFactory, SaveBlocksInput,
+    ChainStateBlockWriter, ChangeSetReader, DBProvider, DatabaseProviderFactory, ProviderFactory,
+    PruneCheckpointReader, SaveBlocksInput, StorageChangeSetReader,
 };
 use reth_prune::{PrunerError, PrunerWithFactory};
 use reth_stages_api::{MetricEvent, MetricEventsSender};
@@ -52,10 +53,10 @@ where
     metrics: PersistenceMetrics,
     /// Sender for sync metrics - we only submit sync metrics for persisted blocks
     sync_metrics_tx: MetricEventsSender,
-    /// Pending finalized block number to be committed with the next block save.
+    /// Pending finalized block number to be committed with the next block save or removal.
     /// This avoids triggering a separate fsync for each finalized block update.
     pending_finalized_block: Option<u64>,
-    /// Pending safe block number to be committed with the next block save.
+    /// Pending safe block number to be committed with the next block save or removal.
     /// This avoids triggering a separate fsync for each safe block update.
     pending_safe_block: Option<u64>,
 }
@@ -128,7 +129,7 @@ where
 
     #[instrument(level = "debug", target = "engine::persistence", skip_all, fields(%new_tip_num))]
     fn on_remove_blocks_above(
-        &self,
+        &mut self,
         new_tip_num: u64,
     ) -> Result<PersistenceResult, PersistenceError> {
         debug!(target: "engine::persistence", ?new_tip_num, "Removing blocks");
@@ -138,6 +139,19 @@ where
         let new_tip_hash = provider_rw
             .block_hash(new_tip_num)?
             .ok_or_else(|| ProviderError::HeaderNotFound(new_tip_num.into()))?;
+        // Recheck with the write transaction: pruning may have committed since preflight.
+        if provider_rw.get_prune_checkpoints()?.iter().any(|(segment, checkpoint)| {
+            (segment.is_account_history() || segment.is_storage_history()) &&
+                new_tip_num <= checkpoint.block_number.unwrap_or_default()
+        }) || provider_rw
+            .lowest_account_changeset_block()?
+            .is_some_and(|first| new_tip_num < first) ||
+            provider_rw
+                .lowest_storage_changeset_block()?
+                .is_some_and(|first| new_tip_num < first)
+        {
+            return Err(ProviderError::StateAtBlockPruned(new_tip_num).into())
+        }
         let frontiers = provider_rw.remove_block_and_execution_above(new_tip_num)?;
         debug_assert_eq!(frontiers.db_tip, new_tip_num);
         let last_block = BlockNumHash::new(new_tip_num, new_tip_hash);
@@ -149,7 +163,19 @@ where
             })?;
             BlockNumHash::new(frontiers.partial_state_trie, hash)
         };
+        if let Some(finalized) = self.pending_finalized_block {
+            provider_rw.save_finalized_block_number(finalized.min(new_tip_num))?;
+        }
+        if let Some(safe) = self.pending_safe_block {
+            provider_rw.save_safe_block_number(safe.min(new_tip_num))?;
+        }
         provider_rw.commit()?;
+        if self.pending_finalized_block.is_some_and(|number| number <= new_tip_num) {
+            self.pending_finalized_block = None;
+        }
+        if self.pending_safe_block.is_some_and(|number| number <= new_tip_num) {
+            self.pending_safe_block = None;
+        }
 
         debug!(target: "engine::persistence", ?new_tip_num, ?new_tip_hash, "Removed blocks from disk");
         self.metrics.remove_blocks_above_duration_seconds.record(start_time.elapsed());
@@ -415,17 +441,18 @@ mod tests {
     use reth_chain_state::{test_utils::TestBlockBuilder, ExecutedBlock};
     use reth_concurrency::sync::{channel, thread};
     use reth_db::{models::ShardedKey, tables, BlockNumberList};
-    use reth_db_common::init::init_genesis;
+    use reth_db_common::init::{init_genesis, init_genesis_with_settings};
     use reth_exex_types::FinishedExExHeight;
     use reth_provider::{
         providers::{BlockchainProvider, ProviderFactoryBuilder, ReadOnlyConfig},
         test_utils::{create_test_provider_factory, MockNodeTypes},
         AccountReader, BalConfig, BalStore, BalStoreHandle, BlockNumReader, ChainSpecProvider,
-        HeaderProvider, InMemoryBalStore, ProviderError, ProviderResult, RawBal, RocksDBBalStore,
-        RocksDBProviderFactory, StateProviderFactory, StorageSettingsCache,
+        ChainStateBlockReader, HeaderProvider, InMemoryBalStore, ProviderError, ProviderResult,
+        PruneCheckpointWriter, RawBal, RocksDBBalStore, RocksDBProviderFactory,
+        StateProviderFactory, StorageSettings, StorageSettingsCache,
     };
     use reth_prune::Pruner;
-    use reth_prune_types::PruneMode;
+    use reth_prune_types::{PruneCheckpoint, PruneMode, PruneSegment};
     use tokio::sync::mpsc::unbounded_channel;
 
     fn default_persistence_handle() -> PersistenceHandle<EthPrimitives> {
@@ -538,7 +565,7 @@ mod tests {
             Pruner::new_with_factory(provider.clone(), vec![], 5, 0, None, finished_exex_height_rx);
         let (_db_service_tx, db_service_rx) = mpsc::channel();
         let (sync_metrics_tx, _sync_metrics_rx) = unbounded_channel();
-        let service = PersistenceService::new(provider, db_service_rx, pruner, sync_metrics_tx);
+        let mut service = PersistenceService::new(provider, db_service_rx, pruner, sync_metrics_tx);
 
         assert!(matches!(
             service.on_remove_blocks_above(1),
@@ -934,5 +961,51 @@ mod tests {
             account_at_2.nonce, nonce_after_reorg_block2,
             "signer nonce at block 2 must reflect reorged execution"
         );
+    }
+    #[reth_concurrency::test]
+    fn disk_rewind_checks_pruning_and_commits_markers() {
+        for pruned in [false, true] {
+            let factory = create_test_provider_factory();
+            init_genesis_with_settings(&factory, StorageSettings::v1()).unwrap();
+            let (_finished_tx, finished_rx) =
+                tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
+            let pruner = Pruner::new_with_factory(factory.clone(), vec![], 5, 0, None, finished_rx);
+            let (_tx, rx) = mpsc::channel();
+            let (metrics_tx, _metrics_rx) = unbounded_channel();
+            let mut service = PersistenceService::new(factory.clone(), rx, pruner, metrics_tx);
+            let blocks = TestBlockBuilder::eth().get_executed_blocks(1..3).collect();
+            service.on_save_blocks(full_save_input(blocks)).unwrap();
+            service.pending_finalized_block = Some(1);
+            service.pending_safe_block = Some(1);
+            if pruned {
+                // Models a prune committed after the engine's read-only preflight.
+                let writer = factory.provider_rw().unwrap();
+                writer
+                    .save_prune_checkpoint(
+                        PruneSegment::AccountHistory,
+                        PruneCheckpoint {
+                            block_number: Some(1),
+                            tx_number: None,
+                            prune_mode: PruneMode::Full,
+                        },
+                    )
+                    .unwrap();
+                writer.commit().unwrap();
+                assert!(matches!(
+                    service.on_remove_blocks_above(1),
+                    Err(PersistenceError::ProviderError(ProviderError::StateAtBlockPruned(1)))
+                ));
+                assert_eq!(factory.provider().unwrap().best_block_number().unwrap(), 2);
+            } else {
+                service.on_remove_blocks_above(1).unwrap();
+                // A fresh read transaction observes the markers without another block save.
+                let reader = factory.provider().unwrap();
+                assert_eq!(reader.last_finalized_block_number().unwrap(), Some(1));
+                assert_eq!(reader.last_safe_block_number().unwrap(), Some(1));
+                assert_eq!(reader.best_block_number().unwrap(), 1);
+                assert!(service.pending_finalized_block.is_none());
+                assert!(service.pending_safe_block.is_none());
+            }
+        }
     }
 }

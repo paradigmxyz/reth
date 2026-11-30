@@ -2120,9 +2120,27 @@ async fn test_fcu_rewinds_and_updates_markers_with_or_without_payload_attributes
         ..Default::default()
     };
 
-    let cases = [None, Some(payload_attributes)];
-    for attrs in cases {
+    let cases = [
+        (false, None),
+        (false, Some(payload_attributes.clone())),
+        (true, None),
+        (true, Some(payload_attributes)),
+    ];
+    for (persisted_tip, attrs) in cases {
         let mut test_harness = TestHarness::new(chain_spec.clone()).with_blocks(blocks.clone());
+        if persisted_tip {
+            test_harness.tree.persistence_state.last_persisted_block = ancestor.num_hash();
+            test_harness.tree.canonical_in_memory_state_writer.on_blocks_persisted(
+                ancestor.num_hash(),
+                ancestor.num_hash(),
+                None,
+            );
+            assert!(test_harness
+                .tree
+                .canonical_in_memory_state()
+                .state_by_number(ancestor.number())
+                .is_none());
+        }
         test_harness
             .tree
             .canonical_in_memory_state_writer
@@ -2130,7 +2148,7 @@ async fn test_fcu_rewinds_and_updates_markers_with_or_without_payload_attributes
         test_harness
             .tree
             .canonical_in_memory_state_writer
-            .set_safe(current_head.clone_sealed_header());
+            .set_safe(previous_finalized.clone_sealed_header());
         let mut notifications =
             test_harness.tree.canonical_in_memory_state().subscribe_canon_state();
 
@@ -2170,6 +2188,32 @@ async fn test_fcu_rewinds_and_updates_markers_with_or_without_payload_attributes
         assert_eq!(reverted.len(), 1);
         assert_eq!(reverted.tip().hash(), current_head.hash());
     }
+}
+
+#[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
+async fn test_fcu_readopting_reverted_head_clears_pending_rewind() {
+    let mut harness = TestHarness::new(MAINNET.clone());
+    let blocks: Vec<_> = harness.block_builder.get_executed_blocks(0..4).collect();
+    harness = harness.with_blocks(blocks.clone());
+    let ancestor = blocks[1].recovered_block();
+    let first_reverted = blocks[2].recovered_block().num_hash();
+    let original_head = blocks[3].recovered_block().num_hash();
+    harness.tree.persistence_state.last_persisted_block = original_head;
+
+    let rewind = ForkchoiceState { head_block_hash: ancestor.hash(), ..Default::default() };
+    let result = harness.tree.on_forkchoice_updated(rewind, None).unwrap().outcome;
+    assert!(result.await.unwrap().payload_status.is_valid());
+    assert_eq!(
+        harness.tree.canonical_in_memory_state().first_block_in_pending_rewind(),
+        Some(first_reverted)
+    );
+
+    let restore = ForkchoiceState { head_block_hash: original_head.hash, ..Default::default() };
+    let result = harness.tree.on_forkchoice_updated(restore, None).unwrap().outcome;
+    assert!(result.await.unwrap().payload_status.is_valid());
+    harness.tree.advance_persistence().unwrap();
+    assert_eq!(harness.tree.canonical_in_memory_state().first_block_in_pending_rewind(), None);
 }
 
 #[tokio::test]
@@ -4049,7 +4093,7 @@ async fn test_fcu_zero_safe_is_rejected_before_loading_rewind_history() {
 #[tokio::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn bounded_rewinds_reject_disk_inflight_and_excessive_depth() {
-    for case in 0..5 {
+    for case in 1..5 {
         let mut harness = TestHarness::new(MAINNET.clone());
         let count = if case == 3 { 67 } else { 4 };
         let blocks: Vec<_> = harness.block_builder.get_executed_blocks(0..count).collect();
@@ -4093,15 +4137,16 @@ async fn bounded_rewinds_reject_disk_inflight_and_excessive_depth() {
 }
 
 #[reth_concurrency::test]
-fn bounded_rewind_can_stay_above_inflight_save() {
+fn persisted_rewind_rejects_inflight_save() {
     let mut harness = TestHarness::new(MAINNET.clone());
     let blocks: Vec<_> = harness.block_builder.get_executed_blocks(0..4).collect();
     harness = harness.with_blocks(blocks.clone());
     let ancestor = blocks[2].recovered_block();
     let (_, rx) = bounded(1);
     harness.tree.persistence_state.start_save(ancestor.num_hash(), rx);
-    let rewind =
-        harness.tree.canonical_ancestor_rewind(&ancestor.clone_sealed_header()).unwrap().unwrap();
-    assert_eq!(rewind.tip().num_hash(), ancestor.num_hash());
-    assert_eq!(rewind.reorged_block_count(), 1);
+    assert!(harness
+        .tree
+        .canonical_ancestor_rewind(&ancestor.clone_sealed_header())
+        .unwrap()
+        .is_none());
 }

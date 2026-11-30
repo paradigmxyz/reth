@@ -1,9 +1,6 @@
 //! Canonical chain updates of the engine API tree handler.
 
-use crate::tree::{
-    payload_validator::EngineValidator, persistence_state::CurrentPersistenceAction,
-    EngineApiTreeHandler, WaitForCaches,
-};
+use crate::tree::{payload_validator::EngineValidator, EngineApiTreeHandler, WaitForCaches};
 use alloy_consensus::BlockHeader;
 use alloy_eips::NumHash;
 use alloy_primitives::B256;
@@ -265,53 +262,76 @@ where
         Ok(())
     }
 
-    /// Prepares a bounded rewind using only retained in-memory execution data.
+    /// Prepares an ancestor rewind, including persisted blocks with available execution history.
     ///
-    /// Returns `None` if it would cross a durable or in-flight persistence boundary, exceed
-    /// the work limit, or require loading execution data from disk.
+    /// Returns `None` if the blocks or state needed to unwind are no longer available.
     pub(super) fn canonical_ancestor_rewind(
         &self,
         ancestor: &SealedHeader<N::BlockHeader>,
     ) -> ProviderResult<Option<NewCanonicalChain<N>>> {
         let mut cursor = self.state.tree_state.current_canonical_head;
-        if cursor.number.saturating_sub(ancestor.number()) > MAX_ANCESTOR_REWIND_DEPTH ||
-            ancestor.number() < self.persistence_state.last_persisted_block.number ||
-            ancestor.number() < self.persistence_state.last_state_trie_persisted_block.number ||
-            self.persistence_state.rx.as_ref().is_some_and(|(_, _, action)| match action {
-                CurrentPersistenceAction::SavingBlocks { highest } => {
-                    highest.number > ancestor.number()
-                }
-                CurrentPersistenceAction::RemovingBlocks { .. } => true,
-            })
+        // Bound both the current suffix and cumulative rewinds below the durable tip.
+        // In-flight writes are excluded so their subsequent pruning cannot overtake this rewind.
+        let highest = cursor
+            .number
+            .max(self.persistence_state.last_persisted_block.number)
+            .max(self.persistence_state.last_state_trie_persisted_block.number);
+        if highest.saturating_sub(ancestor.number()) > MAX_ANCESTOR_REWIND_DEPTH ||
+            self.persistence_state.in_progress()
         {
             return Ok(None)
         }
+        let provider = self.provider.database_provider_ro()?;
+        if provider.get_prune_checkpoints()?.iter().any(|(segment, checkpoint)| {
+            (segment.is_account_history() || segment.is_storage_history()) &&
+                ancestor.number() <= checkpoint.block_number.unwrap_or_default()
+        }) || provider
+            .lowest_account_changeset_block()?
+            .is_some_and(|first| ancestor.number() < first) ||
+            provider
+                .lowest_storage_changeset_block()?
+                .is_some_and(|first| ancestor.number() < first)
+        {
+            return Ok(None)
+        }
+        drop(provider);
         let mut old = Vec::new();
         while cursor.number > ancestor.number() {
-            let Some(block) = self.canonical_in_memory_state().state_by_hash(cursor.hash) else {
-                return Ok(None)
+            let block = match self.canonical_block_by_hash(cursor.hash) {
+                Ok(block) => block,
+                Err(
+                    ProviderError::HeaderNotFound(_) |
+                    ProviderError::BlockExpired { .. } |
+                    ProviderError::InsufficientChangesets { .. } |
+                    ProviderError::StateAtBlockPruned(_) |
+                    ProviderError::StateForHashNotFound(_) |
+                    ProviderError::StateForNumberNotFound(_),
+                ) => return Ok(None),
+                Err(err) => return Err(err),
             };
-            cursor = block.block_ref().recovered_block().parent_num_hash();
-            old.push(block.block_ref().clone());
+            cursor = block.recovered_block().parent_num_hash();
+            old.push(block);
         }
         if cursor != ancestor.num_hash() {
             return Ok(None)
         }
-        // The retained boundary block needs its body, but no persisted execution history.
-        let tip = if let Some(tip) = self.canonical_in_memory_state().state_by_hash(ancestor.hash())
-        {
-            Arc::clone(&tip.block_ref().recovered_block)
-        } else {
-            match self
-                .provider
-                .recovered_block(ancestor.hash().into(), TransactionVariant::WithHash)
-            {
-                Ok(Some(block)) => Arc::new(block),
-                Ok(None) | Err(ProviderError::BlockExpired { .. }) => return Ok(None),
-                Err(err) => return Err(err),
-            }
-        };
         old.reverse();
+
+        let tip =
+            if let Some(state) = self.canonical_in_memory_state().state_by_hash(ancestor.hash()) {
+                Arc::clone(&state.block_ref().recovered_block)
+            } else {
+                let block = match self
+                    .provider
+                    .recovered_block(ancestor.hash().into(), TransactionVariant::WithHash)
+                {
+                    Ok(Some(block)) => block,
+                    Ok(None) | Err(ProviderError::BlockExpired { .. }) => return Ok(None),
+                    Err(err) => return Err(err),
+                };
+                Arc::new(block)
+            };
+
         Ok(Some(NewCanonicalChain::Revert { tip, old }))
     }
 
