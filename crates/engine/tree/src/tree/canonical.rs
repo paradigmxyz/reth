@@ -1,6 +1,9 @@
 //! Canonical chain updates of the engine API tree handler.
 
-use crate::tree::{payload_validator::EngineValidator, EngineApiTreeHandler, WaitForCaches};
+use crate::tree::{
+    payload_validator::EngineValidator, persistence_state::CurrentPersistenceAction,
+    EngineApiTreeHandler, WaitForCaches,
+};
 use alloy_consensus::BlockHeader;
 use alloy_eips::NumHash;
 use alloy_primitives::B256;
@@ -20,6 +23,9 @@ use reth_provider::{
 use reth_trie::{HashedPostState, KeccakKeyHasher, SortedTrieData};
 use std::sync::Arc;
 use tracing::{debug, instrument, trace, warn};
+
+/// Limits synchronous ancestor rewind work even when persistence has been suppressed.
+const MAX_ANCESTOR_REWIND_DEPTH: u64 = 64;
 
 impl<N, P, T, V, C> EngineApiTreeHandler<N, P, T, V, C>
 where
@@ -259,49 +265,43 @@ where
         Ok(())
     }
 
-    /// Prepares an ancestor rewind, including persisted blocks with available execution history.
+    /// Prepares a bounded rewind using only retained in-memory execution data.
     ///
-    /// Returns `None` if the blocks or state needed to unwind are no longer available.
+    /// Returns `None` if it would cross a durable or in-flight persistence boundary, exceed
+    /// the work limit, or require loading a block from disk.
     pub(super) fn canonical_ancestor_rewind(
         &self,
         ancestor: &SealedHeader<N::BlockHeader>,
     ) -> ProviderResult<Option<NewCanonicalChain<N>>> {
         let mut cursor = self.state.tree_state.current_canonical_head;
+        if cursor.number.saturating_sub(ancestor.number()) > MAX_ANCESTOR_REWIND_DEPTH ||
+            ancestor.number() < self.persistence_state.last_persisted_block.number ||
+            ancestor.number() < self.persistence_state.last_state_trie_persisted_block.number ||
+            self.persistence_state.rx.as_ref().is_some_and(|(_, _, action)| match action {
+                CurrentPersistenceAction::SavingBlocks { highest } => {
+                    highest.number > ancestor.number()
+                }
+                CurrentPersistenceAction::RemovingBlocks { .. } => true,
+            })
+        {
+            return Ok(None)
+        }
         let mut old = Vec::new();
         while cursor.number > ancestor.number() {
-            let block = match self.canonical_block_by_hash(cursor.hash) {
-                Ok(block) => block,
-                Err(
-                    ProviderError::HeaderNotFound(_) |
-                    ProviderError::BlockExpired { .. } |
-                    ProviderError::InsufficientChangesets { .. } |
-                    ProviderError::StateAtBlockPruned(_) |
-                    ProviderError::StateForHashNotFound(_) |
-                    ProviderError::StateForNumberNotFound(_),
-                ) => return Ok(None),
-                Err(err) => return Err(err),
+            let Some(block) = self.canonical_in_memory_state().state_by_hash(cursor.hash) else {
+                return Ok(None)
             };
-            cursor = block.recovered_block().parent_num_hash();
-            old.push(block);
+            cursor = block.block_ref().recovered_block().parent_num_hash();
+            old.push(block.block_ref().clone());
         }
         if cursor != ancestor.num_hash() {
             return Ok(None)
         }
+        let Some(tip) = self.canonical_in_memory_state().state_by_hash(ancestor.hash()) else {
+            return Ok(None)
+        };
+        let tip = Arc::clone(&tip.block_ref().recovered_block);
         old.reverse();
-
-        let tip =
-            if let Some(state) = self.canonical_in_memory_state().state_by_hash(ancestor.hash()) {
-                Arc::clone(&state.block_ref().recovered_block)
-            } else {
-                let Some(block) = self
-                    .provider
-                    .recovered_block(ancestor.hash().into(), TransactionVariant::WithHash)?
-                else {
-                    return Ok(None)
-                };
-                Arc::new(block)
-            };
-
         Ok(Some(NewCanonicalChain::Revert { tip, old }))
     }
 

@@ -240,8 +240,13 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
         }
 
         // check if we have a new finalized block
-        if let Some(finalized) =
-            last_finalized_block.update(client.finalized_block_number().ok().flatten())
+        // Read finality before checking the pool's canonical prefix: a later rewind cannot
+        // remove that finalized prefix. Wait until queued replacement blocks were maintained.
+        if let Some(finalized) = client.finalized_block_number().ok().flatten() &&
+            finalized <= pool_info.last_seen_block_number &&
+            client.block_hash(pool_info.last_seen_block_number).ok().flatten() ==
+                Some(pool_info.last_seen_block_hash) &&
+            let Some(finalized) = last_finalized_block.update(Some(finalized))
         {
             if let BlobStoreUpdates::Finalized(blobs) =
                 blob_store_tracker.on_finalized_block(finalized)
@@ -359,6 +364,9 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                     maintained_state = MaintainedPoolState::Drifted;
                 }
 
+                // Remove reverted height entries before any reinsertion can yield.
+                blob_store_tracker.on_reverted_blocks(old.fork_block().number);
+                blob_store_tracker.add_new_chain_blocks(&new_blocks);
                 let chain_spec = client.chain_spec();
 
                 // fees for the next block: `new_tip+1`
@@ -368,6 +376,19 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 let pending_block_blob_fee = new_tip.header().maybe_next_block_blob_fee(
                     chain_spec.blob_params_at_timestamp(new_tip.timestamp()),
                 );
+
+                if new_tip.number().abs_diff(pool_info.last_seen_block_number) > max_update_depth {
+                    maintained_state = MaintainedPoolState::Drifted;
+                    pool.on_canonical_state_change(CanonicalStateUpdate {
+                        new_tip: new_tip.sealed_block(),
+                        pending_block_base_fee,
+                        pending_block_blob_fee,
+                        changed_accounts: Vec::new(),
+                        mined_transactions: new_blocks.transaction_hashes_vec(),
+                        update_kind: PoolUpdateKind::Reorg,
+                    });
+                    continue
+                }
 
                 // we know all changed account in the new chain
                 let new_changed_accounts: HashSet<_> =
@@ -458,9 +479,6 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 // blob store (if we previously received them from the network)
                 metrics.inc_reinserted_transactions(pruned_old_transactions.len());
                 let _ = pool.add_external_transactions(pruned_old_transactions).await;
-
-                // keep track of new mined blob transactions
-                blob_store_tracker.add_new_chain_blocks(&new_blocks);
             }
             CanonStateNotification::Commit { new } => {
                 let (blocks, state) = new.inner();

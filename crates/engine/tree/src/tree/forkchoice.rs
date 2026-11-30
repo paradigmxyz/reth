@@ -250,10 +250,12 @@ where
                 let Some(rewind) = self.canonical_ancestor_rewind(&canonical_header)? else {
                     return Ok(Some(TreeOutcome::new(OnForkChoiceUpdated::too_deep_reorg())))
                 };
-                self.on_canonical_chain_update(rewind);
+                // Lower safe before publishing the head or notifying subscribers. Validation
+                // above guarantees both markers belong to the retained canonical prefix.
                 if let Err(outcome) = self.ensure_consistent_forkchoice_state(state) {
                     return Ok(Some(TreeOutcome::new(outcome)))
                 }
+                self.on_canonical_chain_update(rewind);
             }
 
             // Start a requested build after applying the rewind.

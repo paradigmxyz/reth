@@ -323,8 +323,7 @@ where
     evm_config: E,
     notifications: Receiver<ExExNotification<E::Primitives>>,
     wal_handle: WalHandle<E::Primitives>,
-    /// The exex head at launch, moved to the fork block when a notification yielded to the ExEx
-    /// reverts it.
+    /// The last backfilled head, moved to the fork block when a yielded notification reverts it.
     initial_exex_head: ExExHead,
 
     /// If true, then we need to check if the ExEx head is on the canonical chain and if not,
@@ -522,45 +521,36 @@ where
             this.pending_check_backfill = false;
         }
 
-        // 3. If backfill is in progress yield new notifications
-        if let Some(backfill_job) = &mut this.backfill_job {
-            debug!(target: "exex::notifications", "Polling backfill job");
-
-            // Drain the notification channel to prevent backpressure from stalling the
-            // ExExManager. During backfill, the ExEx is not consuming from the channel,
-            // so the capacity-1 channel fills up, which blocks the manager's PollSender,
-            // which fills the manager's 1024-entry buffer, which blocks all upstream
-            // senders. Notifications for blocks covered by the backfill range are
-            // discarded (they'll be re-delivered by the backfill job), while
-            // notifications beyond the backfill range are buffered for delivery after the
-            // backfill completes.
+        // 3. A rewind can invalidate unread backfill heights. Restart at the last block
+        // yielded to the ExEx and stop at the fork before delivering the buffered revert.
+        if this.backfill_job.is_some() {
+            let mut restart = false;
             while let Poll::Ready(Some(notification)) = this.notifications.poll_recv(cx) {
-                // Always buffer revert-containing notifications (ChainReverted,
-                // ChainReorged) because the backfill job only re-delivers
-                // ChainCommitted from the database. Discarding a reorg here would
-                // leave the ExEx unaware of the fork switch.
-                if notification.reverted_chain().is_some() {
+                if let Some(reverted) = notification.reverted_chain() {
+                    this.initial_local_head = reverted.fork_block();
                     this.pending_notifications.push_back(notification);
-                    continue;
-                }
-                if let Some(committed) = notification.committed_chain() &&
-                    committed.tip().number() <= this.initial_local_head.number
+                    restart = true;
+                } else if notification
+                    .committed_chain()
+                    .is_none_or(|chain| chain.tip().number() > this.initial_local_head.number)
                 {
-                    // Covered by backfill range, safe to discard
-                    continue;
+                    this.pending_notifications.push_back(notification);
                 }
-                // Beyond the backfill range — buffer for delivery after backfill
-                this.pending_notifications.push_back(notification);
             }
-
+            if restart {
+                this.backfill_job = None;
+                this.pending_check_backfill = true;
+                cx.waker().wake_by_ref();
+                return Poll::Pending
+            }
+        }
+        if let Some(backfill_job) = &mut this.backfill_job {
             if let Some(chain) = ready!(backfill_job.poll_next_unpin(cx)).transpose()? {
-                debug!(target: "exex::notifications", range = ?chain.range(), "Backfill job returned a chain");
+                this.initial_exex_head.block = chain.tip().num_hash();
                 return Poll::Ready(Some(Ok(ExExNotification::ChainCommitted {
                     new: Arc::new(chain),
                 })))
             }
-
-            // Backfill job is done, remove it
             this.backfill_job = None;
         }
 
@@ -1366,6 +1356,48 @@ mod tests {
         let probe = notifications.next().await.transpose()?;
         assert_eq!(probe, Some(probe_notification));
 
+        Ok(())
+    }
+    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio and database harness")]
+    async fn rewind_cancels_unread_backfill_before_polling_missing_height() -> eyre::Result<()> {
+        let factory = create_test_provider_factory();
+        let genesis = init_genesis(&factory)?;
+        let provider = BlockchainProvider::new(factory)?;
+        let temp = tempfile::tempdir()?;
+        let wal = Wal::new(temp.path())?;
+        let (tx, rx) = mpsc::channel(1);
+        let head = BlockNumHash::new(3, alloy_primitives::B256::repeat_byte(3));
+        let fork = BlockNumHash::new(0, genesis);
+        let mut stream = ExExNotificationsWithHead::new(
+            head,
+            provider,
+            EthEvmConfig::mainnet(),
+            rx,
+            wal.handle(),
+            ExExHead { block: fork },
+        );
+        stream.pending_check_canonical = false;
+        stream.pending_check_backfill = false;
+        // This range is deliberately unavailable. Polling it would yield HeaderNotFound.
+        stream.backfill_job = Some(
+            BackfillJobFactory::new(stream.evm_config.clone(), stream.provider.clone())
+                .backfill(1..=3)
+                .into_stream(),
+        );
+        let mut old = RecoveredBlock::<Block>::default();
+        old.set_block_number(1);
+        old.set_parent_hash(genesis);
+        let revert = ExExNotification::ChainReverted {
+            old: Arc::new(Chain::new(vec![old], Default::default(), Default::default())),
+        };
+        tx.send(revert.clone()).await?;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+            .await?
+            .transpose()?;
+        assert_eq!(result, Some(revert));
+        assert!(stream.backfill_job.is_none());
+        assert_eq!(stream.initial_local_head, fork);
         Ok(())
     }
 }

@@ -521,6 +521,15 @@ where
                 .next_notification_id
                 .checked_sub(this.min_id)
                 .expect("exex expected notification ID outside the manager's range");
+            // A late acknowledgement can refer to the branch reverted after it was sent.
+            // Only a canonical finished hash proves that a replacement commit was processed.
+            if let Some((_, ExExNotification::ChainCommitted { .. })) =
+                this.buffer.get(notification_index) &&
+                let Some(finished) = exex.finished_height &&
+                this.provider.block_hash(finished.number)? != Some(finished.hash)
+            {
+                exex.finished_height = None;
+            }
             if let Some(notification) = this.buffer.get(notification_index) &&
                 let Poll::Ready(Err(err)) = exex.send(cx, notification)
             {
@@ -1549,6 +1558,47 @@ mod tests {
         assert!(
             result.is_ok(),
             "Deadlock detected! Manager failed to wake up and process Pending Item #100."
+        );
+    }
+    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio and database harness")]
+    async fn late_reverted_acknowledgement_does_not_skip_replacement() {
+        let factory = create_test_provider_factory();
+        init_genesis(&factory).unwrap();
+        let provider = BlockchainProvider::new(factory.clone()).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let wal = Wal::new(temp.path()).unwrap();
+        let (handle, events, mut notifications) = ExExHandle::new(
+            "test_exex".to_string(),
+            Default::default(),
+            provider,
+            EthEvmConfig::mainnet(),
+            wal.handle(),
+        );
+        let mut manager =
+            ExExManager::new(factory, vec![handle], 10, wal, empty_finalized_header_stream());
+        let mut old = RecoveredBlock::<reth_ethereum_primitives::Block>::default();
+        old.set_block_number(3);
+        old.set_hash(B256::repeat_byte(3));
+        let revert = ExExNotification::ChainReverted {
+            old: Arc::new(Chain::new(vec![old.clone()], Default::default(), Default::default())),
+        };
+        manager.push_notification(revert.clone());
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
+        assert_eq!(notifications.next().await.unwrap().unwrap(), revert);
+        // This event was emitted while processing the old branch, before consuming its revert.
+        events.send(ExExEvent::FinishedHeight(old.num_hash())).unwrap();
+        let mut replacement = old;
+        replacement.set_hash(B256::repeat_byte(4));
+        let commit = ExExNotification::ChainCommitted {
+            new: Arc::new(Chain::new(vec![replacement], Default::default(), Default::default())),
+        };
+        manager.push_notification(commit.clone());
+        assert!(Pin::new(&mut manager).poll(&mut cx).is_pending());
+        assert_eq!(
+            notifications.next().now_or_never().expect("replacement delivered").unwrap().unwrap(),
+            commit
         );
     }
 }
