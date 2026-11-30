@@ -142,11 +142,19 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         }
     }
 
-    /// Stops fetching cells from a disconnected `peer`.
+    /// Stops fetching cells from a disconnected `peer`, and drops the transactions no other peer
+    /// provides, so reconnecting under a new key doesn't leave its slots taken.
     pub(crate) fn drop_peer(&mut self, peer: &PeerId) {
-        for pending in self.pending.values_mut() {
+        self.pending.retain(|_, pending| {
             pending.providers.retain(|(id, _)| id != peer);
-        }
+            // A transaction being checked no longer needs providers.
+            let keep = !pending.providers.is_empty() || pending.state == State::Verifying;
+            if !keep {
+                self.bytes -= pending.tx.bytes();
+                release_slot(&mut self.added_by_peer, pending.added_by);
+            }
+            keep
+        });
     }
 
     /// Stops fetching the cells of `hash` and drops its body and cells, if any.
@@ -742,5 +750,11 @@ mod tests {
         fetcher.announce(hashes[MAX_PENDING_PER_PEER], first, ALL_COLUMNS);
         assert_eq!(fetcher.pending.len(), MAX_PENDING_PER_PEER + 1);
         assert!(fetcher.pending.contains_key(&hashes[MAX_PENDING_PER_PEER]));
+        // A disconnect drops the transactions only that peer provides, freeing their slots.
+        fetcher.announce(hashes[1], second, ALL_COLUMNS);
+        fetcher.drop_peer(&first);
+        assert_eq!(fetcher.pending.len(), 2);
+        assert!(fetcher.pending.contains_key(&hashes[1]));
+        assert_eq!(fetcher.added_by_peer.get(&first), Some(&1));
     }
 }
