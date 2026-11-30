@@ -1741,7 +1741,9 @@ impl<T: SignedTransaction> EthPooledTransaction<T> {
         let without_blobs = self.transaction.encode_2718_len() - 1 +
             sidecar.encode_7594_len_with(BlobSidecarEncoding::WithoutBlobs);
         let blob = BYTES_PER_BLOB + length_of_length(BYTES_PER_BLOB);
-        let blobs = Header { list: true, payload_length: sidecar.commitments.len() * blob };
+        // An eth/72 body counts the blobs its cells rebuild, a malformed one at least those it has.
+        let count = sidecar.blobs.len().max(sidecar.commitments.len());
+        let blobs = Header { list: true, payload_length: count * blob };
         let encoded =
             |payload_length| 1 + Header { list: true, payload_length }.length_with_payload();
         self.encoded_length = encoded(without_blobs - 1 + blobs.length_with_payload());
@@ -2480,6 +2482,16 @@ mod tests {
         assert!(pooled.set_blob_sidecar(legacy.clone().into()));
         assert_eq!(pooled.encoded_length(), blob_tx(legacy).encode_2718_len());
         assert_eq!(pooled.encoded_length_eth72(), None);
+
+        // Blobs without commitments still count, so pending imports are charged for them.
+        let malformed = blob_tx(
+            BlobTransactionSidecarEip7594::new(vec![Blob::default(); 2], vec![], vec![]).into(),
+        );
+        let pooled = EthPooledTransaction::from_pooled(Recovered::new_unchecked(
+            malformed.clone(),
+            Default::default(),
+        ));
+        assert_eq!(pooled.encoded_length(), malformed.encode_2718_len());
 
         // Other transactions can't carry a sidecar.
         let mut plain = EthPooledTransaction::new(
