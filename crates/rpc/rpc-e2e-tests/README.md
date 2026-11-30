@@ -149,7 +149,7 @@ The framework handles various parameter formats:
 - **Numbers**: Compared with floating-point tolerance
 - **Arrays**: Element-by-element comparison
 - **Objects**: Key-by-key comparison (extra fields in actual response are allowed)
-- **Errors**: Error codes are compared; message wording is ignored, as in Hive.
+- **Errors**: Only error codes are compared.
 
 ### Error Handling
 
