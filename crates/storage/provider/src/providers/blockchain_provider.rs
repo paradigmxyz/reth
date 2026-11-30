@@ -1833,6 +1833,44 @@ mod tests {
     }
 
     #[test]
+    fn numbers_above_a_reorged_head_are_not_canonical() -> eyre::Result<()> {
+        let mut rng = generators::rng();
+        let (provider, database_blocks, _, _, mut canonical_in_memory_state_writer) =
+            provider_with_random_blocks(
+                &mut rng,
+                TEST_BLOCKS_COUNT,
+                0,
+                BlockRangeParams::default(),
+            )?;
+
+        // A reorg onto a fork of the second persisted block, before the persisted blocks above it
+        // are removed.
+        let fork = random_block(
+            &mut rng,
+            2,
+            BlockParams { parent: Some(database_blocks[1].hash()), ..Default::default() },
+        );
+        canonical_in_memory_state_writer.update_chain(NewCanonicalChain::Commit {
+            new: vec![ExecutedBlock {
+                recovered_block: Arc::new(RecoveredBlock::new_sealed(
+                    fork.clone(),
+                    fork.senders().unwrap(),
+                )),
+                ..Default::default()
+            }],
+        });
+
+        assert_eq!(provider.block_hash(2)?, Some(fork.hash()));
+        for number in 3..TEST_BLOCKS_COUNT as u64 {
+            assert_eq!(provider.block_hash(number)?, None);
+            assert_eq!(provider.header_by_number(number)?, None);
+            assert_eq!(provider.block(number.into())?, None);
+        }
+
+        Ok(())
+    }
+
+    #[test]
     fn test_block_body_indices() -> eyre::Result<()> {
         // Create a new provider
         let mut rng = generators::rng();

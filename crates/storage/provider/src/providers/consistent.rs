@@ -502,13 +502,22 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         id: BlockHashOrNumber,
         fetch_from_db: S,
         fetch_from_block_state: M,
-    ) -> ProviderResult<R>
+    ) -> ProviderResult<Option<R>>
     where
-        S: FnOnce(&DatabaseProviderRO<N::DB, N>) -> ProviderResult<R>,
-        M: Fn(&BlockState<N::Primitives>) -> ProviderResult<R>,
+        S: FnOnce(&DatabaseProviderRO<N::DB, N>) -> ProviderResult<Option<R>>,
+        M: Fn(&BlockState<N::Primitives>) -> ProviderResult<Option<R>>,
     {
-        if let Some(Some(block_state)) = self.head_block().map(|b| b.block_on_chain(id)) {
-            return fetch_from_block_state(block_state)
+        if let Some(head) = self.head_block() {
+            if let Some(block_state) = head.block_on_chain(id) {
+                return fetch_from_block_state(block_state)
+            }
+            // Storage keeps the blocks a reorg replaced until their removal commits, so no number
+            // above the in-memory head is canonical.
+            if let BlockHashOrNumber::Number(number) = id &&
+                number > head.number()
+            {
+                return Ok(None)
+            }
         }
         fetch_from_db(&self.storage_provider)
     }
