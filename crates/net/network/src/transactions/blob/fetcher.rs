@@ -114,10 +114,15 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         }
     }
 
-    /// Buffers the body of a blob transaction that `peer` sent without blobs.
+    /// Buffers the body of a blob transaction that `peer` sent without blobs, if its cells are
+    /// being fetched.
     ///
     /// Returns `false` if the body is malformed, see [`BlobBuffer::body`].
     pub(crate) fn body(&mut self, peer: PeerId, tx: T) -> bool {
+        // Cells are only fetched for pending transactions, so other bodies would only take room.
+        if !self.pending.contains_key(tx.hash()) {
+            return true
+        }
         self.buffer.body(peer, tx, Instant::now())
     }
 
@@ -602,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn a_peer_adds_a_bounded_number_of_transactions() {
+    fn a_peer_adds_a_bounded_number_of_transactions_and_bodies() {
         let all = BlobCellMask::from_bits(u128::MAX);
         let mut fetcher = BlobFetcher::<EthPooledTransaction>::new();
         let (first, second) = (PeerId::random(), PeerId::random());
@@ -611,5 +616,7 @@ mod tests {
         }
         fetcher.announce(B256::random(), second, all);
         assert_eq!(fetcher.pending.len(), MAX_PENDING_PER_PEER + 1);
+        assert!(fetcher.body(first, fixture().0));
+        assert_eq!(fetcher.buffer.stats(), (0, 0));
     }
 }
