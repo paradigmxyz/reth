@@ -176,12 +176,19 @@ pub mod response {
     }
 
     /// Create a response for a request whose body wasn't received in time (408).
+    ///
+    /// The response closes the connection, which hyper would otherwise keep open if the rest of
+    /// the body arrived while the response was written.
     pub fn request_timeout() -> HttpResponse {
-        from_template(
+        let mut response = from_template(
             hyper::StatusCode::REQUEST_TIMEOUT,
             "Request body was not received in time.\n",
             TEXT,
-        )
+        );
+        response
+            .headers_mut()
+            .insert(hyper::header::CONNECTION, hyper::header::HeaderValue::from_static("close"));
+        response
     }
 }
 

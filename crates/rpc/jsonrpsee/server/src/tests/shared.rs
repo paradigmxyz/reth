@@ -177,7 +177,11 @@ async fn first_request_timeout_answers_request_with_incomplete_body() {
         .unwrap()
         .unwrap();
     let (head, body) = response.split_once("\r\n\r\n").unwrap();
-    assert_eq!(head.lines().next(), Some("HTTP/1.1 408 Request Timeout"));
+    let mut lines = head.lines();
+    assert_eq!(lines.next(), Some("HTTP/1.1 408 Request Timeout"));
+    let mut headers = lines.filter(|line| !line.starts_with("date: ")).collect::<Vec<_>>();
+    headers.sort_unstable();
+    assert_eq!(headers, ["connection: close", "content-length: 39", "content-type: text/plain"]);
     assert_eq!(body, "Request body was not received in time.\n");
 }
 
