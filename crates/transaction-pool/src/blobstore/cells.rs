@@ -151,11 +151,16 @@ impl BlobTxCellSidecar {
     pub fn to_full(
         &self,
         settings: &KzgSettings,
-    ) -> Result<BlobTransactionSidecarEip7594, BlobCellRecoveryError> {
+    ) -> Result<BlobTransactionSidecarEip7594, BlobTransactionValidationError> {
         let blobs = if self.mask.bits() as u64 == u64::MAX {
             self.cells.chunks_exact(self.mask.count()).map(blob_from_data_cells).collect()
         } else {
-            self.recover(settings)?.blobs
+            match self.recover(settings) {
+                Ok(sidecar) => sidecar.blobs,
+                Err(BlobCellRecoveryError::Kzg(err)) => return Err(err.into()),
+                // The rebuilt blobs don't match their commitments.
+                Err(_) => return Err(BlobTransactionValidationError::InvalidProof),
+            }
         };
         Ok(BlobTransactionSidecarEip7594::new(blobs, self.commitments.clone(), self.proofs.clone()))
     }

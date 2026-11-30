@@ -1734,6 +1734,23 @@ impl<T: SignedTransaction> EthPooledTransaction<T> {
         self.blob_cell_availability.as_ref()
     }
 
+    // Attaches the sidecar of this blob transaction and caches the sizes it implies.
+    fn attach_blob_sidecar(&mut self, sidecar: PooledBlobSidecar) {
+        match sidecar.sidecar() {
+            BlobTransactionSidecarVariant::Eip7594(sidecar) => self.cache_eip7594_lengths(sidecar),
+            // Legacy sidecars have no cell proofs, so eth/72 can't carry them.
+            BlobTransactionSidecarVariant::Eip4844(sidecar) => {
+                let payload_length =
+                    self.transaction.encode_2718_len() - 1 + sidecar.rlp_encoded_fields_length();
+                self.encoded_length =
+                    1 + Header { list: true, payload_length }.length_with_payload();
+                self.blobless_encoded_length = None;
+            }
+        }
+        self.blob_cell_availability = Some(sidecar.availability().clone());
+        self.blob_sidecar = EthBlobTransactionSidecar::Present(sidecar);
+    }
+
     // Caches the sizes with and without blobs, since eth/72 serves the body without them while
     // eth/68 to eth/71 and pool limits count them.
     fn cache_eip7594_lengths(&mut self, sidecar: &BlobTransactionSidecarEip7594) {
@@ -1782,10 +1799,6 @@ impl PoolTransaction for EthPooledTransaction {
                 let tx = TransactionSigned::from(tx);
                 let tx = Recovered::new_unchecked(tx, signer);
                 let mut pooled = Self::new(tx, encoded_length);
-                // Legacy sidecars have no cell proofs, so eth/72 can't carry them.
-                if let Some(sidecar) = blob.as_eip7594() {
-                    pooled.cache_eip7594_lengths(sidecar);
-                }
                 // eth/72 peers send the sidecar without blobs, and its cells are fetched later.
                 let availability =
                     if blob.as_eip7594().is_some_and(|sidecar| sidecar.blobs.is_empty()) {
@@ -1793,9 +1806,7 @@ impl PoolTransaction for EthPooledTransaction {
                     } else {
                         BlobCellAvailability::full()
                     };
-                pooled.blob_cell_availability = Some(availability.clone());
-                pooled.blob_sidecar =
-                    EthBlobTransactionSidecar::Present(PooledBlobSidecar::new(blob, availability));
+                pooled.attach_blob_sidecar(PooledBlobSidecar::new(blob, availability));
                 pooled
             }
             tx => {
@@ -1868,19 +1879,7 @@ impl PoolTransaction for EthPooledTransaction {
         if !self.is_eip4844() {
             return false
         }
-        match sidecar.sidecar() {
-            BlobTransactionSidecarVariant::Eip7594(sidecar) => self.cache_eip7594_lengths(sidecar),
-            // Legacy sidecars have no cell proofs, so eth/72 can't carry them.
-            BlobTransactionSidecarVariant::Eip4844(sidecar) => {
-                let payload_length =
-                    self.transaction.encode_2718_len() - 1 + sidecar.rlp_encoded_fields_length();
-                self.encoded_length =
-                    1 + Header { list: true, payload_length }.length_with_payload();
-                self.blobless_encoded_length = None;
-            }
-        }
-        self.blob_cell_availability = Some(sidecar.availability().clone());
-        self.blob_sidecar = EthBlobTransactionSidecar::Present(sidecar);
+        self.attach_blob_sidecar(sidecar);
         true
     }
 }

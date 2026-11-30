@@ -137,11 +137,10 @@ impl PooledBlobSidecar {
         self.cells.as_deref()
     }
 
-    // Replaces the fetched cells with the full sidecar they rebuild, marking every cell available.
+    // Replaces the fetched cells with the full sidecar they rebuild, which still needs validation.
     pub(crate) fn set_full_sidecar(&mut self, sidecar: BlobTransactionSidecarEip7594) {
         self.sidecar = BlobTransactionSidecarVariant::Eip7594(sidecar);
         self.cells = None;
-        self.availability.set_full();
     }
 }
 
