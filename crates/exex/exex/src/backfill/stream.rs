@@ -95,10 +95,10 @@ where
         if retry {
             Either::Right(Box::pin(async move {
                 tokio::time::sleep(BACKFILL_RETRY_DELAY).await;
-                tokio::task::spawn_blocking(next).await
+                reth_tasks::runtime::spawn_blocking(next).await
             }))
         } else {
-            Either::Left(tokio::task::spawn_blocking(next))
+            Either::Left(reth_tasks::runtime::spawn_blocking(next))
         }
     }
 
@@ -294,7 +294,7 @@ mod tests {
     use secp256k1::Keypair;
     use std::{future, iter, sync::Arc};
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_single_blocks() -> eyre::Result<()> {
         reth_tracing::init_test_tracing();
 
@@ -331,7 +331,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_batch() -> eyre::Result<()> {
         reth_tracing::init_test_tracing();
 
@@ -485,7 +485,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_batch_parallel_range_advance() -> Result<()> {
         reth_tracing::init_test_tracing();
 

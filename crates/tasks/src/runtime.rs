@@ -1209,6 +1209,22 @@ where
     handle.spawn(future)
 }
 
+/// Runs `func` on the current Tokio runtime's blocking pool. Inside an async simulation it runs
+/// as its own Shuttle task instead, so it interleaves with the simulated workload.
+pub fn spawn_blocking<F, R>(func: F) -> JoinHandle<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    #[cfg(all(feature = "fuzz", dst))]
+    if let Some(services) = runtime::Runtime::local_services(&Handle::current()) {
+        // The local set only adapts the Shuttle task's result to a Tokio handle.
+        let task = shuttle::future::spawn(async move { func() });
+        return services.spawn_local(async move { task.await.expect("blocking task panicked") });
+    }
+    tokio::task::spawn_blocking(func)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
