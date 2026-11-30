@@ -182,9 +182,9 @@ mod extras {
             }
         }
         assert_eq!(rtx.commit_durable().map_err(failure), stx.commit_durable().map_err(failure));
-        let rsource = real.tx()?;
+        let real_source = real.tx()?;
         let ssource = stub.tx()?;
-        let source = dump(&rsource)?;
+        let source = dump(&real_source)?;
         assert_eq!(source, dump(&ssource)?);
         // Source readers remain pinned while destinations in the same environments are cleared.
         for scenario in 0..10 {
@@ -202,7 +202,7 @@ mod extras {
                         "importer dump scenario={scenario} {}",
                         $label
                     );
-                    assert_eq!(dump(&rsource)?, source);
+                    assert_eq!(dump(&real_source)?, source);
                     assert_eq!(dump(&ssource)?, source);
                     report.journal.push(format!("import:{scenario}:{}:{r:?}", $label));
                     count(
@@ -219,17 +219,17 @@ mod extras {
             compare!(rtx.clear::<Duplicates>(), stx.clear::<Duplicates>(), "clear_duplicates");
             match scenario {
                 0 => compare!(
-                    rtx.import_table::<Ordinary, _>(&rsource),
+                    rtx.import_table::<Ordinary, _>(&real_source),
                     stx.import_table::<Ordinary, _>(&ssource),
                     "table_ordinary"
                 ),
                 1 => compare!(
-                    rtx.import_table::<Duplicates, _>(&rsource),
+                    rtx.import_table::<Duplicates, _>(&real_source),
                     stx.import_table::<Duplicates, _>(&ssource),
                     "table_duplicates"
                 ),
                 2 => compare!(
-                    rtx.import_dupsort::<Duplicates, _>(&rsource),
+                    rtx.import_dupsort::<Duplicates, _>(&real_source),
                     stx.import_dupsort::<Duplicates, _>(&ssource),
                     "dupsort"
                 ),
@@ -244,7 +244,7 @@ mod extras {
                     };
                     compare!(
                         rtx.import_table_with_range::<Ordinary, _>(
-                            &rsource,
+                            &real_source,
                             from.clone(),
                             to.clone()
                         ),
@@ -257,7 +257,7 @@ mod extras {
                     );
                     compare!(
                         rtx.import_table_with_range::<Duplicates, _>(
-                            &rsource,
+                            &real_source,
                             from.clone(),
                             to.clone()
                         ),
@@ -272,7 +272,7 @@ mod extras {
                         "seed_append_conflict"
                     );
                     compare!(
-                        rtx.import_table::<Ordinary, _>(&rsource),
+                        rtx.import_table::<Ordinary, _>(&real_source),
                         stx.import_table::<Ordinary, _>(&ssource),
                         "table_append_conflict"
                     );
@@ -282,7 +282,7 @@ mod extras {
                         "seed_dup_append_conflict"
                     );
                     compare!(
-                        rtx.import_dupsort::<Duplicates, _>(&rsource),
+                        rtx.import_dupsort::<Duplicates, _>(&real_source),
                         stx.import_dupsort::<Duplicates, _>(&ssource),
                         "dupsort_append_conflict"
                     );
