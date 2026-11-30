@@ -305,6 +305,7 @@ not (
     test(=eth::helpers::transaction::tests::send_transaction_fills_missing_fee_fields) or
     test(=eth::helpers::transaction::tests::send_transaction_preserves_provided_gas_limit) or
     test(=eth::helpers::transaction::tests::send_transaction_rejects_mismatched_chain_id) or
+    test(=eth::helpers::transaction::tests::send_transaction_takes_blocking_io_permit) or
     test(=eth::helpers::transaction::tests::test_fill_transaction_eip4844_blob_fee) or
     test(=eth::helpers::transaction::tests::test_fill_transaction_eip4844_preserves_blob_fee) or
     test(=eth::helpers::transaction::tests::test_fill_transaction_fills_all_missing_fields) or
