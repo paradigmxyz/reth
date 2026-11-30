@@ -101,7 +101,7 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         cells: Vec<Cell>,
         room: usize,
     ) -> Result<(), StoreError> {
-        let reply = CellReply { mask, cells };
+        let mut reply = CellReply { mask, cells };
         let len = reply.cells.len();
         let blobs = self.blobs();
         if mask.count() == 0 ||
@@ -115,6 +115,9 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         if self.mask.bits() & mask.bits() != 0 {
             return Err(StoreError::Duplicate)
         }
+        // Decoding can leave spare capacity, which the fetcher doesn't count when it checks that a
+        // request fits.
+        reply.cells.shrink_to_fit();
         let size = reply.size();
         if size > room {
             return Err(StoreError::NoRoom)
@@ -322,6 +325,13 @@ mod tests {
             Err(StoreError::NoRoom)
         );
         assert_eq!(unverified.bytes(), 0);
+
+        // Cells that fit by their count are stored, even with the spare capacity decoding leaves.
+        let size = cells.get_cells(mask).unwrap().len() * size_of::<Cell>();
+        let mut decoded = Vec::with_capacity(2 * size / size_of::<Cell>());
+        decoded.extend(cells.get_cells(mask).unwrap());
+        assert_eq!(unverified.cells(mask, decoded, size), Ok(()));
+        assert_eq!(unverified.bytes(), size);
         assert!(unverified.verify().is_none());
     }
 }
