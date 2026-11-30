@@ -1147,8 +1147,18 @@ impl Discv4Service {
                     }
                 }
             }
-            // A pong from another endpoint proves nothing about the stored one.
-            _ => {}
+            // A pong from another endpoint proves nothing about the stored one, so an unproven
+            // stored endpoint is pinged for its own proof.
+            _ => {
+                if let Some(stored) = self
+                    .on_entry(record.id, |entry| {
+                        (!entry.has_endpoint_proof).then_some(entry.record)
+                    })
+                    .flatten()
+                {
+                    self.try_ping(stored, PingReason::InitialInsert);
+                }
+            }
         };
     }
 
@@ -3879,6 +3889,12 @@ mod tests {
                 service.on_entry(record.id, |entry| (entry.record, entry.has_endpoint_proof)),
                 Some((record, false))
             );
+
+            // The stored endpoint is pinged for its own proof.
+            let request = &service.pending_pings[&record.id];
+            assert_eq!(request.node, record);
+            assert!(matches!(request.reason, PingReason::InitialInsert));
+            service.pending_pings.clear();
         }
     }
 
