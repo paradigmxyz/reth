@@ -185,8 +185,7 @@ impl MerkleStage {
     }
 
     // Loads the checkpoint saved toward `target_hash`, or none when another block or a writer that
-    // does not bind it, such as an older node, saved the current checkpoint. The hash fixes the
-    // height, so the stored target block needs no separate check.
+    // does not bind it, such as an older node, saved the current checkpoint.
     fn resumable_execution_checkpoint(
         &self,
         provider: &impl StageCheckpointReader,
@@ -255,8 +254,9 @@ where
         let (trie_root, entities_checkpoint) = if range.is_empty() {
             (target_block_root, input.checkpoint().entities_stage_checkpoint().unwrap_or_default())
         } else if to_block - from_block > threshold || from_block == 1 {
-            let mut checkpoint =
-                self.resumable_execution_checkpoint(provider, target_block.hash())?;
+            let mut checkpoint = self
+                .resumable_execution_checkpoint(provider, target_block.hash())?
+                .filter(|checkpoint| checkpoint.target_block == to_block);
 
             // if there are more blocks than threshold it is faster to rebuild the trie
             let mut entities_checkpoint = if let Some(checkpoint) = checkpoint.as_ref() {
@@ -1107,6 +1107,25 @@ mod tests {
                 .save_resumable_execution_checkpoint(provider, &checkpoint, target.hash())
                 .unwrap();
             stage.save_execution_checkpoint(provider, Some(checkpoint)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rebuild(&db), accounts.len() as u64);
+    }
+
+    #[reth_concurrency::test]
+    fn a_checkpoint_toward_another_height_with_the_same_hash_rebuilds() {
+        let db = TestStageDB::default();
+        let accounts = seed_accounts(&db);
+        let target = insert_rebuild_chain(&db);
+        let checkpoint = pause_rebuild(&db);
+
+        // Dummy headers share a stored hash across heights, so the hash alone binds the wrong one.
+        db.commit_with_provider(|provider| {
+            let aliased = MerkleCheckpoint { target_block: REBUILD_TARGET - 1, ..checkpoint };
+            MerkleStage::default_execution()
+                .save_resumable_execution_checkpoint(provider, &aliased, target.hash())
+                .unwrap();
             Ok(())
         })
         .unwrap();
