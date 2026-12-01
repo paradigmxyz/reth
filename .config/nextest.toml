@@ -270,6 +270,7 @@ not (
   (binary_id(=reth-rpc) and (
     test(=debug::tests::struct_logs_halt_past_byte_limit) or
     test(=debug::tests::struct_logs_share_response_size_limit) or
+    test(=debug::tests::trace_call_fails_while_memory_budget_is_in_use) or
     test(=debug::tests::witness_preserves_parent_storage_and_code_reads) or
     test(=eth::bundle::tests::call_bundle_counts_fees_after_coinbase_selfdestruct) or
     test(=eth::bundle::tests::call_bundle_rejects_fee_cap_below_base_fee_before_london) or
