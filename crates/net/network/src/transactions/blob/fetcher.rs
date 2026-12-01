@@ -136,7 +136,8 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     ///
     /// Returns `false` if the body is malformed. A body larger than the pool accepts by default or
     /// past its sender's share stops the fetch, since the body isn't fetched again. A full buffer
-    /// evicts bodies of the peers holding the most to make room.
+    /// evicts bodies of the peers holding the most to make room, but only if that frees enough,
+    /// and otherwise drops the new body.
     pub(crate) fn body(&mut self, peer: PeerId, tx: T) -> bool {
         let hash = *tx.hash();
         // Cells are only fetched for pending transactions, so other bodies would only take room.
@@ -149,7 +150,14 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             Ok(size) => {
                 self.bytes += size;
                 *self.bytes_by_peer.entry(peer).or_default() += size;
-                while self.bytes > MAX_BUFFERED_BYTES && self.evict(&hash) {}
+                // Evicting only helps if the fetches it may drop cover the overflow, otherwise it
+                // drops them for a body that's dropped anyway.
+                if self.bytes > MAX_BUFFERED_BYTES &&
+                    self.evictable(&hash).map(|(_, pending)| pending.tx.bytes()).sum::<usize>() >=
+                        self.bytes - MAX_BUFFERED_BYTES
+                {
+                    while self.bytes > MAX_BUFFERED_BYTES && self.evict(&hash) {}
+                }
                 if self.bytes > MAX_BUFFERED_BYTES {
                     self.remove(&hash);
                 }
@@ -323,14 +331,20 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         self.expire(now)
     }
 
+    // Yields the fetches eviction may drop: all but `keep`'s and those with every data column,
+    // which only wait for a check slot.
+    fn evictable(&self, keep: &B256) -> impl Iterator<Item = (&B256, &Pending<T>)> {
+        self.pending
+            .iter()
+            .filter(move |(hash, pending)| *hash != keep && !pending.tx.is_ready(DATA_COLUMNS))
+    }
+
     // Drops the earliest announced fetch, other than `keep`, of the peer holding the most bytes, so
-    // peers flooding bodies that never finish evict their own first. Fetches with every data
-    // column are kept, since they only wait for a check slot. Returns whether one was dropped.
+    // peers flooding bodies that never finish evict their own first. Returns whether one was
+    // dropped.
     fn evict(&mut self, keep: &B256) -> bool {
         let oldest = self
-            .pending
-            .iter()
-            .filter(|(hash, pending)| *hash != keep && !pending.tx.is_ready(DATA_COLUMNS))
+            .evictable(keep)
             .filter_map(|(hash, pending)| {
                 let held = self.bytes_by_peer.get(&pending.tx.sender()?).copied()?;
                 Some((*hash, held, pending.created))
@@ -884,6 +898,25 @@ mod tests {
         assert!(fetcher.body(other, new.clone()));
         assert!(fetcher.pending.contains_key(&hash) && fetcher.pending.contains_key(new.hash()));
         assert!(!fetcher.pending.contains_key(incomplete.hash()));
+        fetcher.bytes -= others;
+        assert_consistent(&fetcher);
+    }
+
+    #[test]
+    fn body_that_cannot_fit_evicts_nothing() {
+        let mut fetcher = BlobFetcher::new();
+        let (holder, other) = (PeerId::random(), PeerId::random());
+        let [(incomplete, _), (new, _)] = [2, 1].map(blob_tx_without_blobs);
+        fetcher.announce(*incomplete.hash(), holder, BlobCellMask::ALL);
+        assert!(fetcher.body(holder, incomplete.clone()));
+        // The bytes stand for assembled fetches, which eviction keeps, so no eviction makes room.
+        let new_size = UnverifiedBlobTx::default().body(other, new.clone(), usize::MAX).unwrap();
+        let others = MAX_BUFFERED_BYTES - new_size + 1;
+        fetcher.bytes += others;
+        fetcher.announce(*new.hash(), other, BlobCellMask::ALL);
+        assert!(fetcher.body(other, new.clone()));
+        assert!(fetcher.pending.contains_key(incomplete.hash()));
+        assert!(!fetcher.pending.contains_key(new.hash()));
         fetcher.bytes -= others;
         assert_consistent(&fetcher);
     }
