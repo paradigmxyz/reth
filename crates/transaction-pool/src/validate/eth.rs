@@ -2,7 +2,7 @@
 
 use super::constants::DEFAULT_MAX_TX_INPUT_BYTES;
 use crate::{
-    blobstore::{BlobStore, PooledBlobSidecar},
+    blobstore::{cells::to_full_sidecar, BlobStore, PooledBlobSidecar},
     error::{
         Eip4844PoolTransactionError, Eip7702PoolTransactionError, InvalidPoolTransactionError,
     },
@@ -870,7 +870,7 @@ where
                                 Eip4844PoolTransactionError::TooFewEip7594Cells,
                             ))
                         }
-                        match cells.to_full(self.kzg_settings.get()) {
+                        match to_full_sidecar(cells, self.kzg_settings.get()) {
                             Ok(full) => sidecar.set_full_sidecar(full),
                             Err(err) => {
                                 self.validation_metrics.invalid_4844.increment(1);
@@ -1622,7 +1622,7 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
 mod tests {
     use super::*;
     use crate::{
-        blobstore::{BlobTxCellSidecar, InMemoryBlobStore},
+        blobstore::{BlobTransactionCellSidecar, InMemoryBlobStore},
         error::PoolErrorKind,
         test_utils::TransactionBuilder,
         traits::PoolTransaction,
@@ -2541,10 +2541,11 @@ mod tests {
         let mut blob = Blob::default();
         blob[31] = 1;
         let full = BlobTransactionSidecarEip7594::try_from_blobs(vec![blob]).unwrap();
-        let all = BlobTxCellSidecar::from_full(&full, settings).unwrap();
+        let all = BlobTransactionCellSidecar::try_from_sidecar(&full, settings).unwrap();
         let sidecar = |mask: BlobCellMask, cells, proofs| {
             PooledBlobSidecar::from_cells(
-                BlobTxCellSidecar::new(all.commitments().to_vec(), proofs, cells, mask).unwrap(),
+                BlobTransactionCellSidecar::new(all.commitments().to_vec(), proofs, cells, mask)
+                    .unwrap(),
             )
         };
         let data = BlobCellMask::from_bits(u64::MAX.into());
@@ -2573,7 +2574,7 @@ mod tests {
         // A sampler's cells can't rebuild the blob, so they are refused before any KZG work.
         let mask = BlobCellMask::from_bits(0b101);
         assert!(matches!(
-            validate(sidecar(mask, all.get_cells(mask).unwrap(), all.proofs().to_vec())),
+            validate(sidecar(mask, all.matching_cells(mask).unwrap(), all.proofs().to_vec())),
             Err(InvalidPoolTransactionError::Eip4844(
                 Eip4844PoolTransactionError::TooFewEip7594Cells
             ))
@@ -2582,7 +2583,7 @@ mod tests {
         // A bad cell rebuilds a wrong blob, whether joined from the data columns or recovered.
         let half = BlobCellMask::from_bits(u128::MAX / 3);
         for mask in [data, half] {
-            let mut bad = all.get_cells(mask).unwrap();
+            let mut bad = all.matching_cells(mask).unwrap();
             bad[0] = Cell::repeat_byte(1);
             assert!(matches!(
                 validate(sidecar(mask, bad, all.proofs().to_vec())),
@@ -2596,7 +2597,7 @@ mod tests {
         // become the full sidecar.
         for mask in [data, half, BlobCellMask::from_bits(u128::MAX)] {
             let sidecar =
-                validate(sidecar(mask, all.get_cells(mask).unwrap(), all.proofs().to_vec()))
+                validate(sidecar(mask, all.matching_cells(mask).unwrap(), all.proofs().to_vec()))
                     .unwrap()
                     .unwrap();
             assert_eq!(sidecar.cells(), None);
@@ -2608,7 +2609,7 @@ mod tests {
         // only the kept columns available.
         let mut proofs = all.proofs().to_vec();
         proofs[CELLS_PER_EXT_BLOB - 1] = proofs[CELLS_PER_EXT_BLOB - 2];
-        let cells = sidecar(data, all.get_cells(data).unwrap(), proofs);
+        let cells = sidecar(data, all.matching_cells(data).unwrap(), proofs);
         let availability = cells.availability().clone();
         assert!(matches!(
             validate(cells),
