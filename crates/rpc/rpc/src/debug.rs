@@ -1872,7 +1872,7 @@ mod tests {
         create_test_provider_factory, create_test_provider_factory_with_chain_spec,
         ExtendedAccount, MockEthProvider, NoopProvider,
     };
-    use reth_rpc_eth_api::{node::RpcNodeCoreExt, EthApiServer};
+    use reth_rpc_eth_api::{helpers::GetBlockAccessList, node::RpcNodeCoreExt, EthApiServer};
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
     use reth_transaction_pool::test_utils::testing_pool;
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
@@ -2379,7 +2379,12 @@ mod tests {
             NoopNetwork::default(),
             evm_config,
         )
+        .modify_eth_state_cache_config(|config| config.cache_computed_bals = true)
         .build();
+        assert!(!api.get_block_access_list(block_hash.into()).await.unwrap().unwrap().is_empty());
+        let (_, cached_bal) =
+            api.cache().get_recovered_block_and_maybe_bal(block_hash).await.unwrap().unwrap();
+        assert!(cached_bal.is_some());
         assert!(api.cache().get_receipts(block_hash).await.unwrap().is_none());
         let debug = DebugApi::new(
             api,
