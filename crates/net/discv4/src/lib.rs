@@ -1475,12 +1475,16 @@ impl Discv4Service {
             }
             PingReason::RePing => {
                 // The node may have been removed and added again at the same endpoint while the
-                // revalidation was pending, and this pong is then the new entry's only proof.
-                if self.on_entry(node.id, |entry| {
-                    !entry.has_endpoint_proof && entry.record.udp_addr() == node.udp_addr()
-                }) == Some(true)
+                // revalidation was pending, and this pong is then the new entry's only proof. The
+                // stored record carries the TCP port the re-added entry advertised.
+                if let Some(stored) = self
+                    .on_entry(node.id, |entry| {
+                        (!entry.has_endpoint_proof && entry.record.udp_addr() == node.udp_addr())
+                            .then_some(entry.record)
+                    })
+                    .flatten()
                 {
-                    self.update_on_pong(node, pong.enr_sq);
+                    self.update_on_pong(stored, pong.enr_sq);
                 } else {
                     self.update_on_reping(node, pong.enr_sq);
                 }
@@ -4517,11 +4521,17 @@ mod tests {
         service.evict_expired_requests(Instant::now() + Duration::from_secs(21));
         assert!(matches!(service.pending_pings[&record.id].reason, PingReason::RePing));
 
-        // the node is removed and added again while the revalidation ping is pending
+        // the node is removed and added again with a new TCP port while the revalidation ping is
+        // pending
         assert!(service.remove_node(record.id));
-        assert!(service.add_node(record));
+        let readded = NodeRecord { tcp_port: 30304, ..record };
+        assert!(service.add_node(readded));
+        let mut updates = service.update_stream().into_inner();
         let echo = service.pending_pings[&record.id].echo_hash;
         service.on_pong(pong(&service, echo), record.udp_addr(), record.id);
         assert_eq!(service.on_entry(record.id, |entry| entry.has_endpoint_proof), Some(true));
+        assert!(
+            matches!(updates.try_recv(), Ok(DiscoveryUpdate::Added(added)) if added == readded)
+        );
     }
 }
