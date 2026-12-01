@@ -1,6 +1,7 @@
 pub use alloy_eips::eip1559::BaseFeeParams;
 
 use crate::{
+    chain_config,
     constants::{MAINNET_DEPOSIT_CONTRACT, MAINNET_PRUNE_DELETE_LIMIT},
     holesky, hoodi, mainnet,
     mainnet::MAINNET_PARIS_BLOCK,
@@ -246,7 +247,7 @@ pub static DEV: LazyLock<Arc<ChainSpec>> = LazyLock::new(|| {
     let genesis = serde_json::from_str(include_str!("../res/genesis/dev.json"))
         .expect("Can't deserialize Dev testnet genesis json");
     let hardforks = DEV_HARDFORKS.clone();
-    let mut spec = ChainSpec {
+    ChainSpec {
         chain: Chain::dev(),
         genesis_header: SealedHeader::seal_slow(make_genesis_header(&genesis, &hardforks)),
         genesis,
@@ -255,10 +256,8 @@ pub static DEV: LazyLock<Arc<ChainSpec>> = LazyLock::new(|| {
         base_fee_params: BaseFeeParamsKind::Constant(BaseFeeParams::ethereum()),
         deposit_contract: None, // TODO: do we even have?
         ..Default::default()
-    };
-    // Dev activates every blob fork at genesis, so each needs its own named parameters.
-    spec.genesis.config.blob_schedule = blob_params_to_schedule(&spec.blob_params, &spec.hardforks);
-    spec.into()
+    }
+    .into()
 });
 
 /// Creates a [`ChainConfig`] from the given chain, hardforks, deposit contract address, and blob
@@ -882,8 +881,7 @@ impl From<Genesis> for ChainSpec {
         });
 
         let mut hardforks = ChainHardforks::new(ordered_hardforks);
-        // Paris has no genesis header fields. The header identifies the network even when a
-        // private chain reuses its chain ID and terminal total difficulty.
+        // Paris does not contribute any fields to the genesis header.
         let genesis_header = SealedHeader::new_unhashed(make_genesis_header(&genesis, &hardforks));
         let paris_block_and_final_difficulty =
             genesis.config.terminal_total_difficulty.and_then(|ttd| {
@@ -891,12 +889,17 @@ impl From<Genesis> for ChainSpec {
                 let known = Self::from_chain_id(genesis.config.chain_id).filter(|spec| {
                     spec.ethereum_fork_activation(EthereumHardfork::Paris).ttd() == Some(ttd)
                 });
-                // The netsplit block used in fork IDs can differ from the actual merge block.
+                // Only restore the preset's historical merge data for its exported config.
+                // A private chain can share its genesis header and have a different fork history.
                 let transition = known
                     .as_ref()
+                    .filter(|spec| spec.genesis_hash() == genesis_header.hash())
                     .filter(|spec| {
-                        spec.genesis_hash() == genesis_header.hash() &&
-                            spec.hardforks.fork_block(EthereumHardfork::Paris) == fork_block
+                        // Genesis JSON omits derived blob fields such as the per-transaction limit.
+                        matches!(
+                            (serde_json::to_vec(&chain_config(spec.as_ref())), serde_json::to_vec(&genesis.config)),
+                            (Ok(preset), Ok(input)) if preset == input
+                        )
                     })
                     .and_then(|spec| spec.paris_block_and_final_difficulty)
                     .or_else(|| fork_block.map(|block| (block, ttd)));
@@ -1287,7 +1290,6 @@ pub fn test_fork_ids(spec: &ChainSpec, cases: &[(Head, ForkId)]) {
 mod tests {
 
     use super::*;
-    use crate::chain_config;
     use alloy_chains::Chain;
     use alloy_eips::{eip4844::BLOB_TX_MIN_BLOB_GASPRICE, eip7840::BlobParams};
     use alloy_genesis::{ChainConfig, GenesisAccount};
@@ -3055,7 +3057,28 @@ Post-merge hard forks (timestamp based):
             Some((fork_block, ttd))
         );
 
+        let mut private_genesis = genesis.clone();
+        private_genesis.config.arrow_glacier_block = Some(1);
+        let private_spec = ChainSpec::from(private_genesis);
+        assert_eq!(private_spec.genesis_hash(), SEPOLIA.genesis_hash());
+        assert_eq!(private_spec.paris_block_and_final_difficulty, Some((fork_block, ttd)));
+
         genesis.config.merge_netsplit_block = Some(42);
         assert_eq!(ChainSpec::from(genesis).paris_block_and_final_difficulty, Some((42, ttd)));
+    }
+
+    #[test]
+    fn exported_presets_restore_paris_transition() {
+        for preset in [&*MAINNET, &*SEPOLIA, &*HOLESKY, &*HOODI, &*DEV] {
+            let mut genesis = preset.genesis().clone();
+            let config = serde_json::to_vec(&chain_config(preset.as_ref())).unwrap();
+            genesis.config = serde_json::from_slice(&config).unwrap();
+            assert_eq!(
+                ChainSpec::from(genesis).paris_block_and_final_difficulty,
+                preset.paris_block_and_final_difficulty,
+                "{}",
+                preset.chain,
+            );
+        }
     }
 }

@@ -5,7 +5,7 @@ use alloy_eips::{eip1559::BaseFeeParams, eip7840::BlobParams};
 use alloy_genesis::Genesis;
 use alloy_primitives::{B256, U256};
 use core::fmt::{Debug, Display};
-use reth_ethereum_forks::EthereumHardforks;
+use reth_ethereum_forks::{EthereumHardfork, EthereumHardforks};
 use reth_network_peers::NodeRecord;
 use reth_primitives_traits::{AlloyBlockHeader, BlockHeader};
 
@@ -28,6 +28,13 @@ pub trait EthChainSpec: Send + Sync + Unpin + Debug {
 
     /// Get the [`BlobParams`] for the given timestamp
     fn blob_params_at_timestamp(&self, timestamp: u64) -> Option<BlobParams>;
+
+    /// Returns the blob parameters to report for a fork with the given activation timestamp.
+    /// Specs with distinct parameters for forks activated together can override the timestamp
+    /// lookup. Returns `None` if no parameters are available.
+    fn blob_params_for_fork(&self, _fork: EthereumHardfork, timestamp: u64) -> Option<BlobParams> {
+        self.blob_params_at_timestamp(timestamp)
+    }
 
     /// Returns the deposit contract data for the chain, if it's present
     fn deposit_contract(&self) -> Option<&DepositContract>;
@@ -91,6 +98,22 @@ impl<H: BlockHeader> EthChainSpec for ChainSpec<H> {
             Some(self.blob_params.cancun)
         } else {
             None
+        }
+    }
+
+    fn blob_params_for_fork(&self, fork: EthereumHardfork, timestamp: u64) -> Option<BlobParams> {
+        // A timestamp lookup can skip Cancun or Prague when a later fork activates with it.
+        match fork {
+            EthereumHardfork::Cancun
+                if self.is_prague_active_at_timestamp(timestamp) ||
+                    self.is_osaka_active_at_timestamp(timestamp) =>
+            {
+                Some(self.blob_params.cancun)
+            }
+            EthereumHardfork::Prague if self.is_osaka_active_at_timestamp(timestamp) => {
+                Some(self.blob_params.prague)
+            }
+            _ => self.blob_params_at_timestamp(timestamp),
         }
     }
 

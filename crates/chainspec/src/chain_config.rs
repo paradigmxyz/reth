@@ -78,7 +78,7 @@ where
         .chain(EthereumHardfork::bpo_variants());
     for fork in blob_forks {
         if let ForkCondition::Timestamp(ts) = spec.ethereum_fork_activation(*fork) &&
-            let Some(params) = spec.blob_params_at_timestamp(ts)
+            let Some(params) = spec.blob_params_for_fork(*fork, ts)
         {
             // Forks can share a timestamp, so preserve explicitly configured per-fork params.
             config.blob_schedule.entry(fork.name().to_lowercase()).or_insert(params);
@@ -91,7 +91,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ChainSpec, ChainSpecBuilder, HOODI, MAINNET, SEPOLIA};
+    use crate::{ChainSpec, ChainSpecBuilder, DEV, HOODI, MAINNET, SEPOLIA};
     use alloy_eips::eip7840::BlobParams;
 
     #[test]
@@ -178,5 +178,25 @@ mod tests {
 
         assert_eq!(config.bpo2_time, None);
         assert!(!config.blob_schedule.contains_key("bpo2"));
+    }
+
+    #[test]
+    fn dev_blob_schedule_only_reports_enabled_forks() {
+        let spec = ChainSpecBuilder::from(&*DEV).without_fork(EthereumHardfork::Osaka).build();
+        let config = chain_config(&spec);
+
+        assert_eq!(config.osaka_time, None);
+        assert!(!config.blob_schedule.contains_key("osaka"));
+        assert_eq!(config.blob_schedule.get("cancun"), Some(&spec.blob_params.cancun));
+        assert_eq!(config.blob_schedule.get("prague"), Some(&spec.blob_params.prague));
+    }
+
+    #[test]
+    fn osaka_reports_scheduled_blob_params_at_activation() {
+        let mut spec = ChainSpecBuilder::mainnet().build();
+        let osaka = spec.ethereum_fork_activation(EthereumHardfork::Osaka).as_timestamp().unwrap();
+        spec.blob_params = spec.blob_params.with_scheduled([(osaka, BlobParams::bpo1())]);
+
+        assert_eq!(chain_config(&spec).blob_schedule.get("osaka"), Some(&BlobParams::bpo1()));
     }
 }
