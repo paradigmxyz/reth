@@ -131,6 +131,7 @@ not (
     test(=notifications::tests::exex_notifications_deliver_reorg_to_non_canonical_chain) or
     test(=notifications::tests::exex_notifications_deliver_revert_below_non_canonical_head) or
     test(=notifications::tests::exex_notifications_deliver_revert_of_head_ancestors) or
+    test(=notifications::tests::exex_notifications_deliver_revert_when_canonical_head_moves) or
     test(=notifications::tests::exex_notifications_deliver_reverts_of_delivered_blocks) or
     test(=notifications::tests::exex_notifications_same_head_canonical) or
     test(=notifications::tests::exex_notifications_same_head_commit_after_revert) or

@@ -515,8 +515,9 @@ where
     /// notification that reverts blocks if it has none of the reverted blocks and the chain the
     /// notification leaves ends at or below its head, as when an ExEx restores a checkpoint past
     /// a queued reorg. Unless the notification's own chain proves that, the canonical chain has
-    /// to; otherwise the ExEx gets the notification. All provider reads happen before the head
-    /// moves, so an error leaves it unchanged.
+    /// to; otherwise, or if the canonical chain changes during the lookups, the ExEx gets the
+    /// notification. All provider reads happen before the head moves, so an error leaves it
+    /// unchanged.
     fn advance_exex_head(
         &mut self,
         notification: &ExExNotification<E::Primitives>,
@@ -548,14 +549,24 @@ where
         let is_canonical = |block: BlockNumHash| -> ProviderResult<bool> {
             Ok(self.provider.block_hash(block.number)? == Some(block.hash))
         };
+        // Separate lookups can mix two chains if the canonical chain switches between them. A
+        // moved head reveals that, except a switch away and back or a database-only unwind.
+        let canonical_head = self.provider.chain_info()?.best_hash;
         // The reverted blocks form one chain, so the ExEx has none of them if it can't have the
         // first: it is above the head, or the head is canonical and the first is not.
         let first_reverted = reverted.first().num_hash();
-        let has_reverted_blocks = first_reverted.number <= head.number &&
+        let mut has_reverted_blocks = first_reverted.number <= head.number &&
             !(is_canonical(head)? && !is_canonical(first_reverted)?);
         // A canonical tip at or below the head is on the head's chain whenever the head is
         // canonical. Otherwise the reverted blocks are above the head, which the ExEx can't have.
-        if !has_reverted_blocks && tip.number <= head.number && is_canonical(tip)? {
+        let skip = !has_reverted_blocks && tip.number <= head.number && is_canonical(tip)?;
+        // Reading only the tip can't mix chains.
+        if first_reverted.number <= head.number &&
+            self.provider.chain_info()?.best_hash != canonical_head
+        {
+            // Assume the ExEx has the reverted blocks.
+            has_reverted_blocks = true;
+        } else if skip {
             return Ok(false)
         }
 
@@ -703,7 +714,7 @@ mod tests {
     use futures::{StreamExt, TryStreamExt};
     use rand::Rng;
     use reth_chain_state::CanonicalInMemoryStateWriter;
-    use reth_chainspec::MAINNET;
+    use reth_chainspec::{ChainInfo, MAINNET};
     use reth_db_common::init::init_genesis;
     use reth_ethereum_primitives::Block;
     use reth_evm_ethereum::EthEvmConfig;
@@ -712,7 +723,7 @@ mod tests {
         providers::BlockchainProvider,
         test_utils::{
             create_test_provider_factory, create_test_provider_factory_with_in_memory_state_writer,
-            MockNodeTypesWithDB,
+            MockEthProvider, MockNodeTypesWithDB,
         },
         BlockWriter, Chain, DBProvider, DatabaseProviderFactory,
     };
@@ -1144,12 +1155,15 @@ mod tests {
 
     /// Runs a stream with `exex_head` over `notifications` until they run out, and returns what
     /// it yields and the number of revert receipts it sends.
-    async fn run_with_head(
-        provider: BlockchainProvider<MockNodeTypesWithDB>,
+    async fn run_with_head<P>(
+        provider: P,
         node_head: BlockNumHash,
         exex_head: BlockNumHash,
         notifications: Vec<ExExNotification>,
-    ) -> eyre::Result<(Vec<ExExNotification>, usize)> {
+    ) -> eyre::Result<(Vec<ExExNotification>, usize)>
+    where
+        P: BlockReader<Block = Block> + StateProviderFactory + Clone + Unpin + 'static,
+    {
         let temp_dir = tempfile::tempdir()?;
         let wal = Wal::new(temp_dir.path())?;
         let (notifications_tx, notifications_rx) = mpsc::channel(notifications.len());
@@ -1357,6 +1371,32 @@ mod tests {
         let sequence = vec![ExExNotification::ChainReverted { old: chain(vec![c1]) }];
         let (yielded, _) =
             run_with_head(provider, a1.num_hash(), c2.num_hash(), sequence.clone()).await?;
+        assert_eq!(yielded, sequence);
+
+        Ok(())
+    }
+
+    /// A revert checked while the canonical head moves must be delivered and the head rewound.
+    #[tokio::test]
+    async fn exex_notifications_deliver_revert_when_canonical_head_moves() -> eyre::Result<()> {
+        let mut rng = generators::rng();
+        let a1 = block(&mut rng, 1, B256::random())?;
+        let a2 = block(&mut rng, 2, a1.hash())?;
+        let c2 = block(&mut rng, 2, a1.hash())?;
+        let provider = MockEthProvider::default();
+        for block in [&a1, &a2] {
+            provider.add_header(block.hash(), block.header().clone());
+        }
+        // The revert check sees the canonical head move.
+        provider.set_next_chain_info(ChainInfo { best_hash: B256::random(), best_number: 2 });
+
+        // Without the move, both would be skipped.
+        let sequence = vec![
+            ExExNotification::ChainReverted { old: chain(vec![c2]) },
+            ExExNotification::ChainCommitted { new: chain(vec![a2.clone()]) },
+        ];
+        let (yielded, _) =
+            run_with_head(provider, a2.num_hash(), a2.num_hash(), sequence.clone()).await?;
         assert_eq!(yielded, sequence);
 
         Ok(())
