@@ -9,6 +9,10 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![expect(clippy::borrow_as_ptr)]
 
+// The simulation dependency is only used with the additional `dst` configuration.
+#[cfg(all(feature = "fuzz", not(dst)))]
+use reth_concurrency as _;
+
 pub extern crate reth_mdbx_sys as ffi;
 
 pub use crate::{
