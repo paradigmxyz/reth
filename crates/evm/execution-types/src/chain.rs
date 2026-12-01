@@ -31,6 +31,8 @@ enum ChainExecutionOutcome<R> {
     Shared {
         /// Shared execution output owned by the producer.
         output: Arc<BlockExecutionOutput<R>>,
+        /// Number of the only block in the chain, which `output` belongs to.
+        block_number: BlockNumber,
         /// Lazily materialized multi-block [`ExecutionOutcome`] view.
         outcome: Arc<OnceLock<ExecutionOutcome<R>>>,
     },
@@ -47,25 +49,22 @@ impl<R> ChainExecutionOutcome<R> {
         Self::Owned(Arc::new(outcome))
     }
 
-    fn from_shared(output: Arc<BlockExecutionOutput<R>>) -> Self {
-        Self::Shared { output, outcome: Arc::new(OnceLock::new()) }
+    fn from_shared(output: Arc<BlockExecutionOutput<R>>, block_number: BlockNumber) -> Self {
+        Self::Shared { output, block_number, outcome: Arc::new(OnceLock::new()) }
     }
 
-    fn as_outcome(&self, first_block: impl FnOnce() -> BlockNumber) -> &ExecutionOutcome<R>
+    fn as_outcome(&self) -> &ExecutionOutcome<R>
     where
         R: Clone,
     {
         match self {
             Self::Owned(outcome) => outcome,
-            Self::Shared { output, outcome } => outcome
-                .get_or_init(|| ExecutionOutcome::from((output.as_ref().clone(), first_block()))),
+            Self::Shared { output, block_number, outcome } => outcome
+                .get_or_init(|| ExecutionOutcome::from((output.as_ref().clone(), *block_number))),
         }
     }
 
-    fn parts(
-        &self,
-        first_block: impl FnOnce() -> BlockNumber,
-    ) -> (&BundleState, &[Vec<R>], BlockNumber, &[Requests]) {
+    fn parts(&self) -> (&BundleState, &[Vec<R>], BlockNumber, &[Requests]) {
         match self {
             Self::Owned(outcome) => {
                 // Destructured exhaustively so that adding or renaming an `ExecutionOutcome` field
@@ -73,10 +72,10 @@ impl<R> ChainExecutionOutcome<R> {
                 let ExecutionOutcome { bundle, receipts, first_block, requests } = outcome.as_ref();
                 (bundle, receipts, *first_block, requests)
             }
-            Self::Shared { output, .. } => (
+            Self::Shared { output, block_number, .. } => (
                 &output.state,
                 core::slice::from_ref(&output.receipts),
-                first_block(),
+                *block_number,
                 core::slice::from_ref(&output.requests),
             ),
         }
@@ -96,48 +95,58 @@ impl<R> ChainExecutionOutcome<R> {
         }
     }
 
-    fn cloned(&self, first_block: impl FnOnce() -> BlockNumber) -> ExecutionOutcome<R>
+    fn receipts_by_block(&self, block_number: BlockNumber) -> &[R] {
+        match self {
+            Self::Owned(outcome) => outcome.receipts_by_block(block_number),
+            // The caller looked `block_number` up in the chain, whose only block owns `output`.
+            Self::Shared { output, .. } => &output.result.receipts,
+        }
+    }
+
+    fn cloned(&self) -> ExecutionOutcome<R>
     where
         R: Clone,
     {
         match self {
             Self::Owned(outcome) => outcome.as_ref().clone(),
-            Self::Shared { output, outcome } => outcome.get().cloned().unwrap_or_else(|| {
-                ExecutionOutcome::from((output.as_ref().clone(), first_block()))
-            }),
-        }
-    }
-
-    fn into_outcome(self, first_block: impl FnOnce() -> BlockNumber) -> ExecutionOutcome<R>
-    where
-        R: Clone,
-    {
-        match self {
-            Self::Owned(outcome) => Arc::unwrap_or_clone(outcome),
-            Self::Shared { output, outcome } => {
-                Arc::unwrap_or_clone(outcome).into_inner().unwrap_or_else(|| {
-                    ExecutionOutcome::from((Arc::unwrap_or_clone(output), first_block()))
+            Self::Shared { output, block_number, outcome } => {
+                outcome.get().cloned().unwrap_or_else(|| {
+                    ExecutionOutcome::from((output.as_ref().clone(), *block_number))
                 })
             }
         }
     }
 
-    fn make_mut(&mut self, first_block: impl FnOnce() -> BlockNumber) -> &mut ExecutionOutcome<R>
+    fn into_outcome(self) -> ExecutionOutcome<R>
+    where
+        R: Clone,
+    {
+        match self {
+            Self::Owned(outcome) => Arc::unwrap_or_clone(outcome),
+            Self::Shared { output, block_number, outcome } => {
+                Arc::unwrap_or_clone(outcome).into_inner().unwrap_or_else(|| {
+                    ExecutionOutcome::from((Arc::unwrap_or_clone(output), block_number))
+                })
+            }
+        }
+    }
+
+    fn make_mut(&mut self) -> &mut ExecutionOutcome<R>
     where
         R: Clone,
     {
         let converted = match self {
             Self::Owned(outcome) => return Arc::make_mut(outcome),
-            Self::Shared { output, outcome } => {
+            Self::Shared { output, block_number, outcome } => {
                 let materialized =
                     if let Some(taken) = Arc::get_mut(outcome).and_then(OnceLock::take) {
                         taken
                     } else if let Some(cached) = outcome.get() {
                         cached.clone()
                     } else if let Some(exclusive) = Arc::get_mut(output) {
-                        ExecutionOutcome::from((core::mem::take(exclusive), first_block()))
+                        ExecutionOutcome::from((core::mem::take(exclusive), *block_number))
                     } else {
-                        ExecutionOutcome::from((output.as_ref().clone(), first_block()))
+                        ExecutionOutcome::from((output.as_ref().clone(), *block_number))
                     };
                 Arc::new(materialized)
             }
@@ -204,7 +213,7 @@ pub struct Chain<N: NodePrimitives = reth_ethereum_primitives::EthPrimitives> {
 impl<N: NodePrimitives> PartialEq for Chain<N> {
     fn eq(&self, other: &Self) -> bool {
         self.blocks == other.blocks &&
-            self.execution_outcome_parts() == other.execution_outcome_parts() &&
+            self.execution_outcome.parts() == other.execution_outcome.parts() &&
             self.trie_data == other.trie_data &&
             self.bals == other.bals
     }
@@ -238,7 +247,7 @@ struct ExecutionOutcomeRef<'a, R> {
 #[cfg(feature = "serde")]
 impl<N: NodePrimitives> serde::Serialize for Chain<N> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let (bundle, receipts, first_block, requests) = self.execution_outcome_parts();
+        let (bundle, receipts, first_block, requests) = self.execution_outcome.parts();
         let outcome = ExecutionOutcomeRef { bundle, receipts, first_block, requests };
         let mut chain = serializer.serialize_struct("Chain", 3)?;
         chain.serialize_field("blocks", &self.blocks)?;
@@ -316,7 +325,7 @@ impl<N: NodePrimitives> Chain<N> {
         let trie_data = BTreeMap::from([(block_number, trie_data)]);
         Self {
             blocks,
-            execution_outcome: ChainExecutionOutcome::from_shared(execution_output),
+            execution_outcome: ChainExecutionOutcome::from_shared(execution_output, block_number),
             trie_data,
             bals: Default::default(),
         }
@@ -386,18 +395,7 @@ impl<N: NodePrimitives> Chain<N> {
     /// [`Self::block_receipts_iter`], or [`Self::receipts_iter`] to borrow data without creating
     /// this copy.
     pub fn execution_outcome(&self) -> &ExecutionOutcome<N::Receipt> {
-        self.execution_outcome.as_outcome(|| self.first().number())
-    }
-
-    // The logical ExecutionOutcome fields, borrowed from either representation.
-    fn execution_outcome_parts(
-        &self,
-    ) -> (&BundleState, &[Vec<N::Receipt>], BlockNumber, &[Requests]) {
-        self.execution_outcome.parts(|| self.first().number())
-    }
-
-    fn cloned_execution_outcome(&self) -> ExecutionOutcome<N::Receipt> {
-        self.execution_outcome.cloned(|| self.first().number())
+        self.execution_outcome.as_outcome()
     }
 
     /// Returns the post-execution bundle without cloning a shared single-block output.
@@ -412,8 +410,7 @@ impl<N: NodePrimitives> Chain<N> {
 
     /// Returns an owned mutable execution outcome, copying shared data only on mutation.
     pub fn execution_outcome_mut(&mut self) -> &mut ExecutionOutcome<N::Receipt> {
-        let block_number = self.blocks.first_key_value().map_or(0, |(number, _)| *number);
-        self.execution_outcome.make_mut(|| block_number)
+        self.execution_outcome.make_mut()
     }
 
     /// Return true if chain is empty and has no blocks.
@@ -439,11 +436,11 @@ impl<N: NodePrimitives> Chain<N> {
         block_number: BlockNumber,
     ) -> Option<ExecutionOutcome<N::Receipt>> {
         if self.tip().number() == block_number {
-            return Some(self.cloned_execution_outcome())
+            return Some(self.execution_outcome.cloned())
         }
 
         if self.blocks.contains_key(&block_number) {
-            let mut execution_outcome = self.cloned_execution_outcome();
+            let mut execution_outcome = self.execution_outcome.cloned();
             execution_outcome.revert_to(block_number);
             return Some(execution_outcome)
         }
@@ -462,9 +459,11 @@ impl<N: NodePrimitives> Chain<N> {
         ExecutionOutcome<N::Receipt>,
         BTreeMap<BlockNumber, LazyTrieData>,
     ) {
-        let block_number = self.blocks.first_key_value().map_or(0, |(number, _)| *number);
-        let outcome = self.execution_outcome.into_outcome(|| block_number);
-        (ChainBlocks { blocks: Cow::Owned(self.blocks) }, outcome, self.trie_data)
+        (
+            ChainBlocks { blocks: Cow::Owned(self.blocks) },
+            self.execution_outcome.into_outcome(),
+            self.trie_data,
+        )
     }
 
     /// Borrows the chain's blocks without materializing its execution outcome.
@@ -608,14 +607,7 @@ impl<N: NodePrimitives> Chain<N> {
     /// Get all receipts for the given block.
     pub fn receipts_by_block_hash(&self, block_hash: BlockHash) -> Option<Vec<&N::Receipt>> {
         let num = self.block_number(block_hash)?;
-        match &self.execution_outcome {
-            ChainExecutionOutcome::Shared { output, .. } => {
-                Some(output.result.receipts.iter().collect())
-            }
-            ChainExecutionOutcome::Owned(outcome) => {
-                Some(outcome.receipts_by_block(num).iter().collect())
-            }
-        }
+        Some(self.execution_outcome.receipts_by_block(num).iter().collect())
     }
 
     /// Get all receipts with attachment.
@@ -674,10 +666,8 @@ impl<N: NodePrimitives> Chain<N> {
         }
 
         // Insert blocks from other chain
-        let other_first_block = other.blocks.first_key_value().map_or(0, |(number, _)| *number);
-        let other_outcome = other.execution_outcome.into_outcome(|| other_first_block);
-        self.execution_outcome_mut().extend(other_outcome);
         self.blocks.extend(other.blocks);
+        self.execution_outcome_mut().extend(other.execution_outcome.into_outcome());
         self.trie_data.extend(other.trie_data);
         self.bals.extend(other.bals);
 
@@ -882,7 +872,7 @@ pub(super) mod serde_bincode_compat {
         N: NodePrimitives,
     {
         fn from(value: &'a super::Chain<N>) -> Self {
-            let (bundle, receipts, first_block, requests) = value.execution_outcome_parts();
+            let (bundle, receipts, first_block, requests) = value.execution_outcome.parts();
             Self {
                 _phantom: PhantomData,
                 blocks: value
@@ -1373,7 +1363,7 @@ mod tests {
         // return tip state
         assert_eq!(
             chain.execution_outcome_at_block(block2.number),
-            Some(chain.cloned_execution_outcome())
+            Some(chain.execution_outcome().clone())
         );
         // state at unknown block
         assert_eq!(chain.execution_outcome_at_block(100), None);
