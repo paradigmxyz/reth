@@ -70,7 +70,7 @@ pub(crate) struct BlobFetcher<T> {
 // `T` is only stored by value in maps and moved into boxed futures, never pinned in place.
 impl<T> Unpin for BlobFetcher<T> {}
 
-type RequestFuture = Pin<Box<dyn Future<Output = (B256, u64, Option<Cells>)> + Send>>;
+type RequestFuture = Pin<Box<dyn Future<Output = (B256, PeerId, u64, Option<Cells>)> + Send>>;
 
 type VerifyFuture<T> = Pin<Box<dyn Future<Output = (B256, Option<(PeerId, T)>)> + Send>>;
 
@@ -147,8 +147,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             }
         }
 
-        while let Poll::Ready(Some((hash, id, response))) = self.requests.poll_next_unpin(cx) {
-            self.on_response(hash, id, response);
+        while let Poll::Ready(Some((hash, peer, id, response))) = self.requests.poll_next_unpin(cx)
+        {
+            self.on_response(hash, peer, id, response);
         }
 
         let now = Instant::now();
@@ -210,14 +211,19 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         expired.len()
     }
 
-    // Stores the cells of a reply, dropping the transaction if the reply brought none.
-    fn on_response(&mut self, hash: B256, id: u64, response: Option<Cells>) {
+    // Stores the cells of a reply, keeping `peer` as a provider only if the reply brought cells.
+    fn on_response(&mut self, hash: B256, peer: PeerId, id: u64, response: Option<Cells>) {
         // A reply to a fetch that expired since only belongs to that fetch.
         let Some(pending) = self.pending.get_mut(&hash) else { return };
         if pending.state != State::Requested(id) {
             return
         }
         pending.state = State::Idle;
+        let provider = pending
+            .providers
+            .iter()
+            .position(|(provider, _)| *provider == peer)
+            .map(|index| pending.providers.remove(index));
         // The session checked the reply against the request, so it only holds requested columns
         // with whole cells per blob. EIP-8070 lets a peer leave columns out under load, so a short
         // reply has the rest requested.
@@ -229,7 +235,12 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         } else {
             false
         };
-        if !stored {
+        // A peer that made progress is asked for the rest after the peers not asked yet, while a
+        // failed reply leaves the missing columns to the other providers.
+        if stored {
+            pending.providers.extend(provider);
+        }
+        if !pending.covers_data_columns() {
             self.remove(&hash);
         }
     }
@@ -276,9 +287,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                     response: tx,
                 };
                 peers.get(&peer)?.request_tx.try_send(request).ok()?;
-                Some(rx)
+                Some((peer, rx))
             });
-            let Some(rx) = sent else { continue };
+            let Some((peer, rx)) = sent else { continue };
             let id = self.next_request_id;
             self.next_request_id += 1;
             pending.state = State::Requested(id);
@@ -289,7 +300,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                     .ok()
                     .and_then(Result::ok)
                     .and_then(Result::ok);
-                (hash, id, response)
+                (hash, peer, id, response)
             }));
         }
         queued
@@ -484,7 +495,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_reply_drops_the_transaction() {
+    async fn empty_reply_without_another_provider_drops_the_transaction() {
         let (tx, _) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
         let id = PeerId::random();
@@ -500,6 +511,29 @@ mod tests {
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         assert!(fetcher.pending.is_empty());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn empty_reply_falls_back_to_another_peer() {
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let (first, second) = (PeerId::random(), PeerId::random());
+        let (p1, mut rx1) = peer(first);
+        let (p2, mut rx2) = peer(second);
+        let peers = HashMap::from_iter([(first, p1), (second, p2)]);
+        let mut fetcher = BlobFetcher::new();
+        fetcher.announce(hash, first, ALL_COLUMNS);
+        fetcher.announce(hash, second, ALL_COLUMNS);
+        assert!(fetcher.body(first, tx));
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut rx1);
+        response.send(Ok(Cells { cell_mask: request.cell_mask, ..Default::default() })).unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut rx2);
+        response.send(Ok(reply(hash, &cells, request.cell_mask(0).unwrap()))).unwrap();
+        let [(_, tx)] = next_transactions(&mut fetcher, &peers).await.try_into().unwrap();
+        assert_eq!(tx.blob_cell_availability().unwrap().get(), DATA_COLUMNS);
     }
 
     #[tokio::test]
