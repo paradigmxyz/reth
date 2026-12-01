@@ -4711,6 +4711,63 @@ mod tests {
         changeset
     }
 
+    /// Returns `(live, total)` node slots across the upper arena and every subtrie arena.
+    fn node_slots(trie: &ArenaParallelSparseTrie) -> (usize, usize) {
+        let mut live = trie.upper_arena.len();
+        let mut total = trie.upper_arena.nodes_slice().len();
+        for node in trie.upper_arena.nodes_slice() {
+            if let ArenaSparseNode::Subtrie(s) = node {
+                live += s.arena.len();
+                total += s.arena.nodes_slice().len();
+            }
+        }
+        (live, total)
+    }
+
+    /// Pruning only compacts arenas that are mostly dead, so a long run of
+    /// reveal/update/prune cycles must keep reusing freed slots rather than growing the arenas.
+    #[test]
+    fn prune_cycles_keep_arena_slots_bounded() {
+        use rand::seq::IndexedRandom;
+
+        const CYCLES: usize = 120;
+        const CHANGES_PER_CYCLE: usize = 24;
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let storage: BTreeMap<B256, U256> = (0..1500)
+            .map(|_| (B256::from(rng.random::<[u8; 32]>()), U256::from(rng.random::<u64>() | 1)))
+            .collect();
+        let mut harness = ArenaTrieTestHarness::new(storage);
+        let mut root_nodes = harness.root_nodes();
+        let mut apst = ArenaParallelSparseTrie::default();
+        apst.set_root(&mut root_nodes, true).unwrap();
+
+        let mut peak_live = 0;
+        for cycle in 0..CYCLES {
+            let keys: Vec<B256> = harness.storage().keys().copied().collect();
+            let changes: BTreeMap<B256, U256> = keys
+                .choose_multiple(&mut rng, CHANGES_PER_CYCLE)
+                .map(|key| (*key, U256::from(rng.random::<u64>() | 1)))
+                .collect();
+            harness.assert_changes(&mut apst, changes.clone());
+            harness.apply_changeset(changes);
+
+            // Each cycle reveals new paths into the slots the previous prune freed, so the arenas
+            // stay at about the most nodes ever live at once. Without slot reuse they would grow
+            // by a cycle's worth of nodes every cycle until a compaction.
+            let (live, total) = node_slots(&apst);
+            peak_live = peak_live.max(live);
+            assert!(
+                total <= peak_live + peak_live / 4,
+                "cycle {cycle}: {total} slots for at most {peak_live} live nodes",
+            );
+
+            // Everything was hashed at epoch 0, so this prunes the whole revealed trie.
+            apst.prune(epoch(1));
+            assert!(node_slots(&apst).1 <= total, "pruning must not grow the arenas");
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(1000))]
         #[reth_concurrency::test]

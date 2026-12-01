@@ -9,6 +9,17 @@ use reth_trie_common::RlpNode;
 /// Bits per word of a [`BlindedMarks`] bitmap.
 const WORD_BITS: usize = u64::BITS as usize;
 
+/// Pruning compacts an arena once at most one in this many of its node (or blinded) slots is
+/// live. See [`NodeArena::should_compact`] for the memory trade-off.
+pub(super) const COMPACT_LIVE_DIVISOR: usize = 4;
+
+/// Node vectors shorter than this are never compacted: their dead slots cost little and are
+/// reused by the next reveal.
+pub(super) const COMPACT_MIN_NODE_SLOTS: usize = 256;
+
+/// Blinded side tables shorter than this are never compacted.
+pub(super) const COMPACT_MIN_BLINDED_SLOTS: usize = 512;
+
 /// Arena of trie nodes addressed by an [`Index`].
 ///
 /// Nodes live in a flat vector; [`NodeArena::remove`] leaves an [`ArenaSparseNode::Free`] tombstone
@@ -123,13 +134,30 @@ impl NodeArena {
     }
 
     /// Returns true when dead slots dominate the arena or blinded side table enough to justify
-    /// compaction and capacity release.
+    /// compaction and capacity release after a prune.
+    ///
+    /// Pruning frees nodes in place and puts their slots on the free lists, which later reveals
+    /// and inserts drain before the vectors grow. Without compaction the vectors therefore stay
+    /// at the peak number of live slots instead of growing with every prune, but they keep that
+    /// peak's memory: dead slots ([`ArenaSparseNode::Free`] tombstones and stale blinded RLPs)
+    /// are not released, and a long-lived trie that shrank keeps its high-water mark.
+    ///
+    /// Compacting rebuilds the arena breadth-first and releases spare capacity, which costs a
+    /// copy of every live node. Compacting after every prune that removed anything (the
+    /// previous policy) keeps memory at the live size but repeats that copy each block, so
+    /// compaction only runs once at most 1 in [`COMPACT_LIVE_DIVISOR`] slots is live (75% dead
+    /// by default) and the table is at least [`COMPACT_MIN_NODE_SLOTS`] (nodes) or
+    /// [`COMPACT_MIN_BLINDED_SLOTS`] (blinded RLPs) long. A pruned arena so holds at most about
+    /// `COMPACT_LIVE_DIVISOR` times its live slots. Setting `COMPACT_LIVE_DIVISOR` to 1 restores
+    /// compaction after every prune of an arena above the minimum sizes.
     #[inline]
     pub(super) const fn should_compact(&self) -> bool {
         let live_nodes = self.nodes.len() - self.free.len();
         let live_blinded = self.blinded.len() - self.blinded_free.len();
-        (self.nodes.len() >= 256 && live_nodes * 4 <= self.nodes.len()) ||
-            (self.blinded.len() >= 512 && live_blinded * 4 <= self.blinded.len())
+        (self.nodes.len() >= COMPACT_MIN_NODE_SLOTS &&
+            live_nodes * COMPACT_LIVE_DIVISOR <= self.nodes.len()) ||
+            (self.blinded.len() >= COMPACT_MIN_BLINDED_SLOTS &&
+                live_blinded * COMPACT_LIVE_DIVISOR <= self.blinded.len())
     }
 
     /// Iterates over the occupied slots.
@@ -465,6 +493,38 @@ mod tests {
     use super::*;
     use crate::arena::{ArenaSparseNodeBranch, ArenaSparseNodeState};
     use alloy_primitives::B256;
+
+    /// Compaction triggers exactly when live node slots drop to one in
+    /// `COMPACT_LIVE_DIVISOR` of a vector at least `COMPACT_MIN_NODE_SLOTS` long.
+    #[test]
+    fn should_compact_follows_the_dead_slot_policy() {
+        let leaf = || ArenaSparseNode::EmptyRoot { state: ArenaSparseNodeState::Dirty };
+
+        let mut arena = NodeArena::new();
+        let slots: Vec<_> = (0..COMPACT_MIN_NODE_SLOTS).map(|_| arena.insert(leaf())).collect();
+        let live_at_threshold = COMPACT_MIN_NODE_SLOTS / COMPACT_LIVE_DIVISOR;
+        for &idx in &slots[live_at_threshold + 1..] {
+            arena.remove(idx);
+        }
+        assert!(!arena.should_compact(), "one slot above the live threshold");
+        arena.remove(slots[live_at_threshold]);
+        assert!(arena.should_compact(), "at the live threshold");
+
+        // Smaller arenas are left alone however empty they are.
+        let mut small = NodeArena::new();
+        let slots: Vec<_> = (0..COMPACT_MIN_NODE_SLOTS - 1).map(|_| small.insert(leaf())).collect();
+        for &idx in &slots[1..] {
+            small.remove(idx);
+        }
+        assert!(!small.should_compact());
+
+        // Freed slots are reused before the vector grows.
+        let before = small.nodes_slice().len();
+        for _ in 1..slots.len() {
+            small.insert(leaf());
+        }
+        assert_eq!(small.nodes_slice().len(), before);
+    }
 
     #[test]
     fn removed_slots_are_recycled() {
