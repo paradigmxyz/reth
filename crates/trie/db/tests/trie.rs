@@ -190,7 +190,7 @@ fn test_empty_account() {
     test_state_root_with_state(state);
 }
 
-#[test]
+#[reth_concurrency::test]
 // This ensures we return an empty root when there are no storage entries
 #[allow(clippy::needless_update)]
 fn test_empty_storage_root() {

@@ -130,7 +130,7 @@ mod tests {
         assert_eyre(jar_provider.size() as u64, disk_size, "cached size mismatch")
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_static_files() {
         // Ranges
         let row_count = 100u64;

@@ -3306,7 +3306,7 @@ mod tests {
     use alloy_primitives::Signature;
     use reth_db::{tables, transaction::DbTxMut};
 
-    #[test]
+    #[reth_concurrency::test]
     fn recovery_prunes_transaction_zero_at_empty_genesis() -> eyre::Result<()> {
         use crate::{
             test_utils::create_test_provider_factory, StaticFileProviderFactory,

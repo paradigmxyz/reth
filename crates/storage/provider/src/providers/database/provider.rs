@@ -4307,6 +4307,7 @@ mod tests {
     use evm2::evm::AccountInfo;
     use reth_chain_state::{test_utils::TestBlockBuilder, ExecutedBlock};
     use reth_chainspec::MAINNET;
+    use reth_concurrency::sync::{channel::bounded, thread, time::Duration};
     use reth_db::mdbx::{DatabaseArguments, SyncMode};
     use reth_db_api::models::{SnapAttempt, StorageSettings};
     use reth_ethereum_primitives::Receipt;
@@ -4318,7 +4319,6 @@ mod tests {
         bundle_state::BundleState, HashedPostState, KeccakKeyHasher, Nibbles, SortedTrieData,
         StoredNibbles, StoredNibblesSubKey,
     };
-    use std::{sync::mpsc, time::Duration};
 
     /// Seeds block zero through the writer core because [`SaveBlocksInput`] only describes
     /// advancing an existing persistence frontier.
@@ -4340,7 +4340,7 @@ mod tests {
         )
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn snap_attempt_guards_finish_checkpoint_writers() {
         let factory = create_test_provider_factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -4429,7 +4429,7 @@ mod tests {
         assert_eq!(factory.last_durable_block_num_hash().unwrap(), BlockNumHash::new(1, hash(1)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn snap_attempt_guards_partial_state_trie_advances() {
         for abandoned in [false, true] {
             let factory = create_test_provider_factory();
@@ -4483,7 +4483,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_receipts_by_block_range_empty_range() {
         let factory = create_test_provider_factory();
         let provider = factory.provider().unwrap();
@@ -4495,16 +4495,16 @@ mod tests {
         assert_eq!(result, Vec::<Vec<reth_ethereum_primitives::Receipt>>::new());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn unwind_commit_waits_for_pre_commit_readers() {
         let factory = create_test_provider_factory();
 
         let reader = factory.provider().unwrap();
         let provider_rw = factory.unwind_provider_rw().unwrap();
         provider_rw.write_metadata("unwind-wait-test", vec![1]).unwrap();
-        let (done_tx, done_rx) = mpsc::channel();
+        let (done_tx, done_rx) = bounded(1);
 
-        let handle = std::thread::spawn(move || {
+        let handle = thread::spawn(move || {
             let result = provider_rw.commit();
             done_tx.send(result).unwrap();
         });
@@ -4520,7 +4520,7 @@ mod tests {
         handle.join().unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn unwind_commit_syncs_non_durable_db() {
         let factory = create_test_provider_factory_with_chain_spec_and_db_args(
             MAINNET.clone(),
@@ -4546,7 +4546,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_receipts_by_block_range_nonexistent_blocks() {
         let factory = create_test_provider_factory();
         let provider = factory.provider().unwrap();
@@ -4774,7 +4774,7 @@ mod tests {
         assert!(provider.receipts_by_block(1.into()).unwrap().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_write_trie_updates_sorted() {
         use reth_trie::{
             updates::{StorageTrieUpdatesSorted, TrieUpdatesSorted},
@@ -5470,7 +5470,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_storage_hashing_with_hashed_state() {
         let factory = create_test_provider_factory();
         let storage_settings = StorageSettings::v2();
@@ -5681,7 +5681,7 @@ mod tests {
         assert!(storage_cs_after.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_storage_hashing_legacy() {
         let factory = create_test_provider_factory();
         let storage_settings = StorageSettings::v1();
@@ -5725,7 +5725,7 @@ mod tests {
         assert_eq!(entry.value, old_value);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_write_state_hashed() {
         use reth_trie::{HashedPostState, KeccakKeyHasher};
 
@@ -6103,7 +6103,7 @@ mod tests {
         run_save_blocks_and_verify(StorageMode::V2);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_write_and_remove_state_roundtrip_v2() {
         let factory = create_test_provider_factory();
         let storage_settings = StorageSettings::v2();
@@ -6253,7 +6253,7 @@ mod tests {
         assert_eq!(mdbx_account_cs, 0, "v2: MDBX AccountChangeSets should remain empty");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_storage_history_indices_v2() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
@@ -6303,7 +6303,7 @@ mod tests {
         assert!(!all_blocks.contains(&10), "block 10 should be unwound");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_chain_state_block_numbers_are_read_by_exact_key() {
         for (finalized, safe) in
             [(None, None), (None, Some(100)), (Some(90), None), (Some(90), Some(100))]
@@ -6327,7 +6327,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn take_state_outcome_stops_at_execution_tip() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v1());

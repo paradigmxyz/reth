@@ -420,7 +420,7 @@ mod tests {
     }
 
     /// Verifies `from_reverts` keeps first occurrence per key and preserves ordering guarantees.
-    #[test]
+    #[reth_concurrency::test]
     fn from_reverts_keeps_first_occurrence_and_ordering() {
         let factory = create_test_provider_factory();
         let provider = factory.provider_rw().unwrap();
@@ -497,7 +497,7 @@ mod tests {
     }
 
     /// Empty block range returns empty state.
-    #[test]
+    #[reth_concurrency::test]
     fn from_reverts_empty_range() {
         let factory = create_test_provider_factory();
         let provider = factory.provider_rw().unwrap();
@@ -520,7 +520,7 @@ mod tests {
         assert!(sorted.storages.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn from_reverts_with_hashed_state() {
         let factory = create_test_provider_factory();
 
@@ -627,7 +627,7 @@ mod tests {
         assert!(storage.storage_slots.windows(2).all(|w| w[0].0 <= w[1].0));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn from_reverts_legacy_keccak_hashes_all_keys() {
         let factory = create_test_provider_factory();
         let provider = factory.provider_rw().unwrap();
