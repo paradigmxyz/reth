@@ -999,20 +999,32 @@ where
     /// first transaction that is invalid on top of its predecessors, so the result for a bad block
     /// holds the roots before that transaction.
     pub async fn intermediate_roots(&self, block_hash: B256) -> Result<Vec<B256>, Eth::Error> {
-        let block = match self.eth_api().recovered_block(block_hash.into()).await? {
-            Some(block) => block,
+        let permit = self.lookup_permit().await?;
+        let (block, gas) = match self.eth_api().recovered_block(block_hash.into()).await? {
+            Some(block) => {
+                let gas = block.header().gas_used();
+                (block, gas)
+            }
             None => {
-                self.inner
+                let block = self
+                    .inner
                     .bad_block_store
                     .get(block_hash)
                     .ok_or(EthApiError::HeaderNotFound(block_hash.into()))?
-                    .block
+                    .block;
+                let gas = unvalidated_block_gas(&block);
+                (block, gas)
             }
         };
         let evm_env = self.eth_api().evm_env_for_header(block.sealed_block().sealed_header())?;
+        // Each transaction's changes are kept to compute the root after it, which touches the
+        // trie paths of the state the block changes, like an execution witness.
+        let weight = execution_witness_weight_mib(block.body().transactions().len() as u64, gas);
+        let admission = self.admit_holding(permit, weight).await?;
 
         self.eth_api()
             .spawn_with_state_at_block(block.parent_hash(), move |eth_api, mut db| {
+                let _admission = admission;
                 let tx_count = block.body().transactions().len();
                 let mut state = eth_api.apply_pre_execution_changes(&block, &mut db)?;
 
@@ -1618,7 +1630,6 @@ where
         block_hash: B256,
         _opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<Vec<B256>> {
-        let _permit = self.acquire_trace_permit().await;
         self.intermediate_roots(block_hash).await.map_err(Into::into)
     }
 
