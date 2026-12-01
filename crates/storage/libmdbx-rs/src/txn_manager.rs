@@ -497,12 +497,21 @@ mod read_transactions {
                         );
                     }
 
+                    #[cfg(all(feature = "fuzz", dst))]
+                    if self.active.is_empty() {
+                        // Idle monitors must not keep the simulator alive with periodic timers.
+                        match receiver.recv() {
+                            Ok(()) => continue,
+                            Err(_) => break,
+                        }
+                    }
+
                     #[cfg(not(all(feature = "fuzz", dst)))]
                     let sleep_duration = READ_TRANSACTIONS_CHECK_INTERVAL.min(
                         self.max_duration - max_active_transaction_duration.unwrap_or_default(),
                     );
-                    // With no active deadline, use the idle interval even if the maximum
-                    // duration is zero. Otherwise, wake for the closest active deadline.
+                    // Wake for the closest collected deadline, or retry if only expired readers
+                    // remain.
                     #[cfg(all(feature = "fuzz", dst))]
                     let sleep_duration = max_active_transaction_duration
                         .map(|duration| self.max_duration - duration)
