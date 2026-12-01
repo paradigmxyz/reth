@@ -856,7 +856,8 @@ where
             filter.from_block = resolve(tag)?;
         }
         if let Some(tag) = to_tag {
-            filter.to_block = resolve(tag)?;
+            // Both bounds naming the same tag select the one block it resolved to.
+            filter.to_block = if from_tag == Some(tag) { filter.from_block } else { resolve(tag)? };
         }
         // Read the head once for latest and omitted bounds, so latest..latest selects one block
         // even while the head advances.
