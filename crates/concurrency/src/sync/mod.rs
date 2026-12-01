@@ -11,12 +11,6 @@ pub use reth_primitives_traits::sync::{LazyLock, OnceLock};
 #[cfg(all(feature = "std", not(all(feature = "fuzz", dst))))]
 pub use std::{sync::*, thread_local};
 
-/// Lazily initialized execution-local storage, reset and dropped after each simulation run.
-///
-/// Call `get` only inside the active runtime and never retain its reference across executions.
-#[cfg(all(feature = "fuzz", dst))]
-pub use shuttle::lazy_static::Lazy as ExecutionLocal;
-
 #[cfg(all(feature = "fuzz", dst))]
 pub use shuttle::thread_local;
 #[cfg(all(feature = "fuzz", dst))]
@@ -46,6 +40,11 @@ mod deterministic;
 mod condvar;
 #[cfg(all(feature = "fuzz", dst))]
 pub use condvar::{Condvar, WaitTimeoutResult};
+
+#[cfg(all(feature = "fuzz", dst))]
+mod execution_local;
+#[cfg(all(feature = "fuzz", dst))]
+pub use execution_local::ExecutionLocal;
 
 #[cfg(all(feature = "fuzz", dst))]
 mod mutex;

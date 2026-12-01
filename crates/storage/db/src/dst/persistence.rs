@@ -4,14 +4,22 @@ use super::{error, RawTable, Snapshot};
 use reth_db_api::DatabaseError;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-const LOCK_FILE: &str = ".reth-dst-db.lock";
+#[cfg(unix)]
+use std::os::{
+    fd::{AsRawFd, FromRawFd},
+    unix::fs::MetadataExt,
+};
+
+const LOCK_FILE: &std::ffi::CStr = c".reth-dst-db.lock";
 pub(super) const SNAPSHOT_FILE: &str = "reth-dst-db.snapshot";
+const SNAPSHOT_NAME: &std::ffi::CStr = c"reth-dst-db.snapshot";
+const PENDING_NAME: &std::ffi::CStr = c"reth-dst-db.tmp";
 const LOCK_MAGIC: &[u8] = b"reth-dst-db-lock-v1\n";
 const SNAPSHOT_MAGIC: &[u8] = b"RETHDST\0";
 const FORMAT_VERSION: u64 = 1;
@@ -20,30 +28,36 @@ const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TABLES: usize = 65536;
 const MAX_TABLE_NAME_BYTES: usize = 4096;
 
+#[cfg(unix)]
 pub(super) fn open(
     path: &Path,
     writable: bool,
-) -> Result<(PathBuf, File, Snapshot), DatabaseError> {
+) -> Result<(PathBuf, File, File, Snapshot), DatabaseError> {
     if writable {
         create_directories(path)?;
     }
     let path = fs::canonicalize(path).map_err(io_error)?;
-    for native in ["mdbx.dat", "mdbx.lck", "data.mdb", "lock.mdb"] {
-        if path.join(native).try_exists().map_err(io_error)? {
+    let directory = File::open(&path).map_err(io_error)?;
+    if !directory.metadata().map_err(io_error)?.is_dir() {
+        return Err(error("DST database path is not a directory"))
+    }
+    for native in [c"mdbx.dat", c"mdbx.lck", c"data.mdb", c"lock.mdb"] {
+        if entry_exists(&directory, native)? {
             return Err(error("refusing to open native database files with the DST backend"))
         }
     }
-    let lock_path = path.join(LOCK_FILE);
-    let new = !lock_path.try_exists().map_err(io_error)?;
-    if new && (!writable || path.join(SNAPSHOT_FILE).try_exists().map_err(io_error)?) {
+    let new = !entry_exists(&directory, LOCK_FILE)?;
+    if new && (!writable || entry_exists(&directory, SNAPSHOT_NAME)?) {
         return Err(error("missing DST database format marker"))
     }
-    let mut options = OpenOptions::new();
-    options.read(true).write(writable);
-    if new {
-        options.create_new(true);
-    }
-    let mut lock = options.open(&lock_path).map_err(io_error)?;
+    let flags = if new {
+        libc::O_RDWR | libc::O_CREAT | libc::O_EXCL
+    } else if writable {
+        libc::O_RDWR
+    } else {
+        libc::O_RDONLY
+    };
+    let mut lock = open_file(&directory, LOCK_FILE, flags)?;
     // Even readers take an exclusive, nonblocking lock: cross-process snapshot/reader tracking
     // is intentionally unsupported. Same-execution handles share this lock via the registry.
     lock.try_lock().map_err(|cause| error(format!("DST database is already open: {cause}")))?;
@@ -51,8 +65,8 @@ pub(super) fn open(
         lock.write_all(LOCK_MAGIC).map_err(io_error)?;
         lock.sync_all().map_err(io_error)?;
         let snapshot = Snapshot { txnid: 0, tables: Arc::new(BTreeMap::new()) };
-        store(&path, &snapshot)?;
-        return Ok((path, lock, snapshot))
+        store(&directory, &encode(&snapshot)?)?;
+        return Ok((path, lock, directory, snapshot))
     }
     let mut marker = Vec::new();
     (&lock)
@@ -62,7 +76,7 @@ pub(super) fn open(
     if marker != LOCK_MAGIC {
         return Err(error("invalid DST database format marker"))
     }
-    let file = File::open(path.join(SNAPSHOT_FILE)).map_err(io_error)?;
+    let file = open_file(&directory, SNAPSHOT_NAME, libc::O_RDONLY)?;
     let mut bytes = Vec::new();
     file.take(u64::try_from(MAX_SNAPSHOT_BYTES + 1).map_err(|_| error("snapshot too large"))?)
         .read_to_end(&mut bytes)
@@ -70,43 +84,130 @@ pub(super) fn open(
     if bytes.len() > MAX_SNAPSHOT_BYTES {
         return Err(error("DST snapshot exceeds size limit"))
     }
-    Ok((path, lock, parse(&bytes)?))
+    let snapshot = parse(&bytes)?;
+    // A preceding process may have renamed a synced snapshot but failed its directory fsync.
+    // A successful reopen must make that publication durable before exposing it.
+    directory.sync_all().map_err(io_error)?;
+    Ok((path, lock, directory, snapshot))
 }
 
-pub(super) fn store(path: &Path, snapshot: &Snapshot) -> Result<(), DatabaseError> {
-    let bytes = encode(snapshot)?;
-    let snapshot_path = path.join(SNAPSHOT_FILE);
-    // The shared helper uses a fixed .tmp name, preserving replay determinism. Remove stale
-    // temporary entries without following symlinks before the exclusively owned write.
-    let pending = snapshot_path.with_extension("tmp");
-    match fs::remove_file(&pending) {
-        Ok(()) => {}
-        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {}
-        Err(cause) => return Err(io_error(cause)),
+#[cfg(not(unix))]
+pub(super) fn open(
+    _path: &Path,
+    _writable: bool,
+) -> Result<(PathBuf, File, File, Snapshot), DatabaseError> {
+    Err(error("DST database requires directory-relative filesystem operations on Unix"))
+}
+
+#[cfg(unix)]
+pub(super) fn store(directory: &File, bytes: &[u8]) -> Result<(), DatabaseError> {
+    // A fixed name preserves replay determinism. O_EXCL prevents following a symlink installed
+    // after the stale entry is removed. Every operation stays anchored to the opened directory.
+    // SAFETY: directory is a live descriptor and PENDING_NAME is a valid terminated filename.
+    let removed = unsafe { libc::unlinkat(directory.as_raw_fd(), PENDING_NAME.as_ptr(), 0) };
+    if removed != 0 {
+        let cause = std::io::Error::last_os_error();
+        if cause.kind() != std::io::ErrorKind::NotFound {
+            return Err(io_error(cause))
+        }
     }
-    reth_fs_util::atomic_write_file(&snapshot_path, |file| file.write_all(&bytes))
-        .map_err(|cause| DatabaseError::Custom(Arc::new(cause)))
+    let mut pending =
+        open_file(directory, PENDING_NAME, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)?;
+    pending.write_all(bytes).map_err(io_error)?;
+    pending.sync_all().map_err(io_error)?;
+    // SAFETY: both names are valid C strings relative to the same live directory descriptor.
+    let renamed = unsafe {
+        libc::renameat(
+            directory.as_raw_fd(),
+            PENDING_NAME.as_ptr(),
+            directory.as_raw_fd(),
+            SNAPSHOT_NAME.as_ptr(),
+        )
+    };
+    if renamed != 0 {
+        return Err(io_error(std::io::Error::last_os_error()))
+    }
+    directory.sync_all().map_err(io_error)
 }
 
+#[cfg(not(unix))]
+pub(super) fn store(_directory: &File, _bytes: &[u8]) -> Result<(), DatabaseError> {
+    Err(error("DST database requires directory-relative filesystem operations on Unix"))
+}
+
+#[cfg(unix)]
 fn create_directories(path: &Path) -> Result<(), DatabaseError> {
-    if path.try_exists().map_err(io_error)? {
-        return Ok(())
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map_err(io_error)?.join(path)
+    };
+    if let Some(parent) = path.parent() {
+        create_directories(parent)?;
     }
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    create_directories(parent)?;
-    match fs::create_dir(path) {
+    match fs::create_dir(&path) {
         Ok(()) => {}
         Err(cause) if cause.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(cause) => return Err(io_error(cause)),
     }
-    // Persist the directory entry as well as the files it will contain.
-    File::open(parent).and_then(|directory| directory.sync_all()).map_err(io_error)
+    // Sync existing ancestors too: their entries may have been created by an unsynced caller.
+    if let Some(parent) = path.parent() {
+        File::open(parent).and_then(|directory| directory.sync_all()).map_err(io_error)?;
+    }
+    Ok(())
 }
 
-fn encode(snapshot: &Snapshot) -> Result<Vec<u8>, DatabaseError> {
+#[cfg(unix)]
+fn open_file(
+    directory: &File,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+) -> Result<File, DatabaseError> {
+    // SAFETY: directory owns a live descriptor, name is terminated, and mode is provided for
+    // O_CREAT. A successful open returns a new owned descriptor, transferred exactly once.
+    let descriptor = unsafe {
+        libc::openat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
+            0o600 as libc::mode_t,
+        )
+    };
+    if descriptor < 0 {
+        return Err(io_error(std::io::Error::last_os_error()))
+    }
+    // SAFETY: openat returned a new descriptor owned exclusively by this function.
+    let file = unsafe { File::from_raw_fd(descriptor) };
+    if !file.metadata().map_err(io_error)?.is_file() {
+        return Err(error("DST database entry is not a regular file"))
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn entry_exists(directory: &File, name: &std::ffi::CStr) -> Result<bool, DatabaseError> {
+    let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: the output points to writable storage, the descriptor is live, and name is a
+    // terminated filename. The output is never read when fstatat fails.
+    if unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            name.as_ptr(),
+            metadata.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        return Ok(true)
+    }
+    let cause = std::io::Error::last_os_error();
+    if cause.kind() == std::io::ErrorKind::NotFound {
+        return Ok(false)
+    }
+    Err(io_error(cause))
+}
+
+pub(super) fn encode(snapshot: &Snapshot) -> Result<Vec<u8>, DatabaseError> {
     if snapshot.tables.len() > MAX_TABLES {
         return Err(error("too many DST tables"))
     }
@@ -262,4 +363,16 @@ fn read_blob<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], DatabaseError> {
 
 fn io_error(cause: std::io::Error) -> DatabaseError {
     DatabaseError::Custom(Arc::new(cause))
+}
+
+#[cfg(unix)]
+pub(super) fn same_directory(path: &Path, directory: &File) -> Result<bool, DatabaseError> {
+    let current = fs::metadata(path).map_err(io_error)?;
+    let opened = directory.metadata().map_err(io_error)?;
+    Ok(current.dev() == opened.dev() && current.ino() == opened.ino())
+}
+
+#[cfg(not(unix))]
+pub(super) fn same_directory(_path: &Path, _directory: &File) -> Result<bool, DatabaseError> {
+    Err(error("DST database requires directory-relative filesystem operations on Unix"))
 }

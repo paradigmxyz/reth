@@ -606,8 +606,12 @@ impl<T: Table> Cursor<T, true> {
         if !table.dupsort {
             values.clear();
         }
+        // The model uses 4 KiB geometry. Even one duplicate
+        // value uses a nested tree when its outer leaf node exceeds leaf_nodemax.
+        let nested_singleton =
+            MDBX_NODE_HEADER_BYTES + ((key.len() + value.len() + 1) & !1) > MDBX_LEAF_NODE_MAX;
         values.insert(value);
-        if table.dupsort && values.len() > 1 {
+        if table.dupsort && (values.len() > 1 || nested_singleton) {
             table.duplicate_keys.insert(key);
         }
         if !identical {
@@ -785,13 +789,20 @@ pub(super) fn deleted(
         } else if position.key == key {
             // An inner delete propagates its updated metadata to related cursors.
             position.stale_duplicates = false;
+            // Only pointed inner cursors participate in MDBX's related-cursor repair.
+            // A failed outer step may have cleared the inner cursor without changing its index.
+            if matches!(position.inner, Position::Fresh | Position::Hollow) {
+                continue
+            }
+            let hard_eof = matches!(position.inner, Position::HardEof | Position::DeletedEof);
             let count = data.rows.values().nth(key).map_or(0, |values| values.len());
             if position.value == value {
                 if value == count {
                     position.value = count.saturating_sub(1);
                     position.inner = Position::DeletedEof;
                 } else {
-                    position.inner = Position::Deleted;
+                    position.inner =
+                        if hard_eof { Position::DeletedEof } else { Position::Deleted };
                 }
             } else if position.value > value {
                 position.value -= 1;
@@ -852,7 +863,7 @@ fn key_mismatch() -> DatabaseErrorInfo {
 }
 
 fn no_data() -> DatabaseErrorInfo {
-    DatabaseErrorInfo { code: 61, message: "the cursor is already at the end of data".into() }
+    reth_libmdbx::Error::NoData.into()
 }
 
 pub(super) fn not_found() -> DatabaseErrorInfo {
@@ -869,3 +880,7 @@ fn guard_invalid_slot(table: &RawTable, position: &CursorPosition) {
          https://github.com/Mithril-mine/libmdbx-devel/pull/389; upgrade MDBX to use this path"
     );
 }
+
+// Default geometry: 4 KiB page, 20-byte page header, and 2-byte node indices.
+const MDBX_LEAF_NODE_MAX: usize = (((4096 - 20) / 2) & !1) - 2;
+const MDBX_NODE_HEADER_BYTES: usize = 8;

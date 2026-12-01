@@ -16,7 +16,9 @@
 //! Incomplete initialization before the first successful open is rejected on reopen; recovery of
 //! that unacknowledged initial directory is not modeled. The logical model uses default 4 KiB
 //! MDBX key/value limits; physical geometry, map exhaustion, reader-slot limits, and native
-//! maintenance operations are outside its scope.
+//! maintenance operations are outside its scope. Snapshots are limited to 1 GiB; exceeding this
+//! model bound rejects the commit without publishing any changes.
+//! Directory-relative snapshot operations require Unix; other platforms reject DST database opens.
 
 use crate::{
     mdbx::{DatabaseArguments, DatabaseEnvKind},
@@ -77,6 +79,7 @@ struct Environment {
     writable: bool,
     // Keep the advisory lock until every transaction has released this environment.
     _lock: File,
+    directory: File,
     state: Mutex<EnvironmentState>,
     writer_available: Condvar,
 }
@@ -143,43 +146,55 @@ impl DatabaseEnv {
         kind: DatabaseEnvKind,
         _args: DatabaseArguments,
     ) -> Result<Self, DatabaseError> {
-        #[cfg(dst)]
-        let registry = OPEN_ENVIRONMENTS.get();
-        #[cfg(not(dst))]
-        let registry = &*OPEN_ENVIRONMENTS;
-        let mut environments = registry.lock().map_err(|_| error("poisoned DST open registry"))?;
-        environments.retain(|_, environment| environment.strong_count() != 0);
-        // A missing path has no registered environment; only the writable persistence open may
-        // create it. Canonicalization also makes symlink aliases use the same live state.
-        match path.canonicalize() {
-            Ok(canonical) => {
-                if let Some(inner) = environments.get(&canonical).and_then(Weak::upgrade) {
-                    if kind.is_rw() && !inner.writable {
-                        return Err(error("cannot upgrade a live read-only DST environment"))
+        let open = |registry: &Mutex<BTreeMap<PathBuf, Weak<Environment>>>| {
+            let mut environments =
+                registry.lock().map_err(|_| error("poisoned DST open registry"))?;
+            environments.retain(|_, environment| environment.strong_count() != 0);
+            // A missing path has no registered environment; only the writable persistence open may
+            // create it. Canonicalization also makes symlink aliases use the same live state.
+            match path.canonicalize() {
+                Ok(canonical) => {
+                    if let Some(inner) = environments.get(&canonical).and_then(Weak::upgrade) {
+                        if !persistence::same_directory(&canonical, &inner.directory)? {
+                            return Err(error("live DST database directory was replaced"))
+                        }
+                        if kind.is_rw() && !inner.writable {
+                            return Err(error("cannot upgrade a live read-only DST environment"))
+                        }
+                        return Ok(Self { inner, kind })
                     }
-                    return Ok(Self { inner, kind })
                 }
+                Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {}
+                Err(cause) => return Err(DatabaseError::Custom(Arc::new(cause))),
             }
-            Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {}
-            Err(cause) => return Err(DatabaseError::Custom(Arc::new(cause))),
+            // Keep the selected lock through open and publication, so concurrent logical callers
+            // cannot construct separate state or race for the OS lock. Filesystem IO is
+            // synchronous.
+            let (path, lock, directory, snapshot) = persistence::open(path, kind.is_rw())?;
+            let inner = Arc::new(Environment {
+                path: path.clone(),
+                writable: kind.is_rw(),
+                _lock: lock,
+                directory,
+                state: Mutex::new(EnvironmentState {
+                    snapshot,
+                    writer: false,
+                    readers: BTreeMap::new(),
+                    failed_commit: false,
+                }),
+                writer_available: Condvar::new(),
+            });
+            environments.insert(path, Arc::downgrade(&inner));
+            Ok(Self { inner, kind })
+        };
+        #[cfg(dst)]
+        {
+            OPEN_ENVIRONMENTS.with(open)
         }
-        // Keep the selected lock through open and publication, so concurrent logical callers
-        // cannot construct separate state or race for the OS lock. Filesystem IO is synchronous.
-        let (path, lock, snapshot) = persistence::open(path, kind.is_rw())?;
-        let inner = Arc::new(Environment {
-            path: path.clone(),
-            writable: kind.is_rw(),
-            _lock: lock,
-            state: Mutex::new(EnvironmentState {
-                snapshot,
-                writer: false,
-                readers: BTreeMap::new(),
-                failed_commit: false,
-            }),
-            writer_available: Condvar::new(),
-        });
-        environments.insert(path, Arc::downgrade(&inner));
-        Ok(Self { inner, kind })
+        #[cfg(not(dst))]
+        {
+            open(&OPEN_ENVIRONMENTS)
+        }
     }
 
     /// Returns whether this handle was opened without write privileges.
@@ -253,11 +268,20 @@ impl DatabaseEnv {
         }
         let tx = self.tx_mut()?;
         let mut cursor = tx.cursor_write::<tables::VersionHistory>()?;
-        if cursor.last()?.map(|(_, value)| value).as_ref() != Some(&version) {
-            cursor.upsert(
-                SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
-                &version,
-            )?;
+        let previous = cursor.last()?;
+        if previous.as_ref().map(|(_, value)| value) != Some(&version) {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            // Simulation clocks restart with each execution, but persisted history must not.
+            let timestamp = if let Some((timestamp, _)) = previous {
+                now.max(
+                    timestamp
+                        .checked_add(1)
+                        .ok_or_else(|| error("DST version timestamp overflow"))?,
+                )
+            } else {
+                now
+            };
+            cursor.upsert(timestamp, &version)?;
             tx.commit()?;
         }
         Ok(())
@@ -305,8 +329,7 @@ impl Database for DatabaseEnv {
         }
         // MDBX's environment info starts at the latest committed id, then lowers it for
         // active readers. No active readers therefore means current, not an absent id.
-        let txnid = state.readers.first_key_value().map_or(state.snapshot.txnid, |(id, _)| *id);
-        (txnid != 0).then_some(txnid)
+        Some(state.readers.first_key_value().map_or(state.snapshot.txnid, |(id, _)| *id))
     }
 
     fn last_txnid(&self) -> Option<u64> {
@@ -402,7 +425,13 @@ impl TxState {
         let mut state = self.env.state.lock().unwrap_or_else(|cause| cause.into_inner());
         if self.write {
             state.writer = false;
-            self.env.writer_available.notify_one();
+            if state.failed_commit {
+                // No waiter can acquire a writer slot and later wake its successor after a
+                // publication failure, so each queued writer must observe the fence now.
+                self.env.writer_available.notify_all();
+            } else {
+                self.env.writer_available.notify_one();
+            }
         } else if let Some(readers) = state.readers.get_mut(&self.txnid) {
             *readers -= 1;
             if *readers == 0 {

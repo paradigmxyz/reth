@@ -61,7 +61,9 @@ impl<const WRITE: bool> DbTx for Tx<WRITE> {
                 let txnid =
                     env.snapshot.txnid.checked_add(1).ok_or_else(|| error("DST txnid overflow"))?;
                 let snapshot = Snapshot { txnid, tables: tx.tables.clone() };
-                if let Err(cause) = persistence::store(&environment.path, &snapshot) {
+                // Encoding cannot publish; a rejected snapshot leaves the environment usable.
+                let bytes = persistence::encode(&snapshot)?;
+                if let Err(cause) = persistence::store(&environment.directory, &bytes) {
                     env.failed_commit = true;
                     return Err(cause)
                 }

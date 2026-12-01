@@ -23,6 +23,7 @@ use reth_libmdbx::{
 use reth_storage_errors::db::LogLevel;
 use rustc_hash::FxHashMap;
 use std::{
+    fs,
     ops::{Deref, Range},
     path::{Path, PathBuf},
     sync::Arc,
@@ -758,7 +759,14 @@ impl Deref for DatabaseEnv {
 }
 
 /// Refuses simulation state before opening or creating native database files.
-pub(crate) fn ensure_native_format(path: &Path) -> Result<(), DatabaseError> {
+pub fn ensure_native_format(path: &Path) -> Result<(), DatabaseError> {
+    // MDBX also accepts an existing data file rather than its containing directory.
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => return Ok(()),
+        Ok(_) => {}
+        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(cause) => return Err(DatabaseError::Custom(Arc::new(cause))),
+    }
     for marker in [".reth-dst-db.lock", "reth-dst-db.snapshot"] {
         if path.join(marker).try_exists().map_err(|cause| DatabaseError::Custom(Arc::new(cause)))? {
             return Err(DatabaseError::Other(

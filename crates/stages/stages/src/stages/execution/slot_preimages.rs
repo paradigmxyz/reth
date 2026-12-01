@@ -49,6 +49,8 @@ impl SlotPreimages {
         const GIGABYTE: usize = 1024 * 1024 * 1024;
         const TERABYTE: usize = GIGABYTE * 1024;
 
+        reth_db::mdbx::ensure_native_format(path)?;
+
         let mut builder = Environment::builder();
         builder.set_max_dbs(1);
         let os_page_size = page_size::get().clamp(4096, 0x10000);
