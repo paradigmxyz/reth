@@ -610,7 +610,7 @@ where
         origin: TransactionOrigin,
         tx: TransactionValidationOutcome<T::Transaction>,
         timestamp: Instant,
-        skip_account_slot_limit: bool,
+        reorged: bool,
     ) -> (PoolResult<AddedTransactionOutcome>, Option<AddedTransactionMeta<T::Transaction>>) {
         match tx {
             TransactionValidationOutcome::Valid {
@@ -650,7 +650,7 @@ where
                     balance,
                     state_nonce,
                     bytecode_hash,
-                    skip_account_slot_limit,
+                    reorged,
                 ) {
                     Ok(added) => added,
                     Err(err) => return (Err(err), None),
@@ -715,14 +715,14 @@ where
 
     /// Inserts the validated transactions under one pool lock and enforces the pool size limits.
     ///
-    /// `skip_account_slot_limit` exempts them from the per-sender slot limit, which is only meant
-    /// for transactions re-added after a reorg.
+    /// `reorged` marks transactions re-added after a reorg: they may fill a nonce gap below the
+    /// sender's pooled transactions past the per-sender slot limit.
     pub(crate) fn insert_transactions(
         &self,
         transactions: impl IntoIterator<
             Item = (TransactionOrigin, TransactionValidationOutcome<T::Transaction>),
         >,
-        skip_account_slot_limit: bool,
+        reorged: bool,
     ) -> Vec<PoolResult<AddedTransactionOutcome>> {
         let transactions = transactions.into_iter();
         let mut added_metas = Vec::with_capacity(transactions.size_hint().0);
@@ -734,13 +734,8 @@ where
 
             let results = transactions
                 .map(|(origin, tx)| {
-                    let (result, meta) = self.add_transaction(
-                        &mut pool,
-                        origin,
-                        tx,
-                        timestamp,
-                        skip_account_slot_limit,
-                    );
+                    let (result, meta) =
+                        self.add_transaction(&mut pool, origin, tx, timestamp, reorged);
 
                     // Only collect metadata for successful insertions
                     if result.is_ok() &&
@@ -2265,7 +2260,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reorged_transactions_skip_account_slot_limit() {
+    async fn reorged_transactions_fill_nonce_gap_past_slot_limit() {
         let sender = Address::with_last_byte(1);
         let tx = |nonce| MockTransaction::eip1559().with_sender(sender).with_nonce(nonce);
         // The validator reports on-chain nonce 0, as after a reorg that reverted nonces 0 and 1
@@ -2287,5 +2282,10 @@ mod tests {
         let txs = pool.all_transactions_by_sender(sender);
         assert_eq!(transaction_nonces(&txs.pending), (0..=16).collect::<Vec<_>>());
         assert!(txs.queued.is_empty());
+
+        // Above the sender's pooled transactions there is no gap to fill, so the limit applies.
+        let results = pool.add_reorged_transactions(vec![tx(17)]).await;
+        let err = &results[0].as_ref().unwrap_err().kind;
+        assert!(matches!(err, PoolErrorKind::SpammerExceededCapacity(s) if *s == sender));
     }
 }

@@ -799,14 +799,15 @@ impl<T: TransactionOrdering> TxPool<T> {
         self.add_transaction_inner(tx, on_chain_balance, on_chain_nonce, on_chain_code_hash, false)
     }
 
-    /// `skip_account_slot_limit` exempts the transaction from the per-sender slot limit.
+    /// A `reorged` transaction may fill a nonce gap below the sender's pooled transactions past the
+    /// per-sender slot limit.
     pub(crate) fn add_transaction_inner(
         &mut self,
         tx: ValidPoolTransaction<T::Transaction>,
         mut on_chain_balance: U256,
         mut on_chain_nonce: u64,
         on_chain_code_hash: Option<B256>,
-        skip_account_slot_limit: bool,
+        reorged: bool,
     ) -> PoolResult<AddedTransaction<T::Transaction>> {
         if self.contains(tx.hash()) {
             return Err(PoolError::new(*tx.hash(), PoolErrorKind::AlreadyImported))
@@ -847,12 +848,7 @@ impl<T: TransactionOrdering> TxPool<T> {
             .or_default()
             .update(on_chain_nonce, on_chain_balance);
 
-        match self.all_transactions.insert_tx_inner(
-            tx,
-            on_chain_balance,
-            on_chain_nonce,
-            skip_account_slot_limit,
-        ) {
+        match self.all_transactions.insert_tx_inner(tx, on_chain_balance, on_chain_nonce, reorged) {
             Ok(InsertOk { transaction, move_to, replaced_tx, mut updates, state }) => {
                 // Interleave update processing and new-tx insertion so that live
                 // `BestTransactions` iterators always receive transactions in nonce order.
@@ -2004,7 +2000,8 @@ impl<T: PoolTransaction> AllTransactions<T> {
     ///
     /// This will enforce all additional rules in the context of this pool, such as:
     ///   - Spam protection: reject new non-local transaction from a sender that exhausted its slot
-    ///     capacity, unless `skip_account_slot_limit` is set.
+    ///     capacity, unless the transaction is `reorged` and fills a nonce below one of the
+    ///     sender's pooled transactions.
     ///   - Gas limit: reject transactions if they exceed a block's maximum gas.
     ///   - Ensures transaction types are not conflicting for the sender: blob vs normal
     ///     transactions are mutually exclusive for the same sender.
@@ -2012,22 +2009,24 @@ impl<T: PoolTransaction> AllTransactions<T> {
         &self,
         transaction: ValidPoolTransaction<T>,
         on_chain_nonce: u64,
-        skip_account_slot_limit: bool,
+        reorged: bool,
     ) -> Result<ValidPoolTransaction<T>, InsertErr<T>> {
-        if !skip_account_slot_limit &&
-            !self
-                .local_transactions_config
-                .is_local(transaction.origin, transaction.sender_ref())
-        {
+        if !self.local_transactions_config.is_local(transaction.origin, transaction.sender_ref()) {
             let current_txs =
                 self.tx_counter.get(&transaction.sender_id()).copied().unwrap_or_default();
 
             // Reject transactions if sender's capacity is exceeded.
             // If transaction's nonce matches on-chain nonce always let it through.
             // Replacements of an existing transaction don't increase the sender's count.
+            // A reorged transaction below one of the sender's pooled transactions is let through,
+            // otherwise those would be left behind a nonce gap.
             if current_txs >= self.max_account_slots &&
                 transaction.nonce() > on_chain_nonce &&
-                !self.txs.contains_key(&transaction.transaction_id)
+                !self.txs.contains_key(&transaction.transaction_id) &&
+                !(reorged &&
+                    self.descendant_txs_exclusive(&transaction.transaction_id)
+                        .next()
+                        .is_some())
             {
                 return Err(InsertErr::ExceededSenderTransactionsCapacity {
                     transaction: Arc::new(transaction),
@@ -2154,18 +2153,18 @@ impl<T: PoolTransaction> AllTransactions<T> {
     /// The replacement candidate must satisfy given price bump constraints: replacement candidate
     /// must not be underpriced
     ///
-    /// `skip_account_slot_limit` exempts the transaction from the per-sender slot limit.
+    /// A `reorged` transaction may fill a nonce gap below the sender's pooled transactions past the
+    /// per-sender slot limit.
     pub(crate) fn insert_tx_inner(
         &mut self,
         transaction: ValidPoolTransaction<T>,
         on_chain_balance: U256,
         on_chain_nonce: u64,
-        skip_account_slot_limit: bool,
+        reorged: bool,
     ) -> InsertResult<T> {
         assert!(on_chain_nonce <= transaction.nonce(), "Invalid transaction");
 
-        let mut transaction =
-            self.ensure_valid(transaction, on_chain_nonce, skip_account_slot_limit)?;
+        let mut transaction = self.ensure_valid(transaction, on_chain_nonce, reorged)?;
 
         let inserted_tx_id = *transaction.id();
         let mut state = TxState::default();
