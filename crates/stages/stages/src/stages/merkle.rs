@@ -1132,8 +1132,8 @@ mod tests {
                 .map(move |slot| StorageEntry::new(*slot, U256::from(value)))
                 .collect::<Vec<_>>()
         };
-        let account = Account { nonce: 1, ..Default::default() };
-        db.insert_accounts_and_storages([(first, (account, storage(2)))]).unwrap();
+        let account = || Account { nonce: 1, ..Default::default() };
+        db.insert_accounts_and_storages([(first, (account(), storage(2)))]).unwrap();
         let checkpoint = pause_rebuild(&db);
         db.commit_with_provider(|provider| {
             MerkleStage::default_execution()
@@ -1142,7 +1142,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        db.insert_accounts_and_storages([(first, (account, storage(1)))]).unwrap();
+        db.insert_accounts_and_storages([(first, (account(), storage(1)))]).unwrap();
         insert_rebuild_chain(&db);
 
         let input = ExecInput {
