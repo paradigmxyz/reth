@@ -47,6 +47,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["std"] }
 alloy-consensus.workspace = true
 alloy-rlp.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }

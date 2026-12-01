@@ -381,7 +381,7 @@ mod tests {
     };
     use std::{collections::BTreeMap, ops::AddAssign};
 
-    #[test]
+    #[reth_concurrency::test]
     fn prune_legacy() {
         let db = TestStageDB::default();
         let mut rng = generators::rng();
@@ -548,7 +548,7 @@ mod tests {
 
     /// Tests that when a limiter stops mid-block (with multiple storage changes for the same
     /// block), the checkpoint is set to `block_number - 1` to avoid dangling index entries.
-    #[test]
+    #[reth_concurrency::test]
     #[allow(clippy::clone_on_copy)]
     fn prune_partial_progress_mid_block() {
         let db = TestStageDB::default();
@@ -693,7 +693,7 @@ mod tests {
         assert!(final_changesets.is_empty(), "All changesets up to block 10 should be pruned");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn prune_rocksdb() {
         use reth_storage_api::StorageSettings;
 
@@ -801,7 +801,7 @@ mod tests {
     /// A run deletes only the changeset jars below its previous checkpoint, which is committed.
     /// Otherwise a dropped provider leaves the old checkpoint and the unpruned history shards
     /// pointing at changesets that no longer exist.
-    #[test]
+    #[reth_concurrency::test]
     fn prune_rocksdb_deletes_jars_below_previous_checkpoint() {
         let db = TestStageDB::default();
         db.factory.set_storage_settings_cache(StorageSettings::v2());
@@ -882,7 +882,7 @@ mod tests {
     /// A block holding at least a whole run's budget of changesets must not stall pruning: the
     /// walk deletes no changesets, so a checkpoint rewound below such a block would make every
     /// later run reread it and never advance.
-    #[test]
+    #[reth_concurrency::test]
     #[allow(clippy::clone_on_copy)]
     fn dense_block_advances_rocksdb_checkpoint() {
         use reth_storage_api::StorageSettings;

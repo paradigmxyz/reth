@@ -71,6 +71,7 @@ tower.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["std"] }
 reth-chain-state.workspace = true
 reth-db.workspace = true
 reth-db-common.workspace = true
@@ -153,6 +154,7 @@ js-tracer = [
     "reth-rpc-eth-types/js-tracer",
 ]
 test-utils = [
+    "reth-concurrency/test-utils",
     "reth-node-builder/test-utils",
     "reth-chainspec/test-utils",
     "reth-network/test-utils",

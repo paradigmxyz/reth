@@ -345,7 +345,7 @@ mod tests {
 
     use crate::ExecInput;
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_exec_input_next_block_range_with_transaction_threshold() {
         let mut rng = generators::rng();
         let provider_factory = ProviderFactory::<MockNodeTypesWithDB>::new(

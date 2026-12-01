@@ -286,7 +286,7 @@ mod tests {
         (provider_factory, db.temp_static_files_dir)
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn run() {
         let (provider_factory, _temp_static_files_dir) = setup();
 

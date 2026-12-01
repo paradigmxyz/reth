@@ -481,7 +481,7 @@ mod tests {
         assert_matches!(runner.validate_unwind(input), Ok(_), "unwind validation");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn ensure_consistency_heals_to_the_highest_db_block() {
         for empty in [false, true] {
             let db = TestStageDB::default();
@@ -519,7 +519,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn ensure_consistency_heals_to_the_checkpoint_without_stored_bodies() {
         const CHECKPOINT: u64 = 10;
         for empty in [false, true] {

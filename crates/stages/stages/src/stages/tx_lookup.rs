@@ -394,7 +394,7 @@ mod tests {
         assert!(runner.validate_execution(input, result.ok()).is_ok(), "execution validation");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn stage_checkpoint_pruned() {
         let db = TestStageDB::default();
         let mut rng = generators::rng();

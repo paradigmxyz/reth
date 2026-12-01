@@ -43,6 +43,7 @@ tracing.workspace = true
 auto_impl.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["std"] }
 assert_matches.workspace = true
 reth-chainspec.workspace = true
 reth-db = { workspace = true, features = ["test-utils"] }
@@ -56,6 +57,7 @@ reth-testing-utils.workspace = true
 
 [features]
 test-utils = [
+    "reth-concurrency/test-utils",
     "reth-chainspec/test-utils",
     "reth-consensus/test-utils",
     "reth-db-api/test-utils",

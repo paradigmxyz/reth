@@ -139,7 +139,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn the_finalized_block_resolves_once_its_header_is_synced() {
         let factory = create_test_provider_factory();
         let headers = random_header_range(&mut generators::rng(), 0..4, B256::ZERO);

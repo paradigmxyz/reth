@@ -543,7 +543,7 @@ mod tests {
             .unwrap()
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn checksum_headers_across_files() {
         let dir = tempfile::tempdir().unwrap();
         let files = test_files(&dir, 3);
@@ -570,7 +570,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn checksum_transaction_rows_by_block() {
         let dir = tempfile::tempdir().unwrap();
         let files = test_files(&dir, 3);
@@ -638,7 +638,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn checksum_receipts_require_transaction_numbers_within_file_blocks() {
         let dir = tempfile::tempdir().unwrap();
         let files = test_files(&dir, 3);
@@ -677,7 +677,7 @@ mod tests {
         assert_eq!(checksum_static_file(&files, &db, segment, None, None, None).unwrap().1, 2);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn checksum_receipts_with_unindexed_prefix_and_tail() {
         let dir = tempfile::tempdir().unwrap();
         let files = test_files(&dir, 10);

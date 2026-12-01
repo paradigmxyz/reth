@@ -1084,7 +1084,7 @@ mod tests {
     use reth_chainspec::ChainSpec;
     use reth_tasks::Runtime;
 
-    #[test]
+    #[reth_concurrency::test]
     fn persistent_test_datadir_can_be_reopened() {
         let root = tempfile::tempdir().unwrap();
         let datadir = root.path().join("node");

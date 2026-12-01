@@ -168,7 +168,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn prune_legacy() {
         let mut db = TestStageDB::default();
         // Configure the factory to use database for receipts by enabling receipt pruning.

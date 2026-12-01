@@ -1344,7 +1344,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn detached_head_unwinds_no_lower_than_genesis() {
         for genesis in [0, 5] {
             let factory = create_test_provider_factory_with_genesis_block_number(genesis);
@@ -1371,7 +1371,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn interrupted_unwind_preserves_scope_and_target() {
         for target in [0, 2] {
             let factory = create_test_provider_factory();
@@ -1485,7 +1485,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn malformed_unwind_is_not_ignored() {
         let factory = create_test_provider_factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -1494,7 +1494,7 @@ mod tests {
         assert!(factory.provider().unwrap().pipeline_unwind().is_err());
     }
     /// A target rejected by an earlier stage must not leave the later stages unwound.
-    #[test]
+    #[reth_concurrency::test]
     fn rejected_unwind_target_leaves_all_stages_intact() {
         let factory = create_test_provider_factory();
         let provider = factory.database_provider_rw().unwrap();
