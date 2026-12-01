@@ -11,6 +11,7 @@ use crate::{
     DEFAULT_SCAN_CHUNK,
 };
 use alloy_eips::BlockNumHash;
+use reth_concurrency::sync::IS_SIMULATED;
 use reth_db_api::transaction::DbTxMut;
 use reth_network_p2p::{error::RequestError, snap::client::SnapClient};
 use reth_primitives_traits::AlloyBlockHeader;
@@ -35,7 +36,7 @@ pub const DEFAULT_RANGES_PER_CHECK: usize = 64;
 /// pivot is repaired from the orphaned lists, while handed-off or expired state starts over.
 pub struct SnapBootstrap<C, F, X> {
     factory: F,
-    // Blocking database work runs off the async worker.
+    // Native blocking database work runs off the async worker.
     runtime: Runtime,
     // Head, finality and peer progress come from the node running the sync.
     context: X,
@@ -499,7 +500,7 @@ where
     }
 
     // Checks the downloaded state is complete and hands it to the merkle stage. The scan reads
-    // every account, so it runs on the blocking pool.
+    // every account, so native execution uses the blocking pool.
     async fn hand_off(&self, write: SnapWrite) -> Result<Step, SnapSyncError> {
         let cancel = self.shutdown.as_ref().unwrap_or(&self.cancel).clone();
         self.commit_blocking(move |provider| {
@@ -509,21 +510,24 @@ where
         Ok(Step::HandedOff(write))
     }
 
-    // Runs `apply` in one transaction on the blocking pool, committing only if it succeeds.
+    // Runs `apply` in one transaction, committing only if it succeeds. Simulation stays on the
+    // current OS thread; native execution uses the blocking pool.
     async fn commit_blocking(
         &self,
         apply: impl FnOnce(&F::ProviderRW) -> Result<(), SnapSyncError> + Send + 'static,
     ) -> Result<(), SnapSyncError> {
         let factory = self.factory.clone();
-        self.runtime
-            .spawn_blocking(move || -> Result<(), SnapSyncError> {
-                let provider = factory.database_provider_rw()?;
-                apply(&provider)?;
-                provider.commit()?;
-                Ok(())
-            })
-            .await
-            .map_err(SnapSyncError::blocking_task)?
+        let commit = move || -> Result<(), SnapSyncError> {
+            let provider = factory.database_provider_rw()?;
+            apply(&provider)?;
+            provider.commit()?;
+            Ok(())
+        };
+        if IS_SIMULATED {
+            commit()
+        } else {
+            self.runtime.spawn_blocking(commit).await.map_err(SnapSyncError::blocking_task)?
+        }
     }
 
     // Pivot of the attempt being driven.
@@ -1600,7 +1604,7 @@ mod tests {
         assert_eq!(stored_slots(&provider, key(1)), slots);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_cancelled_run_still_finishes_the_hand_off_scan() {
         let factory = hashed_factory();
         let write = downloaded(&factory);
@@ -1616,7 +1620,7 @@ mod tests {
         assert!(provider.is_trie_rebuild_started(write).unwrap());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn shutdown_stops_the_hand_off_scan_without_committing() {
         let factory = hashed_factory();
         let write = downloaded(&factory);

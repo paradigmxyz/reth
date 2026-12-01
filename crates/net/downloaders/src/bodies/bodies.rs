@@ -650,7 +650,7 @@ mod tests {
 
     // Check that the number of times requested equals to the number of headers divided by request
     // limit.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn requests_correct_number_of_times() {
         // Generate some random blocks
         let factory = create_test_provider_factory();
@@ -724,7 +724,7 @@ mod tests {
 
     // Check that the downloader picks up the new range and downloads bodies after previous range
     // was completed.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_download_new_range_after_termination() {
         // Generate some random blocks
         let factory = create_test_provider_factory();
@@ -761,7 +761,7 @@ mod tests {
     }
 
     // Check that the downloader continues after the size limit is reached.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_download_after_exceeding_limit() {
         // Generate some random blocks
         let factory = create_test_provider_factory();
@@ -793,7 +793,7 @@ mod tests {
     }
 
     // Check that the downloader can tolerate a few completely empty responses
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_tolerate_empty_responses() {
         // Generate some random blocks
         let factory = create_test_provider_factory();
