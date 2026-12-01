@@ -285,8 +285,8 @@ mod tests {
         provider.commit().unwrap();
     }
 
-    #[tokio::test]
-    async fn insert_index_to_genesis() {
+    #[reth_concurrency::test]
+    fn insert_index_to_genesis() {
         // init
         let db = TestStageDB::default();
 
@@ -308,8 +308,8 @@ mod tests {
         assert_eq!(table, BTreeMap::from([(shard(u64::MAX), vec![0])]));
     }
 
-    #[tokio::test]
-    async fn insert_index_to_not_empty_shard() {
+    #[reth_concurrency::test]
+    fn insert_index_to_not_empty_shard() {
         // init
         let db = TestStageDB::default();
 
@@ -336,8 +336,8 @@ mod tests {
         assert_eq!(table, BTreeMap::from([(shard(u64::MAX), vec![1, 2, 3])]));
     }
 
-    #[tokio::test]
-    async fn insert_index_to_full_shard() {
+    #[reth_concurrency::test]
+    fn insert_index_to_full_shard() {
         // init
         let db = TestStageDB::default();
         let full_list = (1..=LAST_BLOCK_IN_FULL_SHARD).collect::<Vec<_>>();
@@ -372,8 +372,8 @@ mod tests {
         assert_eq!(table, BTreeMap::from([(shard(u64::MAX), full_list)]));
     }
 
-    #[tokio::test]
-    async fn insert_index_to_fill_shard() {
+    #[reth_concurrency::test]
+    fn insert_index_to_fill_shard() {
         // init
         let db = TestStageDB::default();
         let mut almost_full_list = (1..=LAST_BLOCK_IN_FULL_SHARD - 2).collect::<Vec<_>>();
@@ -407,8 +407,8 @@ mod tests {
         // verify initial state
     }
 
-    #[tokio::test]
-    async fn insert_index_second_half_shard() {
+    #[reth_concurrency::test]
+    fn insert_index_second_half_shard() {
         // init
         let db = TestStageDB::default();
         let mut almost_full_list = (1..=LAST_BLOCK_IN_FULL_SHARD - 1).collect::<Vec<_>>();
@@ -444,8 +444,8 @@ mod tests {
         assert_eq!(table, BTreeMap::from([(shard(u64::MAX), almost_full_list)]));
     }
 
-    #[tokio::test]
-    async fn insert_index_to_third_shard() {
+    #[reth_concurrency::test]
+    fn insert_index_to_third_shard() {
         // init
         let db = TestStageDB::default();
         let full_list = (1..=LAST_BLOCK_IN_FULL_SHARD).collect::<Vec<_>>();
@@ -492,8 +492,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn first_sync_indexes_from_lower_prune_checkpoint() {
+    #[reth_concurrency::test]
+    fn first_sync_indexes_from_lower_prune_checkpoint() {
         check_first_sync(Some(10), vec![20, 36]);
         check_first_sync(None, vec![0, 20, 36]);
     }
@@ -550,8 +550,8 @@ mod tests {
         assert_eq!(checkpoint.block_number, block_number);
     }
 
-    #[tokio::test]
-    async fn insert_index_with_prune_mode() {
+    #[reth_concurrency::test]
+    fn insert_index_with_prune_mode() {
         // init
         let db = TestStageDB::default();
 
@@ -602,8 +602,8 @@ mod tests {
         assert!(table.is_empty());
     }
 
-    #[tokio::test]
-    async fn insert_index_with_small_etl_file_size() {
+    #[reth_concurrency::test]
+    fn insert_index_with_small_etl_file_size() {
         // init
         let db = TestStageDB::default();
 
@@ -804,8 +804,8 @@ mod tests {
 
         /// Test that when `account_history_in_rocksdb` is enabled, the stage
         /// writes account history indices to `RocksDB` instead of MDBX.
-        #[tokio::test]
-        async fn execute_writes_to_rocksdb_when_enabled() {
+        #[reth_concurrency::test]
+        fn execute_writes_to_rocksdb_when_enabled() {
             let db = TestStageDB::default();
             setup_v2_account_data(&db, 0..=10);
 
@@ -833,8 +833,8 @@ mod tests {
             assert_eq!(blocks, (0..=10).collect::<Vec<_>>());
         }
 
-        #[tokio::test]
-        async fn prune_rebuild_retries_after_checkpoint_rollback() {
+        #[reth_concurrency::test]
+        fn prune_rebuild_retries_after_checkpoint_rollback() {
             let db = TestStageDB::default();
             setup_v2_account_data(&db, 0..=10);
             let rocksdb = db.factory.rocksdb_provider();
@@ -874,8 +874,8 @@ mod tests {
         }
 
         /// Test that unwind works correctly when `account_history_in_rocksdb` is enabled.
-        #[tokio::test]
-        async fn unwind_works_when_rocksdb_enabled() {
+        #[reth_concurrency::test]
+        fn unwind_works_when_rocksdb_enabled() {
             let db = TestStageDB::default();
             setup_v2_account_data(&db, 0..=10);
 
@@ -910,8 +910,8 @@ mod tests {
         }
 
         /// Test incremental sync merges new data with existing shards.
-        #[tokio::test]
-        async fn execute_incremental_sync() {
+        #[reth_concurrency::test]
+        fn execute_incremental_sync() {
             let db = TestStageDB::default();
             setup_v2_account_data(&db, 0..=10);
 

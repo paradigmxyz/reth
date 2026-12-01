@@ -2292,7 +2292,7 @@ pub(super) mod tests {
         assert_eq!(urls[1], "https://example.com/mainnet/headers-500000-999999.tar.zst");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn generate_manifest_uses_actual_component_block_ranges() {
         let source = snapshot_source();
         let output = tempdir().unwrap();
@@ -2323,7 +2323,7 @@ pub(super) mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn generate_manifest_includes_genesis_and_chunk_boundary_blocks() {
         for tip in [0, 9, 10, 19, 20] {
             let source = snapshot_source();
@@ -2345,7 +2345,7 @@ pub(super) mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn generate_manifest_counts_whole_selected_chunks() {
         let source = snapshot_source();
         write_test_static_files(source.path(), StaticFileSegment::Headers, 24);
@@ -2368,7 +2368,7 @@ pub(super) mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn generate_manifest_reuses_sealed_chunks_from_previous_manifest() {
         let previous_source = snapshot_source();
         let previous_output = tempdir().unwrap();
@@ -2462,7 +2462,7 @@ pub(super) mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn generate_manifest_rejects_sealed_chunk_that_differs_from_previous_manifest() {
         let source = snapshot_source();
         write_test_static_files(source.path(), StaticFileSegment::Headers, 24);
@@ -2499,7 +2499,7 @@ pub(super) mod tests {
         assert!(err.to_string().contains("differs from the previous manifest"), "{err}");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn generate_manifest_rejects_previous_manifest_without_absolute_base_url() {
         let source = snapshot_source();
         write_test_static_files(source.path(), StaticFileSegment::Headers, 24);
@@ -2535,7 +2535,7 @@ pub(super) mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn generate_manifest_packages_chunks_when_previous_chunk_files_are_inconsistent() {
         let source = snapshot_source();
         write_test_static_files(source.path(), StaticFileSegment::Headers, 24);
@@ -2577,7 +2577,7 @@ pub(super) mod tests {
         assert!(output.path().join("headers-0-9.tar.zst").exists());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn generate_manifest_packages_chunks_when_previous_blocks_per_file_is_zero() {
         let source = snapshot_source();
         write_test_static_files(source.path(), StaticFileSegment::Headers, 24);
