@@ -189,6 +189,15 @@ impl<T: TransactionOrdering> PendingPool<T> {
         &mut self,
         blob_fee: u128,
     ) -> Vec<Arc<ValidPoolTransaction<T::Transaction>>> {
+        let priced_out = |tx: &PendingTransaction<T>| {
+            tx.transaction.is_eip4844() && tx.transaction.max_fee_per_blob_gas() < Some(blob_fee)
+        };
+        // The blob fee does not order the pool, so the pool only changes if a transaction no
+        // longer satisfies the fee.
+        if !self.by_id.values().any(priced_out) {
+            return Vec::new()
+        }
+
         // Create a collection for removed transactions.
         let mut removed = Vec::new();
 
@@ -197,8 +206,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
         let mut highest: Option<TransactionId> = None;
         while let Some((id, tx)) = transactions_iter.next() {
             self.flush_highest_nonce(&mut highest, Some(id.sender));
-            if tx.transaction.is_eip4844() && tx.transaction.max_fee_per_blob_gas() < Some(blob_fee)
-            {
+            if priced_out(&tx) {
                 // Add this tx to the removed collection since it no longer satisfies the blob fee
                 // condition. Decrease the total pool size.
                 removed.push(Arc::clone(&tx.transaction));
@@ -1458,6 +1466,23 @@ mod tests {
         // Verify that only tx2 remains in the pool
         assert!(pool.contains(tx2.id()));
         assert!(!pool.contains(tx1.id()));
+    }
+
+    #[test]
+    fn update_blob_fee_keeps_transactions_that_satisfy_the_fee() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = PendingPool::new(MockOrdering::default());
+
+        let blob = f.validated_arc(MockTransaction::eip4844().with_blob_fee(150));
+        // a transaction without blobs has no blob fee to compare
+        let plain = f.validated_arc(MockTransaction::eip1559());
+        for tx in [&blob, &plain] {
+            pool.add_transaction(tx.clone(), 0);
+        }
+
+        assert!(pool.update_blob_fee(100).is_empty());
+        assert_eq!(pool.len(), 2);
+        pool.assert_invariants();
     }
 
     #[test]
