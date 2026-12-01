@@ -116,20 +116,30 @@ not (
     test(=manager::tests::exex_handle_new) or
     test(=manager::tests::test_deadlock_manager_wakes_after_buffer_clears) or
     test(=manager::tests::test_exex_wal) or
+    test(=manager::tests::test_ignores_finished_height_sent_before_revert_received) or
     test(=manager::tests::test_notification_if_finished_height_gt_chain_tip) or
     test(=manager::tests::test_sends_chain_reorged_notification) or
     test(=manager::tests::test_sends_chain_reverted_notification) or
     test(=manager::tests::test_sends_commit_on_other_branch_below_finished_height) or
     test(=notifications::tests::catch_up_with_head_after_pause_backfills_missed_blocks) or
+    test(=notifications::tests::exex_notifications_acknowledge_reverts_dropped_on_reconfiguration) or
     test(=notifications::tests::exex_notifications_backfill_drains_channel) or
     test(=notifications::tests::exex_notifications_behind_head_canonical) or
     test(=notifications::tests::exex_notifications_commit_after_revert_buffered_during_backfill) or
+    test(=notifications::tests::exex_notifications_commit_buffered_after_revert_during_backfill) or
+    test(=notifications::tests::exex_notifications_deliver_reorg_past_head) or
+    test(=notifications::tests::exex_notifications_deliver_reorg_to_non_canonical_chain) or
+    test(=notifications::tests::exex_notifications_deliver_revert_below_non_canonical_head) or
+    test(=notifications::tests::exex_notifications_deliver_revert_of_head_ancestors) or
+    test(=notifications::tests::exex_notifications_deliver_reverts_of_delivered_blocks) or
     test(=notifications::tests::exex_notifications_same_head_canonical) or
     test(=notifications::tests::exex_notifications_same_head_commit_after_revert) or
     test(=notifications::tests::exex_notifications_same_head_non_canonical) or
     test(=notifications::tests::exex_notifications_same_head_reorg_above_head) or
     test(=notifications::tests::exex_notifications_same_head_reorg_at_head) or
     test(=notifications::tests::exex_notifications_same_head_skips_reorg_to_head) or
+    test(=notifications::tests::exex_notifications_skip_backlog_applied_by_backfill) or
+    test(=notifications::tests::exex_notifications_skip_reverts_behind_restored_head) or
     test(=notifications::tests::test_notifications_ahead_of_head)
   )) or
   binary_id(=reth-exex-test-utils) or
@@ -267,7 +277,6 @@ not (
     test(=eth::bundle::tests::call_bundle_times_out) or
     test(=eth::bundle::tests::call_bundle_uses_next_block_base_fee) or
     test(=eth::bundle::tests::call_bundle_uses_separate_gas_pools_after_amsterdam) or
-    test(=eth::core::tests::blocking_task_observes_dropped_request) or
     test(=eth::core::tests::call_allowance_respects_rpc_gas_cap) or
     test(=eth::core::tests::call_converts_request_once_as_sent) or
     test(=eth::core::tests::call_many_methods_limit_calls_and_share_gas_cap) or
@@ -277,7 +286,6 @@ not (
     test(=eth::core::tests::create_access_list_permit_stays_with_blocking_task) or
     test(=eth::core::tests::estimate_gas_fee_free_retries_and_transfer) or
     test(=eth::core::tests::estimate_gas_respects_rpc_gas_cap) or
-    test(=eth::core::tests::estimate_gas_takes_blocking_io_permit) or
     test(=eth::core::tests::estimate_gas_transfer_respects_rpc_gas_cap) or
     test(=eth::core::tests::lookups_by_tx_hash_match_block_lookups) or
     test(=eth::core::tests::pending_block_build_stops_when_cancelled) or
@@ -286,32 +294,8 @@ not (
     test(=eth::core::tests::test_transaction_by_sender_and_nonce_missing_block_returns_error) or
     test(=eth::core::tests::test_transaction_by_sender_and_nonce_returns_matching_transaction) or
     test(=eth::core::tests::test_transaction_by_sender_and_nonce_without_sender_transaction_returns_none) or
-    test(=eth::filter::tests::test_block_hash_filter_changes_delivers_once) or
-    test(=eth::filter::tests::test_logs_at_block_hash_bloom_miss_skips_receipts) or
-    test(=eth::filter::tests::test_logs_at_block_hash_cached_block) or
-    test(=eth::filter::tests::test_logs_at_block_hash_cached_receipts) or
-    test(=eth::filter::tests::test_logs_at_block_hash_caches_receipts) or
-    test(=eth::filter::tests::test_logs_at_block_hash_errors) or
-    test(=eth::filter::tests::test_logs_at_block_hash_expired_history) or
-    test(=eth::filter::tests::test_logs_at_block_hash_from_provider) or
-    test(=eth::filter::tests::test_logs_at_block_hash_waits_for_blocking_io_permit) or
     test(=eth::helpers::state::tests::pending_state_and_access_list_do_not_deadlock) or
     test(=eth::helpers::state::tests::pending_state_reads_use_existing_override) or
-    test(=eth::helpers::state::tests::pending_transaction_count_skips_local_pending_block) or
-    test(=eth::helpers::state::tests::test_get_account_missing) or
-    test(=eth::helpers::state::tests::test_storage) or
-    test(=eth::helpers::transaction::tests::send_transaction_accepts_matching_chain_id) or
-    test(=eth::helpers::transaction::tests::send_transaction_assigns_distinct_nonces_to_concurrent_requests) or
-    test(=eth::helpers::transaction::tests::send_transaction_fills_missing_fee_fields) or
-    test(=eth::helpers::transaction::tests::send_transaction_preserves_provided_gas_limit) or
-    test(=eth::helpers::transaction::tests::send_transaction_rejects_mismatched_chain_id) or
-    test(=eth::helpers::transaction::tests::send_transaction_takes_blocking_io_permit) or
-    test(=eth::helpers::transaction::tests::test_fill_transaction_eip4844_blob_fee) or
-    test(=eth::helpers::transaction::tests::test_fill_transaction_eip4844_preserves_blob_fee) or
-    test(=eth::helpers::transaction::tests::test_fill_transaction_fills_all_missing_fields) or
-    test(=eth::helpers::transaction::tests::test_fill_transaction_fills_chain_id) or
-    test(=eth::helpers::transaction::tests::test_fill_transaction_fills_nonce) or
-    test(=eth::helpers::transaction::tests::test_fill_transaction_non_blob_tx_no_blob_fee) or
     test(=eth::pubsub::tests::canceled_subscription_startup_answers_in_process_request) or
     test(=eth::pubsub::tests::canceled_subscriptions_cannot_send_blocked_ack) or
     test(=eth::pubsub::tests::lagging_subscriber_skips_oldest_notifications) or
@@ -463,6 +447,7 @@ not (
     test(=download::custom_static_files_selection_reuse_and_repair) or
     test(=download::future_transaction_cutoff_restores_a_bootable_node) or
     test(=download::manifest_selection_reuse_and_repair) or
+    test(=init_applies_static_file_sizes) or
     test(=migrate_v2_and_reopen_at_nonzero_genesis)
   ))
 )

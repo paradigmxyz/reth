@@ -6,9 +6,8 @@ use smallvec::SmallVec;
 
 /// Normalized transaction announcements.
 pub mod announcement;
+mod blob;
 
-mod blob_buffer;
-mod blob_fetcher;
 /// Aggregation on configurable parameters for [`TransactionsManager`].
 pub mod config;
 /// Default and spec'd bounds.
@@ -25,7 +24,7 @@ pub use self::constants::{
     SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE,
 };
 use announcement::TransactionAnnouncement;
-use blob_fetcher::{BlobFetchEvent, BlobFetcher};
+use blob::BlobFetcher;
 use config::AnnouncementAcceptance;
 pub use config::{
     AnnouncementFilteringPolicy, TransactionFetcherConfig, TransactionIngressPolicy,
@@ -359,7 +358,7 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     network_events: EventStream<NetworkEvent<PeerRequest<N>>>,
     /// Transaction fetcher to handle inflight and missing transaction requests.
     transaction_fetcher: TransactionFetcher<N>,
-    /// Fetches the cells of blob transactions received from eth/72 peers without blobs.
+    /// Fetches the cells of blob transactions whose bodies eth/72 peers send without blobs.
     blob_fetcher: BlobFetcher<Pool::Transaction>,
     /// All currently pending transactions grouped by peers.
     ///
@@ -472,17 +471,13 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             .capacity_pending_pool_imports_bytes
             .increment(pending_pool_imports_info.max_pending_pool_imports_bytes as u64);
 
-        let blob_fetcher = BlobFetcher::new(
-            reth_network_api::NetworkInfo::cell_custody(&network).clone(),
-            transactions_manager_config.blob_fetch_probability,
-        );
         Self {
             pool,
             sender_recovery_cache: None,
             network,
             network_events,
             transaction_fetcher,
-            blob_fetcher,
+            blob_fetcher: BlobFetcher::new(),
             transactions_by_peers: Default::default(),
             announcement_hashes: B256Set::default(),
             pool_imports: Default::default(),
@@ -583,12 +578,14 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             self.policies.propagation_policy_mut().on_session_closed(&mut peer);
         }
         self.transaction_fetcher.on_peer_disconnected(peer_id);
-        self.blob_fetcher.drop_peer(*peer_id);
+        self.blob_fetcher.drop_peer(peer_id);
     }
 
     /// Clear the transaction
     fn on_good_import(&mut self, hash: TxHash) {
         self.transactions_by_peers.remove(&hash);
+        // An imported blob transaction no longer needs the cells eth/72 peers announced.
+        self.blob_fetcher.remove(&hash);
     }
 
     /// Handles a failed transaction import.
@@ -628,8 +625,8 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             // Using regular penalties means repeated offenders still get disconnected.
             //
             // Eth/72 peers cannot reach this path with an elided sidecar: their blob
-            // transactions are dropped before import in `import_transactions`, so any sidecar
-            // failure here means actual blob data failed validation.
+            // transactions wait in the blob fetcher until their cells pass a check, so any
+            // sidecar failure here means actual blob data failed validation.
             if let Some(peers) = peers {
                 for peer_id in peers {
                     self.report_peer_bad_transactions(peer_id);
@@ -837,20 +834,13 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
                 .increment(already_known_hashes_count as u64);
         }
 
-        // eth/72 peers announce which cells they can serve for the blob transactions.
-        if let Some(mask) = announcement.cell_mask() {
-            let mask = BlobCellMask::from_bits(u128::from_le_bytes(mask.into()));
-            for tx in &announcement {
-                if tx.metadata.is_some_and(|metadata| metadata.tx_type == EIP4844_TX_TYPE_ID) {
-                    self.blob_fetcher.announce(tx.hash, peer_id, mask);
-                }
-            }
-        }
-
         if announcement.is_empty() {
             // nothing to request
             return
         }
+
+        // eth/72 peers announce the cells they keep of each blob transaction.
+        self.blob_fetcher.on_announcement(peer_id, &announcement);
 
         trace!(target: "net::tx::propagation",
             peer_id=format!("{peer_id:#}"),
@@ -1532,12 +1522,11 @@ where
 
         has_bad_transactions |= new_txs.len() != txs_len;
 
-        // Eth/72 and later `PooledTransactions` responses elide blob payloads from type 3
-        // transactions per EIP-8070. Their bodies wait in the blob fetcher for the cells fetched
-        // with `GetCells`, which then imports them.
-        if version >= EthVersion::Eth72 {
+        // eth/72 peers send blob transactions without their blobs, per EIP-8070. Their bodies
+        // wait in the blob fetcher for their cells, which then hands them back for the import.
+        if version.is_eth72_or_newer() {
             for tx in new_txs.extract_if(.., |tx| tx.is_eip4844()) {
-                has_bad_transactions |= self.blob_fetcher.body(peer_id, tx).is_err();
+                has_bad_transactions |= !self.blob_fetcher.body(peer_id, tx);
             }
         }
 
@@ -1546,6 +1535,8 @@ where
             self.transactions_by_peers.insert(*tx.hash(), smallvec::smallvec![peer_id]);
         }
 
+        // 3. import new transactions as a batch to minimize lock contention on the underlying
+        // pool
         self.import_recovered_transactions(new_txs);
 
         if num_already_seen_by_peer > 0 {
@@ -1568,9 +1559,9 @@ where
         self.metrics.pool_import_prepare_duration.record(start.elapsed());
     }
 
-    /// Queues recovered transactions for import into the pool, counted against the import limits.
+    /// Queues recovered transactions for a batched pool import, counted against the import
+    /// limits.
     fn import_recovered_transactions(&self, new_txs: Vec<Pool::Transaction>) {
-        // import new transactions as a batch to minimize lock contention on the underlying pool
         if !new_txs.is_empty() {
             let pool = self.pool.clone();
             // update metrics
@@ -1610,6 +1601,25 @@ where
 
             self.pool_imports.push(import);
         }
+    }
+
+    /// Queues the blob transactions whose cells passed their check, each with the peer that sent
+    /// its body, skipping those with an import already in flight.
+    fn import_verified_blob_transactions(&mut self, verified: Vec<(PeerId, Pool::Transaction)>) {
+        // An import of the same transaction already in flight decides it, as in
+        // `import_transactions`, so each import keeps its own peer.
+        let txs = verified
+            .into_iter()
+            .filter(|(peer_id, tx)| match self.transactions_by_peers.entry(*tx.hash()) {
+                Entry::Occupied(_) => false,
+                Entry::Vacant(entry) => {
+                    entry.insert(smallvec::smallvec![*peer_id]);
+                    true
+                }
+            })
+            .map(|(_, tx)| tx)
+            .collect();
+        self.import_recovered_transactions(txs);
     }
 
     /// Processes a [`FetchEvent`].
@@ -1720,22 +1730,11 @@ where
             |event| this.on_fetch_event(event),
         );
 
-        // Advance cell requests and verification, importing blob transactions whose cells passed.
+        // Import blob transactions whose cells passed their check.
         if this.has_capacity_for_pending_pool_imports() &&
-            let Poll::Ready(event) = this.blob_fetcher.poll(cx, &this.peers)
+            let Poll::Ready(verified) = this.blob_fetcher.poll(cx, &this.peers)
         {
-            match event {
-                BlobFetchEvent::Transaction(peer, tx) => {
-                    this.transactions_by_peers.insert(*tx.hash(), smallvec::smallvec![peer]);
-                    this.import_recovered_transactions(vec![tx]);
-                }
-                BlobFetchEvent::BadPeers(peers) => {
-                    for peer in peers {
-                        this.report_peer_bad_transactions(peer);
-                    }
-                }
-            }
-            cx.waker().wake_by_ref();
+            this.import_verified_blob_transactions(verified);
         }
 
         // Remember whether response polling stopped at capacity so imports completing below

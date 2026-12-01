@@ -117,8 +117,8 @@ pub trait DebugApi<TxReq: RpcObject> {
     /// The block can optionally be specified either by hash or by number as
     /// the second argument.
     /// The trace can be configured similar to `debug_traceTransaction`,
-    /// see [`GethDebugTracingOptions`]. The method returns the same output as
-    /// `debug_traceTransaction`.
+    /// see [`GethDebugTracingOptions`]. A withdrawals block override, including an empty list,
+    /// returns `-32602`. The method returns the same output as `debug_traceTransaction`.
     #[method(name = "traceCall")]
     async fn debug_trace_call(
         &self,

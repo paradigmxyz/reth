@@ -1,5 +1,7 @@
+use alloy_genesis::Genesis;
 use alloy_primitives::{keccak256, map::HashSet, B256};
 use eyre::Context;
+use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_concurrency::sync::rayon::prelude::ParallelSliceMut;
 use reth_db::tables;
 use reth_db_api::{
@@ -36,6 +38,12 @@ impl SlotPreimages {
     /// Uses subdir mode (`no_sub_dir = false`), so MDBX creates `mdbx.dat` / `mdbx.lck`
     /// under the directory (e.g. `db/preimage/mdbx.dat`).
     pub fn open(path: &Path) -> eyre::Result<Self> {
+        Self::open_with_genesis(path, None)
+    }
+
+    fn open_with_genesis(path: &Path, genesis: Option<&Genesis>) -> eyre::Result<Self> {
+        // Slot hashes are 32 bytes, so this metadata key cannot collide with a preimage.
+        const GENESIS_SEEDED: &[u8] = b"genesis-seeded";
         const GIGABYTE: usize = 1024 * 1024 * 1024;
         const TERABYTE: usize = GIGABYTE * 1024;
 
@@ -60,10 +68,22 @@ impl SlotPreimages {
             format!("failed to open slot-preimage MDBX env at {}", path.display())
         })?;
 
-        // Ensure the unnamed default DB exists.
+        // Seed the imported allocation before the first pre-Cancun wipe, including on upgrades
+        // from databases that only recorded slots touched during execution.
         {
             let tx = env.begin_rw_txn()?;
-            let _db = tx.create_db(None, DatabaseFlags::empty())?;
+            let db = tx.create_db(None, DatabaseFlags::empty())?;
+            if let Some(genesis) = genesis &&
+                tx.get::<[u8; 1]>(db.dbi(), GENESIS_SEEDED)?.is_none()
+            {
+                for storage in genesis.alloc.values().filter_map(|account| account.storage.as_ref())
+                {
+                    for slot in storage.keys() {
+                        tx.put(db.dbi(), keccak256(slot), slot, WriteFlags::empty())?;
+                    }
+                }
+                tx.put(db.dbi(), GENESIS_SEEDED, [1], WriteFlags::empty())?;
+            }
             tx.commit()?;
         }
 
@@ -129,7 +149,7 @@ impl SlotPreimagesReader {
 ///
 /// This eliminates the need for the changeset writer to read from `HashedStorages` during
 /// storage wipes, keeping all changeset keys in plain format.
-pub(super) fn inject_plain_wipe_slots<P: DBProvider, R>(
+pub(super) fn inject_plain_wipe_slots<P: DBProvider + ChainSpecProvider, R>(
     slot_preimages_path: &Path,
     provider: &P,
     state: &mut ExecutionOutcome<R>,
@@ -163,7 +183,11 @@ pub(super) fn inject_plain_wipe_slots<P: DBProvider, R>(
     preimage_entries.par_sort_unstable_by_key(|(hash, _)| *hash);
 
     // Lazily open the preimage store and insert entries.
-    let preimages = SlotPreimages::open(slot_preimages_path).map_err(fatal)?;
+    let preimages = SlotPreimages::open_with_genesis(
+        slot_preimages_path,
+        Some(provider.chain_spec().genesis()),
+    )
+    .map_err(fatal)?;
 
     if !preimage_entries.is_empty() {
         preimages.insert_preimages(&preimage_entries).map_err(fatal)?;
