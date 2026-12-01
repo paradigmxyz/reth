@@ -1870,6 +1870,56 @@ mod tests {
         assert!(api.cache().get_bal(block_hash).await.unwrap().is_some());
     }
 
+    /// `eth_estimateGas` moves its blocking IO permit into its blocking task, so dropping the
+    /// request does not free the permit.
+    #[test]
+    fn estimate_gas_permit_stays_with_blocking_task() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let provider = MockEthProvider::default();
+            provider.add_block(
+                B256::repeat_byte(0x42),
+                Block {
+                    header: Header { number: 1, gas_limit: 30_000_000, ..Default::default() },
+                    body: BlockBody::default(),
+                },
+            );
+            let api = EthApiBuilder::new(
+                provider.clone(),
+                testing_pool(),
+                NoopNetwork::default(),
+                EthEvmConfig::new(provider.chain_spec()),
+            )
+            .max_blocking_io_requests(1)
+            .build();
+            let request = TransactionRequest::default().with_to(Address::repeat_byte(0xaa));
+
+            // Keep the only blocking thread busy so the request's task stays queued.
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || blocked.recv());
+            // Polls once, which spawns the blocking task, then drops the request.
+            assert!(futures::FutureExt::now_or_never(EthApiServer::estimate_gas(
+                &api,
+                request.clone(),
+                None,
+                None,
+                None
+            ))
+            .is_none());
+            assert_eq!(api.blocking_io_task_guard().available_permits(), 0);
+
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let estimated =
+                EthApiServer::estimate_gas(&api, request, None, None, None).await.unwrap();
+            assert_eq!(estimated, U256::from(21_000));
+        });
+    }
+
     #[tokio::test]
     async fn header_responses_omit_size_while_blocks_keep_it() {
         let provider = MockEthProvider::default();
