@@ -49,7 +49,7 @@ impl BlobCellAvailability {
 
     /// Returns full availability for all blob cells.
     pub fn full() -> Self {
-        Self(Arc::new([AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)]))
+        Self::new(BlobCellMask::ALL)
     }
 
     /// Returns a snapshot of the available cells.

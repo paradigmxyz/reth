@@ -428,7 +428,7 @@ where
         custody_columns: Option<B128>,
     ) -> EngineApiResult<ForkchoiceUpdated> {
         if let Some(custody_columns) = custody_columns {
-            self.inner.cell_custody.set_from_engine_api(custody_columns);
+            self.inner.cell_custody.set(BlobCellMask::new(custody_columns));
         }
         self.validate_and_execute_forkchoice(EngineApiMessageVersion::V4, state, payload_attrs)
             .await
@@ -457,7 +457,7 @@ where
         custody_columns: Option<B128>,
     ) -> EngineApiResult<ForkchoiceUpdatedResponseV2> {
         if let Some(custody_columns) = custody_columns {
-            self.inner.cell_custody.set_from_engine_api(custody_columns);
+            self.inner.cell_custody.set(BlobCellMask::new(custody_columns));
         }
 
         // Todo: Validate IL and populate `inclusion_list_satisfied` properly and test.
@@ -2625,7 +2625,7 @@ mod tests {
             finalized_block_hash: B256::ZERO,
         };
         let custody_columns = B128::from(0b1010u128.to_le_bytes());
-        let expected_custody_columns = B128::from(0b1010u128);
+        let expected_custody_columns = BlobCellMask::from_bits(0b1010);
 
         let api_task = tokio::spawn(async move {
             api.fork_choice_updated_v4(state, None, Some(custody_columns)).await
@@ -2701,7 +2701,7 @@ mod tests {
             ..Default::default()
         };
         let custody_columns = B128::from(0b1010u128.to_le_bytes());
-        let expected_custody_columns = B128::from(0b1010u128);
+        let expected_custody_columns = BlobCellMask::from_bits(0b1010);
 
         let api_task = tokio::spawn(async move {
             api.fork_choice_updated_v4(state, Some(payload_attributes), Some(custody_columns)).await

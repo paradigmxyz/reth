@@ -9558,6 +9558,7 @@ name = "reth-network-api"
 version = "2.11.0"
 dependencies = [
  "alloy-consensus",
+ "alloy-eips",
  "alloy-primitives",
  "alloy-rpc-types-admin",
  "alloy-rpc-types-eth",
