@@ -1,12 +1,13 @@
 use alloy_eips::BlockId;
 use alloy_primitives::{map::HashSet, Bytes, B256};
-use alloy_rpc_types_eth::{state::StateOverride, BlockOverrides, RawCallMany};
+use alloy_rpc_types_eth::{state::StateOverride, BlockOverrides};
 use alloy_rpc_types_trace::{
     filter::TraceFilter,
     opcode::{BlockOpcodeGas, TransactionOpcodeGas},
     parity::*,
 };
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
+use reth_rpc_eth_api::BoundedCallMany;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
 /// Ethereum trace API
@@ -32,7 +33,7 @@ pub trait TraceApi<TxReq> {
     #[method(name = "callMany")]
     async fn trace_call_many(
         &self,
-        calls: RawCallMany<Vec<(TxReq, HashSet<TraceType>)>>,
+        calls: BoundedCallMany<Vec<(TxReq, HashSet<TraceType>)>>,
         block_id: Option<BlockId>,
         state_overrides: Option<StateOverride>,
         block_overrides: Option<Box<BlockOverrides>>,

@@ -4,9 +4,8 @@ use crate::{
     helpers::{
         Call, EthApiSpec, EthBlocks, EthCall, EthFees, EthState, EthTransactions, FullEthApi,
     },
-    parse_call_many,
     simulate::parse_simulate_payload,
-    RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
+    BoundedCallMany, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
 };
 use alloy_dyn_abi::TypedData;
 use alloy_eips::{eip2930::AccessListResult, eip7928::BlockAccessList, BlockId, BlockNumberOrTag};
@@ -16,7 +15,7 @@ use alloy_rpc_types_eth::{
     simulate::{RawSimulatePayload, SimulatedBlock},
     state::{EvmOverrides, StateOverride},
     BlockOverrides, Bundle, EIP1186AccountProofResponse, EthCallResponse, FeeHistory, Index,
-    RawCallMany, StateContext, SyncStatus, Work,
+    StateContext, SyncStatus, Work,
 };
 use alloy_serde::JsonStorageKey;
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
@@ -273,7 +272,7 @@ pub trait EthApi<
     #[method(name = "callMany")]
     async fn call_many(
         &self,
-        bundles: RawCallMany<Vec<Bundle<TxReq>>>,
+        bundles: BoundedCallMany<Vec<Bundle<TxReq>>>,
         state_context: Option<StateContext>,
         state_override: Option<StateOverride>,
     ) -> RpcResult<Vec<Vec<EthCallResponse>>>;
@@ -801,13 +800,12 @@ where
     /// Handler for: `eth_callMany`
     async fn call_many(
         &self,
-        bundles: RawCallMany<Vec<Bundle<RpcTxReq<T::NetworkTypes>>>>,
+        bundles: BoundedCallMany<Vec<Bundle<RpcTxReq<T::NetworkTypes>>>>,
         state_context: Option<StateContext>,
         state_override: Option<StateOverride>,
     ) -> RpcResult<Vec<Vec<EthCallResponse>>> {
-        let bundles = parse_call_many(bundles)?;
         trace!(target: "rpc::eth", ?bundles, ?state_context, ?state_override, "Serving eth_callMany");
-        Ok(EthCall::call_many(self, bundles, state_context, state_override).await?)
+        Ok(EthCall::call_many(self, bundles.0, state_context, state_override).await?)
     }
 
     /// Handler for: `eth_createAccessList`

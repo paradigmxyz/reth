@@ -24,7 +24,7 @@ mod simulate;
 pub mod types;
 
 pub use bundle::{EthBundleApiServer, EthCallBundleApiServer};
-pub use call_many::parse_call_many;
+pub use call_many::BoundedCallMany;
 pub use core::{EthApiServer, FullEthApiServer};
 pub use ext::L2EthApiExtServer;
 pub use filter::{EngineEthFilter, EthFilterApiServer, QueryLimits};
