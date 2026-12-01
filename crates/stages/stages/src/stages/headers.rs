@@ -265,6 +265,11 @@ where
                         error,
                     }))
                 }
+                Some(Err(error @ HeadersDownloaderError::IncompleteDownload { .. })) => {
+                    error!(target: "sync::stages::headers", %error, "Headers download stopped early");
+                    self.clear_etl_state();
+                    return Poll::Ready(Err(StageError::Recoverable(Box::new(error))))
+                }
                 None => {
                     self.clear_etl_state();
                     return Poll::Ready(Err(StageError::ChannelClosed))

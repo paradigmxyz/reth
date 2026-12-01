@@ -990,6 +990,17 @@ where
             let next_batch = this.split_next_batch();
             if next_batch.is_empty() {
                 this.clear();
+                let local_head = this.existing_local_block_number();
+                let next = this.next_chain_tip_block_number;
+                if next > local_head {
+                    // No request covers the missing range, so ending the stream would leave a gap.
+                    // Reset so that the next sync target update starts over.
+                    this.reset();
+                    return Poll::Ready(Some(Err(HeadersDownloaderError::IncompleteDownload {
+                        local_head,
+                        next,
+                    })))
+                }
                 return Poll::Ready(None)
             }
             this.metrics.total_flushed.increment(next_batch.len() as u64);
@@ -1931,6 +1942,33 @@ mod tests {
         let headers = downloader.next().await.unwrap().unwrap();
         assert_eq!(headers, chain[1..].iter().rev().cloned().collect::<Vec<_>>());
         assert!(downloader.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reports_download_stopped_above_local_head() {
+        let client = CappedHeadersClient::new(Vec::new(), 0);
+        let mut downloader = ReverseHeadersDownloaderBuilder::default()
+            .max_buffered_responses(1)
+            .build(client.clone(), Arc::new(TestConsensus::default()));
+        downloader.local_head = Some(SealedHeader::default());
+        downloader.sync_target = Some(SyncTargetBlock::from_number(11));
+        downloader.next_request_block_number = 10;
+        downloader.next_chain_tip_block_number = 10;
+
+        // A full buffer blocks the request for the next expected range, and nothing is in flight.
+        downloader.buffered_responses.push(OrderedHeadersResponse {
+            headers: vec![Header { number: 5, ..Default::default() }],
+            request: HeadersRequest::falling(5u64.into(), 1),
+            peer_id: PeerId::default(),
+            deferred_missing_headers: 0,
+        });
+
+        assert_matches!(
+            downloader.next().await,
+            Some(Err(HeadersDownloaderError::IncompleteDownload { local_head: 0, next: 10 }))
+        );
+        assert!(client.numeric_requests().is_empty());
+        assert!(downloader.sync_target.is_none());
     }
 
     #[test]
