@@ -1,7 +1,6 @@
 pub use alloy_eips::eip1559::BaseFeeParams;
 
 use crate::{
-    chain_config,
     constants::{MAINNET_DEPOSIT_CONTRACT, MAINNET_PRUNE_DELETE_LIMIT},
     holesky, hoodi, mainnet,
     mainnet::MAINNET_PARIS_BLOCK,
@@ -889,27 +888,27 @@ impl From<Genesis> for ChainSpec {
                 let known = Self::from_chain_id(genesis.config.chain_id).filter(|spec| {
                     spec.ethereum_fork_activation(EthereumHardfork::Paris).ttd() == Some(ttd)
                 });
-                // Match the preset through Paris. Later forks can be rescheduled independently.
+                // A private chain can share the genesis header but change pre-Merge consensus.
                 let transition = known
                     .as_ref()
                     .filter(|spec| spec.genesis_hash() == genesis_header.hash())
+                    .filter(|spec| spec.hardforks.fork_block(EthereumHardfork::Paris) == fork_block)
                     .filter(|spec| {
-                        let preset = chain_config(spec.as_ref());
+                        let preset = &spec.genesis.config;
                         let input = &genesis.config;
+                        // The fork list stores EIP-155 as Spurious Dragon. EIP-158 can differ.
+                        input.ethash == preset.ethash &&
+                            input.clique == preset.clique &&
+                            input.parlia == preset.parlia &&
+                            (input.dao_fork_block.is_none() || input.dao_fork_support) &&
+                            input.eip158_block ==
+                                spec.hardforks.fork_block(EthereumHardfork::SpuriousDragon)
+                    })
+                    .filter(|spec| {
                         spec.hardforks
                             .forks_iter()
                             .filter(|(_, fork)| fork.is_block())
-                            .eq(hardforks.forks_iter().filter(|(_, fork)| fork.is_block())) &&
-                            input.merge_netsplit_block == preset.merge_netsplit_block &&
-                            input.eip158_block == preset.eip158_block &&
-                            input.dao_fork_support == preset.dao_fork_support &&
-                            input.terminal_total_difficulty_passed ==
-                                preset.terminal_total_difficulty_passed &&
-                            input.ethash == preset.ethash &&
-                            input.clique == preset.clique &&
-                            input.parlia == preset.parlia &&
-                            input.deposit_contract_address == preset.deposit_contract_address &&
-                            input.extra_fields == preset.extra_fields
+                            .eq(hardforks.forks_iter().filter(|(_, fork)| fork.is_block()))
                     })
                     .and_then(|spec| spec.paris_block_and_final_difficulty)
                     .or_else(|| fork_block.map(|block| (block, ttd)));
@@ -1300,6 +1299,7 @@ pub fn test_fork_ids(spec: &ChainSpec, cases: &[(Head, ForkId)]) {
 mod tests {
 
     use super::*;
+    use crate::chain_config;
     use alloy_chains::Chain;
     use alloy_eips::{eip4844::BLOB_TX_MIN_BLOB_GASPRICE, eip7840::BlobParams};
     use alloy_genesis::{ChainConfig, GenesisAccount};
@@ -3067,11 +3067,20 @@ Post-merge hard forks (timestamp based):
             Some((fork_block, ttd))
         );
 
-        let mut private_genesis = genesis.clone();
-        private_genesis.config.arrow_glacier_block = Some(1);
-        let private_spec = ChainSpec::from(private_genesis);
-        assert_eq!(private_spec.genesis_hash(), SEPOLIA.genesis_hash());
-        assert_eq!(private_spec.paris_block_and_final_difficulty, Some((fork_block, ttd)));
+        for (field, value) in [
+            ("arrowGlacierBlock", serde_json::json!(1)),
+            ("eip158Block", serde_json::json!(1)),
+            ("daoForkSupport", serde_json::json!(false)),
+            ("clique", serde_json::json!({ "period": 15 })),
+        ] {
+            let mut private_genesis = genesis.clone();
+            let mut config = serde_json::to_value(&genesis.config).unwrap();
+            config[field] = value;
+            private_genesis.config = serde_json::from_value(config).unwrap();
+            let spec = ChainSpec::from(private_genesis);
+            assert_eq!(spec.genesis_hash(), SEPOLIA.genesis_hash(), "{field}");
+            assert_eq!(spec.paris_block_and_final_difficulty, Some((fork_block, ttd)), "{field}");
+        }
 
         genesis.config.merge_netsplit_block = Some(42);
         assert_eq!(ChainSpec::from(genesis).paris_block_and_final_difficulty, Some((42, ttd)));
@@ -3105,5 +3114,30 @@ Post-merge hard forks (timestamp based):
             spec.ethereum_fork_activation(EthereumHardfork::Bpo2),
             ForkCondition::Timestamp(bpo2)
         );
+    }
+
+    #[test]
+    fn config_metadata_keeps_paris_history() {
+        for (field, value) in [
+            ("networkName", serde_json::json!("local Sepolia")),
+            ("terminalTotalDifficultyPassed", serde_json::json!(false)),
+            ("depositContractAddress", serde_json::Value::Null),
+        ] {
+            let mut genesis = SEPOLIA.genesis().clone();
+            let mut config = serde_json::to_value(chain_config(&*SEPOLIA)).unwrap();
+            config[field] = value;
+            genesis.config = serde_json::from_value(config).unwrap();
+            let spec = ChainSpec::from(genesis);
+
+            assert_eq!(
+                spec.paris_block_and_final_difficulty, SEPOLIA.paris_block_and_final_difficulty,
+                "{field}"
+            );
+            assert_eq!(
+                spec.hardforks.fork(EthereumHardfork::Paris),
+                SEPOLIA.hardforks.fork(EthereumHardfork::Paris),
+                "{field}"
+            );
+        }
     }
 }
