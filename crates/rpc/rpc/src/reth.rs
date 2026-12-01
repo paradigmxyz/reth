@@ -345,6 +345,7 @@ async fn finalized_chain_notifications<N>(
 {
     let mut buffered: Vec<CanonStateNotification<N>> = Vec::new();
     let mut finalized = None;
+    let mut last_delivered = None;
 
     loop {
         tokio::select! {
@@ -423,6 +424,36 @@ async fn finalized_chain_notifications<N>(
         }
 
         committed.sort_by_key(|n| *n.committed().range().start());
+        committed.retain_mut(|notification| {
+            let chain = notification.committed();
+            let tip = chain.tip().number();
+            if let Some(delivered) = last_delivered {
+                if tip <= delivered {
+                    return false
+                }
+                if chain.first().number() <= delivered {
+                    // `tip > delivered` guarantees the next block number cannot overflow.
+                    let first = delivered + 1;
+                    let (blocks, outcome, mut trie_data) = (*chain).clone().into_inner();
+                    let (_, outcome) = outcome.split_at(first);
+                    let mut new = Chain::new(
+                        blocks.into_blocks().skip_while(|block| block.number() < first),
+                        outcome,
+                        trie_data.split_off(&first),
+                    );
+                    for (number, bal) in chain.bals().range(first..) {
+                        new.insert_bal(*number, Arc::clone(bal));
+                    }
+                    *notification = CanonStateNotification::Commit { new: Arc::new(new) };
+                }
+            }
+            // Finalized blocks remain delivered even across queued rewinds and readoptions.
+            last_delivered = Some(tip);
+            true
+        });
+        if committed.is_empty() {
+            continue
+        }
 
         let msg = match SubscriptionMessage::new(
             sink.method_name(),
@@ -725,5 +756,108 @@ mod tests {
             assert_eq!(committed[0].committed().range(), if stale_commit { 5..=5 } else { 1..=5 });
             assert_eq!(committed[0].tip().hash(), retained.hash());
         }
+    }
+
+    #[tokio::test]
+    async fn finalized_subscription_deduplicates_readopted_and_overlapping_segments() {
+        let mut writer = CanonicalInMemoryStateWriter::<EthPrimitives>::new(
+            ChainInfoHeaders {
+                canonical_head: SealedHeader::default(),
+                safe: None,
+                finalized: None,
+            },
+            InMemoryState::new().1,
+        );
+        let provider = MockEthProvider::default();
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+        let mut module = jsonrpsee::RpcModule::new((
+            writer.canonical_in_memory_state().clone(),
+            observed_tx,
+            provider.clone(),
+        ));
+        module
+            .register_subscription("sub", "notif", "unsub", |_, pending, context| async move {
+                let sink = pending.accept().await.unwrap();
+                let canon_ack = context.1.clone();
+                let finalized_ack = context.1.clone();
+                let canon = BroadcastStream::new(context.0.subscribe_canon_state())
+                    .map(Result::unwrap)
+                    .inspect(move |_| {
+                        canon_ack.send(0).unwrap();
+                    });
+                let finalized = ForkChoiceStream::new(context.0.subscribe_finalized_block())
+                    .inspect(move |_| {
+                        finalized_ack.send(1).unwrap();
+                    });
+                finalized_chain_notifications(sink, canon, finalized, context.2.clone()).await;
+            })
+            .unwrap();
+        let (_, mut responses) =
+            module.raw_json_request(r#"{"jsonrpc":"2.0","id":1,"method":"sub"}"#, 8).await.unwrap();
+        let mut rng = generators::rng();
+        let mut parent = Default::default();
+        let blocks = (1..=3)
+            .map(|number| {
+                let block = generators::random_block(
+                    &mut rng,
+                    number,
+                    BlockParams { parent: Some(parent), tx_count: Some(0), ..Default::default() },
+                )
+                .try_recover()
+                .unwrap();
+                parent = block.hash();
+                provider.add_block(block.hash(), block.sealed_block().clone().into_block());
+                block
+            })
+            .collect::<Vec<_>>();
+        let first = Arc::new(Chain::new(
+            blocks[..2].to_vec(),
+            ExecutionOutcome::new(Default::default(), vec![vec![]; 2], 1, vec![]),
+            BTreeMap::new(),
+        ));
+        writer.set_finalized(blocks[2].clone_sealed_header());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+            Some(1)
+        );
+        writer.notify_canon_state(CanonStateNotification::Commit { new: first.clone() });
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), responses.recv()).await.unwrap().unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let committed: Vec<CanonStateNotification> =
+            serde_json::from_value(response["params"]["result"].clone()).unwrap();
+        assert_eq!(committed[0].committed().range(), 1..=2);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+            Some(0)
+        );
+        writer.notify_canon_state(CanonStateNotification::Reorg {
+            old: first.clone(),
+            new: Default::default(),
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+            Some(0)
+        );
+        writer.notify_canon_state(CanonStateNotification::Commit { new: first });
+        writer.notify_canon_state(CanonStateNotification::Commit {
+            new: Arc::new(Chain::new(
+                blocks[1..].to_vec(),
+                ExecutionOutcome::new(Default::default(), vec![vec![]; 2], 2, vec![]),
+                BTreeMap::new(),
+            )),
+        });
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), responses.recv()).await.unwrap().unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let committed: Vec<CanonStateNotification> =
+            serde_json::from_value(response["params"]["result"].clone()).unwrap();
+        assert_eq!(committed.len(), 1);
+        let chain = committed[0].committed();
+        assert_eq!(chain.range(), 3..=3);
+        assert_eq!(chain.tip().hash(), blocks[2].hash());
+        assert_eq!(chain.inner().1.first_block(), 3);
+        assert_eq!(chain.inner().1.receipts().len(), 1);
+        assert!(tokio::time::timeout(Duration::from_millis(100), responses.recv()).await.is_err());
     }
 }

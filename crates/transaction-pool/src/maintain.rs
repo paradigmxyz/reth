@@ -10,7 +10,7 @@ use crate::{
 use alloy_consensus::{transaction::TxHashRef, BlockHeader, Typed2718};
 use alloy_eips::{BlockNumberOrTag, Decodable2718};
 use alloy_primitives::{
-    map::{AddressSet, B256Set, HashSet},
+    map::{AddressSet, B256Map, B256Set, HashSet},
     Address, BlockHash, BlockNumber, Bytes,
 };
 use alloy_rlp::Encodable;
@@ -23,7 +23,7 @@ use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_execution_types::ChangedAccount;
 use reth_fs_util::FsPathError;
 use reth_primitives_traits::{
-    transaction::signed::SignedTransaction, NodePrimitives, SealedHeader,
+    transaction::signed::SignedTransaction, BlockBody, NodePrimitives, SealedHeader,
 };
 use reth_storage_api::{
     errors::provider::ProviderError, BlockReaderIdExt, StateProviderFactory, TransactionVariant,
@@ -187,9 +187,9 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
 
     // Keep reverted transactions across transient validation and retained-tip lookup failures.
     // Retry the latest failed event; a newer canonical event supersedes its head update.
-    let mut reverted_transactions = Vec::new();
-    // Own sidecars until reinsertion, a later canonical commit, or explicit orphan cleanup.
-    let mut reverted_blobs = B256Set::default();
+    let mut reverted_transactions = Vec::<P::Transaction>::new();
+    // Rejected transactions can still be readopted until their removed height is finalized.
+    let mut reverted_blobs = B256Map::<BlockNumber>::default();
     let mut pending_event = None;
     let mut retry = time::interval(Duration::from_secs(1));
     retry.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -263,13 +263,28 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
             }
         });
         let finalized = match finalized {
-            Ok(finalized) => last_finalized_block.update(finalized),
+            Ok(finalized) => finalized,
             Err(err) => {
                 debug!(target: "txpool", %err, "failed to check finalized blob ownership");
                 None
             }
         };
-        if let Some(finalized) = finalized {
+        if let Some(finalized) = finalized &&
+            !reverted_blobs.is_empty()
+        {
+            let retrying = reverted_transactions.iter().map(|tx| *tx.hash()).collect::<B256Set>();
+            let mut blobs = Vec::new();
+            reverted_blobs.retain(|hash, number| {
+                if *number <= finalized && !retrying.contains(hash) {
+                    blobs.push(*hash);
+                    false
+                } else {
+                    true
+                }
+            });
+            metrics.inc_deleted_tracked_blobs(pool.delete_unpooled_blobs(blobs));
+        }
+        if let Some(finalized) = last_finalized_block.update(finalized) {
             if let BlobStoreUpdates::Finalized(blobs) =
                 blob_store_tracker.on_finalized_block(finalized)
             {
@@ -373,12 +388,14 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 let (new_blocks, new_state) = new.inner();
                 if !retrying_event {
                     blob_store_tracker.remove_blocks(old_blocks.iter().map(|(number, _)| *number));
-                    reverted_blobs.extend(
-                        old_blocks
-                            .transactions()
-                            .filter(|tx| tx.is_eip4844())
-                            .map(|tx| *tx.tx_hash()),
-                    );
+                    for (number, block) in old_blocks.iter() {
+                        for tx in block.body().transactions().iter().filter(|tx| tx.is_eip4844()) {
+                            reverted_blobs
+                                .entry(*tx.tx_hash())
+                                .and_modify(|height| *height = (*height).max(*number))
+                                .or_insert(*number);
+                        }
+                    }
                     // Retain removed transactions before any fallible retained-tip lookup.
                     reverted_transactions.extend(old_blocks.transactions_with_sender().filter_map(
                         |(signer, tx)| {
@@ -587,30 +604,7 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 pending_event = Some(event.clone());
             }
         }
-        let retrying = reverted_transactions.iter().map(|tx| *tx.hash()).collect::<B256Set>();
-        let mut unowned_blobs = Vec::new();
-        reverted_blobs.retain(|hash| {
-            if retrying.contains(hash) {
-                return true
-            }
-            if pool.contains(hash) || mined.contains(hash) {
-                return false
-            }
-            // Validation reads the latest provider state, which may already contain a queued
-            // replacement commit. Preserve its sidecar until that commit takes ownership.
-            match client.transaction_by_hash(*hash) {
-                Ok(Some(_)) => true,
-                Ok(None) => {
-                    unowned_blobs.push(*hash);
-                    false
-                }
-                Err(err) => {
-                    debug!(target: "txpool", %err, ?hash, "failed to check reverted blob ownership");
-                    true
-                }
-            }
-        });
-        pool.delete_unpooled_blobs(unowned_blobs);
+        reverted_blobs.retain(|hash, _| !pool.contains(hash) && !mined.contains(hash));
     }
 }
 
@@ -871,7 +865,7 @@ pub async fn backup_local_transactions_task<P>(
 mod tests {
     use super::*;
     use crate::{
-        blobstore::{BlobStore, InMemoryBlobStore},
+        blobstore::{BlobStore, DiskFileBlobStore, DiskFileBlobStoreConfig, InMemoryBlobStore},
         error::{InvalidPoolTransactionError, PoolErrorKind},
         noop::MockTransactionValidator,
         test_utils::{testing_pool, MockTransaction, TransactionBuilder},
@@ -1277,8 +1271,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queued_rewind_preserves_blob_until_reinsertion_or_rejected_cleanup() {
-        for (rejected, remined) in [(false, false), (true, false), (true, true)] {
+    async fn queued_rewind_preserves_blob_until_readoption_or_finality() {
+        for (rejected, remined, readopted) in
+            [(false, false, false), (true, false, false), (true, true, false), (true, true, true)]
+        {
             for marker_first in [false, true] {
                 let provider = MockEthProvider::default().with_genesis_block();
                 let tx = TransactionBuilder::default()
@@ -1340,7 +1336,12 @@ mod tests {
                 } else {
                     MockTransactionValidator::default()
                 };
-                let store = InMemoryBlobStore::default();
+                let dir = tempfile::tempdir().unwrap();
+                let store = DiskFileBlobStore::open(
+                    dir.path(),
+                    DiskFileBlobStoreConfig::default().with_max_cached_entries(0),
+                )
+                .unwrap();
                 store
                     .insert(hash, BlobTransactionSidecarVariant::Eip4844(Default::default()).into())
                     .unwrap();
@@ -1348,27 +1349,48 @@ mod tests {
                     Pool::new(validator, CoinbaseTipOrdering::default(), store, Default::default());
                 let removed_hash = removed.hash();
                 let old = Arc::new(Chain::<EthPrimitives>::new(
-                    [removed],
+                    [removed.clone()],
                     Default::default(),
                     Default::default(),
                 ));
-                let events = [
+                let mut events = vec![
                     CanonStateNotification::Commit { new: old.clone() },
                     CanonStateNotification::Reorg { old, new: Default::default() },
                     CanonStateNotification::Commit {
                         new: Arc::new(Chain::new(
-                            [replacement.clone()],
+                            [if readopted { removed.clone() } else { replacement.clone() }],
                             Default::default(),
                             Default::default(),
                         )),
                     },
                 ];
+                if readopted {
+                    let next = RecoveredBlock::<Block>::new_unhashed(
+                        Block {
+                            header: Header {
+                                number: 3,
+                                parent_hash: removed.hash(),
+                                gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
+                                ..Default::default()
+                            },
+                            body: Default::default(),
+                        },
+                        vec![],
+                    );
+                    events.push(CanonStateNotification::Commit {
+                        new: Arc::new(Chain::new([next], Default::default(), Default::default())),
+                    });
+                }
                 let observed_provider = provider.clone();
                 let observed_pool = pool.clone();
                 let events = futures::stream::iter(events.into_iter().enumerate()).map(
                     move |(index, event)| {
                         if index == 0 {
-                            observed_provider.set_finalized_block(Some(replacement.num_hash()));
+                            observed_provider.set_finalized_block(Some(if readopted {
+                                retained.num_hash()
+                            } else {
+                                replacement.num_hash()
+                            }));
                         }
                         if index == 1 {
                             assert!(observed_pool.get(&hash).is_none());
@@ -1376,6 +1398,26 @@ mod tests {
                                 observed_pool.get_blob(hash).unwrap().is_some(),
                                 "queued rewind still owns the sidecar"
                             );
+                        }
+                        if index == 2 && readopted {
+                            // Even cleanup before readoption must preserve the unfinalized blob.
+                            observed_pool.cleanup_blobs();
+                            observed_provider.add_block(
+                                removed.hash(),
+                                removed.sealed_block().clone().into_block(),
+                            );
+                        }
+                        if index == 3 {
+                            assert_eq!(
+                                observed_pool.block_info().last_seen_block_hash,
+                                removed_hash
+                            );
+                            assert!(observed_pool.get(&hash).is_none());
+                            assert!(observed_pool.get_blob(hash).unwrap().is_some());
+                            observed_provider.set_finalized_block(Some(removed.num_hash()));
+                            let tip = event.tip();
+                            observed_provider
+                                .add_block(tip.hash(), tip.sealed_block().clone().into_block());
                         }
                         if index == 2 && remined {
                             assert!(
@@ -1386,10 +1428,12 @@ mod tests {
                         if (index == 0 && !marker_first) || index == 1 {
                             observed_provider.blocks.lock().remove(&removed_hash);
                             observed_provider.headers.lock().remove(&removed_hash);
-                            observed_provider.add_block(
-                                replacement.hash(),
-                                replacement.sealed_block().clone().into_block(),
-                            );
+                            if !readopted {
+                                observed_provider.add_block(
+                                    replacement.hash(),
+                                    replacement.sealed_block().clone().into_block(),
+                                );
+                            }
                         }
                         event
                     },
@@ -1411,7 +1455,7 @@ mod tests {
                 assert_eq!(
                     pool.get_blob(hash).unwrap().is_some(),
                     !rejected,
-                    "rejected reinsertion must release its sidecar cleanup ownership"
+                    "finalized rejected transactions must release their sidecars"
                 );
             }
         }
