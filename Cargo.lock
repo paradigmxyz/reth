@@ -9275,6 +9275,7 @@ dependencies = [
  "reth-chain-state",
  "reth-chainspec",
  "reth-config",
+ "reth-concurrency",
  "reth-db-common",
  "reth-ethereum-primitives",
  "reth-evm",
