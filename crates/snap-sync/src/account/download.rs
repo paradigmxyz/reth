@@ -364,7 +364,7 @@ mod tests {
         assert_eq!(download.coverage(), Some(AccountCoverage::START));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn nothing_is_requested_without_an_active_attempt() {
         let (client, mut download) = download([], hashed_factory());
 
@@ -373,7 +373,7 @@ mod tests {
         assert_eq!(download.coverage(), None);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn nothing_is_requested_without_recorded_coverage() {
         let factory = hashed_factory_with_roots(&[state_root(&accounts())]);
         let provider = factory.database_provider_rw().unwrap();

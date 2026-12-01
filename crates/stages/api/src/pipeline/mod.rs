@@ -814,7 +814,7 @@ mod tests {
     }
 
     /// Runs only the requested prefix of the pipeline.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn run_until_stops_after_the_named_stage() {
         let provider_factory = create_test_provider_factory();
 
@@ -842,7 +842,7 @@ mod tests {
     }
 
     /// A prefix run naming a stage the pipeline does not have is an error, not a full run.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn run_until_rejects_an_unknown_stage() {
         let provider_factory = create_test_provider_factory();
 
@@ -1307,7 +1307,7 @@ mod tests {
     }
 
     /// Checks that the pipeline re-runs stages on non-fatal errors and stops on fatal ones.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pipeline_error_handling() {
         // Non-fatal
         let provider_factory = create_test_provider_factory();
@@ -1452,7 +1452,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn forward_sync_resumes_unwind_first() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(reth_provider::StorageSettings::v2());

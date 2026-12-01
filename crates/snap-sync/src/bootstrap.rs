@@ -1111,7 +1111,7 @@ mod tests {
         assert_eq!(*client.origins(), [key(2)]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn no_eligible_pivot_waits_without_starting_an_attempt() {
         let factory = hashed_factory();
         insert_chain(&factory, 0, state_root(&accounts()));
@@ -1124,7 +1124,7 @@ mod tests {
         assert!(factory.database_provider_ro().unwrap().snap_attempt().unwrap().is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_head_before_block_access_lists_falls_back_without_waiting() {
         let factory = hashed_factory();
         let genesis = header(0, B256::ZERO, None);
