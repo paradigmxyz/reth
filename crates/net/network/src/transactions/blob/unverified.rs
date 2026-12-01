@@ -154,14 +154,6 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
     }
 }
 
-#[cfg(test)]
-impl<T> UnverifiedBlobTx<T> {
-    // Returns a transaction without body or cells that counts `bytes`, to fill the buffer.
-    pub(super) fn filler(bytes: usize) -> Self {
-        Self { bytes, ..Default::default() }
-    }
-}
-
 // The cells of one `Cells` reply, for every blob at the columns in `mask`.
 #[derive(Debug)]
 struct CellReply {

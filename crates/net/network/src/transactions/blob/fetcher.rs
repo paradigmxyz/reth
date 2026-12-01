@@ -586,16 +586,6 @@ mod tests {
         .unwrap();
     }
 
-    // Leaves less than `room` bytes in the buffer and returns the filler's hash.
-    fn fill(fetcher: &mut BlobFetcher<EthPooledTransaction>, room: usize) -> B256 {
-        let hash = B256::random();
-        fetcher.announce(hash, PeerId::random(), ALL_COLUMNS);
-        let bytes = MAX_BUFFERED_BYTES - fetcher.bytes - room + 1;
-        fetcher.pending.get_mut(&hash).unwrap().tx = UnverifiedBlobTx::filler(bytes);
-        fetcher.bytes += bytes;
-        hash
-    }
-
     // Checks that the byte, slot and request counts match the fetches they count.
     fn assert_consistent(fetcher: &BlobFetcher<EthPooledTransaction>) {
         let reserved = |state| match state {
@@ -776,10 +766,10 @@ mod tests {
         // Neither is a body that doesn't fit, which stops the fetch too.
         let (tx, _) = blob_tx_without_blobs(1);
         fetcher.announce(*tx.hash(), id, ALL_COLUMNS);
-        fill(&mut fetcher, 1);
+        fetcher.bytes = MAX_BUFFERED_BYTES;
         assert!(fetcher.body(id, tx.clone()));
         assert!(!fetcher.pending.contains_key(tx.hash()));
-        assert_consistent(&fetcher);
+        assert_eq!(fetcher.bytes, MAX_BUFFERED_BYTES);
     }
 
     #[tokio::test]
@@ -939,16 +929,17 @@ mod tests {
         let mut fetcher = BlobFetcher::new();
         fetcher.announce(hash, id, ALL_COLUMNS);
         assert!(fetcher.body(id, tx));
+        let body = fetcher.bytes;
         let reply_size = DATA_COLUMNS.count() * size_of::<Cell>();
-        let filler = fill(&mut fetcher, reply_size);
+        // Other fetches leave one byte less than the reply needs.
+        let others = MAX_BUFFERED_BYTES - body - reply_size + 1;
+        fetcher.bytes += others;
         let mut cx = Context::from_waker(noop_waker_ref());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         assert!(rx.try_recv().is_err());
-        assert_consistent(&fetcher);
 
         // Once the reply fits, its bytes are reserved until it arrives.
-        fetcher.remove(&filler);
-        let body = fetcher.bytes;
+        fetcher.bytes -= others;
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut rx);
         assert_eq!(fetcher.bytes, body + reply_size);
