@@ -1,7 +1,6 @@
 pub use alloy_eips::eip1559::BaseFeeParams;
 
 use crate::{
-    chain_config,
     constants::{MAINNET_DEPOSIT_CONTRACT, MAINNET_PRUNE_DELETE_LIMIT},
     holesky, hoodi, mainnet,
     mainnet::MAINNET_PARIS_BLOCK,
@@ -138,7 +137,7 @@ pub static MAINNET: LazyLock<Arc<ChainSpec>> = LazyLock::new(|| {
             (mainnet::MAINNET_BPO2_TIMESTAMP, BlobParams::bpo2()),
         ]),
     };
-    spec.genesis.config = chain_config(&spec);
+    spec.genesis.config.dao_fork_support = true;
     spec.into()
 });
 
@@ -173,7 +172,7 @@ pub static SEPOLIA: LazyLock<Arc<ChainSpec>> = LazyLock::new(|| {
             (sepolia::SEPOLIA_BPO2_TIMESTAMP, BlobParams::bpo2()),
         ]),
     };
-    spec.genesis.config = chain_config(&spec);
+    spec.genesis.config.dao_fork_support = true;
     spec.into()
 });
 
@@ -204,7 +203,6 @@ pub static HOLESKY: LazyLock<Arc<ChainSpec>> = LazyLock::new(|| {
         ]),
     };
     spec.genesis.config.dao_fork_support = true;
-    spec.genesis.config = chain_config(&spec);
     spec.into()
 });
 
@@ -237,7 +235,6 @@ pub static HOODI: LazyLock<Arc<ChainSpec>> = LazyLock::new(|| {
         ]),
     };
     spec.genesis.config.dao_fork_support = true;
-    spec.genesis.config = chain_config(&spec);
     spec.into()
 });
 
@@ -259,7 +256,8 @@ pub static DEV: LazyLock<Arc<ChainSpec>> = LazyLock::new(|| {
         deposit_contract: None, // TODO: do we even have?
         ..Default::default()
     };
-    spec.genesis.config = chain_config(&spec);
+    // Dev activates every blob fork at genesis, so each needs its own named parameters.
+    spec.genesis.config.blob_schedule = blob_params_to_schedule(&spec.blob_params, &spec.hardforks);
     spec.into()
 });
 
@@ -1289,6 +1287,7 @@ pub fn test_fork_ids(spec: &ChainSpec, cases: &[(Head, ForkId)]) {
 mod tests {
 
     use super::*;
+    use crate::chain_config;
     use alloy_chains::Chain;
     use alloy_eips::{eip4844::BLOB_TX_MIN_BLOB_GASPRICE, eip7840::BlobParams};
     use alloy_genesis::{ChainConfig, GenesisAccount};
@@ -3046,15 +3045,16 @@ Post-merge hard forks (timestamp based):
     #[test]
     fn custom_genesis_keeps_its_paris_transition() {
         let mut genesis = SEPOLIA.genesis().clone();
+        genesis.config = chain_config(&*SEPOLIA);
         let fork_block = genesis.config.merge_netsplit_block.unwrap();
         let ttd = genesis.config.terminal_total_difficulty.unwrap();
-        genesis.extra_data = Default::default();
+        let mut private_genesis = genesis.clone();
+        private_genesis.extra_data = Default::default();
         assert_eq!(
-            ChainSpec::from(genesis).paris_block_and_final_difficulty,
+            ChainSpec::from(private_genesis).paris_block_and_final_difficulty,
             Some((fork_block, ttd))
         );
 
-        let mut genesis = SEPOLIA.genesis().clone();
         genesis.config.merge_netsplit_block = Some(42);
         assert_eq!(ChainSpec::from(genesis).paris_block_and_final_difficulty, Some((42, ttd)));
     }

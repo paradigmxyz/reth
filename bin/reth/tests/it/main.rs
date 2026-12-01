@@ -334,6 +334,15 @@ fn dump_genesis_keeps_custom_chain_fields() {
     assert_eq!(serde_json::from_str::<serde_json::Value>(&stdout).unwrap(), genesis);
 }
 
+#[test]
+fn dump_genesis_dev_preserves_per_fork_blob_params() {
+    let stdout = reth_ok(&["dump-genesis", "--chain", "dev"]);
+    let restored = chain_value_parser(&stdout).unwrap();
+    let builtin = chain_value_parser("dev").unwrap();
+
+    assert_eq!(restored.blob_params, builtin.blob_params);
+}
+
 // ── Dev node: send transaction round-trip ────────────────────────────────────
 //
 // Exercises the full pipeline: RPC submission → mempool → sealing → execution →

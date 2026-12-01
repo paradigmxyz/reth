@@ -91,7 +91,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ChainSpec, HOODI, MAINNET, SEPOLIA};
+    use crate::{ChainSpec, ChainSpecBuilder, HOODI, MAINNET, SEPOLIA};
     use alloy_eips::eip7840::BlobParams;
 
     #[test]
@@ -169,5 +169,14 @@ mod tests {
         let spec = ChainSpec::from(genesis);
 
         assert_eq!(chain_config(&spec).blob_schedule, expected);
+    }
+
+    #[test]
+    fn removed_fork_is_absent_from_reported_config() {
+        let spec = ChainSpecBuilder::mainnet().without_fork(EthereumHardfork::Bpo2).build();
+        let config = chain_config(&spec);
+
+        assert_eq!(config.bpo2_time, None);
+        assert!(!config.blob_schedule.contains_key("bpo2"));
     }
 }
