@@ -3388,7 +3388,7 @@ mod tests {
         (SealedHeader::new(header, hash), receipts)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_from_provider() {
         let provider = MockEthProvider::default();
         let (header, receipts) = add_block_with_logs(&provider);
@@ -3505,7 +3505,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_caches_receipts() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3534,7 +3534,7 @@ mod tests {
         assert!(logs.is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_cached_block() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3561,7 +3561,7 @@ mod tests {
         assert_eq!(cached, uncached);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_waits_for_blocking_io_permit() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3572,20 +3572,23 @@ mod tests {
         let permits =
             guard.clone().acquire_many_owned(guard.available_permits() as u32).await.unwrap();
 
-        let eth_filter = EthFilter::new(eth_api, EthFilterConfig::default(), Runtime::test());
+        let eth_filter =
+            EthFilter::new(eth_api.clone(), EthFilterConfig::default(), Runtime::test());
         let logs = eth_filter
             .logs_for_filter(Filter::new().at_block_hash(header.hash()), QueryLimits::default());
         tokio::pin!(logs);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut logs).await.is_err(),
-            "provider reads must wait for a blocking IO permit"
-        );
+        assert!(futures::poll!(&mut logs).is_pending());
+        // Cache requests are FIFO. Once this reply arrives, the log lookup can reach the permit.
+        eth_api.cache().maybe_cached_block_and_receipts(header.hash()).await.unwrap();
+        assert!(futures::poll!(&mut logs).is_pending());
 
+        let total = permits.num_permits();
         drop(permits);
+        assert_eq!(guard.available_permits(), total - 1);
         assert_eq!(logs.await.unwrap().len(), 5);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_errors() {
         let provider = MockEthProvider::default();
         let header = alloy_consensus::Header { number: 3, ..Default::default() };
@@ -3619,7 +3622,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_bloom_miss_skips_receipts() {
         let provider = MockEthProvider::default();
         let header = alloy_consensus::Header { number: 3, ..Default::default() };
@@ -3656,7 +3659,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_cached_receipts() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3677,7 +3680,7 @@ mod tests {
         assert_eq!(logs, expected);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_expired_history() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3711,7 +3714,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_reorged_out() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3797,7 +3800,7 @@ mod tests {
         assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![3, 4, 5]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_block_hash_filter_changes_delivers_once() {
         let provider = MockEthProvider::default();
         add_blocks_with_log(&provider, 0..=3);
@@ -3909,24 +3912,24 @@ mod tests {
         let provider = MockEthProvider::default();
         add_blocks_with_log(&provider, 0..=0);
         let eth_api = build_test_eth_api(provider.clone());
-        let eth_filter =
-            EthFilter::new(eth_api.clone(), EthFilterConfig::default(), Runtime::test());
+        let guard = eth_api.blocking_io_task_guard().clone();
+        // The first scan can send its result before its worker releases the permit.
+        let capacity = guard.available_permits();
+        let eth_filter = EthFilter::new(eth_api, EthFilterConfig::default(), Runtime::test());
         let id = eth_filter.new_filter(Filter::default()).await.unwrap();
         assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![0]);
 
         // a poll whose request is dropped before its scan completes does not consume the new
         // block.
         add_blocks_with_log(&provider, 1..=1);
-        let guard = eth_api.blocking_io_task_guard().clone();
-        let permits =
-            guard.clone().acquire_many_owned(guard.available_permits() as u32).await.unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), eth_filter.filter_changes(id.clone()))
-                .await
-                .is_err(),
-            "the scan must wait for a blocking IO permit"
-        );
-        drop(permits);
+        {
+            let permits = guard.clone().acquire_many_owned(capacity as u32).await.unwrap();
+            let changes = eth_filter.filter_changes(id.clone());
+            tokio::pin!(changes);
+            assert!(futures::poll!(&mut changes).is_pending());
+            drop(permits);
+            assert_eq!(guard.available_permits(), capacity - 1);
+        }
 
         assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![1]);
     }

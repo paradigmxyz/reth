@@ -8276,6 +8276,7 @@ dependencies = [
  "shuttle",
  "shuttle-parking_lot",
  "shuttle-sync",
+ "tokio",
 ]
 
 [[package]]
@@ -10230,6 +10231,7 @@ dependencies = [
  "rand 0.9.5",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-consensus",
  "reth-consensus-common",
  "reth-db-api",

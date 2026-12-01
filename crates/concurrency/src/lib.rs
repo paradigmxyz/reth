@@ -18,6 +18,7 @@ use {either as _, shuttle as _, shuttle_parking_lot as _, shuttle_sync as _};
 
 pub mod sync;
 
-/// Marks a test that runs in the selected runtime. Requires the `std` feature.
+/// Marks a test that runs in the selected runtime. Async tests require the `async-test`
+/// feature.
 #[cfg(feature = "std")]
 pub use reth_concurrency_macros::test;
