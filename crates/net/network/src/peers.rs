@@ -589,14 +589,21 @@ impl PeersManager {
     /// Peers are rewarded with reputation increases for the time they are connected since the last
     /// tick. This is to prevent peers from being disconnected eventually due to slashed
     /// reputation because of some bad messages (most likely transaction related)
+    ///
+    /// Only whole seconds are rewarded. The rest of the elapsed time stays with the next tick, so
+    /// callers that tick more than once per second neither lose it nor scan the peers again.
     fn tick(&mut self) {
         let now = Instant::now();
         // Determine the number of seconds since the last tick.
         // Ensuring that now is always greater than last_tick to account for issues with system
         // time.
         let secs_since_last_tick =
-            if self.last_tick > now { 0 } else { (now - self.last_tick).as_secs() as i32 };
-        self.last_tick = now;
+            if self.last_tick > now { 0 } else { (now - self.last_tick).as_secs() };
+        if secs_since_last_tick == 0 {
+            return
+        }
+        self.last_tick += Duration::from_secs(secs_since_last_tick);
+        let secs_since_last_tick = i32::try_from(secs_since_last_tick).unwrap_or(i32::MAX);
 
         // update reputation via seconds connected
         for peer in self.peers.iter_mut().filter(|(_, peer)| peer.state.is_connected()) {
@@ -3315,6 +3322,26 @@ mod tests {
 
         // tick applied
         assert_eq!(peer_manager.peers.get_mut(&peer_id).unwrap().reputation, DEFAULT_REPUTATION);
+    }
+
+    #[tokio::test]
+    async fn test_tick_keeps_time_below_a_second() {
+        let mut peer_manager = PeersManager::new(PeersConfig::test());
+        let peer_id = PeerId::random();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
+        peer_manager.add_peer(peer_id, PeerAddr::from_tcp(addr), None);
+        let peer = peer_manager.peers.get_mut(&peer_id).unwrap();
+        peer.state = PeerConnectionState::Out;
+        peer.reputation = DEFAULT_REPUTATION - 2;
+
+        peer_manager.last_tick -= Duration::from_millis(600);
+        peer_manager.tick();
+        assert_eq!(peer_manager.get_reputation(&peer_id), Some(DEFAULT_REPUTATION - 2));
+
+        // both ticks together cover one second
+        peer_manager.last_tick -= Duration::from_millis(600);
+        peer_manager.tick();
+        assert_eq!(peer_manager.get_reputation(&peer_id), Some(DEFAULT_REPUTATION - 1));
     }
 
     #[tokio::test]
