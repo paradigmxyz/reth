@@ -1,16 +1,14 @@
 //! State conversion at the evm2 execution boundary.
 
-use alloy_primitives::{keccak256, B256};
 use reth_primitives_traits::Account;
-use reth_trie_common::{HashedPostState, HashedStorage};
+use reth_trie_common::{keccak256_batch_with, HashedPostState, HashedStorage};
 
 pub use evm2::block::{AccountUpdate, BlockState, BundleSource, StateUpdate, TransactionChanges};
 
 /// Hashes a transaction's state update into the trie update consumed by state root tasks.
 pub fn state_update_to_hashed_post_state(update: &StateUpdate) -> HashedPostState {
     let mut hashed_state = HashedPostState::with_capacity(update.accounts.len());
-    for account in &update.accounts {
-        let hashed_address = keccak256(account.address);
+    keccak256_batch_with(&update.accounts, |account| account.address, |account, hashed_address| {
         let destroyed = account.current.is_none();
         let info = account.current.clone().unwrap_or_default();
         let unchanged = account.original.as_ref() == Some(&info);
@@ -24,14 +22,11 @@ pub fn state_update_to_hashed_post_state(update: &StateUpdate) -> HashedPostStat
         if !destroyed && !account.storage.is_empty() {
             hashed_state.storages.insert(
                 hashed_address,
-                HashedStorage::from_iter(
-                    account
-                        .storage
-                        .iter()
-                        .map(|(key, slot)| (keccak256(B256::from(*key)), slot.present_value)),
+                HashedStorage::from_plain_storage(
+                    account.storage.iter().map(|(key, slot)| (key, &slot.present_value)),
                 ),
             );
         }
-    }
+    });
     hashed_state
 }

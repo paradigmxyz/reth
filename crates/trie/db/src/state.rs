@@ -9,8 +9,8 @@ use reth_storage_api::{ChangeSetReader, DBProvider, StorageChangeSetReader, Stor
 use reth_storage_errors::provider::ProviderError;
 use reth_trie::{
     hashed_cursor::HashedPostStateCursorFactory, trie_cursor::InMemoryTrieCursorFactory,
-    updates::TrieUpdates, HashedPostStateSorted, HashedStorageSorted, StateRoot, StateRootProgress,
-    TrieInputSorted,
+    keccak256_batch_with, updates::TrieUpdates, HashedPostStateSorted, HashedStorageSorted,
+    StateRoot, StateRootProgress, TrieInputSorted,
 };
 use std::{collections::HashSet, ops::RangeInclusive};
 use tracing::{debug, instrument};
@@ -288,14 +288,25 @@ impl DatabaseHashedPostState for HashedPostStateSorted {
         // Blocks are visited oldest first, so the first occurrence of a key holds its value
         // before the range.
         for block in range {
-            for AccountBeforeTx { address, info } in provider.account_block_changeset(block)? {
-                if seen_accounts.insert(address) {
-                    accounts.push((keccak256(address), info));
-                }
-            }
+            let first_changes = provider
+                .account_block_changeset(block)?
+                .into_iter()
+                .filter(|change| seen_accounts.insert(change.address));
+            keccak256_batch_with(
+                first_changes,
+                |change| change.address,
+                |AccountBeforeTx { info, .. }, hashed_address| accounts.push((hashed_address, info)),
+            );
 
-            for (BlockNumberAddress((_, address)), storage) in provider.storage_changeset(block)? {
-                if seen_storage_keys.insert((address, storage.key)) {
+            let first_changes = provider.storage_changeset(block)?.into_iter().filter(
+                |(BlockNumberAddress((_, address)), storage)| {
+                    seen_storage_keys.insert((*address, storage.key))
+                },
+            );
+            keccak256_batch_with(
+                first_changes,
+                |(_, storage)| storage.key,
+                |(BlockNumberAddress((_, address)), storage), hashed_slot| {
                     let hashed_address = match last_address {
                         Some((last, hashed)) if last == address => hashed,
                         _ => {
@@ -304,12 +315,9 @@ impl DatabaseHashedPostState for HashedPostStateSorted {
                             hashed
                         }
                     };
-                    storages
-                        .entry(hashed_address)
-                        .or_default()
-                        .push((keccak256(storage.key), storage.value));
-                }
-            }
+                    storages.entry(hashed_address).or_default().push((hashed_slot, storage.value));
+                },
+            );
         }
         accounts.sort_unstable_by_key(|(hash, _)| *hash);
 
