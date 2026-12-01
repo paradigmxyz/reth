@@ -550,8 +550,9 @@ where
             Ok(self.provider.block_hash(block.number)? == Some(block.hash))
         };
         // Separate lookups can mix two chains if the canonical chain switches between them. A
-        // moved head reveals that, except a switch away and back or a database-only unwind.
-        let canonical_head = self.provider.chain_info()?.best_hash;
+        // switch makes the previous canonical head non-canonical, except a switch away and back
+        // or a database-only unwind. An extension changes no block at or below it.
+        let canonical_head = self.provider.chain_info()?;
         // The reverted blocks form one chain, so the ExEx has none of them if it can't have the
         // first: it is above the head, or the head is canonical and the first is not.
         let first_reverted = reverted.first().num_hash();
@@ -562,7 +563,12 @@ where
         let skip = !has_reverted_blocks && tip.number <= head.number && is_canonical(tip)?;
         // Reading only the tip can't mix chains.
         if first_reverted.number <= head.number &&
-            self.provider.chain_info()?.best_hash != canonical_head
+            self.provider.chain_info()?.best_hash != canonical_head.best_hash &&
+            (head.number > canonical_head.best_number ||
+                !is_canonical(BlockNumHash::new(
+                    canonical_head.best_number,
+                    canonical_head.best_hash,
+                ))?)
         {
             // Assume the ExEx has the reverted blocks.
             has_reverted_blocks = true;
@@ -1376,28 +1382,61 @@ mod tests {
         Ok(())
     }
 
-    /// A revert checked while the canonical head moves must be delivered and the head rewound.
+    /// A revert checked while the canonical chain changes at or below the ExEx head must be
+    /// delivered and the head rewound.
     #[tokio::test]
-    async fn exex_notifications_deliver_revert_when_canonical_head_moves() -> eyre::Result<()> {
+    async fn exex_notifications_deliver_revert_when_canonical_chain_switches() -> eyre::Result<()> {
         let mut rng = generators::rng();
         let a1 = block(&mut rng, 1, B256::random())?;
         let a2 = block(&mut rng, 2, a1.hash())?;
         let c2 = block(&mut rng, 2, a1.hash())?;
+        // The revert check sees the canonical chain switch away from another block 2, or grow from
+        // A1 past the ExEx head.
+        for previous_head in [BlockNumHash::new(2, B256::random()), a1.num_hash()] {
+            let provider = MockEthProvider::default();
+            for block in [&a1, &a2] {
+                provider.add_header(block.hash(), block.header().clone());
+            }
+            provider.set_next_chain_info(ChainInfo {
+                best_hash: previous_head.hash,
+                best_number: previous_head.number,
+            });
+
+            // Without the change, both would be skipped.
+            let sequence = vec![
+                ExExNotification::ChainReverted { old: chain(vec![c2.clone()]) },
+                ExExNotification::ChainCommitted { new: chain(vec![a2.clone()]) },
+            ];
+            let (yielded, _) =
+                run_with_head(provider, a2.num_hash(), a2.num_hash(), sequence.clone()).await?;
+            assert_eq!(yielded, sequence);
+        }
+
+        Ok(())
+    }
+
+    /// An extension of the canonical chain during the revert check can't mix chains, so the
+    /// revert is still skipped.
+    #[tokio::test]
+    async fn exex_notifications_skip_revert_when_canonical_chain_extends() -> eyre::Result<()> {
+        let mut rng = generators::rng();
+        let a1 = block(&mut rng, 1, B256::random())?;
+        let a2 = block(&mut rng, 2, a1.hash())?;
+        let a3 = block(&mut rng, 3, a2.hash())?;
+        let c2 = block(&mut rng, 2, a1.hash())?;
         let provider = MockEthProvider::default();
-        for block in [&a1, &a2] {
+        for block in [&a1, &a2, &a3] {
             provider.add_header(block.hash(), block.header().clone());
         }
-        // The revert check sees the canonical head move.
-        provider.set_next_chain_info(ChainInfo { best_hash: B256::random(), best_number: 2 });
+        // The revert check sees the canonical chain extend from A2 to A3.
+        provider.set_next_chain_info(ChainInfo { best_hash: a2.hash(), best_number: 2 });
 
-        // Without the move, both would be skipped.
         let sequence = vec![
             ExExNotification::ChainReverted { old: chain(vec![c2]) },
             ExExNotification::ChainCommitted { new: chain(vec![a2.clone()]) },
         ];
-        let (yielded, _) =
-            run_with_head(provider, a2.num_hash(), a2.num_hash(), sequence.clone()).await?;
-        assert_eq!(yielded, sequence);
+        let (yielded, _) = run_with_head(provider, a2.num_hash(), a2.num_hash(), sequence).await?;
+        assert_eq!(yielded, vec![]);
 
         Ok(())
     }
