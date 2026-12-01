@@ -93,7 +93,7 @@ impl DiskFileBlobStore {
         let mut result = vec![None; versioned_hashes.len()];
         let mut missing_count = result.len();
         // first scan all cached full sidecars
-        for (_tx_hash, blob_sidecar) in self.inner.blob_cache.lock().iter() {
+        for blob_sidecar in self.inner.cached_sidecars() {
             if let Some(blob_sidecar) = blob_sidecar.as_eip7594() {
                 for (hash_idx, match_result) in
                     blob_sidecar.match_versioned_hashes(versioned_hashes)
@@ -182,14 +182,7 @@ impl DiskFileBlobStore {
         let mut result = vec![None; versioned_hashes.len()];
         let mut missing_count = result.len();
 
-        let cached_blob_sidecars = self
-            .inner
-            .blob_cache
-            .lock()
-            .iter()
-            .map(|(_, blob_sidecar)| Arc::clone(blob_sidecar))
-            .collect::<Vec<_>>();
-        for blob_sidecar in cached_blob_sidecars {
+        for blob_sidecar in self.inner.cached_sidecars() {
             if let Some(blob_sidecar) = blob_sidecar.as_eip7594() {
                 for (hash_idx, match_result) in blob_sidecar
                     .match_versioned_hashes_cells(versioned_hashes, cell_mask)
@@ -391,7 +384,7 @@ impl BlobStore for DiskFileBlobStore {
         let mut result = vec![None; versioned_hashes.len()];
 
         // first scan all cached full sidecars
-        for (_tx_hash, blob_sidecar) in self.inner.blob_cache.lock().iter() {
+        for blob_sidecar in self.inner.cached_sidecars() {
             if let Some(blob_sidecar) = blob_sidecar.as_eip4844() {
                 for (hash_idx, match_result) in
                     blob_sidecar.match_versioned_hashes(versioned_hashes)
@@ -478,7 +471,7 @@ impl BlobStore for DiskFileBlobStore {
 
     fn has_versioned_hashes(&self, versioned_hashes: &[B256]) -> Result<Vec<bool>, BlobStoreError> {
         let mut result = vec![false; versioned_hashes.len()];
-        for (_tx_hash, blob_sidecar) in self.inner.blob_cache.lock().iter() {
+        for blob_sidecar in self.inner.cached_sidecars() {
             for available_hash in blob_sidecar.versioned_hashes() {
                 for (idx, requested_hash) in versioned_hashes.iter().enumerate() {
                     if !result[idx] && *requested_hash == available_hash {
@@ -971,6 +964,14 @@ impl DiskFileBlobStoreInner {
         txs.into_iter()
             .map(|tx| self.get_one(tx)?.ok_or(BlobStoreError::MissingSidecar(tx)))
             .collect()
+    }
+
+    /// Returns the cached sidecars, so a lookup can scan them without holding the cache lock.
+    ///
+    /// Matching versioned hashes hashes every commitment and copies matched blobs, which must not
+    /// block blob imports and pooled transaction serving.
+    fn cached_sidecars(&self) -> Vec<Arc<BlobTransactionSidecarVariant>> {
+        self.blob_cache.lock().iter().map(|(_, sidecar)| Arc::clone(sidecar)).collect()
     }
 }
 
