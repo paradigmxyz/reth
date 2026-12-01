@@ -578,6 +578,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             self.policies.propagation_policy_mut().on_session_closed(&mut peer);
         }
         self.transaction_fetcher.on_peer_disconnected(peer_id);
+        self.blob_fetcher.drop_peer(peer_id);
     }
 
     /// Clear the transaction
