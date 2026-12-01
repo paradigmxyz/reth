@@ -30,6 +30,7 @@ use reth_provider::{
 use reth_static_file_types::StaticFileSegment;
 use reth_storage_errors::provider::ProviderResult;
 use reth_storage_overlay::OverlayManager;
+use reth_tasks::Runtime;
 use reth_testing_utils::generators::ChangeSet;
 use std::{collections::BTreeMap, fmt::Debug, path::Path};
 use tempfile::TempDir;
@@ -40,6 +41,8 @@ pub struct TestStageDB {
     pub factory: ProviderFactory<MockNodeTypesWithDB>,
     pub temp_static_files_dir: TempDir,
     pub temp_rocksdb_dir: TempDir,
+    #[cfg(test)]
+    pub(crate) runtime: Runtime,
 }
 
 impl Default for TestStageDB {
@@ -47,16 +50,19 @@ impl Default for TestStageDB {
     fn default() -> Self {
         let (static_dir, static_dir_path) = create_test_static_files_dir();
         let (rocksdb_dir, rocksdb_dir_path) = create_test_rocksdb_dir();
+        let runtime = Runtime::test();
         Self {
             temp_static_files_dir: static_dir,
             temp_rocksdb_dir: rocksdb_dir,
+            #[cfg(test)]
+            runtime: runtime.clone(),
             factory: ProviderFactory::new(
                 create_test_rw_db(),
                 MAINNET.clone(),
                 StaticFileProvider::read_write(static_dir_path).unwrap(),
                 RocksDBProvider::builder(rocksdb_dir_path).with_default_tables().build().unwrap(),
                 OverlayManager::default(),
-                reth_tasks::Runtime::test(),
+                runtime,
             )
             .expect("failed to create test provider factory"),
         }
@@ -67,17 +73,20 @@ impl TestStageDB {
     pub fn new(path: &Path) -> Self {
         let (static_dir, static_dir_path) = create_test_static_files_dir();
         let (rocksdb_dir, rocksdb_dir_path) = create_test_rocksdb_dir();
+        let runtime = Runtime::test();
 
         Self {
             temp_static_files_dir: static_dir,
             temp_rocksdb_dir: rocksdb_dir,
+            #[cfg(test)]
+            runtime: runtime.clone(),
             factory: ProviderFactory::new(
                 create_test_rw_db_with_path(path),
                 MAINNET.clone(),
                 StaticFileProvider::read_write(static_dir_path).unwrap(),
                 RocksDBProvider::builder(rocksdb_dir_path).with_default_tables().build().unwrap(),
                 OverlayManager::default(),
-                reth_tasks::Runtime::test(),
+                runtime,
             )
             .expect("failed to create test provider factory"),
         }

@@ -563,7 +563,7 @@ mod tests {
 
     /// Execute the stage with linear downloader, unwinds, and ensures that the database tables
     /// along with the static files are cleaned up.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_with_linear_downloader_unwind() {
         let mut runner = HeadersTestRunner::with_linear_downloader();
         let (checkpoint, previous_stage) = (1000, 1200);
@@ -627,7 +627,7 @@ mod tests {
     }
 
     /// Execute the stage with linear downloader
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_with_linear_downloader() {
         let mut runner = HeadersTestRunner::with_linear_downloader();
         let (checkpoint, previous_stage) = (1000, 1200);

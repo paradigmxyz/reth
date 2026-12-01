@@ -70,6 +70,7 @@ eyre.workspace = true
 
 [dev-dependencies]
 # reth
+reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-chainspec.workspace = true
 reth-db = { workspace = true, features = ["test-utils", "mdbx"] }
 reth-ethereum-primitives = { workspace = true, features = ["test-utils"] }
