@@ -172,7 +172,7 @@ async fn test_eth72_blob_announcements_and_elided_pooled_response(eth_version: E
             request_id: cell_request.request_id,
             message: Cells {
                 hashes: vec![blob_tx_hash],
-                cells: vec![cells.get_cells(mask).unwrap()],
+                cells: vec![cells.matching_cells(mask).unwrap()],
                 cell_mask: cell_request.message.cell_mask,
             },
         }))

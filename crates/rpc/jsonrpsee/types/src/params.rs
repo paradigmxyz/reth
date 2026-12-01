@@ -37,10 +37,7 @@ use serde::{
 };
 use serde_json::Value as JsonValue;
 
-use crate::{
-    error::{ErrorCode, INVALID_PARAMS_MSG},
-    ErrorObject, ErrorObjectOwned,
-};
+use crate::{error::ErrorCode, ErrorObject, ErrorObjectOwned};
 
 /// JSON-RPC v2 marker type.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -465,22 +462,19 @@ impl<'de: 'a, 'a> Deserialize<'de> for Id<'a> {
     }
 }
 
-/// Maximum length of the error data of an invalid-params error, which can quote request input.
-const MAX_INVALID_PARAMS_DATA: usize = 1024;
+/// Maximum message length of an invalid-params error, which can quote request input.
+const MAX_INVALID_PARAMS_MESSAGE: usize = 1024;
 
 fn invalid_params(e: impl ToString) -> ErrorObjectOwned {
-    let mut data = e.to_string();
-    data.truncate(data.floor_char_boundary(MAX_INVALID_PARAMS_DATA));
-    ErrorObject::owned(ErrorCode::InvalidParams.code(), INVALID_PARAMS_MSG, Some(data))
+    let mut message = e.to_string();
+    message.truncate(message.floor_char_boundary(MAX_INVALID_PARAMS_MESSAGE));
+    ErrorObject::owned(ErrorCode::InvalidParams.code(), message, None::<()>)
 }
 
 #[cfg(test)]
 mod test {
-    use super::{
-        Cow, Id, JsonValue, Params, SubscriptionId, TwoPointZero, MAX_INVALID_PARAMS_DATA,
-    };
+    use super::*;
     use crate::response::SubscriptionPayload;
-    use serde::Deserialize;
 
     #[test]
     fn id_deserialization() {
@@ -758,11 +752,11 @@ mod test {
     }
 
     #[test]
-    fn invalid_params_data_is_truncated_at_a_char_boundary() {
+    fn invalid_params_message_is_truncated_at_a_char_boundary() {
         // serde quotes the whole mismatched string in its error.
-        let params = format!(r#"["{}"]"#, "🦀".repeat(MAX_INVALID_PARAMS_DATA));
+        let params = format!(r#"["{}"]"#, "🦀".repeat(MAX_INVALID_PARAMS_MESSAGE));
         let err = Params::new(Some(&params)).sequence().next::<u64>().unwrap_err();
-        let data = serde_json::from_str::<String>(err.data().unwrap().get()).unwrap();
-        assert_eq!(data, format!("invalid type: string \"{}", "🦀".repeat(250)));
+        assert!(err.data().is_none());
+        assert_eq!(err.message(), format!("invalid type: string \"{}", "🦀".repeat(250)));
     }
 }
