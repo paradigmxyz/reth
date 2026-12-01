@@ -2445,7 +2445,7 @@ mod tests {
             withdrawals: Some(vec![]),
             parent_beacon_block_root: Some(B256::ZERO),
             slot_number: Some(1),
-            ..Default::default()
+            target_gas_limit: Some(30_000_000),
         };
 
         let api_task = tokio::spawn(async move {

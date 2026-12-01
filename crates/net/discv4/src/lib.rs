@@ -410,7 +410,7 @@ impl Discv4 {
     ///
     /// This will prevent any future inclusion in the table
     pub fn ban(&self, node_id: PeerId, ip: IpAddr) {
-        let cmd = Discv4Command::Ban(node_id, ip);
+        let cmd = Discv4Command::Ban(node_id, ip, None);
         self.send_to_service(cmd);
     }
 
@@ -418,7 +418,25 @@ impl Discv4 {
     ///
     /// This will prevent any future inclusion in the table
     pub fn ban_ip(&self, ip: IpAddr) {
-        let cmd = Discv4Command::BanIp(ip);
+        let cmd = Discv4Command::BanIp(ip, None);
+        self.send_to_service(cmd);
+    }
+
+    /// Adds the peer and ip to the ban list until the given timestamp.
+    ///
+    /// An existing ban is only extended. Expired bans are evicted periodically, so they may outlast
+    /// `until` by up to an hour.
+    pub fn ban_until(&self, node_id: PeerId, ip: IpAddr, until: Instant) {
+        let cmd = Discv4Command::Ban(node_id, ip, Some(until));
+        self.send_to_service(cmd);
+    }
+
+    /// Adds the ip to the ban list until the given timestamp.
+    ///
+    /// An existing ban is only extended. Expired bans are evicted periodically, so they may outlast
+    /// `until` by up to an hour.
+    pub fn ban_ip_until(&self, ip: IpAddr, until: Instant) {
+        let cmd = Discv4Command::BanIp(ip, Some(until));
         self.send_to_service(cmd);
     }
 
@@ -1969,12 +1987,13 @@ impl Discv4Service {
                     Discv4Command::Remove(node_id) => {
                         self.remove_node(node_id);
                     }
-                    Discv4Command::Ban(node_id, ip) => {
-                        self.ban_node(node_id);
-                        self.ban_ip(ip);
+                    Discv4Command::Ban(node_id, ip, until) => {
+                        self.remove_node(node_id);
+                        self.config.ban_list.ban_peer_with(node_id, until);
+                        self.config.ban_list.ban_ip_with(ip, until);
                     }
-                    Discv4Command::BanIp(ip) => {
-                        self.ban_ip(ip);
+                    Discv4Command::BanIp(ip, until) => {
+                        self.config.ban_list.ban_ip_with(ip, until);
                     }
                     Discv4Command::SetEIP868RLPPair { key, rlp } => {
                         debug!(target: "discv4", key=%String::from_utf8_lossy(&key), "Update EIP-868 extension pair");
@@ -2070,9 +2089,11 @@ impl Discv4Service {
                 self.evict_expired_requests(Instant::now());
             }
 
-            // evict expired nodes
+            // evict expired nodes and bans
             while self.expire_interval.poll_tick(cx).is_ready() {
-                self.received_pongs.evict_expired(Instant::now(), EXPIRE_DURATION);
+                let now = Instant::now();
+                self.received_pongs.evict_expired(now, EXPIRE_DURATION);
+                self.config.ban_list.evict(now);
             }
 
             if self.queued_events.is_empty() {
@@ -2161,6 +2182,12 @@ pub(crate) async fn send_loop(
 
 /// Rate limits the number of incoming packets from individual IPs to 1 packet/second
 const MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP: usize = 60usize;
+
+/// Maximum number of IPs with a packet counter at the same time.
+///
+/// The UDP source address of a packet can be spoofed, so the counters must not grow with the
+/// number of distinct IPs. At the limit, the counter of the least recently seen IP is dropped.
+const MAX_TRACKED_INCOMING_IPS: u32 = 16_384;
 
 /// Continuously awaits new incoming messages and sends them back through the channel.
 ///
@@ -2276,7 +2303,7 @@ struct ReceiveCache {
     ///
     /// This is used to count the number of messages received from a given IP address within an
     /// interval.
-    ip_messages: HashMap<IpAddr, usize>,
+    ip_messages: reth_lru::LruMap<IpAddr, usize>,
     /// Valid packet hashes paired with their canonical source IP.
     ///
     /// A replay from another IP must not suppress the genuine packet from the expected source.
@@ -2300,9 +2327,11 @@ impl ReceiveCache {
 
     /// Increases the counter for the given IP address and returns the new count.
     fn inc_ip(&mut self, ip: IpAddr) -> usize {
-        let ctn = self.ip_messages.entry(ip).or_default();
-        *ctn = ctn.saturating_add(1);
-        *ctn
+        // `get_or_insert` returns `None` only for a map without capacity, which counts nothing.
+        self.ip_messages.get_or_insert(ip, usize::default).map_or(1, |ctn| {
+            *ctn = ctn.saturating_add(1);
+            *ctn
+        })
     }
 
     /// Returns true if we previously received the packet from this IP.
@@ -2320,7 +2349,10 @@ impl ReceiveCache {
 
 impl Default for ReceiveCache {
     fn default() -> Self {
-        Self { ip_messages: Default::default(), unique_packets: reth_lru::LruMap::new(32) }
+        Self {
+            ip_messages: reth_lru::LruMap::new(MAX_TRACKED_INCOMING_IPS),
+            unique_packets: reth_lru::LruMap::new(32),
+        }
     }
 }
 
@@ -2330,9 +2362,9 @@ enum Discv4Command {
     AddBootNode(NodeRecord),
     SetTcpPort(u16),
     SetEIP868RLPPair { key: Vec<u8>, rlp: Bytes },
-    Ban(PeerId, IpAddr),
+    Ban(PeerId, IpAddr, Option<Instant>),
     BanPeer(PeerId),
-    BanIp(IpAddr),
+    BanIp(IpAddr, Option<Instant>),
     Remove(PeerId),
     Lookup { node_id: Option<PeerId>, tx: Option<NodeRecordSender> },
     SetLookupInterval(Duration),
@@ -2752,6 +2784,7 @@ mod tests {
     use alloy_rlp::{Decodable, Encodable};
     use rand::Rng;
     use reth_ethereum_forks::{EnrForkIdEntry, ForkHash};
+    use reth_net_banlist::BanList;
     use reth_network_peers::mainnet_nodes;
     use std::{future::poll_fn, net::Ipv6Addr};
 
@@ -2838,6 +2871,53 @@ mod tests {
         // so the genuine packet still gets through
         handler.handle_packet(&packet, src).await;
         assert!(matches!(rx.try_recv(), Ok(IngressEvent::Packet(_, _))));
+    }
+
+    #[test]
+    fn test_ip_counters_are_bounded() {
+        let mut cache = ReceiveCache::default();
+        let tick = MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP / 2;
+        let limit = MAX_TRACKED_INCOMING_IPS;
+        let ip = |i: u32| IpAddr::from(Ipv4Addr::from(i));
+
+        // one IP goes over the rate limit
+        let busy = ip(0);
+        for _ in 0..=MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP {
+            cache.inc_ip(busy);
+        }
+
+        // distinct IPs fill the cache up to the limit
+        for i in 1..limit {
+            assert_eq!(cache.inc_ip(ip(i)), 1);
+        }
+        assert_eq!(cache.ip_messages.len(), limit as usize);
+
+        // a packet from the busy IP makes it the most recently seen one, so further distinct IPs
+        // drop the counters of the oldest IPs and not the counter of the busy IP
+        let busy_count = MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP + 2;
+        assert_eq!(cache.inc_ip(busy), busy_count);
+        for i in limit..limit + 2 {
+            assert_eq!(cache.inc_ip(ip(i)), 1);
+        }
+        assert_eq!(cache.ip_messages.len(), limit as usize);
+        assert_eq!(cache.ip_messages.peek(&ip(1)), None);
+        assert_eq!(cache.ip_messages.peek(&ip(2)), None);
+        assert_eq!(cache.ip_messages.peek(&busy), Some(&busy_count));
+
+        // a tick lowers the counters and forgets the IPs that sent less than a tick
+        cache.tick_ips(tick);
+        assert_eq!(cache.ip_messages.len(), 1);
+        assert_eq!(cache.ip_messages.peek(&busy), Some(&(busy_count - tick)));
+
+        // a tick keeps the order of the IPs that stay
+        let other = ip(1);
+        for _ in 0..tick {
+            cache.inc_ip(other);
+        }
+        cache.inc_ip(busy);
+        cache.tick_ips(tick);
+        assert_eq!(cache.ip_messages.peek_oldest(), Some((&other, &0)));
+        assert_eq!(cache.ip_messages.peek_newest(), Some((&busy, &(busy_count + 1 - 2 * tick))));
     }
 
     #[tokio::test]
@@ -4316,5 +4396,51 @@ mod tests {
         let mapped = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped(), 40404));
         handler.handle_packet(&packet, mapped).await;
         assert_matches::assert_matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    }
+
+    #[tokio::test]
+    async fn test_ban_until_is_evicted() {
+        let permanent_ip: IpAddr = [1, 1, 1, 1].into();
+        let expired_ip: IpAddr = [2, 2, 2, 2].into();
+        let expired_peer_ip: IpAddr = [3, 3, 3, 3].into();
+        let active_ip: IpAddr = [4, 4, 4, 4].into();
+        let active_peer_ip: IpAddr = [5, 5, 5, 5].into();
+        let expired_peer = PeerId::random();
+        let active_peer = PeerId::random();
+
+        let config = Discv4Config::builder().ban_list(BanList::new([], [permanent_ip])).build();
+        let (discv4, mut service) = create_discv4_with_config(config).await;
+
+        let expired = Instant::now() - Duration::from_millis(1);
+        discv4.ban_ip_until(permanent_ip, expired);
+        discv4.ban_ip_until(expired_ip, expired);
+        discv4.ban_until(expired_peer, expired_peer_ip, expired);
+        let active = Instant::now() + Duration::from_secs(3600);
+        discv4.ban_ip_until(active_ip, active);
+        discv4.ban_until(active_peer, active_peer_ip, active);
+
+        // Drains the commands, then waits for the first expire interval tick to evict.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            poll_fn(|cx| {
+                while service.poll(cx).is_ready() {}
+                if service.config.ban_list.is_banned_ip(&expired_ip) {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            }),
+        )
+        .await
+        .expect("expired ban was not evicted");
+
+        let bans = &service.config.ban_list;
+        assert!(bans.is_banned_ip(&permanent_ip));
+        assert!(bans.is_banned_ip(&active_ip));
+        assert!(bans.is_banned_ip(&active_peer_ip));
+        assert!(bans.is_banned_peer(&active_peer));
+        assert!(!bans.is_banned_ip(&expired_ip));
+        assert!(!bans.is_banned_ip(&expired_peer_ip));
+        assert!(!bans.is_banned_peer(&expired_peer));
     }
 }
