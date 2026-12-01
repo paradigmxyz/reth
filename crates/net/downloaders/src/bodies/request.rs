@@ -35,7 +35,8 @@ use std::{
 /// does](https://github.com/ethereum/go-ethereum/blob/f53ff0ff4a68ffc56004ab1d5cc244bcb64d3277/les/server_requests.go#L245).
 /// All errors regarding the response cause the peer to get penalized, meaning that adversaries
 /// that try to give us bodies that do not match the requested order are going to be penalized
-/// and eventually disconnected.
+/// and eventually disconnected. An empty response is the exception: it is how a peer says it
+/// doesn't have the requested bodies.
 pub(crate) struct BodiesRequestFuture<B: Block, C: BodiesClient<Body = B::Body>> {
     client: Arc<C>,
     consensus: Arc<dyn Consensus<B>>,
@@ -89,7 +90,11 @@ where
     fn on_error(&mut self, error: DownloadError, peer_id: Option<PeerId>) {
         self.metrics.increment_errors(&error);
         tracing::debug!(target: "downloaders::bodies", ?peer_id, %error, "Error requesting bodies");
-        if let Some(peer_id) = peer_id {
+        // An empty response is how a peer says it doesn't have the requested bodies, not a bad
+        // message. The request is retried either way.
+        if let Some(peer_id) = peer_id &&
+            !matches!(error, DownloadError::EmptyResponse)
+        {
             self.client.report_bad_message(peer_id);
         }
         self.submit_request(
@@ -307,5 +312,33 @@ mod tests {
             // div_ceild
             (headers.into_iter().filter(|h| !h.is_empty()).count() as u64).div_ceil(2)
         );
+    }
+
+    #[tokio::test]
+    async fn empty_responses_are_not_penalized() {
+        let blocks = generators::random_block_range(
+            &mut generators::rng(),
+            0..=1,
+            generators::BlockRangeParams { tx_count: 1..2, ..Default::default() },
+        );
+        let client = Arc::new(
+            TestBodiesClient::default()
+                .with_bodies(blocks.iter().map(|b| (b.hash(), b.body().clone())).collect())
+                .with_max_batch_size(1)
+                .with_empty_responses(2),
+        );
+        let fut = BodiesRequestFuture::<Block, _>::new(
+            client.clone(),
+            Arc::new(TestConsensus::default()),
+            BodyDownloaderMetrics::default(),
+        )
+        .with_headers(blocks.iter().map(SealedBlock::clone_sealed_header).collect());
+
+        assert_eq!(
+            fut.await.unwrap(),
+            blocks.into_iter().map(BlockResponse::Full).collect::<Vec<_>>()
+        );
+        assert_eq!(client.times_requested(), 3);
+        assert_eq!(client.bad_messages(), 0);
     }
 }
