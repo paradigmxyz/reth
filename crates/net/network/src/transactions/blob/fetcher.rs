@@ -154,8 +154,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         let now = Instant::now();
         if now.duration_since(self.last_expiry) >= EXPIRY_INTERVAL {
             self.last_expiry = now;
-            let expired = self.expire(now);
-            self.metrics.expired.increment(expired as u64);
+            self.expire(now);
         }
 
         let mut queued = self.queue_verifications();
@@ -178,8 +177,13 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         if self.pending.get(&hash).is_some_and(|pending| pending.is_expired(now)) {
             self.remove(&hash);
         }
-        if mask.count() == 0 ||
-            (!self.pending.contains_key(&hash) && self.pending.len() >= MAX_PENDING_TRANSACTIONS)
+        if mask.count() == 0 {
+            return
+        }
+        // Expired fetches are only swept on poll, which may not have run since they expired.
+        if !self.pending.contains_key(&hash) &&
+            self.pending.len() >= MAX_PENDING_TRANSACTIONS &&
+            self.expire(now) == 0
         {
             return
         }
@@ -202,6 +206,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         for hash in &expired {
             self.remove(hash);
         }
+        self.metrics.expired.increment(expired.len() as u64);
         expired.len()
     }
 
@@ -618,6 +623,20 @@ mod tests {
         assert_eq!(fetcher.expire(now), 0);
         assert_eq!(fetcher.expire(now + PENDING_TTL), 1);
         assert!(fetcher.pending.is_empty());
+    }
+
+    #[test]
+    fn expired_fetches_make_room_for_new_announcements() {
+        let mut fetcher = BlobFetcher::<EthPooledTransaction>::new();
+        for _ in 0..MAX_PENDING_TRANSACTIONS {
+            fetcher.announce(B256::random(), PeerId::random(), ALL_COLUMNS);
+        }
+        for pending in fetcher.pending.values_mut() {
+            pending.created -= PENDING_TTL;
+        }
+        let hash = B256::random();
+        fetcher.announce(hash, PeerId::random(), ALL_COLUMNS);
+        assert_eq!(fetcher.pending.keys().collect::<Vec<_>>(), [&hash]);
     }
 
     #[test]
