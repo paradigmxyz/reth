@@ -1,15 +1,17 @@
 use alloy_eips::{BlockId, BlockNumberOrTag};
-use alloy_primitives::{map::HashSet, Bytes, B256};
+use alloy_primitives::{map::HashSet, Address, BlockHash, Bytes, B256};
 use alloy_rpc_types_eth::{state::StateOverride, BlockOverrides};
 use alloy_rpc_types_trace::{
-    filter::TraceFilter,
+    filter::{TraceFilter, TraceFilterMode},
     opcode::{BlockOpcodeGas, TransactionOpcodeGas},
     parity::*,
 };
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
 use reth_rpc_eth_api::CallManyRequest;
-use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::value::RawValue;
+use serde::{
+    de::{self, IntoDeserializer},
+    Deserialize, Deserializer, Serialize, Serializer,
+};
 
 /// Ethereum trace API
 #[rpc(server, namespace = "trace")]
@@ -180,71 +182,103 @@ impl From<TraceFilter> for TraceFilterRequest {
 
 impl<'de> Deserialize<'de> for TraceFilterRequest {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // Members are kept as their raw JSON text, so the rest is parsed by TraceFilter exactly as
-        // it would be without the tags.
-        let mut members = deserializer.deserialize_map(UniqueKeysVisitor)?;
-        let mut take_tag = |key: &str| {
-            let index = members.iter().position(|(name, _)| name == key)?;
-            // A string bound is decoded first, so an escaped spelling of a tag is a tag too.
-            let bound = serde_json::from_str::<String>(members[index].1.get()).ok()?;
-            let tag = match bound.as_str() {
-                "earliest" => BlockNumberOrTag::Earliest,
-                "latest" => BlockNumberOrTag::Latest,
-                "safe" => BlockNumberOrTag::Safe,
-                "finalized" => BlockNumberOrTag::Finalized,
-                "pending" => BlockNumberOrTag::Pending,
-                _ => return None,
-            };
-            members.remove(index);
-            Some(tag)
-        };
-        let from_tag = take_tag("fromBlock");
-        let to_tag = take_tag("toBlock");
-        let mut json = String::from("{");
-        for (index, (name, value)) in members.iter().enumerate() {
-            if index > 0 {
-                json.push(',');
-            }
-            json.push_str(&serde_json::to_string(name).map_err(de::Error::custom)?);
-            json.push(':');
-            json.push_str(value.get());
-        }
-        json.push('}');
-        let filter = serde_json::from_str(&json).map_err(de::Error::custom)?;
-        Ok(Self { filter, from_tag, to_tag })
+        let TaggedTraceFilter {
+            from_block,
+            to_block,
+            from_address,
+            to_address,
+            mode,
+            after,
+            count,
+            block_hash,
+        } = TaggedTraceFilter::deserialize(deserializer)?;
+        let (from_block, from_tag) = from_block.map(Bound::split).unwrap_or_default();
+        let (to_block, to_tag) = to_block.map(Bound::split).unwrap_or_default();
+        Ok(Self {
+            filter: TraceFilter {
+                from_block,
+                to_block,
+                from_address,
+                to_address,
+                mode,
+                after,
+                count,
+                block_hash,
+            },
+            from_tag,
+            to_tag,
+        })
     }
 }
 
-/// The members of a [`TraceFilter`] object.
-const TRACE_FILTER_FIELDS: &[&str] =
-    &["fromBlock", "toBlock", "blockHash", "fromAddress", "toAddress", "mode", "after", "count"];
+/// [`TraceFilter`] with bounds that may also be tags; derived serde rejects unknown and repeated
+/// members as [`TraceFilter`] does.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct TaggedTraceFilter {
+    #[serde(default)]
+    from_block: Option<Bound>,
+    #[serde(default)]
+    to_block: Option<Bound>,
+    #[serde(default, deserialize_with = "alloy_serde::null_as_default")]
+    from_address: Vec<Address>,
+    #[serde(default, deserialize_with = "alloy_serde::null_as_default")]
+    to_address: Vec<Address>,
+    #[serde(default, deserialize_with = "alloy_serde::null_as_default")]
+    mode: TraceFilterMode,
+    #[serde(default)]
+    after: Option<u64>,
+    #[serde(default)]
+    count: Option<u64>,
+    #[serde(default)]
+    block_hash: Option<BlockHash>,
+}
 
-/// Collects a JSON object's members as raw JSON, rejecting a repeated member as [`TraceFilter`]'s
-/// typed decoder does.
-struct UniqueKeysVisitor;
+/// A `trace_filter` bound: a block number, parsed as [`TraceFilter`] parses it, or a tag.
+enum Bound {
+    Number(u64),
+    Tag(BlockNumberOrTag),
+}
 
-impl<'de> de::Visitor<'de> for UniqueKeysVisitor {
-    type Value = Vec<(String, Box<RawValue>)>;
-
-    fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter.write_str("a trace filter object")
-    }
-
-    fn visit_map<A: de::MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-        let mut members = Vec::<(String, Box<RawValue>)>::new();
-        while let Some(key) = access.next_key::<String>()? {
-            // Unknown members are rejected here, as TraceFilter rejects them, which also bounds the
-            // members collected and the duplicate check.
-            if !TRACE_FILTER_FIELDS.contains(&key.as_str()) {
-                return Err(de::Error::unknown_field(&key, TRACE_FILTER_FIELDS));
-            }
-            let value = access.next_value::<Box<RawValue>>()?;
-            if members.iter().any(|(name, _)| *name == key) {
-                return Err(de::Error::custom(format_args!("duplicate field `{key}`")))
-            }
-            members.push((key, value));
+impl Bound {
+    const fn split(self) -> (Option<u64>, Option<BlockNumberOrTag>) {
+        match self {
+            Self::Number(number) => (Some(number), None),
+            Self::Tag(tag) => (None, Some(tag)),
         }
-        Ok(members)
+    }
+}
+
+impl<'de> Deserialize<'de> for Bound {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct BoundVisitor;
+
+        impl<'de> de::Visitor<'de> for BoundVisitor {
+            type Value = Bound;
+
+            fn expecting(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                formatter.write_str("a block number or tag")
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Bound, E> {
+                alloy_serde::quantity::deserialize(value.into_deserializer()).map(Bound::Number)
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Bound, E> {
+                Ok(match value {
+                    "earliest" => Bound::Tag(BlockNumberOrTag::Earliest),
+                    "latest" => Bound::Tag(BlockNumberOrTag::Latest),
+                    "safe" => Bound::Tag(BlockNumberOrTag::Safe),
+                    "finalized" => Bound::Tag(BlockNumberOrTag::Finalized),
+                    "pending" => Bound::Tag(BlockNumberOrTag::Pending),
+                    _ => Bound::Number(alloy_serde::quantity::deserialize(
+                        value.into_deserializer(),
+                    )?),
+                })
+            }
+        }
+
+        deserializer.deserialize_any(BoundVisitor)
     }
 }
 
@@ -316,5 +350,29 @@ mod tests {
         assert_eq!(request.from_tag, Some(BlockNumberOrTag::Latest));
         let err = serde_json::from_str::<TraceFilterRequest>(r#"{"unknown":0}"#).unwrap_err();
         assert!(err.to_string().starts_with("unknown field `unknown`"), "{err}");
+    }
+
+    #[test]
+    fn trace_filter_request_matches_trace_filter_without_tags() {
+        for filter in [
+            json!({}),
+            json!({ "fromBlock": "0x1", "toBlock": "0x2", "after": 1, "count": 2 }),
+            json!({ "fromBlock": 1, "toBlock": null, "mode": "union" }),
+            json!({ "fromAddress": null, "toAddress": [], "mode": null }),
+            json!({ "blockHash": B256::with_last_byte(1) }),
+            json!({ "fromBlock": "1" }),
+            json!({ "fromBlock": "0x" }),
+            json!({ "fromBlock": -1 }),
+            json!({ "toBlock": "0x10000000000000000" }),
+            json!({ "toBlock": "LATEST" }),
+        ] {
+            let expected = serde_json::from_value::<TraceFilter>(filter.clone());
+            let actual = serde_json::from_value::<TraceFilterRequest>(filter.clone());
+            match (expected, actual) {
+                (Ok(expected), Ok(actual)) => assert_eq!(actual, expected.into(), "{filter}"),
+                (Err(_), Err(_)) => {}
+                (expected, actual) => panic!("{filter}: {expected:?} vs {actual:?}"),
+            }
+        }
     }
 }
