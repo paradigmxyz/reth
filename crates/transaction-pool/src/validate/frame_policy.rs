@@ -527,4 +527,16 @@ mod tests {
             Err("verification gas budget exceeded")
         );
     }
+
+    #[test]
+    fn devnet_three_accepts_validation_above_the_old_gas_cap() {
+        let mut transaction = tx(vec![frame(FrameMode::Verify, 3, sender())]);
+        transaction.frames[0].limits.execution = 236_000;
+        assert!(FrameValidationPolicy::new(&transaction).is_ok());
+        transaction.frames[0].limits.execution = 300_001;
+        assert_eq!(
+            FrameValidationPolicy::new(&transaction),
+            Err("verification gas budget exceeded")
+        );
+    }
 }
