@@ -1717,11 +1717,21 @@ fn records_call_logs(tracer: &GethDebugTracerType, config: &GethDebugTracerConfi
             GethDebugBuiltInTracerType::CallTracer | GethDebugBuiltInTracerType::Erc7562Tracer,
         ) => config.0.get("withLog").and_then(serde_json::Value::as_bool) == Some(true),
         GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::MuxTracer) => {
-            config.clone().into_mux_config().is_ok_and(|mux| {
-                mux.0.iter().any(|(tracer, config)| {
-                    records_call_logs(tracer, &config.clone().unwrap_or_default())
-                })
-            })
+            let mut config = &config.0;
+            // Each mux object has at most one nested mux, so only that chain needs walking.
+            while let Some(mux) = config.as_object() {
+                if ["callTracer", "erc7562Tracer"].iter().any(|tracer| {
+                    mux.get(*tracer)
+                        .and_then(|config| config.get("withLog"))
+                        .and_then(serde_json::Value::as_bool) ==
+                        Some(true)
+                }) {
+                    return true
+                }
+                let Some(nested) = mux.get("muxTracer") else { break };
+                config = nested;
+            }
+            false
         }
         _ => false,
     }
@@ -2202,5 +2212,74 @@ mod tests {
 
         assert_eq!(storage.storage[&hashed_old_slot], U256::ZERO);
         assert_eq!(storage.storage[&hashed_new_slot], new_value);
+    }
+
+    #[test]
+    fn records_call_logs_tracer_configs() {
+        for tracer in
+            [GethDebugBuiltInTracerType::CallTracer, GethDebugBuiltInTracerType::Erc7562Tracer]
+        {
+            for (config, expected) in [
+                (serde_json::json!({ "withLog": true }), true),
+                (serde_json::json!({ "withLog": false }), false),
+                (serde_json::json!({ "withLog": "true" }), false),
+                (serde_json::json!({}), false),
+                (serde_json::Value::Null, false),
+            ] {
+                let tracer_type = GethDebugTracerType::BuiltInTracer(tracer);
+                assert_eq!(
+                    records_call_logs(&tracer_type, &GethDebugTracerConfig(config.clone())),
+                    expected
+                );
+                let mut config = serde_json::json!({ tracer_type.as_str(): config });
+                for _ in 0..3 {
+                    assert_eq!(
+                        records_call_logs(
+                            &GethDebugBuiltInTracerType::MuxTracer.into(),
+                            &GethDebugTracerConfig(config.clone())
+                        ),
+                        expected
+                    );
+                    config = serde_json::json!({ "muxTracer": config });
+                }
+            }
+        }
+
+        for config in [
+            serde_json::Value::Null,
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!({ "withLog": true }),
+            serde_json::json!({ "muxTracer": null }),
+            serde_json::json!({ "muxTracer": [] }),
+            serde_json::json!({ "prestateTracer": { "withLog": true } }),
+            serde_json::json!({ "customTracer": { "withLog": true } }),
+        ] {
+            assert!(!records_call_logs(
+                &GethDebugBuiltInTracerType::MuxTracer.into(),
+                &GethDebugTracerConfig(config)
+            ));
+        }
+        assert!(!records_call_logs(
+            &GethDebugBuiltInTracerType::PreStateTracer.into(),
+            &GethDebugTracerConfig(serde_json::json!({ "withLog": true }))
+        ));
+    }
+
+    #[test]
+    fn records_call_logs_deep_mux() {
+        let mut config = serde_json::json!({
+            "erc7562Tracer": { "withLog": true, "unused": "x".repeat(1 << 20) }
+        });
+        for _ in 0..64 {
+            config = serde_json::json!({
+                "callTracer": { "withLog": false },
+                "muxTracer": config
+            });
+        }
+        assert!(records_call_logs(
+            &GethDebugBuiltInTracerType::MuxTracer.into(),
+            &GethDebugTracerConfig(config)
+        ));
     }
 }
