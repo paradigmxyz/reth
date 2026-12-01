@@ -1,7 +1,10 @@
 //! The internal transaction pool implementation.
 
 use crate::{
-    config::{LocalTransactionConfig, TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER},
+    config::{
+        LocalTransactionConfig, TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER,
+        TXPOOL_MAX_LOCAL_ACCOUNT_SLOTS_PER_SENDER,
+    },
     error::{
         Eip4844PoolTransactionError, Eip7702PoolTransactionError, InvalidPoolTransactionError,
         PoolError, PoolErrorKind,
@@ -1653,9 +1656,9 @@ impl<T: PoolTransaction> AllTransactions<T> {
         let mut iter = txs.peekable();
 
         // Loop over all individual senders and update all affected transactions.
-        // One sender may have up to `max_account_slots` transactions here, which means, worst case
-        // `max_accounts_slots` need to be updated, for example if the first transaction is blocked
-        // due to too low base fee.
+        // One sender may have up to `max_account_slots` transactions here (more for local senders),
+        // which means, worst case all of them need to be updated, for example if the first
+        // transaction is blocked due to too low base fee.
         // However, we don't have to necessarily check every transaction of a sender. If no updates
         // are possible (nonce gap) then we can skip to the next sender.
 
@@ -1985,8 +1988,8 @@ impl<T: PoolTransaction> AllTransactions<T> {
     /// Additional checks for a new transaction.
     ///
     /// This will enforce all additional rules in the context of this pool, such as:
-    ///   - Spam protection: reject new non-local transaction from a sender that exhausted its slot
-    ///     capacity.
+    ///   - Spam protection: reject new transaction from a sender that exhausted its slot capacity.
+    ///     Local senders get at least [`TXPOOL_MAX_LOCAL_ACCOUNT_SLOTS_PER_SENDER`] slots.
     ///   - Gas limit: reject transactions if they exceed a block's maximum gas.
     ///   - Ensures transaction types are not conflicting for the sender: blob vs normal
     ///     transactions are mutually exclusive for the same sender.
@@ -1995,21 +1998,27 @@ impl<T: PoolTransaction> AllTransactions<T> {
         transaction: ValidPoolTransaction<T>,
         on_chain_nonce: u64,
     ) -> Result<ValidPoolTransaction<T>, InsertErr<T>> {
-        if !self.local_transactions_config.is_local(transaction.origin, transaction.sender_ref()) {
-            let current_txs =
-                self.tx_counter.get(&transaction.sender_id()).copied().unwrap_or_default();
+        let max_account_slots = if self
+            .local_transactions_config
+            .is_local(transaction.origin, transaction.sender_ref())
+        {
+            self.max_account_slots.max(TXPOOL_MAX_LOCAL_ACCOUNT_SLOTS_PER_SENDER)
+        } else {
+            self.max_account_slots
+        };
+        let current_txs =
+            self.tx_counter.get(&transaction.sender_id()).copied().unwrap_or_default();
 
-            // Reject transactions if sender's capacity is exceeded.
-            // If transaction's nonce matches on-chain nonce always let it through.
-            // Replacements of an existing transaction don't increase the sender's count.
-            if current_txs >= self.max_account_slots &&
-                transaction.nonce() > on_chain_nonce &&
-                !self.txs.contains_key(&transaction.transaction_id)
-            {
-                return Err(InsertErr::ExceededSenderTransactionsCapacity {
-                    transaction: Arc::new(transaction),
-                })
-            }
+        // Reject transactions if sender's capacity is exceeded.
+        // If transaction's nonce matches on-chain nonce always let it through.
+        // Replacements of an existing transaction don't increase the sender's count.
+        if current_txs >= max_account_slots &&
+            transaction.nonce() > on_chain_nonce &&
+            !self.txs.contains_key(&transaction.transaction_id)
+        {
+            return Err(InsertErr::ExceededSenderTransactionsCapacity {
+                transaction: Arc::new(transaction),
+            })
         }
         if transaction.gas_limit() > self.block_gas_limit {
             return Err(InsertErr::TxGasLimitMoreThanAvailableBlockGas {
@@ -3585,34 +3594,53 @@ mod tests {
     }
 
     #[test]
-    fn allow_local_spamming() {
+    fn caps_local_spamming() {
         let on_chain_balance = U256::from(1_000);
         let on_chain_nonce = 0;
-        let mut f = MockTransactionFactory::default();
-        let mut pool = AllTransactions::default();
 
-        let mut tx = MockTransaction::eip1559();
-        for _ in 0..pool.max_account_slots {
-            tx = tx.next();
-            pool.insert_tx(
-                f.validated_with_origin(TransactionOrigin::Local, tx.clone()),
-                on_chain_balance,
-                on_chain_nonce,
-            )
-            .unwrap();
+        // (configured max_account_slots, expected local sender capacity).
+        for (max_account_slots, local_slots) in [
+            (TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER, TXPOOL_MAX_LOCAL_ACCOUNT_SLOTS_PER_SENDER),
+            (
+                TXPOOL_MAX_LOCAL_ACCOUNT_SLOTS_PER_SENDER + 1,
+                TXPOOL_MAX_LOCAL_ACCOUNT_SLOTS_PER_SENDER + 1,
+            ),
+        ] {
+            let mut f = MockTransactionFactory::default();
+            let mut pool =
+                AllTransactions::new(&PoolConfig { max_account_slots, ..Default::default() });
+
+            let mut tx = MockTransaction::eip1559();
+            for _ in 0..local_slots {
+                tx = tx.next();
+                pool.insert_tx(
+                    f.validated_with_origin(TransactionOrigin::Local, tx.clone()),
+                    on_chain_balance,
+                    on_chain_nonce,
+                )
+                .unwrap();
+            }
+            let sender = f.ids.sender_id(tx.get_sender()).unwrap();
+            assert_eq!(pool.tx_count(sender), local_slots);
+
+            // a new nonce exceeds the local sender's capacity.
+            let err = pool
+                .insert_tx(
+                    f.validated_with_origin(TransactionOrigin::Local, tx.next()),
+                    on_chain_balance,
+                    on_chain_nonce,
+                )
+                .unwrap_err();
+            assert!(matches!(err, InsertErr::ExceededSenderTransactionsCapacity { .. }));
+
+            // a replacement at capacity is still accepted.
+            let replacement = f.validated_with_origin(
+                TransactionOrigin::Local,
+                tx.clone().rng_hash().inc_price_by(tx.get_gas_price()),
+            );
+            pool.insert_tx(replacement, on_chain_balance, on_chain_nonce).unwrap();
+            assert_eq!(pool.tx_count(sender), local_slots);
         }
-
-        assert_eq!(
-            pool.max_account_slots,
-            pool.tx_count(f.ids.sender_id(tx.get_sender()).unwrap())
-        );
-
-        pool.insert_tx(
-            f.validated_with_origin(TransactionOrigin::Local, tx.next()),
-            on_chain_balance,
-            on_chain_nonce,
-        )
-        .unwrap();
     }
 
     #[test]
