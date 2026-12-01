@@ -14,6 +14,9 @@ use tracing::trace;
 
 #[cfg(all(feature = "fuzz", dst))]
 use reth_db::{Database, DatabaseEnv};
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_db::mdbx::{lock_native_format, DatabaseEnvKind};
 #[cfg(not(all(feature = "fuzz", dst)))]
 use reth_libmdbx::{
     DatabaseFlags, Environment, EnvironmentFlags, Geometry, Mode, SyncMode, WriteFlags, RO,
@@ -49,7 +52,7 @@ impl SlotPreimages {
         const GIGABYTE: usize = 1024 * 1024 * 1024;
         const TERABYTE: usize = GIGABYTE * 1024;
 
-        reth_db::mdbx::ensure_native_format(path)?;
+        let _format_lock = lock_native_format(path, DatabaseEnvKind::RW)?;
 
         let mut builder = Environment::builder();
         builder.set_max_dbs(1);

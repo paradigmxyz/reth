@@ -23,7 +23,7 @@ use reth_libmdbx::{
 use reth_storage_errors::db::LogLevel;
 use rustc_hash::FxHashMap;
 use std::{
-    fs,
+    fs::{self, File},
     ops::{Deref, Range},
     path::{Path, PathBuf},
     sync::Arc,
@@ -460,7 +460,17 @@ impl DatabaseEnv {
         kind: DatabaseEnvKind,
         args: DatabaseArguments,
     ) -> Result<Self, DatabaseError> {
-        ensure_native_format(path)?;
+        let format_lock = lock_native_format(path, kind)?;
+        Self::open_with_format_lock(path, kind, args, format_lock)
+    }
+
+    /// Opens native files while retaining the caller's directory-format claim.
+    pub(crate) fn open_with_format_lock(
+        path: &Path,
+        kind: DatabaseEnvKind,
+        args: DatabaseArguments,
+        _format_lock: Option<File>,
+    ) -> Result<Self, DatabaseError> {
         let _lock_file = if kind.is_rw() {
             StorageLock::try_acquire(path)
                 .map_err(|err| DatabaseError::Other(err.to_string()))?
@@ -755,6 +765,43 @@ impl Deref for DatabaseEnv {
 
     fn deref(&self) -> &Self::Target {
         &self.inner
+    }
+}
+
+/// Claims a database directory while checking its format and opening native files.
+///
+/// Callers must retain the returned file until MDBX has opened its data files. On Unix this
+/// takes a nonblocking shared directory lock, excluding DST's exclusive format claim without
+/// excluding other native opens. Writable opens create a missing directory; read-only opens
+/// do not. Existing data-file paths and non-Unix platforms, where DST is unsupported,
+/// return `None` after checking the format.
+pub fn lock_native_format(
+    path: &Path,
+    kind: DatabaseEnvKind,
+) -> Result<Option<File>, DatabaseError> {
+    #[cfg(unix)]
+    {
+        match fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => return Ok(None),
+            Ok(_) => {}
+            Err(cause) if cause.kind() == std::io::ErrorKind::NotFound && kind.is_rw() => {
+                reth_fs_util::create_dir_all(path)
+                    .map_err(|cause| DatabaseError::Other(cause.to_string()))?;
+            }
+            Err(cause) => return Err(DatabaseError::Custom(Arc::new(cause))),
+        }
+        let directory = File::open(path).map_err(|cause| DatabaseError::Custom(Arc::new(cause)))?;
+        directory.try_lock_shared().map_err(|cause| {
+            DatabaseError::Other(format!("database backend selection is already locked: {cause}"))
+        })?;
+        ensure_native_format(path)?;
+        Ok(Some(directory))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = kind;
+        ensure_native_format(path)?;
+        Ok(None)
     }
 }
 

@@ -78,7 +78,7 @@ fn is_zfs(_path: &Path) -> std::io::Result<bool> {
 /// [`init_db`].
 pub fn create_db<P: AsRef<Path>>(path: P, args: DatabaseArguments) -> eyre::Result<DatabaseEnv> {
     let rpath = path.as_ref();
-    crate::implementation::mdbx::ensure_native_format(rpath)?;
+    let format_lock = lock_native_format(rpath, DatabaseEnvKind::RW)?;
     warn_if_zfs(rpath);
 
     if is_database_empty(rpath) {
@@ -93,7 +93,7 @@ pub fn create_db<P: AsRef<Path>>(path: P, args: DatabaseArguments) -> eyre::Resu
         }
     }
 
-    Ok(DatabaseEnv::open(rpath, DatabaseEnvKind::RW, args)?)
+    Ok(DatabaseEnv::open_with_format_lock(rpath, DatabaseEnvKind::RW, args, format_lock)?)
 }
 
 /// Opens up an existing database or creates a new one at the specified path. Creates tables defined

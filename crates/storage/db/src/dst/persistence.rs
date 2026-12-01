@@ -41,6 +41,11 @@ pub(super) fn open(
     if !directory.metadata().map_err(io_error)?.is_dir() {
         return Err(error("DST database path is not a directory"))
     }
+    // Native and DST opens claim the same directory before inspecting either format. The
+    // nonblocking lock also excludes another process initializing a previously empty directory.
+    directory
+        .try_lock()
+        .map_err(|cause| error(format!("database backend selection is already locked: {cause}")))?;
     for native in [c"mdbx.dat", c"mdbx.lck", c"data.mdb", c"lock.mdb"] {
         if entry_exists(&directory, native)? {
             return Err(error("refusing to open native database files with the DST backend"))
