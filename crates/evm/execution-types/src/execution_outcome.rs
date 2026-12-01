@@ -38,6 +38,18 @@ impl ChangedAccount {
     pub const fn empty(address: Address) -> Self {
         Self { address, nonce: 0, balance: U256::ZERO }
     }
+
+    /// Returns the accounts in `bundle` that exist after execution, with their new nonce and
+    /// balance. Destroyed accounts are skipped.
+    pub(crate) fn in_bundle(bundle: &BundleState) -> impl Iterator<Item = Self> + '_ {
+        bundle.state().iter().filter_map(|(address, account)| {
+            account.info.as_ref().map(|info| Self {
+                address: *address,
+                nonce: info.nonce,
+                balance: info.balance,
+            })
+        })
+    }
 }
 
 /// Represents the outcome of block execution, including post-execution changes and reverts.
@@ -384,9 +396,7 @@ impl<T> ExecutionOutcome<T> {
     /// and maps them into `ChangedAccount` instances, which include the address, nonce, and
     /// balance.
     pub fn changed_accounts(&self) -> impl Iterator<Item = ChangedAccount> + '_ {
-        self.accounts_iter().filter_map(|(addr, acc)| acc.map(|acc| (addr, acc))).map(
-            |(address, acc)| ChangedAccount { address, nonce: acc.nonce, balance: acc.balance },
-        )
+        ChangedAccount::in_bundle(&self.bundle)
     }
 }
 

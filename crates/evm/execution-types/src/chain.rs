@@ -68,7 +68,10 @@ impl<R> ChainExecutionOutcome<R> {
     ) -> (&BundleState, &[Vec<R>], BlockNumber, &[Requests]) {
         match self {
             Self::Owned(outcome) => {
-                (&outcome.bundle, &outcome.receipts, outcome.first_block, &outcome.requests)
+                // Destructured exhaustively so that adding or renaming an `ExecutionOutcome` field
+                // fails to compile here: `ExecutionOutcomeRef` must serialize exactly like it.
+                let ExecutionOutcome { bundle, receipts, first_block, requests } = outcome.as_ref();
+                (bundle, receipts, *first_block, requests)
             }
             Self::Shared { output, .. } => (
                 &output.state,
@@ -404,13 +407,7 @@ impl<N: NodePrimitives> Chain<N> {
 
     /// Returns changed accounts without materializing a shared execution outcome.
     pub fn changed_accounts(&self) -> impl Iterator<Item = ChangedAccount> + '_ {
-        self.state().state().iter().filter_map(|(address, account)| {
-            account.info.as_ref().map(|info| ChangedAccount {
-                address: *address,
-                nonce: info.nonce,
-                balance: info.balance,
-            })
-        })
+        ChangedAccount::in_bundle(self.state())
     }
 
     /// Returns an owned mutable execution outcome, copying shared data only on mutation.
