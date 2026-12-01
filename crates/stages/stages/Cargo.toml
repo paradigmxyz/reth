@@ -47,6 +47,7 @@ reth-storage-overlay = { workspace = true, optional = true }
 reth-testing-utils = { workspace = true, optional = true }
 
 alloy-eip7928.workspace = true
+alloy-genesis.workspace = true
 alloy-primitives.workspace = true
 alloy-consensus.workspace = true
 alloy-rlp.workspace = true
@@ -86,7 +87,6 @@ reth-trie = { workspace = true, features = ["test-utils"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-network-peers.workspace = true
 
-alloy-genesis.workspace = true
 alloy-eips.workspace = true
 alloy-primitives = { workspace = true, features = ["getrandom", "rand"] }
 reth-db-common.workspace = true
