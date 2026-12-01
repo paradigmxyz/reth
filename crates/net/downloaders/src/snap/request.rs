@@ -216,5 +216,8 @@ struct VerificationTask<O> {
     // The responder to penalize if verification rejects its response.
     peer_id: PeerId,
     // Verification is inline in simulation and uses the blocking pool otherwise.
-    fut: Either<Ready<Result<O, RequestError>>, tokio::task::JoinHandle<Result<O, RequestError>>>,
+    fut: VerificationFuture<O>,
 }
+
+type VerificationFuture<O> =
+    Either<Ready<Result<O, RequestError>>, tokio::task::JoinHandle<Result<O, RequestError>>>;
