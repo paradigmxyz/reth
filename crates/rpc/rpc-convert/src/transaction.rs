@@ -372,6 +372,9 @@ pub enum EthTxEnvError {
     /// EIP-7702 transaction has no call target.
     #[error("EIP-7702 authorization list has invalid fields")]
     AuthorizationListInvalidFields,
+    /// EIP-1559 fee fields are set before London.
+    #[error("maxFeePerGas and maxPriorityFeePerGas are not valid before London is active")]
+    DynamicFeesBeforeLondon,
 }
 
 impl<Env> TryIntoTxEnv<RecoveredTxEnvelope, Env> for TransactionRequest
@@ -418,6 +421,13 @@ pub fn normalize_transaction_request(
         return Err(crate::CallFeesError::BlobTransactionMissingBlobHashes.into())
     }
     let input = request.input.clone().try_into_unique_input()?;
+    // As in geth, the fork check comes before the fee checks: before London the fee fields
+    // describe no transaction, whatever their values.
+    if (request.max_fee_per_gas.is_some() || request.max_priority_fee_per_gas.is_some()) &&
+        !evm_env.spec_id().into().enables(evm2::SpecId::LONDON)
+    {
+        return Err(EthTxEnvError::DynamicFeesBeforeLondon)
+    }
     let fees = CallFees::ensure_fees(
         request.gas_price.map(U256::from),
         request.max_fee_per_gas.map(U256::from),

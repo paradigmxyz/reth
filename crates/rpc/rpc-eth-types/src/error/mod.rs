@@ -480,6 +480,9 @@ impl From<EthTxEnvError> for EthApiError {
             EthTxEnvError::AuthorizationListInvalidFields => {
                 Self::InvalidTransaction(RpcInvalidTransactionError::AuthorizationListInvalidFields)
             }
+            EthTxEnvError::DynamicFeesBeforeLondon => {
+                Self::InvalidTransaction(RpcInvalidTransactionError::TxTypeNotSupported)
+            }
         }
     }
 }
