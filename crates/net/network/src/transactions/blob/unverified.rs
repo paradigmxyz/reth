@@ -98,7 +98,7 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
             return Err(StoreError::NoRoom)
         }
         self.body = Some((peer, tx));
-        self.bytes += size;
+        self.bytes = size;
         Ok(size)
     }
 
@@ -172,7 +172,7 @@ mod tests {
         let (tx, cells) = blob_tx_without_blobs(1);
         let peer = PeerId::random();
         let mut unverified = UnverifiedBlobTx::default();
-        assert!(unverified.body(peer, tx, usize::MAX).is_ok());
+        unverified.body(peer, tx, usize::MAX).unwrap();
         assert!(!unverified.is_ready(DATA_COLUMNS));
         let data = cells.matching_cells(DATA_COLUMNS).unwrap();
         assert_eq!(unverified.cells(DATA_COLUMNS, data), Ok(()));
@@ -186,7 +186,7 @@ mod tests {
     fn cells_of_several_blobs_from_several_replies_are_merged() {
         let (tx, cells) = blob_tx_without_blobs(3);
         let mut unverified = UnverifiedBlobTx::default();
-        assert!(unverified.body(PeerId::random(), tx, usize::MAX).is_ok());
+        unverified.body(PeerId::random(), tx, usize::MAX).unwrap();
         let (low, high) = (BlobCellMask::from_bits(0b0011), BlobCellMask::from_bits(0b1100));
         assert_eq!(unverified.cells(high, cells.matching_cells(high).unwrap()), Ok(()));
         assert_eq!(unverified.cells(low, cells.matching_cells(low).unwrap()), Ok(()));
@@ -236,7 +236,7 @@ mod tests {
         let (tx, _) = blob_tx_without_blobs(1);
         let (first, second) = (PeerId::random(), PeerId::random());
         let mut unverified = UnverifiedBlobTx::default();
-        assert!(unverified.body(first, tx.clone(), usize::MAX).is_ok());
+        unverified.body(first, tx.clone(), usize::MAX).unwrap();
         assert_eq!(unverified.body(second, tx, usize::MAX), Err(StoreError::Duplicate));
         assert_eq!(unverified.body.unwrap().0, first);
     }
@@ -246,8 +246,8 @@ mod tests {
         let (tx, cells) = blob_tx_without_blobs(1);
         let mask = BlobCellMask::from_bits(1);
         let mut unverified = UnverifiedBlobTx::default();
-        assert!(unverified.body(PeerId::random(), tx, usize::MAX).is_ok());
-        assert!(unverified.cells(mask, cells.matching_cells(mask).unwrap()).is_ok());
+        unverified.body(PeerId::random(), tx, usize::MAX).unwrap();
+        assert_eq!(unverified.cells(mask, cells.matching_cells(mask).unwrap()), Ok(()));
         assert_eq!(
             unverified.cells(mask, cells.matching_cells(mask).unwrap()),
             Err(StoreError::Duplicate)
@@ -266,12 +266,12 @@ mod tests {
             unverified.cells(mask, cells.matching_cells(mask).unwrap()),
             Err(StoreError::Invalid)
         );
-        assert!(unverified.body(PeerId::random(), tx, usize::MAX).is_ok());
+        unverified.body(PeerId::random(), tx, usize::MAX).unwrap();
         assert_eq!(
             unverified.cells(mask, single.matching_cells(mask).unwrap()),
             Err(StoreError::Invalid)
         );
-        assert!(unverified.cells(mask, cells.matching_cells(mask).unwrap()).is_ok());
+        assert_eq!(unverified.cells(mask, cells.matching_cells(mask).unwrap()), Ok(()));
         assert_eq!(unverified.columns(), mask);
     }
 
