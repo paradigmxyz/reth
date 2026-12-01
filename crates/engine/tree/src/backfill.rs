@@ -7,13 +7,14 @@
 //!
 //! These modes are mutually exclusive and the node can only be in one mode at a time.
 
+use crate::engine::EngineApiKind;
 use alloy_primitives::B256;
 use futures::FutureExt;
 use reth_provider::providers::ProviderNodeTypes;
 use reth_stages_api::{ControlFlow, Pipeline, PipelineError, PipelineTarget, PipelineWithResult};
 use reth_tasks::Runtime;
 use std::task::{ready, Context, Poll};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tracing::trace;
 
 /// Represents the state of the backfill synchronization process.
@@ -99,15 +100,37 @@ pub struct PipelineSync<N: ProviderNodeTypes> {
     pipeline_state: PipelineState<N>,
     /// Pending target block for the pipeline to sync
     pending_pipeline_target: Option<PipelineTarget>,
+    /// Moves the tip of a running pipeline, so the headers stage can move a stalled download to
+    /// the latest target.
+    tip_tx: Option<watch::Sender<B256>>,
+    /// Picks the target a running pipeline follows: the forkchoice head on the OP Stack, the
+    /// finalized block otherwise, matching the backfill target the engine picks.
+    engine_kind: EngineApiKind,
 }
 
 impl<N: ProviderNodeTypes> PipelineSync<N> {
     /// Create a new instance.
-    pub fn new(pipeline: Pipeline<N>, pipeline_task_spawner: Runtime) -> Self {
+    pub fn new(
+        pipeline: Pipeline<N>,
+        pipeline_task_spawner: Runtime,
+        engine_kind: EngineApiKind,
+    ) -> Self {
         Self {
             pipeline_task_spawner,
+            tip_tx: pipeline.tip_sender(),
             pipeline_state: PipelineState::Idle(Some(Box::new(pipeline))),
             pending_pipeline_target: None,
+            engine_kind,
+        }
+    }
+
+    /// Moves the tip of a running pipeline to `target`.
+    fn update_running_target(&self, target: B256) {
+        if self.is_pipeline_active() &&
+            !target.is_zero() &&
+            let Some(tip_tx) = &self.tip_tx
+        {
+            tip_tx.send_replace(target);
         }
     }
 
@@ -194,7 +217,14 @@ impl<N: ProviderNodeTypes> BackfillSync for PipelineSync<N> {
     fn on_action(&mut self, event: BackfillAction) {
         match event {
             BackfillAction::Start(target) => self.set_pipeline_sync_target(target),
-            // Ordinary backfill finishes its current range before the engine re-evaluates FCU.
+            // A run finishes its current range before the engine re-evaluates FCU, unless its
+            // header download stalls: then the headers stage moves to the latest target.
+            BackfillAction::UpdateTarget(head) if self.engine_kind.is_opstack() => {
+                self.update_running_target(head)
+            }
+            BackfillAction::UpdateFinalized(finalized) if !self.engine_kind.is_opstack() => {
+                self.update_running_target(finalized)
+            }
             BackfillAction::UpdateTarget(_) | BackfillAction::UpdateFinalized(_) => {}
         }
     }
@@ -260,9 +290,13 @@ mod tests {
     use reth_ethereum_primitives::EthPrimitives;
     use reth_network_p2p::test_utils::TestFullBlockClient;
     use reth_primitives_traits::{NodePrimitives, SealedHeader};
-    use reth_provider::test_utils::MockNodeTypesWithDB;
-    use reth_stages::ExecOutput;
+    use reth_provider::test_utils::{
+        create_test_provider_factory_with_chain_spec, MockNodeTypesWithDB,
+    };
+    use reth_prune_types::PruneModes;
+    use reth_stages::{test_utils::TestStages, ExecOutput};
     use reth_stages_api::StageCheckpoint;
+    use reth_static_file::StaticFileProducer;
     use reth_tasks::Runtime;
     use std::{collections::VecDeque, future::poll_fn, sync::Arc, task::Waker};
 
@@ -290,7 +324,8 @@ mod tests {
                 ))]))
                 .build(chain_spec);
 
-            let pipeline_sync = PipelineSync::new(pipeline, Runtime::test());
+            let pipeline_sync =
+                PipelineSync::new(pipeline, Runtime::test(), EngineApiKind::Ethereum);
             let client = TestFullBlockClient::default();
             let header = Header {
                 base_fee_per_gas: Some(7),
@@ -380,6 +415,77 @@ mod tests {
 
         assert_matches!(poll!(poll_fn(|cx| pipeline_sync.poll(cx))), Poll::Pending);
         assert!(pipeline_sync.is_pipeline_idle());
+    }
+
+    /// Starts a pipeline run towards `B256::repeat_byte(1)`.
+    async fn start_run(pipeline_sync: &mut PipelineSync<MockNodeTypesWithDB>) {
+        let start = B256::repeat_byte(1);
+        pipeline_sync.on_action(BackfillAction::Start(PipelineTarget::Sync(start)));
+        assert_matches!(
+            poll!(poll_fn(|cx| pipeline_sync.poll(cx))),
+            Poll::Ready(BackfillEvent::Started(_))
+        );
+    }
+
+    fn pipeline_with_tip() -> (Pipeline<MockNodeTypesWithDB>, watch::Receiver<B256>) {
+        let (tip_tx, tip_rx) = watch::channel(B256::ZERO);
+        let provider_factory = create_test_provider_factory_with_chain_spec(MAINNET.clone());
+        let pipeline = Pipeline::<MockNodeTypesWithDB>::builder()
+            .add_stages(TestStages::new(
+                VecDeque::from([Ok(ExecOutput::done(StageCheckpoint::new(1)))]),
+                Default::default(),
+            ))
+            .with_tip_sender(tip_tx)
+            .build(
+                provider_factory.clone(),
+                StaticFileProducer::new(provider_factory, PruneModes::default()),
+            );
+        (pipeline, tip_rx)
+    }
+
+    /// A running pipeline follows the target the engine would start the next run with, so a
+    /// header download that stalls can move to it. Off the OP Stack that is the finalized block.
+    #[tokio::test]
+    async fn running_pipeline_follows_the_finalized_block() {
+        let (pipeline, mut tip_rx) = pipeline_with_tip();
+        let mut pipeline_sync =
+            PipelineSync::new(pipeline, Runtime::test(), EngineApiKind::Ethereum);
+        start_run(&mut pipeline_sync).await;
+        tip_rx.wait_for(|tip| *tip == B256::repeat_byte(1)).await.unwrap();
+
+        let finalized = B256::repeat_byte(3);
+        pipeline_sync.on_action(BackfillAction::UpdateFinalized(finalized));
+        pipeline_sync.on_action(BackfillAction::UpdateTarget(B256::repeat_byte(2)));
+
+        assert_eq!(*tip_rx.borrow(), finalized);
+    }
+
+    /// On the OP Stack a running pipeline follows the forkchoice head.
+    #[tokio::test]
+    async fn running_op_pipeline_follows_the_head() {
+        let (pipeline, mut tip_rx) = pipeline_with_tip();
+        let mut pipeline_sync =
+            PipelineSync::new(pipeline, Runtime::test(), EngineApiKind::OpStack);
+        start_run(&mut pipeline_sync).await;
+        tip_rx.wait_for(|tip| *tip == B256::repeat_byte(1)).await.unwrap();
+
+        let head = B256::repeat_byte(2);
+        pipeline_sync.on_action(BackfillAction::UpdateTarget(head));
+        pipeline_sync.on_action(BackfillAction::UpdateFinalized(B256::repeat_byte(3)));
+
+        assert_eq!(*tip_rx.borrow(), head);
+    }
+
+    /// Target updates leave the tip of an idle pipeline alone: the next run sets its own.
+    #[tokio::test]
+    async fn idle_pipeline_ignores_target_updates() {
+        let (pipeline, tip_rx) = pipeline_with_tip();
+        let mut pipeline_sync =
+            PipelineSync::new(pipeline, Runtime::test(), EngineApiKind::OpStack);
+
+        pipeline_sync.on_action(BackfillAction::UpdateTarget(B256::repeat_byte(2)));
+
+        assert_eq!(*tip_rx.borrow(), B256::ZERO);
     }
 
     #[reth_concurrency::test]

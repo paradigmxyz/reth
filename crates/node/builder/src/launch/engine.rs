@@ -17,7 +17,7 @@ use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_db::{database_metrics::DatabaseMetrics, Database};
 use reth_engine_tree::{
     chain::{ChainEvent, FromOrchestrator},
-    engine::{EngineApiKind, EngineApiRequest, EngineRequestHandler},
+    engine::{EngineApiRequest, EngineRequestHandler},
     launch::EngineOrchestratorBuilder,
     tree::TreeConfig,
 };
@@ -283,11 +283,7 @@ impl<B> EngineNodeLauncher<B> {
             // during this run.
             .maybe_store_messages(node_config.debug.engine_api_store.clone());
 
-        let engine_kind = if ctx.chain_spec().is_optimism() {
-            EngineApiKind::OpStack
-        } else {
-            EngineApiKind::Ethereum
-        };
+        let engine_kind = crate::sync::engine_kind(&*ctx.chain_spec());
 
         let (backfill_client, backfill_factory) =
             (network_client.clone(), ctx.provider_factory().clone());

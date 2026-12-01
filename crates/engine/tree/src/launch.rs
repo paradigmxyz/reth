@@ -119,8 +119,9 @@ where
     pub fn build(
         self,
     ) -> EngineOrchestrator<N::Payload, N::Primitives, Client, S, PipelineSync<N>> {
+        let engine_kind = self.engine_kind;
         let Ok(orchestrator) = self.build_with_backfill(|pipeline, runtime| {
-            Ok::<_, Infallible>(PipelineSync::new(pipeline, runtime))
+            Ok::<_, Infallible>(PipelineSync::new(pipeline, runtime, engine_kind))
         });
         orchestrator
     }
