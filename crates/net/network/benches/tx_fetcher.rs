@@ -18,7 +18,7 @@ use reth_network::{
         announcement::{AnnouncedTransaction, TransactionMetadata},
         constants::tx_fetcher::MAX_COUNT_EAGER_CANDIDATE_PEERS_PER_HASH,
         fetcher::TransactionFetcher,
-        PeerMetadata,
+        PeerMetadata, TransactionFetcherConfig,
     },
 };
 use reth_network_api::PeerRequest;
@@ -35,6 +35,11 @@ const TXS: usize = 4096;
 const TX_SIZE: usize = 512;
 /// Transaction type announced for every transaction.
 const TX_TYPE: u8 = 2;
+/// Number of peers that fill the fetcher in the capacity scenario, few enough that each stays
+/// below the per peer limit.
+const AT_CAPACITY_PEERS: usize = 8;
+/// Number of one-hash announcements made to the fetcher at capacity.
+const AT_CAPACITY_MESSAGES: usize = 512;
 
 /// A fetcher with mock peer sessions.
 struct Rig {
@@ -174,6 +179,36 @@ fn bench_announce(c: &mut Criterion) {
         b.iter_batched_ref(
             || Rig::new(PEERS),
             |rig| rig.announce_disjoint(&fixtures.announcement),
+            BatchSize::PerIteration,
+        )
+    });
+
+    // The fetcher is at capacity and one more peer announces new hashes one message at a time, so
+    // every message evicts a hash of a peer that tracks the most hashes.
+    let capacity =
+        TransactionFetcherConfig::default().max_capacity_cache_txns_pending_fetch as usize;
+    let announcement = announcement_of(&pooled_txs(capacity + AT_CAPACITY_MESSAGES));
+    let (tracked, announced) = announcement.split_at(capacity);
+    let announcer = peer_id(AT_CAPACITY_PEERS);
+
+    // sanity check the workload: the peers fill the fetcher exactly
+    let mut rig = Rig::new(AT_CAPACITY_PEERS);
+    rig.announce_disjoint(tracked);
+    assert_eq!(rig.fetcher.num_hashes(), capacity);
+
+    group.throughput(Throughput::Elements(AT_CAPACITY_MESSAGES as u64));
+    group.bench_function("at_capacity", |b| {
+        b.iter_batched_ref(
+            || {
+                let mut rig = Rig::new(AT_CAPACITY_PEERS);
+                rig.announce_disjoint(tracked);
+                rig
+            },
+            |rig| {
+                for tx in announced {
+                    rig.fetcher.on_announcement(announcer, [*tx]);
+                }
+            },
             BatchSize::PerIteration,
         )
     });
