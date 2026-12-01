@@ -30,11 +30,6 @@ pub(super) enum ArenaSparseNodeState {
 }
 
 impl ArenaSparseNodeState {
-    /// Converts into a [`Self::Dirty`] if it's not already.
-    pub(super) const fn to_dirty(&self) -> Self {
-        Self::Dirty
-    }
-
     /// Returns the [`RlpNode`] cached on the state, if there is one.
     pub(super) const fn cached_rlp_node(&self) -> Option<&RlpNode> {
         match self {
@@ -68,27 +63,44 @@ impl BranchChildren {
         Self { data: [BranchChild::EMPTY; 16], len: 0 }
     }
 
+    /// Appends a child.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the branch already has 16 children.
     #[inline]
-    pub(super) fn push(&mut self, child: BranchChild) {
+    pub(super) const fn push(&mut self, child: BranchChild) {
         let idx = self.len as usize;
-        debug_assert!(idx < 16);
+        // Indexing `data` already panics once 16 children are stored.
         self.data[idx] = child;
         self.len += 1;
     }
 
+    /// Inserts a child at dense position `index`, shifting later children up.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` is greater than the number of children or the branch is full.
     #[inline]
     pub(super) fn insert(&mut self, index: usize, child: BranchChild) {
         let len = self.len as usize;
-        debug_assert!(index <= len && len < 16);
+        // `copy_within` panics when `index > len` (start after end) or `len == 16` (destination
+        // past the end), so no separate check is needed.
         self.data.copy_within(index..len, index + 1);
         self.data[index] = child;
         self.len = (len + 1) as u8;
     }
 
+    /// Removes and returns the child at dense position `index`, shifting later children down.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `index` is not below the number of children.
     #[inline]
     pub(super) fn remove(&mut self, index: usize) -> BranchChild {
         let len = self.len as usize;
-        debug_assert!(index < len);
+        // `copy_within` below panics when `index >= len` (start after end), before `len` is
+        // updated.
         let removed = self.data[index];
         self.data.copy_within(index + 1..len, index);
         self.len = (len - 1) as u8;
@@ -131,18 +143,28 @@ impl DerefMut for BranchChildren {
 impl IndexOps<BranchChildIdx> for BranchChildren {
     type Output = BranchChild;
 
+    /// # Panics
+    ///
+    /// Panics if `idx` is not below the number of children, like indexing the slice would. A stale
+    /// index must not silently read a vacated slot past the end.
     #[inline]
     fn index(&self, idx: BranchChildIdx) -> &Self::Output {
-        debug_assert!(idx.get() < self.len as usize);
-        &self.data[idx.get() & 15]
+        let idx = idx.get();
+        assert!(idx < self.len as usize, "stale branch child index");
+        // `len <= 16`, so the mask only drops the redundant bounds check on `data`.
+        &self.data[idx & 15]
     }
 }
 
 impl IndexMut<BranchChildIdx> for BranchChildren {
+    /// # Panics
+    ///
+    /// Panics if `idx` is not below the number of children.
     #[inline]
     fn index_mut(&mut self, idx: BranchChildIdx) -> &mut Self::Output {
-        debug_assert!(idx.get() < self.len as usize);
-        &mut self.data[idx.get() & 15]
+        let idx = idx.get();
+        assert!(idx < self.len as usize, "stale branch child index");
+        &mut self.data[idx & 15]
     }
 }
 
@@ -476,5 +498,78 @@ impl ArenaSparseNode {
                 Self::Extension { key, child }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_trie::TrieMask;
+
+    fn children(len: usize) -> BranchChildren {
+        (0..len).map(|i| BranchChild::revealed(Index::new(i))).collect()
+    }
+
+    #[test]
+    fn indexes_by_dense_child_index() {
+        let mut c = children(3);
+        let idx = BranchChildIdx::new(TrieMask::new(0b1011), 3).unwrap();
+        assert_eq!(c[idx].revealed_index(), Some(Index::new(2)));
+        c[idx] = BranchChild::revealed(Index::new(7));
+        assert_eq!(c[2].revealed_index(), Some(Index::new(7)));
+    }
+
+    #[test]
+    #[should_panic(expected = "stale branch child index")]
+    fn stale_dense_index_panics() {
+        // The index was computed for a branch with two children, but only one remains.
+        let mut c = children(2);
+        let idx = BranchChildIdx::new(TrieMask::new(0b11), 1).unwrap();
+        c.remove(1);
+        let _ = c[idx];
+    }
+
+    #[test]
+    #[should_panic(expected = "stale branch child index")]
+    fn stale_dense_index_panics_mutably() {
+        let mut c = children(2);
+        let idx = BranchChildIdx::new(TrieMask::new(0b11), 1).unwrap();
+        c.remove(1);
+        c[idx] = BranchChild::EMPTY;
+    }
+
+    #[test]
+    #[should_panic]
+    fn pushing_a_seventeenth_child_panics() {
+        children(16).push(BranchChild::EMPTY);
+    }
+
+    #[test]
+    #[should_panic]
+    fn inserting_into_a_full_branch_panics() {
+        children(16).insert(3, BranchChild::EMPTY);
+    }
+
+    #[test]
+    #[should_panic]
+    fn inserting_past_the_end_panics() {
+        children(2).insert(3, BranchChild::EMPTY);
+    }
+
+    #[test]
+    #[should_panic]
+    fn removing_past_the_end_panics() {
+        children(2).remove(2);
+    }
+
+    #[test]
+    fn insert_and_remove_keep_order() {
+        let mut c = children(3);
+        c.insert(1, BranchChild::revealed(Index::new(9)));
+        let order: Vec<_> = c.iter().map(|c| c.revealed_index().unwrap().get()).collect();
+        assert_eq!(order, [0, 9, 1, 2]);
+        assert_eq!(c.remove(0).revealed_index(), Some(Index::new(0)));
+        let order: Vec<_> = c.iter().map(|c| c.revealed_index().unwrap().get()).collect();
+        assert_eq!(order, [9, 1, 2]);
     }
 }

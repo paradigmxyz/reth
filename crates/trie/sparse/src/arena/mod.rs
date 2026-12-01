@@ -112,12 +112,6 @@ fn branch_data(arena: &NodeArena, idx: Index) -> &ArenaSparseNodeBranch {
     arena[branch_idx(arena, idx).expect("node must be a branch or extension")].branch_ref()
 }
 
-/// Returns the mutable branch data for a branch or extension node.
-fn branch_data_mut(arena: &mut NodeArena, idx: Index) -> &mut ArenaSparseNodeBranch {
-    let idx = branch_idx(arena, idx).expect("node must be a branch or extension");
-    arena[idx].branch_mut()
-}
-
 /// Returns the cached or dirty state for a node, following extension and subtrie roots.
 fn node_state_ref(arena: &NodeArena, idx: Index) -> Option<&ArenaSparseNodeState> {
     match &arena[idx] {
@@ -137,6 +131,16 @@ fn node_tree_mask_bit(arena: &NodeArena, idx: Index) -> bool {
         ArenaSparseNode::Subtrie(subtrie) => node_tree_mask_bit(&subtrie.arena, subtrie.root),
         _ => false,
     }
+}
+
+/// Fails hashing when an arena tracks more dirty leaves than are reachable through dirty
+/// branches: some change dirtied a node without marking its ancestors, so their cached hashes are
+/// stale and the computed root would be wrong.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn unreachable_dirty_leaves(expected: u64, found: u64) -> ! {
+    panic!("{expected} dirty leaves tracked but {found} reachable through dirty branches")
 }
 
 /// Fails branch encoding when the branch masks give a blinded child a hash bit but its RLP is
@@ -710,6 +714,10 @@ struct HashTarget<'a> {
     root: Index,
     base_path: Nibbles,
     updates: &'a mut Option<SparseTrieUpdates>,
+    /// The number of dirty leaves the arena holds, when it is tracked (subtries track it).
+    /// Hashing checks that it reaches exactly that many, which fails if a dirty leaf sits below a
+    /// branch that was not marked dirty and would otherwise keep a stale hash.
+    dirty_leaves: Option<u64>,
 }
 
 /// A subtrie within the arena-based parallel sparse trie.
@@ -1380,15 +1388,9 @@ impl ArenaParallelSparseTrie {
         self.recycle_subtrie_from_idx(subtrie_idx);
 
         trace!(target: TRACE_TARGET, "Unwrapping empty subtrie, removing child slot");
-        let parent_branch = branch_data_mut(&mut self.upper_arena, parent_idx);
-        let child_idx = BranchChildIdx::new(parent_branch.state_mask, child_nibble)
-            .expect("child nibble not found in parent state_mask");
-
-        parent_branch.children.remove(child_idx.get());
-        parent_branch.unset_child_bit(child_nibble);
+        debug_assert_eq!(cursor.head().expect("cursor has parent").index, parent_idx);
         // The branch structure changed (child removed), so any cached RLP is stale.
-        parent_branch.state = parent_branch.state.to_dirty();
-        cursor.mark_head_dirty();
+        cursor.remove_head_branch_child(&mut self.upper_arena, child_nibble);
 
         self.maybe_collapse_or_remove_branch(cursor);
     }
@@ -1467,14 +1469,7 @@ impl ArenaParallelSparseTrie {
                 if branch_child_idx != branch_node_idx {
                     self.upper_arena.remove(branch_child_idx);
                 }
-                let parent_idx = cursor.head().expect("cursor is non-empty").index;
-                let parent_branch = branch_data_mut(&mut self.upper_arena, parent_idx);
-                let child_idx = BranchChildIdx::new(parent_branch.state_mask, branch_nibble)
-                    .expect("child nibble not found in parent state_mask");
-                parent_branch.children.remove(child_idx.get());
-                parent_branch.unset_child_bit(branch_nibble);
-                parent_branch.state = parent_branch.state.to_dirty();
-                cursor.mark_head_dirty();
+                cursor.remove_head_branch_child(&mut self.upper_arena, branch_nibble);
                 continue; // re-check the parent
             }
 
@@ -1504,11 +1499,7 @@ impl ArenaParallelSparseTrie {
 
             if is_empty_subtrie {
                 self.recycle_subtrie_from_idx(child_idx);
-                let branch = branch_data_mut(&mut self.upper_arena, branch_node_idx);
-                branch.children.remove(0);
-                branch.unset_child_bit(remaining_nibble);
-                branch.state = branch.state.to_dirty();
-                cursor.mark_head_dirty();
+                cursor.remove_head_branch_child(&mut self.upper_arena, remaining_nibble);
                 continue; // now count == 0, will be handled next iteration
             }
 
@@ -1602,7 +1593,13 @@ impl ArenaParallelSparseTrie {
         buffers: &mut ArenaTrieBuffers,
         new_epoch: TrieNodeEpoch,
     ) -> RlpNode {
-        let mut targets = [HashTarget { arena, root, base_path, updates: &mut buffers.updates }];
+        let mut targets = [HashTarget {
+            arena,
+            root,
+            base_path,
+            updates: &mut buffers.updates,
+            dirty_leaves: None,
+        }];
         Self::hash_targets_batched(&mut targets, None, new_epoch);
 
         let Some(ArenaSparseNodeState::Cached { rlp_node, .. }) = node_state_ref(arena, root)
@@ -1626,6 +1623,7 @@ impl ArenaParallelSparseTrie {
                 root: subtrie.root,
                 base_path: subtrie.path,
                 updates: &mut subtrie.buffers.updates,
+                dirty_leaves: Some(subtrie.num_dirty_leaves),
             });
         }
         Self::hash_targets_batched(&mut targets, shared_updates, new_epoch);
@@ -1690,209 +1688,224 @@ impl ArenaParallelSparseTrie {
         // Phase 0: Discover all uncached leaves and branches grouped by bottom-up height.
         for (t_idx, target) in targets.iter_mut().enumerate() {
             let target_idx = t_idx as u16;
-            let root = target.root;
-            let arena = &mut *target.arena;
-            let record_updates = shared_updates.is_some() || target.updates.is_some();
+            let expected_dirty_leaves = target.dirty_leaves;
+            let mut dirty_leaves_found = 0u64;
+            'discover: {
+                let root = target.root;
+                let arena = &mut *target.arena;
+                let record_updates = shared_updates.is_some() || target.updates.is_some();
 
-            let (root_branch_idx, root_mask, root_ext_key) = match &arena[root] {
-                ArenaSparseNode::EmptyRoot { state } => {
-                    let node_epoch = match state {
-                        ArenaSparseNodeState::Cached { epoch, .. } => *epoch,
-                        ArenaSparseNodeState::Revealed => TrieNodeEpoch::UNMODIFIED,
-                        ArenaSparseNodeState::Dirty => new_epoch,
-                    };
-                    let rlp_node = RlpNode::word_rlp(&EMPTY_ROOT_HASH);
-                    *arena[root].state_mut() =
-                        ArenaSparseNodeState::Cached { rlp_node, epoch: node_epoch };
-                    continue;
-                }
-                ArenaSparseNode::Leaf { state, .. } => {
-                    let epoch = match state {
-                        ArenaSparseNodeState::Cached { .. } => continue,
-                        ArenaSparseNodeState::Revealed => TrieNodeEpoch::UNMODIFIED,
-                        ArenaSparseNodeState::Dirty => new_epoch,
-                    };
-                    pending_leaves.push(HashTag {
-                        target_idx,
-                        is_extension: false,
-                        node_idx: root,
-                        branch_idx: root,
-                        epoch,
-                    });
-                    continue;
-                }
-                ArenaSparseNode::Branch(b) => {
-                    if matches!(b.state, ArenaSparseNodeState::Cached { .. }) {
-                        continue;
+                let (root_branch_idx, root_mask, root_ext_key) = match &arena[root] {
+                    ArenaSparseNode::EmptyRoot { state } => {
+                        let node_epoch = match state {
+                            ArenaSparseNodeState::Cached { epoch, .. } => *epoch,
+                            ArenaSparseNodeState::Revealed => TrieNodeEpoch::UNMODIFIED,
+                            ArenaSparseNodeState::Dirty => new_epoch,
+                        };
+                        let rlp_node = RlpNode::word_rlp(&EMPTY_ROOT_HASH);
+                        *arena[root].state_mut() =
+                            ArenaSparseNodeState::Cached { rlp_node, epoch: node_epoch };
+                        break 'discover;
                     }
-                    (root, b.state_mask.get(), None)
-                }
-                ArenaSparseNode::Extension { key, child } => {
-                    let b = arena[*child].branch_ref();
-                    if matches!(b.state, ArenaSparseNodeState::Cached { .. }) {
-                        continue;
-                    }
-                    (*child, b.state_mask.get(), Some(*key))
-                }
-                ArenaSparseNode::Subtrie(_) |
-                ArenaSparseNode::TakenSubtrie |
-                ArenaSparseNode::Free => {
-                    unreachable!("Subtrie/TakenSubtrie/Free cannot be a subtrie's root");
-                }
-            };
-
-            let mut cur_path = target.base_path;
-            if let Some(ext_key) = root_ext_key &&
-                record_updates
-            {
-                cur_path.extend(&ext_key);
-            }
-            let root_logical_len =
-                (target.base_path.len() + root_ext_key.map_or(0, |k| k.len())) as u8;
-
-            dfs_stack.clear();
-            dfs_stack.push(DfsFrame {
-                node_idx: root,
-                branch_idx: root_branch_idx,
-                remaining_mask: root_mask,
-                next_child: 0,
-                height: 0,
-                logical_path_len: root_logical_len,
-            });
-            let nodes = arena.nodes_slice();
-
-            while let Some(frame) = dfs_stack.last_mut() {
-                let b = match &nodes[frame.branch_idx.get()] {
-                    ArenaSparseNode::Branch(b) => b,
-                    other => panic!("frame branch_idx must be Branch, got {other:?}"),
-                };
-                let mut descended = false;
-
-                while frame.remaining_mask != 0 {
-                    let nibble = frame.remaining_mask.trailing_zeros() as u8;
-                    frame.remaining_mask &= frame.remaining_mask - 1;
-                    let child = b.children[frame.next_child as usize];
-                    frame.next_child += 1;
-
-                    let Some(child_idx) = child.revealed_index() else {
-                        continue;
-                    };
-
-                    match &nodes[child_idx.get()] {
-                        ArenaSparseNode::Leaf { state, .. } => match state {
-                            ArenaSparseNodeState::Cached { .. } => {}
-                            ArenaSparseNodeState::Revealed => {
-                                pending_leaves.push(HashTag {
-                                    target_idx,
-                                    is_extension: false,
-                                    node_idx: child_idx,
-                                    branch_idx: child_idx,
-                                    epoch: TrieNodeEpoch::UNMODIFIED,
-                                });
-                            }
+                    ArenaSparseNode::Leaf { state, .. } => {
+                        let epoch = match state {
+                            ArenaSparseNodeState::Cached { .. } => break 'discover,
+                            ArenaSparseNodeState::Revealed => TrieNodeEpoch::UNMODIFIED,
                             ArenaSparseNodeState::Dirty => {
-                                pending_leaves.push(HashTag {
-                                    target_idx,
-                                    is_extension: false,
-                                    node_idx: child_idx,
-                                    branch_idx: child_idx,
-                                    epoch: new_epoch,
-                                });
+                                dirty_leaves_found += 1;
+                                new_epoch
                             }
-                        },
-                        ArenaSparseNode::Branch(cb) => {
-                            if !matches!(cb.state, ArenaSparseNodeState::Cached { .. }) {
-                                let parent_len = frame.logical_path_len;
-                                let child_len = parent_len + 1;
-                                let child_mask = cb.state_mask.get();
-                                if record_updates {
-                                    cur_path.truncate(parent_len as usize);
-                                    cur_path.push_unchecked(nibble);
-                                }
-                                dfs_stack.push(DfsFrame {
-                                    node_idx: child_idx,
-                                    branch_idx: child_idx,
-                                    remaining_mask: child_mask,
-                                    next_child: 0,
-                                    height: 0,
-                                    logical_path_len: child_len,
-                                });
-                                descended = true;
-                                break;
-                            }
-                        }
-                        ArenaSparseNode::Extension { key, child: ext_branch_idx } => {
-                            let cb = match &nodes[ext_branch_idx.get()] {
-                                ArenaSparseNode::Branch(b) => b,
-                                other => panic!("extension child must be Branch, got {other:?}"),
-                            };
-                            if !matches!(cb.state, ArenaSparseNodeState::Cached { .. }) {
-                                let parent_len = frame.logical_path_len;
-                                let child_len = parent_len + 1 + key.len() as u8;
-                                let child_mask = cb.state_mask.get();
-                                let ext_branch = *ext_branch_idx;
-                                if record_updates {
-                                    cur_path.truncate(parent_len as usize);
-                                    cur_path.push_unchecked(nibble);
-                                    cur_path.extend(key);
-                                }
-                                dfs_stack.push(DfsFrame {
-                                    node_idx: child_idx,
-                                    branch_idx: ext_branch,
-                                    remaining_mask: child_mask,
-                                    next_child: 0,
-                                    height: 0,
-                                    logical_path_len: child_len,
-                                });
-                                descended = true;
-                                break;
-                            }
-                        }
-                        ArenaSparseNode::Subtrie(_) => {}
-                        ArenaSparseNode::TakenSubtrie |
-                        ArenaSparseNode::EmptyRoot { .. } |
-                        ArenaSparseNode::Free => {
-                            unreachable!("Unexpected child {:?}", nodes[child_idx.get()]);
-                        }
-                    }
-                }
-
-                if !descended {
-                    let finished = dfs_stack.pop().expect("frame exists");
-                    let was_dirty = matches!(
-                        &nodes[finished.branch_idx.get()],
-                        ArenaSparseNode::Branch(b) if matches!(b.state, ArenaSparseNodeState::Dirty)
-                    );
-                    if was_dirty {
-                        dirty_branch_count += 1;
-                    }
-                    let logical_path = if record_updates && was_dirty {
-                        cur_path.slice_unchecked(0, finished.logical_path_len as usize)
-                    } else {
-                        Nibbles::default()
-                    };
-                    let h = finished.height as usize;
-                    level_counts[h] += 1;
-                    if h > max_height {
-                        max_height = h;
-                    }
-                    raw_branches.push((
-                        finished.height,
-                        PendingBranch {
+                        };
+                        pending_leaves.push(HashTag {
                             target_idx,
-                            node_idx: finished.node_idx,
-                            branch_idx: finished.branch_idx,
-                            logical_path,
-                            was_dirty,
-                        },
-                    ));
-                    if let Some(parent) = dfs_stack.last_mut() {
-                        let next_h = finished.height + 1;
-                        if next_h > parent.height {
-                            parent.height = next_h;
+                            is_extension: false,
+                            node_idx: root,
+                            branch_idx: root,
+                            epoch,
+                        });
+                        break 'discover;
+                    }
+                    ArenaSparseNode::Branch(b) => {
+                        if matches!(b.state, ArenaSparseNodeState::Cached { .. }) {
+                            break 'discover;
+                        }
+                        (root, b.state_mask.get(), None)
+                    }
+                    ArenaSparseNode::Extension { key, child } => {
+                        let b = arena[*child].branch_ref();
+                        if matches!(b.state, ArenaSparseNodeState::Cached { .. }) {
+                            break 'discover;
+                        }
+                        (*child, b.state_mask.get(), Some(*key))
+                    }
+                    ArenaSparseNode::Subtrie(_) |
+                    ArenaSparseNode::TakenSubtrie |
+                    ArenaSparseNode::Free => {
+                        unreachable!("Subtrie/TakenSubtrie/Free cannot be a subtrie's root");
+                    }
+                };
+
+                let mut cur_path = target.base_path;
+                if let Some(ext_key) = root_ext_key &&
+                    record_updates
+                {
+                    cur_path.extend(&ext_key);
+                }
+                let root_logical_len =
+                    (target.base_path.len() + root_ext_key.map_or(0, |k| k.len())) as u8;
+
+                dfs_stack.clear();
+                dfs_stack.push(DfsFrame {
+                    node_idx: root,
+                    branch_idx: root_branch_idx,
+                    remaining_mask: root_mask,
+                    next_child: 0,
+                    height: 0,
+                    logical_path_len: root_logical_len,
+                });
+                let nodes = arena.nodes_slice();
+
+                while let Some(frame) = dfs_stack.last_mut() {
+                    let b = match &nodes[frame.branch_idx.get()] {
+                        ArenaSparseNode::Branch(b) => b,
+                        other => panic!("frame branch_idx must be Branch, got {other:?}"),
+                    };
+                    let mut descended = false;
+
+                    while frame.remaining_mask != 0 {
+                        let nibble = frame.remaining_mask.trailing_zeros() as u8;
+                        frame.remaining_mask &= frame.remaining_mask - 1;
+                        let child = b.children[frame.next_child as usize];
+                        frame.next_child += 1;
+
+                        let Some(child_idx) = child.revealed_index() else {
+                            continue;
+                        };
+
+                        match &nodes[child_idx.get()] {
+                            ArenaSparseNode::Leaf { state, .. } => match state {
+                                ArenaSparseNodeState::Cached { .. } => {}
+                                ArenaSparseNodeState::Revealed => {
+                                    pending_leaves.push(HashTag {
+                                        target_idx,
+                                        is_extension: false,
+                                        node_idx: child_idx,
+                                        branch_idx: child_idx,
+                                        epoch: TrieNodeEpoch::UNMODIFIED,
+                                    });
+                                }
+                                ArenaSparseNodeState::Dirty => {
+                                    dirty_leaves_found += 1;
+                                    pending_leaves.push(HashTag {
+                                        target_idx,
+                                        is_extension: false,
+                                        node_idx: child_idx,
+                                        branch_idx: child_idx,
+                                        epoch: new_epoch,
+                                    });
+                                }
+                            },
+                            ArenaSparseNode::Branch(cb) => {
+                                if !matches!(cb.state, ArenaSparseNodeState::Cached { .. }) {
+                                    let parent_len = frame.logical_path_len;
+                                    let child_len = parent_len + 1;
+                                    let child_mask = cb.state_mask.get();
+                                    if record_updates {
+                                        cur_path.truncate(parent_len as usize);
+                                        cur_path.push_unchecked(nibble);
+                                    }
+                                    dfs_stack.push(DfsFrame {
+                                        node_idx: child_idx,
+                                        branch_idx: child_idx,
+                                        remaining_mask: child_mask,
+                                        next_child: 0,
+                                        height: 0,
+                                        logical_path_len: child_len,
+                                    });
+                                    descended = true;
+                                    break;
+                                }
+                            }
+                            ArenaSparseNode::Extension { key, child: ext_branch_idx } => {
+                                let cb = match &nodes[ext_branch_idx.get()] {
+                                    ArenaSparseNode::Branch(b) => b,
+                                    other => {
+                                        panic!("extension child must be Branch, got {other:?}")
+                                    }
+                                };
+                                if !matches!(cb.state, ArenaSparseNodeState::Cached { .. }) {
+                                    let parent_len = frame.logical_path_len;
+                                    let child_len = parent_len + 1 + key.len() as u8;
+                                    let child_mask = cb.state_mask.get();
+                                    let ext_branch = *ext_branch_idx;
+                                    if record_updates {
+                                        cur_path.truncate(parent_len as usize);
+                                        cur_path.push_unchecked(nibble);
+                                        cur_path.extend(key);
+                                    }
+                                    dfs_stack.push(DfsFrame {
+                                        node_idx: child_idx,
+                                        branch_idx: ext_branch,
+                                        remaining_mask: child_mask,
+                                        next_child: 0,
+                                        height: 0,
+                                        logical_path_len: child_len,
+                                    });
+                                    descended = true;
+                                    break;
+                                }
+                            }
+                            ArenaSparseNode::Subtrie(_) => {}
+                            ArenaSparseNode::TakenSubtrie |
+                            ArenaSparseNode::EmptyRoot { .. } |
+                            ArenaSparseNode::Free => {
+                                unreachable!("Unexpected child {:?}", nodes[child_idx.get()]);
+                            }
+                        }
+                    }
+
+                    if !descended {
+                        let finished = dfs_stack.pop().expect("frame exists");
+                        let was_dirty = matches!(
+                            &nodes[finished.branch_idx.get()],
+                            ArenaSparseNode::Branch(b) if matches!(b.state, ArenaSparseNodeState::Dirty)
+                        );
+                        if was_dirty {
+                            dirty_branch_count += 1;
+                        }
+                        let logical_path = if record_updates && was_dirty {
+                            cur_path.slice_unchecked(0, finished.logical_path_len as usize)
+                        } else {
+                            Nibbles::default()
+                        };
+                        let h = finished.height as usize;
+                        level_counts[h] += 1;
+                        if h > max_height {
+                            max_height = h;
+                        }
+                        raw_branches.push((
+                            finished.height,
+                            PendingBranch {
+                                target_idx,
+                                node_idx: finished.node_idx,
+                                branch_idx: finished.branch_idx,
+                                logical_path,
+                                was_dirty,
+                            },
+                        ));
+                        if let Some(parent) = dfs_stack.last_mut() {
+                            let next_h = finished.height + 1;
+                            if next_h > parent.height {
+                                parent.height = next_h;
+                            }
                         }
                     }
                 }
+            }
+            if let Some(expected) = expected_dirty_leaves &&
+                expected != dirty_leaves_found
+            {
+                unreachable_dirty_leaves(expected, dirty_leaves_found);
             }
         }
 
@@ -2571,7 +2584,6 @@ impl ArenaParallelSparseTrie {
         };
 
         cursor.replace_head_index(arena, root, new_branch_idx);
-        cursor.mark_head_dirty();
         newly_dirtied_existing
     }
 
@@ -2665,8 +2677,6 @@ impl ArenaParallelSparseTrie {
                 )
             }
             SeekResult::NoChild { child_nibble } => {
-                let head_idx = head.index;
-
                 let child_path_len = cursor.head_logical_branch_path_len(arena) + 1;
                 let leaf_key = full_path.slice_unchecked(child_path_len, full_path.len());
                 let new_leaf = arena.insert(ArenaSparseNode::Leaf {
@@ -2675,9 +2685,11 @@ impl ArenaParallelSparseTrie {
                     value: mem::take(value),
                 });
 
-                let branch = branch_data_mut(arena, head_idx);
-                branch.set_child(child_nibble, BranchChild::revealed(new_leaf));
-                cursor.mark_head_dirty();
+                cursor.insert_head_branch_child(
+                    arena,
+                    child_nibble,
+                    BranchChild::revealed(new_leaf),
+                );
 
                 // Position the cursor directly on the newly inserted leaf without re-seeking.
                 cursor.push(arena, new_leaf, child_path_len);
@@ -2802,19 +2814,14 @@ impl ArenaParallelSparseTrie {
                 let child_nibble = cursor.head_last_nibble().expect("non-root leaf");
                 cursor.pop(arena);
 
-                // The parent must be a branch. Remove the leaf from it.
-                let parent_entry = cursor.head().expect("cursor is non-empty");
-                let parent_idx = parent_entry.index;
-
-                // Remove the leaf from the arena and from the parent's children.
+                // The parent must be a branch. Remove the leaf from the arena and from the
+                // parent's children.
                 arena.remove(head_idx);
-                let parent_branch = branch_data_mut(arena, parent_idx);
-                parent_branch.remove_child(child_nibble);
-                cursor.mark_head_dirty();
+                let remaining = cursor.remove_head_branch_child(arena, child_nibble).state_mask;
 
                 // If the branch now has only one child, collapse it. The blinded sibling
                 // case was already handled above before any mutations.
-                let collapse_dirtied_leaf = if parent_branch.state_mask.count_bits() == 1 {
+                let collapse_dirtied_leaf = if remaining.count_bits() == 1 {
                     Self::collapse_branch(arena, cursor, root, updates)
                 } else {
                     false
@@ -3031,7 +3038,6 @@ impl ArenaParallelSparseTrie {
 
         // Replace the branch with the remaining child in the grandparent (or root).
         cursor.replace_head_index(arena, root, replacement_idx);
-        cursor.mark_head_dirty();
 
         // Free the collapsed branch.
         arena.remove(branch_node_idx);
@@ -3180,7 +3186,8 @@ impl ArenaParallelSparseTrie {
         let parent_idx = cursor.head().expect("pruned child has parent").index;
         let child_nibble = path.last().expect("non-root child");
         let blinded = arena.insert_blinded(rlp_node);
-        let parent_branch = branch_data_mut(arena, parent_idx);
+        let parent_branch_idx = branch_idx(arena, parent_idx).expect("parent is a branch");
+        let parent_branch = arena[parent_branch_idx].branch_mut();
         let child_idx = BranchChildIdx::new(parent_branch.state_mask, child_nibble)
             .expect("child nibble not found in parent state_mask");
         parent_branch.children[child_idx] = blinded;
@@ -3710,6 +3717,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
                     root: subtrie.root,
                     base_path: subtrie.path,
                     updates: &mut subtrie.buffers.updates,
+                    dirty_leaves: Some(subtrie.num_dirty_leaves),
                 });
             }
             Self::hash_targets_batched(&mut targets, self.buffers.updates.as_mut(), new_epoch);
@@ -4521,6 +4529,42 @@ mod tests {
         .as_ref()
         .rlp(&mut Vec::new());
         assert_eq!(root, root_rlp.as_hash().unwrap());
+    }
+
+    /// A dirty leaf below a branch that was never marked dirty must fail hashing instead of
+    /// leaving the branch's stale hash in place.
+    #[test]
+    #[should_panic(expected = "1 dirty leaves tracked but 0 reachable through dirty branches")]
+    fn hashing_rejects_dirty_leaf_below_clean_branch() {
+        let mut subtrie = ArenaSparseSubtrie::new(false);
+        subtrie.path = reth_trie_common::Nibbles::from_nibbles([0x1, 0x2]);
+        let cached = |byte| ArenaSparseNodeState::Cached {
+            rlp_node: RlpNode::word_rlp(&B256::repeat_byte(byte)),
+            epoch: epoch(0),
+        };
+        let leaf = |state| ArenaSparseNode::Leaf {
+            state,
+            key: reth_trie_common::Nibbles::from_nibbles([0x3; 61]),
+            value: vec![1],
+        };
+        let dirty = subtrie.arena.insert(leaf(ArenaSparseNodeState::Dirty));
+        let clean = subtrie.arena.insert(leaf(cached(2)));
+        subtrie.arena[subtrie.root] = ArenaSparseNode::Branch(ArenaSparseNodeBranch {
+            state: cached(3),
+            children: [BranchChild::revealed(dirty), BranchChild::revealed(clean)]
+                .into_iter()
+                .collect(),
+            state_mask: alloy_trie::TrieMask::new(0b11),
+            branch_masks: Default::default(),
+        });
+        subtrie.num_leaves = 2;
+        subtrie.num_dirty_leaves = 1;
+
+        ArenaParallelSparseTrie::update_subtries_cached_rlp_batch(
+            &mut [(Index::new(0), subtrie)],
+            None,
+            epoch(1),
+        );
     }
 
     /// Test harness for proptest-based arena sparse trie testing.

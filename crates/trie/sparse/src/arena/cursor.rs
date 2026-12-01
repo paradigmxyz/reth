@@ -1,6 +1,6 @@
 use super::{
-    branch_child_idx::BranchChildIdx, ArenaSparseNode, ArenaSparseNodeState, BranchChild, Index,
-    NodeArena,
+    branch_child_idx::BranchChildIdx, ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState,
+    BranchChild, Index, NodeArena,
 };
 use reth_trie_common::Nibbles;
 use smallvec::SmallVec;
@@ -212,10 +212,47 @@ impl ArenaCursor {
 
     /// Marks the current head stack entry as dirty so popping it propagates dirty state to its
     /// parent without re-inspecting clean nodes in the arena.
+    ///
+    /// [`Self::pop`] only reads the mask, so every change that dirties the head node must also
+    /// mark it. Prefer the helpers that do both, [`Self::insert_head_branch_child`],
+    /// [`Self::remove_head_branch_child`] and [`Self::replace_head_index`], over writing the
+    /// node state directly. Hashing checks that every dirty leaf is reachable through dirty
+    /// branches, so a missed mark above a dirty leaf fails loudly instead of leaving a stale hash.
     #[inline]
     pub(super) fn mark_head_dirty(&mut self) {
         let depth = self.stack.len() - 1;
         self.dirty_mask |= 1u128 << depth;
+    }
+
+    /// Inserts `child` at `nibble` into the head branch (the branch below an extension head),
+    /// marking the branch dirty in the arena and in the cursor.
+    pub(super) fn insert_head_branch_child(
+        &mut self,
+        arena: &mut NodeArena,
+        nibble: u8,
+        child: BranchChild,
+    ) {
+        let idx = branch_idx(arena, self.head_entry().index).expect("head must be a branch");
+        arena[idx].branch_mut().set_child(nibble, child);
+        self.mark_head_dirty();
+    }
+
+    /// Removes the child at `nibble` from the head branch (the branch below an extension head),
+    /// marking the branch dirty in the arena and in the cursor. Returns the branch.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the head is not a branch or extension, or has no child at `nibble`.
+    pub(super) fn remove_head_branch_child<'a>(
+        &mut self,
+        arena: &'a mut NodeArena,
+        nibble: u8,
+    ) -> &'a mut ArenaSparseNodeBranch {
+        let idx = branch_idx(arena, self.head_entry().index).expect("head must be a branch");
+        let branch = arena[idx].branch_mut();
+        branch.remove_child(nibble);
+        self.mark_head_dirty();
+        branch
     }
 
     /// Pops all entries above the root without propagating dirty state.
@@ -372,6 +409,8 @@ impl ArenaCursor {
     /// Replaces the arena index stored in the head entry with `new_idx`, and updates the
     /// parent branch's children array to point to the new index. If the head is the root
     /// (stack has one entry), `root` is updated instead.
+    ///
+    /// The head is marked dirty, since a replaced node always changes its parent's encoding.
     pub(super) fn replace_head_index(
         &mut self,
         arena: &mut NodeArena,
@@ -382,6 +421,8 @@ impl ArenaCursor {
         let head = self.stack.last_mut().expect("cursor must have head");
         let old_idx = head.index;
         head.index = new_idx;
+
+        self.mark_head_dirty();
 
         let Some(parent) = self.parent() else {
             *root = new_idx;
