@@ -3301,4 +3301,1227 @@ mod tests {
     #[ignore]
     async fn test_mainnet_lookup() {
         reth_tracing::init_test_tracing();
-        let f
+        let fork_id = ForkId { hash: ForkHash(hex!("743f3d89")), next: 16191202 };
+
+        let all_nodes = mainnet_nodes();
+        let config = Discv4Config::builder()
+            .add_boot_nodes(all_nodes)
+            .lookup_interval(Duration::from_secs(1))
+            .add_eip868_pair("eth", fork_id)
+            .build();
+        let (_discv4, mut service) = create_discv4_with_config(config).await;
+
+        let mut updates = service.update_stream();
+
+        let _handle = service.spawn();
+
+        let mut table = HashMap::new();
+        while let Some(update) = updates.next().await {
+            match update {
+                DiscoveryUpdate::EnrForkId(record, fork_id) => {
+                    println!("{record:?}, {fork_id:?}");
+                }
+                DiscoveryUpdate::Added(record) => {
+                    table.insert(record.id, record);
+                }
+                DiscoveryUpdate::Removed(id) => {
+                    table.remove(&id);
+                }
+                _ => {}
+            }
+            println!("total peers {}", table.len());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mapped_ipv4() {
+        reth_tracing::init_test_tracing();
+        let mut rng = rand::rng();
+        let config = Discv4Config::builder().build();
+        let (_discv4, mut service) = create_discv4_with_config(config).await;
+
+        let v4: Ipv4Addr = "0.0.0.0".parse().unwrap();
+        let v6 = v4.to_ipv6_mapped();
+        let addr: SocketAddr = (v6, DEFAULT_DISCOVERY_PORT).into();
+
+        let ping = Ping {
+            from: rng_endpoint(&mut rng),
+            to: rng_endpoint(&mut rng),
+            expire: service.ping_expiration(),
+            enr_sq: Some(rng.random()),
+        };
+
+        let id = PeerId::random();
+        service.on_ping(ping, addr, id, B256::random());
+
+        let key = kad_key(id);
+        match service.kbuckets.entry(&key) {
+            kbucket::Entry::Present(entry, _) => {
+                let node_addr = entry.value().record.address;
+                assert!(node_addr.is_ipv4());
+                assert_eq!(node_addr, IpAddr::from(v4));
+            }
+            _ => unreachable!(),
+        };
+    }
+
+    #[tokio::test]
+    async fn test_respect_ping_expiration() {
+        reth_tracing::init_test_tracing();
+        let mut rng = rand::rng();
+        let config = Discv4Config::builder().build();
+        let (_discv4, mut service) = create_discv4_with_config(config).await;
+
+        let v4: Ipv4Addr = "0.0.0.0".parse().unwrap();
+        let v6 = v4.to_ipv6_mapped();
+        let addr: SocketAddr = (v6, DEFAULT_DISCOVERY_PORT).into();
+
+        let ping = Ping {
+            from: rng_endpoint(&mut rng),
+            to: rng_endpoint(&mut rng),
+            expire: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 1,
+            enr_sq: Some(rng.random()),
+        };
+
+        let id = PeerId::random();
+        service.on_ping(ping, addr, id, B256::random());
+
+        let key = kad_key(id);
+        match service.kbuckets.entry(&key) {
+            kbucket::Entry::Absent(_) => {}
+            _ => unreachable!(),
+        };
+    }
+
+    #[tokio::test]
+    async fn test_single_lookups() {
+        reth_tracing::init_test_tracing();
+
+        let config = Discv4Config::builder().build();
+        let (_discv4, mut service) = create_discv4_with_config(config.clone()).await;
+
+        let id = PeerId::random();
+        let key = kad_key(id);
+        let record = NodeRecord::new("0.0.0.0:0".parse().unwrap(), id);
+
+        let _ = service.kbuckets.insert_or_update(
+            &key,
+            NodeEntry::new_proven(record),
+            NodeStatus {
+                direction: ConnectionDirection::Incoming,
+                state: ConnectionState::Connected,
+            },
+        );
+
+        service.lookup_self();
+        assert_eq!(service.pending_find_nodes.len(), 1);
+
+        poll_fn(|cx| {
+            let _ = service.poll(cx);
+            assert_eq!(service.pending_find_nodes.len(), 1);
+
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_on_neighbours_recursive_lookup() {
+        reth_tracing::init_test_tracing();
+
+        let config = Discv4Config::builder().build();
+        let (_discv4, mut service) = create_discv4_with_config(config.clone()).await;
+        let (_discv4, mut service2) = create_discv4_with_config(config).await;
+
+        let id = PeerId::random();
+        let key = kad_key(id);
+        let record = NodeRecord::new("0.0.0.0:0".parse().unwrap(), id);
+
+        let _ = service.kbuckets.insert_or_update(
+            &key,
+            NodeEntry::new_proven(record),
+            NodeStatus {
+                direction: ConnectionDirection::Incoming,
+                state: ConnectionState::Connected,
+            },
+        );
+        // Needed in this test to populate self.pending_find_nodes for as a prereq to a valid
+        // on_neighbours request
+        service.lookup_self();
+        assert_eq!(service.pending_find_nodes.len(), 1);
+
+        poll_fn(|cx| {
+            let _ = service.poll(cx);
+            assert_eq!(service.pending_find_nodes.len(), 1);
+
+            Poll::Ready(())
+        })
+        .await;
+
+        let expiry = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() +
+            10000000000000;
+        let msg = Neighbours { nodes: vec![service2.local_node_record], expire: expiry };
+        service.on_neighbours(msg, record.tcp_addr(), id);
+        // wait for the processed ping
+        let event = poll_fn(|cx| service2.poll(cx)).await;
+        assert_eq!(event, Discv4Event::Ping);
+        // assert that no find_node req has been added here on top of the initial one, since both
+        // sides of the endpoint proof is not completed here
+        assert_eq!(service.pending_find_nodes.len(), 1);
+        // we now wait for PONG
+        let event = poll_fn(|cx| service.poll(cx)).await;
+        assert_eq!(event, Discv4Event::Pong);
+        // Ideally we want to assert against service.pending_lookup.len() here - but because the
+        // service2 sends Pong and Ping consecutivley on_ping(), the pending_lookup table gets
+        // drained almost immediately - and no way to grab the handle to its intermediary state here
+        // :(
+        let event = poll_fn(|cx| service.poll(cx)).await;
+        assert_eq!(event, Discv4Event::Ping);
+        // assert that we've added the find_node req here after both sides of the endpoint proof is
+        // done
+        assert_eq!(service.pending_find_nodes.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_no_local_in_closest() {
+        reth_tracing::init_test_tracing();
+
+        let config = Discv4Config::builder().build();
+        let (_discv4, mut service) = create_discv4_with_config(config).await;
+
+        let target_key = kad_key(PeerId::random());
+
+        let id = PeerId::random();
+        let key = kad_key(id);
+        let record = NodeRecord::new("0.0.0.0:0".parse().unwrap(), id);
+
+        let _ = service.kbuckets.insert_or_update(
+            &key,
+            NodeEntry::new(record),
+            NodeStatus {
+                direction: ConnectionDirection::Incoming,
+                state: ConnectionState::Connected,
+            },
+        );
+
+        let closest = service
+            .kbuckets
+            .closest_values(&target_key)
+            .map(|n| n.value.record)
+            .take(MAX_NODES_PER_BUCKET)
+            .collect::<Vec<_>>();
+
+        assert_eq!(closest.len(), 1);
+        assert!(!closest.iter().any(|r| r.id == *service.local_peer_id()));
+    }
+
+    #[tokio::test]
+    async fn test_random_lookup() {
+        reth_tracing::init_test_tracing();
+
+        let config = Discv4Config::builder().build();
+        let (_discv4, mut service) = create_discv4_with_config(config).await;
+
+        let target = PeerId::random();
+
+        let id = PeerId::random();
+        let key = kad_key(id);
+        let record = NodeRecord::new("0.0.0.0:0".parse().unwrap(), id);
+
+        let _ = service.kbuckets.insert_or_update(
+            &key,
+            NodeEntry::new_proven(record),
+            NodeStatus {
+                direction: ConnectionDirection::Incoming,
+                state: ConnectionState::Connected,
+            },
+        );
+
+        service.lookup(target);
+        assert_eq!(service.pending_find_nodes.len(), 1);
+
+        let ctx = service.pending_find_nodes.values().next().unwrap().lookup_context.clone();
+
+        assert_eq!(ctx.target(), target);
+        assert_eq!(ctx.inner.closest_nodes.borrow().len(), 1);
+
+        ctx.add_node(record);
+        assert_eq!(ctx.inner.closest_nodes.borrow().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_reping_on_find_node_failures() {
+        reth_tracing::init_test_tracing();
+
+        let config = Discv4Config::builder().build();
+        let (_discv4, mut service) = create_discv4_with_config(config).await;
+
+        let target = PeerId::random();
+
+        let id = PeerId::random();
+        let key = kad_key(id);
+        let record = NodeRecord::new("0.0.0.0:0".parse().unwrap(), id);
+
+        let mut entry = NodeEntry::new_proven(record);
+        entry.find_node_failures = u8::MAX;
+        let _ = service.kbuckets.insert_or_update(
+            &key,
+            entry,
+            NodeStatus {
+                direction: ConnectionDirection::Incoming,
+                state: ConnectionState::Connected,
+            },
+        );
+
+        service.lookup(target);
+        assert_eq!(service.pending_find_nodes.len(), 0);
+        assert_eq!(service.pending_pings.len(), 1);
+
+        service.update_on_pong(record, None);
+
+        service
+            .on_entry(record.id, |entry| {
+                // reset on pong
+                assert_eq!(entry.find_node_failures, 0);
+                assert!(entry.has_endpoint_proof);
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_service_commands() {
+        reth_tracing::init_test_tracing();
+
+        let config = Discv4Config::builder().build();
+        let (discv4, mut service) = create_discv4_with_config(config).await;
+
+        service.lookup_self();
+
+        let _handle = service.spawn();
+        discv4.send_lookup_self();
+        let _ = discv4.lookup_self().await;
+    }
+
+    #[tokio::test]
+    async fn test_requests_timeout() {
+        reth_tracing::init_test_tracing();
+        let fork_id = ForkId { hash: ForkHash(hex!("743f3d89")), next: 16191202 };
+
+        let config = Discv4Config::builder()
+            .request_timeout(Duration::from_millis(200))
+            .ping_expiration(Duration::from_millis(200))
+            .lookup_neighbours_expiration(Duration::from_millis(200))
+            .add_eip868_pair("eth", fork_id)
+            .build();
+        let (_disv4, mut service) = create_discv4_with_config(config).await;
+
+        let id = PeerId::random();
+        let key = kad_key(id);
+        let record = NodeRecord::new("0.0.0.0:0".parse().unwrap(), id);
+
+        let _ = service.kbuckets.insert_or_update(
+            &key,
+            NodeEntry::new_proven(record),
+            NodeStatus {
+                direction: ConnectionDirection::Incoming,
+                state: ConnectionState::Connected,
+            },
+        );
+
+        service.lookup_self();
+        assert_eq!(service.pending_find_nodes.len(), 1);
+
+        let ctx = service.pending_find_nodes.values().next().unwrap().lookup_context.clone();
+
+        service.pending_lookup.insert(record.id, (Instant::now(), ctx));
+
+        assert_eq!(service.pending_lookup.len(), 1);
+
+        let ping = Ping {
+            from: service.local_node_record.into(),
+            to: record.into(),
+            expire: service.ping_expiration(),
+            enr_sq: service.enr_seq(),
+        };
+        let echo_hash = service.send_packet(Message::Ping(ping), record.udp_addr());
+        let ping_request = PingRequest {
+            sent_at: Instant::now(),
+            node: record,
+            echo_hash,
+            reason: PingReason::InitialInsert,
+        };
+        service.pending_pings.insert(record.id, ping_request);
+
+        assert_eq!(service.pending_pings.len(), 1);
+
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        poll_fn(|cx| {
+            let _ = service.poll(cx);
+
+            assert_eq!(service.pending_find_nodes.len(), 0);
+            assert_eq!(service.pending_lookup.len(), 0);
+            assert_eq!(service.pending_pings.len(), 0);
+
+            Poll::Ready(())
+        })
+        .await;
+    }
+
+    // sends a PING packet with wrong 'to' field and expects a PONG response.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_check_wrong_to() {
+        reth_tracing::init_test_tracing();
+
+        let config = Discv4Config::builder().external_ip_resolver(None).build();
+        let (_discv4, mut service_1) = create_discv4_with_config(config.clone()).await;
+        let (_discv4, mut service_2) = create_discv4_with_config(config).await;
+
+        // ping node 2 with wrong to field
+        let mut ping = Ping {
+            from: service_1.local_node_record.into(),
+            to: service_2.local_node_record.into(),
+            expire: service_1.ping_expiration(),
+            enr_sq: service_1.enr_seq(),
+        };
+        ping.to.address = "192.0.2.0".parse().unwrap();
+
+        let echo_hash = service_1.send_packet(Message::Ping(ping), service_2.local_addr());
+        let ping_request = PingRequest {
+            sent_at: Instant::now(),
+            node: service_2.local_node_record,
+            echo_hash,
+            reason: PingReason::InitialInsert,
+        };
+        service_1.pending_pings.insert(*service_2.local_peer_id(), ping_request);
+
+        // wait for the processed ping
+        let event = poll_fn(|cx| service_2.poll(cx)).await;
+        assert_eq!(event, Discv4Event::Ping);
+
+        // we now wait for PONG
+        let event = poll_fn(|cx| service_1.poll(cx)).await;
+        assert_eq!(event, Discv4Event::Pong);
+        // followed by a ping
+        let event = poll_fn(|cx| service_1.poll(cx)).await;
+        assert_eq!(event, Discv4Event::Ping);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_check_ping_pong() {
+        reth_tracing::init_test_tracing();
+
+        let config = Discv4Config::builder().external_ip_resolver(None).build();
+        let (_discv4, mut service_1) = create_discv4_with_config(config.clone()).await;
+        let (_discv4, mut service_2) = create_discv4_with_config(config).await;
+
+        // send ping from 1 -> 2
+        service_1.add_node(service_2.local_node_record);
+
+        // wait for the processed ping
+        let event = poll_fn(|cx| service_2.poll(cx)).await;
+        assert_eq!(event, Discv4Event::Ping);
+
+        // node is now in the table but not connected yet
+        let key1 = kad_key(*service_1.local_peer_id());
+        match service_2.kbuckets.entry(&key1) {
+            kbucket::Entry::Present(_entry, status) => {
+                assert!(!status.is_connected());
+            }
+            _ => unreachable!(),
+        }
+
+        // we now wait for PONG
+        let event = poll_fn(|cx| service_1.poll(cx)).await;
+        assert_eq!(event, Discv4Event::Pong);
+
+        // endpoint is proven
+        let key2 = kad_key(*service_2.local_peer_id());
+        match service_1.kbuckets.entry(&key2) {
+            kbucket::Entry::Present(_entry, status) => {
+                assert!(status.is_connected());
+            }
+            _ => unreachable!(),
+        }
+
+        // we now wait for the PING initiated by 2
+        let event = poll_fn(|cx| service_1.poll(cx)).await;
+        assert_eq!(event, Discv4Event::Ping);
+
+        // Drain events from service_2 until we see the Pong. Intermediate EnrRequest and
+        // FindNode events are expected: ENR requests come from the ping handshake, and FindNode
+        // arrives because service_1 resets its lookup interval on the first bootnode pong.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = poll_fn(|cx| service_2.poll(cx)).await;
+                match event {
+                    Discv4Event::Pong => break,
+                    Discv4Event::EnrRequest | Discv4Event::FindNode => {}
+                    ev => unreachable!("{ev:?}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for Pong from service_2");
+
+        // endpoint is proven
+        match service_2.kbuckets.entry(&key1) {
+            kbucket::Entry::Present(_entry, status) => {
+                assert!(status.is_connected());
+            }
+            ev => unreachable!("{ev:?}"),
+        }
+    }
+
+    #[test]
+    fn test_insert() {
+        let local_node_record = rng_record(&mut rand::rng());
+        let mut kbuckets: KBucketsTable<NodeKey, NodeEntry> = KBucketsTable::new(
+            NodeKey::from(&local_node_record).into(),
+            Duration::from_secs(60),
+            MAX_NODES_PER_BUCKET,
+            None,
+            None,
+        );
+
+        let new_record = rng_record(&mut rand::rng());
+        let key = kad_key(new_record.id);
+        match kbuckets.entry(&key) {
+            kbucket::Entry::Absent(entry) => {
+                let node = NodeEntry::new(new_record);
+                let _ = entry.insert(
+                    node,
+                    NodeStatus {
+                        direction: ConnectionDirection::Outgoing,
+                        state: ConnectionState::Disconnected,
+                    },
+                );
+            }
+            _ => {
+                unreachable!()
+            }
+        };
+        match kbuckets.entry(&key) {
+            kbucket::Entry::Present(_, _) => {}
+            _ => {
+                unreachable!()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bootnode_in_update_stream() {
+        reth_tracing::init_test_tracing();
+        let (_, service_1) = create_discv4().await;
+        let peerid_1 = *service_1.local_peer_id();
+
+        let config = Discv4Config::builder().add_boot_node(service_1.local_node_record).build();
+        service_1.spawn();
+
+        let (_, mut service_2) = create_discv4_with_config(config).await;
+
+        let mut updates = service_2.update_stream();
+
+        service_2.spawn();
+
+        // Poll for events for a reasonable time
+        let mut bootnode_appeared = false;
+        let timeout = tokio::time::sleep(Duration::from_secs(1));
+        tokio::pin!(timeout);
+
+        loop {
+            tokio::select! {
+                Some(update) = updates.next() => {
+                    if let DiscoveryUpdate::Added(record) = update
+                        && record.id == peerid_1 {
+                            bootnode_appeared = true;
+                            break;
+                        }
+                }
+                _ = &mut timeout => break,
+            }
+        }
+
+        assert!(bootnode_appeared, "Bootnode should appear in update stream");
+    }
+
+    fn insert_proven_node(service: &mut Discv4Service, record: NodeRecord) {
+        service.received_pongs.on_pong(record.id, record.address);
+        let key = kad_key(record.id);
+        let _ = service.kbuckets.insert_or_update(
+            &key,
+            NodeEntry::new_proven(record),
+            NodeStatus {
+                direction: ConnectionDirection::Incoming,
+                state: ConnectionState::Connected,
+            },
+        );
+    }
+
+    fn insert_initial_ping(service: &mut Discv4Service, record: NodeRecord) -> B256 {
+        let echo_hash = B256::random();
+        service.pending_pings.insert(
+            record.id,
+            PingRequest {
+                sent_at: Instant::now(),
+                node: record,
+                echo_hash,
+                reason: PingReason::InitialInsert,
+            },
+        );
+        echo_hash
+    }
+
+    fn make_pong(service: &Discv4Service, echo_hash: B256) -> Pong {
+        Pong {
+            to: rng_endpoint(&mut rand::rng()),
+            echo: echo_hash,
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_pong_from_unpinged_ip_does_not_establish_bond() {
+        let (_discv4, mut service) = create_discv4().await;
+        let record = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
+        let echo_hash = insert_initial_ping(&mut service, record);
+        let unexpected_addr = "127.0.0.2:30303".parse().unwrap();
+
+        service.on_pong(make_pong(&service, echo_hash), unexpected_addr, record.id);
+
+        assert!(service.pending_pings.contains_key(&record.id));
+        assert!(!service.has_bond(record.id, unexpected_addr.ip()));
+
+        let expected_addr = SocketAddr::from((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 30304));
+        service.on_pong(make_pong(&service, echo_hash), expected_addr, record.id);
+
+        assert!(!service.pending_pings.contains_key(&record.id));
+        assert!(service.has_bond(record.id, expected_addr.ip()));
+    }
+
+    #[tokio::test]
+    async fn test_ping_at_capacity_announced_after_pong() {
+        let (_discv4, mut service) = create_discv4().await;
+        let (egress, mut packets) = mpsc::channel(16);
+        service.egress = egress;
+        let mut updates = service.update_stream().into_inner();
+        let record =
+            NodeRecord::new("10.1.0.1:30303".parse().unwrap(), full_bucket_peer(&mut service));
+        let ping = Ping {
+            from: record.into(),
+            to: service.local_node_record.into(),
+            expire: service.ping_expiration(),
+            enr_sq: Some(1),
+        };
+
+        service.on_ping(ping.clone(), record.udp_addr(), record.id, B256::random());
+        assert!(updates.try_recv().is_err());
+        let (packet, _) = packets.try_recv().unwrap();
+        assert!(matches!(Message::decode(&packet).unwrap().msg, Message::Pong(_)));
+        let (packet, _) = packets.try_recv().unwrap();
+        assert!(matches!(Message::decode(&packet).unwrap().msg, Message::Ping(_)));
+        assert!(!service.pending_enr_requests.contains_key(&record.id));
+        let request = &service.pending_pings[&record.id];
+        assert!(matches!(request.reason, PingReason::AtCapacity));
+        let echo_hash = request.echo_hash;
+
+        service.on_pong(make_pong(&service, echo_hash), record.udp_addr(), record.id);
+        assert!(matches!(
+            updates.try_recv(),
+            Ok(DiscoveryUpdate::DiscoveredAtCapacity(announced)) if announced == record
+        ));
+
+        // Once bonded, the node is announced right away.
+        service.on_ping(ping, record.udp_addr(), record.id, B256::random());
+        assert!(matches!(
+            updates.try_recv(),
+            Ok(DiscoveryUpdate::DiscoveredAtCapacity(announced)) if announced == record
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_at_capacity_pong_proves_node_inserted_meanwhile() {
+        let (_discv4, mut service) = create_discv4().await;
+        let record =
+            NodeRecord::new("10.1.0.1:30303".parse().unwrap(), full_bucket_peer(&mut service));
+        let ping = Ping {
+            from: record.into(),
+            to: service.local_node_record.into(),
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+        service.on_ping(ping.clone(), record.udp_addr(), record.id, B256::random());
+        let echo_hash = service.pending_pings[&record.id].echo_hash;
+
+        // The next ping inserts the node, and the pending ping stands in for its initial ping.
+        free_farthest_bucket_slot(&mut service);
+        service.on_ping(ping, record.udp_addr(), record.id, B256::random());
+        assert_eq!(service.on_entry(record.id, |entry| entry.has_endpoint_proof), Some(false));
+
+        service.on_pong(make_pong(&service, echo_hash), record.udp_addr(), record.id);
+        assert_eq!(service.on_entry(record.id, |entry| entry.has_endpoint_proof), Some(true));
+    }
+
+    #[tokio::test]
+    async fn test_failed_ping_to_other_endpoint_revalidates_proven_node() {
+        let (_discv4, mut service) = create_discv4().await;
+        let expired = Instant::now() + service.config.ping_expiration * 2;
+
+        // Neither another IP nor another UDP port on the stored IP is the stored endpoint.
+        for other in ["127.0.0.2:30303", "127.0.0.1:30304"] {
+            let record = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
+            insert_proven_node(&mut service, record);
+            let other = NodeRecord::new(other.parse().unwrap(), record.id);
+            service.send_ping(other, PingReason::EstablishBond);
+            service.evict_expired_requests(expired);
+
+            assert!(service.on_entry(record.id, |_| ()).is_some());
+            let request = &service.pending_pings[&record.id];
+            assert_eq!(request.node, record);
+            assert!(matches!(request.reason, PingReason::RePing));
+
+            // The stored endpoint does not pong either.
+            service.evict_expired_requests(expired);
+            assert!(service.on_entry(record.id, |_| ()).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_failed_ping_to_other_endpoint_evicts_unproven_node() {
+        let (_discv4, mut service) = create_discv4().await;
+        let record = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
+        let other = NodeRecord::new("127.0.0.2:30303".parse().unwrap(), record.id);
+
+        // The pending ping to the other endpoint drops the initial ping to the new entry.
+        service.send_ping(other, PingReason::EstablishBond);
+        assert!(service.add_node(record));
+        assert_eq!(service.pending_pings[&record.id].node, other);
+
+        service.evict_expired_requests(Instant::now() + service.config.ping_expiration * 2);
+        assert!(service.on_entry(record.id, |_| ()).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_find_node_timeout_counts_only_at_stored_address() {
+        let (_discv4, mut service) = create_discv4().await;
+        let record = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
+        insert_proven_node(&mut service, record);
+        let other = NodeRecord::new("127.0.0.2:30303".parse().unwrap(), record.id);
+        let ctx = LookupContext::new(kad_key(PeerId::random()), [], None);
+        let expired = Instant::now() + service.config.neighbours_expiration * 2;
+
+        for (destination, failures) in [(other, 0), (record, 1)] {
+            service.find_node(&destination, ctx.clone());
+            service.evict_failed_find_nodes(expired);
+            assert_eq!(
+                service.on_entry(record.id, |entry| entry.find_node_failures),
+                Some(failures)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_lookup_reset_on_first_bootnode_pong() {
+        let record = NodeRecord::new("0.0.0.0:0".parse().unwrap(), PeerId::random());
+        let config = Discv4Config::builder().add_boot_node(record).build();
+        let (_discv4, mut service) = create_discv4_with_config(config).await;
+
+        // 1. initial state
+        assert!(service.pending_lookup_reset);
+
+        // 2. setup: proven bootnode + pending InitialInsert ping
+        insert_proven_node(&mut service, record);
+        let echo_hash = insert_initial_ping(&mut service, record);
+
+        // 3. input: pong arrives
+        service.on_pong(make_pong(&service, echo_hash), record.udp_addr(), record.id);
+
+        // 4. flag should be consumed — interval was reset
+        assert!(!service.pending_lookup_reset, "flag should be consumed");
+    }
+
+    #[tokio::test]
+    async fn test_lookup_reset_fires_only_once() {
+        let records: Vec<_> = (0..2)
+            .map(|_| NodeRecord::new("0.0.0.0:0".parse().unwrap(), PeerId::random()))
+            .collect();
+        let config = Discv4Config::builder().add_boot_nodes(records.clone()).build();
+        let (_discv4, mut service) = create_discv4_with_config(config).await;
+
+        // 1. setup: two proven bootnodes with pending InitialInsert pings
+        for &r in &records {
+            insert_proven_node(&mut service, r);
+        }
+        let hashes: Vec<_> =
+            records.iter().map(|r| insert_initial_ping(&mut service, *r)).collect();
+
+        // 2. first pong -> consumes the flag (resets the interval)
+        service.on_pong(make_pong(&service, hashes[0]), records[0].udp_addr(), records[0].id);
+        assert!(!service.pending_lookup_reset);
+
+        // 3. second pong -> flag already consumed, no second reset
+        service.on_pong(make_pong(&service, hashes[1]), records[1].udp_addr(), records[1].id);
+        assert!(!service.pending_lookup_reset);
+    }
+
+    #[tokio::test]
+    async fn test_lookup_reset_not_triggered_by_non_bootnode() {
+        let bootnode = NodeRecord::new("0.0.0.0:0".parse().unwrap(), PeerId::random());
+        let config = Discv4Config::builder().add_boot_node(bootnode).build();
+        let (_discv4, mut service) = create_discv4_with_config(config).await;
+
+        assert!(service.pending_lookup_reset);
+
+        // a non-bootnode pong should not consume the flag
+        let stranger = NodeRecord::new("0.0.0.0:0".parse().unwrap(), PeerId::random());
+        insert_proven_node(&mut service, stranger);
+        let echo_hash = insert_initial_ping(&mut service, stranger);
+        service.on_pong(make_pong(&service, echo_hash), stranger.udp_addr(), stranger.id);
+
+        assert!(service.pending_lookup_reset, "flag should not be consumed by non-bootnode");
+    }
+
+    #[tokio::test]
+    async fn test_lookup_reset_disabled_when_lookup_disabled() {
+        let config = Discv4Config::builder().enable_lookup(false).build();
+        let (_discv4, service) = create_discv4_with_config(config).await;
+
+        // flag should be false when lookups are disabled
+        assert!(!service.pending_lookup_reset);
+    }
+
+    #[tokio::test]
+    async fn test_enr_response_preserves_pending_request() {
+        let fork_id = ForkId { hash: ForkHash([1, 2, 3, 4]), next: 0 };
+        let mut config = Discv4Config::default();
+        config.add_eip868_pair("eth", EnrForkIdEntry::from(fork_id));
+        let (_remote, mut remote) = create_discv4_with_config(config).await;
+        let (_discv4, mut service) = create_discv4().await;
+        let record = remote.local_node_record;
+        let id = record.id;
+        let addr = record.udp_addr();
+        insert_proven_node(&mut service, record);
+        service.update_on_reping(record, remote.enr_seq());
+        let old_enr = remote.local_eip_868_enr.clone();
+
+        // Model a request sent in the previous second without waiting for the wall clock.
+        let (_, old_hash) =
+            Message::EnrRequest(EnrRequest { expire: service.enr_request_expiration() - 1 })
+                .encode(&service.secret_key);
+        service.pending_enr_requests.get_mut(&id).unwrap().echo_hash = old_hash;
+
+        // A newer sequence replaces the pending request before its response arrives.
+        remote.local_eip_868_enr.set_tcp4(30304, &remote.secret_key).unwrap();
+        service.on_ping(
+            Ping {
+                from: record.into(),
+                to: service.local_node_record.into(),
+                expire: service.ping_expiration(),
+                enr_sq: remote.enr_seq(),
+            },
+            addr,
+            id,
+            B256::random(),
+        );
+        let request_hash = service.pending_enr_requests[&id].echo_hash;
+        assert_ne!(request_hash, old_hash);
+
+        service.on_enr_response(EnrResponse { request_hash: old_hash, enr: old_enr }, addr, id);
+        assert_eq!(service.pending_enr_requests[&id].echo_hash, request_hash);
+        assert_eq!(service.on_entry(id, |entry| entry.fork_id), Some(None));
+
+        // A response with the right hash but a different node identity is also ignored.
+        service.on_enr_response(
+            EnrResponse { request_hash, enr: service.local_eip_868_enr.clone() },
+            addr,
+            id,
+        );
+        assert_eq!(service.pending_enr_requests[&id].echo_hash, request_hash);
+        assert_eq!(service.on_entry(id, |entry| entry.fork_id), Some(None));
+
+        let mut updates = service.update_stream().into_inner();
+        service.on_enr_response(
+            EnrResponse { request_hash, enr: remote.local_eip_868_enr.clone() },
+            addr,
+            id,
+        );
+        assert!(!service.pending_enr_requests.contains_key(&id));
+        assert_eq!(service.on_entry(id, |entry| entry.fork_id), Some(Some(fork_id)));
+        assert_matches::assert_matches!(
+            updates.try_recv().unwrap(),
+            DiscoveryUpdate::EnrForkId(found_record, found_fork_id) => {
+                assert_eq!(found_record, record);
+                assert_eq!(found_fork_id, fork_id);
+            }
+        );
+    }
+
+    /// Sets up a service with a pending `FindNode` request to a proven node at `node_addr`.
+    async fn pending_find_node_service(node_addr: SocketAddr) -> (Discv4Service, NodeRecord) {
+        let (_discv4, mut service) = create_discv4().await;
+
+        let id = PeerId::random();
+        let record = NodeRecord::new(node_addr, id);
+        let _ = service.kbuckets.insert_or_update(
+            &kad_key(id),
+            NodeEntry::new_proven(record),
+            NodeStatus {
+                direction: ConnectionDirection::Incoming,
+                state: ConnectionState::Connected,
+            },
+        );
+
+        service.lookup(PeerId::random());
+        assert_eq!(service.pending_find_nodes.len(), 1);
+        (service, record)
+    }
+
+    #[tokio::test]
+    async fn test_neighbours_from_unexpected_ip_ignored() {
+        reth_tracing::init_test_tracing();
+
+        let node_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
+        let (mut service, record) = pending_find_node_service(node_addr).await;
+        let ctx = service.pending_find_nodes[&record.id].lookup_context.clone();
+        let lookup_nodes = ctx.inner.closest_nodes.borrow().len();
+
+        let expire = service.find_node_expiration() + 1000;
+        let discovered =
+            NodeRecord::new(SocketAddr::from(([10, 0, 0, 9], 30303)), PeerId::random());
+        let msg = Neighbours { nodes: vec![discovered], expire };
+
+        // A validly signed packet from the queried node's id but from another IP is ignored, even
+        // if only the port or the address family differs.
+        for spoofed in [
+            SocketAddr::from(([10, 0, 0, 2], 30303)),
+            SocketAddr::from(([10, 0, 0, 2], 1)),
+            SocketAddr::from((Ipv4Addr::new(10, 0, 0, 2).to_ipv6_mapped(), 30303)),
+            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 30303)),
+        ] {
+            service.on_neighbours(msg.clone(), spoofed, record.id);
+
+            let request = &service.pending_find_nodes[&record.id];
+            assert!(!request.answered);
+            assert_eq!(request.response_count, 0);
+            assert_eq!(ctx.inner.closest_nodes.borrow().len(), lookup_nodes);
+            assert!(service.pending_pings.is_empty());
+        }
+
+        // The genuine reply from the queried IP is still accepted, regardless of the port.
+        service.on_neighbours(msg, SocketAddr::from(([10, 0, 0, 1], 40404)), record.id);
+        let request = &service.pending_find_nodes[&record.id];
+        assert!(request.answered);
+        assert_eq!(request.response_count, 1);
+        assert_eq!(ctx.inner.closest_nodes.borrow().len(), lookup_nodes + 1);
+    }
+
+    #[tokio::test]
+    async fn test_neighbours_at_capacity_announced_after_pong() {
+        let node_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
+        let (mut service, record) = pending_find_node_service(node_addr).await;
+        let mut updates = service.update_stream().into_inner();
+        let discovered = NodeRecord::new(
+            SocketAddr::from(([10, 0, 0, 9], 30303)),
+            full_bucket_peer(&mut service),
+        );
+
+        let msg =
+            Neighbours { nodes: vec![discovered], expire: service.find_node_expiration() + 1000 };
+        service.on_neighbours(msg, node_addr, record.id);
+        assert!(updates.try_recv().is_err());
+        let request = &service.pending_pings[&discovered.id];
+        assert!(matches!(request.reason, PingReason::AtCapacity));
+
+        service.on_pong(
+            make_pong(&service, request.echo_hash),
+            discovered.udp_addr(),
+            discovered.id,
+        );
+        assert!(matches!(
+            updates.try_recv(),
+            Ok(DiscoveryUpdate::DiscoveredAtCapacity(announced)) if announced == discovered
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_neighbours_at_capacity_ping_timeout_keeps_node() {
+        let node_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
+        let (mut service, record) = pending_find_node_service(node_addr).await;
+        let id = full_bucket_peer(&mut service);
+        let referral = NodeRecord::new(SocketAddr::from(([10, 0, 0, 9], 30303)), id);
+        let msg =
+            Neighbours { nodes: vec![referral], expire: service.find_node_expiration() + 1000 };
+        service.on_neighbours(msg, node_addr, record.id);
+        assert!(matches!(service.pending_pings[&id].reason, PingReason::AtCapacity));
+
+        // The node itself is inserted from another endpoint while the referral ping is pending.
+        free_farthest_bucket_slot(&mut service);
+        let node = NodeRecord::new(SocketAddr::from(([10, 0, 0, 50], 30303)), id);
+        let ping = Ping {
+            from: node.into(),
+            to: service.local_node_record.into(),
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+        service.on_ping(ping, node.udp_addr(), id, B256::random());
+        assert!(service.on_entry(id, |_| ()).is_some());
+
+        service.evict_expired_requests(Instant::now() + service.config.ping_expiration * 2);
+        assert!(!service.pending_pings.contains_key(&id));
+        assert!(service.on_entry(id, |_| ()).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_at_capacity_pong_does_not_prove_node_at_other_endpoint() {
+        let node_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
+        let (mut service, record) = pending_find_node_service(node_addr).await;
+        let pinged = NodeRecord::new(
+            SocketAddr::from(([10, 0, 0, 50], 30303)),
+            full_bucket_peer(&mut service),
+        );
+        let ping = Ping {
+            from: pinged.into(),
+            to: service.local_node_record.into(),
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+        service.on_ping(ping, pinged.udp_addr(), pinged.id, B256::random());
+        let echo_hash = service.pending_pings[&pinged.id].echo_hash;
+
+        // A referral inserts the node at another endpoint while the ping is pending.
+        free_farthest_bucket_slot(&mut service);
+        let referral = NodeRecord::new(SocketAddr::from(([10, 0, 0, 9], 30303)), pinged.id);
+        let msg =
+            Neighbours { nodes: vec![referral], expire: service.find_node_expiration() + 1000 };
+        service.on_neighbours(msg, node_addr, record.id);
+        assert_eq!(service.pending_pings[&pinged.id].node, pinged);
+
+        service.on_pong(make_pong(&service, echo_hash), pinged.udp_addr(), pinged.id);
+        assert_eq!(service.on_entry(pinged.id, |entry| entry.has_endpoint_proof), Some(false));
+        let request = &service.pending_pings[&pinged.id];
+        assert_eq!(request.node, referral);
+        assert!(matches!(request.reason, PingReason::InitialInsert));
+    }
+
+    #[tokio::test]
+    async fn test_at_capacity_pong_announces_stored_record() {
+        let node_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
+        let (mut service, record) = pending_find_node_service(node_addr).await;
+        let endpoint = SocketAddr::from(([10, 0, 0, 9], 30303));
+        let referral =
+            NodeRecord { tcp_port: 0, ..NodeRecord::new(endpoint, full_bucket_peer(&mut service)) };
+        let msg =
+            Neighbours { nodes: vec![referral], expire: service.find_node_expiration() + 1000 };
+        service.on_neighbours(msg, node_addr, record.id);
+        let echo_hash = service.pending_pings[&referral.id].echo_hash;
+
+        // The node pings from the referral's endpoint and is inserted with its own TCP port.
+        free_farthest_bucket_slot(&mut service);
+        let node = NodeRecord::new(endpoint, referral.id);
+        let ping = Ping {
+            from: node.into(),
+            to: service.local_node_record.into(),
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+        service.on_ping(ping, endpoint, node.id, B256::random());
+
+        let mut updates = service.update_stream().into_inner();
+        service.on_pong(make_pong(&service, echo_hash), endpoint, node.id);
+        let added =
+            std::iter::from_fn(|| updates.try_recv().ok()).find_map(|update| match update {
+                DiscoveryUpdate::Added(record) => Some(record),
+                _ => None,
+            });
+        assert_eq!(added, Some(node));
+    }
+
+    #[tokio::test]
+    async fn test_neighbours_ipv4_mapped_ip_accepted() {
+        reth_tracing::init_test_tracing();
+
+        // A dual-stack socket reports IPv4 peers as IPv4-mapped IPv6 addresses.
+        let node_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
+        let (mut service, record) = pending_find_node_service(node_addr).await;
+
+        let expire = service.find_node_expiration() + 1000;
+        let msg = Neighbours { nodes: Vec::new(), expire };
+        let mapped = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped(), 30303));
+        service.on_neighbours(msg, mapped, record.id);
+
+        let request = &service.pending_find_nodes[&record.id];
+        assert!(request.answered);
+    }
+
+    #[tokio::test]
+    async fn test_neighbours_wrong_ip_replay_does_not_poison_cache() {
+        let (_discv4, mut service) = create_discv4().await;
+        let remote_key = SecretKey::new(&mut rand::rng());
+        let node_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
+        let record = NodeRecord::from_secret_key(node_addr, &remote_key);
+        insert_proven_node(&mut service, record);
+        service.lookup(PeerId::random());
+        assert_eq!(service.pending_find_nodes.len(), 1);
+
+        let ctx = service.pending_find_nodes[&record.id].lookup_context.clone();
+        let lookup_nodes = ctx.inner.closest_nodes.borrow().len();
+        let discovered =
+            NodeRecord::new(SocketAddr::from(([10, 0, 0, 9], 30303)), PeerId::random());
+        let msg = Message::Neighbours(Neighbours {
+            nodes: vec![discovered],
+            expire: service.find_node_expiration(),
+        });
+        let (packet, _) = msg.encode(&remote_key);
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut handler = IngressHandler::new(tx, *service.local_peer_id());
+
+        // A valid replay from another IP must not consume the request or suppress its reply.
+        handler.handle_packet(&packet, SocketAddr::from(([10, 0, 0, 2], 30303))).await;
+        let IngressEvent::Packet(src, Packet { msg: Message::Neighbours(msg), node_id, .. }) =
+            rx.try_recv().unwrap()
+        else {
+            panic!("expected a decoded Neighbours packet");
+        };
+        service.on_neighbours(msg, src, node_id);
+        let request = &service.pending_find_nodes[&record.id];
+        assert!(!request.answered);
+        assert_eq!(request.response_count, 0);
+        assert_eq!(ctx.inner.closest_nodes.borrow().len(), lookup_nodes);
+        assert!(service.pending_pings.is_empty());
+
+        // The identical signed packet from the queried IP must still reach the service.
+        handler.handle_packet(&packet, node_addr).await;
+        let IngressEvent::Packet(src, Packet { msg: Message::Neighbours(msg), node_id, .. }) =
+            rx.try_recv().expect("genuine reply was suppressed by the wrong-IP replay")
+        else {
+            panic!("expected a decoded Neighbours packet");
+        };
+        service.on_neighbours(msg, src, node_id);
+        let request = &service.pending_find_nodes[&record.id];
+        assert!(request.answered);
+        assert_eq!(request.response_count, 1);
+        assert_eq!(ctx.inner.closest_nodes.borrow().len(), lookup_nodes + 1);
+
+        // A port change or mapped address must not bypass deduplication for the same IP.
+        let mapped = SocketAddr::from((Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped(), 40404));
+        handler.handle_packet(&packet, mapped).await;
+        assert_matches::assert_matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    }
+
+    #[tokio::test]
+    async fn test_ban_until_is_evicted() {
+        let permanent_ip: IpAddr = [1, 1, 1, 1].into();
+        let expired_ip: IpAddr = [2, 2, 2, 2].into();
+        let expired_peer_ip: IpAddr = [3, 3, 3, 3].into();
+        let active_ip: IpAddr = [4, 4, 4, 4].into();
+        let active_peer_ip: IpAddr = [5, 5, 5, 5].into();
+        let expired_peer = PeerId::random();
+        let active_peer = PeerId::random();
+
+        let config = Discv4Config::builder().ban_list(BanList::new([], [permanent_ip])).build();
+        let (discv4, mut service) = create_discv4_with_config(config).await;
+
+        let expired = Instant::now() - Duration::from_millis(1);
+        discv4.ban_ip_until(permanent_ip, expired);
+        discv4.ban_ip_until(expired_ip, expired);
+        discv4.ban_until(expired_peer, expired_peer_ip, expired);
+        let active = Instant::now() + Duration::from_secs(3600);
+        discv4.ban_ip_until(active_ip, active);
+        discv4.ban_until(active_peer, active_peer_ip, active);
+
+        // Drains the commands, then waits for the first expire interval tick to evict.
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            poll_fn(|cx| {
+                while service.poll(cx).is_ready() {}
+                if service.config.ban_list.is_banned_ip(&expired_ip) {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            }),
+        )
+        .await
+        .expect("expired ban was not evicted");
+
+        let bans = &service.config.ban_list;
+        assert!(bans.is_banned_ip(&permanent_ip));
+        assert!(bans.is_banned_ip(&active_ip));
+        assert!(bans.is_banned_ip(&active_peer_ip));
+        assert!(bans.is_banned_peer(&active_peer));
+        assert!(!bans.is_banned_ip(&expired_ip));
+        assert!(!bans.is_banned_ip(&expired_peer_ip));
+        assert!(!bans.is_banned_peer(&expired_peer));
+    }
+
+    #[tokio::test]
+    async fn test_node_reinserted_during_find_node_is_proven() {
+        let (_discv4, mut service) = create_discv4().await;
+        let record = NodeRecord::new("10.0.0.2:30303".parse().unwrap(), PeerId::random());
+        let pong = |service: &Discv4Service, echo| Pong {
+            to: service.local_node_record.into(),
+            echo,
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+        let ping = |service: &Discv4Service| Ping {
+            from: record.into(),
+            to: service.local_node_record.into(),
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+        assert!(service.add_node(record));
+        let echo = service.pending_pings[&record.id].echo_hash;
+        service.on_pong(pong(&service, echo), record.udp_addr(), record.id);
+
+        // the node is removed while a lookup's FindNode to it is in flight
+        service.lookup(PeerId::random());
+        assert!(service.pending_find_nodes.contains_key(&record.id));
+        assert!(service.remove_node(record.id));
+
+        // its next ping inserts it again, and the ping that proves the new entry must not be lost
+        service.on_ping(ping(&service), record.udp_addr(), record.id, B256::random());
+        assert_eq!(service.on_entry(record.id, |entry| entry.has_endpoint_proof), Some(false));
+        service.evict_expired_requests(Instant::now() + Duration::from_secs(21));
+        service.ping_buffered();
+        let echo = service.pending_pings[&record.id].echo_hash;
+        service.on_pong(pong(&service, echo), record.udp_addr(), record.id);
+        assert_eq!(service.on_entry(record.id, |entry| entry.has_endpoint_proof), Some(true));
+    }
+
+    #[tokio::test]
+    async fn test_node_readded_during_reping_is_proven() {
+        let (_discv4, mut service) = create_discv4().await;
+        let record = NodeRecord::new("10.0.0.2:30303".parse().unwrap(), PeerId::random());
+        let pong = |service: &Discv4Service, echo| Pong {
+            to: service.local_node_record.into(),
+            echo,
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+        assert!(service.add_node(record));
+        let echo = service.pending_pings[&record.id].echo_hash;
+        service.on_pong(pong(&service, echo), record.udp_addr(), record.id);
+
+        // the node pings from another address that never answers our bond ping, so the stored
+        // endpoint is revalidated
+        let other = NodeRecord::new("10.0.0.3:30303".parse().unwrap(), record.id);
+        let ping = Ping {
+            from: other.into(),
+            to: service.local_node_record.into(),
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+        service.on_ping(ping, other.udp_addr(), other.id, B256::random());
+        service.evict_expired_requests(Instant::now() + Duration::from_secs(21));
+        assert!(matches!(service.pending_pings[&record.id].reason, PingReason::RePing));
+
+        // the node is removed and added again while the revalidation ping is pending
+        assert!(service.remove_node(record.id));
+        assert!(service.add_node(record));
+        let echo = service.pending_pings[&record.id].echo_hash;
+        service.on_pong(pong(&service, echo), record.udp_addr(), record.id);
+        assert_eq!(service.on_entry(record.id, |entry| entry.has_endpoint_proof), Some(true));
+    }
+}
