@@ -67,6 +67,19 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
         async move { memory_budget::admit(budget.as_ref(), &permits, weight_mib).await }
     }
 
+    /// Admits a request that already holds `permit` of `permits`, such as one that looked up the
+    /// block it runs on under the permit, see [`RpcMemoryBudget::acquire_holding`].
+    fn admit_holding(
+        &self,
+        permit: OwnedSemaphorePermit,
+        permits: &Arc<Semaphore>,
+        weight_mib: u64,
+    ) -> impl Future<Output = Result<Admission, EthApiError>> + Send {
+        let budget = self.memory_budget().cloned();
+        let permits = permits.clone();
+        async move { memory_budget::admit_holding(budget.as_ref(), permit, &permits, weight_mib).await }
+    }
+
     /// Acquires a permit from the tracing task semaphore.
     ///
     /// This should be used for __CPU heavy__ operations like `debug_traceTransaction`,

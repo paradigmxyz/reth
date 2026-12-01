@@ -92,6 +92,31 @@ impl<Eth> TraceApi<Eth> {
             .map_err(Eth::Error::from_eth_err)
     }
 
+    /// Takes a tracing permit for looking up what a trace runs on, which [`Self::admit_holding`]
+    /// then keeps for the trace.
+    async fn lookup_permit(&self) -> Result<OwnedSemaphorePermit, Eth::Error>
+    where
+        Eth: SpawnBlocking,
+    {
+        self.acquire_trace_permit().await.map_err(|_| EthApiError::InternalEthError.into())
+    }
+
+    /// Admits a trace that holds the tracing `permit` it looked up its block or transaction
+    /// under, see [`SpawnBlocking::admit_holding`].
+    async fn admit_holding(
+        &self,
+        permit: OwnedSemaphorePermit,
+        weight_mib: u64,
+    ) -> Result<Admission, Eth::Error>
+    where
+        Eth: SpawnBlocking,
+    {
+        self.eth_api()
+            .admit_holding(permit, self.inner.blocking_task_guard.semaphore(), weight_mib)
+            .await
+            .map_err(Eth::Error::from_eth_err)
+    }
+
     /// Access the underlying `Eth` API.
     pub fn eth_api(&self) -> &Eth {
         &self.inner.eth_api
@@ -154,6 +179,7 @@ where
         trace_types: HashSet<TraceType>,
         block_id: Option<BlockId>,
     ) -> Result<TraceResults, Eth::Error> {
+        let permit = self.lookup_permit().await?;
         let tx = self
             .eth_api()
             .recover_raw_pooled_transaction(&tx)?
@@ -165,7 +191,7 @@ where
             self.eth_api().eth_api_settings().max_trace_bytes,
             self.eth_api().eth_api_settings().max_response_size,
         );
-        let admission = self.admit_trace(weight).await?;
+        let admission = self.admit_holding(permit, weight).await?;
         let (evm_env, at) = self.eth_api().evm_env_at(block_id.unwrap_or_default()).await?;
         let config = TracingInspectorConfig::from_parity_config(&trace_types);
 
@@ -270,6 +296,7 @@ where
         hash: B256,
         trace_types: HashSet<TraceType>,
     ) -> Result<Option<TraceResultsWithTransactionHash>, Eth::Error> {
+        let permit = self.lookup_permit().await?;
         let Some((transaction, block)) = self.eth_api().transaction_and_block(hash).await? else {
             return Ok(None)
         };
@@ -283,7 +310,7 @@ where
             self.eth_api().eth_api_settings().max_response_size,
         )
         .saturating_add(execution_weight_mib(0, block.header().gas_used(), 0));
-        let admission = self.admit_trace(weight).await?;
+        let admission = self.admit_holding(permit, weight).await?;
         let config = TracingInspectorConfig::from_parity_config(&trace_types);
         self.eth_api()
             .spawn_trace_transaction_in_block(hash, config, move |_, inspector, res, mut db| {
@@ -628,6 +655,7 @@ where
         &self,
         block_id: BlockId,
     ) -> Result<Option<Vec<LocalizedTransactionTrace>>, Eth::Error> {
+        let permit = self.lookup_permit().await?;
         let Some(block) = self.eth_api().recovered_block(block_id).await? else {
             return Err(EthApiError::HeaderNotFound(block_id).into());
         };
@@ -640,7 +668,7 @@ where
             self.eth_api().eth_api_settings().max_trace_bytes,
             self.eth_api().eth_api_settings().max_response_size,
         );
-        let admission = self.admit_trace(weight).await?;
+        let admission = self.admit_holding(permit, weight).await?;
 
         let mut traces = self
             .eth_api()
@@ -681,6 +709,7 @@ where
         block_id: BlockId,
         trace_types: HashSet<TraceType>,
     ) -> Result<Option<Vec<TraceResultsWithTransactionHash>>, Eth::Error> {
+        let permit = self.lookup_permit().await?;
         let Some(block) = self.eth_api().recovered_block(block_id).await? else {
             return Err(EthApiError::HeaderNotFound(block_id).into());
         };
@@ -690,7 +719,7 @@ where
             self.eth_api().eth_api_settings().max_trace_bytes,
             self.eth_api().eth_api_settings().max_response_size,
         );
-        let admission = self.admit_trace(weight).await?;
+        let admission = self.admit_holding(permit, weight).await?;
 
         self.eth_api()
             .trace_block_with(

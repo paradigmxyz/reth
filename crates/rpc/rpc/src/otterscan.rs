@@ -38,6 +38,7 @@ use reth_rpc_eth_types::{
     TransactionSource,
 };
 use reth_rpc_server_types::result::internal_rpc_err;
+use tokio::sync::OwnedSemaphorePermit;
 
 const API_LEVEL: u64 = 8;
 
@@ -104,20 +105,35 @@ where
         Ok(BlockDetails { block, issuance, total_fees: total_fees(&receipts) })
     }
 
-    /// Takes a tracing permit together with the memory budget that tracing the calls of
-    /// `transactions` with `gas` gas in total may hold, see
-    /// [`SpawnBlocking::admit`](reth_rpc_eth_api::helpers::SpawnBlocking::admit).
+    /// Takes a tracing permit for looking up what a trace runs on, which [`Self::admit_trace`]
+    /// then keeps for the trace.
+    async fn lookup_permit(&self) -> RpcResult<OwnedSemaphorePermit> {
+        Ok(self.eth.acquire_owned_tracing().await.map_err(|_| EthApiError::InternalEthError)?)
+    }
+
+    /// Admits a trace that holds the tracing `permit` it looked up its block or transaction under,
+    /// with the memory budget that tracing the calls of `transactions` with `gas` gas in total
+    /// may hold, see
+    /// [`SpawnBlocking::admit_holding`](reth_rpc_eth_api::helpers::SpawnBlocking::admit_holding).
     ///
     /// The admission should be moved into the spawned trace so it is held until the trace
     /// completes.
-    async fn admit_trace(&self, transactions: usize, gas: u64) -> RpcResult<Admission> {
+    async fn admit_trace(
+        &self,
+        permit: OwnedSemaphorePermit,
+        transactions: usize,
+        gas: u64,
+    ) -> RpcResult<Admission> {
         let weight = parity_trace_weight_mib(
             std::iter::repeat_n(&HashSet::from_iter([TraceType::Trace]), transactions),
             gas,
             self.eth.eth_api_settings().max_trace_bytes,
             self.eth.eth_api_settings().max_response_size,
         );
-        Ok(self.eth.admit(self.eth.tracing_task_guard().semaphore(), weight).await?)
+        Ok(self
+            .eth
+            .admit_holding(permit, self.eth.tracing_task_guard().semaphore(), weight)
+            .await?)
     }
 
     /// Takes the admission to replay the transaction `tx_hash` and trace its calls, or returns
@@ -125,6 +141,7 @@ where
     ///
     /// The transactions before it in its block run first and their state stays cached.
     async fn admit_replay(&self, tx_hash: TxHash) -> RpcResult<Option<Admission>> {
+        let permit = self.lookup_permit().await?;
         let Some((transaction, block)) =
             self.eth.transaction_and_block(tx_hash).await.map_err(Into::into)?
         else {
@@ -133,7 +150,7 @@ where
         let (TransactionSource::Pool(tx) | TransactionSource::Block { transaction: tx, .. }) =
             &transaction;
         let gas = tx.gas_limit().saturating_add(block.header().gas_used());
-        self.admit_trace(1, gas).await.map(Some)
+        self.admit_trace(permit, 1, gas).await.map(Some)
     }
 }
 
@@ -345,6 +362,8 @@ where
             return Ok(None);
         }
 
+        // The search reads code at many blocks, under the permit the trace keeps.
+        let permit = self.lookup_permit().await?;
         let num = binary_search::<_, _, ErrorObjectOwned>(
             1,
             self.eth.block_number()?.saturating_to(),
@@ -361,8 +380,9 @@ where
         let Some(block) = self.eth.recovered_block(num.into()).await.map_err(Into::into)? else {
             return Err(EthApiError::HeaderNotFound(num.into()).into())
         };
-        let admission =
-            self.admit_trace(block.body().transactions().len(), block.header().gas_used()).await?;
+        let admission = self
+            .admit_trace(permit, block.body().transactions().len(), block.header().gas_used())
+            .await?;
         let traces = self
             .eth
             .trace_block_with(

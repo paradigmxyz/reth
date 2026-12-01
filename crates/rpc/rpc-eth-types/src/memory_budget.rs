@@ -6,14 +6,16 @@
 //! for its units and then fails with [`EthApiError::MemoryBudgetExhausted`], so that the caller can
 //! retry elsewhere instead of queueing behind the work the node is doing.
 //!
-//! A request that also needs a permit to run, such as a tracing permit, takes both with [`admit`],
-//! which never holds one while waiting for the other.
+//! Requests wait for units in order, so a large request is not starved by smaller ones. A request
+//! that also needs a permit to run, such as a tracing permit, takes both with [`admit`] or, after
+//! looking up what it runs on under the permit, [`admit_holding`]; neither waits for one while
+//! holding the other.
 
 use crate::EthApiError;
 use alloy_rpc_types_eth::{state::StateOverride, TransactionRequest};
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 use tokio::{
-    sync::{Notify, OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore},
     time::Instant,
 };
 
@@ -51,8 +53,6 @@ const SLOT_OVERRIDE_BYTES: u64 = 128;
 #[derive(Debug, Clone)]
 pub struct RpcMemoryBudget {
     units: Arc<Semaphore>,
-    /// Wakes the requests waiting for units whenever a request returns its units.
-    released: Arc<Notify>,
     total_mib: u32,
 }
 
@@ -60,11 +60,7 @@ impl RpcMemoryBudget {
     /// Creates a budget of `total_mib` MiB.
     pub fn new(total_mib: NonZeroU32) -> Self {
         let total_mib = total_mib.get();
-        Self {
-            units: Arc::new(Semaphore::new(total_mib as usize)),
-            released: Arc::new(Notify::new()),
-            total_mib,
-        }
+        Self { units: Arc::new(Semaphore::new(total_mib as usize)), total_mib }
     }
 
     /// Returns the size of the budget in MiB.
@@ -97,19 +93,37 @@ impl RpcMemoryBudget {
         permits: &Arc<Semaphore>,
         weight_mib: u64,
     ) -> Result<Admission, EthApiError> {
+        let permit = acquire_permit(permits).await?;
+        self.acquire_holding(permit, permits, weight_mib).await
+    }
+
+    /// Takes `weight_mib` MiB of the budget for a request that already holds `permit` of
+    /// `permits`, such as one that looked up what it runs on under the permit.
+    ///
+    /// If the budget is not free now, the request gives the permit back while it waits for the
+    /// budget, see [`Self::acquire_with`].
+    pub async fn acquire_holding(
+        &self,
+        permit: OwnedSemaphorePermit,
+        permits: &Arc<Semaphore>,
+        weight_mib: u64,
+    ) -> Result<Admission, EthApiError> {
+        if let Some(memory) = self.try_acquire(weight_mib) {
+            return Ok(Admission { _permit: permit, _memory: Some(memory) })
+        }
+        drop(permit);
         // Only the time spent waiting for the budget counts against its wait.
         let mut wait = MEMORY_BUDGET_WAIT;
         loop {
-            let permit =
-                permits.clone().acquire_owned().await.map_err(|_| EthApiError::InternalEthError)?;
-            if let Some(memory) = self.try_acquire(weight_mib) {
-                return Ok(Admission { _permit: permit, _memory: Some(memory) })
-            }
-            drop(permit);
             let start = Instant::now();
             let memory = self.acquire_until(weight_mib, start + wait).await?;
             wait = wait.saturating_sub(start.elapsed());
             if let Ok(permit) = permits.clone().try_acquire_owned() {
+                return Ok(Admission { _permit: permit, _memory: Some(memory) })
+            }
+            drop(memory);
+            let permit = acquire_permit(permits).await?;
+            if let Some(memory) = self.try_acquire(weight_mib) {
                 return Ok(Admission { _permit: permit, _memory: Some(memory) })
             }
         }
@@ -122,30 +136,32 @@ impl RpcMemoryBudget {
 
     /// Takes `weight_mib` MiB of the budget if they are free now.
     fn try_acquire(&self, weight_mib: u64) -> Option<MemoryPermit> {
-        let units = self.units.clone().try_acquire_many_owned(self.units(weight_mib)).ok()?;
-        Some(MemoryPermit { units: Some(units), released: self.released.clone() })
+        self.units
+            .clone()
+            .try_acquire_many_owned(self.units(weight_mib))
+            .ok()
+            .map(|units| MemoryPermit { _units: units })
     }
 
-    /// Takes `weight_mib` MiB of the budget, waiting for it until `deadline`.
+    /// Takes `weight_mib` MiB of the budget, waiting for it in order until `deadline`.
     ///
-    /// A waiting request takes no units until all of them are free, so that it never holds part
-    /// of the budget that smaller requests could run with.
+    /// The first waiting request collects units as they free up and later ones queue behind it,
+    /// so that a request as large as the whole budget gets it once the requests before it end.
+    /// The wait is short, which bounds how long its partial units sit unused.
     async fn acquire_until(
         &self,
         weight_mib: u64,
         deadline: Instant,
     ) -> Result<MemoryPermit, EthApiError> {
-        loop {
-            let released = self.released.notified();
-            tokio::pin!(released);
-            // Registered before trying, so that a release between the two is not missed.
-            released.as_mut().enable();
-            if let Some(permit) = self.try_acquire(weight_mib) {
-                return Ok(permit)
-            }
-            tokio::time::timeout_at(deadline, released)
-                .await
-                .map_err(|_| EthApiError::MemoryBudgetExhausted { weight_mib })?;
+        match tokio::time::timeout_at(
+            deadline,
+            self.units.clone().acquire_many_owned(self.units(weight_mib)),
+        )
+        .await
+        {
+            Ok(Ok(units)) => Ok(MemoryPermit { _units: units }),
+            Ok(Err(_)) => Err(EthApiError::InternalEthError),
+            Err(_) => Err(EthApiError::MemoryBudgetExhausted { weight_mib }),
         }
     }
 }
@@ -153,15 +169,7 @@ impl RpcMemoryBudget {
 /// Units of the memory budget a request holds until it is dropped.
 #[derive(Debug)]
 pub struct MemoryPermit {
-    units: Option<OwnedSemaphorePermit>,
-    released: Arc<Notify>,
-}
-
-impl Drop for MemoryPermit {
-    fn drop(&mut self) {
-        drop(self.units.take());
-        self.released.notify_waiters();
-    }
+    _units: OwnedSemaphorePermit,
 }
 
 /// A request's permit to run and the memory budget it took, both held until it is dropped.
@@ -178,14 +186,27 @@ pub async fn admit(
     permits: &Arc<Semaphore>,
     weight_mib: u64,
 ) -> Result<Admission, EthApiError> {
+    let permit = acquire_permit(permits).await?;
+    admit_holding(budget, permit, permits, weight_mib).await
+}
+
+/// Admits a request that already holds `permit` of `permits`, taking `weight_mib` MiB of
+/// `budget` if memory is budgeted, see [`RpcMemoryBudget::acquire_holding`].
+pub async fn admit_holding(
+    budget: Option<&RpcMemoryBudget>,
+    permit: OwnedSemaphorePermit,
+    permits: &Arc<Semaphore>,
+    weight_mib: u64,
+) -> Result<Admission, EthApiError> {
     match budget {
-        Some(budget) => budget.acquire_with(permits, weight_mib).await,
-        None => {
-            let permit =
-                permits.clone().acquire_owned().await.map_err(|_| EthApiError::InternalEthError)?;
-            Ok(Admission { _permit: permit, _memory: None })
-        }
+        Some(budget) => budget.acquire_holding(permit, permits, weight_mib).await,
+        None => Ok(Admission { _permit: permit, _memory: None }),
     }
+}
+
+/// Waits for a permit of `permits`.
+async fn acquire_permit(permits: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, EthApiError> {
+    permits.clone().acquire_owned().await.map_err(|_| EthApiError::InternalEthError)
 }
 
 /// Returns `bytes` in MiB, rounded up.
@@ -336,19 +357,40 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn waiting_request_holds_no_units() {
+    async fn holding_request_gives_permit_back_while_waiting() {
         let budget = budget(100);
-        let held = budget.acquire(60).await.unwrap();
+        let permits = Arc::new(Semaphore::new(1));
+        let held = budget.acquire(100).await.unwrap();
+        let permit = permits.clone().acquire_owned().await.unwrap();
         let waiting = tokio::spawn({
-            let budget = budget.clone();
-            async move { budget.acquire(50).await.map(drop) }
+            let (budget, permits) = (budget.clone(), permits.clone());
+            async move { budget.acquire_holding(permit, &permits, 10).await.map(drop) }
         });
-        tokio::time::sleep(MEMORY_BUDGET_WAIT / 4).await;
-        // A smaller request that fits runs past the waiting one.
-        assert_eq!(budget.available_mib(), 40);
-        drop(budget.acquire(40).await.unwrap());
+        tokio::time::sleep(MEMORY_BUDGET_WAIT / 2).await;
+        assert_eq!(permits.available_permits(), 1);
         drop(held);
         waiting.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn whole_budget_request_is_not_starved() {
+        let budget = budget(100);
+        let held = budget.acquire(60).await.unwrap();
+        let whole = tokio::spawn({
+            let budget = budget.clone();
+            async move { budget.acquire(u64::MAX).await.map(drop) }
+        });
+        tokio::time::sleep(MEMORY_BUDGET_WAIT / 4).await;
+        // A smaller request that arrives later queues behind it instead of taking the free units.
+        let later = tokio::spawn({
+            let budget = budget.clone();
+            async move { budget.acquire(10).await.map(drop) }
+        });
+        tokio::time::sleep(MEMORY_BUDGET_WAIT / 4).await;
+        assert!(!later.is_finished());
+        drop(held);
+        whole.await.unwrap().unwrap();
+        later.await.unwrap().unwrap();
         assert_eq!(budget.available_mib(), 100);
     }
 

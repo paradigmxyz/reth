@@ -91,6 +91,11 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
             let calls = block_state_calls.iter().map(|block| block.calls.len()).sum::<usize>();
             let gas =
                 calls_gas(self.call_gas_limit(), block_state_calls.iter().flat_map(|b| &b.calls));
+            // The base block is looked up under the permit, which the admission keeps.
+            let permit = self
+                .acquire_owned_blocking_io()
+                .await
+                .map_err(|_| EthApiError::InternalEthError)?;
             let base_block = self
                 .recovered_block(block)
                 .await?
@@ -112,7 +117,8 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                     weight.saturating_add(state_override_weight_mib(block.state_overrides.as_ref()))
                 },
             );
-            let admission = self.admit(self.blocking_io_task_guard(), weight).await?;
+            let admission =
+                self.admit_holding(permit, self.blocking_io_task_guard(), weight).await?;
 
             self.spawn_with_state_at_block(state_at, move |this, db| {
                 let _admission = admission;

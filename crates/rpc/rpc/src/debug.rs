@@ -141,17 +141,40 @@ where
             .map_err(Eth::Error::from_eth_err)
     }
 
+    /// Takes a tracing permit for looking up what a trace runs on, which [`Self::admit_holding`]
+    /// then keeps for the trace.
+    async fn lookup_permit(&self) -> Result<OwnedSemaphorePermit, Eth::Error> {
+        self.acquire_trace_permit().await.map_err(|_| EthApiError::InternalEthError.into())
+    }
+
+    /// Admits a trace that holds the tracing `permit` it looked up its block or transaction
+    /// under, see
+    /// [`SpawnBlocking::admit_holding`](reth_rpc_eth_api::helpers::SpawnBlocking::admit_holding).
+    async fn admit_holding(
+        &self,
+        permit: OwnedSemaphorePermit,
+        weight_mib: u64,
+    ) -> Result<Admission, Eth::Error> {
+        self.eth_api()
+            .admit_holding(permit, self.inner.blocking_task_guard.semaphore(), weight_mib)
+            .await
+            .map_err(Eth::Error::from_eth_err)
+    }
+
     /// Traces every transaction of a block through the block executor, see
     /// [`Call::block_executor`](reth_rpc_eth_api::helpers::Call::block_executor), where `gas` is the
     /// most gas its transactions can use.
     ///
-    /// The admission stays with the worker if the waiting request times out or is dropped.
+    /// A caller that looked up the block under a tracing permit passes it on, and the admission
+    /// keeps it. The admission stays with the worker if the waiting request times out or is
+    /// dropped.
     async fn trace_block(
         &self,
         block: Arc<RecoveredBlock<ProviderBlock<Eth::Provider>>>,
         evm_env: EvmEnvFor<Eth::Evm>,
         opts: GethDebugTracingOptions,
         gas: u64,
+        permit: Option<OwnedSemaphorePermit>,
     ) -> Result<Vec<TraceResult<DebugTrace, String>>, Eth::Error> {
         let weight = geth_trace_weight_mib(
             &opts,
@@ -160,7 +183,10 @@ where
             self.eth_api().eth_api_settings().max_trace_bytes,
             self.eth_api().eth_api_settings().max_response_size,
         );
-        let admission = self.admit_trace(weight).await?;
+        let admission = match permit {
+            Some(permit) => self.admit_holding(permit, weight).await?,
+            None => self.admit_trace(weight).await?,
+        };
         self.eth_api()
             .spawn_with_state_at_block(block.parent_hash(), move |eth_api, mut db| {
                 let _admission = admission;
@@ -331,10 +357,8 @@ where
         rlp_block: Bytes,
         opts: GethDebugTracingOptions,
     ) -> Result<Vec<TraceResult<DebugTrace, String>>, Eth::Error> {
-        // Decoding and recovering the senders take a tracing permit of their own, which is
-        // released before the trace is admitted with the memory its block needs.
-        let permit =
-            self.acquire_trace_permit().await.map_err(|_| EthApiError::InternalEthError)?;
+        // Decoding and recovering the senders run under the tracing permit the trace keeps.
+        let permit = self.lookup_permit().await?;
         let block: ProviderBlock<Eth::Provider> = Decodable::decode(&mut rlp_block.as_ref())
             .map_err(BlockError::RlpDecodeRawBlock)
             .map_err(Eth::Error::from_eth_err)?;
@@ -355,13 +379,12 @@ where
             }
             .map_err(Eth::Error::from_eth_err)?;
 
-        drop(permit);
         let block = block.into_recovered_with_signers(senders);
         let gas = unvalidated_block_gas(&block);
         // Dropping the replay cancels it before its next transaction.
         tokio::time::timeout(
             RAW_BLOCK_TRACE_TIMEOUT,
-            self.trace_block(Arc::new(block), evm_env, opts, gas),
+            self.trace_block(Arc::new(block), evm_env, opts, gas, Some(permit)),
         )
         .await
         .map_err(|_| {
@@ -375,6 +398,7 @@ where
         block_id: BlockId,
         opts: GethDebugTracingOptions,
     ) -> Result<Vec<TraceResult<DebugTrace, String>>, Eth::Error> {
+        let permit = self.lookup_permit().await?;
         let block = self
             .eth_api()
             .recovered_block(block_id)
@@ -387,7 +411,7 @@ where
         let evm_env = self.eth_api().evm_env_for_header(block.sealed_block().sealed_header())?;
 
         let gas = block.header().gas_used();
-        self.trace_block(block, evm_env, opts, gas).await
+        self.trace_block(block, evm_env, opts, gas, Some(permit)).await
     }
 
     /// Trace the transaction according to the provided options.
@@ -398,6 +422,7 @@ where
         tx_hash: B256,
         opts: GethDebugTracingOptions,
     ) -> Result<DebugTrace, Eth::Error> {
+        let permit = self.lookup_permit().await?;
         let (transaction, block, bal) =
             match self.eth_api().transaction_and_block_and_maybe_bal(tx_hash).await? {
                 None => return Err(EthApiError::TracingTransactionNotFound.into()),
@@ -414,7 +439,7 @@ where
             self.eth_api().eth_api_settings().max_response_size,
         )
         .saturating_add(execution_weight_mib(0, block.header().gas_used(), 0));
-        let admission = self.admit_trace(weight).await?;
+        let admission = self.admit_holding(permit, weight).await?;
 
         let interrupt = JsTraceInterrupt::new(&opts)?;
         let tracer_interrupt = interrupt.clone();
@@ -626,6 +651,7 @@ where
         let transaction_index = transaction_index.unwrap_or_default();
 
         let target_block = block_number.unwrap_or_default();
+        let permit = self.lookup_permit().await?;
         let block = self
             .eth_api()
             .recovered_block(target_block)
@@ -649,7 +675,7 @@ where
             self.eth_api().eth_api_settings().max_response_size,
         )
         .saturating_add(state_override_weight_mib(state_overrides.as_ref()));
-        let admission = self.admit_trace(weight).await?;
+        let admission = self.admit_holding(permit, weight).await?;
 
         // we're essentially replaying the transactions in the block here, hence we need the state
         // that points to the beginning of the block, which is the state at the parent block
@@ -747,14 +773,14 @@ where
         hash: B256,
         mode: Option<ExecutionWitnessMode>,
     ) -> Result<ExecutionWitness, Eth::Error> {
-        let this = self.clone();
-        let block = this
+        let permit = self.lookup_permit().await?;
+        let block = self
             .eth_api()
             .recovered_block(hash.into())
             .await?
             .ok_or(EthApiError::HeaderNotFound(hash.into()))?;
 
-        self.debug_execution_witness_for_block(block, mode.unwrap_or_default()).await
+        self.execution_witness(block, mode.unwrap_or_default(), Some(permit)).await
     }
 
     /// The `debug_executionWitness` method allows for re-execution of a block with the purpose of
@@ -766,14 +792,14 @@ where
         block_id: BlockId,
         mode: Option<ExecutionWitnessMode>,
     ) -> Result<ExecutionWitness, Eth::Error> {
-        let this = self.clone();
-        let block = this
+        let permit = self.lookup_permit().await?;
+        let block = self
             .eth_api()
             .recovered_block(block_id)
             .await?
             .ok_or(EthApiError::HeaderNotFound(block_id))?;
 
-        self.debug_execution_witness_for_block(block, mode.unwrap_or_default()).await
+        self.execution_witness(block, mode.unwrap_or_default(), Some(permit)).await
     }
 
     /// Generates an execution witness, using the given recovered block.
@@ -782,13 +808,26 @@ where
         block: Arc<RecoveredBlock<ProviderBlock<Eth::Provider>>>,
         mode: ExecutionWitnessMode,
     ) -> Result<ExecutionWitness, Eth::Error> {
+        self.execution_witness(block, mode, None).await
+    }
+
+    /// Generates an execution witness of `block`, keeping the tracing `permit` it was looked up
+    /// under, if any.
+    async fn execution_witness(
+        &self,
+        block: Arc<RecoveredBlock<ProviderBlock<Eth::Provider>>>,
+        mode: ExecutionWitnessMode,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Result<ExecutionWitness, Eth::Error> {
         let block_number = block.header().number();
-        let admission = self
-            .admit_trace(execution_witness_weight_mib(
-                block.body().transactions().len() as u64,
-                block.header().gas_used(),
-            ))
-            .await?;
+        let weight = execution_witness_weight_mib(
+            block.body().transactions().len() as u64,
+            block.header().gas_used(),
+        );
+        let admission = match permit {
+            Some(permit) => self.admit_holding(permit, weight).await?,
+            None => self.admit_trace(weight).await?,
+        };
         self.eth_api()
             .spawn_with_state_at_block(block.parent_hash(), move |eth_api, mut db| {
                 let _admission = admission;
@@ -1279,9 +1318,10 @@ where
                         break
                     }
                 };
-                // Notifications are not bound by the response size limit. A stream waits for the
-                // memory it needs instead of failing, and holds it until its notification is
-                // serialized, but not while a slow client drains it.
+                // Notifications are not bound by the response size limit. A stream retries for up
+                // to TRACE_CHAIN_ADMISSION_WAIT for the memory a block needs and then ends, and
+                // holds it until its notification is serialized, but not while a slow client
+                // drains it.
                 let weight = geth_trace_weight_mib(
                     &opts,
                     block.header().gas_used(),
@@ -1289,6 +1329,7 @@ where
                     this.eth_api().eth_api_settings().max_trace_bytes,
                     None,
                 );
+                let give_up = tokio::time::Instant::now() + TRACE_CHAIN_ADMISSION_WAIT;
                 let admission = loop {
                     let admission = tokio::select! {
                         _ = sink.closed() => None,
@@ -1296,7 +1337,12 @@ where
                     };
                     match admission {
                         Some(Ok(admission)) => break Some(admission),
-                        Some(Err(EthApiError::MemoryBudgetExhausted { .. })) => {}
+                        Some(Err(EthApiError::MemoryBudgetExhausted { .. }))
+                            if tokio::time::Instant::now() < give_up => {}
+                        Some(Err(err @ EthApiError::MemoryBudgetExhausted { .. })) => {
+                            tracing::warn!(target: "rpc::debug", %number, %err, "Ending chain tracing, the memory budget stayed in use");
+                            break None
+                        }
                         Some(Err(err)) => {
                             tracing::debug!(target: "rpc::debug", %err, "Failed to acquire trace permit");
                             break None
@@ -1659,7 +1705,7 @@ where
 
         let opts = opts.map(|o| o.tracing_options).unwrap_or_default();
         let gas = unvalidated_block_gas(&entry.block);
-        self.trace_block(entry.block.clone(), evm_env, opts, gas).await.map_err(Into::into)
+        self.trace_block(entry.block.clone(), evm_env, opts, gas, None).await.map_err(Into::into)
     }
 }
 
@@ -1863,6 +1909,13 @@ struct ChainBlockTraces {
 /// Smallest JSON, in bytes, of a struct log, which geth's `limit` counts.
 const MIN_STRUCT_LOG_JSON_LEN: u64 = 48;
 
+/// How long a `traceChain` stream retries for the memory a block needs before it ends.
+const TRACE_CHAIN_ADMISSION_WAIT: Duration = Duration::from_secs(30);
+
+/// Memory, in bytes, a JS tracer is weighed at: three copies of the default response size,
+/// as much as the largest struct-log trace.
+const JS_TRACER_BYTES: u64 = 3 * 160 * 1024 * 1024;
+
 /// Memory, in bytes, a recorded struct log step holds once converted.
 const STRUCT_LOG_STEP_BYTES: u64 = 512;
 
@@ -1986,8 +2039,10 @@ fn tracer_recorded_bytes(
         GethDebugTracerType::JsTracer(name) if name == KECCAK256_PREIMAGE_TRACER => {
             (DEFAULT_MAX_RECORDED_BYTES as u64).saturating_mul(calls).saturating_mul(7)
         }
-        // A JavaScript tracer keeps whatever its code collects.
-        GethDebugTracerType::JsTracer(_) => u64::MAX,
+        // A JavaScript tracer keeps whatever its code collects, which no trace limit bounds; it is
+        // weighed like the largest struct-log trace, so that it still runs next to other work.
+        // Nodes that serve untrusted callers should not enable JavaScript tracers.
+        GethDebugTracerType::JsTracer(_) => JS_TRACER_BYTES,
     }
 }
 
@@ -2521,7 +2576,7 @@ mod tests {
                 }),
                 21_000
             ),
-            bytes_to_mib(u64::MAX)
+            496
         );
         assert_eq!(
             weight(serde_json::json!({ "disableStorage": true, "limit": 10_000 }), 10_000_000),
@@ -2592,7 +2647,7 @@ mod tests {
         );
         assert_eq!(
             weight(serde_json::json!({ "tracer": "{ result: function() {} }" }), 21_000),
-            bytes_to_mib(u64::MAX)
+            496
         );
     }
 }
