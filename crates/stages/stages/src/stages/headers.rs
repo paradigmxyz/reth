@@ -392,15 +392,56 @@ where
 mod tests {
     use super::*;
     use crate::test_utils::{
-        stage_test_suite, ExecuteStageTestRunner, StageTestRunner, UnwindStageTestRunner,
+        stage_test_suite, ExecuteStageTestRunner, StageTestRunner, TestStageDB,
+        UnwindStageTestRunner,
     };
+    use alloy_consensus::Header;
     use alloy_primitives::B256;
     use assert_matches::assert_matches;
-    use reth_provider::{test_utils::insert_headers, ProviderFactory, StaticFileProviderFactory};
-    use reth_stages_api::StageUnitCheckpoint;
+    use futures_util::Stream;
+    use reth_network_p2p::headers::error::HeadersDownloaderResult;
+    use reth_provider::{
+        test_utils::{insert_headers, MockNodeTypesWithDB},
+        DatabaseProviderFactory, ProviderFactory, StaticFileProviderFactory,
+    };
+    use reth_stages_api::{StageExt, StageUnitCheckpoint};
     use reth_testing_utils::generators::{self, random_header, random_header_range};
-    use std::sync::Arc;
+    use std::{collections::VecDeque, pin::Pin, sync::Arc};
     use test_runner::HeadersTestRunner;
+
+    type ProviderRW = <ProviderFactory<MockNodeTypesWithDB> as DatabaseProviderFactory>::ProviderRW;
+
+    /// Yields the queued results in order, then stays pending, and counts sync gap updates.
+    #[derive(Debug, Default)]
+    struct QueuedHeaderDownloader {
+        results: VecDeque<HeadersDownloaderResult<Vec<SealedHeader>, Header>>,
+        sync_gap_updates: usize,
+    }
+
+    impl HeaderDownloader for QueuedHeaderDownloader {
+        type Header = Header;
+
+        fn update_sync_gap(&mut self, _head: SealedHeader, _target: SyncTarget) {
+            self.sync_gap_updates += 1;
+        }
+
+        fn update_local_head(&mut self, _head: SealedHeader) {}
+
+        fn update_sync_target(&mut self, _target: SyncTarget) {}
+
+        fn set_batch_size(&mut self, _limit: usize) {}
+    }
+
+    impl Stream for QueuedHeaderDownloader {
+        type Item = HeadersDownloaderResult<Vec<SealedHeader>, Header>;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.get_mut()
+                .results
+                .pop_front()
+                .map_or(Poll::Pending, |result| Poll::Ready(Some(result)))
+        }
+    }
 
     mod test_runner {
         use super::*;
@@ -565,6 +606,38 @@ mod tests {
     }
 
     stage_test_suite!(HeadersTestRunner, headers);
+
+    /// After an incomplete download, the next run hands the sync gap to the downloader again so
+    /// that it restarts.
+    #[tokio::test]
+    async fn restarts_download_after_incomplete_download() {
+        let db = TestStageDB::default();
+        let mut rng = generators::rng();
+        let head = random_header(&mut rng, 0, None);
+        db.insert_headers(std::iter::once(&head)).unwrap();
+        let next = random_header(&mut rng, 1, Some(head.hash()));
+        let (_tip_tx, tip_rx) = watch::channel(next.hash());
+
+        let downloader = QueuedHeaderDownloader {
+            results: VecDeque::from([
+                Err(HeadersDownloaderError::IncompleteDownload { local_head: 0, next: 1 }),
+                Ok(vec![next]),
+            ]),
+            ..Default::default()
+        };
+        let mut stage =
+            HeaderStage::new(db.factory.clone(), downloader, tip_rx, EtlConfig::default());
+        let input = ExecInput { target: Some(1), checkpoint: Some(StageCheckpoint::new(0)) };
+
+        assert_matches!(
+            StageExt::<ProviderRW>::execute_ready(&mut stage, input).await,
+            Err(StageError::Recoverable(_))
+        );
+        assert_eq!(stage.downloader.sync_gap_updates, 1);
+
+        assert_matches!(StageExt::<ProviderRW>::execute_ready(&mut stage, input).await, Ok(()));
+        assert_eq!(stage.downloader.sync_gap_updates, 2);
+    }
 
     /// Execute the stage with linear downloader, unwinds, and ensures that the database tables
     /// along with the static files are cleaned up.
