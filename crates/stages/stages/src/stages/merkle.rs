@@ -1,5 +1,5 @@
 use alloy_consensus::BlockHeader;
-use alloy_primitives::{BlockNumber, Sealable, B256};
+use alloy_primitives::{BlockNumber, Keccak256, Sealable, B256};
 use reth_codecs::Compact;
 use reth_consensus::ConsensusError;
 use reth_db_api::{
@@ -53,6 +53,10 @@ pub const MERKLE_STAGE_DEFAULT_REBUILD_THRESHOLD: u64 = 100_000;
 /// new state root for this many blocks, in batches, repeating until we reach the desired block
 /// number.
 pub const MERKLE_STAGE_DEFAULT_INCREMENTAL_THRESHOLD: u64 = 7_000;
+
+// Progress key binding the saved execution checkpoint to its target block hash and exact bytes,
+// kept apart from the checkpoint so its encoding stays readable by older nodes.
+const MERKLE_EXECUTE_BINDING: StageId = StageId::Other("MerkleExecuteBinding");
 
 /// The merkle hashing stage uses input from
 /// [`AccountHashingStage`][crate::stages::AccountHashingStage] and
@@ -148,21 +152,61 @@ impl MerkleStage {
     }
 
     /// Saves the hashing progress
+    ///
+    /// The checkpoint is not bound to a target block, so the next execution rebuilds the trie
+    /// instead of resuming it.
     pub fn save_execution_checkpoint(
         &self,
         provider: &impl StageCheckpointWriter,
         checkpoint: Option<MerkleCheckpoint>,
     ) -> Result<(), StageError> {
-        let mut buf = vec![];
-        if let Some(checkpoint) = checkpoint {
+        let buf = checkpoint.as_ref().map(encode_execution_checkpoint).unwrap_or_default();
+        provider.save_stage_checkpoint_progress(StageId::MerkleExecute, buf)?;
+        Ok(provider.save_stage_checkpoint_progress(MERKLE_EXECUTE_BINDING, Vec::new())?)
+    }
+
+    // Saves `checkpoint` bound to `target_hash`, so only a run toward that block resumes it.
+    fn save_resumable_execution_checkpoint(
+        &self,
+        provider: &impl StageCheckpointWriter,
+        checkpoint: &MerkleCheckpoint,
+        target_hash: B256,
+    ) -> Result<(), StageError> {
+        debug!(
+            target: "sync::stages::merkle::exec",
+            last_account_key = ?checkpoint.last_account_key,
+            "Saving inner merkle checkpoint"
+        );
+        let buf = encode_execution_checkpoint(checkpoint);
+        provider.save_stage_checkpoint_progress(
+            MERKLE_EXECUTE_BINDING,
+            checkpoint_binding(target_hash, &buf).to_vec(),
+        )?;
+        Ok(provider.save_stage_checkpoint_progress(StageId::MerkleExecute, buf)?)
+    }
+
+    // Loads the checkpoint saved toward `target_hash`, or none when another block or a writer that
+    // does not bind it, such as an older node, saved the current checkpoint.
+    fn resumable_execution_checkpoint(
+        &self,
+        provider: &impl StageCheckpointReader,
+        target_hash: B256,
+    ) -> Result<Option<MerkleCheckpoint>, StageError> {
+        let buf =
+            provider.get_stage_checkpoint_progress(StageId::MerkleExecute)?.unwrap_or_default();
+        if buf.is_empty() {
+            return Ok(None)
+        }
+        let bound = provider.get_stage_checkpoint_progress(MERKLE_EXECUTE_BINDING)?;
+        if bound.as_deref() != Some(checkpoint_binding(target_hash, &buf).as_slice()) {
             debug!(
                 target: "sync::stages::merkle::exec",
-                last_account_key = ?checkpoint.last_account_key,
-                "Saving inner merkle checkpoint"
+                ?target_hash,
+                "Discarding inner merkle checkpoint saved toward another target"
             );
-            checkpoint.to_compact(&mut buf);
+            return Ok(None)
         }
-        Ok(provider.save_stage_checkpoint_progress(StageId::MerkleExecute, buf)?)
+        Ok(Some(MerkleCheckpoint::from_compact(&buf, buf.len()).0))
     }
 }
 
@@ -209,20 +253,20 @@ where
         let (from_block, to_block) = range.clone().into_inner();
         let current_block_number = input.checkpoint().block_number;
 
-        let target_block = provider
-            .header_by_number(to_block)?
-            .ok_or_else(|| ProviderError::HeaderNotFound(to_block.into()))?;
+        let target_block = SealedHeader::seal_slow(
+            provider
+                .header_by_number(to_block)?
+                .ok_or_else(|| ProviderError::HeaderNotFound(to_block.into()))?,
+        );
         let target_block_root = target_block.state_root();
 
         let (trie_root, entities_checkpoint) = if range.is_empty() {
             (target_block_root, input.checkpoint().entities_stage_checkpoint().unwrap_or_default())
         } else if to_block - from_block > threshold || from_block == 1 {
-            let mut checkpoint = self.get_execution_checkpoint(provider)?;
+            let checkpoint = self.resumable_execution_checkpoint(provider, target_block.hash())?;
 
             // if there are more blocks than threshold it is faster to rebuild the trie
-            let mut entities_checkpoint = if let Some(checkpoint) =
-                checkpoint.as_ref().filter(|c| c.target_block == to_block)
-            {
+            let mut entities_checkpoint = if let Some(checkpoint) = checkpoint.as_ref() {
                 debug!(
                     target: "sync::stages::merkle::exec",
                     current = ?current_block_number,
@@ -237,11 +281,9 @@ where
                     target: "sync::stages::merkle::exec",
                     current = ?current_block_number,
                     target = ?to_block,
-                    previous_checkpoint = ?checkpoint,
                     "Rebuilding trie"
                 );
                 // Reset the checkpoint and clear trie tables
-                checkpoint = None;
                 self.save_execution_checkpoint(provider, None)?;
                 provider.tx_ref().clear::<tables::AccountsTrie>()?;
                 provider.tx_ref().clear::<tables::StoragesTrie>()?;
@@ -296,7 +338,11 @@ where
                                 storage_state.account,
                             ));
                     }
-                    self.save_execution_checkpoint(provider, Some(checkpoint))?;
+                    self.save_resumable_execution_checkpoint(
+                        provider,
+                        &checkpoint,
+                        target_block.hash(),
+                    )?;
 
                     entities_checkpoint.processed += hashed_entries_walked as u64;
 
@@ -360,7 +406,7 @@ where
         // Reset the checkpoint
         self.save_execution_checkpoint(provider, None)?;
 
-        validate_state_root(trie_root, SealedHeader::seal_slow(target_block), to_block)?;
+        validate_state_root(trie_root, target_block, to_block)?;
 
         Ok(ExecOutput::done(
             StageCheckpoint::new(to_block).with_entities_stage_checkpoint(entities_checkpoint),
@@ -466,6 +512,21 @@ fn validate_state_root<H: BlockHeader + Sealable + Debug>(
     }
 }
 
+// Encodes an execution checkpoint as it is stored.
+fn encode_execution_checkpoint(checkpoint: &MerkleCheckpoint) -> Vec<u8> {
+    let mut buf = Vec::new();
+    checkpoint.to_compact(&mut buf);
+    buf
+}
+
+// Binds an encoded checkpoint to the block hash it was computed toward.
+fn checkpoint_binding(target_hash: B256, checkpoint: &[u8]) -> B256 {
+    let mut hasher = Keccak256::new();
+    hasher.update(target_hash);
+    hasher.update(checkpoint);
+    hasher.finalize()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,19 +534,90 @@ mod tests {
         stage_test_suite_ext, ExecuteStageTestRunner, StageTestRunner, StorageKind,
         TestRunnerError, TestStageDB, UnwindStageTestRunner,
     };
-    use alloy_primitives::{keccak256, U256};
+    use alloy_primitives::{keccak256, Address, U256};
     use assert_matches::assert_matches;
     use reth_db_api::cursor::{DbCursorRO, DbCursorRW, DbDupCursorRO};
-    use reth_primitives_traits::{SealedBlock, StorageEntry};
+    use reth_primitives_traits::{Account, SealedBlock, StorageEntry};
     use reth_provider::{providers::StaticFileWriter, StaticFileProviderFactory};
     use reth_stages_api::StageUnitCheckpoint;
     use reth_static_file_types::StaticFileSegment;
     use reth_testing_utils::generators::{
         self, random_block, random_block_range, random_changeset_range,
-        random_contract_account_range, BlockParams, BlockRangeParams,
+        random_contract_account_range, random_eoa_accounts, random_header, random_header_range,
+        BlockParams, BlockRangeParams,
     };
     use reth_trie::test_utils::{state_root, state_root_prehashed};
     use std::collections::BTreeMap;
+
+    // Height every rebuild test targets.
+    const REBUILD_TARGET: BlockNumber = 5;
+
+    // Entities a resumed rebuild has already counted, above any count a fresh rebuild reaches.
+    const RESUMED: u64 = 1_000_000;
+
+    // Seeds 200 random accounts without storage and returns their addresses.
+    fn seed_accounts(db: &TestStageDB) -> Vec<Address> {
+        let accounts = random_eoa_accounts(&mut generators::rng(), 200);
+        let addresses = accounts.iter().map(|(address, _)| *address).collect();
+        db.insert_accounts_and_storages(
+            accounts.into_iter().map(|(address, account)| (address, (account, []))),
+        )
+        .unwrap();
+        addresses
+    }
+
+    // Inserts a chain whose block at `REBUILD_TARGET` commits to the current hashed state and
+    // returns that block.
+    fn insert_rebuild_chain(db: &TestStageDB) -> SealedHeader {
+        let mut headers =
+            random_header_range(&mut generators::rng(), 0..REBUILD_TARGET + 1, B256::ZERO);
+        let mut target = headers.pop().unwrap().header().clone();
+        target.state_root = state_root_prehashed(
+            db.table::<tables::HashedAccounts>()
+                .unwrap()
+                .into_iter()
+                .map(|(key, account)| (key, (account, []))),
+        );
+        headers.push(SealedHeader::seal_slow(target));
+        db.insert_headers(headers.iter()).unwrap();
+        headers.pop().unwrap()
+    }
+
+    // Pauses a rebuild toward `REBUILD_TARGET` part way and commits its trie updates, as a
+    // restart leaves them, returning its checkpoint unsaved.
+    fn pause_rebuild(db: &TestStageDB) -> MerkleCheckpoint {
+        let provider_rw = db.factory.provider_rw().unwrap();
+        let provider = &*provider_rw;
+        let tx = provider.tx_ref();
+        let progress = reth_trie_db::with_adapter!(provider, |A| {
+            DbStateRoot::<_, A>::from_tx(tx).with_threshold(1).root_with_progress()
+        })
+        .unwrap();
+        let StateRootProgress::Progress(state, _, updates) = progress else {
+            panic!("expected the rebuild to pause")
+        };
+        provider.write_trie_updates(updates).unwrap();
+        provider_rw.commit().unwrap();
+        MerkleCheckpoint::new(
+            REBUILD_TARGET,
+            state.account_root_state.last_hashed_key,
+            state.account_root_state.walker_stack.into_iter().map(StoredSubNode::from).collect(),
+            state.account_root_state.hash_builder.into(),
+        )
+    }
+
+    // Runs the rebuild to `REBUILD_TARGET` from a checkpoint that has counted `RESUMED` entities
+    // and returns the entities counted once it is done.
+    fn rebuild(db: &TestStageDB) -> u64 {
+        let checkpoint = StageCheckpoint::new(0)
+            .with_entities_stage_checkpoint(EntitiesCheckpoint { processed: RESUMED, total: 0 });
+        let input = ExecInput { target: Some(REBUILD_TARGET), checkpoint: Some(checkpoint) };
+        let output = MerkleStage::new_execution(100_000, 7_000)
+            .execute(&*db.factory.provider_rw().unwrap(), input)
+            .unwrap();
+        assert!(output.done);
+        output.checkpoint.entities_stage_checkpoint().unwrap().processed
+    }
 
     stage_test_suite_ext!(MerkleTestRunner, merkle);
 
@@ -867,5 +999,111 @@ mod tests {
                 .unwrap();
             Ok(())
         }
+    }
+
+    #[reth_concurrency::test]
+    fn a_paused_rebuild_resumes_from_the_checkpoint_it_saved() {
+        let db = TestStageDB::default();
+        seed_accounts(&db);
+        let target = insert_rebuild_chain(&db);
+        let checkpoint = pause_rebuild(&db);
+        db.commit_with_provider(|provider| {
+            MerkleStage::default_execution()
+                .save_resumable_execution_checkpoint(provider, &checkpoint, target.hash())
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        // A resumed rebuild keeps the entities its checkpoint already counted.
+        assert!(rebuild(&db) > RESUMED);
+    }
+
+    #[reth_concurrency::test]
+    fn a_paused_rebuild_toward_another_block_at_the_same_height_rebuilds() {
+        let mut rng = generators::rng();
+        let db = TestStageDB::default();
+        let accounts = seed_accounts(&db);
+        let replaced = random_header(&mut rng, REBUILD_TARGET, None);
+        let checkpoint = pause_rebuild(&db);
+        db.commit_with_provider(|provider| {
+            MerkleStage::default_execution()
+                .save_resumable_execution_checkpoint(provider, &checkpoint, replaced.hash())
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+        // The block now at that height changes an account the paused rebuild already walked, to a
+        // balance above any seeded one.
+        let first = *accounts.iter().min_by_key(|address| keccak256(address)).unwrap();
+        assert!(keccak256(first) <= checkpoint.last_account_key);
+        let changed = Account { balance: U256::MAX, ..Default::default() };
+        db.insert_accounts_and_storages([(first, (changed, []))]).unwrap();
+        insert_rebuild_chain(&db);
+
+        assert_eq!(rebuild(&db), accounts.len() as u64);
+    }
+
+    #[reth_concurrency::test]
+    fn a_checkpoint_not_saved_toward_its_target_rebuilds() {
+        let db = TestStageDB::default();
+        let accounts = seed_accounts(&db);
+        let target = insert_rebuild_chain(&db);
+        let stage = MerkleStage::default_execution();
+        let checkpoint = pause_rebuild(&db);
+
+        // A node from before the binding saves only the checkpoint.
+        db.commit_with_provider(|provider| {
+            let mut buf = Vec::new();
+            checkpoint.to_compact(&mut buf);
+            provider.save_stage_checkpoint_progress(StageId::MerkleExecute, buf).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rebuild(&db), accounts.len() as u64);
+
+        // One also replaces a bound checkpoint with its own toward another block at the same
+        // height, keeping the binding of the one it replaced.
+        let checkpoint = pause_rebuild(&db);
+        db.commit_with_provider(|provider| {
+            stage
+                .save_resumable_execution_checkpoint(provider, &checkpoint, target.hash())
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let first = *accounts.iter().min_by_key(|address| keccak256(address)).unwrap();
+        let (_, original) = db
+            .table::<tables::HashedAccounts>()
+            .unwrap()
+            .into_iter()
+            .find(|(key, _)| *key == keccak256(first))
+            .unwrap();
+        let changed = Account { balance: U256::MAX, ..Default::default() };
+        db.insert_accounts_and_storages([(first, (changed, []))]).unwrap();
+        let replaced = pause_rebuild(&db);
+        assert!(keccak256(first) <= replaced.last_account_key);
+        db.commit_with_provider(|provider| {
+            let mut buf = Vec::new();
+            replaced.to_compact(&mut buf);
+            provider.save_stage_checkpoint_progress(StageId::MerkleExecute, buf).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        db.insert_accounts_and_storages([(first, (original, []))]).unwrap();
+        assert_eq!(rebuild(&db), accounts.len() as u64);
+
+        // The public writer does not bind its checkpoint either.
+        let checkpoint = pause_rebuild(&db);
+        db.commit_with_provider(|provider| {
+            stage
+                .save_resumable_execution_checkpoint(provider, &checkpoint, target.hash())
+                .unwrap();
+            stage.save_execution_checkpoint(provider, Some(checkpoint)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(rebuild(&db), accounts.len() as u64);
     }
 }
