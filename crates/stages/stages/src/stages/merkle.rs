@@ -109,9 +109,6 @@ pub enum MerkleStage {
         /// incremental mode will calculate the state root by calculating the new state root for
         /// some number of blocks, repeating until we reach the desired block number.
         incremental_threshold: u64,
-        /// The number of trie updates after which a rebuild pauses and saves its progress, or
-        /// `None` for the trie's default.
-        intermediate_threshold: Option<u64>,
     },
 }
 
@@ -207,43 +204,36 @@ impl MerkleStage {
         }
         Ok(Some(MerkleCheckpoint::from_compact(&buf, buf.len()).0))
     }
-}
 
-impl<Provider> Stage<Provider> for MerkleStage
-where
-    Provider: DBProvider<Tx: DbTxMut>
-        + TrieWriter
-        + StatsReader
-        + HeaderProvider
-        + ChangeSetReader
-        + StorageChangeSetReader
-        + StorageSettingsCache
-        + StageCheckpointReader
-        + StageCheckpointWriter,
-{
-    /// Return the id of the stage
-    fn id(&self) -> StageId {
-        match self {
-            Self::Execution { .. } => StageId::MerkleExecute,
-            Self::Unwind { .. } => StageId::MerkleUnwind,
-            #[cfg(any(test, feature = "test-utils"))]
-            Self::Both { .. } => StageId::Other("MerkleBoth"),
-        }
-    }
-
-    /// Execute the stage.
-    fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
-        let (threshold, incremental_threshold, intermediate_threshold) = match self {
+    // Allows the resume test to pause a rebuild after fewer trie updates.
+    fn execute_with_intermediate_threshold<Provider>(
+        &self,
+        provider: &Provider,
+        input: ExecInput,
+        intermediate_threshold: Option<u64>,
+    ) -> Result<ExecOutput, StageError>
+    where
+        Provider: DBProvider<Tx: DbTxMut>
+            + TrieWriter
+            + StatsReader
+            + HeaderProvider
+            + ChangeSetReader
+            + StorageChangeSetReader
+            + StorageSettingsCache
+            + StageCheckpointReader
+            + StageCheckpointWriter,
+    {
+        let (threshold, incremental_threshold) = match self {
             Self::Unwind { .. } => {
                 info!(target: "sync::stages::merkle::unwind", "Stage is always skipped");
                 return Ok(ExecOutput::done(StageCheckpoint::new(input.target())))
             }
             Self::Execution { rebuild_threshold, incremental_threshold } => {
-                (*rebuild_threshold, *incremental_threshold, None)
+                (*rebuild_threshold, *incremental_threshold)
             }
             #[cfg(any(test, feature = "test-utils"))]
-            Self::Both { rebuild_threshold, incremental_threshold, intermediate_threshold } => {
-                (*rebuild_threshold, *incremental_threshold, *intermediate_threshold)
+            Self::Both { rebuild_threshold, incremental_threshold } => {
+                (*rebuild_threshold, *incremental_threshold)
             }
         };
         let incremental_threshold = incremental_threshold.max(1);
@@ -415,6 +405,34 @@ where
         Ok(ExecOutput::done(
             StageCheckpoint::new(to_block).with_entities_stage_checkpoint(entities_checkpoint),
         ))
+    }
+}
+
+impl<Provider> Stage<Provider> for MerkleStage
+where
+    Provider: DBProvider<Tx: DbTxMut>
+        + TrieWriter
+        + StatsReader
+        + HeaderProvider
+        + ChangeSetReader
+        + StorageChangeSetReader
+        + StorageSettingsCache
+        + StageCheckpointReader
+        + StageCheckpointWriter,
+{
+    /// Return the id of the stage
+    fn id(&self) -> StageId {
+        match self {
+            Self::Execution { .. } => StageId::MerkleExecute,
+            Self::Unwind { .. } => StageId::MerkleUnwind,
+            #[cfg(any(test, feature = "test-utils"))]
+            Self::Both { .. } => StageId::Other("MerkleBoth"),
+        }
+    }
+
+    /// Execute the stage.
+    fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
+        self.execute_with_intermediate_threshold(provider, input, None)
     }
 
     /// Unwind the stage.
@@ -805,7 +823,6 @@ mod tests {
             Self::S::Both {
                 rebuild_threshold: self.clean_threshold,
                 incremental_threshold: self.incremental_threshold,
-                intermediate_threshold: None,
             }
         }
     }
@@ -1023,14 +1040,11 @@ mod tests {
         let mut last_account_key = None;
         let mut runs = 0;
         loop {
-            let mut stage = MerkleStage::Both {
-                rebuild_threshold: 100_000,
-                incremental_threshold: 7_000,
-                intermediate_threshold: Some(1),
-            };
+            let stage = MerkleStage::default_execution();
             let provider_rw = db.factory.provider_rw().unwrap();
             let input = ExecInput { target: Some(REBUILD_TARGET), checkpoint: Some(checkpoint) };
-            let output = stage.execute(&*provider_rw, input).unwrap();
+            let output =
+                stage.execute_with_intermediate_threshold(&*provider_rw, input, Some(1)).unwrap();
             let saved = stage.get_execution_checkpoint(&*provider_rw).unwrap();
             provider_rw.commit().unwrap();
             runs += 1;
