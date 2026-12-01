@@ -667,11 +667,9 @@ impl<T: TransactionOrdering> PendingPool<T> {
 
     /// Asserts that the per-sender side maps are consistent with `by_id`.
     ///
-    /// Every sender in `by_id` must be tracked with its lowest nonce transaction in
-    /// `independent_transactions` and its highest nonce transaction in `highest_nonces`, no other
-    /// sender may be tracked, `highest_nonces_by_priority` must hold exactly the values of
-    /// `highest_nonces` if it is built, each in the set of its origin, and the tracked size must
-    /// match the size of all transactions.
+    /// The side maps track the lowest and highest nonce transactions of each sender in `by_id`.
+    /// If built, the eviction index holds the highest nonce transactions grouped by local policy.
+    /// The tracked size matches the size of all transactions.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn assert_invariants(&self) {
         let mut senders = 0;
@@ -800,10 +798,7 @@ impl<T: TransactionOrdering> Ord for PendingTransaction<T> {
 
 /// The highest nonce transaction of each sender in a [`PendingPool`], ordered from worst to best.
 ///
-/// Local transactions, as decided by [`LocalTransactionConfig::is_local`], are kept in their own
-/// set, so that an iteration without them never visits them. The origin and sender of a pooled
-/// transaction and the pool's config never change, so a transaction is always looked up in the set
-/// it was inserted into.
+/// The local policy determines set membership. Changing the policy drops the index.
 #[derive(Debug, Clone)]
 struct HighestNoncesByPriority<T: TransactionOrdering> {
     /// The transactions that are not local.
