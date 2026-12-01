@@ -60,7 +60,7 @@ pub struct PendingPool<T: TransactionOrdering> {
     /// Used to broadcast new transactions that have been added to the `PendingPool` to existing
     /// `static_files` of this pool.
     new_transaction_notifier: broadcast::Sender<PendingTransaction<T>>,
-    /// Decides which transactions [`Self::truncate_pool`] removes last.
+    // Which transactions count as local, which `truncate_pool` removes last.
     local_transactions_config: LocalTransactionConfig,
 }
 
@@ -93,6 +93,8 @@ impl<T: TransactionOrdering> PendingPool<T> {
     /// By default, only transactions with a local origin are.
     pub fn with_local_transactions_config(mut self, config: LocalTransactionConfig) -> Self {
         self.local_transactions_config = config;
+        // The eviction order splits transactions by the old config.
+        self.clear_highest_nonces_by_priority();
         self
     }
 
@@ -811,7 +813,7 @@ struct HighestNoncesByPriority<T: TransactionOrdering> {
 }
 
 impl<T: TransactionOrdering> HighestNoncesByPriority<T> {
-    /// Sorts the transactions into the local and non-local sets of `config`.
+    // Sorts the transactions into the local and non-local sets of `config`.
     fn new(
         txs: impl Iterator<Item = PendingTransaction<T>>,
         config: &LocalTransactionConfig,
@@ -822,12 +824,12 @@ impl<T: TransactionOrdering> HighestNoncesByPriority<T> {
         Self { non_local: non_local.into_iter().collect(), local: local.into_iter().collect() }
     }
 
-    /// Inserts the transaction into its set.
+    // Inserts the transaction into its set.
     fn insert(&mut self, tx: PendingTransaction<T>, config: &LocalTransactionConfig) {
         self.set_mut(&tx, config).insert(tx);
     }
 
-    /// Removes the transaction from its set.
+    // Removes the transaction from its set.
     fn remove(&mut self, tx: &PendingTransaction<T>, config: &LocalTransactionConfig) {
         self.set_mut(tx, config).remove(tx);
     }
@@ -842,7 +844,7 @@ impl<T: TransactionOrdering> HighestNoncesByPriority<T> {
         }
     }
 
-    /// Returns the set that holds the given transaction.
+    // Returns the set that holds the given transaction.
     fn set_mut(
         &mut self,
         tx: &PendingTransaction<T>,
@@ -1344,6 +1346,40 @@ mod tests {
         pool.assert_invariants();
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].id(), i0.id());
+    }
+
+    #[test]
+    fn local_config_change_rebuilds_eviction_order() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let limit = |max_txs| SubPoolLimit { max_txs, max_size: usize::MAX };
+
+        // The local tx pays the lowest price.
+        let local = Arc::new(f.validated_with_origin(
+            TransactionOrigin::Local,
+            MockTransaction::eip1559().with_gas_price(10),
+        ));
+        let [b0, c0] =
+            [20, 30].map(|price| f.validated_arc(MockTransaction::eip1559().with_gas_price(price)));
+        for tx in [&local, &b0, &c0] {
+            pool.add_transaction(tx.clone(), 0);
+        }
+
+        // The first truncation builds the order with the local tx exempt.
+        let removed = pool.truncate_pool(limit(2));
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].id(), b0.id());
+
+        // Without exemptions, the local tx is the worst.
+        let mut pool = pool.with_local_transactions_config(LocalTransactionConfig {
+            no_exemptions: true,
+            ..Default::default()
+        });
+        pool.assert_invariants();
+        let removed = pool.truncate_pool(limit(1));
+        pool.assert_invariants();
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].id(), local.id());
     }
 
     // <https://github.com/paradigmxyz/reth/issues/12340>
