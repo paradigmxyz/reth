@@ -719,6 +719,10 @@ impl<T: TransactionOrdering> TxPool<T> {
         // update block info
         let block_hash = block_info.last_seen_block_hash;
 
+        // This update changes many pending transactions and does not evict. Building the eviction
+        // order again at the next eviction is cheaper than keeping it up to date.
+        self.pending_pool.clear_highest_nonces_by_priority();
+
         // Remove all transaction that were included in the block
         let mut removed_txs_count = 0;
         for tx_hash in &mined_transactions {

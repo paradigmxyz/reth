@@ -230,14 +230,6 @@ impl<'a> VerifiedAccountBatch<'a> {
         }
         Ok(())
     }
-
-    // The accounts from `from` onwards under the same state root, or none if the batch is shorter.
-    pub(super) fn slice(mut self, from: usize) -> Option<Self> {
-        (from <= self.accounts.len()).then(|| {
-            self.accounts.drain(..from);
-            self
-        })
-    }
 }
 
 /// An account-range request whose origin exceeds its limit.

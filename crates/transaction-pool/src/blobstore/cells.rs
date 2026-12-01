@@ -2,7 +2,13 @@
 //! [`BlobTransactionCellSidecar`](alloy_eips::eip7594::BlobTransactionCellSidecar)s, which keep
 //! only some of each blob's cells.
 
-use alloy_eips::eip4844::BlobCellsAndProofsV1;
+use alloy_eips::{
+    eip4844::{env_settings::KzgSettings, BlobCellsAndProofsV1, BlobTransactionValidationError},
+    eip7594::{
+        blob_from_data_cells, BlobCellMask, BlobCellRecoveryError, BlobTransactionCellSidecar,
+        BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB,
+    },
+};
 use alloy_primitives::{map::B256Set, B256};
 
 // Fills the cells and proofs that `slot` lacks from `found`, since sidecars of different
@@ -30,6 +36,30 @@ pub(crate) fn missing_hashes<T>(versioned_hashes: &[B256], result: &[Option<T>])
         .zip(result)
         .filter_map(|(hash, found)| found.is_none().then_some(*hash))
         .collect()
+}
+
+// Rebuilds the blobs and returns them with the sidecar's commitments and proofs, which must then
+// be validated like any full sidecar. Joins the data columns when kept, else recovers the blobs.
+pub(crate) fn to_full_sidecar(
+    cells: &BlobTransactionCellSidecar,
+    settings: &KzgSettings,
+) -> Result<BlobTransactionSidecarEip7594, BlobTransactionValidationError> {
+    let blobs = if BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2).is_subset_of(cells.mask()) {
+        // Every blob keeps at least the data columns, so joining them always succeeds.
+        cells.cells().chunks_exact(cells.mask().count()).filter_map(blob_from_data_cells).collect()
+    } else {
+        match cells.recover(settings) {
+            Ok(sidecar) => sidecar.blobs,
+            Err(BlobCellRecoveryError::Kzg(err)) => return Err(err.into()),
+            // The rebuilt blobs don't match their commitments.
+            Err(_) => return Err(BlobTransactionValidationError::InvalidProof),
+        }
+    };
+    Ok(BlobTransactionSidecarEip7594::new(
+        blobs,
+        cells.commitments().to_vec(),
+        cells.proofs().to_vec(),
+    ))
 }
 
 #[cfg(test)]
