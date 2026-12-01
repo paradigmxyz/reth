@@ -106,7 +106,11 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
     ///
     /// Cells overlapping stored columns are duplicates, which only a stale reply can be since
     /// requests ask for missing columns.
-    pub(super) fn cells(&mut self, mask: BlobCellMask, cells: Vec<Cell>) -> Result<(), StoreError> {
+    pub(super) fn cells(
+        &mut self,
+        mask: BlobCellMask,
+        mut cells: Vec<Cell>,
+    ) -> Result<(), StoreError> {
         let Some(blobs) = self.blobs() else { return Err(StoreError::Invalid) };
         if mask.count() == 0 || cells.len() != mask.count() * blobs {
             return Err(StoreError::Invalid)
@@ -114,6 +118,8 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         if self.mask.intersection(mask).count() > 0 {
             return Err(StoreError::Duplicate)
         }
+        // Decoding can leave spare capacity beyond the cells the body was charged for.
+        cells.shrink_to_fit();
         self.mask = self.mask.union(mask);
         self.replies.push(CellReply { mask, cells });
         Ok(())
@@ -289,8 +295,11 @@ mod tests {
         );
         assert_eq!(unverified.bytes(), 0);
         assert_eq!(unverified.body(PeerId::random(), tx, size), Ok(size));
-        let data = cells.matching_cells(DATA_COLUMNS).unwrap();
+        let mut data = cells.matching_cells(DATA_COLUMNS).unwrap();
+        data.reserve(data.len());
         assert_eq!(unverified.cells(DATA_COLUMNS, data), Ok(()));
         assert_eq!(unverified.bytes(), size);
+        // The stored reply holds no spare capacity.
+        assert_eq!(unverified.replies[0].cells.capacity(), unverified.replies[0].cells.len());
     }
 }
