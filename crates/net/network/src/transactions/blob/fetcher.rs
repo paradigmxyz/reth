@@ -74,9 +74,10 @@ pub(crate) struct BlobFetcher<T> {
     added_by_peer: HashMap<PeerId, usize>,
     // Bytes of the bodies and cells held by pending transactions, and reserved for their requests.
     bytes: usize,
-    // `GetCells` requests in flight.
+    // `GetCells` requests in flight, polled for their replies.
     requests: FuturesUnordered<RequestFuture>,
-    // `GetCells` requests in flight to each peer.
+    // Number of `requests` sent to each peer, since the boxed futures don't expose their peer. A
+    // request counts until its future completes, even after its fetch is removed.
     requests_by_peer: HashMap<PeerId, usize>,
     // Id of the next `GetCells` request.
     next_request_id: u64,
