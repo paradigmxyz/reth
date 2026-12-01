@@ -3341,7 +3341,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn stale_cache_fill_does_not_survive_index_reinitialization() -> eyre::Result<()> {
         let (static_dir, _) = create_test_static_files_dir();
         let static_files: StaticFileProvider<EthPrimitives> =
@@ -3408,7 +3408,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn cache_fill_validation_is_serialized_with_index_reinitialization() -> eyre::Result<()> {
         let (static_dir, _) = create_test_static_files_dir();
         let static_files: StaticFileProvider<EthPrimitives> =
@@ -3463,7 +3463,7 @@ mod tests {
     /// The first changeset file of a chain whose genesis is not at a file boundary starts at the
     /// genesis block (`SegmentHeader::set_expected_block_start`) but keeps its fixed-range name.
     /// An index rebuilt from disk must find it under that name.
-    #[test]
+    #[reth_concurrency::test]
     fn index_finds_file_whose_header_starts_after_its_name() -> eyre::Result<()> {
         let (static_dir, _) = create_test_static_files_dir();
         let segment = StaticFileSegment::AccountChangeSets;
