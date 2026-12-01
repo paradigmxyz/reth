@@ -115,7 +115,7 @@ mod tests {
         EthApi::builder(mock_provider, pool, NoopNetwork::default(), evm_config).build()
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_storage() {
         // === Noop ===
         let eth_api = noop_eth_api();
@@ -139,7 +139,7 @@ mod tests {
         assert_eq!(storage, storage_value.to_be_bytes());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_get_account_missing() {
         let eth_api = noop_eth_api();
         let address = Address::random();
@@ -379,7 +379,7 @@ mod tests {
         assert_eq!(eth_api.balance(address, None).await.unwrap(), U256::from(1337));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pending_transaction_count_skips_local_pending_block() {
         let address = Address::random();
         let accounts = AddressMap::from_iter([(address, ExtendedAccount::new(7, U256::ZERO))]);

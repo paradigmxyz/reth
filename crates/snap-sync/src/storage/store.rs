@@ -101,14 +101,19 @@ impl StorageProgress {
         self.partial.iter().find(|partial| partial.account == account)
     }
 
-    // End of a request for at most `max` of `contracts` from `first`. Contracts after the first
-    // are requested whole, so one resuming part way must lead its own request.
+    // End of a request for at most `max` of `contracts` from `first`, starting at slot `from`.
+    // Snap defines a starting slot only for a single-account request, so a contract resuming part
+    // way is requested alone, and one later in the batch ends the request before it.
     pub(crate) fn request_end<T>(
         &self,
         contracts: &[(B256, T)],
         first: usize,
+        from: B256,
         max: usize,
     ) -> usize {
+        if !from.is_zero() {
+            return first + 1
+        }
         let end = contracts.len().min(first.saturating_add(max));
         contracts[first + 1..end]
             .iter()
@@ -525,10 +530,11 @@ mod tests {
         };
         let contracts = [(slot(1), ()), (CONTRACT, ()), (B256::repeat_byte(0x33), ())];
 
-        assert_eq!(progress.request_end(&contracts, 0, 10), 1);
-        assert_eq!(progress.request_end(&contracts, 1, 10), 3);
-        assert_eq!(progress.request_end(&contracts, 1, 1), 2);
-        assert_eq!(StorageProgress::START.request_end(&contracts, 0, 10), 3);
+        assert_eq!(progress.request_end(&contracts, 0, B256::ZERO, 10), 1);
+        assert_eq!(progress.request_end(&contracts, 1, slot(2), 10), 2);
+        assert_eq!(progress.request_end(&contracts, 1, slot(2), 1), 2);
+        assert_eq!(progress.request_end(&contracts, 2, B256::ZERO, 10), 3);
+        assert_eq!(StorageProgress::START.request_end(&contracts, 0, B256::ZERO, 10), 3);
     }
 
     #[test]

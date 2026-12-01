@@ -2,7 +2,7 @@
 
 use alloy_eips::{
     eip4844::{env_settings::EnvKzgSettings, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
-    eip7594::{BlobCellMask, BlobTransactionSidecarVariant, Cell},
+    eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell},
 };
 use alloy_primitives::{map::FbBuildHasher, TxHash, B256};
 pub use cells::BlobTxCellSidecar;
@@ -41,6 +41,12 @@ impl BlobCellAvailability {
     const LOW_WORD: usize = 0;
     const HIGH_WORD: usize = 1;
 
+    /// Creates availability for the cells in `mask`.
+    pub fn new(mask: BlobCellMask) -> Self {
+        let bits = mask.bits();
+        Self(Arc::new([AtomicU64::new(bits as u64), AtomicU64::new((bits >> 64) as u64)]))
+    }
+
     /// Returns full availability for all blob cells.
     pub fn full() -> Self {
         Self(Arc::new([AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)]))
@@ -60,6 +66,12 @@ impl BlobCellAvailability {
     pub fn is_full(&self) -> bool {
         self.get().bits() == u128::MAX
     }
+
+    /// Marks every cell as available, once the missing cells were rebuilt.
+    pub fn set_full(&self) {
+        self.0[Self::LOW_WORD].store(u64::MAX, Ordering::Relaxed);
+        self.0[Self::HIGH_WORD].store(u64::MAX, Ordering::Relaxed);
+    }
 }
 
 impl PartialEq for BlobCellAvailability {
@@ -71,10 +83,14 @@ impl PartialEq for BlobCellAvailability {
 impl Eq for BlobCellAvailability {}
 
 /// A blob sidecar paired with its shared cell availability.
+///
+/// A sidecar fetched as cells keeps them in [`Self::cells`] until validation turns them into a
+/// full sidecar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PooledBlobSidecar {
     sidecar: BlobTransactionSidecarVariant,
     availability: BlobCellAvailability,
+    cells: Option<Arc<BlobTxCellSidecar>>,
 }
 
 impl PooledBlobSidecar {
@@ -83,7 +99,17 @@ impl PooledBlobSidecar {
         sidecar: BlobTransactionSidecarVariant,
         availability: BlobCellAvailability,
     ) -> Self {
-        Self { sidecar, availability }
+        Self { sidecar, availability, cells: None }
+    }
+
+    /// Creates a sidecar from fetched cells. Validation rejects it unless they can rebuild the
+    /// blobs, and keeps the full sidecar they rebuild.
+    pub fn from_cells(cells: BlobTxCellSidecar) -> Self {
+        Self {
+            sidecar: cells.without_blobs().into(),
+            availability: BlobCellAvailability::new(cells.mask()),
+            cells: Some(Arc::new(cells)),
+        }
     }
 
     /// Returns the wrapped sidecar.
@@ -104,6 +130,17 @@ impl PooledBlobSidecar {
     /// Consumes the wrapper and returns the sidecar.
     pub fn into_sidecar(self) -> BlobTransactionSidecarVariant {
         self.sidecar
+    }
+
+    /// Returns the fetched cells, if this sidecar was created with [`Self::from_cells`].
+    pub fn cells(&self) -> Option<&BlobTxCellSidecar> {
+        self.cells.as_deref()
+    }
+
+    // Replaces the fetched cells with the full sidecar they rebuild, which still needs validation.
+    pub(crate) fn set_full_sidecar(&mut self, sidecar: BlobTransactionSidecarEip7594) {
+        self.sidecar = BlobTransactionSidecarVariant::Eip7594(sidecar);
+        self.cells = None;
     }
 }
 
@@ -163,6 +200,17 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
 
     /// Retrieves the decoded blob data for the given transaction hash.
     fn get(&self, tx: B256) -> Result<Option<Arc<BlobTransactionSidecarVariant>>, BlobStoreError>;
+
+    /// Retrieves the EIP-7594 sidecar of `tx` without its blobs, as served to eth/72 peers.
+    ///
+    /// Unlike [`Self::get`], this also returns sidecars stored only as cells. Returns `None` if
+    /// `tx` is missing or has a legacy sidecar.
+    fn get_without_blobs(
+        &self,
+        tx: B256,
+    ) -> Result<Option<BlobTransactionSidecarEip7594>, BlobStoreError> {
+        Ok(self.get(tx)?.and_then(|sidecar| sidecar.as_eip7594().map(without_blobs)))
+    }
 
     /// Checks if the given transaction hash is in the blob store.
     ///
@@ -339,6 +387,15 @@ impl PartialEq for BlobStoreSize {
     }
 }
 
+/// Returns `sidecar` with its commitments and cell proofs, but no blobs.
+fn without_blobs(sidecar: &BlobTransactionSidecarEip7594) -> BlobTransactionSidecarEip7594 {
+    BlobTransactionSidecarEip7594::new(
+        Vec::new(),
+        sidecar.commitments.clone(),
+        sidecar.cell_proofs.clone(),
+    )
+}
+
 /// Most bytes of sidecars rebuilt from cells to keep in memory.
 const MAX_REBUILT_SIDECARS_SIZE: usize = 64 * 1024 * 1024;
 
@@ -478,6 +535,14 @@ mod tests {
     }
 
     #[test]
+    fn set_full_marks_every_cell_for_every_clone() {
+        let availability = BlobCellAvailability::new(BlobCellMask::from_bits(1));
+        let shared = availability.clone();
+        availability.set_full();
+        assert!(shared.is_full());
+    }
+
+    #[test]
     fn rebuilt_sidecars_are_cached_within_their_size() {
         let (full, _) = fixture();
         let full = Arc::new(BlobTransactionSidecarVariant::Eip7594(full.clone()));
@@ -550,6 +615,7 @@ mod tests {
             store.insert(tx, (*full).clone().into()).unwrap();
             store.insert_cells(tx, half.clone()).unwrap();
             assert_eq!(store.get(tx).unwrap(), Some(full.clone()));
+            assert_eq!(store.get_without_blobs(tx).unwrap(), Some(half.without_blobs()));
             assert_eq!((store.blobs_len(), store.data_size_hint()), (1, Some(full_size)));
             let other = B256::random();
             store.insert_cells(other, half.clone()).unwrap();
@@ -577,6 +643,8 @@ mod tests {
             ));
             assert_eq!(store.get_by_versioned_hashes_v3(&[hash]).unwrap(), vec![None]);
             assert_eq!(store.has_versioned_hashes(&[hash]).unwrap(), vec![false]);
+            // Its body can still be served without blobs.
+            assert_eq!(store.get_without_blobs(tx).unwrap(), Some(partial.without_blobs()));
             assert_eq!(
                 store.get_cells(tx, kept).unwrap(),
                 Some(vec![cells[0], cells[1], cells[3], cells[128], cells[129], cells[131]])
