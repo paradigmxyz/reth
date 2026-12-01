@@ -1,0 +1,720 @@
+//! Fetches the cells of blob transactions announced by eth/72 peers.
+//!
+//! eth/72 peers send blob transaction bodies without their blobs. The body is still fetched by
+//! the [`TransactionFetcher`](crate::transactions::TransactionFetcher), while this fetcher requests
+//! the first half of the columns with `GetCells`, which hold the blobs, checks them against the
+//! body and hands the transaction back for the pool import.
+
+use super::{error::StoreError, unverified::UnverifiedBlobTx};
+use crate::transactions::{announcement::TransactionAnnouncement, PeerMetadata};
+use alloy_consensus::constants::EIP4844_TX_TYPE_ID;
+use alloy_eips::eip7594::BlobCellMask;
+use alloy_primitives::{
+    map::{B256Map, FbBuildHasher, HashMap},
+    B256,
+};
+use futures::{stream::FuturesUnordered, Future, StreamExt};
+use reth_eth_wire::{encode_cell_mask, Cells, GetCells, NetworkPrimitives};
+use reth_metrics::{metrics::Counter, Metrics};
+use reth_network_api::PeerRequest;
+use reth_network_peers::PeerId;
+use reth_transaction_pool::PoolTransaction;
+use std::{
+    pin::Pin,
+    task::{Context, Poll},
+    time::{Duration, Instant},
+};
+use tokio::sync::oneshot;
+
+/// The first half of the columns, which hold the blobs. Any other half needs a KZG recovery that
+/// recomputes every proof, about ten times the cost of validating the blobs.
+pub(super) const DATA_COLUMNS: BlobCellMask = BlobCellMask::from_bits(u64::MAX as u128);
+
+/// Most transactions waiting for their cells, which bounds the bodies and cells held.
+const MAX_PENDING_TRANSACTIONS: usize = 64;
+
+/// Most `GetCells` requests in flight.
+const MAX_INFLIGHT_REQUESTS: usize = 16;
+
+/// Most cell checks running at once, independent of the requests in flight.
+const MAX_CONCURRENT_VERIFICATIONS: usize = 4;
+
+/// Most announcing peers kept per transaction to fetch its cells from.
+const MAX_PROVIDERS_PER_TRANSACTION: usize = 16;
+
+/// How long a peer has to answer a `GetCells` request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a transaction waits for its body and cells before it's dropped.
+const PENDING_TTL: Duration = Duration::from_secs(120);
+
+/// How often expired transactions are removed.
+const EXPIRY_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Fetches the cells of eth/72 blob transactions and checks them against their bodies.
+#[derive(Debug)]
+pub(crate) struct BlobFetcher<T> {
+    // Transactions whose cells are being fetched or checked.
+    pending: B256Map<Pending<T>>,
+    // `GetCells` requests in flight.
+    requests: FuturesUnordered<RequestFuture>,
+    // Id of the next `GetCells` request.
+    next_request_id: u64,
+    // Cell checks running off the async threads.
+    verifications: FuturesUnordered<VerifyFuture<T>>,
+    // When expired transactions were last removed.
+    last_expiry: Instant,
+    metrics: BlobFetcherMetrics,
+}
+
+// `T` is only stored by value in maps and moved into boxed futures, never pinned in place.
+impl<T> Unpin for BlobFetcher<T> {}
+
+type RequestFuture = Pin<Box<dyn Future<Output = (B256, PeerId, u64, Option<Cells>)> + Send>>;
+
+type VerifyFuture<T> = Pin<Box<dyn Future<Output = (B256, Option<(PeerId, T)>)> + Send>>;
+
+impl<T: PoolTransaction + 'static> BlobFetcher<T> {
+    /// Creates an empty fetcher.
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: Default::default(),
+            requests: Default::default(),
+            next_request_id: 0,
+            verifications: Default::default(),
+            last_expiry: Instant::now(),
+            metrics: Default::default(),
+        }
+    }
+
+    /// Records the blob transactions in an eth/72 `announcement` from `peer`, with the cells it
+    /// keeps. Announcements without a cell mask are ignored.
+    pub(crate) fn on_announcement(&mut self, peer: PeerId, announcement: &TransactionAnnouncement) {
+        let Some(mask) = announcement.cell_mask() else { return };
+        let mask = BlobCellMask::new(mask);
+        for tx in announcement.iter() {
+            if tx.metadata.is_some_and(|metadata| metadata.tx_type == EIP4844_TX_TYPE_ID) {
+                self.announce(tx.hash, peer, mask);
+            }
+        }
+    }
+
+    /// Stores the body of a blob transaction that `peer` sent without blobs, if its cells are
+    /// being fetched.
+    ///
+    /// Returns `false` if the body is malformed. A body larger than the pool accepts by default
+    /// stops the fetch.
+    pub(crate) fn body(&mut self, peer: PeerId, tx: T) -> bool {
+        let hash = *tx.hash();
+        // Cells are only fetched for pending transactions, so other bodies would only take room.
+        let Some(pending) = self.pending.get_mut(&hash) else { return true };
+        if pending.state == State::Verifying {
+            return true
+        }
+        match pending.tx.body(peer, tx) {
+            Err(StoreError::Invalid) => false,
+            Err(StoreError::TooLarge) => {
+                self.remove(&hash);
+                true
+            }
+            Ok(()) | Err(StoreError::Duplicate) => true,
+        }
+    }
+
+    /// Stops fetching the cells of `hash` and drops its body and cells, if any.
+    pub(crate) fn remove(&mut self, hash: &B256) {
+        self.pending.remove(hash);
+    }
+
+    /// Advances requests and checks, and sends new requests to `peers`.
+    ///
+    /// Returns the transactions whose cells passed the check, with the peer that sent each body.
+    pub(crate) fn poll<N: NetworkPrimitives>(
+        &mut self,
+        cx: &mut Context<'_>,
+        peers: &HashMap<PeerId, PeerMetadata<N>, FbBuildHasher<64>>,
+    ) -> Poll<Vec<(PeerId, T)>> {
+        let mut verified = Vec::new();
+        while let Poll::Ready(Some((hash, result))) = self.verifications.poll_next_unpin(cx) {
+            self.remove(&hash);
+            if let Some(tx) = result {
+                self.metrics.verified.increment(1);
+                verified.push(tx);
+            } else {
+                // Either the cells or the body's proofs are invalid, and only the proofs aren't
+                // bound by the transaction hash, so nobody is certainly at fault.
+                self.metrics.invalid.increment(1);
+            }
+        }
+
+        while let Poll::Ready(Some((hash, peer, id, response))) = self.requests.poll_next_unpin(cx)
+        {
+            self.on_response(hash, peer, id, response);
+        }
+
+        let now = Instant::now();
+        if now.duration_since(self.last_expiry) >= EXPIRY_INTERVAL {
+            self.last_expiry = now;
+            self.expire(now);
+        }
+
+        let mut queued = self.queue_verifications();
+        queued |= self.send_requests(peers);
+        // New futures need a first poll to register their wakers.
+        if queued {
+            cx.waker().wake_by_ref();
+        }
+        if verified.is_empty() {
+            Poll::Pending
+        } else {
+            Poll::Ready(verified)
+        }
+    }
+
+    // Records that `peer` announced the blob transaction `hash` with the cells in `mask`.
+    fn announce(&mut self, hash: B256, peer: PeerId, mask: BlobCellMask) {
+        let now = Instant::now();
+        // A fresh announcement starts a new fetch rather than joining one the next sweep removes.
+        if self.pending.get(&hash).is_some_and(|pending| pending.is_expired(now)) {
+            self.remove(&hash);
+        }
+        if mask.count() == 0 {
+            return
+        }
+        // Expired fetches are only swept on poll, which may not have run since they expired.
+        if !self.pending.contains_key(&hash) &&
+            self.pending.len() >= MAX_PENDING_TRANSACTIONS &&
+            self.expire(now) == 0
+        {
+            return
+        }
+        let pending = self.pending.entry(hash).or_insert_with(|| Pending::new(now));
+        let providers = &mut pending.providers;
+        if let Some((_, announced)) = providers.iter_mut().find(|(id, _)| *id == peer) {
+            *announced = mask;
+        } else if providers.len() < MAX_PROVIDERS_PER_TRANSACTION {
+            providers.push((peer, mask));
+        } else {
+            // A full list swaps its peer with the fewest data columns for one with more, so early
+            // peers with a few columns can't shut out one that has them all.
+            let data = |mask: BlobCellMask| (mask.bits() & DATA_COLUMNS.bits()).count_ones();
+            if let Some(weakest) = providers
+                .iter_mut()
+                .min_by_key(|(_, announced)| data(*announced))
+                .filter(|(_, announced)| data(*announced) < data(mask))
+            {
+                *weakest = (peer, mask);
+            }
+        }
+    }
+
+    // Removes the expired transactions and returns how many.
+    fn expire(&mut self, now: Instant) -> usize {
+        let expired = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.is_expired(now))
+            .map(|(hash, _)| *hash)
+            .collect::<Vec<_>>();
+        for hash in &expired {
+            self.remove(hash);
+        }
+        self.metrics.expired.increment(expired.len() as u64);
+        expired.len()
+    }
+
+    // Stores the cells of a reply, keeping `peer` as a provider only if the reply brought cells.
+    fn on_response(&mut self, hash: B256, peer: PeerId, id: u64, response: Option<Cells>) {
+        // A reply to a fetch that expired since only belongs to that fetch.
+        let Some(pending) = self.pending.get_mut(&hash) else { return };
+        if pending.state != State::Requested(id) {
+            return
+        }
+        pending.state = State::Idle;
+        // The session checked the reply against the request, so it only holds requested columns
+        // with whole cells per blob. EIP-8070 lets a peer leave columns out under load, so a short
+        // reply has the rest requested.
+        let stored = if let Some(Cells { cells, cell_mask, .. }) = response &&
+            let Some(cells) = cells.into_iter().next()
+        {
+            let mask = cell_mask.mask_at(0).map(BlobCellMask::new).unwrap_or_default();
+            pending.tx.cells(mask, cells).is_ok()
+        } else {
+            false
+        };
+        // A failed reply leaves the missing columns to the other providers, while a peer that made
+        // progress keeps its place, so the rest isn't asked from a peer that could poison it.
+        if !stored {
+            pending.providers.retain(|(provider, _)| *provider != peer);
+        }
+        if !pending.covers_data_columns() {
+            self.remove(&hash);
+        }
+    }
+
+    // Starts checking the transactions whose body and data columns arrived.
+    fn queue_verifications(&mut self) -> bool {
+        let mut queued = false;
+        for (&hash, pending) in &mut self.pending {
+            if self.verifications.len() >= MAX_CONCURRENT_VERIFICATIONS {
+                break
+            }
+            if pending.state != State::Verifying && pending.tx.is_ready(DATA_COLUMNS) {
+                let tx = std::mem::take(&mut pending.tx);
+                pending.state = State::Verifying;
+                queued = true;
+                self.verifications.push(Box::pin(verify(hash, tx)));
+            }
+        }
+        queued
+    }
+
+    // Requests missing columns of pending transactions from the peers that announced them.
+    fn send_requests<N: NetworkPrimitives>(
+        &mut self,
+        peers: &HashMap<PeerId, PeerMetadata<N>, FbBuildHasher<64>>,
+    ) -> bool {
+        let mut queued = false;
+        for (&hash, pending) in &mut self.pending {
+            if self.requests.len() >= MAX_INFLIGHT_REQUESTS {
+                break
+            }
+            // Cells are only requested once the body arrived, so a peer can't hold the fetcher
+            // with cells of bodies it never sends.
+            if pending.state != State::Idle || pending.tx.blobs().is_none() {
+                continue
+            }
+            let sent = pending.candidates().find_map(|(peer, requested)| {
+                let (tx, rx) = oneshot::channel();
+                let request = PeerRequest::GetCells {
+                    request: GetCells {
+                        hashes: vec![hash],
+                        cell_mask: encode_cell_mask(requested).into(),
+                    },
+                    response: tx,
+                };
+                peers.get(&peer)?.request_tx.try_send(request).ok()?;
+                Some((peer, rx))
+            });
+            let Some((peer, rx)) = sent else { continue };
+            let id = self.next_request_id;
+            self.next_request_id += 1;
+            pending.state = State::Requested(id);
+            queued = true;
+            self.requests.push(Box::pin(async move {
+                let response = tokio::time::timeout(REQUEST_TIMEOUT, rx)
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .and_then(Result::ok);
+                (hash, peer, id, response)
+            }));
+        }
+        queued
+    }
+}
+
+// Checks the cells of `tx` on a blocking thread.
+async fn verify<T: PoolTransaction + 'static>(
+    hash: B256,
+    tx: UnverifiedBlobTx<T>,
+) -> (B256, Option<(PeerId, T)>) {
+    let result = tokio::task::spawn_blocking(move || tx.verify()).await.ok().flatten();
+    (hash, result)
+}
+
+// A transaction whose cells are being fetched.
+#[derive(Debug)]
+struct Pending<T> {
+    // When it was first announced.
+    created: Instant,
+    // Peers that announced it, with the cells they announced.
+    providers: Vec<(PeerId, BlobCellMask)>,
+    // Whether a request is in flight or its cells are being checked.
+    state: State,
+    // Its body and cells, taken out for the check.
+    tx: UnverifiedBlobTx<T>,
+}
+
+impl<T: PoolTransaction> Pending<T> {
+    fn new(created: Instant) -> Self {
+        Self { created, providers: Vec::new(), state: State::Idle, tx: UnverifiedBlobTx::default() }
+    }
+
+    // Returns whether it's been pending for longer than `PENDING_TTL`. A running check isn't
+    // expired, since its result removes the transaction by hash and could hit a newer fetch.
+    fn is_expired(&self, now: Instant) -> bool {
+        self.state != State::Verifying && now.duration_since(self.created) >= PENDING_TTL
+    }
+
+    // Yields the providers in order with the missing data columns each can send, or nothing until
+    // the providers announce every data column.
+    fn candidates(&self) -> impl Iterator<Item = (PeerId, BlobCellMask)> + '_ {
+        let received = self.tx.columns().bits();
+        let missing = if self.covers_data_columns() { DATA_COLUMNS.bits() & !received } else { 0 };
+        self.providers.iter().filter_map(move |&(peer, announced)| {
+            let requested = BlobCellMask::from_bits(missing & announced.bits());
+            (requested.count() > 0).then_some((peer, requested))
+        })
+    }
+
+    // Returns whether the received columns and the providers' announced ones cover every data
+    // column.
+    fn covers_data_columns(&self) -> bool {
+        let covered = self
+            .providers
+            .iter()
+            .fold(self.tx.columns().bits(), |mask, (_, announced)| mask | announced.bits());
+        covered & DATA_COLUMNS.bits() == DATA_COLUMNS.bits()
+    }
+}
+
+// What a pending transaction is waiting on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    // Nothing: its cells can be requested.
+    Idle,
+    // The reply to the `GetCells` request with this id.
+    Requested(u64),
+    // The check of its cells.
+    Verifying,
+}
+
+/// Metrics of the eth/72 cell fetcher.
+#[derive(Metrics)]
+#[metrics(scope = "network.blob_fetcher")]
+struct BlobFetcherMetrics {
+    /// Transactions whose cells passed the check.
+    verified: Counter,
+    /// Transactions whose cells failed the check.
+    invalid: Counter,
+    /// Transactions dropped before their body and cells arrived.
+    expired: Counter,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::{Signed, TxEip4844, TxEip4844WithSidecar};
+    use alloy_primitives::Signature;
+    use futures::task::noop_waker_ref;
+    use reth_eth_wire::{EthNetworkPrimitives, EthVersion};
+    use reth_ethereum_primitives::PooledTransactionVariant;
+    use reth_network_api::{PeerKind, PeerRequestSender};
+    use reth_network_p2p::error::RequestResult;
+    use reth_primitives_traits::SignerRecoverable;
+    use reth_transaction_pool::{
+        blobstore::BlobTxCellSidecar, test_utils::blob_tx_without_blobs,
+        validate::DEFAULT_MAX_TX_INPUT_BYTES, EthPooledTransaction,
+    };
+    use tokio::sync::mpsc;
+
+    const ALL_COLUMNS: BlobCellMask = BlobCellMask::from_bits(u128::MAX);
+
+    type Peers = HashMap<PeerId, PeerMetadata<EthNetworkPrimitives>, FbBuildHasher<64>>;
+
+    fn peer(id: PeerId) -> (PeerMetadata<EthNetworkPrimitives>, mpsc::Receiver<PeerRequest>) {
+        let (tx, rx) = mpsc::channel(16);
+        let metadata = PeerMetadata::new(
+            PeerRequestSender::new(id, tx),
+            EthVersion::Eth72,
+            "test".into(),
+            100,
+            PeerKind::Basic,
+        );
+        (metadata, rx)
+    }
+
+    // Returns the next `GetCells` request sent to a peer.
+    fn next_request(
+        rx: &mut mpsc::Receiver<PeerRequest>,
+    ) -> (GetCells, oneshot::Sender<RequestResult<Cells>>) {
+        let Ok(PeerRequest::GetCells { request, response }) = rx.try_recv() else {
+            panic!("expected a GetCells request")
+        };
+        (request, response)
+    }
+
+    // Returns a reply with the cells of `hash` at the columns in `mask`.
+    fn reply(hash: B256, cells: &BlobTxCellSidecar, mask: BlobCellMask) -> Cells {
+        Cells {
+            hashes: vec![hash],
+            cells: vec![cells.get_cells(mask).unwrap()],
+            cell_mask: encode_cell_mask(mask).into(),
+        }
+    }
+
+    async fn next_transactions(
+        fetcher: &mut BlobFetcher<EthPooledTransaction>,
+        peers: &Peers,
+    ) -> Vec<(PeerId, EthPooledTransaction)> {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            std::future::poll_fn(|cx| fetcher.poll(cx, peers)),
+        )
+        .await
+        .unwrap()
+    }
+
+    // Polls until the pending checks finish, expecting no transaction to pass.
+    async fn drain_checks(fetcher: &mut BlobFetcher<EthPooledTransaction>, peers: &Peers) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !fetcher.verifications.is_empty() {
+                assert!(std::future::poll_fn(|cx| Poll::Ready(fetcher.poll(cx, peers)))
+                    .await
+                    .is_pending());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetches_the_cells_needed_to_rebuild_the_blobs() {
+        let (tx, cells) = blob_tx_without_blobs(2);
+        let hash = *tx.hash();
+        let id = PeerId::random();
+        let (metadata, mut rx) = peer(id);
+        let peers = HashMap::from_iter([(id, metadata)]);
+        let mut fetcher = BlobFetcher::new();
+        let mut cx = Context::from_waker(noop_waker_ref());
+
+        // Without every data column the blobs need a slow recovery, so nothing is requested.
+        fetcher.announce(hash, id, BlobCellMask::from_bits(u128::MAX << 1));
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        assert!(rx.try_recv().is_err());
+
+        // Nor before the body arrives.
+        fetcher.announce(hash, id, ALL_COLUMNS);
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        assert!(rx.try_recv().is_err());
+
+        assert!(fetcher.body(id, tx));
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut rx);
+        assert_eq!(request.cell_mask(0).unwrap(), DATA_COLUMNS);
+        response.send(Ok(reply(hash, &cells, DATA_COLUMNS))).unwrap();
+        let [(sender, tx)] = next_transactions(&mut fetcher, &peers).await.try_into().unwrap();
+        assert_eq!(sender, id);
+        assert_eq!(tx.blob_cell_availability().unwrap().get(), DATA_COLUMNS);
+        assert!(fetcher.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_reply_without_another_provider_drops_the_transaction() {
+        let (tx, _) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let id = PeerId::random();
+        let (metadata, mut rx) = peer(id);
+        let peers = HashMap::from_iter([(id, metadata)]);
+        let mut fetcher = BlobFetcher::new();
+        fetcher.announce(hash, id, ALL_COLUMNS);
+        assert!(fetcher.body(id, tx));
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut rx);
+        response.send(Ok(Cells { cell_mask: request.cell_mask, ..Default::default() })).unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        assert!(fetcher.pending.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn empty_reply_falls_back_to_another_peer() {
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let (first, second) = (PeerId::random(), PeerId::random());
+        let (p1, mut rx1) = peer(first);
+        let (p2, mut rx2) = peer(second);
+        let peers = HashMap::from_iter([(first, p1), (second, p2)]);
+        let mut fetcher = BlobFetcher::new();
+        fetcher.announce(hash, first, ALL_COLUMNS);
+        fetcher.announce(hash, second, ALL_COLUMNS);
+        assert!(fetcher.body(first, tx));
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut rx1);
+        response.send(Ok(Cells { cell_mask: request.cell_mask, ..Default::default() })).unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut rx2);
+        response.send(Ok(reply(hash, &cells, request.cell_mask(0).unwrap()))).unwrap();
+        let [(_, tx)] = next_transactions(&mut fetcher, &peers).await.try_into().unwrap();
+        assert_eq!(tx.blob_cell_availability().unwrap().get(), DATA_COLUMNS);
+    }
+
+    #[tokio::test]
+    async fn short_reply_requests_the_rest() {
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let (id, other) = (PeerId::random(), PeerId::random());
+        let (metadata, mut rx) = peer(id);
+        let (other_metadata, mut other_rx) = peer(other);
+        let peers = HashMap::from_iter([(id, metadata), (other, other_metadata)]);
+        let mut fetcher = BlobFetcher::new();
+        fetcher.announce(hash, id, ALL_COLUMNS);
+        fetcher.announce(hash, other, ALL_COLUMNS);
+        assert!(fetcher.body(id, tx));
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (_, response) = next_request(&mut rx);
+        let sent = BlobCellMask::from_bits(1);
+        response.send(Ok(reply(hash, &cells, sent))).unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut rx);
+        let rest = request.cell_mask(0).unwrap();
+        assert_eq!(rest.bits(), DATA_COLUMNS.bits() & !sent.bits());
+        // The peer that made progress is asked for the rest, not another provider.
+        assert!(other_rx.try_recv().is_err());
+        response.send(Ok(reply(hash, &cells, rest))).unwrap();
+        let [(_, tx)] = next_transactions(&mut fetcher, &peers).await.try_into().unwrap();
+        assert_eq!(tx.blob_cell_availability().unwrap().get(), DATA_COLUMNS);
+    }
+
+    #[tokio::test]
+    async fn invalid_cells_drop_the_transaction() {
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let id = PeerId::random();
+        let (metadata, mut rx) = peer(id);
+        let peers = HashMap::from_iter([(id, metadata)]);
+        let mut fetcher = BlobFetcher::new();
+        fetcher.announce(hash, id, ALL_COLUMNS);
+        assert!(fetcher.body(id, tx));
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut rx);
+        let mut corrupted = reply(hash, &cells, request.cell_mask(0).unwrap());
+        corrupted.cells[0][0][31] ^= 1;
+        response.send(Ok(corrupted)).unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        drain_checks(&mut fetcher, &peers).await;
+        assert!(fetcher.pending.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn checks_that_finish_together_are_returned_together() {
+        let txs = [blob_tx_without_blobs(1).0, blob_tx_without_blobs(2).0];
+        let id = PeerId::random();
+        let mut fetcher = BlobFetcher::new();
+        fetcher.verifications.push(Box::pin(async move { (B256::ZERO, None) }));
+        for tx in txs {
+            fetcher.verifications.push(Box::pin(async move { (*tx.hash(), Some((id, tx))) }));
+        }
+        let verified = next_transactions(&mut fetcher, &Peers::default()).await;
+        assert_eq!(verified.len(), 2);
+    }
+
+    #[test]
+    fn oversized_body_stops_the_fetch() {
+        let (_, cells) = blob_tx_without_blobs(1);
+        let tx = TxEip4844 {
+            blob_versioned_hashes: cells.versioned_hashes().collect(),
+            input: vec![0; DEFAULT_MAX_TX_INPUT_BYTES + 1].into(),
+            ..Default::default()
+        };
+        let tx = Signed::new_unhashed(
+            TxEip4844WithSidecar { tx, sidecar: cells.without_blobs().into() },
+            Signature::test_signature(),
+        );
+        let pooled = PooledTransactionVariant::Eip4844(tx).try_into_recovered().unwrap();
+        let tx = EthPooledTransaction::from_pooled(pooled);
+        let id = PeerId::random();
+        let mut fetcher = BlobFetcher::new();
+        fetcher.announce(*tx.hash(), id, ALL_COLUMNS);
+        // The body isn't malformed, so its peer isn't reported.
+        assert!(fetcher.body(id, tx.clone()));
+        assert!(!fetcher.pending.contains_key(tx.hash()));
+    }
+
+    #[tokio::test]
+    async fn stale_reply_does_not_advance_a_newer_fetch() {
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let id = PeerId::random();
+        let (metadata, mut rx) = peer(id);
+        let peers = HashMap::from_iter([(id, metadata)]);
+        let mut fetcher = BlobFetcher::new();
+        fetcher.announce(hash, id, ALL_COLUMNS);
+        assert!(fetcher.body(id, tx.clone()));
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (_, stale) = next_request(&mut rx);
+
+        // The fetch expires and a new one for the same hash sends its own request.
+        fetcher.expire(Instant::now() + PENDING_TTL);
+        fetcher.announce(hash, id, ALL_COLUMNS);
+        assert!(fetcher.body(id, tx));
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (_, current) = next_request(&mut rx);
+
+        // The reply to the expired fetch's request is ignored.
+        stale.send(Ok(reply(hash, &cells, DATA_COLUMNS))).unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        assert!(matches!(fetcher.pending[&hash].state, State::Requested(_)));
+        current.send(Ok(reply(hash, &cells, DATA_COLUMNS))).unwrap();
+        assert_eq!(next_transactions(&mut fetcher, &peers).await.len(), 1);
+    }
+
+    #[test]
+    fn expiry_drops_bodies_and_cells() {
+        let (tx, _) = blob_tx_without_blobs(1);
+        let id = PeerId::random();
+        let mut fetcher = BlobFetcher::new();
+        fetcher.announce(*tx.hash(), id, ALL_COLUMNS);
+        assert!(fetcher.body(id, tx));
+        let now = Instant::now();
+        assert_eq!(fetcher.expire(now), 0);
+        assert_eq!(fetcher.expire(now + PENDING_TTL), 1);
+        assert!(fetcher.pending.is_empty());
+    }
+
+    #[test]
+    fn expired_fetches_make_room_for_new_announcements() {
+        let mut fetcher = BlobFetcher::<EthPooledTransaction>::new();
+        for _ in 0..MAX_PENDING_TRANSACTIONS {
+            fetcher.announce(B256::random(), PeerId::random(), ALL_COLUMNS);
+        }
+        for pending in fetcher.pending.values_mut() {
+            pending.created -= PENDING_TTL;
+        }
+        let hash = B256::random();
+        fetcher.announce(hash, PeerId::random(), ALL_COLUMNS);
+        assert_eq!(fetcher.pending.keys().collect::<Vec<_>>(), [&hash]);
+    }
+
+    #[test]
+    fn full_provider_list_keeps_the_most_data_columns() {
+        let hash = B256::random();
+        let mut fetcher = BlobFetcher::<EthPooledTransaction>::new();
+        for column in 0..MAX_PROVIDERS_PER_TRANSACTION {
+            fetcher.announce(hash, PeerId::random(), BlobCellMask::from_bits(1 << column));
+        }
+        // A peer with no more data columns than the weakest provider isn't kept.
+        let partial = PeerId::random();
+        fetcher.announce(hash, partial, BlobCellMask::from_bits(1));
+        // A peer with every data column replaces one with a single column.
+        let full = PeerId::random();
+        fetcher.announce(hash, full, ALL_COLUMNS);
+        let providers = &fetcher.pending[&hash].providers;
+        assert_eq!(providers.len(), MAX_PROVIDERS_PER_TRANSACTION);
+        assert!(providers.iter().any(|(id, _)| *id == full));
+        assert!(providers.iter().all(|(id, _)| *id != partial));
+    }
+
+    #[test]
+    fn pending_transactions_are_bounded() {
+        let id = PeerId::random();
+        let mut fetcher = BlobFetcher::<EthPooledTransaction>::new();
+        for _ in 0..=MAX_PENDING_TRANSACTIONS {
+            fetcher.announce(B256::random(), id, ALL_COLUMNS);
+        }
+        assert_eq!(fetcher.pending.len(), MAX_PENDING_TRANSACTIONS);
+        // A removed transaction frees a slot.
+        let hash = *fetcher.pending.keys().next().unwrap();
+        fetcher.remove(&hash);
+        fetcher.announce(B256::random(), id, ALL_COLUMNS);
+        assert_eq!(fetcher.pending.len(), MAX_PENDING_TRANSACTIONS);
+    }
+}
