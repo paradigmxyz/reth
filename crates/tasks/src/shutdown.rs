@@ -1,17 +1,15 @@
 //! Helper for shutdown signals
 
-use futures_util::{
-    future::{FusedFuture, Shared},
-    FutureExt,
+use futures_util::FutureExt;
+use reth_concurrency::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Arc, Mutex, PoisonError,
 };
-use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
 use std::{
     future::Future,
     pin::Pin,
-    sync::Arc,
-    task::{ready, Context, Poll},
+    task::{ready, Context, Poll, Waker},
 };
-use tokio::sync::oneshot;
 
 /// A Future that resolves when the shutdown event has been fired.
 #[derive(Debug)]
@@ -71,15 +69,42 @@ impl Drop for GracefulShutdownGuard {
 }
 
 /// A Future that resolves when the shutdown event has been fired.
-#[derive(Debug, Clone)]
-pub struct Shutdown(Shared<oneshot::Receiver<()>>);
+///
+/// Every task spawned on the runtime polls it before the task itself, so a poll by the task that
+/// already registered its waker only reads the fired flag and takes no lock.
+#[derive(Debug)]
+pub struct Shutdown {
+    state: Arc<SignalState>,
+    /// The waker this handle registered and its slot in the shared list, once polled.
+    registered: Option<(usize, Waker)>,
+}
 
 impl Future for Shutdown {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let pin = self.get_mut();
-        if pin.0.is_terminated() || pin.0.poll_unpin(cx).is_ready() {
+        let this = self.get_mut();
+        if this.state.fired.load(Ordering::Acquire) {
+            return Poll::Ready(())
+        }
+        if this.registered.as_ref().is_some_and(|(_, waker)| waker.will_wake(cx.waker())) {
+            return Poll::Pending
+        }
+
+        let waker = cx.waker().clone();
+        let mut wakers = this.state.wakers.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = match &this.registered {
+            Some((slot, _)) => {
+                wakers.slots[*slot] = Some(waker.clone());
+                *slot
+            }
+            None => wakers.insert(waker.clone()),
+        };
+        drop(wakers);
+        this.registered = Some((slot, waker));
+
+        // The signal may have fired before the waker was registered.
+        if this.state.fired.load(Ordering::Acquire) {
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -87,21 +112,77 @@ impl Future for Shutdown {
     }
 }
 
-/// Shutdown signal that fires either manually or on drop by closing the channel
+impl Clone for Shutdown {
+    fn clone(&self) -> Self {
+        Self { state: Arc::clone(&self.state), registered: None }
+    }
+}
+
+impl Drop for Shutdown {
+    fn drop(&mut self) {
+        if let Some((slot, _)) = self.registered.take() {
+            self.state.wakers.lock().unwrap_or_else(PoisonError::into_inner).remove(slot);
+        }
+    }
+}
+
+/// Shutdown signal that fires either manually or on drop
 #[derive(Debug)]
-pub struct Signal(oneshot::Sender<()>);
+pub struct Signal(Arc<SignalState>);
 
 impl Signal {
     /// Fire the signal manually.
     pub fn fire(self) {
-        let _ = self.0.send(());
+        drop(self);
     }
 }
 
-/// Create a channel pair that's used to propagate shutdown event
+impl Drop for Signal {
+    fn drop(&mut self) {
+        self.0.fired.store(true, Ordering::Release);
+        let mut wakers = self.0.wakers.lock().unwrap_or_else(PoisonError::into_inner);
+        for waker in wakers.slots.iter_mut().filter_map(Option::take) {
+            waker.wake();
+        }
+    }
+}
+
+/// Create a signal pair that's used to propagate shutdown event
 pub fn signal() -> (Signal, Shutdown) {
-    let (sender, receiver) = oneshot::channel();
-    (Signal(sender), Shutdown(receiver.shared()))
+    let state = Arc::new(SignalState::default());
+    (Signal(Arc::clone(&state)), Shutdown { state, registered: None })
+}
+
+/// State shared by a [`Signal`] and its [`Shutdown`] handles.
+#[derive(Debug, Default)]
+struct SignalState {
+    fired: AtomicBool,
+    wakers: Mutex<Wakers>,
+}
+
+/// The wakers of the [`Shutdown`] handles waiting for the signal, by slot.
+#[derive(Debug, Default)]
+struct Wakers {
+    slots: Vec<Option<Waker>>,
+    /// Slots of dropped handles, reused by new ones.
+    free: Vec<usize>,
+}
+
+impl Wakers {
+    fn insert(&mut self, waker: Waker) -> usize {
+        if let Some(slot) = self.free.pop() {
+            self.slots[slot] = Some(waker);
+            slot
+        } else {
+            self.slots.push(Some(waker));
+            self.slots.len() - 1
+        }
+    }
+
+    fn remove(&mut self, slot: usize) {
+        self.slots[slot] = None;
+        self.free.push(slot);
+    }
 }
 
 // These tests exercise native Tokio tasks and OS-thread shutdown, not logical workers.
@@ -144,6 +225,46 @@ mod tests {
         drop(signal);
 
         join_all(tasks).await;
+    }
+
+    /// Counts how often it was woken.
+    #[derive(Default)]
+    struct CountWaker(AtomicUsize);
+
+    impl std::task::Wake for CountWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn test_shutdown_wakes_latest_waker() {
+        let (signal, mut shutdown) = signal();
+        let (first, second) = (Arc::new(CountWaker::default()), Arc::new(CountWaker::default()));
+        let second_waker = Waker::from(Arc::clone(&second));
+
+        assert!(shutdown
+            .poll_unpin(&mut Context::from_waker(&Waker::from(Arc::clone(&first))))
+            .is_pending());
+        // A task polled with a new waker replaces the one it registered.
+        assert!(shutdown.poll_unpin(&mut Context::from_waker(&second_waker)).is_pending());
+        signal.fire();
+
+        assert_eq!((first.0.load(Ordering::SeqCst), second.0.load(Ordering::SeqCst)), (0, 1));
+        assert!(shutdown.poll_unpin(&mut Context::from_waker(&second_waker)).is_ready());
+    }
+
+    #[test]
+    fn test_dropped_shutdown_frees_its_slot() {
+        let (_signal, shutdown) = signal();
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        for _ in 0..3 {
+            let mut handle = shutdown.clone();
+            assert!(handle.poll_unpin(&mut cx).is_pending());
+        }
+        let wakers = shutdown.state.wakers.lock().unwrap();
+        assert_eq!((wakers.slots.len(), wakers.free.as_slice()), (1, [0].as_slice()));
     }
 
     #[tokio::test(flavor = "multi_thread")]
