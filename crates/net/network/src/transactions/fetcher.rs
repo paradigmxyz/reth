@@ -1333,7 +1333,7 @@ struct PeerState {
     queue: VecDeque<(TxHash, u64)>,
     /// Number of entries at the front of `queue` that are not pending hashes announced only by
     /// this peer, so a capacity eviction resumes its search behind them. Reset whenever an entry
-    /// in that range may have become such a hash or the queue was reordered.
+    /// in that range may have become such a hash or the queue was compacted.
     eviction_cursor: usize,
     /// Number of tracked hashes that list this peer as a candidate.
     tracked: usize,
@@ -1379,10 +1379,10 @@ impl PeerState {
             self.eviction_cursor = 0;
         }
         match position {
-            QueuePosition::Front => {
-                self.queue.push_front(queued);
-                self.eviction_cursor = 0;
-            }
+            // The eviction cursor stays valid: a hash queued at the front is shared, or the
+            // cursor is at the front already, after the request that held the hash was packed or
+            // `TxEntry::rewind_eviction_cursor` ran.
+            QueuePosition::Front => self.queue.push_front(queued),
             QueuePosition::Back => self.queue.push_back(queued),
         }
     }
