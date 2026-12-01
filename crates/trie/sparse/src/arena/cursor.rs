@@ -6,7 +6,7 @@ use reth_trie_common::Nibbles;
 use smallvec::SmallVec;
 use tracing::{instrument, trace};
 
-#[cfg(any(test, all(debug_assertions, not(feature = "fuzz"))))]
+#[cfg(all(debug_assertions, not(feature = "fuzz")))]
 use super::branch_child_idx::BranchChildIter;
 
 const TRACE_TARGET: &str = "trie::arena::cursor";
@@ -25,7 +25,7 @@ pub(super) struct ArenaCursorStackEntry {
     /// The dense index at which to resume child iteration in [`ArenaCursor::next`].
     /// Only meaningful when this entry's node is a branch. Ranges over `0..=16`, where 16 means
     /// the last child of a full branch has been visited.
-    #[cfg(any(test, all(debug_assertions, not(feature = "fuzz"))))]
+    #[cfg(all(debug_assertions, not(feature = "fuzz")))]
     next_dense_idx: u8,
 }
 
@@ -54,7 +54,7 @@ pub(super) enum SeekResult {
 }
 
 /// Result of [`ArenaCursor::next`] describing what the cursor did.
-#[cfg(any(test, all(debug_assertions, not(feature = "fuzz"))))]
+#[cfg(all(debug_assertions, not(feature = "fuzz")))]
 #[derive(Debug)]
 pub(super) enum NextResult {
     /// The head is a non-branch node (subtrie, taken-subtrie, leaf, etc.).
@@ -278,7 +278,7 @@ impl ArenaCursor {
         self.stack.push(ArenaCursorStackEntry {
             index: idx,
             path_len: path_len as u8,
-            #[cfg(any(test, all(debug_assertions, not(feature = "fuzz"))))]
+            #[cfg(all(debug_assertions, not(feature = "fuzz")))]
             next_dense_idx: 0,
         });
         trace!(
@@ -460,7 +460,10 @@ impl ArenaCursor {
     /// can read it via [`Self::head`].
     ///
     /// Returns [`NextResult::Done`] when the stack is empty (traversal complete).
-    #[cfg(any(test, all(debug_assertions, not(feature = "fuzz"))))]
+    ///
+    /// Only debug builds walk the trie this way, to check the subtrie structure; production
+    /// walks use [`Self::seek`].
+    #[cfg(all(debug_assertions, not(feature = "fuzz")))]
     #[instrument(level = "trace", target = TRACE_TARGET, skip_all, ret)]
     pub(super) fn next(
         &mut self,

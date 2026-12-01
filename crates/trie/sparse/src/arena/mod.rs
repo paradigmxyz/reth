@@ -34,7 +34,7 @@ use reth_trie_common::{
 use smallvec::SmallVec;
 use tracing::{instrument, trace};
 
-#[cfg(any(test, all(debug_assertions, not(feature = "fuzz"))))]
+#[cfg(all(debug_assertions, not(feature = "fuzz")))]
 use cursor::NextResult;
 
 const TRACE_TARGET: &str = "trie::arena";
@@ -3159,42 +3159,6 @@ impl ArenaParallelSparseTrie {
         }
     }
 
-    /// Removes a pruned node from the arena and blinds the parent's child slot with the node's
-    /// cached RLP.
-    #[cfg(test)]
-    fn remove_pruned_node(arena: &mut NodeArena, cursor: &mut ArenaCursor) -> ArenaSparseNode {
-        // Entry paths are derived from the cursor's path, so read the head path before popping.
-        let path = cursor.head_path();
-        let idx = cursor.head().expect("cursor is non-empty").index;
-        let rlp_node = node_state_ref(arena, idx)
-            .and_then(ArenaSparseNodeState::cached_rlp_node)
-            .cloned()
-            .expect("prune must run after hashing");
-        cursor.pop(arena);
-        let node = arena.remove(idx).expect("node must exist to be pruned");
-        if let Some(child) = node.extension_child() {
-            arena.remove(child).expect("extension child exists");
-        }
-        trace!(
-            target: TRACE_TARGET,
-            ?path,
-            variant = %AsRef::<str>::as_ref(&node),
-            cached_rlp_node = ?rlp_node,
-            "pruning node",
-        );
-
-        let parent_idx = cursor.head().expect("pruned child has parent").index;
-        let child_nibble = path.last().expect("non-root child");
-        let blinded = arena.insert_blinded(rlp_node);
-        let parent_branch_idx = branch_idx(arena, parent_idx).expect("parent is a branch");
-        let parent_branch = arena[parent_branch_idx].branch_mut();
-        let child_idx = BranchChildIdx::new(parent_branch.state_mask, child_nibble)
-            .expect("child nibble not found in parent state_mask");
-        parent_branch.children[child_idx] = blinded;
-
-        node
-    }
-
     /// Reveals a single proof node using a pre-computed [`SeekResult`] from
     /// [`ArenaCursor::seek`].
     ///
@@ -4384,43 +4348,75 @@ mod tests {
         TrieNodeEpoch::new(value)
     }
 
+    /// Pruning an expired child frees its whole subtree (extension, branch, leaf and blinded
+    /// grandchildren) in place, blinds the parent's slot with the child's cached RLP without
+    /// dirtying the parent, and hands the freed slots out again before the arena grows.
     #[test]
-    fn pruning_pops_cursor_before_reusing_node_slot() {
-        let mut arena = NodeArena::new();
-        let rlp = RlpNode::word_rlp(&B256::repeat_byte(1));
-        let state = ArenaSparseNodeState::Cached { rlp_node: rlp.clone(), epoch: epoch(0) };
-        let leaf =
-            ArenaSparseNode::Leaf { state: state.clone(), key: Default::default(), value: vec![1] };
-        let first = arena.insert(leaf.clone());
-        let second = arena.insert(leaf);
-        let root = arena.insert(ArenaSparseNode::Branch(ArenaSparseNodeBranch {
-            state: state.clone(),
-            children: [BranchChild::revealed(first), BranchChild::revealed(second)]
-                .into_iter()
-                .collect(),
-            state_mask: alloy_trie::TrieMask::new(3),
+    fn subtrie_prune_blinds_expired_children_and_recycles_slots() {
+        use reth_trie_common::Nibbles;
+
+        let cached = |byte: u8, at: u64| ArenaSparseNodeState::Cached {
+            rlp_node: RlpNode::word_rlp(&B256::repeat_byte(byte)),
+            epoch: epoch(at),
+        };
+        let leaf = |state| ArenaSparseNode::Leaf {
+            state,
+            key: Nibbles::from_nibbles([0x3; 61]),
+            value: vec![1],
+        };
+
+        let mut subtrie = ArenaSparseSubtrie::new(false);
+        subtrie.path = Nibbles::from_nibbles([0x1, 0x2]);
+        let arena = &mut subtrie.arena;
+        // An expired extension -> branch -> (leaf, blinded) subtree, and a recent leaf.
+        let old_leaf = arena.insert(leaf(cached(1, 0)));
+        let old_blinded = arena.insert_blinded(RlpNode::word_rlp(&B256::repeat_byte(2)));
+        let old_branch = arena.insert(ArenaSparseNode::Branch(ArenaSparseNodeBranch {
+            state: cached(3, 0),
+            children: [BranchChild::revealed(old_leaf), old_blinded].into_iter().collect(),
+            state_mask: alloy_trie::TrieMask::new(0b11),
             branch_masks: Default::default(),
         }));
-        let mut cursor = ArenaCursor::default();
-        cursor.reset(&arena, root, Default::default());
-        assert!(matches!(cursor.next(&mut arena, |_, _| true), NextResult::NonBranch));
-        assert_eq!(cursor.head().unwrap().index, first);
-
-        ArenaParallelSparseTrie::remove_pruned_node(&mut arena, &mut cursor);
-        assert_eq!(cursor.head().unwrap().index, root);
-        let reused = arena.insert(ArenaSparseNode::Leaf {
-            state: ArenaSparseNodeState::Dirty,
-            key: Default::default(),
-            value: vec![2],
+        let old_ext = arena.insert(ArenaSparseNode::Extension {
+            key: Nibbles::from_nibbles([0x4]),
+            child: old_branch,
         });
-        assert_eq!(reused, first);
+        let recent_leaf = arena.insert(leaf(cached(5, 1)));
+        let root_state = cached(6, 1);
+        arena[subtrie.root] = ArenaSparseNode::Branch(ArenaSparseNodeBranch {
+            state: root_state.clone(),
+            children: [BranchChild::revealed(old_ext), BranchChild::revealed(recent_leaf)]
+                .into_iter()
+                .collect(),
+            state_mask: alloy_trie::TrieMask::new(0b11),
+            branch_masks: Default::default(),
+        });
+        subtrie.num_leaves = 2;
 
-        assert!(matches!(cursor.next(&mut arena, |_, _| true), NextResult::NonBranch));
-        assert_eq!(cursor.head().unwrap().index, second);
-        assert!(matches!(cursor.next(&mut arena, |_, _| true), NextResult::Branch));
-        assert_eq!(arena[root].state_ref(), Some(&state));
-        assert_eq!(arena.blinded(arena[root].branch_ref().children[0]), &rlp);
-        assert!(matches!(cursor.next(&mut arena, |_, _| true), NextResult::Done));
+        assert_eq!(subtrie.prune(epoch(1)), 3);
+        assert_eq!(subtrie.num_leaves, 1);
+
+        let root = subtrie.arena[subtrie.root].branch_ref();
+        assert_eq!(root.state, root_state, "pruning must not dirty the parent");
+        assert_eq!(
+            subtrie.arena.blinded(root.children[0]),
+            &RlpNode::word_rlp(&B256::repeat_byte(3)),
+            "the pruned child is replaced by its cached RLP",
+        );
+        assert_eq!(root.children[1].revealed_index(), Some(recent_leaf));
+        for idx in [old_ext, old_branch, old_leaf] {
+            assert!(!subtrie.arena.contains_key(idx));
+        }
+
+        // The freed slots are reused before the node vector grows.
+        let slots = subtrie.arena.nodes_slice().len();
+        let mut reused: Vec<_> =
+            (0..3).map(|_| subtrie.arena.insert(leaf(ArenaSparseNodeState::Dirty)).get()).collect();
+        reused.sort_unstable();
+        let mut freed = vec![old_ext.get(), old_branch.get(), old_leaf.get()];
+        freed.sort_unstable();
+        assert_eq!(reused, freed);
+        assert_eq!(subtrie.arena.nodes_slice().len(), slots);
     }
 
     /// Builds a trie whose branch at `0x0` has a blinded child at `0x00` with an embedded
