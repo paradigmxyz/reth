@@ -4711,6 +4711,221 @@ mod tests {
         changeset
     }
 
+    /// Builds a dirty branch (optionally below an extension) as a subtrie root, with 2 to 16
+    /// children of random kinds, hashes it with the batched encoder and checks the RLP, hash,
+    /// epoch, masks and update record against alloy's `BranchNodeRef`/`ExtensionNodeRef`
+    /// encoding and the reference mask rules: revealed children report a hash bit when they are
+    /// a branch with a hashed RLP and a tree bit when their branch has masks, blinded children
+    /// keep the bits the proof gave them.
+    fn check_branch_encoder(seed: u64) {
+        use alloy_trie::{
+            nodes::{BranchNodeRef, ExtensionNodeRef},
+            BranchNodeCompact, TrieMask,
+        };
+        use rand::rngs::StdRng;
+        use reth_trie_common::{BranchNodeMasks, Nibbles};
+
+        fn random_rlp(rng: &mut StdRng, hashed: bool) -> RlpNode {
+            if hashed {
+                RlpNode::word_rlp(&B256::from(rng.random::<[u8; 32]>()))
+            } else {
+                let len = rng.random_range(1..32);
+                let bytes: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+                RlpNode::from_raw(&bytes).unwrap()
+            }
+        }
+
+        let mut rng = StdRng::seed_from_u64(seed);
+        let record = rng.random_bool(0.5);
+        let new_epoch = epoch(5);
+
+        let count = rng.random_range(2..=16);
+        let mut nibbles: Vec<u8> = (0..16).collect();
+        nibbles.shuffle(&mut rng);
+        nibbles.truncate(count);
+        nibbles.sort_unstable();
+
+        let mut subtrie = ArenaSparseSubtrie::new(record);
+        subtrie.path = Nibbles::from_nibbles([0x7, 0xa]);
+
+        let mut state_mask = 0u16;
+        let mut prev_hash = 0u16;
+        let mut prev_tree = 0u16;
+        let mut children = Vec::new();
+        let mut stack = Vec::new();
+        let mut expected_hash = 0u16;
+        let mut expected_tree = 0u16;
+        let mut expected_hashes = Vec::new();
+        let mut expected_epoch = new_epoch;
+        let mut leaves = 0;
+        for &nibble in &nibbles {
+            let bit = 1u16 << nibble;
+            state_mask |= bit;
+            let kind = rng.random_range(0..6);
+            let (child, rlp, hash_bit, tree_bit) = match kind {
+                // Blinded child, hashed or embedded. A proof only marks hashed children.
+                0 | 1 => {
+                    let hashed = kind == 0;
+                    let rlp = random_rlp(&mut rng, hashed);
+                    let hash_bit = hashed && rng.random_bool(0.5);
+                    let tree_bit = rng.random_bool(0.5);
+                    if hash_bit {
+                        prev_hash |= bit;
+                    }
+                    if tree_bit {
+                        prev_tree |= bit;
+                    }
+                    (subtrie.arena.insert_blinded(rlp.clone()), rlp, hash_bit, tree_bit)
+                }
+                // Cached leaf, hashed or embedded: never sets a mask bit.
+                2 => {
+                    let hashed = rng.random_bool(0.5);
+                    let rlp = random_rlp(&mut rng, hashed);
+                    let at = epoch(rng.random_range(0..10));
+                    expected_epoch = expected_epoch.max(at);
+                    leaves += 1;
+                    let idx = subtrie.arena.insert(ArenaSparseNode::Leaf {
+                        state: ArenaSparseNodeState::Cached { rlp_node: rlp.clone(), epoch: at },
+                        key: Nibbles::from_nibbles([0x1; 3]),
+                        value: vec![1],
+                    });
+                    (BranchChild::revealed(idx), rlp, false, false)
+                }
+                // Cached branch (hashed or embedded), or a cached branch below an extension.
+                _ => {
+                    let rlp = random_rlp(&mut rng, kind != 4);
+                    let at = epoch(rng.random_range(0..10));
+                    expected_epoch = expected_epoch.max(at);
+                    let masks = if rng.random_bool(0.5) {
+                        BranchNodeMasks {
+                            hash_mask: TrieMask::new(rng.random::<u16>() | 1),
+                            tree_mask: TrieMask::new(rng.random()),
+                        }
+                    } else {
+                        BranchNodeMasks::default()
+                    };
+                    let grandchildren = [
+                        subtrie.arena.insert_blinded(random_rlp(&mut rng, true)),
+                        subtrie.arena.insert_blinded(random_rlp(&mut rng, true)),
+                    ];
+                    let branch =
+                        subtrie.arena.insert(ArenaSparseNode::Branch(ArenaSparseNodeBranch {
+                            state: ArenaSparseNodeState::Cached {
+                                rlp_node: rlp.clone(),
+                                epoch: at,
+                            },
+                            children: grandchildren.into_iter().collect(),
+                            state_mask: TrieMask::new(0b11),
+                            branch_masks: masks,
+                        }));
+                    if kind == 5 {
+                        let ext = subtrie.arena.insert(ArenaSparseNode::Extension {
+                            key: Nibbles::from_nibbles([0x2, 0x3]),
+                            child: branch,
+                        });
+                        (BranchChild::revealed(ext), rlp, false, !masks.is_empty())
+                    } else {
+                        (
+                            BranchChild::revealed(branch),
+                            rlp.clone(),
+                            rlp.is_hash(),
+                            !masks.is_empty(),
+                        )
+                    }
+                }
+            };
+            // Mask bits the proof gave revealed children are ignored.
+            if child.revealed_index().is_some() && rng.random_bool(0.3) {
+                prev_hash |= bit;
+            }
+            children.push(child);
+            if hash_bit {
+                expected_hash |= bit;
+                expected_hashes.push(rlp.as_hash().unwrap());
+            }
+            if tree_bit {
+                expected_tree |= bit;
+            }
+            stack.push(rlp);
+        }
+
+        let prev_masks = BranchNodeMasks {
+            hash_mask: TrieMask::new(prev_hash),
+            tree_mask: TrieMask::new(prev_tree),
+        };
+        let branch = ArenaSparseNode::Branch(ArenaSparseNodeBranch {
+            state: ArenaSparseNodeState::Dirty,
+            children: children.into_iter().collect(),
+            state_mask: TrieMask::new(state_mask),
+            branch_masks: prev_masks,
+        });
+        let ext_key = Nibbles::from_nibbles(vec![0x4; rng.random_range(0..3)]);
+        let branch_idx = if ext_key.is_empty() {
+            subtrie.arena[subtrie.root] = branch;
+            subtrie.root
+        } else {
+            let branch_idx = subtrie.arena.insert(branch);
+            subtrie.arena[subtrie.root] =
+                ArenaSparseNode::Extension { key: ext_key, child: branch_idx };
+            branch_idx
+        };
+        subtrie.num_leaves = leaves;
+        let mut logical_path = subtrie.path;
+        logical_path.extend(&ext_key);
+
+        let mut batch = [(Index::new(0), subtrie)];
+        ArenaParallelSparseTrie::update_subtries_cached_rlp_batch(&mut batch, None, new_epoch);
+        let subtrie = &batch[0].1;
+
+        let branch_rlp = BranchNodeRef::new(&stack, TrieMask::new(state_mask)).rlp(&mut Vec::new());
+        let expected_rlp = if ext_key.is_empty() {
+            branch_rlp
+        } else {
+            ExtensionNodeRef::new(&ext_key, branch_rlp.as_slice()).rlp(&mut Vec::new())
+        };
+        let branch = subtrie.arena[branch_idx].branch_ref();
+        assert_eq!(
+            branch.state,
+            ArenaSparseNodeState::Cached { rlp_node: expected_rlp, epoch: expected_epoch },
+            "seed {seed}",
+        );
+        let expected_masks = BranchNodeMasks {
+            hash_mask: TrieMask::new(expected_hash),
+            tree_mask: TrieMask::new(expected_tree),
+        };
+        assert_eq!(branch.branch_masks, expected_masks, "seed {seed}");
+
+        let Some(updates) = subtrie.buffers.updates.as_ref() else {
+            assert!(!record, "seed {seed}");
+            return;
+        };
+        if !expected_masks.is_empty() {
+            let compact = BranchNodeCompact::new(
+                TrieMask::new(state_mask),
+                expected_masks.tree_mask,
+                expected_masks.hash_mask,
+                expected_hashes,
+                None,
+            );
+            assert_eq!(updates.updated_nodes.get(&logical_path), Some(&compact), "seed {seed}");
+            assert_eq!(updates.updated_nodes.len(), 1, "seed {seed}");
+            assert!(updates.removed_nodes.is_empty(), "seed {seed}");
+        } else if !prev_masks.is_empty() {
+            assert!(updates.updated_nodes.is_empty(), "seed {seed}");
+            assert!(updates.removed_nodes.contains(&logical_path), "seed {seed}");
+        } else {
+            assert!(updates.updated_nodes.is_empty() && updates.removed_nodes.is_empty());
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+        #[test]
+        fn branch_encoder_matches_reference(seed in any::<u64>()) {
+            check_branch_encoder(seed);
+        }
+    }
+
     /// Returns `(live, total)` node slots across the upper arena and every subtrie arena.
     fn node_slots(trie: &ArenaParallelSparseTrie) -> (usize, usize) {
         let mut live = trie.upper_arena.len();
