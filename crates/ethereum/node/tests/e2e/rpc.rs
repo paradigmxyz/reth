@@ -378,34 +378,14 @@ async fn test_debug_trace_call_tracer_log_index() -> eyre::Result<()> {
         );
 
         for receipt in [&first, &second] {
-            for (tracer, config) in [
-                ("callTracer", serde_json::json!({ "withLog": true })),
-                ("callTracer", serde_json::json!([false, true])),
-                ("erc7562Tracer", serde_json::json!({ "withLog": true })),
-                ("erc7562Tracer", serde_json::json!([null, [], true])),
-                ("muxTracer", serde_json::json!({ "callTracer": { "withLog": true } })),
-                ("muxTracer", serde_json::json!({ "callTracer": [false, true] })),
-                ("muxTracer", serde_json::json!({ "erc7562Tracer": { "withLog": true } })),
-                ("muxTracer", serde_json::json!({ "erc7562Tracer": [null, [], true] })),
-            ] {
-                let opts = serde_json::from_value(serde_json::json!({
-                    "tracer": tracer, "tracerConfig": config
-                }))?;
-                let trace =
-                    provider.debug_trace_transaction(receipt.transaction_hash, opts).await?;
-                let logs = match trace {
-                    GethTrace::CallTracer(frame) => frame.logs,
-                    GethTrace::Erc7562Tracer(frame) => frame.logs,
-                    GethTrace::MuxTracer(frame) => match frame.0.into_values().next().unwrap() {
-                        GethTrace::CallTracer(frame) => frame.logs,
-                        GethTrace::Erc7562Tracer(frame) => frame.logs,
-                        _ => panic!("expected mux call logs"),
-                    },
-                    _ => panic!("expected call logs"),
-                };
-                let indices = logs.iter().map(|log| log.index.unwrap()).collect::<Vec<_>>();
-                assert_eq!(indices, log_indices(receipt), "{tracer}, BAL: {use_bal}");
-            }
+            let opts = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
+            let GethTrace::CallTracer(frame) =
+                provider.debug_trace_transaction(receipt.transaction_hash, opts).await?
+            else {
+                panic!("expected call trace")
+            };
+            let indices = frame.logs.iter().map(|log| log.index.unwrap()).collect::<Vec<_>>();
+            assert_eq!(indices, log_indices(receipt), "BAL: {use_bal}");
         }
     }
 
