@@ -602,14 +602,15 @@ where
     /// Returns the outcome and optionally metadata to be processed after the pool lock is
     /// released.
     ///
-    /// Note: this is only used internally by [`Self::add_transactions()`], all new transaction(s)
-    /// come in through that function, either as a batch or `std::iter::once`.
+    /// Note: this is only used internally by [`Self::insert_transactions()`], all new
+    /// transaction(s) come in through that function, either as a batch or `std::iter::once`.
     fn add_transaction(
         &self,
         pool: &mut RwLockWriteGuard<'_, TxPool<T>>,
         origin: TransactionOrigin,
         tx: TransactionValidationOutcome<T::Transaction>,
         timestamp: Instant,
+        skip_account_slot_limit: bool,
     ) -> (PoolResult<AddedTransactionOutcome>, Option<AddedTransactionMeta<T::Transaction>>) {
         match tx {
             TransactionValidationOutcome::Valid {
@@ -644,7 +645,13 @@ where
                     authority_ids: authorities.map(|auths| self.get_sender_ids(auths)),
                 };
 
-                let added = match pool.add_transaction(tx, balance, state_nonce, bytecode_hash) {
+                let added = match pool.add_transaction_inner(
+                    tx,
+                    balance,
+                    state_nonce,
+                    bytecode_hash,
+                    skip_account_slot_limit,
+                ) {
                     Ok(added) => added,
                     Err(err) => return (Err(err), None),
                 };
@@ -703,6 +710,20 @@ where
             Item = (TransactionOrigin, TransactionValidationOutcome<T::Transaction>),
         >,
     ) -> Vec<PoolResult<AddedTransactionOutcome>> {
+        self.insert_transactions(transactions, false)
+    }
+
+    /// Inserts the validated transactions under one pool lock and enforces the pool size limits.
+    ///
+    /// `skip_account_slot_limit` exempts them from the per-sender slot limit, which is only meant
+    /// for transactions re-added after a reorg.
+    pub(crate) fn insert_transactions(
+        &self,
+        transactions: impl IntoIterator<
+            Item = (TransactionOrigin, TransactionValidationOutcome<T::Transaction>),
+        >,
+        skip_account_slot_limit: bool,
+    ) -> Vec<PoolResult<AddedTransactionOutcome>> {
         let transactions = transactions.into_iter();
         let mut added_metas = Vec::with_capacity(transactions.size_hint().0);
 
@@ -713,7 +734,13 @@ where
 
             let results = transactions
                 .map(|(origin, tx)| {
-                    let (result, meta) = self.add_transaction(&mut pool, origin, tx, timestamp);
+                    let (result, meta) = self.add_transaction(
+                        &mut pool,
+                        origin,
+                        tx,
+                        timestamp,
+                        skip_account_slot_limit,
+                    );
 
                     // Only collect metadata for successful insertions
                     if result.is_ok() &&
@@ -1763,6 +1790,7 @@ mod tests {
     use super::{AddedPendingTransaction, AddedTransaction};
     use crate::{
         blobstore::{BlobStore, BlobTransactionCellSidecar, InMemoryBlobStore, PooledBlobSidecar},
+        error::PoolErrorKind,
         identifier::SenderId,
         test_utils::{
             testing_pool, MockTransaction, MockTransactionFactory, TestPool, TestPoolBuilder,
@@ -2234,5 +2262,30 @@ mod tests {
             ),
             full[..1]
         );
+    }
+
+    #[tokio::test]
+    async fn reorged_transactions_skip_account_slot_limit() {
+        let sender = Address::with_last_byte(1);
+        let tx = |nonce| MockTransaction::eip1559().with_sender(sender).with_nonce(nonce);
+        // The validator reports on-chain nonce 0, as after a reorg that reverted nonces 0 and 1
+        // while the sender still has nonces 2..=16 pooled, one below the slot limit.
+        let pooled = (2..=16).map(tx).collect::<Vec<_>>();
+        let reorged = vec![tx(0), tx(1)];
+
+        // Re-added as plain external transactions, nonce 1 exceeds the slot limit.
+        let pool = testing_pool();
+        assert!(pool.add_external_transactions(pooled.clone()).await.iter().all(Result::is_ok));
+        let results = pool.add_external_transactions(reorged.clone()).await;
+        assert!(results[0].is_ok());
+        let err = &results[1].as_ref().unwrap_err().kind;
+        assert!(matches!(err, PoolErrorKind::SpammerExceededCapacity(s) if *s == sender));
+
+        let pool = testing_pool();
+        assert!(pool.add_external_transactions(pooled).await.iter().all(Result::is_ok));
+        assert!(pool.add_reorged_transactions(reorged).await.iter().all(Result::is_ok));
+        let txs = pool.all_transactions_by_sender(sender);
+        assert_eq!(transaction_nonces(&txs.pending), (0..=16).collect::<Vec<_>>());
+        assert!(txs.queued.is_empty());
     }
 }

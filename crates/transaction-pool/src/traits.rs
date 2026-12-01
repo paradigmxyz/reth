@@ -151,6 +151,22 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
         self.add_transactions(TransactionOrigin::External, transactions)
     }
 
+    /// Re-adds transactions that were mined in blocks that are no longer canonical after a reorg.
+    ///
+    /// They are added as [`TransactionOrigin::External`]. [`Pool`](crate::Pool) exempts them from
+    /// the per-sender slot limit, so a sender with later transactions still pooled isn't left with
+    /// a nonce gap; the default implementation doesn't and is the same as
+    /// [`TransactionPool::add_external_transactions`]. Pools that wrap another pool should forward
+    /// this method. Only call this with transactions from blocks removed by a reorg.
+    ///
+    /// Consumer: Pool maintenance
+    fn add_reorged_transactions(
+        &self,
+        transactions: Vec<Self::Transaction>,
+    ) -> impl Future<Output = Vec<PoolResult<AddedTransactionOutcome>>> + Send {
+        self.add_external_transactions(transactions)
+    }
+
     /// Adds an _unvalidated_ transaction into the pool and subscribe to state changes.
     ///
     /// This is the same as [`TransactionPool::add_transaction`] but returns an event stream for the

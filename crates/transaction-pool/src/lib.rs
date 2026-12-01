@@ -515,6 +515,24 @@ where
         self.pool.add_transactions(origin, validated)
     }
 
+    async fn add_reorged_transactions(
+        &self,
+        transactions: Vec<Self::Transaction>,
+    ) -> Vec<PoolResult<AddedTransactionOutcome>> {
+        if transactions.is_empty() {
+            return Vec::new()
+        }
+        let validated = self
+            .pool
+            .validator()
+            .validate_transactions_with_origin(TransactionOrigin::External, transactions)
+            .await;
+        self.pool.insert_transactions(
+            validated.into_iter().map(|tx| (TransactionOrigin::External, tx)),
+            true,
+        )
+    }
+
     async fn add_transactions_with_origins(
         &self,
         transactions: Vec<(TransactionOrigin, Self::Transaction)>,

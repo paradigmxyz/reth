@@ -449,8 +449,19 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 // Note: we no longer know if the tx was local or external
                 // Because the transactions are not finalized, the corresponding blobs are still in
                 // blob store (if we previously received them from the network)
+                //
+                // They skip the per-sender slot limit, otherwise a sender with later transactions
+                // still pooled would be left with a nonce gap.
                 metrics.inc_reinserted_transactions(pruned_old_transactions.len());
-                let _ = pool.add_external_transactions(pruned_old_transactions).await;
+                let failed = pool
+                    .add_reorged_transactions(pruned_old_transactions)
+                    .await
+                    .into_iter()
+                    .filter(Result::is_err)
+                    .count();
+                if failed > 0 {
+                    debug!(target: "txpool", failed, "failed to re-inject reorged transactions");
+                }
 
                 // keep track of new mined blob transactions
                 blob_store_tracker.add_new_chain_blocks(&new_blocks);
