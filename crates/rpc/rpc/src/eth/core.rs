@@ -1817,24 +1817,43 @@ mod tests {
             body: BlockBody { transactions, ..Default::default() },
         };
         let block_hash = block.header.hash_slow();
-        provider.add_block(block_hash, block);
+        provider.add_block(block_hash, block.clone());
+        // The cache reads from its own provider, so the replay's parent state is the request's
+        // only clone of `provider`.
+        let cache_provider = MockEthProvider::default();
+        cache_provider.add_block(block_hash, block);
+        let cache_config = EthStateCacheConfig { cache_computed_bals: true, ..Default::default() };
         let api = EthApiBuilder::new(
             provider.clone(),
             testing_pool(),
             NoopNetwork::default(),
             EthEvmConfig::new(provider.chain_spec()),
         )
-        .eth_state_cache_config(EthStateCacheConfig {
-            cache_computed_bals: true,
-            ..Default::default()
-        })
+        .eth_cache(EthStateCache::spawn_with(cache_provider, cache_config, Runtime::test()))
+        .eth_state_cache_config(cache_config)
         .build();
         let permits = api.blocking_io_task_guard().available_permits();
 
         // Holding the accounts stalls the replay on the first transaction's sender.
         let accounts = provider.accounts.lock();
         let mut request = Box::pin(api.get_block_access_list(block_hash.into()));
-        assert!(tokio::time::timeout(Duration::from_millis(100), &mut request).await.is_err());
+        // The replay clones the provider for its parent state once its task has started, so
+        // dropping the request after that cancels a running replay. Other clones held by the
+        // API's background tasks are only dropped, so the lowest count seen is the baseline.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut providers = Arc::strong_count(&provider.accounts);
+            loop {
+                assert!(futures::poll!(&mut request).is_pending());
+                let count = Arc::strong_count(&provider.accounts);
+                if count > providers && api.blocking_io_task_guard().available_permits() < permits {
+                    break
+                }
+                providers = providers.min(count);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         drop(request);
         drop(accounts);
         // Completes once the replay has exited and released its permit.
