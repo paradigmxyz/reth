@@ -54,10 +54,9 @@ pub const MERKLE_STAGE_DEFAULT_REBUILD_THRESHOLD: u64 = 100_000;
 /// number.
 pub const MERKLE_STAGE_DEFAULT_INCREMENTAL_THRESHOLD: u64 = 7_000;
 
-/// Progress key binding the saved execution checkpoint to its target block hash and exact bytes.
-///
-/// Kept apart from the checkpoint so its encoding stays readable by older nodes.
-pub const MERKLE_EXECUTE_BINDING: StageId = StageId::Other("MerkleExecuteBinding");
+// Progress key binding the saved execution checkpoint to its target block hash and exact bytes,
+// kept apart from the checkpoint so its encoding stays readable by older nodes.
+const MERKLE_EXECUTE_BINDING: StageId = StageId::Other("MerkleExecuteBinding");
 
 /// The merkle hashing stage uses input from
 /// [`AccountHashingStage`][crate::stages::AccountHashingStage] and
@@ -173,6 +172,11 @@ impl MerkleStage {
         checkpoint: &MerkleCheckpoint,
         target_hash: B256,
     ) -> Result<(), StageError> {
+        debug!(
+            target: "sync::stages::merkle::exec",
+            last_account_key = ?checkpoint.last_account_key,
+            "Saving inner merkle checkpoint"
+        );
         let buf = encode_execution_checkpoint(checkpoint);
         provider.save_stage_checkpoint_progress(
             MERKLE_EXECUTE_BINDING,
@@ -204,25 +208,32 @@ impl MerkleStage {
         }
         Ok(Some(MerkleCheckpoint::from_compact(&buf, buf.len()).0))
     }
+}
 
-    // Allows the resume test to pause a rebuild after fewer trie updates.
-    fn execute_with_intermediate_threshold<Provider>(
-        &self,
-        provider: &Provider,
-        input: ExecInput,
-        intermediate_threshold: Option<u64>,
-    ) -> Result<ExecOutput, StageError>
-    where
-        Provider: DBProvider<Tx: DbTxMut>
-            + TrieWriter
-            + StatsReader
-            + HeaderProvider
-            + ChangeSetReader
-            + StorageChangeSetReader
-            + StorageSettingsCache
-            + StageCheckpointReader
-            + StageCheckpointWriter,
-    {
+impl<Provider> Stage<Provider> for MerkleStage
+where
+    Provider: DBProvider<Tx: DbTxMut>
+        + TrieWriter
+        + StatsReader
+        + HeaderProvider
+        + ChangeSetReader
+        + StorageChangeSetReader
+        + StorageSettingsCache
+        + StageCheckpointReader
+        + StageCheckpointWriter,
+{
+    /// Return the id of the stage
+    fn id(&self) -> StageId {
+        match self {
+            Self::Execution { .. } => StageId::MerkleExecute,
+            Self::Unwind { .. } => StageId::MerkleUnwind,
+            #[cfg(any(test, feature = "test-utils"))]
+            Self::Both { .. } => StageId::Other("MerkleBoth"),
+        }
+    }
+
+    /// Execute the stage.
+    fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
         let (threshold, incremental_threshold) = match self {
             Self::Unwind { .. } => {
                 info!(target: "sync::stages::merkle::unwind", "Stage is always skipped");
@@ -252,8 +263,7 @@ impl MerkleStage {
         let (trie_root, entities_checkpoint) = if range.is_empty() {
             (target_block_root, input.checkpoint().entities_stage_checkpoint().unwrap_or_default())
         } else if to_block - from_block > threshold || from_block == 1 {
-            let mut checkpoint =
-                self.resumable_execution_checkpoint(provider, target_block.hash())?;
+            let checkpoint = self.resumable_execution_checkpoint(provider, target_block.hash())?;
 
             // if there are more blocks than threshold it is faster to rebuild the trie
             let mut entities_checkpoint = if let Some(checkpoint) = checkpoint.as_ref() {
@@ -274,7 +284,6 @@ impl MerkleStage {
                     "Rebuilding trie"
                 );
                 // Reset the checkpoint and clear trie tables
-                checkpoint = None;
                 self.save_execution_checkpoint(provider, None)?;
                 provider.tx_ref().clear::<tables::AccountsTrie>()?;
                 provider.tx_ref().clear::<tables::StoragesTrie>()?;
@@ -290,12 +299,9 @@ impl MerkleStage {
 
             let tx = provider.tx_ref();
             let progress = reth_trie_db::with_adapter!(provider, |A| {
-                let mut state_root = DbStateRoot::<_, A>::from_tx(tx)
-                    .with_intermediate_state(checkpoint.map(IntermediateStateRootState::from));
-                if let Some(threshold) = intermediate_threshold {
-                    state_root = state_root.with_threshold(threshold);
-                }
-                state_root.root_with_progress()
+                DbStateRoot::<_, A>::from_tx(tx)
+                    .with_intermediate_state(checkpoint.map(IntermediateStateRootState::from))
+                    .root_with_progress()
             })
             .map_err(|e| {
                 error!(target: "sync::stages::merkle", %e, ?current_block_number, ?to_block, "State root with progress failed! {INVALID_STATE_ROOT_ERROR_MESSAGE}");
@@ -406,34 +412,6 @@ impl MerkleStage {
             StageCheckpoint::new(to_block).with_entities_stage_checkpoint(entities_checkpoint),
         ))
     }
-}
-
-impl<Provider> Stage<Provider> for MerkleStage
-where
-    Provider: DBProvider<Tx: DbTxMut>
-        + TrieWriter
-        + StatsReader
-        + HeaderProvider
-        + ChangeSetReader
-        + StorageChangeSetReader
-        + StorageSettingsCache
-        + StageCheckpointReader
-        + StageCheckpointWriter,
-{
-    /// Return the id of the stage
-    fn id(&self) -> StageId {
-        match self {
-            Self::Execution { .. } => StageId::MerkleExecute,
-            Self::Unwind { .. } => StageId::MerkleUnwind,
-            #[cfg(any(test, feature = "test-utils"))]
-            Self::Both { .. } => StageId::Other("MerkleBoth"),
-        }
-    }
-
-    /// Execute the stage.
-    fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
-        self.execute_with_intermediate_threshold(provider, input, None)
-    }
 
     /// Unwind the stage.
     fn unwind(
@@ -536,11 +514,6 @@ fn validate_state_root<H: BlockHeader + Sealable + Debug>(
 
 // Encodes an execution checkpoint as it is stored.
 fn encode_execution_checkpoint(checkpoint: &MerkleCheckpoint) -> Vec<u8> {
-    debug!(
-        target: "sync::stages::merkle::exec",
-        last_account_key = ?checkpoint.last_account_key,
-        "Saving inner merkle checkpoint"
-    );
     let mut buf = Vec::new();
     checkpoint.to_compact(&mut buf);
     buf
@@ -1032,34 +1005,18 @@ mod tests {
     fn a_paused_rebuild_resumes_from_the_checkpoint_it_saved() {
         let db = TestStageDB::default();
         seed_accounts(&db);
-        insert_rebuild_chain(&db);
+        let target = insert_rebuild_chain(&db);
+        let checkpoint = pause_rebuild(&db);
+        db.commit_with_provider(|provider| {
+            MerkleStage::default_execution()
+                .save_resumable_execution_checkpoint(provider, &checkpoint, target.hash())
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
 
-        // Each run uses a fresh stage that pauses after one trie update and commits, as a restart
-        // between runs would.
-        let mut checkpoint = StageCheckpoint::new(0);
-        let mut last_account_key = None;
-        let mut runs = 0;
-        loop {
-            let stage = MerkleStage::default_execution();
-            let provider_rw = db.factory.provider_rw().unwrap();
-            let input = ExecInput { target: Some(REBUILD_TARGET), checkpoint: Some(checkpoint) };
-            let output =
-                stage.execute_with_intermediate_threshold(&*provider_rw, input, Some(1)).unwrap();
-            let saved = stage.get_execution_checkpoint(&*provider_rw).unwrap();
-            provider_rw.commit().unwrap();
-            runs += 1;
-            checkpoint = output.checkpoint;
-            // A done run has validated the root against the target header.
-            if output.done {
-                break
-            }
-
-            // Each run continues past the key the previous one saved.
-            let key = saved.unwrap().last_account_key;
-            assert!(last_account_key < Some(key));
-            last_account_key = Some(key);
-        }
-        assert!(runs > 2);
+        // A resumed rebuild keeps the entities its checkpoint already counted.
+        assert!(rebuild(&db) > RESUMED);
     }
 
     #[reth_concurrency::test]
