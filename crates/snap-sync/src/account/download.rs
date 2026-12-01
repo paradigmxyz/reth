@@ -297,7 +297,7 @@ mod tests {
         assert_eq!(stored_accounts(&factory), [key(1), key(2), FAR]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn an_unavailable_response_names_the_peer_and_leaves_the_cursor_in_place() {
         let accounts = accounts();
         let factory = started(&accounts);
@@ -324,7 +324,7 @@ mod tests {
         assert_eq!(*client.origins(), [B256::ZERO, B256::ZERO]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn the_download_continues_from_the_coverage_the_store_records() {
         let accounts = accounts();
         let factory = started(&accounts);
@@ -346,7 +346,7 @@ mod tests {
         assert_eq!(stored_accounts(&factory), [key(1), key(2), FAR]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_range_fetched_under_a_replaced_attempt_is_refused_at_commit() {
         let accounts = accounts();
         let factory = started(&accounts);
@@ -385,7 +385,7 @@ mod tests {
         assert!(client.origins().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn repairs_are_fetched_one_account_at_a_time() {
         let accounts = accounts();
         let factory = started(&accounts);
