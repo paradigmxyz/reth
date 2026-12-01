@@ -11,7 +11,10 @@ use std::{
     pin::Pin,
     task::{ready, Context, Poll, Waker},
 };
-use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
+use tokio::{
+    sync::{AcquireError, OwnedSemaphorePermit, Semaphore},
+    task::coop::unconstrained,
+};
 
 /// A Future that resolves when the shutdown event has been fired.
 #[derive(Debug)]
@@ -103,10 +106,12 @@ impl Future for Shutdown {
             return Poll::Pending
         }
 
-        // Queues this handle's waker, or replaces the one it queued.
+        // Queues this handle's waker, or replaces the one it queued. The acquire ignores the coop
+        // budget: with the budget spent, Tokio returns `Pending` without queueing the waker, and
+        // the shortcut above would then never poll it again.
         let mut acquire = match this.waiting.take() {
             Some((acquire, _)) => acquire,
-            None => Box::pin(Arc::clone(&this.semaphore).acquire_owned()),
+            None => Box::pin(unconstrained(Arc::clone(&this.semaphore).acquire_owned())),
         };
         if acquire.as_mut().poll(cx).is_ready() {
             // The semaphore never holds a permit, so the acquire only completes once closed.
@@ -223,6 +228,30 @@ mod tests {
 
         assert_eq!((first.0.load(Ordering::SeqCst), second.0.load(Ordering::SeqCst)), (0, 1));
         assert!(shutdown.poll_unpin(&mut Context::from_waker(&second_waker)).is_ready());
+    }
+
+    /// A handle first polled after its task spent its coop budget still queues its waker, so the
+    /// signal wakes the task even when nothing else does.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_shutdown_polled_without_budget_wakes_on_signal() {
+        let (signal, mut shutdown) = signal();
+        let mut first_poll = true;
+        let task = tokio::spawn(std::future::poll_fn(move |cx| {
+            if std::mem::take(&mut first_poll) {
+                while std::pin::pin!(tokio::task::coop::consume_budget()).poll(cx).is_ready() {}
+            }
+            shutdown.poll_unpin(cx)
+        }));
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!task.is_finished());
+
+        signal.fire();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the signal did not wake the task")
+            .unwrap();
     }
 
     /// A dropped handle takes its waker out of the semaphore's queue.
