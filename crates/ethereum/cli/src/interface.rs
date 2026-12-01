@@ -256,7 +256,7 @@ impl<
         if matches!(self.command, Commands::DumpGenesis(_)) &&
             self.logs.log_stdout_filter.is_empty()
         {
-            self.logs.log_stdout_filter = "off".into();
+            layers.disable_stdout();
         }
         let guards = self.logs.init_tracing_with_layers(layers, enable_reload)?;
         info!(target: "reth::cli", "Initialized tracing, debug log directory: {}", self.logs.log_file_directory);

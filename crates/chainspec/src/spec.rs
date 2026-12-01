@@ -889,17 +889,27 @@ impl From<Genesis> for ChainSpec {
                 let known = Self::from_chain_id(genesis.config.chain_id).filter(|spec| {
                     spec.ethereum_fork_activation(EthereumHardfork::Paris).ttd() == Some(ttd)
                 });
-                // Only restore the preset's historical merge data for its exported config.
-                // A private chain can share its genesis header and have a different fork history.
+                // Match the preset through Paris. Later forks can be rescheduled independently.
                 let transition = known
                     .as_ref()
                     .filter(|spec| spec.genesis_hash() == genesis_header.hash())
                     .filter(|spec| {
-                        // Genesis JSON omits derived blob fields such as the per-transaction limit.
-                        matches!(
-                            (serde_json::to_vec(&chain_config(spec.as_ref())), serde_json::to_vec(&genesis.config)),
-                            (Ok(preset), Ok(input)) if preset == input
-                        )
+                        let preset = chain_config(spec.as_ref());
+                        let input = &genesis.config;
+                        spec.hardforks
+                            .forks_iter()
+                            .filter(|(_, fork)| fork.is_block())
+                            .eq(hardforks.forks_iter().filter(|(_, fork)| fork.is_block())) &&
+                            input.merge_netsplit_block == preset.merge_netsplit_block &&
+                            input.eip158_block == preset.eip158_block &&
+                            input.dao_fork_support == preset.dao_fork_support &&
+                            input.terminal_total_difficulty_passed ==
+                                preset.terminal_total_difficulty_passed &&
+                            input.ethash == preset.ethash &&
+                            input.clique == preset.clique &&
+                            input.parlia == preset.parlia &&
+                            input.deposit_contract_address == preset.deposit_contract_address &&
+                            input.extra_fields == preset.extra_fields
                     })
                     .and_then(|spec| spec.paris_block_and_final_difficulty)
                     .or_else(|| fork_block.map(|block| (block, ttd)));
@@ -3080,5 +3090,20 @@ Post-merge hard forks (timestamp based):
                 preset.chain,
             );
         }
+    }
+
+    #[test]
+    fn later_fork_change_keeps_paris_history() {
+        let mut genesis = SEPOLIA.genesis().clone();
+        genesis.config = chain_config(&*SEPOLIA);
+        let bpo2 = genesis.config.bpo2_time.unwrap() + 1;
+        genesis.config.bpo2_time = Some(bpo2);
+        let spec = ChainSpec::from(genesis);
+
+        assert_eq!(spec.paris_block_and_final_difficulty, SEPOLIA.paris_block_and_final_difficulty);
+        assert_eq!(
+            spec.ethereum_fork_activation(EthereumHardfork::Bpo2),
+            ForkCondition::Timestamp(bpo2)
+        );
     }
 }

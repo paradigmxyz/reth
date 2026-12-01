@@ -301,7 +301,7 @@ fn dump_genesis_mainnet_valid_json() {
 #[test]
 fn dump_genesis_sepolia_round_trip() {
     let output = Command::new(RETH)
-        .env_remove("RUST_LOG")
+        .env("RUST_LOG", "reth::cli=info")
         .args(["dump-genesis", "--chain", "sepolia"])
         .output()
         .unwrap();
