@@ -242,11 +242,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             self.on_response(hash, peer, id, response);
         }
 
-        let now = Instant::now();
-        if now.duration_since(self.last_expiry) >= EXPIRY_INTERVAL {
-            self.last_expiry = now;
-            self.expire(now);
-        }
+        self.expire_if_due(Instant::now());
 
         let mut queued = self.queue_verifications();
         queued |= self.send_requests(peers);
@@ -272,8 +268,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             return
         }
         if !self.pending.contains_key(&hash) {
-            // Expired fetches are only swept on poll, which may not have run since they expired.
-            if self.pending.len() >= MAX_PENDING_TRANSACTIONS && self.expire(now) == 0 {
+            // Expired fetches are otherwise swept on poll, which may not have run since they
+            // expired. The sweep is rate limited, so a full fetcher doesn't scan on every hash.
+            if self.pending.len() >= MAX_PENDING_TRANSACTIONS && self.expire_if_due(now) == 0 {
                 return
             }
             if self.added_by_peer.get(&peer).copied().unwrap_or_default() >= MAX_PENDING_PER_PEER {
@@ -314,6 +311,16 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         }
         self.metrics.expired.increment(expired.len() as u64);
         expired.len()
+    }
+
+    // Removes the expired transactions at most once per `EXPIRY_INTERVAL`, so callers can run it on
+    // every announcement, and returns how many.
+    fn expire_if_due(&mut self, now: Instant) -> usize {
+        if now.duration_since(self.last_expiry) < EXPIRY_INTERVAL {
+            return 0
+        }
+        self.last_expiry = now;
+        self.expire(now)
     }
 
     // Drops the oldest body, other than `keep`'s, of the peer holding the most bytes, so peers
@@ -892,6 +899,12 @@ mod tests {
             pending.created -= PENDING_TTL;
         }
         let hash = B256::random();
+        // A sweep within the interval of the last one is skipped, so the fetcher stays full.
+        fetcher.last_expiry = Instant::now();
+        fetcher.announce(hash, PeerId::random(), BlobCellMask::ALL);
+        assert!(!fetcher.pending.contains_key(&hash));
+        assert_eq!(fetcher.pending.len(), MAX_PENDING_TRANSACTIONS);
+        fetcher.last_expiry -= EXPIRY_INTERVAL;
         fetcher.announce(hash, PeerId::random(), BlobCellMask::ALL);
         assert_eq!(fetcher.pending.keys().collect::<Vec<_>>(), [&hash]);
     }
