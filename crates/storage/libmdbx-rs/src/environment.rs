@@ -17,10 +17,15 @@ use std::{
     path::Path,
     ptr,
     sync::{mpsc::sync_channel, Arc},
-    thread::sleep,
     time::Duration,
 };
 use tracing::warn;
+
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::sleep;
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use std::thread::sleep;
 
 /// The default maximum duration of a read transaction.
 #[cfg(feature = "read-tx-timeouts")]
@@ -118,7 +123,7 @@ impl Environment {
     pub fn begin_rw_txn(&self) -> Result<Transaction<RW>> {
         let mut warned = false;
         let txn = loop {
-            let (tx, rx) = sync_channel(0);
+            let (tx, rx) = sync_channel(usize::from(cfg!(all(feature = "fuzz", dst))));
             self.txn_manager().send_message(TxnManagerMessage::Begin {
                 parent: TxnPtr(ptr::null_mut()),
                 flags: RW::OPEN_FLAGS,

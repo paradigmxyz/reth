@@ -9424,6 +9424,7 @@ dependencies = [
  "dashmap",
  "derive_more",
  "parking_lot",
+ "reth-concurrency",
  "reth-mdbx-sys",
  "smallvec",
  "tempfile",
