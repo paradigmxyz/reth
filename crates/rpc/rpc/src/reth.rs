@@ -1,7 +1,7 @@
 use std::{future::Future, sync::Arc};
 
 use alloy_consensus::BlockHeader;
-use alloy_eips::BlockId;
+use alloy_eips::{BlockId, NumHash};
 use alloy_primitives::{map::AddressMap, U256, U64};
 use futures::{Stream, StreamExt};
 use jsonrpsee::{core::RpcResult, PendingSubscriptionSink, SubscriptionMessage, SubscriptionSink};
@@ -16,8 +16,8 @@ use reth_primitives_traits::{NodePrimitives, SealedHeader};
 use reth_rpc_api::{RethApiServer, RethJitAction};
 use reth_rpc_eth_types::{EthApiError, EthResult};
 use reth_storage_api::{
-    BlockReader, BlockReaderIdExt, ChangeSetReader, StateProvider, StateProviderFactory,
-    TransactionVariant,
+    BlockHashReader, BlockReader, BlockReaderIdExt, ChangeSetReader, StateProvider,
+    StateProviderFactory, TransactionVariant,
 };
 use reth_tasks::{pool::BlockingTaskGuard, CancelOnDrop, Runtime};
 use serde::Serialize;
@@ -295,11 +295,10 @@ where
         let sink = pending.accept().await?;
         let canon_stream = self.provider().canonical_state_stream();
         let finalized_stream = self.provider().finalized_block_stream();
-        self.inner.task_spawner.spawn_task(finalized_chain_notifications(
-            sink,
-            canon_stream,
-            finalized_stream,
-        ));
+        let this = self.clone();
+        self.inner.task_spawner.spawn_task(async move {
+            finalized_chain_notifications(sink, canon_stream, finalized_stream, this.provider()).await;
+        });
 
         Ok(())
     }
@@ -340,11 +339,12 @@ async fn finalized_chain_notifications<N>(
     sink: SubscriptionSink,
     mut canon_stream: impl Stream<Item = CanonStateNotification<N>> + Unpin,
     mut finalized_stream: impl Stream<Item = SealedHeader<N::BlockHeader>> + Unpin,
+    provider: impl BlockHashReader,
 ) where
     N: NodePrimitives,
 {
     let mut buffered: Vec<CanonStateNotification<N>> = Vec::new();
-    let mut finalized_num = None;
+    let mut finalized = None;
 
     loop {
         tokio::select! {
@@ -387,19 +387,35 @@ async fn finalized_chain_notifications<N>(
             }
             maybe_finalized = finalized_stream.next() => {
                 let Some(finalized_header) = maybe_finalized else { break };
-                finalized_num = Some(finalized_header.number());
+                finalized = Some(finalized_header.num_hash());
             }
         }
 
-        let Some(finalized_num) = finalized_num else { continue };
+        let Some(NumHash { number: finalized_num, hash }) = finalized else { continue };
+        match provider.block_hash(finalized_num) {
+            Ok(Some(canonical)) if canonical == hash => {}
+            Ok(_) => continue,
+            Err(err) => {
+                tracing::debug!(target: "rpc::reth", %err, "Cannot check finalized chain");
+                continue
+            }
+        }
         let mut committed = Vec::new();
         buffered.retain(|n| {
-            if *n.committed().range().end() <= finalized_num {
-                committed.push(n.clone());
-                false
-            } else {
-                true
+            let chain = n.committed();
+            if chain.tip().number() <= finalized_num {
+                match provider.block_hash(chain.tip().number()) {
+                    Ok(Some(hash)) if hash == chain.tip().hash() => {
+                        committed.push(n.clone());
+                        return false
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!(target: "rpc::reth", %err, "Cannot check buffered chain");
+                    }
+                }
             }
+            true
         });
 
         if committed.is_empty() {
@@ -463,7 +479,8 @@ mod tests {
     use reth_ethereum_primitives::EthPrimitives;
     use reth_primitives_traits::Block as _;
     use reth_provider::{
-        providers::BlockchainProvider, test_utils::create_test_provider_factory_with_chain_spec,
+        providers::BlockchainProvider,
+        test_utils::{create_test_provider_factory_with_chain_spec, MockEthProvider},
         BlockWriter,
     };
     use reth_testing_utils::generators::{self, BlockParams};
@@ -562,85 +579,151 @@ mod tests {
 
     #[tokio::test]
     async fn finalized_subscription_flushes_after_marker_first_rewind() {
-        let mut writer = CanonicalInMemoryStateWriter::<EthPrimitives>::new(
-            ChainInfoHeaders {
-                canonical_head: SealedHeader::default(),
-                safe: None,
-                finalized: None,
-            },
-            InMemoryState::new().1,
-        );
-        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
-        let mut module =
-            jsonrpsee::RpcModule::new((writer.canonical_in_memory_state().clone(), observed_tx));
-        module
-            .register_subscription("sub", "notif", "unsub", |_, pending, context| async move {
-                let sink = pending.accept().await.unwrap();
-                let canon_ack = context.1.clone();
-                let finalized_ack = context.1.clone();
-                let canon = BroadcastStream::new(context.0.subscribe_canon_state())
-                    .map(Result::unwrap)
-                    .inspect(move |_| {
-                        canon_ack.send(0).unwrap();
-                    });
-                let finalized = ForkChoiceStream::new(context.0.subscribe_finalized_block())
-                    .inspect(move |_| {
-                        finalized_ack.send(1).unwrap();
-                    });
-                finalized_chain_notifications(sink, canon, finalized).await;
-            })
-            .unwrap();
-        let (_, mut responses) =
-            module.raw_json_request(r#"{"jsonrpc":"2.0","id":1,"method":"sub"}"#, 8).await.unwrap();
-        let mut rng = generators::rng();
-        let mut parent = Default::default();
-        let blocks = (1..=10)
-            .map(|number| {
+        for stale_commit in [false, true] {
+            let mut writer = CanonicalInMemoryStateWriter::<EthPrimitives>::new(
+                ChainInfoHeaders {
+                    canonical_head: SealedHeader::default(),
+                    safe: None,
+                    finalized: None,
+                },
+                InMemoryState::new().1,
+            );
+            let provider = MockEthProvider::default();
+            let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+            let mut module = jsonrpsee::RpcModule::new((
+                writer.canonical_in_memory_state().clone(),
+                observed_tx,
+                provider.clone(),
+            ));
+            module
+                .register_subscription("sub", "notif", "unsub", |_, pending, context| async move {
+                    let sink = pending.accept().await.unwrap();
+                    let canon_ack = context.1.clone();
+                    let finalized_ack = context.1.clone();
+                    let canon = BroadcastStream::new(context.0.subscribe_canon_state())
+                        .map(Result::unwrap)
+                        .inspect(move |_| {
+                            canon_ack.send(0).unwrap();
+                        });
+                    let finalized = ForkChoiceStream::new(context.0.subscribe_finalized_block())
+                        .inspect(move |_| {
+                            finalized_ack.send(1).unwrap();
+                        });
+                    finalized_chain_notifications(sink, canon, finalized, context.2.clone()).await;
+                })
+                .unwrap();
+            let (_, mut responses) = module
+                .raw_json_request(r#"{"jsonrpc":"2.0","id":1,"method":"sub"}"#, 8)
+                .await
+                .unwrap();
+            let mut rng = generators::rng();
+            let mut parent = Default::default();
+            let blocks = (1..=10)
+                .map(|number| {
+                    let block = generators::random_block(
+                        &mut rng,
+                        number,
+                        BlockParams {
+                            parent: Some(parent),
+                            tx_count: Some(0),
+                            ..Default::default()
+                        },
+                    )
+                    .try_recover()
+                    .unwrap();
+                    parent = block.hash();
+                    block
+                })
+                .collect::<Vec<_>>();
+            for block in &blocks {
+                provider.add_block(block.hash(), block.sealed_block().clone().into_block());
+            }
+            let retained = if stale_commit {
                 let block = generators::random_block(
                     &mut rng,
-                    number,
-                    BlockParams { parent: Some(parent), tx_count: Some(0), ..Default::default() },
+                    5,
+                    BlockParams {
+                        parent: Some(blocks[3].hash()),
+                        tx_count: Some(0),
+                        ..Default::default()
+                    },
                 )
                 .try_recover()
                 .unwrap();
-                parent = block.hash();
+                for removed in &blocks[4..] {
+                    provider.blocks.lock().remove(&removed.hash());
+                    provider.headers.lock().remove(&removed.hash());
+                }
+                provider.add_block(block.hash(), block.sealed_block().clone().into_block());
                 block
-            })
-            .collect::<Vec<_>>();
-        writer.notify_canon_state(CanonStateNotification::Commit {
-            new: Arc::new(Chain::new(
-                blocks.clone(),
-                ExecutionOutcome::new(Default::default(), vec![vec![]; 10], 1, vec![]),
-                BTreeMap::new(),
-            )),
-        });
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
-            Some(0)
-        );
-        writer.set_finalized(blocks[4].clone_sealed_header());
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
-            Some(1)
-        );
-        assert!(responses.try_recv().is_err());
-        writer.notify_canon_state(CanonStateNotification::Reorg {
-            old: Arc::new(Chain::new(
-                blocks[5..].to_vec(),
-                ExecutionOutcome::new(Default::default(), vec![vec![]; 5], 6, vec![]),
-                BTreeMap::new(),
-            )),
-            new: Default::default(),
-        });
-        let response =
-            tokio::time::timeout(Duration::from_secs(5), responses.recv()).await.unwrap().unwrap();
-        let response = serde_json::from_str::<serde_json::Value>(&response).unwrap();
-        let committed = serde_json::from_value::<Vec<CanonStateNotification>>(
-            response["params"]["result"].clone(),
-        )
-        .unwrap();
-        assert_eq!(committed.len(), 1);
-        assert_eq!(committed[0].committed().range(), 1..=5);
-        assert_eq!(committed[0].tip().hash(), blocks[4].hash());
+            } else {
+                blocks[4].clone()
+            };
+            if !stale_commit {
+                writer.notify_canon_state(CanonStateNotification::Commit {
+                    new: Arc::new(Chain::new(
+                        blocks.clone(),
+                        ExecutionOutcome::new(Default::default(), vec![vec![]; 10], 1, vec![]),
+                        BTreeMap::new(),
+                    )),
+                });
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+                    Some(0)
+                );
+            }
+            writer.set_finalized(retained.clone_sealed_header());
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+                Some(1)
+            );
+            assert!(responses.try_recv().is_err());
+            if stale_commit {
+                writer.notify_canon_state(CanonStateNotification::Commit {
+                    new: Arc::new(Chain::new(
+                        [blocks[4].clone()],
+                        Default::default(),
+                        BTreeMap::new(),
+                    )),
+                });
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+                    Some(0)
+                );
+                // Finality belongs to B5; the queued A5 commit must remain buffered until its
+                // reorg.
+                assert!(responses.try_recv().is_err());
+            }
+            let first_removed = if stale_commit { 4 } else { 5 };
+            writer.notify_canon_state(CanonStateNotification::Reorg {
+                old: Arc::new(Chain::new(
+                    blocks[first_removed..].to_vec(),
+                    ExecutionOutcome::new(
+                        Default::default(),
+                        vec![vec![]; 10 - first_removed],
+                        first_removed as u64 + 1,
+                        vec![],
+                    ),
+                    BTreeMap::new(),
+                )),
+                new: if stale_commit {
+                    Arc::new(Chain::new([retained.clone()], Default::default(), BTreeMap::new()))
+                } else {
+                    Default::default()
+                },
+            });
+            let response = tokio::time::timeout(Duration::from_secs(5), responses.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let response = serde_json::from_str::<serde_json::Value>(&response).unwrap();
+            let committed = serde_json::from_value::<Vec<CanonStateNotification>>(
+                response["params"]["result"].clone(),
+            )
+            .unwrap();
+            assert_eq!(committed.len(), 1);
+            assert_eq!(committed[0].committed().range(), if stale_commit { 5..=5 } else { 1..=5 });
+            assert_eq!(committed[0].tip().hash(), retained.hash());
+        }
     }
 }

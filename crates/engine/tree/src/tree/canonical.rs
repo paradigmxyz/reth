@@ -417,6 +417,12 @@ where
     /// This is invoked on a valid forkchoice update, or if we can make the target block canonical.
     pub(super) fn on_canonical_chain_update(&mut self, chain_update: NewCanonicalChain<N>) {
         let tip = chain_update.tip().clone_sealed_header();
+        if let NewCanonicalChain::Reorg { old, .. } = &chain_update {
+            self.update_reorg_metrics(
+                old.len(),
+                old.first().map(|block| block.recovered_block().num_hash()),
+            );
+        }
         self.on_canonical_chain_update_with_head(chain_update, tip);
     }
 
@@ -440,7 +446,6 @@ where
             trace!(target: "engine::tree", ?new_first, ?old_first, "Reorg detected, new and old first blocks");
 
             self.state.set_pending_sparse_trie_prune(false);
-            self.update_reorg_metrics(old.len(), old_first);
         }
 
         // update the tracked in-memory state with the new chain, which also tracks the blocks of a

@@ -64,6 +64,8 @@ pub struct MockEthProvider<T: NodePrimitives = EthPrimitives, ChainSpec = reth_c
     pub blocks: Arc<Mutex<B256Map<T::Block>>>,
     /// Local header store
     pub headers: Arc<Mutex<B256Map<<T::Block as Block>::Header>>>,
+    /// Number of successful header reads allowed before returning a provider error.
+    pub header_reads_before_error: Arc<Mutex<Option<usize>>>,
     /// Local receipt store indexed by block number
     pub receipts: Arc<Mutex<HashMap<BlockNumber, Vec<T::Receipt>>>>,
     /// Local account store
@@ -133,6 +135,7 @@ where
         Self {
             blocks: self.blocks.clone(),
             headers: self.headers.clone(),
+            header_reads_before_error: self.header_reads_before_error.clone(),
             receipts: self.receipts.clone(),
             accounts: self.accounts.clone(),
             chain_spec: self.chain_spec.clone(),
@@ -166,6 +169,7 @@ impl<T: NodePrimitives> MockEthProvider<T, reth_chainspec::ChainSpec> {
         Self {
             blocks: Default::default(),
             headers: Default::default(),
+            header_reads_before_error: Default::default(),
             receipts: Default::default(),
             accounts: Default::default(),
             chain_spec: Arc::new(reth_chainspec::ChainSpecBuilder::mainnet().build()),
@@ -361,6 +365,7 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
         MockEthProvider {
             blocks: self.blocks,
             headers: self.headers,
+            header_reads_before_error: self.header_reads_before_error,
             receipts: self.receipts,
             accounts: self.accounts,
             chain_spec: Arc::new(chain_spec),
@@ -621,6 +626,12 @@ impl<T: NodePrimitives, ChainSpec: EthChainSpec + 'static> HeaderProvider
     type Header = <T::Block as Block>::Header;
 
     fn header(&self, block_hash: BlockHash) -> ProviderResult<Option<Self::Header>> {
+        if let Some(remaining) = &mut *self.header_reads_before_error.lock() {
+            if *remaining == 0 {
+                return Err(ProviderError::UnsupportedProvider)
+            }
+            *remaining -= 1;
+        }
         let lock = self.headers.lock();
         Ok(lock.get(&block_hash).cloned())
     }

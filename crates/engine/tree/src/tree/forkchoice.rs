@@ -250,9 +250,36 @@ where
                 let Some(rewind) = self.retained_canonical_rewind(&canonical_header) else {
                     return Ok(Some(TreeOutcome::new(OnForkChoiceUpdated::too_deep_reorg())))
                 };
-                // Validate and apply consistent markers before publishing the lower head.
-                if let Err(outcome) = self.ensure_consistent_forkchoice_state(state) {
-                    return Ok(Some(TreeOutcome::new(outcome)))
+                // Resolve both markers before the first mutation. Provider failures must not
+                // leave a retained marker above the head or apply only one marker.
+                let finalized = if state.finalized_block_hash.is_zero() {
+                    None
+                } else {
+                    let Some(header) = self.find_canonical_header(state.finalized_block_hash)?
+                    else {
+                        return Ok(Some(TreeOutcome::new(OnForkChoiceUpdated::invalid_state())))
+                    };
+                    Some(header)
+                };
+                let safe = if state.safe_block_hash.is_zero() {
+                    None
+                } else {
+                    let Some(header) = self.find_canonical_header(state.safe_block_hash)? else {
+                        return Ok(Some(TreeOutcome::new(OnForkChoiceUpdated::invalid_state())))
+                    };
+                    Some(header)
+                };
+                if let NewCanonicalChain::Reorg { old, .. } = &rewind {
+                    self.update_reorg_metrics(
+                        old.len(),
+                        old.first().map(|block| block.recovered_block().num_hash()),
+                    );
+                }
+                if let Some(finalized) = finalized {
+                    self.set_finalized_block(finalized);
+                }
+                if let Some(safe) = safe {
+                    self.set_safe_block(safe);
                 }
                 self.on_canonical_chain_update_with_head(rewind, canonical_header.clone());
             }
@@ -429,16 +456,7 @@ where
                 return Err(OnForkChoiceUpdated::invalid_state())
             }
             Ok(Some(finalized)) => {
-                if Some(finalized.num_hash()) !=
-                    self.canonical_in_memory_state().get_finalized_num_hash()
-                {
-                    // we're also persisting the finalized block on disk so we can reload it on
-                    // restart this is required by optimism which queries the finalized block: <https://github.com/ethereum-optimism/optimism/blob/c383eb880f307caa3ca41010ec10f30f08396b2e/op-node/rollup/sync/start.go#L65-L65>
-                    let _ = self.persistence.save_finalized_block_number(finalized.number());
-                    self.canonical_in_memory_state_writer.set_finalized(finalized.clone());
-                    // Update finalized block height metric
-                    self.metrics.tree.finalized_block_height.set(finalized.number() as f64);
-                }
+                self.set_finalized_block(finalized);
             }
             Err(err) => {
                 error!(target: "engine::tree", %err, "Failed to fetch finalized block header");
@@ -461,14 +479,7 @@ where
                 return Err(OnForkChoiceUpdated::invalid_state())
             }
             Ok(Some(safe)) => {
-                if Some(safe.num_hash()) != self.canonical_in_memory_state().get_safe_num_hash() {
-                    // we're also persisting the safe block on disk so we can reload it on
-                    // restart this is required by optimism which queries the safe block: <https://github.com/ethereum-optimism/optimism/blob/c383eb880f307caa3ca41010ec10f30f08396b2e/op-node/rollup/sync/start.go#L65-L65>
-                    let _ = self.persistence.save_safe_block_number(safe.number());
-                    self.canonical_in_memory_state_writer.set_safe(safe.clone());
-                    // Update safe block height metric
-                    self.metrics.tree.safe_block_height.set(safe.number() as f64);
-                }
+                self.set_safe_block(safe);
             }
             Err(err) => {
                 error!(target: "engine::tree", %err, "Failed to fetch safe block header");
@@ -576,5 +587,29 @@ where
             PayloadStatus::new(PayloadStatusEnum::Valid, Some(state.head_block_hash)),
             pending_payload_id,
         )
+    }
+
+    /// Applies an already-resolved finalized marker without further provider reads.
+    fn set_finalized_block(&mut self, finalized: SealedHeader<N::BlockHeader>) {
+        if Some(finalized.num_hash()) != self.canonical_in_memory_state().get_finalized_num_hash() {
+            // we're also persisting the finalized block on disk so we can reload it on
+            // restart this is required by optimism which queries the finalized block: <https://github.com/ethereum-optimism/optimism/blob/c383eb880f307caa3ca41010ec10f30f08396b2e/op-node/rollup/sync/start.go#L65-L65>
+            let _ = self.persistence.save_finalized_block_number(finalized.number());
+            self.canonical_in_memory_state_writer.set_finalized(finalized.clone());
+            // Update finalized block height metric
+            self.metrics.tree.finalized_block_height.set(finalized.number() as f64);
+        }
+    }
+
+    /// Applies an already-resolved safe marker without further provider reads.
+    fn set_safe_block(&mut self, safe: SealedHeader<N::BlockHeader>) {
+        if Some(safe.num_hash()) != self.canonical_in_memory_state().get_safe_num_hash() {
+            // we're also persisting the safe block on disk so we can reload it on
+            // restart this is required by optimism which queries the safe block: <https://github.com/ethereum-optimism/optimism/blob/c383eb880f307caa3ca41010ec10f30f08396b2e/op-node/rollup/sync/start.go#L65-L65>
+            let _ = self.persistence.save_safe_block_number(safe.number());
+            self.canonical_in_memory_state_writer.set_safe(safe.clone());
+            // Update safe block height metric
+            self.metrics.tree.safe_block_height.set(safe.number() as f64);
+        }
     }
 }

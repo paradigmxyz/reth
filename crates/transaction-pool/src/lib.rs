@@ -889,6 +889,10 @@ where
         self.pool.delete_blobs(txs)
     }
 
+    fn delete_unpooled_blobs(&self, txs: Vec<TxHash>) -> usize {
+        self.pool.delete_unpooled_blobs(txs)
+    }
+
     fn cleanup_blobs(&self) {
         self.pool.cleanup_blobs()
     }

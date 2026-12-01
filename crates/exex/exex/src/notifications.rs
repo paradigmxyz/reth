@@ -9,7 +9,8 @@ use reth_evm::{BlockExecutionError, ConfigureEvm};
 use reth_exex_types::ExExHead;
 use reth_node_api::NodePrimitives;
 use reth_provider::{
-    BlockNumReader, BlockReader, Chain, ProviderError, ProviderResult, StateProviderFactory,
+    errors::provider::ConsistentViewError, BlockNumReader, BlockReader, Chain, ProviderError,
+    ProviderResult, StateProviderFactory,
 };
 use reth_stages_api::ExecutionStageThresholds;
 use std::{
@@ -21,7 +22,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
-use tracing::{debug, error};
+use tracing::debug;
 
 /// Maximum time to wait for the reversion following an already-published provider rewind.
 const REWIND_NOTIFICATION_TIMEOUT: Duration = Duration::from_secs(30);
@@ -678,13 +679,20 @@ where
         }
 
         // 2. Check once whether we need to trigger backfill sync
-        if this.pending_check_backfill {
+        if this.pending_check_backfill &&
+            (this.exex_head.block.number >= this.initial_local_head.number ||
+                this.provider.block_hash(this.exex_head.block.number)? ==
+                    Some(this.exex_head.block.hash))
+        {
             this.check_backfill()?;
             this.pending_check_backfill = false;
         }
 
         // 3. If backfill is in progress yield new notifications
-        if this.backfill_job.is_some() || this.pending_backfill_error.is_some() {
+        if this.backfill_job.is_some() ||
+            this.pending_backfill_error.is_some() ||
+            this.pending_check_backfill
+        {
             debug!(target: "exex::notifications", "Polling backfill job");
 
             // Drain the notification channel to prevent backpressure from stalling the
@@ -705,19 +713,11 @@ where
                     }
                     Poll::Pending => break,
                 };
-                // Backfill can finish against the old canonical view if it is still available.
-                // Otherwise the manager's revert identifies the replacement target.
+                // Rebase even if the old target was readopted. Otherwise a buffered revert
+                // can be stranded behind an error from the intervening provider rewind.
                 if notification
                     .reverted_chain()
-                    .is_some_and(|old| old.block_number(this.initial_local_head.hash).is_some()) &&
-                    (this.pending_backfill_error.is_some() ||
-                        match this.provider.block_hash(this.initial_local_head.number) {
-                            Ok(hash) => hash != Some(this.initial_local_head.hash),
-                            Err(err) => {
-                                error!(target: "exex::notifications", %err, "Cannot read backfill target, applying reversion");
-                                true
-                            }
-                        })
+                    .is_some_and(|old| old.block_number(this.initial_local_head.hash).is_some())
                 {
                     this.notifications.acknowledge(&notification);
                     if let Some(reverted) = this.rebase_backfill(&notification) {
@@ -737,6 +737,17 @@ where
                 }
                 // Beyond the backfill range — buffer for delivery after backfill
                 this.pending_notifications.push_back(notification);
+            }
+
+            // A later provider reorg can already have removed the delivered head. Wait for
+            // its notification before backfilling, rather than attaching the new branch to it.
+            if this.pending_check_backfill && this.pending_backfill_error.is_none() {
+                this.pending_backfill_error = Some((
+                    BlockExecutionError::other(ProviderError::from(ConsistentViewError::Reorged {
+                        block: this.exex_head.block.hash,
+                    })),
+                    Box::pin(tokio::time::sleep(REWIND_NOTIFICATION_TIMEOUT)),
+                ));
             }
 
             if let Some((error, mut deadline)) = this.pending_backfill_error.take() {
@@ -829,7 +840,7 @@ mod tests {
             create_test_provider_factory, create_test_provider_factory_with_in_memory_state_writer,
             MockEthProvider, MockNodeTypesWithDB,
         },
-        BlockWriter, Chain, DBProvider, DatabaseProviderFactory,
+        BlockWriter, Chain, DBProvider, DatabaseProviderFactory, ExecutionOutcome,
     };
     use reth_testing_utils::generators::{self, random_block, BlockParams};
     use std::collections::BTreeMap;
@@ -1136,17 +1147,16 @@ mod tests {
         notifications.notifications.revert_receipts = Some(events_tx);
         let mut notifications = notifications.with_head(ExExHead { block: a1.num_hash() });
 
-        // The backfill of A2 comes first, and the revert is buffered meanwhile.
-        let Some(ExExNotification::ChainCommitted { new }) =
+        // Rebase before backfilling A2: only the already-delivered A1 needs reverting.
+        let Some(ExExNotification::ChainReverted { old }) =
             notifications.next().await.transpose()?
         else {
-            panic!("expected the backfill of A2")
+            panic!("expected the delivered prefix to be reverted")
         };
-        assert_eq!(new.tip().num_hash(), a2.num_hash());
-        assert!(events_rx.try_recv().is_err());
-        // The revert is acknowledged once it is yielded from the buffer.
-        assert_eq!(notifications.next().await.transpose()?, Some(revert));
+        assert_eq!(old.range(), 1..=1);
+        assert_eq!(old.tip().hash(), a1.hash());
         assert_eq!(events_rx.try_recv()?, ExExEvent::RevertReceived(RevertReceipt(())));
+        assert!(events_rx.try_recv().is_err());
 
         notifications_tx.send(commit.clone()).await?;
         drop(notifications_tx);
@@ -1168,10 +1178,10 @@ mod tests {
             let a2 = block(&mut generators::rng(), 2, a1.hash())?;
             insert(&provider, &[&a2])?;
 
+            // A revert above the captured target remains buffered, unlike a target reversion.
+            let a3 = block(&mut generators::rng(), 3, a2.hash())?;
             let (notifications_tx, notifications_rx) = mpsc::channel(1);
-            notifications_tx
-                .send(ExExNotification::ChainReverted { old: chain(vec![a2.clone()]) })
-                .await?;
+            notifications_tx.send(ExExNotification::ChainReverted { old: chain(vec![a3]) }).await?;
             let (events_tx, mut events_rx) = mpsc::unbounded_channel();
             let mut notifications = ExExNotifications::new(
                 a2.num_hash(),
@@ -1454,9 +1464,11 @@ mod tests {
         ];
         let (yielded, _) =
             run_with_head(provider, a2.num_hash(), a1.num_hash(), sequence.clone()).await?;
-        // The backfill of A2 comes first, and the revert and B1 are buffered meanwhile.
-        assert_eq!(yielded[0].committed_chain().map(|c| c.tip().num_hash()), Some(a2.num_hash()));
-        assert_eq!(yielded[1..], sequence);
+        // The queued revert cancels A2 backfill and reverts just the delivered A1.
+        assert_eq!(yielded.len(), 2);
+        assert_eq!(yielded[0].reverted_chain().unwrap().range(), 1..=1);
+        assert_eq!(yielded[0].reverted_chain().unwrap().tip().hash(), a1.hash());
+        assert_eq!(yielded[1], sequence[1]);
 
         Ok(())
     }
@@ -2123,6 +2135,156 @@ mod tests {
             ));
             assert!(notifications.pending_backfill_error.is_none());
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn readopted_backfill_target_still_consumes_its_queued_revert() -> eyre::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let wal = Wal::new(temp.path())?;
+        let provider = MockEthProvider::default().with_genesis_block();
+        let mut parent = provider.chain_spec.genesis_hash();
+        let blocks = (1..=10)
+            .map(|number| {
+                let block = random_block(
+                    &mut generators::rng(),
+                    number,
+                    BlockParams { parent: Some(parent), tx_count: Some(0), ..Default::default() },
+                )
+                .try_recover()
+                .unwrap();
+                parent = block.hash();
+                provider.add_block(block.hash(), block.sealed_block().clone().into_block());
+                block
+            })
+            .collect::<Vec<_>>();
+        let (tx, rx) = mpsc::channel(2);
+        tx.send(ExExNotification::ChainReverted {
+            old: Arc::new(Chain::new(blocks[5..].to_vec(), Default::default(), BTreeMap::new())),
+        })
+        .await?;
+        tx.send(ExExNotification::ChainCommitted {
+            new: Arc::new(Chain::new(blocks[5..].to_vec(), Default::default(), BTreeMap::new())),
+        })
+        .await?;
+        drop(tx);
+        let mut notifications = ExExNotificationsWithoutHead::new(
+            blocks[9].num_hash(),
+            provider,
+            EthEvmConfig::mainnet(),
+            rx,
+            wal.handle(),
+        )
+        .with_head(ExExHead { block: blocks[3].num_hash() });
+        // Readoption already restored A10, but the earlier rewind must still rebase to A5.
+        let Some(ExExNotification::ChainCommitted { new }) =
+            notifications.next().await.transpose()?
+        else {
+            panic!("expected retained prefix")
+        };
+        assert_eq!(new.range(), 5..=5);
+        let Some(ExExNotification::ChainCommitted { new }) =
+            notifications.next().await.transpose()?
+        else {
+            panic!("expected readopted suffix")
+        };
+        assert_eq!(new.range(), 6..=10);
+        assert_eq!(notifications.next().await.transpose()?, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rebased_backfill_waits_for_the_reorg_of_its_delivered_head() -> eyre::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let wal = Wal::new(temp.path())?;
+        let provider = MockEthProvider::default().with_genesis_block();
+        let mut parent = provider.chain_spec.genesis_hash();
+        let blocks = (1..=10)
+            .map(|number| {
+                let block = random_block(
+                    &mut generators::rng(),
+                    number,
+                    BlockParams { parent: Some(parent), tx_count: Some(0), ..Default::default() },
+                )
+                .try_recover()
+                .unwrap();
+                parent = block.hash();
+                block
+            })
+            .collect::<Vec<_>>();
+        for block in &blocks[..6] {
+            provider.add_block(block.hash(), block.sealed_block().clone().into_block());
+        }
+        let mut parent = blocks[5].hash();
+        let replacement = (7..=9)
+            .map(|number| {
+                let block = random_block(
+                    &mut generators::rng(),
+                    number,
+                    BlockParams { parent: Some(parent), tx_count: Some(0), ..Default::default() },
+                )
+                .try_recover()
+                .unwrap();
+                parent = block.hash();
+                provider.add_block(block.hash(), block.sealed_block().clone().into_block());
+                block
+            })
+            .collect::<Vec<_>>();
+        let (tx, rx) = mpsc::channel(2);
+        let mut notifications = ExExNotificationsWithoutHead::new(
+            blocks[9].num_hash(),
+            provider,
+            EthEvmConfig::mainnet(),
+            rx,
+            wal.handle(),
+        )
+        .with_head(ExExHead { block: blocks[6].num_hash() });
+        // A7 was delivered before the provider changed. The A10 -> A9 rewind arrives first.
+        notifications.pending_check_canonical = false;
+        notifications.pending_check_backfill = false;
+        notifications.check_backfill()?;
+        tx.send(ExExNotification::ChainReverted {
+            old: Arc::new(Chain::new([blocks[9].clone()], Default::default(), BTreeMap::new())),
+        })
+        .await?;
+        futures::future::poll_fn(|cx| {
+            assert!(notifications.poll_next_unpin(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(notifications.initial_local_head, blocks[8].num_hash());
+        futures::future::poll_fn(|cx| {
+            assert!(notifications.poll_next_unpin(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        assert!(notifications.backfill_job.is_none());
+        assert_eq!(notifications.exex_head.block, blocks[6].num_hash());
+        tx.send(ExExNotification::ChainReorged {
+            old: Arc::new(Chain::new(
+                blocks[6..9].to_vec(),
+                ExecutionOutcome::new(Default::default(), vec![vec![]; 3], 7, vec![]),
+                BTreeMap::new(),
+            )),
+            new: Arc::new(Chain::new(replacement.clone(), Default::default(), BTreeMap::new())),
+        })
+        .await?;
+        drop(tx);
+        let Some(ExExNotification::ChainReverted { old }) =
+            notifications.next().await.transpose()?
+        else {
+            panic!("expected delivered A7 to be reverted")
+        };
+        assert_eq!(old.range(), 7..=7);
+        let Some(ExExNotification::ChainCommitted { new }) =
+            notifications.next().await.transpose()?
+        else {
+            panic!("expected B7 through B9")
+        };
+        assert_eq!(new.range(), 7..=9);
+        assert_eq!(new.first().parent_hash(), blocks[5].hash());
+        assert_eq!(new.tip().hash(), replacement[2].hash());
+        assert_eq!(notifications.next().await.transpose()?, None);
         Ok(())
     }
 }
