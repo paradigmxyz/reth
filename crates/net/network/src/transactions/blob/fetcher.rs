@@ -70,7 +70,7 @@ pub(crate) struct BlobFetcher<T> {
 // `T` is only stored by value in maps and moved into boxed futures, never pinned in place.
 impl<T> Unpin for BlobFetcher<T> {}
 
-type RequestFuture = Pin<Box<dyn Future<Output = (B256, u64, Option<Cells>)> + Send>>;
+type RequestFuture = Pin<Box<dyn Future<Output = (B256, PeerId, u64, Option<Cells>)> + Send>>;
 
 type VerifyFuture<T> = Pin<Box<dyn Future<Output = (B256, Option<(PeerId, T)>)> + Send>>;
 
@@ -147,8 +147,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             }
         }
 
-        while let Poll::Ready(Some((hash, id, response))) = self.requests.poll_next_unpin(cx) {
-            self.on_response(hash, id, response);
+        while let Poll::Ready(Some((hash, peer, id, response))) = self.requests.poll_next_unpin(cx)
+        {
+            self.on_response(hash, peer, id, response);
         }
 
         let now = Instant::now();
@@ -188,10 +189,22 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             return
         }
         let pending = self.pending.entry(hash).or_insert_with(|| Pending::new(now));
-        if let Some((_, announced)) = pending.providers.iter_mut().find(|(id, _)| *id == peer) {
+        let providers = &mut pending.providers;
+        if let Some((_, announced)) = providers.iter_mut().find(|(id, _)| *id == peer) {
             *announced = mask;
-        } else if pending.providers.len() < MAX_PROVIDERS_PER_TRANSACTION {
-            pending.providers.push((peer, mask));
+        } else if providers.len() < MAX_PROVIDERS_PER_TRANSACTION {
+            providers.push((peer, mask));
+        } else {
+            // A full list swaps its peer with the fewest data columns for one with more, so early
+            // peers with a few columns can't shut out one that has them all.
+            let data = |mask: BlobCellMask| (mask.bits() & DATA_COLUMNS.bits()).count_ones();
+            if let Some(weakest) = providers
+                .iter_mut()
+                .min_by_key(|(_, announced)| data(*announced))
+                .filter(|(_, announced)| data(*announced) < data(mask))
+            {
+                *weakest = (peer, mask);
+            }
         }
     }
 
@@ -210,8 +223,8 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         expired.len()
     }
 
-    // Stores the cells of a reply, dropping the transaction if the reply brought none.
-    fn on_response(&mut self, hash: B256, id: u64, response: Option<Cells>) {
+    // Stores the cells of a reply, keeping `peer` as a provider only if the reply brought cells.
+    fn on_response(&mut self, hash: B256, peer: PeerId, id: u64, response: Option<Cells>) {
         // A reply to a fetch that expired since only belongs to that fetch.
         let Some(pending) = self.pending.get_mut(&hash) else { return };
         if pending.state != State::Requested(id) {
@@ -229,7 +242,12 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         } else {
             false
         };
+        // A failed reply leaves the missing columns to the other providers, while a peer that made
+        // progress keeps its place, so the rest isn't asked from a peer that could poison it.
         if !stored {
+            pending.providers.retain(|(provider, _)| *provider != peer);
+        }
+        if !pending.covers_data_columns() {
             self.remove(&hash);
         }
     }
@@ -276,9 +294,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                     response: tx,
                 };
                 peers.get(&peer)?.request_tx.try_send(request).ok()?;
-                Some(rx)
+                Some((peer, rx))
             });
-            let Some(rx) = sent else { continue };
+            let Some((peer, rx)) = sent else { continue };
             let id = self.next_request_id;
             self.next_request_id += 1;
             pending.state = State::Requested(id);
@@ -289,7 +307,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                     .ok()
                     .and_then(Result::ok)
                     .and_then(Result::ok);
-                (hash, id, response)
+                (hash, peer, id, response)
             }));
         }
         queued
@@ -484,7 +502,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_reply_drops_the_transaction() {
+    async fn empty_reply_without_another_provider_drops_the_transaction() {
         let (tx, _) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
         let id = PeerId::random();
@@ -503,14 +521,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_reply_falls_back_to_another_peer() {
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let (first, second) = (PeerId::random(), PeerId::random());
+        let (p1, mut rx1) = peer(first);
+        let (p2, mut rx2) = peer(second);
+        let peers = HashMap::from_iter([(first, p1), (second, p2)]);
+        let mut fetcher = BlobFetcher::new();
+        fetcher.announce(hash, first, ALL_COLUMNS);
+        fetcher.announce(hash, second, ALL_COLUMNS);
+        assert!(fetcher.body(first, tx));
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut rx1);
+        response.send(Ok(Cells { cell_mask: request.cell_mask, ..Default::default() })).unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut rx2);
+        response.send(Ok(reply(hash, &cells, request.cell_mask(0).unwrap()))).unwrap();
+        let [(_, tx)] = next_transactions(&mut fetcher, &peers).await.try_into().unwrap();
+        assert_eq!(tx.blob_cell_availability().unwrap().get(), DATA_COLUMNS);
+    }
+
+    #[tokio::test]
     async fn short_reply_requests_the_rest() {
         let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
-        let id = PeerId::random();
+        let (id, other) = (PeerId::random(), PeerId::random());
         let (metadata, mut rx) = peer(id);
-        let peers = HashMap::from_iter([(id, metadata)]);
+        let (other_metadata, mut other_rx) = peer(other);
+        let peers = HashMap::from_iter([(id, metadata), (other, other_metadata)]);
         let mut fetcher = BlobFetcher::new();
         fetcher.announce(hash, id, ALL_COLUMNS);
+        fetcher.announce(hash, other, ALL_COLUMNS);
         assert!(fetcher.body(id, tx));
         let mut cx = Context::from_waker(noop_waker_ref());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
@@ -521,6 +564,8 @@ mod tests {
         let (request, response) = next_request(&mut rx);
         let rest = request.cell_mask(0).unwrap();
         assert_eq!(rest.bits(), DATA_COLUMNS.bits() & !sent.bits());
+        // The peer that made progress is asked for the rest, not another provider.
+        assert!(other_rx.try_recv().is_err());
         response.send(Ok(reply(hash, &cells, rest))).unwrap();
         let [(_, tx)] = next_transactions(&mut fetcher, &peers).await.try_into().unwrap();
         assert_eq!(tx.blob_cell_availability().unwrap().get(), DATA_COLUMNS);
@@ -637,6 +682,25 @@ mod tests {
         let hash = B256::random();
         fetcher.announce(hash, PeerId::random(), ALL_COLUMNS);
         assert_eq!(fetcher.pending.keys().collect::<Vec<_>>(), [&hash]);
+    }
+
+    #[test]
+    fn full_provider_list_keeps_the_most_data_columns() {
+        let hash = B256::random();
+        let mut fetcher = BlobFetcher::<EthPooledTransaction>::new();
+        for column in 0..MAX_PROVIDERS_PER_TRANSACTION {
+            fetcher.announce(hash, PeerId::random(), BlobCellMask::from_bits(1 << column));
+        }
+        // A peer with no more data columns than the weakest provider isn't kept.
+        let partial = PeerId::random();
+        fetcher.announce(hash, partial, BlobCellMask::from_bits(1));
+        // A peer with every data column replaces one with a single column.
+        let full = PeerId::random();
+        fetcher.announce(hash, full, ALL_COLUMNS);
+        let providers = &fetcher.pending[&hash].providers;
+        assert_eq!(providers.len(), MAX_PROVIDERS_PER_TRANSACTION);
+        assert!(providers.iter().any(|(id, _)| *id == full));
+        assert!(providers.iter().all(|(id, _)| *id != partial));
     }
 
     #[test]
