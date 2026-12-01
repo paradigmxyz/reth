@@ -3757,7 +3757,7 @@ dependencies = [
 [[package]]
 name = "evm2"
 version = "0.1.0"
-source = "git+https://github.com/DaniPopes/evm2?rev=e80df9c46a8240b056a076ab930b1c5ecf7f1e47#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+source = "git+https://github.com/DaniPopes/evm2?rev=5ee1db674fe56911dd03f2da11cfb483b1cf287f#5ee1db674fe56911dd03f2da11cfb483b1cf287f"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -3799,7 +3799,7 @@ dependencies = [
 [[package]]
 name = "evm2-inspectors"
 version = "0.1.0"
-source = "git+https://github.com/DaniPopes/evm2?rev=e80df9c46a8240b056a076ab930b1c5ecf7f1e47#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+source = "git+https://github.com/DaniPopes/evm2?rev=5ee1db674fe56911dd03f2da11cfb483b1cf287f#5ee1db674fe56911dd03f2da11cfb483b1cf287f"
 dependencies = [
  "alloy-consensus",
  "alloy-eip2930",
@@ -3822,7 +3822,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit"
 version = "0.1.0"
-source = "git+https://github.com/DaniPopes/evm2?rev=e80df9c46a8240b056a076ab930b1c5ecf7f1e47#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+source = "git+https://github.com/DaniPopes/evm2?rev=5ee1db674fe56911dd03f2da11cfb483b1cf287f#5ee1db674fe56911dd03f2da11cfb483b1cf287f"
 dependencies = [
  "evm2",
  "evm2-jit-backend",
@@ -3837,7 +3837,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-backend"
 version = "0.1.0"
-source = "git+https://github.com/DaniPopes/evm2?rev=e80df9c46a8240b056a076ab930b1c5ecf7f1e47#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+source = "git+https://github.com/DaniPopes/evm2?rev=5ee1db674fe56911dd03f2da11cfb483b1cf287f#5ee1db674fe56911dd03f2da11cfb483b1cf287f"
 dependencies = [
  "eyre",
  "ruint",
@@ -3846,12 +3846,12 @@ dependencies = [
 [[package]]
 name = "evm2-jit-build"
 version = "0.1.0"
-source = "git+https://github.com/DaniPopes/evm2?rev=e80df9c46a8240b056a076ab930b1c5ecf7f1e47#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+source = "git+https://github.com/DaniPopes/evm2?rev=5ee1db674fe56911dd03f2da11cfb483b1cf287f#5ee1db674fe56911dd03f2da11cfb483b1cf287f"
 
 [[package]]
 name = "evm2-jit-builtins"
 version = "0.1.0"
-source = "git+https://github.com/DaniPopes/evm2?rev=e80df9c46a8240b056a076ab930b1c5ecf7f1e47#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+source = "git+https://github.com/DaniPopes/evm2?rev=5ee1db674fe56911dd03f2da11cfb483b1cf287f#5ee1db674fe56911dd03f2da11cfb483b1cf287f"
 dependencies = [
  "alloy-primitives",
  "evm2",
@@ -3864,7 +3864,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-codegen"
 version = "0.1.0"
-source = "git+https://github.com/DaniPopes/evm2?rev=e80df9c46a8240b056a076ab930b1c5ecf7f1e47#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+source = "git+https://github.com/DaniPopes/evm2?rev=5ee1db674fe56911dd03f2da11cfb483b1cf287f#5ee1db674fe56911dd03f2da11cfb483b1cf287f"
 dependencies = [
  "alloy-primitives",
  "bitflags 2.13.2",
@@ -3887,7 +3887,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-context"
 version = "0.1.0"
-source = "git+https://github.com/DaniPopes/evm2?rev=e80df9c46a8240b056a076ab930b1c5ecf7f1e47#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+source = "git+https://github.com/DaniPopes/evm2?rev=5ee1db674fe56911dd03f2da11cfb483b1cf287f#5ee1db674fe56911dd03f2da11cfb483b1cf287f"
 dependencies = [
  "alloy-primitives",
  "evm2",
@@ -3897,7 +3897,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-llvm"
 version = "0.1.0"
-source = "git+https://github.com/DaniPopes/evm2?rev=e80df9c46a8240b056a076ab930b1c5ecf7f1e47#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+source = "git+https://github.com/DaniPopes/evm2?rev=5ee1db674fe56911dd03f2da11cfb483b1cf287f#5ee1db674fe56911dd03f2da11cfb483b1cf287f"
 dependencies = [
  "alloy-primitives",
  "cc",
@@ -3910,7 +3910,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-runtime"
 version = "0.1.0"
-source = "git+https://github.com/DaniPopes/evm2?rev=e80df9c46a8240b056a076ab930b1c5ecf7f1e47#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+source = "git+https://github.com/DaniPopes/evm2?rev=5ee1db674fe56911dd03f2da11cfb483b1cf287f#5ee1db674fe56911dd03f2da11cfb483b1cf287f"
 dependencies = [
  "alloy-primitives",
  "crossbeam-channel",
@@ -3936,7 +3936,7 @@ dependencies = [
 [[package]]
 name = "evm2-macros"
 version = "0.1.0"
-source = "git+https://github.com/DaniPopes/evm2?rev=e80df9c46a8240b056a076ab930b1c5ecf7f1e47#e80df9c46a8240b056a076ab930b1c5ecf7f1e47"
+source = "git+https://github.com/DaniPopes/evm2?rev=5ee1db674fe56911dd03f2da11cfb483b1cf287f#5ee1db674fe56911dd03f2da11cfb483b1cf287f"
 dependencies = [
  "proc-macro2",
  "quote",
