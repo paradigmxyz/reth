@@ -67,11 +67,9 @@ fn result(result: &str) -> String {
     format!(r#"{{"jsonrpc":"2.0","id":0,"result":{result}}}"#)
 }
 
-/// The invalid params error, where `data` is the JSON-escaped content of its `data` string.
-fn invalid_params(data: &str) -> String {
-    format!(
-        r#"{{"jsonrpc":"2.0","id":0,"error":{{"code":-32602,"message":"Invalid params","data":"{data}"}}}}"#
-    )
+/// The invalid params error, with its JSON-escaped decode message.
+fn invalid_params(message: &str) -> String {
+    format!(r#"{{"jsonrpc":"2.0","id":0,"error":{{"code":-32602,"message":"{message}"}}}}"#)
 }
 
 #[tokio::test]

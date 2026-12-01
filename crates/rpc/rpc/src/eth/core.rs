@@ -586,7 +586,7 @@ mod tests {
     use reth_tasks::cancel::{is_cancelled, CancelOnDrop};
     use reth_testing_utils::generators::{self, random_block, random_receipt, BlockParams};
     use reth_transaction_pool::test_utils::{testing_pool, MockTransaction, TestPool};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     type FakeEthApi<P = MockEthProvider> = EthApi<
         RpcNodeCoreAdapter<P, TestPool, NoopNetwork, EthEvmConfig>,
@@ -632,19 +632,17 @@ mod tests {
         .build()
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test]
     async fn blocking_task_observes_dropped_request() {
         let api = build_test_eth_api(MockEthProvider::default());
         let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
 
+        let (release, wait) = reth_concurrency::sync::mpsc::channel();
         let request = api.spawn_blocking_io(move |_| {
-            let _ = started_tx.send(());
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !is_cancelled() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            let _ = cancelled_tx.send(is_cancelled());
+            started_tx.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            cancelled_tx.send(is_cancelled()).unwrap();
             Ok(())
         });
         // drop the request while its blocking task is running
@@ -653,6 +651,7 @@ mod tests {
             _ = started_rx => {}
         }
 
+        release.send(()).unwrap();
         assert!(cancelled_rx.await.unwrap());
     }
 
@@ -1681,7 +1680,7 @@ mod tests {
     }
 
     /// `eth_estimateGas` waits for a blocking IO permit, like `eth_call`.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test]
     async fn estimate_gas_takes_blocking_io_permit() {
         let provider = MockEthProvider::default();
         provider.add_block(
@@ -1702,15 +1701,14 @@ mod tests {
         let request = TransactionRequest::default().with_to(Address::repeat_byte(0xaa));
 
         let permit = api.acquire_owned_blocking_io().await.unwrap();
-        assert!(tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            EthApiServer::estimate_gas(&api, request.clone(), None, None, None)
-        )
-        .await
-        .is_err());
+        let mut estimate =
+            std::pin::pin!(EthApiServer::estimate_gas(&api, request, None, None, None));
+        assert!(futures::poll!(&mut estimate).is_pending());
 
         drop(permit);
-        let estimated = EthApiServer::estimate_gas(&api, request, None, None, None).await.unwrap();
+        // The semaphore assigns the released permit to its waiter before waking it.
+        assert_eq!(api.blocking_io_task_guard().available_permits(), 0);
+        let estimated = estimate.await.unwrap();
         assert_eq!(estimated, U256::from(21_000));
     }
 

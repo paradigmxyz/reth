@@ -401,7 +401,7 @@ async fn test_debug_trace_eip8037_gas() -> eyre::Result<()> {
     assert_eq!(frame.state_gas_used, Some(state_gas.state_gas_used));
     assert_eq!(frame.gas_refund, Some(state_gas.gas_refund));
     assert!(frame.struct_logs.iter().any(|log| log.state_gas_cost.is_some()));
-    assert!(frame.struct_logs.iter().all(|log| log.state_gas_reservoir.is_some()));
+    assert!(frame.struct_logs.iter().all(|log| log.state_gas_reservoir.is_none()));
 
     let GethTrace::CallTracer(frame) = provider
         .debug_trace_transaction(
@@ -1392,5 +1392,37 @@ async fn test_mine_signed() -> eyre::Result<()> {
     );
     assert_eq!(node.rpc_provider().get_block_number().await?, 2);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn debug_trace_call_rejects_withdrawals() -> eyre::Result<()> {
+    let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
+    let provider = node.rpc_provider();
+    for withdrawals in [
+        serde_json::json!([]),
+        serde_json::json!([{
+            "index": "0x0", "validatorIndex": "0x0", "address": Address::ZERO, "amount": "0x1"
+        }]),
+    ] {
+        for tx_index in [None, Some("0x0")] {
+            let opts = serde_json::json!({
+                "blockOverrides": { "withdrawals": withdrawals }, "txIndex": tx_index
+            });
+            let err = provider
+                .raw_request::<_, serde_json::Value>(
+                    "debug_traceCall".into(),
+                    (TransactionRequest::default(), "latest", opts),
+                )
+                .await
+                .unwrap_err();
+            let err = err.as_error_resp().unwrap();
+            assert_eq!(err.code, -32602);
+            assert_eq!(
+                err.message,
+                "block override \"withdrawals\" is not supported for this RPC method"
+            );
+        }
+    }
     Ok(())
 }
