@@ -128,16 +128,19 @@ pub struct TxPool<T: TransactionOrdering> {
 impl<T: TransactionOrdering> TxPool<T> {
     /// Create a new graph pool instance.
     pub fn new(ordering: T, config: PoolConfig) -> Self {
+        let all_transactions = AllTransactions::new(&config);
         Self {
             pending_pool: PendingPool::with_buffer(
                 ordering,
                 config.max_new_pending_txs_notifications,
             )
-            .with_local_transactions_config(config.local_transactions_config.clone()),
+            .with_local_transactions_config(Arc::clone(
+                &all_transactions.local_transactions_config,
+            )),
             queued_pool: Default::default(),
             basefee_pool: Default::default(),
             blob_pool: Default::default(),
-            all_transactions: AllTransactions::new(&config),
+            all_transactions,
             config,
             metrics: Default::default(),
         }
@@ -1484,7 +1487,7 @@ pub(crate) struct AllTransactions<T: PoolTransaction> {
     /// Configured price bump settings for replacements
     price_bumps: PriceBumpConfig,
     /// How to handle [`TransactionOrigin::Local`](crate::TransactionOrigin) transactions.
-    local_transactions_config: LocalTransactionConfig,
+    local_transactions_config: Arc<LocalTransactionConfig>,
     /// All accounts with a pooled authorization
     auths: FxHashMap<SenderId, B256Set>,
     /// Number of transactions in the pool by transaction type, tracked incrementally so metrics
@@ -1503,7 +1506,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
         Self {
             max_account_slots: config.max_account_slots,
             price_bumps: config.price_bumps,
-            local_transactions_config: config.local_transactions_config.clone(),
+            local_transactions_config: Arc::new(config.local_transactions_config.clone()),
             minimal_protocol_basefee: config.minimal_protocol_basefee,
             block_gas_limit: config.gas_limit,
             ..Default::default()

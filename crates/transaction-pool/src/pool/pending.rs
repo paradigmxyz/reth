@@ -61,7 +61,7 @@ pub struct PendingPool<T: TransactionOrdering> {
     /// `static_files` of this pool.
     new_transaction_notifier: broadcast::Sender<PendingTransaction<T>>,
     // Which transactions count as local, which `truncate_pool` removes last.
-    local_transactions_config: LocalTransactionConfig,
+    local_transactions_config: Arc<LocalTransactionConfig>,
 }
 
 // === impl PendingPool ===
@@ -91,7 +91,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
     /// Sets which transactions are local and removed last by [`Self::truncate_pool`].
     ///
     /// By default, only transactions with a local origin are.
-    pub fn with_local_transactions_config(mut self, config: LocalTransactionConfig) -> Self {
+    pub fn with_local_transactions_config(mut self, config: Arc<LocalTransactionConfig>) -> Self {
         self.local_transactions_config = config;
         // The eviction order splits transactions by the old config.
         self.clear_highest_nonces_by_priority();
@@ -1366,10 +1366,10 @@ mod tests {
         assert_eq!(removed[0].id(), b0.id());
 
         // Without exemptions, the local tx is the worst.
-        let mut pool = pool.with_local_transactions_config(LocalTransactionConfig {
+        let mut pool = pool.with_local_transactions_config(Arc::new(LocalTransactionConfig {
             no_exemptions: true,
             ..Default::default()
-        });
+        }));
         pool.assert_invariants();
         let removed = pool.truncate_pool(limit(1));
         pool.assert_invariants();
