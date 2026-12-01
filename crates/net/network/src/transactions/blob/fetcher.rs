@@ -182,8 +182,8 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         }
     }
 
-    /// Stops fetching cells from a disconnected `peer`, drops the fetches the remaining providers
-    /// can't finish, and moves the others it added to a remaining provider with room, or drops
+    /// Stops fetching cells from a disconnected `peer`, drops the fetches only it let the
+    /// providers finish, and moves the others it added to a remaining provider with room, or drops
     /// them.
     ///
     /// This keeps a peer reconnecting under a new key from holding more than its slots.
@@ -191,12 +191,12 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         let mut dropped = Vec::new();
         let mut added = Vec::new();
         for (&hash, pending) in &mut self.pending {
-            let providers = pending.providers.len();
+            let could_finish = pending.can_finish();
             pending.providers.retain(|(id, _)| id != peer);
-            // Only fetches this peer provided can lose coverage. Others may lack it while waiting
-            // for a provider, as samplers announce only their custody columns. A complete fetch
-            // keeps its slot until checked, since its check result removes it.
-            if pending.providers.len() < providers && !pending.can_finish() {
+            // Only fetches whose coverage this peer's departure removes are dropped. Others keep
+            // waiting for providers, as samplers announce only their custody columns. A complete
+            // fetch keeps its slot until checked, since its check result removes it.
+            if could_finish && !pending.can_finish() {
                 dropped.push(hash);
             } else if pending.added_by == *peer &&
                 pending.state != State::Verifying &&
@@ -1046,8 +1046,9 @@ mod tests {
         fetcher.announce(partial, second, BlobCellMask::from_bits(1));
         fetcher.announce(partial, first, BlobCellMask::ALL);
         fetcher.announce(waiting, sampler, BlobCellMask::from_bits(1));
+        fetcher.announce(waiting, first, BlobCellMask::from_bits(1));
         // The fetches the other providers can't finish are dropped, and the other moves to the
-        // next provider. A fetch the peer didn't provide keeps waiting for one.
+        // next provider. A fetch the peer didn't provide, or only partly, keeps waiting for one.
         fetcher.drop_peer(&first);
         assert_eq!(fetcher.pending.len(), 2);
         assert!(fetcher.pending.contains_key(&shared) && fetcher.pending.contains_key(&waiting));
