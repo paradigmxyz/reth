@@ -172,9 +172,12 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         let mut dropped = Vec::new();
         let mut added = Vec::new();
         for (&hash, pending) in &mut self.pending {
+            let providers = pending.providers.len();
             pending.providers.retain(|(id, _)| id != peer);
-            // A complete fetch keeps its slot until checked, since its check result removes it.
-            if !pending.can_finish() {
+            // Only fetches this peer provided can lose coverage. Others may lack it while waiting
+            // for a provider, as samplers announce only their custody columns. A complete fetch
+            // keeps its slot until checked, since its check result removes it.
+            if pending.providers.len() < providers && !pending.can_finish() {
                 dropped.push(hash);
             } else if pending.added_by == *peer &&
                 pending.state != State::Verifying &&
@@ -882,16 +885,19 @@ mod tests {
         let mut fetcher = BlobFetcher::<EthPooledTransaction>::new();
         let (first, second, third) = (PeerId::random(), PeerId::random(), PeerId::random());
         let (shared, own, partial) = (B256::random(), B256::random(), B256::random());
+        let (sampler, waiting) = (PeerId::random(), B256::random());
         fetcher.announce(shared, first, BlobCellMask::ALL);
         fetcher.announce(own, first, BlobCellMask::ALL);
         fetcher.announce(shared, second, BlobCellMask::ALL);
         fetcher.announce(partial, second, BlobCellMask::from_bits(1));
         fetcher.announce(partial, first, BlobCellMask::ALL);
+        fetcher.announce(waiting, sampler, BlobCellMask::from_bits(1));
         // The fetches the other providers can't finish are dropped, and the other moves to the
-        // next provider.
+        // next provider. A fetch the peer didn't provide keeps waiting for one.
         fetcher.drop_peer(&first);
-        assert_eq!(fetcher.pending.keys().collect::<Vec<_>>(), [&shared]);
-        assert_eq!(fetcher.added_by_peer, HashMap::from_iter([(second, 1)]));
+        assert_eq!(fetcher.pending.len(), 2);
+        assert!(fetcher.pending.contains_key(&shared) && fetcher.pending.contains_key(&waiting));
+        assert_eq!(fetcher.added_by_peer, HashMap::from_iter([(second, 1), (sampler, 1)]));
         // Without a remaining provider with room, the fetch is dropped.
         for _ in 0..MAX_PENDING_PER_PEER {
             fetcher.announce(B256::random(), third, BlobCellMask::ALL);
@@ -899,7 +905,10 @@ mod tests {
         fetcher.announce(shared, third, BlobCellMask::ALL);
         fetcher.drop_peer(&second);
         assert!(!fetcher.pending.contains_key(&shared));
-        assert_eq!(fetcher.added_by_peer, HashMap::from_iter([(third, MAX_PENDING_PER_PEER)]));
+        assert_eq!(
+            fetcher.added_by_peer,
+            HashMap::from_iter([(third, MAX_PENDING_PER_PEER), (sampler, 1)])
+        );
     }
 
     #[tokio::test]
