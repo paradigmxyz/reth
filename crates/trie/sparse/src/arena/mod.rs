@@ -139,6 +139,18 @@ fn node_tree_mask_bit(arena: &NodeArena, idx: Index) -> bool {
     }
 }
 
+/// Fails branch encoding when the branch masks give a blinded child a hash bit but its RLP is
+/// embedded, so there is no hash to record in the branch's [`BranchNodeCompact`].
+///
+/// This is the same failure as reading the child with `RlpNode::as_hash`, which the update
+/// record cannot be built without.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn blinded_child_not_a_hash() -> ! {
+    panic!("blinded child must be a hash")
+}
+
 /// Compares two `B256` keys in big-endian byte order using a fast 64-bit prefix comparison.
 #[inline]
 fn cmp_b256(a: &B256, b: &B256) -> core::cmp::Ordering {
@@ -2001,8 +2013,10 @@ impl ArenaParallelSparseTrie {
                     };
                     let state_mask = b.state_mask;
                     let prev_branch_masks = b.branch_masks;
-                    let record_compact =
-                        pb.was_dirty && (shared_updates.is_some() || target.updates.is_some());
+                    // `logical_path` is only set for dirty branches while recording updates, and
+                    // the root (empty path) gets no update record, so only non-root dirty
+                    // branches need their children's hashes.
+                    let record_compact = !pb.logical_path.is_empty();
 
                     let mut pos = 3usize;
                     let mut node_epoch =
@@ -2136,8 +2150,14 @@ impl ArenaParallelSparseTrie {
                         if hash_bit {
                             hash_mask_bits |= 1u16 << nibble;
                             if record_compact {
-                                debug_assert_eq!(rlen, 33);
-                                // SAFETY: rlen == 33 and num_compact_hashes < 16.
+                                // Revealed children only report a hash bit for 33-byte
+                                // hashes, but a blinded child's bit comes from the branch masks
+                                // the proof supplied, which may mark an embedded child.
+                                if rlen != 33 {
+                                    blinded_child_not_a_hash();
+                                }
+                                // SAFETY: rlen == 33 was checked above and num_compact_hashes <
+                                // 16, since each of the at most 16 children adds at most one.
                                 unsafe {
                                     core::ptr::copy_nonoverlapping(
                                         rlp_slice.as_ptr().add(1),
@@ -4393,6 +4413,114 @@ mod tests {
         assert_eq!(arena[root].state_ref(), Some(&state));
         assert_eq!(arena.blinded(arena[root].branch_ref().children[0]), &rlp);
         assert!(matches!(cursor.next(&mut arena, |_, _| true), NextResult::Done));
+    }
+
+    /// Builds a trie whose branch at `0x0` has a blinded child at `0x00` with an embedded
+    /// (shorter than 33 bytes) RLP that the proof's hash mask nevertheless marks as hashed, plus a
+    /// revealed leaf at `0x01`. Returns the trie, the leaf's key and the hash of the root's other
+    /// child.
+    fn trie_with_hash_masked_embedded_child(
+        retain_updates: bool,
+    ) -> (ArenaParallelSparseTrie, B256, B256) {
+        use alloy_trie::{
+            nodes::{BranchNode, LeafNode},
+            TrieMask,
+        };
+        use reth_trie_common::{BranchNodeMasks, Nibbles, ProofTrieNode, TrieNode};
+
+        let mut leaf_key = B256::ZERO;
+        leaf_key.0[0] = 0x01;
+        leaf_key.0[31] = 0x5a;
+        let leaf_path = Nibbles::unpack(leaf_key);
+        let leaf_value = alloy_rlp::encode_fixed_size(&U256::from(1)).to_vec();
+        let leaf = LeafNode::new(leaf_path.slice(2..), leaf_value);
+        let leaf_rlp = leaf.as_ref().rlp(&mut Vec::new());
+        let embedded = RlpNode::from_raw(&[0xc2, 0x80, 0x80]).unwrap();
+        let other_root_child = B256::repeat_byte(0x22);
+
+        let mut root_nodes = [ProofTrieNode {
+            path: Nibbles::default(),
+            node: TrieNode::Branch(BranchNode::new(
+                vec![
+                    RlpNode::word_rlp(&B256::repeat_byte(0x11)),
+                    RlpNode::word_rlp(&other_root_child),
+                ],
+                TrieMask::new(0b11),
+            )),
+            masks: None,
+        }];
+        let mut trie = ArenaParallelSparseTrie::default();
+        trie.set_root(&mut root_nodes, retain_updates).unwrap();
+
+        let mut proof = vec![
+            ProofTrieNode {
+                path: Nibbles::from_nibbles([0x0]),
+                node: TrieNode::Branch(BranchNode::new(
+                    vec![embedded, leaf_rlp],
+                    TrieMask::new(0b11),
+                )),
+                masks: Some(BranchNodeMasks {
+                    hash_mask: TrieMask::new(0b01),
+                    tree_mask: TrieMask::new(0),
+                }),
+            },
+            ProofTrieNode {
+                path: Nibbles::from_nibbles([0x0, 0x1]),
+                node: TrieNode::Leaf(leaf),
+                masks: None,
+            },
+        ];
+        trie.reveal_nodes(&mut proof).unwrap();
+        (trie, leaf_key, other_root_child)
+    }
+
+    /// A proof can give a blinded child with an embedded RLP a hash-mask bit. Recording the
+    /// branch's update must then fail the same way as reading that child's hash does, rather than
+    /// copying 32 bytes out of the shorter RLP.
+    #[test]
+    #[should_panic(expected = "blinded child must be a hash")]
+    fn hash_masked_embedded_blinded_child_fails_update_record() {
+        let (mut trie, leaf_key, _) = trie_with_hash_masked_embedded_child(true);
+        let mut updates: B256Map<LeafUpdate> = B256Map::default();
+        updates.insert(
+            leaf_key,
+            LeafUpdate::Changed(alloy_rlp::encode_fixed_size(&U256::from(2)).to_vec()),
+        );
+        trie.update_leaves(&mut updates, |_, _| panic!("no proof is needed")).unwrap();
+        trie.root(epoch(1));
+    }
+
+    /// Without recording updates the branch's hashes are never read, so the embedded child is
+    /// encoded inline like any other.
+    #[test]
+    fn hash_masked_embedded_blinded_child_hashes_without_update_record() {
+        use alloy_trie::{
+            nodes::{BranchNode, LeafNode},
+            TrieMask,
+        };
+        use reth_trie_common::Nibbles;
+
+        let (mut trie, leaf_key, other_root_child) = trie_with_hash_masked_embedded_child(false);
+        let new_value = alloy_rlp::encode_fixed_size(&U256::from(2)).to_vec();
+        let mut updates: B256Map<LeafUpdate> = B256Map::default();
+        updates.insert(leaf_key, LeafUpdate::Changed(new_value.clone()));
+        trie.update_leaves(&mut updates, |_, _| panic!("no proof is needed")).unwrap();
+        let root = trie.root(epoch(1));
+
+        let leaf_rlp = LeafNode::new(Nibbles::unpack(leaf_key).slice(2..), new_value)
+            .as_ref()
+            .rlp(&mut Vec::new());
+        let embedded = RlpNode::from_raw(&[0xc2, 0x80, 0x80]).unwrap();
+        let branch_rlp = BranchNode::new(vec![embedded, leaf_rlp], TrieMask::new(0b11))
+            .as_ref()
+            .rlp(&mut Vec::new());
+        let root_rlp = BranchNode::new(
+            vec![branch_rlp, RlpNode::word_rlp(&other_root_child)],
+            TrieMask::new(0b11),
+        )
+        .as_ref()
+        .rlp(&mut Vec::new());
+        assert_eq!(root, root_rlp.as_hash().unwrap());
     }
 
     /// Test harness for proptest-based arena sparse trie testing.
