@@ -14,7 +14,7 @@ use std::{
     cmp::Ordering,
     collections::{btree_set, hash_map::Entry, BTreeSet},
     iter::Peekable,
-    ops::Bound::Unbounded,
+    ops::Bound::{Excluded, Included, Unbounded},
     sync::Arc,
 };
 use tokio::sync::broadcast;
@@ -377,8 +377,8 @@ impl<T: TransactionOrdering> PendingPool<T> {
 
     /// Removes the transaction from the pool.
     ///
-    /// Note: If the transaction has a descendant transaction
-    /// it will advance it to the best queue.
+    /// Note: If the sender has a transaction with a higher nonce, the lowest of them advances to
+    /// the best queue.
     pub(crate) fn remove_transaction(
         &mut self,
         id: &TransactionId,
@@ -387,8 +387,13 @@ impl<T: TransactionOrdering> PendingPool<T> {
             lowest.transaction.nonce() == id.nonce
         {
             self.independent_transactions.remove(&id.sender);
-            // mark the next as independent if it exists
-            if let Some(unlocked) = self.get(&id.descendant()) {
+            // Mark the sender's next transaction as independent. It need not be the descendant: a
+            // canonical update can prune a mined nonce before it discards the stale lower one.
+            if let Some((_, unlocked)) = self
+                .by_id
+                .range((Excluded(*id), Included(TransactionId::new(id.sender, u64::MAX))))
+                .next()
+            {
                 self.independent_transactions.insert(id.sender, unlocked.clone());
             }
         }
@@ -408,7 +413,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
                         .by_id
                         .range((
                             id.sender.start_bound(),
-                            std::ops::Bound::Included(TransactionId::new(id.sender, u64::MAX)),
+                            Included(TransactionId::new(id.sender, u64::MAX)),
                         ))
                         .next_back()
                     {
@@ -1466,6 +1471,26 @@ mod tests {
         // Verify that only tx2 remains in the pool
         assert!(pool.contains(tx2.id()));
         assert!(!pool.contains(tx1.id()));
+    }
+
+    #[test]
+    fn removing_the_lowest_nonce_past_a_gap_keeps_the_next_one_independent() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = PendingPool::new(MockOrdering::default());
+
+        let t0 = MockTransaction::eip1559();
+        let t1 = t0.next();
+        let t2 = t1.next();
+        let [v0, v1, v2] = [t0, t1, t2].map(|tx| f.validated_arc(tx));
+        for tx in [&v0, &v1, &v2] {
+            pool.add_transaction(tx.clone(), 0);
+        }
+
+        // A canonical update prunes the mined nonce 1 before it discards the stale nonce 0.
+        pool.remove_transaction(v1.id());
+        pool.remove_transaction(v0.id());
+        pool.assert_invariants();
+        assert_eq!(pool.best().next().map(|tx| *tx.id()), Some(*v2.id()));
     }
 
     #[test]
