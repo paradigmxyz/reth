@@ -12,7 +12,7 @@ use reth_evm::ConfigureEvm;
 use reth_metrics::{metrics::Counter, Metrics};
 use reth_node_api::NodePrimitives;
 use reth_primitives_traits::SealedHeader;
-use reth_provider::HeaderProvider;
+use reth_provider::{Chain, HeaderProvider};
 use std::{
     collections::VecDeque,
     fmt::Debug,
@@ -90,6 +90,12 @@ pub struct ExExHandle<N: NodePrimitives = EthPrimitives> {
     ///
     /// If this is `None`, the `ExEx` has not emitted a `FinishedHeight` event.
     finished_height: Option<BlockNumHash>,
+    /// The number of sent notifications that revert blocks and that the `ExEx`'s notification
+    /// stream has not acknowledged with [`ExExEvent::RevertReceived`] yet.
+    ///
+    /// While it's not zero, [`ExExEvent::FinishedHeight`] events are stale: the `ExEx` sent them
+    /// before receiving a revert, so they may name a reverted block.
+    unacknowledged_reverts: usize,
 }
 
 impl<N: NodePrimitives> ExExHandle<N> {
@@ -107,7 +113,8 @@ impl<N: NodePrimitives> ExExHandle<N> {
         let (notification_tx, notification_rx) = mpsc::channel(1);
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let notifications =
-            ExExNotifications::new(node_head, provider, evm_config, notification_rx, wal_handle);
+            ExExNotifications::new(node_head, provider, evm_config, notification_rx, wal_handle)
+                .with_revert_receipts(event_tx.clone());
 
         (
             Self {
@@ -117,6 +124,7 @@ impl<N: NodePrimitives> ExExHandle<N> {
                 receiver: event_rx,
                 next_notification_id: 0,
                 finished_height: None,
+                unacknowledged_reverts: 0,
             },
             event_tx,
             notifications,
@@ -132,32 +140,36 @@ impl<N: NodePrimitives> ExExHandle<N> {
         cx: &mut Context<'_>,
         (notification_id, notification): &(usize, ExExNotification<N>),
     ) -> Poll<Result<(), PollSendError<ExExNotification<N>>>> {
-        if let Some(finished_height) = self.finished_height {
-            match notification {
-                ExExNotification::ChainCommitted { new } => {
-                    // Skip the chain commit notification if the finished height of the ExEx is
-                    // higher than or equal to the tip of the new notification.
-                    // I.e., the ExEx has already processed the notification.
-                    if finished_height.number >= new.tip().number() {
-                        debug!(
-                            target: "exex::manager",
-                            exex_id = %self.id,
-                            %notification_id,
-                            ?finished_height,
-                            new_tip = %new.tip().number(),
-                            "Skipping notification"
-                        );
+        // Skip the chain commit notification if the finished height of the ExEx is higher than
+        // or equal to the tip of the new notification. I.e., the ExEx has already processed the
+        // notification. Always send [ExExNotification::ChainReorged] and
+        // [ExExNotification::ChainReverted], because the ExEx should be aware of the reorgs and
+        // reverts lower than its finished height.
+        if let Some(finished_height) = self.finished_height &&
+            let ExExNotification::ChainCommitted { new } = notification &&
+            finished_height.number >= new.tip().number()
+        {
+            debug!(
+                target: "exex::manager",
+                exex_id = %self.id,
+                %notification_id,
+                ?finished_height,
+                new_tip = %new.tip().number(),
+                "Skipping notification"
+            );
 
-                        self.next_notification_id = notification_id + 1;
-                        return Poll::Ready(Ok(()))
-                    }
-                }
-                // Do not handle [ExExNotification::ChainReorged] and
-                // [ExExNotification::ChainReverted] cases and always send the
-                // notification, because the ExEx should be aware of the reorgs and reverts lower
-                // than its finished height
-                ExExNotification::ChainReorged { .. } | ExExNotification::ChainReverted { .. } => {}
-            }
+            self.next_notification_id = notification_id + 1;
+            return Poll::Ready(Ok(()))
+        }
+
+        // Rewind on every attempt, so the pruner doesn't treat blocks of the new branch as
+        // processed while the revert waits for a slot, and so a height the ExEx reports in the
+        // meantime is rewound too before the revert is sent.
+        let reverted = notification.reverted_chain();
+        if let Some(reverted) = &reverted &&
+            let Some(finished_height) = &mut self.finished_height
+        {
+            rewind_to_fork_block(finished_height, reverted);
         }
 
         debug!(
@@ -181,6 +193,9 @@ impl<N: NodePrimitives> ExExHandle<N> {
             Ok(()) => {
                 self.next_notification_id = notification_id + 1;
                 self.metrics.notifications_sent_total.increment(1);
+                if reverted.is_some() {
+                    self.unacknowledged_reverts += 1;
+                }
                 Poll::Ready(Ok(()))
             }
             Err(err) => Poll::Ready(Err(err)),
@@ -202,6 +217,8 @@ pub struct ExExManagerMetrics {
     buffer_size: Gauge,
     /// Current number of `ExEx`'s on the node.
     num_exexs: Gauge,
+    /// Number of notifications waiting for space in the internal buffer.
+    queued_notifications: Gauge,
 }
 
 /// The execution extension manager.
@@ -223,6 +240,9 @@ pub struct ExExManager<P, N: NodePrimitives> {
 
     /// [`ExExNotification`] channel from the [`ExExManagerHandle`]s.
     handle_rx: UnboundedReceiver<(ExExNotificationSource, ExExNotification<N>)>,
+
+    /// Notifications waiting for space in the internal buffer, in arrival order.
+    queued_notifications: VecDeque<QueuedNotification<N>>,
 
     /// The minimum notification ID currently present in the buffer.
     min_id: usize,
@@ -300,6 +320,8 @@ where
 
             handle_rx,
 
+            queued_notifications: VecDeque::new(),
+
             min_id: 0,
             next_id: 0,
             buffer: VecDeque::with_capacity(max_capacity),
@@ -343,7 +365,9 @@ where
     /// Updates the current buffer capacity and notifies all `is_ready` watchers of the manager's
     /// readiness to receive notifications.
     fn update_capacity(&self) {
-        let capacity = self.max_capacity.saturating_sub(self.buffer.len());
+        let capacity = self
+            .max_capacity
+            .saturating_sub(self.buffer.len().saturating_add(self.queued_notifications.len()));
         self.current_capacity.store(capacity, Ordering::Relaxed);
         self.metrics.current_capacity.set(capacity as f64);
         self.metrics.buffer_size.set(self.buffer.len() as f64);
@@ -359,6 +383,11 @@ where
         let next_id = self.next_id;
         self.buffer.push_back((next_id, notification));
         self.next_id += 1;
+    }
+
+    /// Returns `true` if a new notification can enter the buffer without overtaking queued ones.
+    fn can_push_notification(&self) -> bool {
+        self.queued_notifications.is_empty() && self.buffer.len() < self.max_capacity
     }
 }
 
@@ -405,12 +434,20 @@ where
                 .min_by_key(|num_hash| num_hash.number)
                 .unwrap();
 
-            self.wal.finalize(lowest_finished_height)?;
+            // Queued canonical notifications are read back from the WAL, so their files are kept
+            // even below an ExEx's finished height. File IDs grow in commit order, so the first
+            // queued one is the lowest.
+            let retain_from = self.queued_notifications.iter().find_map(|queued| match queued {
+                QueuedNotification::Wal(file_id) => Some(*file_id),
+                QueuedNotification::Handle(_) => None,
+            });
+            self.wal.finalize_retaining(lowest_finished_height, retain_from)?;
             if self.wal.num_blocks() > self.wal_blocks_warning {
                 warn!(
                     target: "exex::manager",
                     blocks = ?self.wal.num_blocks(),
                     threshold = self.wal_blocks_warning,
+                    queued_notifications = self.queued_notifications.len(),
                     "WAL contains too many blocks and is not getting cleared. That will lead to increased disk space usage. Check that you emit the FinishedHeight event from your ExExes."
                 );
             }
@@ -447,14 +484,16 @@ where
     /// Main loop of the [`ExExManager`]. The order of operations is as follows:
     /// 1. Handle incoming ExEx events. We do it before finalizing the WAL, because it depends on
     ///    the latest state of [`ExExEvent::FinishedHeight`] events.
-    /// 2. Finalize the WAL with the finalized header, if necessary.
-    /// 3. Drain [`ExExManagerHandle`] notifications, push them to the internal buffer and update
-    ///    the internal buffer capacity.
+    /// 2. Receive [`ExExManagerHandle`] notifications and push them to the internal buffer, or
+    ///    queue them if it's full. Blockchain tree notifications are always committed to the WAL,
+    ///    and queued only by file ID.
+    /// 3. Finalize the WAL with the finalized header, if necessary.
+    /// 4. Move queued notifications to the internal buffer in arrival order.
     /// 5. Send notifications from the internal buffer to those ExExes that are ready to receive new
     ///    notifications.
-    /// 5. Remove notifications from the internal buffer that have been sent to **all** ExExes and
+    /// 6. Remove notifications from the internal buffer that have been sent to **all** ExExes and
     ///    update the internal buffer capacity.
-    /// 6. Update the channel with the lowest [`FinishedExExHeight`] among all ExExes.
+    /// 7. Update the channel with the lowest [`FinishedExExHeight`] among all ExExes.
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
 
@@ -462,10 +501,59 @@ where
         for exex in &mut this.exex_handles {
             while let Poll::Ready(Some(event)) = exex.receiver.poll_recv(cx) {
                 debug!(target: "exex::manager", exex_id = %exex.id, ?event, "Received event from ExEx");
-                exex.metrics.events_sent_total.increment(1);
-                match event {
-                    ExExEvent::FinishedHeight(height) => exex.finished_height = Some(height),
+                // Revert receipts come from the notification stream, not from the ExEx.
+                if !matches!(event, ExExEvent::RevertReceived(_)) {
+                    exex.metrics.events_sent_total.increment(1);
                 }
+                match event {
+                    ExExEvent::FinishedHeight(height) if exex.unacknowledged_reverts == 0 => {
+                        exex.finished_height = Some(height)
+                    }
+                    ExExEvent::FinishedHeight(height) => {
+                        debug!(
+                            target: "exex::manager",
+                            exex_id = %exex.id,
+                            ?height,
+                            unacknowledged_reverts = exex.unacknowledged_reverts,
+                            "Ignoring finished height sent before the ExEx received a revert"
+                        );
+                    }
+                    ExExEvent::RevertReceived(_) => {
+                        // Only the stream of this ExEx sends receipts, once per revert it
+                        // receives from the manager.
+                        debug_assert!(exex.unacknowledged_reverts > 0, "unexpected revert receipt");
+                        exex.unacknowledged_reverts = exex.unacknowledged_reverts.saturating_sub(1);
+                    }
+                }
+            }
+        }
+
+        // Drain handle notifications, even when the buffer is full.
+        while let Poll::Ready(Some((source, notification))) = this.handle_rx.poll_recv(cx) {
+            let committed_tip = notification.committed_chain().map(|chain| chain.tip().number());
+            let reverted_tip = notification.reverted_chain().map(|chain| chain.tip().number());
+            debug!(target: "exex::manager", ?committed_tip, ?reverted_tip, "Received new notification");
+
+            // Commit to WAL only notifications from blockchain tree. Pipeline notifications
+            // always contain only finalized blocks.
+            let file_id = match source {
+                ExExNotificationSource::BlockchainTree => {
+                    debug!(target: "exex::manager", ?committed_tip, ?reverted_tip, "Committing notification to WAL");
+                    Some(this.wal.commit(&notification)?)
+                }
+                ExExNotificationSource::Pipeline => {
+                    debug!(target: "exex::manager", ?committed_tip, ?reverted_tip, "Notification was sent from pipeline, skipping WAL commit");
+                    None
+                }
+            };
+
+            if this.can_push_notification() {
+                this.push_notification(notification);
+            } else if let Some(file_id) = file_id {
+                // Keep only the file ID, so a slow ExEx grows the WAL instead of memory.
+                this.queued_notifications.push_back(QueuedNotification::Wal(file_id));
+            } else {
+                this.queued_notifications.push_back(QueuedNotification::Handle(notification));
             }
         }
 
@@ -478,31 +566,17 @@ where
             this.finalize_wal(header)?;
         }
 
-        // Drain handle notifications
-        while this.buffer.len() < this.max_capacity {
-            if let Poll::Ready(Some((source, notification))) = this.handle_rx.poll_recv(cx) {
-                let committed_tip =
-                    notification.committed_chain().map(|chain| chain.tip().number());
-                let reverted_tip = notification.reverted_chain().map(|chain| chain.tip().number());
-                debug!(target: "exex::manager", ?committed_tip, ?reverted_tip, "Received new notification");
-
-                // Commit to WAL only notifications from blockchain tree. Pipeline notifications
-                // always contain only finalized blocks.
-                match source {
-                    ExExNotificationSource::BlockchainTree => {
-                        debug!(target: "exex::manager", ?committed_tip, ?reverted_tip, "Committing notification to WAL");
-                        this.wal.commit(&notification)?;
-                    }
-                    ExExNotificationSource::Pipeline => {
-                        debug!(target: "exex::manager", ?committed_tip, ?reverted_tip, "Notification was sent from pipeline, skipping WAL commit");
-                    }
-                }
-
-                this.push_notification(notification);
-                continue
-            }
-            break
+        // Move queued notifications to the buffer
+        while this.buffer.len() < this.max_capacity &&
+            let Some(queued) = this.queued_notifications.pop_front()
+        {
+            let notification = match queued {
+                QueuedNotification::Wal(file_id) => this.wal.read_notification(file_id)?,
+                QueuedNotification::Handle(notification) => notification,
+            };
+            this.push_notification(notification);
         }
+        this.metrics.queued_notifications.set(this.queued_notifications.len() as f64);
         let buffer_full = this.buffer.len() >= this.max_capacity;
 
         // Advance all poll senders
@@ -655,6 +729,18 @@ impl<N: NodePrimitives> ExExManagerHandle<N> {
     }
 }
 
+/// Moves `block` to the fork block of `reverted` if `reverted` contains it.
+///
+/// A reverted block no longer proves that the ExEx processed the blocks at its height, so it is
+/// replaced by the fork block, which is on both branches. Otherwise, commits of the new branch at
+/// or below the old block would be skipped. The notification stream tracks the ExEx head with a
+/// broader rule, because it also has to decide which reverts the ExEx needs.
+fn rewind_to_fork_block<N: NodePrimitives>(block: &mut BlockNumHash, reverted: &Chain<N>) {
+    if reverted.block_number(block.hash) == Some(block.number) {
+        *block = reverted.fork_block();
+    }
+}
+
 /// Creates a future that resolves once the given watch channel receiver is true.
 async fn make_wait_future(mut rx: watch::Receiver<bool>) -> watch::Receiver<bool> {
     // NOTE(onbjerg): We can ignore the error here, because if the channel is closed, the node
@@ -676,21 +762,35 @@ impl<N: NodePrimitives> Clone for ExExManagerHandle<N> {
     }
 }
 
+/// A notification waiting for space in the [`ExExManager`]'s internal buffer.
+#[derive(Debug)]
+enum QueuedNotification<N: NodePrimitives> {
+    /// A blockchain tree notification stored in the WAL file with this ID.
+    Wal(u32),
+    /// A notification received from an [`ExExManagerHandle`].
+    Handle(ExExNotification<N>),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wal::WalResult;
+    use crate::wal::{WalError, WalResult};
     use alloy_primitives::B256;
-    use futures::{StreamExt, TryStreamExt};
+    use futures::{FutureExt, StreamExt, TryStreamExt};
     use rand::Rng;
+    use reth_chain_state::CanonStateNotification;
     use reth_db_common::init::init_genesis;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_primitives_traits::RecoveredBlock;
     use reth_provider::{
-        providers::BlockchainProvider, test_utils::create_test_provider_factory, BlockReader,
-        BlockWriter, Chain, DBProvider, DatabaseProviderFactory, TransactionVariant,
+        providers::BlockchainProvider,
+        test_utils::{create_test_provider_factory, MockEthProvider},
+        BlockReader, BlockWriter, Chain, DBProvider, DatabaseProviderFactory, TransactionVariant,
     };
-    use reth_testing_utils::generators::{self, random_block, BlockParams};
+    use reth_testing_utils::generators::{
+        self, random_block, random_block_range, BlockParams, BlockRangeParams,
+    };
+    use std::time::Duration;
 
     fn empty_finalized_header_stream() -> ForkChoiceStream<SealedHeader> {
         let (tx, rx) = watch::channel(None);
@@ -1221,6 +1321,155 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_sends_commit_on_other_branch_below_finished_height() {
+        let provider_factory = create_test_provider_factory();
+        init_genesis(&provider_factory).unwrap();
+        let provider = BlockchainProvider::new(provider_factory).unwrap();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let wal = Wal::new(temp_dir.path()).unwrap();
+
+        let (mut exex_handle, _, mut notifications) = ExExHandle::new(
+            "test_exex".to_string(),
+            Default::default(),
+            provider,
+            EthEvmConfig::mainnet(),
+            wal.handle(),
+        );
+
+        let block = |number, hash, parent_hash| {
+            let mut block = RecoveredBlock::<reth_ethereum_primitives::Block>::default();
+            block.set_block_number(number);
+            block.set_hash(hash);
+            block.set_parent_hash(parent_hash);
+            block
+        };
+        let a2 = BlockNumHash::new(2, B256::repeat_byte(0xa2));
+        let a5 = BlockNumHash::new(5, B256::repeat_byte(0xa5));
+        let a3_to_a5 = vec![
+            block(3, B256::repeat_byte(0xa3), a2.hash),
+            block(4, B256::repeat_byte(0xa4), B256::repeat_byte(0xa3)),
+            block(5, a5.hash, B256::repeat_byte(0xa4)),
+        ];
+        let b3 = block(3, B256::repeat_byte(0xb3), a2.hash);
+        let b4 = block(4, B256::repeat_byte(0xb4), b3.hash());
+
+        // The ExEx finished A5, then A3..A5 are reorged to B3.
+        exex_handle.finished_height = Some(a5);
+        let reorg = ExExNotification::ChainReorged {
+            old: Arc::new(Chain::new(a3_to_a5, Default::default(), Default::default())),
+            new: Arc::new(Chain::new(vec![b3], Default::default(), Default::default())),
+        };
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(exex_handle.send(&mut cx, &(0, reorg.clone())).is_ready());
+        assert_eq!(notifications.next().await.unwrap().unwrap(), reorg);
+        assert_eq!(exex_handle.finished_height, Some(a2));
+
+        // B4 is not on the branch of A5, so it must be delivered.
+        let commit = ExExNotification::ChainCommitted {
+            new: Arc::new(Chain::new(vec![b4], Default::default(), Default::default())),
+        };
+        assert!(exex_handle.send(&mut cx, &(1, commit.clone())).is_ready());
+        let received = notifications.next().now_or_never().expect("B4 must be delivered");
+        assert_eq!(received.unwrap().unwrap(), commit);
+    }
+
+    /// A `FinishedHeight` the ExEx sent before receiving a reorg names a reverted block, so the
+    /// manager must rewind or ignore it rather than skip the next commit of the new branch.
+    #[tokio::test]
+    async fn test_ignores_finished_height_sent_before_revert_received() -> eyre::Result<()> {
+        // The ExEx reports A4 either while the reorg waits for a slot or after it's sent.
+        for report_while_reorg_waits in [true, false] {
+            let provider_factory = create_test_provider_factory();
+            init_genesis(&provider_factory)?;
+            let provider = BlockchainProvider::new(provider_factory)?;
+
+            let temp_dir = tempfile::tempdir()?;
+            let wal = Wal::new(temp_dir.path())?;
+
+            let (exex_handle, events_tx, mut notifications) = ExExHandle::new(
+                "test_exex".to_string(),
+                Default::default(),
+                provider.clone(),
+                EthEvmConfig::mainnet(),
+                wal.handle(),
+            );
+            let mut exex_manager = std::pin::pin!(ExExManager::new(
+                provider,
+                vec![exex_handle],
+                10,
+                wal,
+                empty_finalized_header_stream()
+            ));
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+
+            let block = |number, hash, parent_hash| {
+                let mut block = RecoveredBlock::<reth_ethereum_primitives::Block>::default();
+                block.set_block_number(number);
+                block.set_hash(hash);
+                block.set_parent_hash(parent_hash);
+                block
+            };
+            let chain =
+                |blocks| Arc::new(Chain::new(blocks, Default::default(), Default::default()));
+            let a2 = B256::repeat_byte(0xa2);
+            let a3 = block(3, B256::repeat_byte(0xa3), a2);
+            let a4 = block(4, B256::repeat_byte(0xa4), a3.hash());
+            let b3 = block(3, B256::repeat_byte(0xb3), a2);
+            let b4 = block(4, B256::repeat_byte(0xb4), b3.hash());
+            let b3_num_hash = b3.num_hash();
+            let fork_block = BlockNumHash::new(2, a2);
+
+            // The ExEx processes A3 and reports it.
+            let commit_a3 = ExExNotification::ChainCommitted { new: chain(vec![a3.clone()]) };
+            exex_manager.handle().send(ExExNotificationSource::Pipeline, commit_a3.clone())?;
+            assert!(exex_manager.as_mut().poll(&mut cx)?.is_pending());
+            assert_eq!(notifications.try_poll_next_unpin(&mut cx)?, Poll::Ready(Some(commit_a3)));
+            events_tx.send(ExExEvent::FinishedHeight(a3.num_hash()))?;
+
+            // A4 fills the channel, so the reorg of A3..A4 to B3 waits for a slot. The finished
+            // height is rewound already, so the pruner keeps B3.
+            let commit_a4 = ExExNotification::ChainCommitted { new: chain(vec![a4.clone()]) };
+            let reorg = ExExNotification::ChainReorged {
+                old: chain(vec![a3, a4.clone()]),
+                new: chain(vec![b3]),
+            };
+            exex_manager.handle().send(ExExNotificationSource::Pipeline, commit_a4.clone())?;
+            exex_manager.handle().send(ExExNotificationSource::Pipeline, reorg.clone())?;
+            assert!(exex_manager.as_mut().poll(&mut cx)?.is_pending());
+            assert!(exex_manager.as_mut().poll(&mut cx)?.is_pending());
+            assert_eq!(exex_manager.exex_handles[0].finished_height, Some(fork_block));
+
+            // The ExEx takes A4, which frees the slot for the reorg, and reports A4 before taking
+            // the reorg.
+            assert_eq!(notifications.try_poll_next_unpin(&mut cx)?, Poll::Ready(Some(commit_a4)));
+            if report_while_reorg_waits {
+                events_tx.send(ExExEvent::FinishedHeight(a4.num_hash()))?;
+            }
+            assert!(exex_manager.as_mut().poll(&mut cx)?.is_pending());
+            if !report_while_reorg_waits {
+                events_tx.send(ExExEvent::FinishedHeight(a4.num_hash()))?;
+            }
+            let commit_b4 = ExExNotification::ChainCommitted { new: chain(vec![b4]) };
+            exex_manager.handle().send(ExExNotificationSource::Pipeline, commit_b4.clone())?;
+            assert!(exex_manager.as_mut().poll(&mut cx)?.is_pending());
+            assert_eq!(exex_manager.exex_handles[0].finished_height, Some(fork_block));
+
+            // B4 is at the height of the stale A4, so keeping A4 would skip it.
+            assert_eq!(notifications.try_poll_next_unpin(&mut cx)?, Poll::Ready(Some(reorg)));
+            assert!(exex_manager.as_mut().poll(&mut cx)?.is_pending());
+            assert_eq!(notifications.try_poll_next_unpin(&mut cx)?, Poll::Ready(Some(commit_b4)));
+
+            // Once the ExEx has taken the reorg, its finished heights count again.
+            events_tx.send(ExExEvent::FinishedHeight(b3_num_hash))?;
+            assert!(exex_manager.as_mut().poll(&mut cx)?.is_pending());
+            assert_eq!(exex_manager.exex_handles[0].finished_height, Some(b3_num_hash));
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_sends_chain_reorged_notification() {
         let provider_factory = create_test_provider_factory();
         init_genesis(&provider_factory).unwrap();
@@ -1467,8 +1716,8 @@ mod tests {
         manager_handle.send(ExExNotificationSource::Pipeline, make_notif(1)).unwrap();
 
         // Send the "Stuck" Item (Notification #100).
-        // At this point, the Manager loop has skipped the ingestion logic because buffer is full
-        // (buffer_full=true). This item sits in the unbounded 'handle_rx' channel waiting.
+        // At this point, the buffer is full (buffer_full=true), so this item waits in the
+        // manager's queue.
         manager_handle.send(ExExNotificationSource::Pipeline, make_notif(100)).unwrap();
 
         // 3. Relieve Pressure
@@ -1491,5 +1740,333 @@ mod tests {
             result.is_ok(),
             "Deadlock detected! Manager failed to wake up and process Pending Item #100."
         );
+    }
+
+    fn canonical_notifications(count: u64) -> Vec<CanonStateNotification> {
+        random_block_range(
+            &mut generators::rng(),
+            1..=count,
+            BlockRangeParams { tx_count: 0..1, ..Default::default() },
+        )
+        .into_iter()
+        .map(|block| CanonStateNotification::Commit {
+            new: Arc::new(Chain::new(
+                vec![block.try_recover().unwrap()],
+                Default::default(),
+                Default::default(),
+            )),
+        })
+        .collect()
+    }
+
+    fn canonical_manager(wal: Wal) -> ExExManager<MockEthProvider, EthPrimitives> {
+        ExExManager::new(
+            MockEthProvider::default(),
+            vec![],
+            1,
+            wal,
+            empty_finalized_header_stream(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_canonical_notifications_survive_backpressure() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let wal = Wal::new(temp_dir.path())?;
+        let provider = MockEthProvider::<EthPrimitives>::default();
+        let (first, first_events, mut first_notifications) = ExExHandle::new(
+            "first".to_string(),
+            Default::default(),
+            provider.clone(),
+            EthEvmConfig::mainnet(),
+            wal.handle(),
+        );
+        let (second, second_events, mut second_notifications) = ExExHandle::new(
+            "second".to_string(),
+            Default::default(),
+            provider.clone(),
+            EthEvmConfig::mainnet(),
+            wal.handle(),
+        );
+        let mut manager = ExExManager::new(
+            provider,
+            vec![first, second],
+            2,
+            wal,
+            empty_finalized_header_stream(),
+        );
+        let canonical = manager.handle();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut updates = canonical_notifications(16);
+
+        let old = updates.last().unwrap().committed();
+        let mut rng = generators::rng();
+        let replacement = random_block(
+            &mut rng,
+            old.first().number(),
+            BlockParams { parent: Some(old.first().parent_hash()), ..Default::default() },
+        )
+        .try_recover()?;
+        let new = Arc::new(Chain::new(vec![replacement], Default::default(), Default::default()));
+        updates.push(CanonStateNotification::Reorg { old: old.clone(), new: new.clone() });
+        updates.push(CanonStateNotification::Reorg { old: new, new: old });
+        let live_parent = updates.last().unwrap().tip().num_hash();
+
+        // Neither consumer is polled between manager polls, so the manager must keep receiving
+        // tree notifications with its two-entry buffer full.
+        for chunk in updates.chunks(4) {
+            for update in chunk {
+                canonical.send(ExExNotificationSource::BlockchainTree, update.clone().into())?;
+            }
+            assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+            assert!(manager.buffer.len() <= manager.max_capacity);
+            tokio::task::yield_now().await;
+        }
+        assert!(!manager.queued_notifications.is_empty());
+        let expected = updates.into_iter().map(ExExNotification::from).collect::<Vec<_>>();
+        assert_eq!(manager.wal.iter_notifications()?.collect::<WalResult<Vec<_>>>()?, expected);
+
+        // The faster consumer can advance, but the slower one still holds the shared buffer.
+        assert_eq!(
+            first_notifications.try_poll_next_unpin(&mut cx)?,
+            Poll::Ready(Some(expected[0].clone()))
+        );
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        assert!(!manager.queued_notifications.is_empty());
+
+        // No further canonical update is needed to drain the entire queue.
+        let mut finished_height = manager.handle().finished_height();
+        tokio::spawn(manager);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for (index, notification) in expected.iter().enumerate() {
+                if index > 0 {
+                    assert_eq!(first_notifications.try_next().await?, Some(notification.clone()));
+                }
+                assert_eq!(second_notifications.try_next().await?, Some(notification.clone()));
+            }
+            eyre::Ok(())
+        })
+        .await??;
+
+        let block = random_block(
+            &mut rng,
+            live_parent.number + 1,
+            BlockParams { parent: Some(live_parent.hash), ..Default::default() },
+        )
+        .try_recover()?;
+        let live = CanonStateNotification::<EthPrimitives>::Commit {
+            new: Arc::new(Chain::new(vec![block], Default::default(), Default::default())),
+        };
+        let live_head = live.tip().num_hash();
+        canonical.send(ExExNotificationSource::BlockchainTree, live.clone().into())?;
+        let live = ExExNotification::from(live);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            assert_eq!(first_notifications.try_next().await?, Some(live.clone()));
+            assert_eq!(second_notifications.try_next().await?, Some(live));
+            eyre::Ok(())
+        })
+        .await??;
+        assert_eq!(first_notifications.try_poll_next_unpin(&mut cx)?, Poll::Pending);
+        assert_eq!(second_notifications.try_poll_next_unpin(&mut cx)?, Poll::Pending);
+
+        // Persisting and delivering notifications never acknowledges work for the consumers.
+        assert_eq!(*finished_height.borrow(), FinishedExExHeight::NotReady);
+        first_events.send(ExExEvent::FinishedHeight(live_head))?;
+        second_events.send(ExExEvent::FinishedHeight(live_head))?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            finished_height
+                .wait_for(|height| *height == FinishedExExHeight::Height(live_head.number)),
+        )
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_canonical_notifications_follow_queued_handle_notifications() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let wal = Wal::new(temp_dir.path())?;
+        let provider = MockEthProvider::<EthPrimitives>::default();
+        let (exex, _, mut notifications) = ExExHandle::new(
+            "exex".to_string(),
+            Default::default(),
+            provider.clone(),
+            EthEvmConfig::mainnet(),
+            wal.handle(),
+        );
+        let mut manager =
+            ExExManager::new(provider, vec![exex], 1, wal, empty_finalized_header_stream());
+        let canonical = manager.handle();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let updates = canonical_notifications(3);
+        let expected = updates.iter().cloned().map(ExExNotification::from).collect::<Vec<_>>();
+
+        // The second pipeline notification is queued because the buffer is full, and the tree
+        // notification arrives after it.
+        for notification in &expected[..2] {
+            manager.handle.send(ExExNotificationSource::Pipeline, notification.clone())?;
+        }
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        canonical.send(ExExNotificationSource::BlockchainTree, updates[2].clone().into())?;
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+
+        tokio::spawn(manager);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for notification in expected {
+                assert_eq!(notifications.try_next().await?, Some(notification));
+            }
+            eyre::Ok(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_canonical_wal_finalization_keeps_queued_notifications() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let wal = Wal::<EthPrimitives>::new(temp_dir.path())?;
+        let (finalized, finalized_receiver) = watch::channel(None);
+        let mut manager = ExExManager::new(
+            MockEthProvider::<EthPrimitives>::default(),
+            vec![],
+            1,
+            wal,
+            ForkChoiceStream::new(finalized_receiver),
+        );
+        let canonical = manager.handle();
+        let updates = canonical_notifications(3);
+        let header = updates.last().unwrap().tip().clone_sealed_header();
+        let expected = updates.iter().cloned().map(ExExNotification::from).collect::<Vec<_>>();
+        for update in updates {
+            canonical.send(ExExNotificationSource::BlockchainTree, update.into())?;
+        }
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        assert!(matches!(
+            manager.queued_notifications.make_contiguous(),
+            [QueuedNotification::Wal(1), QueuedNotification::Wal(2)]
+        ));
+
+        // Only the notification that already left the queue is finalized.
+        finalized.send(Some(header))?;
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        assert_eq!(
+            manager.wal.iter_notifications()?.collect::<WalResult<Vec<_>>>()?,
+            expected[1..]
+        );
+        assert!(matches!(
+            manager.queued_notifications.make_contiguous(),
+            [QueuedNotification::Wal(2)]
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_canonical_wal_commit_error() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let directory = temp_dir.path().join("wal");
+        let mut manager = canonical_manager(Wal::new(&directory)?);
+        let canonical = manager.handle();
+        canonical.send(
+            ExExNotificationSource::BlockchainTree,
+            canonical_notifications(1).remove(0).into(),
+        )?;
+        reth_fs_util::remove_dir_all(&directory)?;
+
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let Poll::Ready(Err(error)) = Pin::new(&mut manager).poll(&mut cx) else {
+            panic!("expected WAL commit failure")
+        };
+        assert!(matches!(error.downcast_ref::<WalError>(), Some(WalError::FsPathError(_))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_canonical_wal_missing_entry() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let mut manager = canonical_manager(Wal::new(temp_dir.path())?);
+        let canonical = manager.handle();
+        for update in canonical_notifications(2) {
+            canonical.send(ExExNotificationSource::BlockchainTree, update.into())?;
+        }
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        reth_fs_util::remove_file(temp_dir.path().join("1.wal"))?;
+
+        let Poll::Ready(Err(error)) = Pin::new(&mut manager).poll(&mut cx) else {
+            panic!("expected missing WAL entry")
+        };
+        assert!(matches!(error.downcast_ref::<WalError>(), Some(WalError::FileNotFound(1))));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_capacity_accounts_for_queued_notifications() -> eyre::Result<()> {
+        let temp_dir = tempfile::tempdir()?;
+        let wal = Wal::new(temp_dir.path())?;
+        let provider = MockEthProvider::<EthPrimitives>::default();
+        let (exex, _, mut notifications) = ExExHandle::new(
+            "exex".to_string(),
+            Default::default(),
+            provider.clone(),
+            EthEvmConfig::mainnet(),
+            wal.handle(),
+        );
+        let mut manager =
+            ExExManager::new(provider, vec![exex], 2, wal, empty_finalized_header_stream());
+        let mut handle = manager.handle();
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let updates = canonical_notifications(4);
+        let expected = updates.iter().cloned().map(ExExNotification::from).collect::<Vec<_>>();
+
+        for update in updates {
+            handle.send(ExExNotificationSource::BlockchainTree, update.into())?;
+        }
+
+        // Two notifications enter the buffer and two are queued. Delivering the first shrinks the
+        // buffer below max_capacity, but capacity must remain zero while notifications are queued.
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        assert_eq!(manager.buffer.len(), 1);
+        assert_eq!(manager.queued_notifications.len(), 2);
+        assert_eq!(handle.capacity(), 0);
+        assert!(!handle.has_capacity());
+        assert!(handle.poll_ready(&mut cx).is_pending());
+
+        // Draining one notification refills the buffer from the queue and delivers the second,
+        // leaving one buffered and one queued (still at max_capacity).
+        assert_eq!(
+            notifications.try_poll_next_unpin(&mut cx)?,
+            Poll::Ready(Some(expected[0].clone()))
+        );
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        assert_eq!(manager.buffer.len(), 1);
+        assert_eq!(manager.queued_notifications.len(), 1);
+        assert_eq!(handle.capacity(), 0);
+        assert!(!handle.has_capacity());
+        assert!(handle.poll_ready(&mut cx).is_pending());
+
+        // Draining another empties the queue and leaves one slot free in the buffer.
+        assert_eq!(
+            notifications.try_poll_next_unpin(&mut cx)?,
+            Poll::Ready(Some(expected[1].clone()))
+        );
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        assert_eq!(manager.buffer.len(), 1);
+        assert!(manager.queued_notifications.is_empty());
+        assert_eq!(handle.capacity(), 1);
+        assert!(handle.has_capacity());
+        assert!(handle.poll_ready(&mut cx).is_ready());
+
+        assert_eq!(
+            notifications.try_poll_next_unpin(&mut cx)?,
+            Poll::Ready(Some(expected[2].clone()))
+        );
+        assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
+        assert_eq!(handle.capacity(), 2);
+        assert_eq!(
+            notifications.try_poll_next_unpin(&mut cx)?,
+            Poll::Ready(Some(expected[3].clone()))
+        );
+        Ok(())
     }
 }
