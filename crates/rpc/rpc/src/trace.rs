@@ -839,28 +839,28 @@ where
             )
             .into())
         }
-        // Read the head once, so latest..latest selects one block even while the head advances.
-        let latest = self.provider().best_block_number().map_err(EthApiError::from)?;
-        let resolve = |tag: BlockNumberOrTag| -> Result<u64, EthApiError> {
+        // Resolve the other tags before reading the head: safe and finalized only follow the head,
+        // so a head read after them never lies below them and needs no cap.
+        let resolve = |tag: BlockNumberOrTag| -> Result<Option<u64>, EthApiError> {
             if tag.is_latest() {
-                return Ok(latest)
+                return Ok(None)
             }
-            // A safe or finalized block read after the head never lies above it, so a head update
-            // in between can't reverse a range that ends at latest.
             let number = self
                 .provider()
                 .convert_block_number(tag)
                 .map_err(EthApiError::from)?
                 .ok_or(EthApiError::HeaderNotFound(tag.into()))?;
-            Ok(number.min(latest))
+            Ok(Some(number))
         };
         if let Some(tag) = from_tag {
-            filter.from_block = Some(resolve(tag)?);
+            filter.from_block = resolve(tag)?;
         }
         if let Some(tag) = to_tag {
-            filter.to_block = Some(resolve(tag)?);
+            filter.to_block = resolve(tag)?;
         }
-        // An omitted bound means latest too; take it from the same head read.
+        // Read the head once for latest and omitted bounds, so latest..latest selects one block
+        // even while the head advances.
+        let latest = self.provider().best_block_number().map_err(EthApiError::from)?;
         if filter.block_hash.is_none() {
             filter.from_block.get_or_insert(latest);
             filter.to_block.get_or_insert(latest);
@@ -1346,7 +1346,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_filter_resolves_block_tags() {
         let provider = MockEthProvider::default();
         let mut hashes = Vec::new();
