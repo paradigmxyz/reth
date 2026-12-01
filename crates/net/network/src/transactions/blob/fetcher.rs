@@ -30,35 +30,39 @@ use tokio::sync::oneshot;
 /// recomputes every proof, about ten times the cost of validating the blobs.
 pub(super) const DATA_COLUMNS: BlobCellMask = BlobCellMask::from_bits(u64::MAX as u128);
 
-/// Most transactions waiting for their cells.
+// Most transactions waiting for their cells. This bounds the entries, while
+// `MAX_BUFFERED_BYTES` bounds the bodies and cells they hold.
 const MAX_PENDING_TRANSACTIONS: usize = 4096;
 
-/// Most pending transactions one peer's announcements can add, so it can't fill the fetcher alone.
+// Most pending transactions one peer's announcements can add, so it can't fill the fetcher alone:
+// filling it takes 4096 / 64 = 64 peers.
 const MAX_PENDING_PER_PEER: usize = 64;
 
-/// Most bytes of bodies and cells held, or reserved for replies in flight, while transactions wait
-/// for the rest.
+// Most bytes of bodies and cells held, or reserved for replies in flight, while transactions wait
+// for the rest. A transaction holds at most about 0.9 MiB (6 blobs × 64 columns × 2 KiB cells,
+// plus a 128 KiB input and 36 KiB of proofs), so the 64 MiB total fits about 70 of them.
 const MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
 
-/// Most `GetCells` requests in flight.
+// Most `GetCells` requests in flight.
 const MAX_INFLIGHT_REQUESTS: usize = 16;
 
-/// Most `GetCells` requests in flight to one peer, so a slow peer can't hold every request.
+// Most `GetCells` requests in flight to one peer, so a slow peer can't hold every request: the
+// 16 requests in flight are spread over at least 16 / 4 = 4 peers.
 const MAX_INFLIGHT_REQUESTS_PER_PEER: usize = 4;
 
-/// Most cell checks running at once, independent of the requests in flight.
+// Most cell checks running at once, independent of the requests in flight.
 const MAX_CONCURRENT_VERIFICATIONS: usize = 4;
 
-/// Most announcing peers kept per transaction to fetch its cells from.
+// Most announcing peers kept per transaction to fetch its cells from.
 const MAX_PROVIDERS_PER_TRANSACTION: usize = 16;
 
-/// How long a peer has to answer a `GetCells` request.
+// How long a peer has to answer a `GetCells` request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a transaction waits for its body and cells before it's dropped.
+// How long a transaction waits for its body and cells before it's dropped.
 const PENDING_TTL: Duration = Duration::from_secs(120);
 
-/// How often expired transactions are removed.
+// How often expired transactions are removed.
 const EXPIRY_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Fetches the cells of eth/72 blob transactions and checks them against their bodies.
