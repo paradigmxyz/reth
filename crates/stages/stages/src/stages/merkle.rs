@@ -262,7 +262,13 @@ where
 
         let (trie_root, entities_checkpoint) = if range.is_empty() {
             (target_block_root, input.checkpoint().entities_stage_checkpoint().unwrap_or_default())
-        } else if to_block - from_block > threshold || from_block == 1 {
+        } else if to_block - from_block > threshold ||
+            from_block == 1 ||
+            // Only a rebuild completes or clears the tries a paused rebuild left behind.
+            provider
+                .get_stage_checkpoint_progress(StageId::MerkleExecute)?
+                .is_some_and(|buf| !buf.is_empty())
+        {
             let checkpoint = self.resumable_execution_checkpoint(provider, target_block.hash())?;
 
             // if there are more blocks than threshold it is faster to rebuild the trie
@@ -572,11 +578,15 @@ mod tests {
         let mut headers =
             random_header_range(&mut generators::rng(), 0..REBUILD_TARGET + 1, B256::ZERO);
         let mut target = headers.pop().unwrap().header().clone();
+        let storages = db.table::<tables::HashedStorages>().unwrap();
         target.state_root = state_root_prehashed(
-            db.table::<tables::HashedAccounts>()
-                .unwrap()
-                .into_iter()
-                .map(|(key, account)| (key, (account, []))),
+            db.table::<tables::HashedAccounts>().unwrap().into_iter().map(|(key, account)| {
+                let storage = storages
+                    .iter()
+                    .filter(move |(address, _)| *address == key)
+                    .map(|(_, entry)| (entry.key, entry.value));
+                (key, (account, storage))
+            }),
         );
         headers.push(SealedHeader::seal_slow(target));
         db.insert_headers(headers.iter()).unwrap();
@@ -1105,5 +1115,43 @@ mod tests {
         })
         .unwrap();
         assert_eq!(rebuild(&db), accounts.len() as u64);
+    }
+
+    #[reth_concurrency::test]
+    fn a_paused_rebuild_is_not_updated_incrementally() {
+        let db = TestStageDB::default();
+        let accounts = seed_accounts(&db);
+
+        // A rebuild toward a later block pauses after building the first account's storage trie,
+        // then an unwind restores that storage without unwinding the stage checkpoint.
+        let first = *accounts.iter().min_by_key(|address| keccak256(address)).unwrap();
+        let slots = (0..40u64).map(|i| keccak256(i.to_be_bytes())).collect::<Vec<_>>();
+        let storage = |value: u64| {
+            slots
+                .iter()
+                .map(move |slot| StorageEntry::new(*slot, U256::from(value)))
+                .collect::<Vec<_>>()
+        };
+        let account = Account { nonce: 1, ..Default::default() };
+        db.insert_accounts_and_storages([(first, (account, storage(2)))]).unwrap();
+        let checkpoint = pause_rebuild(&db);
+        db.commit_with_provider(|provider| {
+            MerkleStage::default_execution()
+                .save_resumable_execution_checkpoint(provider, &checkpoint, B256::random())
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        db.insert_accounts_and_storages([(first, (account, storage(1)))]).unwrap();
+        insert_rebuild_chain(&db);
+
+        let input = ExecInput {
+            target: Some(REBUILD_TARGET),
+            checkpoint: Some(StageCheckpoint::new(REBUILD_TARGET - 1)),
+        };
+        let output = MerkleStage::new_execution(100_000, 7_000)
+            .execute(&*db.factory.provider_rw().unwrap(), input)
+            .unwrap();
+        assert!(output.done);
     }
 }
