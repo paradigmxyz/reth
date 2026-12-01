@@ -219,11 +219,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             return
         }
         pending.state = State::Idle;
-        let provider = pending
-            .providers
-            .iter()
-            .position(|(provider, _)| *provider == peer)
-            .map(|index| pending.providers.remove(index));
         // The session checked the reply against the request, so it only holds requested columns
         // with whole cells per blob. EIP-8070 lets a peer leave columns out under load, so a short
         // reply has the rest requested.
@@ -235,10 +230,10 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         } else {
             false
         };
-        // A peer that made progress is asked for the rest after the peers not asked yet, while a
-        // failed reply leaves the missing columns to the other providers.
-        if stored {
-            pending.providers.extend(provider);
+        // A failed reply leaves the missing columns to the other providers, while a peer that made
+        // progress keeps its place, so the rest isn't asked from a peer that could poison it.
+        if !stored {
+            pending.providers.retain(|(provider, _)| *provider != peer);
         }
         if !pending.covers_data_columns() {
             self.remove(&hash);
@@ -540,11 +535,13 @@ mod tests {
     async fn short_reply_requests_the_rest() {
         let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
-        let id = PeerId::random();
+        let (id, other) = (PeerId::random(), PeerId::random());
         let (metadata, mut rx) = peer(id);
-        let peers = HashMap::from_iter([(id, metadata)]);
+        let (other_metadata, mut other_rx) = peer(other);
+        let peers = HashMap::from_iter([(id, metadata), (other, other_metadata)]);
         let mut fetcher = BlobFetcher::new();
         fetcher.announce(hash, id, ALL_COLUMNS);
+        fetcher.announce(hash, other, ALL_COLUMNS);
         assert!(fetcher.body(id, tx));
         let mut cx = Context::from_waker(noop_waker_ref());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
@@ -555,6 +552,8 @@ mod tests {
         let (request, response) = next_request(&mut rx);
         let rest = request.cell_mask(0).unwrap();
         assert_eq!(rest.bits(), DATA_COLUMNS.bits() & !sent.bits());
+        // The peer that made progress is asked for the rest, not another provider.
+        assert!(other_rx.try_recv().is_err());
         response.send(Ok(reply(hash, &cells, rest))).unwrap();
         let [(_, tx)] = next_transactions(&mut fetcher, &peers).await.try_into().unwrap();
         assert_eq!(tx.blob_cell_availability().unwrap().get(), DATA_COLUMNS);
