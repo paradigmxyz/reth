@@ -87,6 +87,13 @@ impl Drop for ReadTxnPool {
 #[cfg(test)]
 mod tests {
     use crate::{Environment, WriteFlags};
+    use std::sync::Arc;
+
+    #[cfg(feature = "fuzz")]
+    use reth_concurrency::sync::{thread, Barrier};
+
+    #[cfg(not(feature = "fuzz"))]
+    use std::{sync::Barrier, thread};
 
     /// Opens a fresh test environment.
     fn test_env() -> (tempfile::TempDir, Environment) {
@@ -103,13 +110,15 @@ mod tests {
         tx.commit().unwrap();
     }
 
-    #[test]
+    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+    #[cfg_attr(not(feature = "fuzz"), test)]
     fn get_returns_none_when_empty() {
         let (_dir, env) = test_env();
         assert!(env.ro_txn_pool().pop().is_none());
     }
 
-    #[test]
+    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+    #[cfg_attr(not(feature = "fuzz"), test)]
     fn put_get_roundtrip() {
         let (_dir, env) = test_env();
         seed(&env);
@@ -123,7 +132,8 @@ mod tests {
         let _id = txn.id().unwrap();
     }
 
-    #[test]
+    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+    #[cfg_attr(not(feature = "fuzz"), test)]
     fn pooled_txn_reads_latest_snapshot() {
         let (_dir, env) = test_env();
         seed(&env);
@@ -147,7 +157,8 @@ mod tests {
         assert_eq!(val, Some(*b"val2"));
     }
 
-    #[test]
+    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+    #[cfg_attr(not(feature = "fuzz"), test)]
     fn multiple_put_get_cycles() {
         let (_dir, env) = test_env();
         seed(&env);
@@ -161,7 +172,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+    #[cfg_attr(not(feature = "fuzz"), test)]
     fn concurrent_txns_pool_multiple_handles() {
         let (_dir, env) = test_env();
         seed(&env);
@@ -182,7 +194,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+    #[cfg_attr(not(feature = "fuzz"), test)]
     fn drain_empties_pool() {
         let (_dir, env) = test_env();
         seed(&env);
@@ -197,7 +210,8 @@ mod tests {
         assert!(env.ro_txn_pool().pop().is_none());
     }
 
-    #[test]
+    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+    #[cfg_attr(not(feature = "fuzz"), test)]
     fn committed_txn_is_not_pooled() {
         let (_dir, env) = test_env();
         seed(&env);
@@ -209,19 +223,20 @@ mod tests {
         assert!(env.ro_txn_pool().pop().is_none());
     }
 
-    #[test]
+    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+    #[cfg_attr(not(feature = "fuzz"), test)]
     fn multithreaded_pool_usage() {
         let (_dir, env) = test_env();
         seed(&env);
 
-        let env = std::sync::Arc::new(env);
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let env = Arc::new(env);
+        let barrier = Arc::new(Barrier::new(8));
 
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let env = env.clone();
                 let barrier = barrier.clone();
-                std::thread::spawn(move || {
+                thread::spawn(move || {
                     barrier.wait();
                     for _ in 0..100 {
                         let txn = env.begin_ro_txn().unwrap();
@@ -239,20 +254,21 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+    #[cfg_attr(not(feature = "fuzz"), test)]
     fn multithreaded_mixed_read_write() {
         let (_dir, env) = test_env();
         seed(&env);
 
-        let env = std::sync::Arc::new(env);
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+        let env = Arc::new(env);
+        let barrier = Arc::new(Barrier::new(5));
 
         // Spawn reader threads.
         let mut handles: Vec<_> = (0..4)
             .map(|_| {
                 let env = env.clone();
                 let barrier = barrier.clone();
-                std::thread::spawn(move || {
+                thread::spawn(move || {
                     barrier.wait();
                     for _ in 0..50 {
                         let txn = env.begin_ro_txn().unwrap();
@@ -266,7 +282,7 @@ mod tests {
             .collect();
 
         // Spawn a writer thread.
-        handles.push(std::thread::spawn(move || {
+        handles.push(thread::spawn(move || {
             barrier.wait();
             for i in 0u32..20 {
                 let tx = env.begin_rw_txn().unwrap();
@@ -281,20 +297,21 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+    #[cfg_attr(not(feature = "fuzz"), test)]
     fn multithreaded_concurrent_open_close() {
         let (_dir, env) = test_env();
         seed(&env);
 
-        let env = std::sync::Arc::new(env);
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+        let env = Arc::new(env);
+        let barrier = Arc::new(Barrier::new(16));
 
         // 16 threads each open and close 200 txns — exercises pool contention.
         let handles: Vec<_> = (0..16)
             .map(|_| {
                 let env = env.clone();
                 let barrier = barrier.clone();
-                std::thread::spawn(move || {
+                thread::spawn(move || {
                     barrier.wait();
                     for _ in 0..200 {
                         let txn = env.begin_ro_txn().unwrap();
@@ -312,20 +329,21 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+    #[cfg_attr(not(feature = "fuzz"), test)]
     fn multithreaded_hold_multiple_txns() {
         let (_dir, env) = test_env();
         seed(&env);
 
-        let env = std::sync::Arc::new(env);
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let env = Arc::new(env);
+        let barrier = Arc::new(Barrier::new(8));
 
         // Each thread holds multiple txns open simultaneously, then drops them all.
         let handles: Vec<_> = (0..8)
             .map(|_| {
                 let env = env.clone();
                 let barrier = barrier.clone();
-                std::thread::spawn(move || {
+                thread::spawn(move || {
                     barrier.wait();
                     for _ in 0..20 {
                         let txns: Vec<_> = (0..4).map(|_| env.begin_ro_txn().unwrap()).collect();
@@ -345,12 +363,13 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+    #[cfg_attr(not(feature = "fuzz"), test)]
     fn multithreaded_drain_under_contention() {
         let (_dir, env) = test_env();
         seed(&env);
 
-        let env = std::sync::Arc::new(env);
+        let env = Arc::new(env);
 
         // Fill the pool with handles.
         {
@@ -358,14 +377,14 @@ mod tests {
             drop(txns);
         }
 
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+        let barrier = Arc::new(Barrier::new(5));
 
         // 4 threads racing to get from pool + 1 thread draining.
         let mut handles: Vec<_> = (0..4)
             .map(|_| {
                 let env = env.clone();
                 let barrier = barrier.clone();
-                std::thread::spawn(move || {
+                thread::spawn(move || {
                     barrier.wait();
                     for _ in 0..50 {
                         let _txn = env.begin_ro_txn(); // may or may not get a pooled handle
@@ -374,7 +393,7 @@ mod tests {
             })
             .collect();
 
-        handles.push(std::thread::spawn(move || {
+        handles.push(thread::spawn(move || {
             barrier.wait();
             env.ro_txn_pool().drain();
         }));
@@ -384,7 +403,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+    #[cfg_attr(not(feature = "fuzz"), test)]
     fn pool_overflow_aborts_excess() {
         let dir = tempfile::tempdir().unwrap();
         let env = Environment::builder().set_max_readers(512).open(dir.path()).unwrap();

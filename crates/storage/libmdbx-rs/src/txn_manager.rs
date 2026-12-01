@@ -430,11 +430,17 @@ mod read_transactions {
                         );
                     }
 
-                    // Sleep not more than `READ_TRANSACTIONS_CHECK_INTERVAL`, but at least until
-                    // the closest deadline of an active read transaction
+                    #[cfg(not(all(feature = "fuzz", dst)))]
                     let sleep_duration = READ_TRANSACTIONS_CHECK_INTERVAL.min(
                         self.max_duration - max_active_transaction_duration.unwrap_or_default(),
                     );
+                    // With no active deadline, use the idle interval even if the maximum
+                    // duration is zero. Otherwise, wake for the closest active deadline.
+                    #[cfg(all(feature = "fuzz", dst))]
+                    let sleep_duration = max_active_transaction_duration
+                        .map(|duration| self.max_duration - duration)
+                        .unwrap_or(READ_TRANSACTIONS_CHECK_INTERVAL)
+                        .min(READ_TRANSACTIONS_CHECK_INTERVAL);
                     // Expiration is strictly after the deadline. A zero timeout would keep the
                     // simulator runnable forever without advancing its virtual clock.
                     #[cfg(all(feature = "fuzz", dst))]
@@ -459,14 +465,24 @@ mod read_transactions {
     mod tests {
         use super::*;
         use crate::{Environment, Error, MaxReadTransactionDuration};
+        use tempfile::tempdir;
+
+        #[cfg(feature = "fuzz")]
+        use reth_concurrency::sync::{
+            mpsc,
+            thread::{self, sleep},
+            time::{Duration, Instant},
+        };
+
+        #[cfg(not(feature = "fuzz"))]
         use std::{
             sync::mpsc,
             thread::{self, sleep},
             time::{Duration, Instant},
         };
-        use tempfile::tempdir;
 
-        #[test]
+        #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+        #[cfg_attr(not(feature = "fuzz"), test)]
         fn txn_manager_read_transactions_duration_set() {
             const MAX_DURATION: Duration = Duration::from_secs(1);
 
@@ -559,7 +575,8 @@ mod read_transactions {
         /// Commits and drops read transactions around their timeout while the monitor is timing
         /// them out. The monitor must not hold a lock on the active transactions while waiting
         /// for a transaction lock, otherwise it deadlocks with commit and drop.
-        #[test]
+        #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+        #[cfg_attr(not(feature = "fuzz"), test)]
         fn txn_manager_read_transactions_timeout_commit_drop_race() {
             const MAX_DURATION: Duration = Duration::from_millis(10);
             const THREADS: usize = 16;
@@ -612,7 +629,8 @@ mod read_transactions {
             assert!(read_transactions.timed_out_not_aborted.is_empty());
         }
 
-        #[test]
+        #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+        #[cfg_attr(not(feature = "fuzz"), test)]
         fn txn_manager_read_transactions_duration_unbounded() {
             let dir = tempdir().unwrap();
             let env = Environment::builder()
@@ -626,7 +644,8 @@ mod read_transactions {
             assert!(tx.commit().is_ok())
         }
 
-        #[test]
+        #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+        #[cfg_attr(not(feature = "fuzz"), test)]
         fn read_transaction_monitor_stops_on_last_environment_drop() {
             let dir = tempdir().unwrap();
             let env = Environment::builder()
@@ -645,7 +664,8 @@ mod read_transactions {
             assert!(transactions.upgrade().is_none(), "monitor retained transaction state");
         }
 
-        #[test]
+        #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+        #[cfg_attr(not(feature = "fuzz"), test)]
         fn read_transaction_monitor_shutdown_wakes_waiter() {
             let transactions = Arc::new(ReadTransactions::new(Duration::from_secs(60)));
             let monitor = transactions.start_monitor();

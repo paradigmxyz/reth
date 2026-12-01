@@ -207,6 +207,7 @@ impl Environment {
     ///
     /// ```
     /// # use reth_libmdbx::Environment;
+    /// # let example = || {
     /// let dir = tempfile::tempdir().unwrap();
     /// let env = Environment::builder().open(dir.path()).unwrap();
     /// let info = env.info().unwrap();
@@ -216,6 +217,11 @@ impl Environment {
     /// let total_pgs = info.map_size() / stat.page_size() as usize;
     /// let pgs_in_use = last_pgno - freelist;
     /// let pgs_free = total_pgs - pgs_in_use;
+    /// # };
+    /// # #[cfg(feature = "fuzz")]
+    /// # reth_concurrency::sync::Runtime::new().run(example);
+    /// # #[cfg(not(feature = "fuzz"))]
+    /// # example();
     /// ```
     ///
     /// Note:
@@ -989,7 +995,8 @@ mod tests {
         sync::atomic::{AtomicBool, Ordering},
     };
 
-    #[test]
+    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
+    #[cfg_attr(not(feature = "fuzz"), test)]
     fn test_handle_slow_readers_callback() {
         static CALLED: AtomicBool = AtomicBool::new(false);
 
