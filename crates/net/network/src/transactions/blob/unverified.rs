@@ -6,9 +6,11 @@ use alloy_eips::{
     eip4844::env_settings::EnvKzgSettings,
     eip7594::{BlobCellMask, Cell, CELLS_PER_EXT_BLOB, MAX_BLOBS_PER_TX_FUSAKA},
 };
+use alloy_rlp::Encodable;
 use reth_network_peers::PeerId;
 use reth_transaction_pool::{
     blobstore::{BlobTxCellSidecar, PooledBlobSidecar},
+    validate::DEFAULT_MAX_TX_INPUT_BYTES,
     PoolTransaction,
 };
 
@@ -65,6 +67,14 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
             !sidecar.versioned_hashes().eq(hashes.iter().copied())
         {
             return Err(StoreError::Invalid)
+        }
+        // The pool refuses larger blob transactions by default, measured as it does, so such a body
+        // would only take room. It isn't malformed, since a pool can be set to accept it.
+        let input = tx.input().len().saturating_add(
+            tx.access_list().map(|access_list| access_list.length()).unwrap_or_default(),
+        );
+        if input > DEFAULT_MAX_TX_INPUT_BYTES {
+            return Err(StoreError::TooLarge)
         }
         if self.body.is_some() {
             return Err(StoreError::Duplicate)

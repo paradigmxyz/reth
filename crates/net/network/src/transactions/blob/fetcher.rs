@@ -102,12 +102,23 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     /// Stores the body of a blob transaction that `peer` sent without blobs, if its cells are
     /// being fetched.
     ///
-    /// Returns `false` if the body is malformed.
+    /// Returns `false` if the body is malformed. A body larger than the pool accepts by default
+    /// stops the fetch.
     pub(crate) fn body(&mut self, peer: PeerId, tx: T) -> bool {
+        let hash = *tx.hash();
         // Cells are only fetched for pending transactions, so other bodies would only take room.
-        let Some(pending) = self.pending.get_mut(tx.hash()) else { return true };
-        pending.state == State::Verifying ||
-            !matches!(pending.tx.body(peer, tx), Err(StoreError::Invalid))
+        let Some(pending) = self.pending.get_mut(&hash) else { return true };
+        if pending.state == State::Verifying {
+            return true
+        }
+        match pending.tx.body(peer, tx) {
+            Err(StoreError::Invalid) => false,
+            Err(StoreError::TooLarge) => {
+                self.remove(&hash);
+                true
+            }
+            Ok(()) | Err(StoreError::Duplicate) => true,
+        }
     }
 
     /// Stops fetching the cells of `hash` and drops its body and cells, if any.
@@ -361,12 +372,17 @@ struct BlobFetcherMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_consensus::{Signed, TxEip4844, TxEip4844WithSidecar};
+    use alloy_primitives::Signature;
     use futures::task::noop_waker_ref;
     use reth_eth_wire::{EthNetworkPrimitives, EthVersion};
+    use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_network_api::{PeerKind, PeerRequestSender};
     use reth_network_p2p::error::RequestResult;
+    use reth_primitives_traits::SignerRecoverable;
     use reth_transaction_pool::{
-        blobstore::BlobTxCellSidecar, test_utils::blob_tx_without_blobs, EthPooledTransaction,
+        blobstore::BlobTxCellSidecar, test_utils::blob_tx_without_blobs,
+        validate::DEFAULT_MAX_TX_INPUT_BYTES, EthPooledTransaction,
     };
     use tokio::sync::mpsc;
 
@@ -538,6 +554,28 @@ mod tests {
         }
         let verified = next_transactions(&mut fetcher, &Peers::default()).await;
         assert_eq!(verified.len(), 2);
+    }
+
+    #[test]
+    fn oversized_body_stops_the_fetch() {
+        let (_, cells) = blob_tx_without_blobs(1);
+        let tx = TxEip4844 {
+            blob_versioned_hashes: cells.versioned_hashes().collect(),
+            input: vec![0; DEFAULT_MAX_TX_INPUT_BYTES + 1].into(),
+            ..Default::default()
+        };
+        let tx = Signed::new_unhashed(
+            TxEip4844WithSidecar { tx, sidecar: cells.without_blobs().into() },
+            Signature::test_signature(),
+        );
+        let pooled = PooledTransactionVariant::Eip4844(tx).try_into_recovered().unwrap();
+        let tx = EthPooledTransaction::from_pooled(pooled);
+        let id = PeerId::random();
+        let mut fetcher = BlobFetcher::new();
+        fetcher.announce(*tx.hash(), id, ALL_COLUMNS);
+        // The body isn't malformed, so its peer isn't reported.
+        assert!(fetcher.body(id, tx.clone()));
+        assert!(!fetcher.pending.contains_key(tx.hash()));
     }
 
     #[tokio::test]
