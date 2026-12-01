@@ -164,7 +164,8 @@ where
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match ready!(self.project().stream.poll_next(cx)) {
             Some(Ok(IngressECIESValue::Message(body))) => Poll::Ready(Some(Ok(body))),
-            Some(other) => Poll::Ready(Some(Err(io::Error::other(format!(
+            Some(Err(err)) => Poll::Ready(Some(Err(io::Error::other(err)))),
+            Some(Ok(other)) => Poll::Ready(Some(Err(io::Error::other(format!(
                 "ECIES stream protocol error: expected message, received {other:?}"
             ))))),
             None => Poll::Ready(None),
@@ -201,7 +202,7 @@ mod tests {
     use super::*;
     use crate::codec::MAX_FRAME_SIZE;
     use reth_network_peers::pk2id;
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::net::{TcpListener, TcpStream, UnixStream};
 
     #[tokio::test]
     async fn can_write_and_read() {
@@ -309,5 +310,29 @@ mod tests {
 
         let err = ECIESStream::incoming(incoming, server_key).await.unwrap_err();
         assert!(matches!(err.inner(), ECIESErrorImpl::UnreadableStream), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn read_error_keeps_ecies_error_as_source() {
+        let (client_io, server_io) = UnixStream::pair().unwrap();
+        let server_key = SecretKey::new(&mut rand::rng());
+        let server_id = pk2id(&server_key.public_key());
+        let client_key = SecretKey::new(&mut rand::rng());
+        let (client, server) = tokio::join!(
+            ECIESStream::connect(client_io, client_key, server_id),
+            ECIESStream::incoming(server_io, server_key),
+        );
+        let (mut client, mut server) = (client.unwrap(), server.unwrap());
+
+        // A frame header whose MAC does not match.
+        client.stream.write_buffer_mut().extend_from_slice(&[0; 32]);
+        client.flush().await.unwrap();
+
+        let err = server.try_next().await.unwrap_err();
+        let source = err.get_ref().and_then(|source| source.downcast_ref::<ECIESError>());
+        assert!(
+            matches!(source.map(ECIESError::inner), Some(ECIESErrorImpl::TagCheckHeaderFailed)),
+            "{err:?}"
+        );
     }
 }
