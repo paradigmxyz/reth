@@ -2277,7 +2277,7 @@ mod tests {
         assert!(matches!(err, PoolErrorKind::SpammerExceededCapacity(s) if *s == sender));
 
         let pool = testing_pool();
-        assert!(pool.add_external_transactions(pooled).await.iter().all(Result::is_ok));
+        assert!(pool.add_external_transactions(pooled.clone()).await.iter().all(Result::is_ok));
         assert!(pool.add_reorged_transactions(reorged).await.iter().all(Result::is_ok));
         let txs = pool.all_transactions_by_sender(sender);
         assert_eq!(transaction_nonces(&txs.pending), (0..=16).collect::<Vec<_>>());
@@ -2285,6 +2285,15 @@ mod tests {
 
         // Above the sender's pooled transactions there is no gap to fill, so the limit applies.
         let results = pool.add_reorged_transactions(vec![tx(17)]).await;
+        let err = &results[0].as_ref().unwrap_err().kind;
+        assert!(matches!(err, PoolErrorKind::SpammerExceededCapacity(s) if *s == sender));
+
+        // Behind a missing reorged nonce the limit applies too: with nonce 0 missing and the sender
+        // at the limit, nonce 1 doesn't close the gap.
+        let pool = testing_pool();
+        let at_limit = (2..=17).map(tx).collect();
+        assert!(pool.add_external_transactions(at_limit).await.iter().all(Result::is_ok));
+        let results = pool.add_reorged_transactions(vec![tx(1)]).await;
         let err = &results[0].as_ref().unwrap_err().kind;
         assert!(matches!(err, PoolErrorKind::SpammerExceededCapacity(s) if *s == sender));
     }

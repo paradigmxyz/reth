@@ -2018,12 +2018,16 @@ impl<T: PoolTransaction> AllTransactions<T> {
             // Reject transactions if sender's capacity is exceeded.
             // If transaction's nonce matches on-chain nonce always let it through.
             // Replacements of an existing transaction don't increase the sender's count.
-            // A reorged transaction below one of the sender's pooled transactions is let through,
-            // otherwise those would be left behind a nonce gap.
+            // A reorged transaction that extends the sender's gapless run and sits below one of
+            // its pooled transactions is let through, otherwise those would be left behind a gap.
             if current_txs >= self.max_account_slots &&
                 transaction.nonce() > on_chain_nonce &&
                 !self.txs.contains_key(&transaction.transaction_id) &&
                 !(reorged &&
+                    transaction
+                        .transaction_id
+                        .unchecked_ancestor()
+                        .is_some_and(|id| self.txs.contains_key(&id)) &&
                     self.descendant_txs_exclusive(&transaction.transaction_id)
                         .next()
                         .is_some())
