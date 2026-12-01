@@ -313,25 +313,18 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         self.bytes -= reserved;
         pending.state = State::Idle;
         // The session checked the reply against the request, so it only holds requested columns
-        // with whole cells per blob. EIP-8070 lets a peer leave columns out under load, so a short
-        // reply has the rest requested.
-        let stored = if let Some(Cells { cells, cell_mask, .. }) = response &&
-            let Some(cells) = cells.into_iter().next()
+        // with whole cells per blob, which fit in the bytes reserved for it. EIP-8070 lets a peer
+        // leave columns out under load, so a short reply has the rest requested.
+        if let Some(Cells { cells, cell_mask, .. }) = response &&
+            let Some(cells) = cells.into_iter().next() &&
+            let mask = cell_mask.mask_at(0).map(BlobCellMask::new).unwrap_or_default() &&
+            let Ok(size) = pending.tx.cells(mask, cells)
         {
-            let mask = cell_mask.mask_at(0).map(BlobCellMask::new).unwrap_or_default();
-            // The reply fits in the bytes reserved for it, since it only holds requested columns.
-            if let Ok(size) = pending.tx.cells(mask, cells) {
-                self.bytes += size;
-                true
-            } else {
-                false
-            }
+            self.bytes += size;
         } else {
-            false
-        };
-        // A failed reply leaves the missing columns to the other providers, while a peer that made
-        // progress keeps its place, so the rest isn't asked from a peer that could poison it.
-        if !stored {
+            // A failed reply leaves the missing columns to the other providers, while a peer that
+            // made progress keeps its place, so the rest isn't asked from a peer that could poison
+            // it.
             pending.providers.retain(|(provider, _)| *provider != peer);
         }
         if !pending.covers_data_columns() {
