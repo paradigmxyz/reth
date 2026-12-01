@@ -551,8 +551,8 @@ pub struct Discv4Service {
     /// Currently active endpoint proof verification lookups to specific nodes.
     ///
     /// Entries here means we've proven the peer's endpoint but haven't completed our end of the
-    /// endpoint proof
-    pending_lookup: HashMap<PeerId, (Instant, LookupContext)>,
+    /// endpoint proof. The record is the endpoint the lookup challenged.
+    pending_lookup: HashMap<PeerId, (Instant, NodeRecord, LookupContext)>,
     /// Currently active `FindNode` requests
     pending_find_nodes: HashMap<PeerId, FindNodeRequest>,
     /// Currently active ENR requests
@@ -1349,7 +1349,12 @@ impl Discv4Service {
             // if node has been proven, this means we've received a pong and verified its endpoint
             // proof. We've also sent a pong above to verify our endpoint proof, so we can now
             // send our find_nodes request if PingReason::Lookup
-            if is_proven && let Some((_, ctx)) = self.pending_lookup.remove(&record.id) {
+            // Only a ping from the endpoint the lookup challenged completes it.
+            if is_proven &&
+                let Entry::Occupied(lookup) = self.pending_lookup.entry(record.id) &&
+                lookup.get().1.into_ipv4_mapped().udp_addr() == record.udp_addr()
+            {
+                let (_, _, ctx) = lookup.remove();
                 if self.pending_find_nodes.contains_key(&record.id) {
                     // there's already another pending request, unmark it so the next round can
                     // try to send it
@@ -1500,7 +1505,7 @@ impl Discv4Service {
                 // our side of the endpoint proof verification.
                 // Start the lookup timer here - and evict accordingly. Note that this is a separate
                 // timer than the ping_request timer.
-                self.pending_lookup.insert(node.id, (Instant::now(), ctx));
+                self.pending_lookup.insert(node.id, (Instant::now(), node, ctx));
             }
             PingReason::AtCapacity => match self.on_entry(node.id, |entry| entry.record) {
                 // Inserted while the ping was pending, so this pong is its endpoint proof.
@@ -1810,9 +1815,9 @@ impl Discv4Service {
         }
 
         let mut failed_lookups = Vec::new();
-        self.pending_lookup.retain(|node_id, (lookup_sent_at, _)| {
+        self.pending_lookup.retain(|node_id, (lookup_sent_at, challenged, _)| {
             if now.duration_since(*lookup_sent_at) > self.config.request_timeout {
-                failed_lookups.push(*node_id);
+                failed_lookups.push((*node_id, *challenged));
                 return false
             }
             true
@@ -1821,8 +1826,13 @@ impl Discv4Service {
         if !failed_lookups.is_empty() {
             // remove nodes that failed the e2e lookup process, so we can restart it
             trace!(target: "discv4", num=%failed_lookups.len(), "evicting nodes due to failed lookup");
-            for node_id in failed_lookups {
-                self.remove_node(node_id);
+            for (node_id, challenged) in failed_lookups {
+                // Keep an entry that was replaced at another endpoint while the lookup waited.
+                if self.on_entry(node_id, |entry| entry.matches_udp_endpoint(&challenged)) ==
+                    Some(true)
+                {
+                    self.remove_node(node_id);
+                }
             }
         }
 
@@ -3612,7 +3622,7 @@ mod tests {
 
         let ctx = service.pending_find_nodes.values().next().unwrap().lookup_context.clone();
 
-        service.pending_lookup.insert(record.id, (Instant::now(), ctx));
+        service.pending_lookup.insert(record.id, (Instant::now(), record, ctx));
 
         assert_eq!(service.pending_lookup.len(), 1);
 
@@ -3976,6 +3986,22 @@ mod tests {
         );
         assert!(!service.pending_enr_requests.contains_key(&record.id));
         assert_eq!(service.on_entry(record.id, NodeEntry::is_expired), Some(true));
+    }
+
+    #[tokio::test]
+    async fn test_expired_lookup_keeps_replaced_entry() {
+        let (_discv4, mut service) = create_discv4().await;
+        let challenged = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
+        let replacement = NodeRecord::new("127.0.0.1:30304".parse().unwrap(), challenged.id);
+        let ctx = LookupContext::new(kad_key(PeerId::random()), [], None);
+
+        // The entry was replaced while the lookup waited for the reciprocal ping.
+        insert_proven_node(&mut service, replacement);
+        service.pending_lookup.insert(challenged.id, (Instant::now(), challenged, ctx));
+
+        service.evict_expired_requests(Instant::now() + service.config.request_timeout * 2);
+        assert!(service.pending_lookup.is_empty());
+        assert_eq!(service.on_entry(challenged.id, |entry| entry.record), Some(replacement));
     }
 
     #[tokio::test]
