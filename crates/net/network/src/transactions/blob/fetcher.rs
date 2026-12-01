@@ -20,6 +20,7 @@ use reth_network_api::PeerRequest;
 use reth_network_peers::PeerId;
 use reth_transaction_pool::PoolTransaction;
 use std::{
+    cmp::Reverse,
     pin::Pin,
     task::{Context, Poll},
     time::{Duration, Instant},
@@ -134,7 +135,8 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     /// being fetched.
     ///
     /// Returns `false` if the body is malformed. A body larger than the pool accepts by default or
-    /// that doesn't fit stops the fetch, since the body isn't fetched again.
+    /// past its sender's share stops the fetch, since the body isn't fetched again. A full buffer
+    /// evicts bodies of the peers holding the most to make room.
     pub(crate) fn body(&mut self, peer: PeerId, tx: T) -> bool {
         let hash = *tx.hash();
         // Cells are only fetched for pending transactions, so other bodies would only take room.
@@ -143,11 +145,14 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             return true
         }
         let sent = self.bytes_by_peer.get(&peer).copied().unwrap_or_default();
-        let room = (MAX_BUFFERED_BYTES - self.bytes).min(MAX_BUFFERED_BYTES_PER_PEER - sent);
-        match pending.tx.body(peer, tx, room) {
+        match pending.tx.body(peer, tx, MAX_BUFFERED_BYTES_PER_PEER - sent) {
             Ok(size) => {
                 self.bytes += size;
                 *self.bytes_by_peer.entry(peer).or_default() += size;
+                while self.bytes > MAX_BUFFERED_BYTES && self.evict(&hash) {}
+                if self.bytes > MAX_BUFFERED_BYTES {
+                    self.remove(&hash);
+                }
                 true
             }
             Err(StoreError::Invalid) => false,
@@ -309,6 +314,24 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         }
         self.metrics.expired.increment(expired.len() as u64);
         expired.len()
+    }
+
+    // Drops the oldest body, other than `keep`'s, of the peer holding the most bytes, so peers
+    // flooding bodies that never finish evict their own first. Returns whether one was dropped.
+    fn evict(&mut self, keep: &B256) -> bool {
+        let oldest = self
+            .pending
+            .iter()
+            .filter(|(hash, _)| *hash != keep)
+            .filter_map(|(hash, pending)| {
+                let held = self.bytes_by_peer.get(&pending.tx.sender()?).copied()?;
+                Some((*hash, held, pending.created))
+            })
+            .max_by_key(|&(_, held, created)| (held, Reverse(created)));
+        let Some((hash, ..)) = oldest else { return false };
+        self.remove(&hash);
+        self.metrics.evicted.increment(1);
+        true
     }
 
     // Stores the cells of a reply, keeping `peer` as a provider only if the reply brought cells.
@@ -520,6 +543,8 @@ struct BlobFetcherMetrics {
     invalid: Counter,
     /// Transactions dropped before their body and cells arrived.
     expired: Counter,
+    /// Transactions whose body was dropped to make room for another.
+    evicted: Counter,
 }
 
 #[cfg(test)]
@@ -773,7 +798,7 @@ mod tests {
         assert!(fetcher.body(id, tx.clone()));
         assert!(!fetcher.pending.contains_key(tx.hash()));
 
-        // Neither is a body that doesn't fit, which stops the fetch too.
+        // Neither is a body that doesn't fit with nothing else to evict, which stops the fetch too.
         let (tx, _) = blob_tx_without_blobs(1);
         fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
         fetcher.bytes = MAX_BUFFERED_BYTES;
@@ -791,6 +816,28 @@ mod tests {
         fetcher.announce(*tx.hash(), other, BlobCellMask::ALL);
         assert!(fetcher.body(other, tx.clone()));
         assert_eq!(fetcher.bytes_by_peer[&other], fetcher.pending[tx.hash()].tx.bytes());
+
+        // A full buffer evicts a body of the peer holding the most to make room.
+        let mut fetcher = BlobFetcher::new();
+        let [(largest, _), (smaller, _), (new, _)] = [3, 1, 2].map(blob_tx_without_blobs);
+        let sizes = [&largest, &smaller].map(|tx| {
+            let id = PeerId::random();
+            fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
+            assert!(fetcher.body(id, tx.clone()));
+            fetcher.pending[tx.hash()].tx.bytes()
+        });
+        let new_size = UnverifiedBlobTx::default().body(id, new.clone(), usize::MAX).unwrap();
+        let others = MAX_BUFFERED_BYTES - sizes.iter().sum::<usize>() - new_size + 1;
+        fetcher.bytes += others;
+        fetcher.announce(*new.hash(), id, BlobCellMask::ALL);
+        assert!(fetcher.body(id, new.clone()));
+        assert!(!fetcher.pending.contains_key(largest.hash()));
+        assert!(
+            fetcher.pending.contains_key(smaller.hash()) &&
+                fetcher.pending.contains_key(new.hash())
+        );
+        fetcher.bytes -= others;
+        assert_consistent(&fetcher);
     }
 
     #[tokio::test]
