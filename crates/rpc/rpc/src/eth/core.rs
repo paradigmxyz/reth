@@ -1872,6 +1872,10 @@ mod tests {
 
     /// `eth_estimateGas` moves its blocking IO permit into its blocking task, so dropping the
     /// request does not free the permit.
+    ///
+    /// Skipped under DST: the blocking task then runs on a Shuttle thread, which needs a Shuttle
+    /// test rather than this test's own tokio runtime.
+    #[cfg(not(dst))]
     #[test]
     fn estimate_gas_permit_stays_with_blocking_task() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
