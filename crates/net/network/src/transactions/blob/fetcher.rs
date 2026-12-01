@@ -8,7 +8,7 @@
 use super::{error::StoreError, unverified::UnverifiedBlobTx};
 use crate::transactions::{announcement::TransactionAnnouncement, PeerMetadata};
 use alloy_consensus::constants::EIP4844_TX_TYPE_ID;
-use alloy_eips::eip7594::{BlobCellMask, Cell, CELLS_PER_EXT_BLOB};
+use alloy_eips::eip7594::{BlobCellMask, CELLS_PER_EXT_BLOB};
 use alloy_primitives::{
     map::{hash_map::Entry, B256Map, FbBuildHasher, HashMap},
     B256,
@@ -38,10 +38,14 @@ const MAX_PENDING_TRANSACTIONS: usize = 4096;
 // filling it takes 4096 / 64 = 64 peers.
 const MAX_PENDING_PER_PEER: usize = 64;
 
-// Most bytes of bodies and cells held, or reserved for replies in flight, while transactions wait
-// for the rest. A transaction holds at most about 0.9 MiB (6 blobs × 64 columns × 2 KiB cells,
-// plus a 128 KiB input and 36 KiB of proofs), so the 64 MiB total fits about 70 of them.
+// Most bytes held for stored bodies, each charged with the cells it still needs. A transaction
+// takes at most about 0.9 MiB (6 blobs × 64 columns × 2 KiB cells, plus a 128 KiB input and
+// 36 KiB of proofs), so the 64 MiB total fits about 70 of them.
 const MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
+
+// Most bytes held for the bodies one peer sent, so it can't fill the buffer alone: filling it
+// takes 64 / 16 = 4 peers.
+const MAX_BUFFERED_BYTES_PER_PEER: usize = MAX_BUFFERED_BYTES / 4;
 
 // Most `GetCells` requests in flight.
 const MAX_INFLIGHT_REQUESTS: usize = 16;
@@ -72,8 +76,10 @@ pub(crate) struct BlobFetcher<T> {
     pending: B256Map<Pending<T>>,
     // Pending transactions added by each peer's announcements.
     added_by_peer: HashMap<PeerId, usize>,
-    // Bytes of the bodies and cells held by pending transactions, and reserved for their requests.
+    // Bytes held for the stored bodies.
     bytes: usize,
+    // Bytes held for the bodies each peer sent.
+    bytes_by_peer: HashMap<PeerId, usize>,
     // `GetCells` requests in flight, polled for their replies.
     requests: FuturesUnordered<RequestFuture>,
     // Number of `requests` sent to each peer, since the boxed futures don't expose their peer. A
@@ -102,6 +108,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             pending: Default::default(),
             added_by_peer: Default::default(),
             bytes: 0,
+            bytes_by_peer: Default::default(),
             requests: Default::default(),
             requests_by_peer: Default::default(),
             next_request_id: 0,
@@ -135,9 +142,12 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         if pending.state == State::Verifying {
             return true
         }
-        match pending.tx.body(peer, tx, MAX_BUFFERED_BYTES.saturating_sub(self.bytes)) {
+        let sent = self.bytes_by_peer.get(&peer).copied().unwrap_or_default();
+        let room = (MAX_BUFFERED_BYTES - self.bytes).min(MAX_BUFFERED_BYTES_PER_PEER - sent);
+        match pending.tx.body(peer, tx, room) {
             Ok(size) => {
                 self.bytes += size;
+                *self.bytes_by_peer.entry(peer).or_default() += size;
                 true
             }
             Err(StoreError::Invalid) => false,
@@ -154,12 +164,8 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     /// Every dropped fetch goes through here, which releases its bytes and its peer's slot.
     pub(crate) fn remove(&mut self, hash: &B256) {
         if let Some(pending) = self.pending.remove(hash) {
-            // A reply to a removed fetch is ignored, so its reservation is released now.
-            if let State::Requested { reserved, .. } = pending.state {
-                self.bytes -= reserved;
-            }
-            self.bytes -= pending.tx.bytes();
-            decrement(&mut self.added_by_peer, pending.added_by);
+            release(&mut self.bytes, &mut self.bytes_by_peer, &pending.tx);
+            decrement(&mut self.added_by_peer, pending.added_by, 1);
         }
     }
 
@@ -195,7 +201,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 self.added_by_peer.get(id).copied().unwrap_or_default() < MAX_PENDING_PER_PEER
             });
             if let Some(heir) = heir {
-                decrement(&mut self.added_by_peer, *peer);
+                decrement(&mut self.added_by_peer, *peer, 1);
                 *self.added_by_peer.entry(heir).or_default() += 1;
                 pending.added_by = heir;
             } else {
@@ -227,7 +233,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
 
         while let Poll::Ready(Some((hash, peer, id, response))) = self.requests.poll_next_unpin(cx)
         {
-            decrement(&mut self.requests_by_peer, peer);
+            decrement(&mut self.requests_by_peer, peer, 1);
             self.on_response(hash, peer, id, response);
         }
 
@@ -309,22 +315,18 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     fn on_response(&mut self, hash: B256, peer: PeerId, id: u64, response: Option<Cells>) {
         // A reply to a fetch that expired since only belongs to that fetch.
         let Some(pending) = self.pending.get_mut(&hash) else { return };
-        let reserved = match pending.state {
-            State::Requested { id: sent, reserved } if sent == id => reserved,
-            _ => return,
-        };
-        self.bytes -= reserved;
+        if pending.state != (State::Requested { id }) {
+            return
+        }
         pending.state = State::Idle;
         // The session checked the reply against the request, so it only holds requested columns
-        // with whole cells per blob, which fit in the bytes reserved for it. EIP-8070 lets a peer
+        // with whole cells per blob, which the body's bytes already cover. EIP-8070 lets a peer
         // leave columns out under load, so a short reply has the rest requested.
-        if let Some(Cells { cells, cell_mask, .. }) = response &&
-            let Some(cells) = cells.into_iter().next() &&
-            let mask = cell_mask.mask_at(0).map(BlobCellMask::new).unwrap_or_default() &&
-            let Ok(size) = pending.tx.cells(mask, cells)
-        {
-            self.bytes += size;
-        } else {
+        let stored = response.and_then(|Cells { cells, cell_mask, .. }| {
+            let mask = cell_mask.mask_at(0).map(BlobCellMask::new).unwrap_or_default();
+            pending.tx.cells(mask, cells.into_iter().next()?).ok()
+        });
+        if stored.is_none() {
             // A failed reply leaves the missing columns to the other providers, while a peer that
             // made progress keeps its place, so the rest isn't asked from a peer that could poison
             // it.
@@ -344,7 +346,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             }
             if pending.state != State::Verifying && pending.tx.is_ready(DATA_COLUMNS) {
                 let tx = std::mem::take(&mut pending.tx);
-                self.bytes -= tx.bytes();
+                release(&mut self.bytes, &mut self.bytes_by_peer, &tx);
                 pending.state = State::Verifying;
                 queued = true;
                 self.verifications.push(Box::pin(verify(hash, tx)));
@@ -367,15 +369,13 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 continue
             }
             // Cells are only requested once the body arrived, so a peer can't hold the fetcher
-            // with cells of bodies it never sends. The reply's bytes are reserved when it's
-            // requested, so a reply always fits and isn't fetched twice.
-            let Some(blobs) = pending.tx.blobs() else { continue };
+            // with cells of bodies it never sends, and their bytes are already held for them.
+            if pending.tx.blobs().is_none() {
+                continue
+            }
             let sent = pending.candidates().find_map(|(peer, requested)| {
-                let size = requested.count() * blobs * size_of::<Cell>();
                 let inflight = self.requests_by_peer.get(&peer).copied().unwrap_or_default();
-                if self.bytes + size > MAX_BUFFERED_BYTES ||
-                    inflight >= MAX_INFLIGHT_REQUESTS_PER_PEER
-                {
+                if inflight >= MAX_INFLIGHT_REQUESTS_PER_PEER {
                     return None
                 }
                 let (tx, rx) = oneshot::channel();
@@ -384,14 +384,13 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                     response: tx,
                 };
                 peers.get(&peer)?.request_tx.try_send(request).ok()?;
-                Some((peer, rx, size))
+                Some((peer, rx))
             });
-            let Some((peer, rx, reserved)) = sent else { continue };
+            let Some((peer, rx)) = sent else { continue };
             *self.requests_by_peer.entry(peer).or_default() += 1;
-            self.bytes += reserved;
             let id = self.next_request_id;
             self.next_request_id += 1;
-            pending.state = State::Requested { id, reserved };
+            pending.state = State::Requested { id };
             queued = true;
             self.requests.push(Box::pin(async move {
                 let response = tokio::time::timeout(REQUEST_TIMEOUT, rx)
@@ -415,13 +414,25 @@ async fn verify<T: PoolTransaction + 'static>(
     (hash, result)
 }
 
-// Decrements the count of `peer`, removing it at zero.
-fn decrement(counts: &mut HashMap<PeerId, usize>, peer: PeerId) {
+// Decrements the count of `peer` by `by`, removing it at zero.
+fn decrement(counts: &mut HashMap<PeerId, usize>, peer: PeerId, by: usize) {
     if let Entry::Occupied(mut entry) = counts.entry(peer) {
-        *entry.get_mut() -= 1;
+        *entry.get_mut() -= by;
         if *entry.get() == 0 {
             entry.remove();
         }
+    }
+}
+
+// Releases the bytes held for the body of `tx`, from the total and from its sender.
+fn release<T: PoolTransaction>(
+    bytes: &mut usize,
+    bytes_by_peer: &mut HashMap<PeerId, usize>,
+    tx: &UnverifiedBlobTx<T>,
+) {
+    *bytes -= tx.bytes();
+    if let Some(sender) = tx.sender() {
+        decrement(bytes_by_peer, sender, tx.bytes());
     }
 }
 
@@ -493,8 +504,8 @@ impl<T: PoolTransaction> Pending<T> {
 enum State {
     // Nothing: its cells can be requested.
     Idle,
-    // The reply to the `GetCells` request `id`, with the bytes reserved for its cells.
-    Requested { id: u64, reserved: usize },
+    // The reply to the `GetCells` request `id`.
+    Requested { id: u64 },
     // The check of its cells.
     Verifying,
 }
@@ -589,16 +600,14 @@ mod tests {
 
     // Checks that the byte, slot and request counts match the fetches they count.
     fn assert_consistent(fetcher: &BlobFetcher<EthPooledTransaction>) {
-        let reserved = |state| match state {
-            State::Requested { reserved, .. } => reserved,
-            State::Idle | State::Verifying => 0,
-        };
-        let bytes = fetcher
-            .pending
-            .values()
-            .map(|pending| pending.tx.bytes() + reserved(pending.state))
-            .sum::<usize>();
-        assert_eq!(fetcher.bytes, bytes);
+        let mut bytes_by_peer = HashMap::<PeerId, usize>::default();
+        for pending in fetcher.pending.values() {
+            if let Some(sender) = pending.tx.sender() {
+                *bytes_by_peer.entry(sender).or_default() += pending.tx.bytes();
+            }
+        }
+        assert_eq!(fetcher.bytes, bytes_by_peer.values().sum::<usize>());
+        assert_eq!(fetcher.bytes_by_peer, bytes_by_peer);
         let mut added_by_peer = HashMap::<PeerId, usize>::default();
         for pending in fetcher.pending.values() {
             *added_by_peer.entry(pending.added_by).or_default() += 1;
@@ -771,6 +780,17 @@ mod tests {
         assert!(fetcher.body(id, tx.clone()));
         assert!(!fetcher.pending.contains_key(tx.hash()));
         assert_eq!(fetcher.bytes, MAX_BUFFERED_BYTES);
+
+        // Nor one past its sender's share, while another peer's body still fits.
+        fetcher.bytes = 0;
+        fetcher.bytes_by_peer.insert(id, MAX_BUFFERED_BYTES_PER_PEER);
+        fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
+        assert!(fetcher.body(id, tx.clone()));
+        assert!(!fetcher.pending.contains_key(tx.hash()));
+        let other = PeerId::random();
+        fetcher.announce(*tx.hash(), other, BlobCellMask::ALL);
+        assert!(fetcher.body(other, tx.clone()));
+        assert_eq!(fetcher.bytes_by_peer[&other], fetcher.pending[tx.hash()].tx.bytes());
     }
 
     #[tokio::test]
@@ -920,14 +940,14 @@ mod tests {
         fetcher.announce(hash, id, BlobCellMask::ALL);
         assert!(fetcher.body(id, tx));
         // The last cells arrive, but the provider leaves before a check slot frees up.
-        fetcher.pending.get_mut(&hash).unwrap().state = State::Requested { id: 0, reserved: 0 };
+        fetcher.pending.get_mut(&hash).unwrap().state = State::Requested { id: 0 };
         fetcher.on_response(hash, id, 0, Some(reply(hash, &cells, DATA_COLUMNS)));
         fetcher.drop_peer(&id);
         assert_eq!(next_transactions(&mut fetcher, &Peers::default()).await.len(), 1);
     }
 
     #[tokio::test]
-    async fn full_buffer_defers_requests_until_the_reply_fits() {
+    async fn stored_body_gets_its_cells_in_a_full_buffer() {
         let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
         let id = PeerId::random();
@@ -936,47 +956,17 @@ mod tests {
         let mut fetcher = BlobFetcher::new();
         fetcher.announce(hash, id, BlobCellMask::ALL);
         assert!(fetcher.body(id, tx));
-        let body = fetcher.bytes;
-        let reply_size = DATA_COLUMNS.count() * size_of::<Cell>();
-        // Other fetches leave one byte less than the reply needs.
-        let others = MAX_BUFFERED_BYTES - body - reply_size + 1;
+        // The body's cells were charged with it, so other bodies filling the buffer can't stall
+        // the fetch.
+        let others = MAX_BUFFERED_BYTES - fetcher.bytes;
         fetcher.bytes += others;
         let mut cx = Context::from_waker(noop_waker_ref());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
-        assert!(rx.try_recv().is_err());
-
-        // Once the reply fits, its bytes are reserved until it arrives.
-        fetcher.bytes -= others;
-        assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut rx);
-        assert_eq!(fetcher.bytes, body + reply_size);
-        assert_consistent(&fetcher);
         response.send(Ok(reply(hash, &cells, request.cell_mask(0).unwrap()))).unwrap();
         assert_eq!(next_transactions(&mut fetcher, &peers).await.len(), 1);
-        assert_eq!(fetcher.bytes, 0);
-        assert_consistent(&fetcher);
-    }
-
-    #[tokio::test]
-    async fn removed_fetch_releases_its_reservation() {
-        let (tx, cells) = blob_tx_without_blobs(1);
-        let hash = *tx.hash();
-        let id = PeerId::random();
-        let (metadata, mut rx) = peer(id);
-        let peers = HashMap::from_iter([(id, metadata)]);
-        let mut fetcher = BlobFetcher::new();
-        fetcher.announce(hash, id, BlobCellMask::ALL);
-        assert!(fetcher.body(id, tx));
-        let mut cx = Context::from_waker(noop_waker_ref());
-        assert!(fetcher.poll(&mut cx, &peers).is_pending());
-        let (request, response) = next_request(&mut rx);
-
-        // The late reply to the removed fetch is ignored, so it can't release the bytes again.
-        fetcher.remove(&hash);
-        assert_eq!(fetcher.bytes, 0);
-        response.send(Ok(reply(hash, &cells, request.cell_mask(0).unwrap()))).unwrap();
-        assert!(fetcher.poll(&mut cx, &peers).is_pending());
-        assert_eq!(fetcher.bytes, 0);
+        assert_eq!(fetcher.bytes, others);
+        fetcher.bytes -= others;
         assert_consistent(&fetcher);
     }
 
