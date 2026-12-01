@@ -1879,7 +1879,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn create_access_list_fills_fee_cap_from_tip() {
         let sender = Address::repeat_byte(0x11);
         let provider = MockEthProvider::default()
@@ -1910,7 +1910,7 @@ mod tests {
         assert_eq!(result.gas_used, U256::from(21_000));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn create_access_list_keeps_base_fee_for_zero_tip() {
         let sender = Address::repeat_byte(0x11);
         let contract = Address::repeat_byte(0xaa);
@@ -1955,7 +1955,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unpriced_estimate_runs_at_zero_base_fee() {
         let contract = Address::repeat_byte(0xaa);
         let provider = MockEthProvider::default()
@@ -1993,7 +1993,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn zero_priority_fee_call_runs_free() {
         let contract = Address::repeat_byte(0xaa);
         let provider = MockEthProvider::default()
@@ -2361,7 +2361,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn legacy_gas_price_prices_blob_call() {
         let sender = Address::repeat_byte(0x11);
         let contract = Address::repeat_byte(0xaa);
@@ -2414,7 +2414,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn blob_call_with_authorization_list_is_rejected() {
         let sender = Address::repeat_byte(0x11);
         let contract = Address::repeat_byte(0xaa);
