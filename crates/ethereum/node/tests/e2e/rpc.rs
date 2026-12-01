@@ -1394,3 +1394,35 @@ async fn test_mine_signed() -> eyre::Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn debug_trace_call_rejects_withdrawals() -> eyre::Result<()> {
+    let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
+    let provider = node.rpc_provider();
+    for withdrawals in [
+        serde_json::json!([]),
+        serde_json::json!([{
+            "index": "0x0", "validatorIndex": "0x0", "address": Address::ZERO, "amount": "0x1"
+        }]),
+    ] {
+        for tx_index in [None, Some("0x0")] {
+            let opts = serde_json::json!({
+                "blockOverrides": { "withdrawals": withdrawals }, "txIndex": tx_index
+            });
+            let err = provider
+                .raw_request::<_, serde_json::Value>(
+                    "debug_traceCall".into(),
+                    (TransactionRequest::default(), "latest", opts),
+                )
+                .await
+                .unwrap_err();
+            let err = err.as_error_resp().unwrap();
+            assert_eq!(err.code, -32602);
+            assert_eq!(
+                err.message,
+                "block override \"withdrawals\" is not supported for this RPC method"
+            );
+        }
+    }
+    Ok(())
+}
