@@ -756,8 +756,12 @@ where
 
             if let Some((error, mut deadline)) = this.pending_backfill_error.take() {
                 if notifications_closed || deadline.as_mut().poll(cx).is_ready() {
-                    // A consumer may retry after Err; it must still catch up before live delivery.
-                    this.pending_check_backfill = true;
+                    // Timeouts remain retryable; a closed channel cannot supply the reversion.
+                    this.pending_check_backfill = !notifications_closed;
+                    if notifications_closed {
+                        this.backfill_job = None;
+                        this.drop_pending_notifications();
+                    }
                     return Poll::Ready(Some(Err(error.into())))
                 }
                 this.pending_backfill_error = Some((error, deadline));
@@ -2403,6 +2407,24 @@ mod tests {
             assert!(notifications.backfill_job.is_none());
             if matches!(mode, "closed" | "timeout" | "timeout before fork") {
                 if mode == "closed" {
+                    let undelivered = random_block(
+                        &mut rng,
+                        10,
+                        BlockParams {
+                            parent: Some(blocks[8].hash()),
+                            tx_count: Some(0),
+                            ..Default::default()
+                        },
+                    )
+                    .try_recover()?;
+                    tx.send(ExExNotification::ChainCommitted {
+                        new: Arc::new(Chain::new(
+                            [undelivered],
+                            Default::default(),
+                            BTreeMap::new(),
+                        )),
+                    })
+                    .await?;
                     notifications.notifications.receiver.close();
                 } else {
                     tokio::time::advance(REWIND_NOTIFICATION_TIMEOUT).await;
@@ -2417,7 +2439,15 @@ mod tests {
                     )
                 ));
                 assert_eq!(notifications.exex_head.block, delivered.num_hash());
-                assert!(notifications.pending_check_backfill);
+                if mode == "closed" {
+                    assert!(!notifications.pending_check_backfill);
+                    assert!(notifications.backfill_job.is_none());
+                    assert!(notifications.pending_notifications.is_empty());
+                    assert_eq!(notifications.next().await.transpose()?, None);
+                    assert_eq!(notifications.next().await.transpose()?, None);
+                } else {
+                    assert!(notifications.pending_check_backfill);
+                }
                 if !catch_up_prefix {
                     continue
                 }
