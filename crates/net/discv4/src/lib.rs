@@ -2183,6 +2183,12 @@ pub(crate) async fn send_loop(
 /// Rate limits the number of incoming packets from individual IPs to 1 packet/second
 const MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP: usize = 60usize;
 
+/// Maximum number of IPs with a packet counter at the same time.
+///
+/// The UDP source address of a packet can be spoofed, so the counters must not grow with the
+/// number of distinct IPs. At the limit, the counter of the least recently seen IP is dropped.
+const MAX_TRACKED_INCOMING_IPS: u32 = 16_384;
+
 /// Continuously awaits new incoming messages and sends them back through the channel.
 ///
 /// The receive loop enforces primitive rate limiting for IPs to prevent message spams from
@@ -2297,7 +2303,7 @@ struct ReceiveCache {
     ///
     /// This is used to count the number of messages received from a given IP address within an
     /// interval.
-    ip_messages: HashMap<IpAddr, usize>,
+    ip_messages: reth_lru::LruMap<IpAddr, usize>,
     /// Valid packet hashes paired with their canonical source IP.
     ///
     /// A replay from another IP must not suppress the genuine packet from the expected source.
@@ -2321,9 +2327,11 @@ impl ReceiveCache {
 
     /// Increases the counter for the given IP address and returns the new count.
     fn inc_ip(&mut self, ip: IpAddr) -> usize {
-        let ctn = self.ip_messages.entry(ip).or_default();
-        *ctn = ctn.saturating_add(1);
-        *ctn
+        // `get_or_insert` returns `None` only for a map without capacity, which counts nothing.
+        self.ip_messages.get_or_insert(ip, usize::default).map_or(1, |ctn| {
+            *ctn = ctn.saturating_add(1);
+            *ctn
+        })
     }
 
     /// Returns true if we previously received the packet from this IP.
@@ -2341,7 +2349,10 @@ impl ReceiveCache {
 
 impl Default for ReceiveCache {
     fn default() -> Self {
-        Self { ip_messages: Default::default(), unique_packets: reth_lru::LruMap::new(32) }
+        Self {
+            ip_messages: reth_lru::LruMap::new(MAX_TRACKED_INCOMING_IPS),
+            unique_packets: reth_lru::LruMap::new(32),
+        }
     }
 }
 
@@ -2860,6 +2871,53 @@ mod tests {
         // so the genuine packet still gets through
         handler.handle_packet(&packet, src).await;
         assert!(matches!(rx.try_recv(), Ok(IngressEvent::Packet(_, _))));
+    }
+
+    #[test]
+    fn test_ip_counters_are_bounded() {
+        let mut cache = ReceiveCache::default();
+        let tick = MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP / 2;
+        let limit = MAX_TRACKED_INCOMING_IPS;
+        let ip = |i: u32| IpAddr::from(Ipv4Addr::from(i));
+
+        // one IP goes over the rate limit
+        let busy = ip(0);
+        for _ in 0..=MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP {
+            cache.inc_ip(busy);
+        }
+
+        // distinct IPs fill the cache up to the limit
+        for i in 1..limit {
+            assert_eq!(cache.inc_ip(ip(i)), 1);
+        }
+        assert_eq!(cache.ip_messages.len(), limit as usize);
+
+        // a packet from the busy IP makes it the most recently seen one, so further distinct IPs
+        // drop the counters of the oldest IPs and not the counter of the busy IP
+        let busy_count = MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP + 2;
+        assert_eq!(cache.inc_ip(busy), busy_count);
+        for i in limit..limit + 2 {
+            assert_eq!(cache.inc_ip(ip(i)), 1);
+        }
+        assert_eq!(cache.ip_messages.len(), limit as usize);
+        assert_eq!(cache.ip_messages.peek(&ip(1)), None);
+        assert_eq!(cache.ip_messages.peek(&ip(2)), None);
+        assert_eq!(cache.ip_messages.peek(&busy), Some(&busy_count));
+
+        // a tick lowers the counters and forgets the IPs that sent less than a tick
+        cache.tick_ips(tick);
+        assert_eq!(cache.ip_messages.len(), 1);
+        assert_eq!(cache.ip_messages.peek(&busy), Some(&(busy_count - tick)));
+
+        // a tick keeps the order of the IPs that stay
+        let other = ip(1);
+        for _ in 0..tick {
+            cache.inc_ip(other);
+        }
+        cache.inc_ip(busy);
+        cache.tick_ips(tick);
+        assert_eq!(cache.ip_messages.peek_oldest(), Some((&other, &0)));
+        assert_eq!(cache.ip_messages.peek_newest(), Some((&busy, &(busy_count + 1 - 2 * tick))));
     }
 
     #[tokio::test]
