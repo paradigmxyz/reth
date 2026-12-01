@@ -21,8 +21,7 @@ use alloy_rpc_types_eth::{
     AccessListResult, TransactionReceipt, TransactionRequest,
 };
 use alloy_rpc_types_trace::geth::{
-    CallConfig, ChainBlockTraceResult, GethDebugBuiltInTracerType, GethDebugTracingOptions,
-    GethTrace, TraceResult,
+    CallConfig, ChainBlockTraceResult, GethDebugTracingOptions, GethTrace, TraceResult,
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use reth_chain_state::ExecutedBlock;
@@ -381,8 +380,13 @@ async fn test_debug_trace_call_tracer_log_index() -> eyre::Result<()> {
         for receipt in [&first, &second] {
             for (tracer, config) in [
                 ("callTracer", serde_json::json!({ "withLog": true })),
+                ("callTracer", serde_json::json!([false, true])),
                 ("erc7562Tracer", serde_json::json!({ "withLog": true })),
+                ("erc7562Tracer", serde_json::json!([null, [], true])),
                 ("muxTracer", serde_json::json!({ "callTracer": { "withLog": true } })),
+                ("muxTracer", serde_json::json!({ "callTracer": [false, true] })),
+                ("muxTracer", serde_json::json!({ "erc7562Tracer": { "withLog": true } })),
+                ("muxTracer", serde_json::json!({ "erc7562Tracer": [null, [], true] })),
             ] {
                 let opts = serde_json::from_value(serde_json::json!({
                     "tracer": tracer, "tracerConfig": config
@@ -392,14 +396,11 @@ async fn test_debug_trace_call_tracer_log_index() -> eyre::Result<()> {
                 let logs = match trace {
                     GethTrace::CallTracer(frame) => frame.logs,
                     GethTrace::Erc7562Tracer(frame) => frame.logs,
-                    GethTrace::MuxTracer(mut frame) => {
-                        let GethTrace::CallTracer(frame) =
-                            frame.0.remove(&GethDebugBuiltInTracerType::CallTracer.into()).unwrap()
-                        else {
-                            panic!("expected mux call trace")
-                        };
-                        frame.logs
-                    }
+                    GethTrace::MuxTracer(frame) => match frame.0.into_values().next().unwrap() {
+                        GethTrace::CallTracer(frame) => frame.logs,
+                        GethTrace::Erc7562Tracer(frame) => frame.logs,
+                        _ => panic!("expected mux call logs"),
+                    },
                     _ => panic!("expected call logs"),
                 };
                 let indices = logs.iter().map(|log| log.index.unwrap()).collect::<Vec<_>>();

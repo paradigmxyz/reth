@@ -11,8 +11,8 @@ use alloy_rpc_types_eth::{
 use alloy_rpc_types_trace::{
     common::TraceResult,
     geth::{
-        GethDebugBuiltInTracerType, GethDebugTracerConfig, GethDebugTracerType,
-        GethDebugTracingCallOptions, GethDebugTracingOptions,
+        erc7562::Erc7562Config, CallConfig, GethDebugBuiltInTracerType, GethDebugTracerConfig,
+        GethDebugTracerType, GethDebugTracingCallOptions, GethDebugTracingOptions,
     },
 };
 use evm2::evm::StateChangeSource;
@@ -1713,18 +1713,18 @@ fn runs_js_tracer(tracer: &GethDebugTracerType, config: &GethDebugTracerConfig) 
 /// validates the config.
 fn records_call_logs(tracer: &GethDebugTracerType, config: &GethDebugTracerConfig) -> bool {
     match tracer {
-        GethDebugTracerType::BuiltInTracer(
-            GethDebugBuiltInTracerType::CallTracer | GethDebugBuiltInTracerType::Erc7562Tracer,
-        ) => config.0.get("withLog").and_then(serde_json::Value::as_bool) == Some(true),
         GethDebugTracerType::BuiltInTracer(GethDebugBuiltInTracerType::MuxTracer) => {
             let mut config = &config.0;
             // Each mux object has at most one nested mux, so only that chain needs walking.
             while let Some(mux) = config.as_object() {
-                if ["callTracer", "erc7562Tracer"].iter().any(|tracer| {
-                    mux.get(*tracer)
-                        .and_then(|config| config.get("withLog"))
-                        .and_then(serde_json::Value::as_bool) ==
-                        Some(true)
+                if [
+                    (GethDebugBuiltInTracerType::CallTracer, "callTracer"),
+                    (GethDebugBuiltInTracerType::Erc7562Tracer, "erc7562Tracer"),
+                ]
+                .into_iter()
+                .any(|(tracer, name)| {
+                    mux.get(name)
+                        .is_some_and(|config| tracer_config_records_call_logs(tracer, config))
                 }) {
                     return true
                 }
@@ -1732,6 +1732,25 @@ fn records_call_logs(tracer: &GethDebugTracerType, config: &GethDebugTracerConfi
                 config = nested;
             }
             false
+        }
+        GethDebugTracerType::BuiltInTracer(tracer) => {
+            tracer_config_records_call_logs(*tracer, &config.0)
+        }
+        _ => false,
+    }
+}
+
+/// Uses the inspector's config decoders, including their positional representations.
+fn tracer_config_records_call_logs(
+    tracer: GethDebugBuiltInTracerType,
+    config: &serde_json::Value,
+) -> bool {
+    match tracer {
+        GethDebugBuiltInTracerType::CallTracer => {
+            CallConfig::deserialize(config).is_ok_and(|config| config.with_log == Some(true))
+        }
+        GethDebugBuiltInTracerType::Erc7562Tracer => {
+            Erc7562Config::deserialize(config).is_ok_and(|config| config.with_log == Some(true))
         }
         _ => false,
     }
@@ -2281,5 +2300,45 @@ mod tests {
             &GethDebugBuiltInTracerType::MuxTracer.into(),
             &GethDebugTracerConfig(config)
         ));
+    }
+
+    #[test]
+    fn records_call_logs_positional_configs() {
+        for (tracer, config, expected) in [
+            (GethDebugBuiltInTracerType::CallTracer, serde_json::json!([false, true]), true),
+            (GethDebugBuiltInTracerType::CallTracer, serde_json::json!([false, false]), false),
+            (GethDebugBuiltInTracerType::CallTracer, serde_json::json!([false, null]), false),
+            (GethDebugBuiltInTracerType::Erc7562Tracer, serde_json::json!([null, [], true]), true),
+            (
+                GethDebugBuiltInTracerType::Erc7562Tracer,
+                serde_json::json!([null, [], false]),
+                false,
+            ),
+            (GethDebugBuiltInTracerType::Erc7562Tracer, serde_json::json!([null, [], null]), false),
+        ] {
+            let tracer = GethDebugTracerType::BuiltInTracer(tracer);
+            let opts = GethDebugTracingOptions {
+                tracer: Some(tracer.clone()),
+                tracer_config: GethDebugTracerConfig(config.clone()),
+                ..Default::default()
+            };
+            DebugInspector::new(opts).unwrap();
+            assert_eq!(
+                records_call_logs(&tracer, &GethDebugTracerConfig(config.clone())),
+                expected
+            );
+
+            let mut config = serde_json::json!({ tracer.as_str(): config });
+            for _ in 0..3 {
+                assert_eq!(
+                    records_call_logs(
+                        &GethDebugBuiltInTracerType::MuxTracer.into(),
+                        &GethDebugTracerConfig(config.clone())
+                    ),
+                    expected
+                );
+                config = serde_json::json!({ "muxTracer": config });
+            }
+        }
     }
 }
