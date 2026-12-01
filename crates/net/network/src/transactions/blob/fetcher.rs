@@ -323,13 +323,14 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         self.expire(now)
     }
 
-    // Drops the oldest body, other than `keep`'s, of the peer holding the most bytes, so peers
-    // flooding bodies that never finish evict their own first. Returns whether one was dropped.
+    // Drops the earliest announced fetch, other than `keep`, of the peer holding the most bytes, so
+    // peers flooding bodies that never finish evict their own first. Fetches with every data
+    // column are kept, since they only wait for a check slot. Returns whether one was dropped.
     fn evict(&mut self, keep: &B256) -> bool {
         let oldest = self
             .pending
             .iter()
-            .filter(|(hash, _)| *hash != keep)
+            .filter(|(hash, pending)| *hash != keep && !pending.tx.is_ready(DATA_COLUMNS))
             .filter_map(|(hash, pending)| {
                 let held = self.bytes_by_peer.get(&pending.tx.sender()?).copied()?;
                 Some((*hash, held, pending.created))
@@ -843,6 +844,32 @@ mod tests {
             fetcher.pending.contains_key(smaller.hash()) &&
                 fetcher.pending.contains_key(new.hash())
         );
+        fetcher.bytes -= others;
+        assert_consistent(&fetcher);
+    }
+
+    #[test]
+    fn eviction_keeps_assembled_transactions() {
+        let mut fetcher = BlobFetcher::new();
+        let (holder, other) = (PeerId::random(), PeerId::random());
+        let [(ready, cells), (incomplete, _), (new, _)] = [3, 2, 1].map(blob_tx_without_blobs);
+        for tx in [&ready, &incomplete] {
+            fetcher.announce(*tx.hash(), holder, BlobCellMask::ALL);
+            assert!(fetcher.body(holder, tx.clone()));
+        }
+        // The older fetch has every data column and only waits for a check slot.
+        let hash = *ready.hash();
+        let pending = fetcher.pending.get_mut(&hash).unwrap();
+        pending.created -= Duration::from_secs(1);
+        pending.state = State::Requested { id: 0 };
+        fetcher.on_response(hash, holder, 0, Some(reply(hash, &cells, DATA_COLUMNS)));
+        let new_size = UnverifiedBlobTx::default().body(other, new.clone(), usize::MAX).unwrap();
+        let others = MAX_BUFFERED_BYTES - fetcher.bytes - new_size + 1;
+        fetcher.bytes += others;
+        fetcher.announce(*new.hash(), other, BlobCellMask::ALL);
+        assert!(fetcher.body(other, new.clone()));
+        assert!(fetcher.pending.contains_key(&hash) && fetcher.pending.contains_key(new.hash()));
+        assert!(!fetcher.pending.contains_key(incomplete.hash()));
         fetcher.bytes -= others;
         assert_consistent(&fetcher);
     }
