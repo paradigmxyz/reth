@@ -3857,8 +3857,8 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for EngineSpanParents {
     }
 }
 
-#[tokio::test]
-async fn test_downloaded_invalid_ancestor_reports_latest_valid_hash() {
+#[reth_concurrency::test]
+fn test_downloaded_invalid_ancestor_reports_latest_valid_hash() {
     for invalid_timestamp in [false, true] {
         let mut harness = TestHarness::new(MAINNET.clone());
         let blocks = harness.block_builder.get_executed_blocks(0..8).collect();
@@ -3891,15 +3891,10 @@ async fn test_downloaded_invalid_ancestor_reports_latest_valid_hash() {
             safe_block_hash: B256::ZERO,
             finalized_block_hash: B256::ZERO,
         };
-        assert!(harness
-            .tree
-            .on_forkchoice_updated(state, None)
-            .unwrap()
-            .outcome
-            .await
-            .unwrap()
-            .payload_status
-            .is_syncing());
+        assert_eq!(
+            harness.tree.on_forkchoice_updated(state, None).unwrap().outcome.forkchoice_status(),
+            ForkchoiceStatus::Syncing
+        );
 
         // This harness has a nonexecuting EVM. Pass the consensus failure through the
         // same error handler used when inserting a downloaded block fails validation.
@@ -3918,7 +3913,8 @@ async fn test_downloaded_invalid_ancestor_reports_latest_valid_hash() {
             .on_forkchoice_updated(state, None)
             .unwrap()
             .outcome
-            .await
+            .now_or_never()
+            .unwrap()
             .unwrap()
             .payload_status;
         assert!(status.is_invalid());
@@ -3926,7 +3922,7 @@ async fn test_downloaded_invalid_ancestor_reports_latest_valid_hash() {
     }
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_backfill_downloads_only_missing_parent_gap() {
     let mut harness = TestHarness::new(MAINNET.clone());
     let blocks: Vec<_> = harness.block_builder.get_executed_blocks(0..6).collect();
@@ -3955,7 +3951,7 @@ fn test_backfill_downloads_only_missing_parent_gap() {
     );
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_backfill_downloads_fork_parent_at_tip_height() {
     for engine_kind in [EngineApiKind::Ethereum, EngineApiKind::OpStack] {
         let mut harness = TestHarness::new(MAINNET.clone());
@@ -3995,7 +3991,7 @@ fn test_backfill_downloads_fork_parent_at_tip_height() {
     }
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_future_timestamp_error_does_not_cache_invalid_header() {
     let mut harness = TestHarness::new(MAINNET.clone());
     let parent_hash = harness.tree.state.tree_state.canonical_block_hash();
