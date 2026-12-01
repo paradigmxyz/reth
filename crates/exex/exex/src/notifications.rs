@@ -629,6 +629,13 @@ where
         self.exex_head.block = old.fork_block();
         Some(ExExNotification::ChainReverted { old })
     }
+
+    /// Cancels backfill and preserves its error while waiting for the published reversion.
+    fn wait_for_rewind(&mut self, error: BlockExecutionError) {
+        self.backfill_job = None;
+        self.pending_backfill_error =
+            Some((error, Box::pin(tokio::time::sleep(REWIND_NOTIFICATION_TIMEOUT))));
+    }
 }
 
 /// Receives the notifications that the [`ExExManager`](crate::ExExManager) sends to one `ExEx`.
@@ -742,12 +749,9 @@ where
             // A later provider reorg can already have removed the delivered head. Wait for
             // its notification before backfilling, rather than attaching the new branch to it.
             if this.pending_check_backfill && this.pending_backfill_error.is_none() {
-                this.pending_backfill_error = Some((
-                    BlockExecutionError::other(ProviderError::from(ConsistentViewError::Reorged {
-                        block: this.exex_head.block.hash,
-                    })),
-                    Box::pin(tokio::time::sleep(REWIND_NOTIFICATION_TIMEOUT)),
-                ));
+                this.wait_for_rewind(BlockExecutionError::other(ProviderError::from(
+                    ConsistentViewError::Reorged { block: this.exex_head.block.hash },
+                )));
             }
 
             if let Some((error, mut deadline)) = this.pending_backfill_error.take() {
@@ -761,6 +765,21 @@ where
                 match ready!(backfill_job.poll_next_unpin(cx)) {
                     Some(Ok(chain)) => {
                         debug!(target: "exex::notifications", range = ?chain.range(), "Backfill job returned a chain");
+                        let mut parent = this.exex_head.block;
+                        let connected = chain.blocks_iter().all(|block| {
+                            let connected = block.parent_hash() == parent.hash &&
+                                block.number().checked_sub(1) == Some(parent.number);
+                            parent = block.num_hash();
+                            connected
+                        });
+                        if !connected {
+                            debug!(target: "exex::notifications", head = ?this.exex_head.block, "Discarding disconnected backfill batch");
+                            this.wait_for_rewind(BlockExecutionError::other(ProviderError::from(
+                                ConsistentViewError::Reorged { block: this.exex_head.block.hash },
+                            )));
+                            cx.waker().wake_by_ref();
+                            return Poll::Pending
+                        }
                         this.exex_head.block = chain.tip().num_hash();
                         return Poll::Ready(Some(Ok(ExExNotification::ChainCommitted {
                             new: Arc::new(chain),
@@ -773,11 +792,7 @@ where
                             this.backfill_error_can_precede_rewind(&error)?
                         {
                             debug!(target: "exex::notifications", %error, "Waiting for published rewind notification");
-                            this.backfill_job = None;
-                            this.pending_backfill_error = Some((
-                                error,
-                                Box::pin(tokio::time::sleep(REWIND_NOTIFICATION_TIMEOUT)),
-                            ));
+                            this.wait_for_rewind(error);
                             cx.waker().wake_by_ref();
                             return Poll::Pending
                         }
@@ -2287,6 +2302,147 @@ mod tests {
         assert_eq!(new.first().parent_hash(), blocks[5].hash());
         assert_eq!(new.tip().hash(), replacement[2].hash());
         assert_eq!(notifications.next().await.transpose()?, None);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn backfill_reorg_after_head_check_preserves_delivered_chain() -> eyre::Result<()> {
+        for mode in ["reorg", "mixed batch", "closed", "timeout"] {
+            let temp = tempfile::tempdir()?;
+            let wal = Wal::new(temp.path())?;
+            let provider = MockEthProvider::default().with_genesis_block();
+            let mut rng = generators::rng();
+            let mut parent = provider.chain_spec.genesis_hash();
+            let blocks = (1..=9)
+                .map(|number| {
+                    let block = random_block(
+                        &mut rng,
+                        number,
+                        BlockParams {
+                            parent: Some(parent),
+                            tx_count: Some(0),
+                            ..Default::default()
+                        },
+                    )
+                    .try_recover()
+                    .unwrap();
+                    parent = block.hash();
+                    provider.add_block(block.hash(), block.sealed_block().clone().into_block());
+                    block
+                })
+                .collect::<Vec<_>>();
+            let mut parent = blocks[5].hash();
+            let replacement = (7..=9)
+                .map(|number| {
+                    let block = random_block(
+                        &mut rng,
+                        number,
+                        BlockParams {
+                            parent: Some(parent),
+                            tx_count: Some(0),
+                            ..Default::default()
+                        },
+                    )
+                    .try_recover()
+                    .unwrap();
+                    parent = block.hash();
+                    block
+                })
+                .collect::<Vec<_>>();
+            let (tx, rx) = mpsc::channel(1);
+            let mut notifications = ExExNotificationsWithoutHead::new(
+                blocks[8].num_hash(),
+                provider.clone(),
+                EthEvmConfig::mainnet(),
+                rx,
+                wal.handle(),
+            )
+            .with_head(ExExHead { block: blocks[6].num_hash() });
+            notifications.pending_check_canonical = false;
+            {
+                // The restart check passes on A7, while the spawned block reads stay blocked.
+                let mut stored = provider.blocks.lock();
+                let waker = futures::task::noop_waker();
+                let mut cx = Context::from_waker(&waker);
+                assert!(notifications.poll_next_unpin(&mut cx).is_pending());
+                assert!(notifications.backfill_job.is_some());
+                assert!(!notifications.pending_check_backfill);
+                let first = if mode == "mixed batch" { 8 } else { 6 };
+                for old in &blocks[first..] {
+                    stored.remove(&old.hash());
+                    provider.headers.lock().remove(&old.hash());
+                }
+                // A8 followed by B9 models reads on opposite sides of a provider reorg.
+                let first = if mode == "mixed batch" { 2 } else { 0 };
+                for new in &replacement[first..] {
+                    stored.insert(new.hash(), new.sealed_block().clone().into_block());
+                    provider.headers.lock().insert(new.hash(), new.header().clone());
+                }
+            }
+            futures::future::poll_fn(|cx| {
+                assert!(notifications.poll_next_unpin(cx).is_pending());
+                if notifications.pending_backfill_error.is_some() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            assert_eq!(notifications.exex_head.block, blocks[6].num_hash());
+            assert!(notifications.backfill_job.is_none());
+            if matches!(mode, "closed" | "timeout") {
+                if mode == "closed" {
+                    drop(tx);
+                } else {
+                    tokio::time::advance(REWIND_NOTIFICATION_TIMEOUT).await;
+                }
+                let error = notifications.next().await.unwrap().unwrap_err();
+                assert!(matches!(
+                    error.downcast_ref::<BlockExecutionError>()
+                        .and_then(BlockExecutionError::as_internal)
+                        .and_then(|error| error.downcast_other::<ProviderError>()),
+                    Some(ProviderError::ConsistentView(error)) if matches!(
+                        error.as_ref(), ConsistentViewError::Reorged { block } if *block == blocks[6].hash()
+                    )
+                ));
+                assert_eq!(notifications.exex_head.block, blocks[6].num_hash());
+                continue
+            }
+            for old in &blocks[6..] {
+                provider.blocks.lock().remove(&old.hash());
+                provider.headers.lock().remove(&old.hash());
+            }
+            for new in &replacement {
+                provider.add_block(new.hash(), new.sealed_block().clone().into_block());
+            }
+            tx.send(ExExNotification::ChainReorged {
+                old: Arc::new(Chain::new(
+                    blocks[6..].to_vec(),
+                    ExecutionOutcome::new(Default::default(), vec![vec![]; 3], 7, vec![]),
+                    BTreeMap::new(),
+                )),
+                new: Arc::new(Chain::new(replacement.clone(), Default::default(), BTreeMap::new())),
+            })
+            .await?;
+            drop(tx);
+            let Some(ExExNotification::ChainReverted { old }) =
+                notifications.next().await.transpose()?
+            else {
+                panic!("expected the delivered A7 to be reverted")
+            };
+            assert_eq!(old.range(), 7..=7);
+            assert_eq!(old.tip().hash(), blocks[6].hash());
+            let Some(ExExNotification::ChainCommitted { new }) =
+                notifications.next().await.transpose()?
+            else {
+                panic!("expected replacement backfill")
+            };
+            assert_eq!(new.range(), 7..=9);
+            assert_eq!(new.first().parent_hash(), blocks[5].hash());
+            assert_eq!(new.first().hash(), replacement[0].hash());
+            assert_eq!(new.tip().hash(), replacement[2].hash());
+            assert_eq!(notifications.next().await.transpose()?, None);
+        }
         Ok(())
     }
 }

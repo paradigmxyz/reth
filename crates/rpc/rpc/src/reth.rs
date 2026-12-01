@@ -401,9 +401,17 @@ async fn finalized_chain_notifications<N>(
                 continue
             }
         }
+        buffered.sort_by_key(|n| n.committed().first().number());
         let mut committed = Vec::new();
+        let mut blocked = false;
         buffered.retain(|n| {
+            if blocked {
+                return true
+            }
             let chain = n.committed();
+            if last_delivered.is_some_and(|delivered| chain.tip().number() <= delivered) {
+                return false
+            }
             if chain.tip().number() <= finalized_num {
                 match provider.block_hash(chain.tip().number()) {
                     Ok(Some(hash)) if hash == chain.tip().hash() => {
@@ -416,6 +424,8 @@ async fn finalized_chain_notifications<N>(
                     }
                 }
             }
+            // A later segment must not advance the watermark past an unresolved earlier one.
+            blocked = true;
             true
         });
 
@@ -423,7 +433,6 @@ async fn finalized_chain_notifications<N>(
             continue;
         }
 
-        committed.sort_by_key(|n| *n.committed().range().start());
         committed.retain_mut(|notification| {
             let chain = notification.committed();
             let tip = chain.tip().number();
@@ -500,7 +509,7 @@ mod tests {
     use super::*;
     use alloy_consensus::{Block, Header};
     use alloy_genesis::{Genesis, GenesisAccount};
-    use alloy_primitives::Address;
+    use alloy_primitives::{Address, B256};
     use evm2::evm::AccountInfo;
     use reth_chain_state::{
         CanonicalInMemoryStateWriter, ChainInfoHeaders, ForkChoiceStream, InMemoryState,
@@ -512,11 +521,16 @@ mod tests {
     use reth_provider::{
         providers::BlockchainProvider,
         test_utils::{create_test_provider_factory_with_chain_spec, MockEthProvider},
-        BlockWriter,
+        BlockWriter, ProviderError, ProviderResult,
     };
     use reth_testing_utils::generators::{self, BlockParams};
     use reth_trie_common::{bundle_state::BundleState, HashedPostState, KeccakKeyHasher};
-    use std::{collections::BTreeMap, time::Duration};
+    use std::{
+        collections::BTreeMap,
+        io,
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
     use tokio::sync::mpsc;
     use tokio_stream::wrappers::BroadcastStream;
 
@@ -859,5 +873,131 @@ mod tests {
         assert_eq!(chain.inner().1.first_block(), 3);
         assert_eq!(chain.inner().1.receipts().len(), 1);
         assert!(tokio::time::timeout(Duration::from_millis(100), responses.recv()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn finalized_subscription_retains_segments_after_hash_lookup_failure() {
+        for missing in [false, true] {
+            let mut writer = CanonicalInMemoryStateWriter::<EthPrimitives>::new(
+                ChainInfoHeaders {
+                    canonical_head: SealedHeader::default(),
+                    safe: None,
+                    finalized: None,
+                },
+                InMemoryState::new().1,
+            );
+            let provider = MockEthProvider::default();
+            let failed = Arc::new(AtomicBool::new(true));
+            let checked = FailingBlockHashReader {
+                provider: provider.clone(),
+                failed: failed.clone(),
+                missing,
+            };
+            let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+            let mut module = jsonrpsee::RpcModule::new((
+                writer.canonical_in_memory_state().clone(),
+                observed_tx,
+                checked,
+            ));
+            module
+                .register_subscription("sub", "notif", "unsub", |_, pending, context| async move {
+                    let sink = pending.accept().await.unwrap();
+                    let canon_ack = context.1.clone();
+                    let finalized_ack = context.1.clone();
+                    let canon = BroadcastStream::new(context.0.subscribe_canon_state())
+                        .map(Result::unwrap)
+                        .inspect(move |_| {
+                            canon_ack.send(0).unwrap();
+                        });
+                    let finalized = ForkChoiceStream::new(context.0.subscribe_finalized_block())
+                        .inspect(move |_| {
+                            finalized_ack.send(1).unwrap();
+                        });
+                    finalized_chain_notifications(sink, canon, finalized, context.2.clone()).await;
+                })
+                .unwrap();
+            let (_, mut responses) = module
+                .raw_json_request(r#"{"jsonrpc":"2.0","id":1,"method":"sub"}"#, 8)
+                .await
+                .unwrap();
+
+            let mut rng = generators::rng();
+            let mut parent = Default::default();
+            let blocks = (1..=3)
+                .map(|number| {
+                    let block = generators::random_block(
+                        &mut rng,
+                        number,
+                        BlockParams {
+                            parent: Some(parent),
+                            tx_count: Some(0),
+                            ..Default::default()
+                        },
+                    )
+                    .try_recover()
+                    .unwrap();
+                    parent = block.hash();
+                    provider.add_block(block.hash(), block.sealed_block().clone().into_block());
+                    block
+                })
+                .collect::<Vec<_>>();
+            for block in &blocks[..2] {
+                writer.notify_canon_state(CanonStateNotification::Commit {
+                    new: Arc::new(Chain::new([block.clone()], Default::default(), BTreeMap::new())),
+                });
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+                    Some(0)
+                );
+            }
+            writer.set_finalized(blocks[2].clone_sealed_header());
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+                Some(1)
+            );
+            assert!(tokio::time::timeout(Duration::from_millis(100), responses.recv())
+                .await
+                .is_err());
+            failed.store(false, Ordering::Relaxed);
+            writer.notify_canon_state(CanonStateNotification::Commit {
+                new: Arc::new(Chain::new([blocks[2].clone()], Default::default(), BTreeMap::new())),
+            });
+            let response = tokio::time::timeout(Duration::from_secs(5), responses.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            let committed: Vec<CanonStateNotification> =
+                serde_json::from_value(response["params"]["result"].clone()).unwrap();
+            assert_eq!(committed.len(), 3);
+            for (notification, block) in committed.iter().zip(&blocks) {
+                assert_eq!(notification.committed().range(), block.number()..=block.number());
+                assert_eq!(notification.tip().hash(), block.hash());
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct FailingBlockHashReader {
+        provider: MockEthProvider,
+        failed: Arc<AtomicBool>,
+        missing: bool,
+    }
+
+    impl BlockHashReader for FailingBlockHashReader {
+        fn block_hash(&self, number: u64) -> ProviderResult<Option<B256>> {
+            if number == 1 && self.failed.load(Ordering::Relaxed) {
+                return if self.missing {
+                    Ok(None)
+                } else {
+                    Err(ProviderError::other(io::Error::from(io::ErrorKind::Interrupted)))
+                }
+            }
+            self.provider.block_hash(number)
+        }
+
+        fn canonical_hashes_range(&self, start: u64, end: u64) -> ProviderResult<Vec<B256>> {
+            self.provider.canonical_hashes_range(start, end)
+        }
     }
 }
