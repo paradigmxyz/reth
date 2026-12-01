@@ -459,7 +459,9 @@ impl PeersManager {
             return
         }
 
-        // start a new tick, so the peer is not immediately rewarded for the time since last tick
+        // Reward the connected peers before the new one joins them. Less than a second carries
+        // over to the next tick, so the new peer gains at most one point for time before its
+        // session.
         self.tick();
 
         match self.peers.entry(peer_id) {
@@ -3324,7 +3326,7 @@ mod tests {
         assert_eq!(peer_manager.peers.get_mut(&peer_id).unwrap().reputation, DEFAULT_REPUTATION);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_tick_keeps_time_below_a_second() {
         let mut peer_manager = PeersManager::new(PeersConfig::test());
         let peer_id = PeerId::random();
@@ -3334,12 +3336,12 @@ mod tests {
         peer.state = PeerConnectionState::Out;
         peer.reputation = DEFAULT_REPUTATION - 2;
 
-        peer_manager.last_tick -= Duration::from_millis(600);
+        tokio::time::advance(Duration::from_millis(600)).await;
         peer_manager.tick();
         assert_eq!(peer_manager.get_reputation(&peer_id), Some(DEFAULT_REPUTATION - 2));
 
         // both ticks together cover one second
-        peer_manager.last_tick -= Duration::from_millis(600);
+        tokio::time::advance(Duration::from_millis(600)).await;
         peer_manager.tick();
         assert_eq!(peer_manager.get_reputation(&peer_id), Some(DEFAULT_REPUTATION - 1));
     }
