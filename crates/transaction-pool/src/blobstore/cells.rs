@@ -1,6 +1,5 @@
-//! Helpers for blob stores that hold
-//! [`BlobTransactionCellSidecar`](alloy_eips::eip7594::BlobTransactionCellSidecar)s, which keep
-//! only some of each blob's cells.
+//! Helpers for blob stores that hold [`BlobTransactionCellSidecar`]s, which keep only some of
+//! each blob's cells.
 
 use alloy_eips::{
     eip4844::{env_settings::KzgSettings, BlobCellsAndProofsV1, BlobTransactionValidationError},
