@@ -2198,11 +2198,12 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let wal = Wal::new(temp.path())?;
         let provider = MockEthProvider::default().with_genesis_block();
+        let mut rng = generators::rng();
         let mut parent = provider.chain_spec.genesis_hash();
         let blocks = (1..=10)
             .map(|number| {
                 let block = random_block(
-                    &mut generators::rng(),
+                    &mut rng,
                     number,
                     BlockParams { parent: Some(parent), tx_count: Some(0), ..Default::default() },
                 )
@@ -2219,7 +2220,7 @@ mod tests {
         let replacement = (7..=9)
             .map(|number| {
                 let block = random_block(
-                    &mut generators::rng(),
+                    &mut rng,
                     number,
                     BlockParams { parent: Some(parent), tx_count: Some(0), ..Default::default() },
                 )
@@ -2230,6 +2231,7 @@ mod tests {
                 block
             })
             .collect::<Vec<_>>();
+        assert_ne!(blocks[6].hash(), replacement[0].hash());
         let (tx, rx) = mpsc::channel(2);
         let mut notifications = ExExNotificationsWithoutHead::new(
             blocks[9].num_hash(),
