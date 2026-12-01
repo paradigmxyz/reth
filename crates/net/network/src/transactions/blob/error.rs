@@ -1,0 +1,13 @@
+//! Errors of the eth/72 blob fetcher.
+
+/// Why a body or cells weren't stored in an
+/// [`UnverifiedBlobTx`](super::unverified::UnverifiedBlobTx).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(super) enum StoreError {
+    /// A body is already stored, or the cells overlap stored columns.
+    #[error("body or cells already stored")]
+    Duplicate,
+    /// They can't belong to an eth/72 blob transaction or to the stored body.
+    #[error("body or cells don't match an eth/72 blob transaction")]
+    Invalid,
+}
