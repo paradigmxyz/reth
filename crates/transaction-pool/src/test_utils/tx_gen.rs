@@ -1,4 +1,4 @@
-use crate::{blobstore::BlobTxCellSidecar, EthPooledTransaction, PoolTransaction};
+use crate::{blobstore::BlobTransactionCellSidecar, EthPooledTransaction, PoolTransaction};
 use alloy_consensus::{
     SignableTransaction, Signed, TxEip1559, TxEip4844, TxEip4844WithSidecar, TxLegacy,
 };
@@ -369,7 +369,7 @@ impl Default for TransactionBuilder {
 
 /// Returns an eth/72 blob transaction without blobs and all the cells of its `blobs` distinct
 /// blobs. The same `blobs` always gives the same transaction and cells.
-pub fn blob_tx_without_blobs(blobs: u8) -> (EthPooledTransaction, BlobTxCellSidecar) {
+pub fn blob_tx_without_blobs(blobs: u8) -> (EthPooledTransaction, BlobTransactionCellSidecar) {
     let blobs = (0..blobs)
         .map(|index| {
             // The last byte of the first field element keeps it below the modulus.
@@ -379,7 +379,8 @@ pub fn blob_tx_without_blobs(blobs: u8) -> (EthPooledTransaction, BlobTxCellSide
         })
         .collect();
     let full = BlobTransactionSidecarEip7594::try_from_blobs(blobs).unwrap();
-    let cells = BlobTxCellSidecar::from_full(&full, EnvKzgSettings::Default.get()).unwrap();
+    let cells =
+        BlobTransactionCellSidecar::try_from_sidecar(&full, EnvKzgSettings::Default.get()).unwrap();
     let tx = TxEip4844 {
         chain_id: 1,
         gas_limit: 100_000,
