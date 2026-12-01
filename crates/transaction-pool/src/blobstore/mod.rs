@@ -515,7 +515,7 @@ mod tests {
             },
             TestStore {
                 store: Box::new(disk),
-                cells_size: disk::StoredSidecar::encode_cells(cells).len(),
+                cells_size: disk::encode_cells(cells).len(),
                 full_size: full.rlp_encoded_fields_length(),
                 _dir: Some(dir),
             },

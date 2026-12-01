@@ -730,7 +730,7 @@ impl DiskFileBlobStoreInner {
         if path.is_file() {
             return Ok(())
         }
-        let buf = StoredSidecar::encode_cells(&data);
+        let buf = encode_cells(&data);
 
         let file = CellSidecarFile {
             recoverable: data.is_recoverable(),
@@ -1061,47 +1061,47 @@ pub(super) enum StoredSidecar {
 impl StoredSidecar {
     fn decode(data: &[u8]) -> alloy_rlp::Result<Self> {
         match data.split_first() {
-            Some((&CELL_SIDECAR_TAG, mut cells)) => {
-                let mut fields = Header::decode_bytes(&mut cells, true)?;
-                let mask = BlobCellMask::from_bits(Decodable::decode(&mut fields)?);
-                let sidecar = BlobTransactionCellSidecar::new(
-                    Decodable::decode(&mut fields)?,
-                    Decodable::decode(&mut fields)?,
-                    Decodable::decode(&mut fields)?,
-                    mask,
-                )
-                .ok_or(alloy_rlp::Error::Custom("cell sidecar counts do not match"))?;
-                if !fields.is_empty() {
-                    return Err(alloy_rlp::Error::ListLengthMismatch {
-                        expected: 0,
-                        got: fields.len(),
-                    })
-                }
-                Ok(Self::Cells(sidecar))
-            }
+            Some((&CELL_SIDECAR_TAG, mut cells)) => decode_cells(&mut cells).map(Self::Cells),
             _ => BlobTransactionSidecarVariant::rlp_decode_fields(&mut &data[..]).map(Self::Full),
         }
     }
+}
 
-    // Encodes the blob file of `cells`: the tag, then `rlp([mask, commitments, proofs, cells])`
-    // with the mask as a `u128`.
-    pub(super) fn encode_cells(cells: &BlobTransactionCellSidecar) -> Vec<u8> {
-        let header = Header {
-            list: true,
-            payload_length: cells.mask().bits().length() +
-                alloy_rlp::list_length::<_, Bytes48>(cells.commitments()) +
-                alloy_rlp::list_length::<_, Bytes48>(cells.proofs()) +
-                alloy_rlp::list_length::<_, Cell>(cells.cells()),
-        };
-        let mut buf = Vec::with_capacity(1 + header.length_with_payload());
-        buf.push(CELL_SIDECAR_TAG);
-        header.encode(&mut buf);
-        cells.mask().bits().encode(&mut buf);
-        alloy_rlp::encode_list::<_, Bytes48>(cells.commitments(), &mut buf);
-        alloy_rlp::encode_list::<_, Bytes48>(cells.proofs(), &mut buf);
-        alloy_rlp::encode_list::<_, Cell>(cells.cells(), &mut buf);
-        buf
+// Encodes the blob file of `cells`: the tag, then `rlp([mask, commitments, proofs, cells])`
+// with the mask as a `u128`.
+pub(super) fn encode_cells(cells: &BlobTransactionCellSidecar) -> Vec<u8> {
+    let header = Header {
+        list: true,
+        payload_length: cells.mask().bits().length() +
+            alloy_rlp::list_length::<_, Bytes48>(cells.commitments()) +
+            alloy_rlp::list_length::<_, Bytes48>(cells.proofs()) +
+            alloy_rlp::list_length::<_, Cell>(cells.cells()),
+    };
+    let mut buf = Vec::with_capacity(1 + header.length_with_payload());
+    buf.push(CELL_SIDECAR_TAG);
+    header.encode(&mut buf);
+    cells.mask().bits().encode(&mut buf);
+    alloy_rlp::encode_list::<_, Bytes48>(cells.commitments(), &mut buf);
+    alloy_rlp::encode_list::<_, Bytes48>(cells.proofs(), &mut buf);
+    alloy_rlp::encode_list::<_, Cell>(cells.cells(), &mut buf);
+    buf
+}
+
+// Decodes the `rlp([mask, commitments, proofs, cells])` written by [`encode_cells`] after the tag.
+fn decode_cells(buf: &mut &[u8]) -> alloy_rlp::Result<BlobTransactionCellSidecar> {
+    let mut fields = Header::decode_bytes(buf, true)?;
+    let mask = BlobCellMask::from_bits(Decodable::decode(&mut fields)?);
+    let sidecar = BlobTransactionCellSidecar::new(
+        Decodable::decode(&mut fields)?,
+        Decodable::decode(&mut fields)?,
+        Decodable::decode(&mut fields)?,
+        mask,
+    )
+    .ok_or(alloy_rlp::Error::Custom("cell sidecar counts do not match"))?;
+    if !fields.is_empty() {
+        return Err(alloy_rlp::Error::ListLengthMismatch { expected: 0, got: fields.len() })
     }
+    Ok(sidecar)
 }
 
 #[cfg(test)]
@@ -1547,7 +1547,7 @@ mod tests {
         let cells = single_cell_sidecar();
         store.insert_cells(tx, cells.clone()).unwrap();
         let file = fs::read(store.inner.blob_disk_file(tx)).unwrap();
-        assert_eq!(file, StoredSidecar::encode_cells(&cells));
+        assert_eq!(file, encode_cells(&cells));
 
         store.delete(tx).unwrap();
         store.cleanup();
@@ -1675,7 +1675,7 @@ mod tests {
     #[test]
     fn cell_sidecar_encoding_round_trips_and_is_pinned() {
         let kept = subset(BlobCellMask::from_bits(0b1011));
-        let file = StoredSidecar::encode_cells(&kept);
+        let file = encode_cells(&kept);
         assert!(
             matches!(StoredSidecar::decode(&file), Ok(StoredSidecar::Cells(cells)) if cells == kept)
         );
