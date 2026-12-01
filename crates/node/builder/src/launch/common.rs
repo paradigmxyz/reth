@@ -681,8 +681,7 @@ where
             let (tx, rx) = oneshot::channel();
             let factory = factory.clone();
 
-            // Pipeline should be run as blocking and panic if it fails.
-            self.task_executor().spawn_critical_blocking_task("pipeline task", async move {
+            let recovery = async move {
                 let result: Result<(), reth_stages::PipelineError> = async {
                     if let Some(mut pipeline) = recovery_pipeline {
                         pipeline.resume_unwind()?;
@@ -706,7 +705,13 @@ where
                 }
                 .await;
                 let _ = tx.send(result);
-            });
+            };
+            if reth_concurrency::sync::IS_SIMULATED {
+                // Recovery must retain access to the calling simulated execution.
+                recovery.await;
+            } else {
+                self.task_executor().spawn_critical_blocking_task("pipeline task", recovery);
+            }
             rx.await??;
         }
 
