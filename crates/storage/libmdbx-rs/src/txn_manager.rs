@@ -185,7 +185,7 @@ mod read_transactions {
 
     #[cfg(all(feature = "fuzz", dst))]
     use reth_concurrency::sync::{
-        mpsc::{channel, RecvTimeoutError, Sender},
+        mpsc::{sync_channel, RecvTimeoutError, Sender, TrySendError},
         thread::{self, JoinHandle},
         time::Instant,
     };
@@ -251,6 +251,22 @@ mod read_transactions {
         transactions: Arc<ReadTransactions>,
         shutdown: Option<Sender<()>>,
         handle: Option<JoinHandle<()>>,
+    }
+
+    #[cfg(all(feature = "fuzz", dst))]
+    impl ReadTransactionMonitor {
+        /// Registers the reader and wakes the monitor to recompute its next deadline.
+        pub(super) fn add_active(&self, ptr: *mut ffi::MDBX_txn, tx: TransactionPtr) {
+            self.transactions.add_active(ptr, tx);
+            if let Some(wake) = &self.shutdown {
+                match wake.try_send(()) {
+                    Ok(()) | Err(TrySendError::Full(())) => {}
+                    Err(TrySendError::Disconnected(())) => {
+                        error!(target: "libmdbx", "Read transaction monitor stopped before reader registration");
+                    }
+                }
+            }
+        }
     }
 
     impl Deref for ReadTransactionMonitor {
@@ -333,6 +349,10 @@ mod read_transactions {
         /// Uses the simulated thread and clock under `fuzz` plus `--cfg dst`.
         pub(super) fn start_monitor(self: Arc<Self>) -> ReadTransactionMonitor {
             let transactions = self.clone();
+            // Coalesce reader wakeups; disconnection still signals shutdown.
+            #[cfg(all(feature = "fuzz", dst))]
+            let (shutdown, receiver) = sync_channel(1);
+            #[cfg(not(all(feature = "fuzz", dst)))]
             let (shutdown, receiver) = channel();
             let task = move || {
                 let mut expired = Vec::new();
@@ -448,7 +468,11 @@ mod read_transactions {
                     trace!(target: "libmdbx", ?sleep_duration, elapsed = ?now.elapsed(), "Putting transaction monitor to sleep");
                     match receiver.recv_timeout(sleep_duration) {
                         Err(RecvTimeoutError::Timeout) => {}
-                        Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                        #[cfg(all(feature = "fuzz", dst))]
+                        Ok(()) => {}
+                        #[cfg(not(all(feature = "fuzz", dst)))]
+                        Ok(()) => break,
+                        Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
             };
