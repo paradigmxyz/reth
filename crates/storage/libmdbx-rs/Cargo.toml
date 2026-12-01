@@ -33,4 +33,5 @@ return-borrowed = []
 read-tx-timeouts = ["dep:dashmap"]
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["std"] }
 tempfile.workspace = true

@@ -519,8 +519,7 @@ mod tests {
     #[cfg(not(feature = "fuzz"))]
     use std::thread::sleep;
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn long_read_transaction_safety_disabled() {
         const MAX_DURATION: Duration = Duration::from_secs(1);
 
@@ -549,8 +548,7 @@ mod tests {
         assert!(!tx.metrics_handler.unwrap().backtrace_recorded.load(Ordering::Relaxed));
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn long_read_transaction_safety_enabled() {
         const MAX_DURATION: Duration = Duration::from_secs(1);
 

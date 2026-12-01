@@ -505,8 +505,7 @@ mod read_transactions {
             time::{Duration, Instant},
         };
 
-        #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-        #[cfg_attr(not(feature = "fuzz"), test)]
+        #[reth_concurrency::test]
         fn txn_manager_read_transactions_duration_set() {
             const MAX_DURATION: Duration = Duration::from_secs(1);
 
@@ -599,8 +598,7 @@ mod read_transactions {
         /// Commits and drops read transactions around their timeout while the monitor is timing
         /// them out. The monitor must not hold a lock on the active transactions while waiting
         /// for a transaction lock, otherwise it deadlocks with commit and drop.
-        #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-        #[cfg_attr(not(feature = "fuzz"), test)]
+        #[reth_concurrency::test]
         fn txn_manager_read_transactions_timeout_commit_drop_race() {
             const MAX_DURATION: Duration = Duration::from_millis(10);
             const THREADS: usize = 16;
@@ -653,8 +651,7 @@ mod read_transactions {
             assert!(read_transactions.timed_out_not_aborted.is_empty());
         }
 
-        #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-        #[cfg_attr(not(feature = "fuzz"), test)]
+        #[reth_concurrency::test]
         fn txn_manager_read_transactions_duration_unbounded() {
             let dir = tempdir().unwrap();
             let env = Environment::builder()
@@ -668,8 +665,7 @@ mod read_transactions {
             assert!(tx.commit().is_ok())
         }
 
-        #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-        #[cfg_attr(not(feature = "fuzz"), test)]
+        #[reth_concurrency::test]
         fn read_transaction_monitor_stops_on_last_environment_drop() {
             let dir = tempdir().unwrap();
             let env = Environment::builder()
@@ -688,8 +684,7 @@ mod read_transactions {
             assert!(transactions.upgrade().is_none(), "monitor retained transaction state");
         }
 
-        #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-        #[cfg_attr(not(feature = "fuzz"), test)]
+        #[reth_concurrency::test]
         fn read_transaction_monitor_shutdown_wakes_waiter() {
             let transactions = Arc::new(ReadTransactions::new(Duration::from_secs(60)));
             let monitor = transactions.start_monitor();

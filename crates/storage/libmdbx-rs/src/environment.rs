@@ -995,8 +995,7 @@ mod tests {
         sync::atomic::{AtomicBool, Ordering},
     };
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn test_handle_slow_readers_callback() {
         static CALLED: AtomicBool = AtomicBool::new(false);
 

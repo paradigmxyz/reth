@@ -817,14 +817,12 @@ mod tests {
     const ERROR_RETURN_VALUE: &str = "Mismatching result.";
     const ERROR_INIT_TX: &str = "Failed to create a MDBX transaction.";
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_creation() {
         let _tempdir = create_test_db(DatabaseEnvKind::RW);
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_drop_orphan_table() {
         let tempdir = tempfile::TempDir::new().expect(ERROR_TEMPDIR);
         let db = create_test_db_with_path(DatabaseEnvKind::RW, tempdir.path());
@@ -864,8 +862,7 @@ mod tests {
         assert!(!result.unwrap(), "drop_orphan_table should return false for non-existent table");
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_manual_put_get() {
         let (_tempdir, env) = create_test_db(DatabaseEnvKind::RW);
 
@@ -884,8 +881,7 @@ mod tests {
         tx.commit().expect(ERROR_COMMIT);
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_dup_cursor_delete_first() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
         let tx = db.tx_mut().expect(ERROR_INIT_TX);
@@ -925,8 +921,7 @@ mod tests {
         assert!(walker.next().is_none());
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_cursor_walk() {
         let (_tempdir, env) = create_test_db(DatabaseEnvKind::RW);
 
@@ -951,8 +946,7 @@ mod tests {
         assert_eq!(first.1, value, "First next should be put value");
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_cursor_walk_range() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
 
@@ -1016,8 +1010,7 @@ mod tests {
         assert!(walker.next().is_none());
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_cursor_walk_range_on_dup_table() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
 
@@ -1077,8 +1070,7 @@ mod tests {
     }
 
     #[expect(clippy::reversed_empty_ranges)]
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_cursor_walk_range_invalid() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
 
@@ -1106,8 +1098,7 @@ mod tests {
         assert!(walker.next().is_none());
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_walker() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
 
@@ -1137,8 +1128,7 @@ mod tests {
         assert!(reverse_walker.next().is_none());
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_reverse_walker() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
 
@@ -1168,8 +1158,7 @@ mod tests {
         assert!(walker.next().is_none());
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_walk_back() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
 
@@ -1208,8 +1197,7 @@ mod tests {
         assert!(reverse_walker.next().is_none());
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_cursor_seek_exact_or_previous_key() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
 
@@ -1233,8 +1221,7 @@ mod tests {
         assert!(cursor.current().unwrap().is_none());
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_cursor_insert() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
 
@@ -1274,8 +1261,7 @@ mod tests {
         tx.commit().expect(ERROR_COMMIT);
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_cursor_insert_dup() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
         let tx = db.tx_mut().expect(ERROR_INIT_TX);
@@ -1293,8 +1279,7 @@ mod tests {
         assert!(dup_cursor.insert(key, &entry2).is_err());
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_cursor_delete_current_non_existent() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
         let tx = db.tx_mut().expect(ERROR_INIT_TX);
@@ -1324,8 +1309,7 @@ mod tests {
         assert_eq!(cursor.seek_exact(key3).unwrap(), Some((key3, Account::default())));
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_cursor_insert_wherever_cursor_is() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
         let tx = db.tx_mut().expect(ERROR_INIT_TX);
@@ -1358,8 +1342,7 @@ mod tests {
         tx.commit().expect(ERROR_COMMIT);
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_cursor_append() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
 
@@ -1386,8 +1369,7 @@ mod tests {
         tx.commit().expect(ERROR_COMMIT);
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_cursor_append_failure() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
 
@@ -1422,8 +1404,7 @@ mod tests {
         tx.commit().expect(ERROR_COMMIT);
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_cursor_upsert() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
         let tx = db.tx_mut().expect(ERROR_INIT_TX);
@@ -1458,8 +1439,7 @@ mod tests {
         assert_eq!(dup_cursor.next_dup_val().unwrap(), Some(entry2));
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_cursor_dupsort_append() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
 
@@ -1523,8 +1503,7 @@ mod tests {
             .is_ok());
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     #[allow(clippy::needless_update)]
     #[allow(clippy::clone_on_copy)]
     fn db_closure_put_get() {
@@ -1564,8 +1543,7 @@ mod tests {
         assert_eq!(result, Some(value))
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_dup_sort() {
         let (_tempdir, env) = create_test_db(DatabaseEnvKind::RW);
         let key = address!("0xa2c122be93b0074270ebee7f6b7292c7deb45047");
@@ -1608,8 +1586,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_walk_dup_with_not_existing_key() {
         let (_tempdir, env) = create_test_db(DatabaseEnvKind::RW);
         let key = address!("0xa2c122be93b0074270ebee7f6b7292c7deb45047");
@@ -1636,8 +1613,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_iterate_over_all_dup_values() {
         let (_tempdir, env) = create_test_db(DatabaseEnvKind::RW);
         let key1 = Address::repeat_byte(0x11);
@@ -1681,8 +1657,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn dup_value_with_same_subkey() {
         let (_tempdir, env) = create_test_db(DatabaseEnvKind::RW);
         let key1 = Address::repeat_byte(0x11);
@@ -1725,8 +1700,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_sharded_key() {
         let (_tempdir, db) = create_test_db(DatabaseEnvKind::RW);
         let real_key = address!("0xa2c122be93b0074270ebee7f6b7292c7deb45047");
@@ -1777,8 +1751,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn db_tracks_table_dbis() {
         #[derive(Debug)]
         struct CustomTable;
@@ -1830,8 +1803,7 @@ mod tests {
         assert_eq!(tx.get::<CustomTable>(3).expect(ERROR_GET), Some(4));
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn non_durable_sync_period() {
         let sync_period = |sync_mode| {
             let tempdir = tempfile::TempDir::new().expect(ERROR_TEMPDIR);
@@ -1859,8 +1831,7 @@ mod tests {
     /// A reader slot left behind by a `SIGKILL`ed process must not block
     /// [`ReaderTxnTracker::wait_for_pre_commit_readers`] forever.
     #[cfg(unix)]
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn wait_for_pre_commit_readers_clears_dead_process_reader() {
         const CHILD_DB_PATH_ENV: &str = "RETH_TEST_STALE_READER_DB_PATH";
 
@@ -1935,8 +1906,7 @@ mod tests {
         );
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn commit_durable_syncs_non_durable_env() {
         let tempdir = tempfile::TempDir::new().expect(ERROR_TEMPDIR);
         let mut env = DatabaseEnv::open(

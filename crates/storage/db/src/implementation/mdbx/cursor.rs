@@ -430,8 +430,7 @@ mod tests {
         db
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn test_import_table_with_range_works_on_dupsort() {
         let addr1 = Address::with_last_byte(1);
         let addr2 = Address::with_last_byte(2);

@@ -49,6 +49,7 @@ proptest = { workspace = true, optional = true }
 reth-concurrency = { workspace = true, features = ["std"], optional = true }
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["std"] }
 # reth libs with arbitrary
 reth-codecs = { workspace = true, features = ["test-utils"] }
 reth-db-models = { workspace = true, features = ["arbitrary"] }

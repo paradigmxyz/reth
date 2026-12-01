@@ -254,8 +254,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn wait_for_pre_commit_readers_fails_on_fatal_env() {
         // The environment turns fatal either during the wait or before it starts.
         for answers_first_query in [true, false] {

@@ -122,8 +122,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn prefetches_clean_bytecode_in_read_only_and_writable_transactions() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = DatabaseEnv::open(
@@ -210,8 +209,7 @@ mod tests {
         assert_eq!(tx.prefetch(true).get::<tables::Bytecodes>(B256::ZERO).unwrap(), None);
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn prefetched_reads_preserve_decode_errors() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = DatabaseEnv::open(
@@ -253,8 +251,7 @@ mod tests {
         });
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn transaction_and_cursor_prefetch_persist_until_changed() {
         let db = create_test_rw_db();
         let tx = db.tx_mut().unwrap();
@@ -308,8 +305,7 @@ mod tests {
         });
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn prefetch_covers_cursor_reads_and_walks() {
         let db = create_test_rw_db();
         let tx = db.tx_mut().unwrap();
@@ -377,8 +373,7 @@ mod tests {
         });
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn prefetch_covers_duplicate_cursor_reads() {
         let db = create_test_rw_db();
         let tx = db.tx_mut().unwrap();

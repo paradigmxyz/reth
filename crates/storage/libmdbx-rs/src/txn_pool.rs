@@ -110,15 +110,13 @@ mod tests {
         tx.commit().unwrap();
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn get_returns_none_when_empty() {
         let (_dir, env) = test_env();
         assert!(env.ro_txn_pool().pop().is_none());
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn put_get_roundtrip() {
         let (_dir, env) = test_env();
         seed(&env);
@@ -132,8 +130,7 @@ mod tests {
         let _id = txn.id().unwrap();
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn pooled_txn_reads_latest_snapshot() {
         let (_dir, env) = test_env();
         seed(&env);
@@ -157,8 +154,7 @@ mod tests {
         assert_eq!(val, Some(*b"val2"));
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn multiple_put_get_cycles() {
         let (_dir, env) = test_env();
         seed(&env);
@@ -172,8 +168,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn concurrent_txns_pool_multiple_handles() {
         let (_dir, env) = test_env();
         seed(&env);
@@ -194,8 +189,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn drain_empties_pool() {
         let (_dir, env) = test_env();
         seed(&env);
@@ -210,8 +204,7 @@ mod tests {
         assert!(env.ro_txn_pool().pop().is_none());
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn committed_txn_is_not_pooled() {
         let (_dir, env) = test_env();
         seed(&env);
@@ -223,8 +216,7 @@ mod tests {
         assert!(env.ro_txn_pool().pop().is_none());
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn multithreaded_pool_usage() {
         let (_dir, env) = test_env();
         seed(&env);
@@ -254,8 +246,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn multithreaded_mixed_read_write() {
         let (_dir, env) = test_env();
         seed(&env);
@@ -297,8 +288,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn multithreaded_concurrent_open_close() {
         let (_dir, env) = test_env();
         seed(&env);
@@ -329,8 +319,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn multithreaded_hold_multiple_txns() {
         let (_dir, env) = test_env();
         seed(&env);
@@ -363,8 +352,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn multithreaded_drain_under_contention() {
         let (_dir, env) = test_env();
         seed(&env);
@@ -403,8 +391,7 @@ mod tests {
         }
     }
 
-    #[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-    #[cfg_attr(not(feature = "fuzz"), test)]
+    #[reth_concurrency::test]
     fn pool_overflow_aborts_excess() {
         let dir = tempfile::tempdir().unwrap();
         let env = Environment::builder().set_max_readers(512).open(dir.path()).unwrap();

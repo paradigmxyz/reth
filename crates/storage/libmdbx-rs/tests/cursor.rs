@@ -3,8 +3,7 @@ use reth_libmdbx::*;
 use std::borrow::Cow;
 use tempfile::tempdir;
 
-#[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-#[cfg_attr(not(feature = "fuzz"), test)]
+#[reth_concurrency::test]
 fn test_get() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();
@@ -29,8 +28,7 @@ fn test_get() {
     assert_eq!(cursor.set_range(b"key2\0").unwrap(), Some((*b"key3", *b"val3")));
 }
 
-#[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-#[cfg_attr(not(feature = "fuzz"), test)]
+#[reth_concurrency::test]
 fn test_get_dup() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();
@@ -74,8 +72,7 @@ fn test_get_dup() {
     assert_eq!(cursor.last().unwrap(), Some((*b"key1", *b"val3")));
 }
 
-#[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-#[cfg_attr(not(feature = "fuzz"), test)]
+#[reth_concurrency::test]
 fn test_get_dupfixed() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();
@@ -96,8 +93,7 @@ fn test_get_dupfixed() {
     assert_eq!(cursor.next_multiple::<(), ()>().unwrap(), None);
 }
 
-#[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-#[cfg_attr(not(feature = "fuzz"), test)]
+#[reth_concurrency::test]
 fn test_iter() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();
@@ -155,8 +151,7 @@ fn test_iter() {
     );
 }
 
-#[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-#[cfg_attr(not(feature = "fuzz"), test)]
+#[reth_concurrency::test]
 fn test_iter_empty_database() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();
@@ -169,8 +164,7 @@ fn test_iter_empty_database() {
     assert!(cursor.iter_from::<(), ()>(b"foo").next().is_none());
 }
 
-#[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-#[cfg_attr(not(feature = "fuzz"), test)]
+#[reth_concurrency::test]
 fn test_iter_empty_dup_database() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();
@@ -193,8 +187,7 @@ fn test_iter_empty_dup_database() {
     assert!(cursor.iter_dup_of::<(), ()>(b"foo").next().is_none());
 }
 
-#[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-#[cfg_attr(not(feature = "fuzz"), test)]
+#[reth_concurrency::test]
 fn test_iter_dup() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();
@@ -271,8 +264,7 @@ fn test_iter_dup() {
     assert_eq!(0, cursor.iter_dup_of::<(), ()>(b"foo").count());
 }
 
-#[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-#[cfg_attr(not(feature = "fuzz"), test)]
+#[reth_concurrency::test]
 fn test_iter_del_get() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();
@@ -319,8 +311,7 @@ fn test_iter_del_get() {
     assert_eq!(cursor.iter_dup_of::<(), ()>(b"a").collect::<Result<Vec<_>>>().unwrap().len(), 0);
 }
 
-#[cfg_attr(feature = "fuzz", reth_concurrency::test)]
-#[cfg_attr(not(feature = "fuzz"), test)]
+#[reth_concurrency::test]
 fn test_put_del() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();
