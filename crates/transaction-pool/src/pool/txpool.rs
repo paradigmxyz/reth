@@ -132,7 +132,8 @@ impl<T: TransactionOrdering> TxPool<T> {
             pending_pool: PendingPool::with_buffer(
                 ordering,
                 config.max_new_pending_txs_notifications,
-            ),
+            )
+            .with_local_transactions_config(config.local_transactions_config.clone()),
             queued_pool: Default::default(),
             basefee_pool: Default::default(),
             blob_pool: Default::default(),
