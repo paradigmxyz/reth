@@ -1548,13 +1548,14 @@ impl Discv4Service {
 
         let key = kad_key(id);
         let fork_id = msg.eth_fork_id();
+        let from = NodeRecord::new(remote_addr, id);
         let (record, old_fork_id) = match self.kbuckets.entry(&key) {
             kbucket::Entry::Present(mut entry, _) => {
-                let id = entry.value_mut().update_with_fork_id(fork_id);
+                let id = entry.value_mut().update_with_fork_id(&from, fork_id);
                 (entry.value().record, id)
             }
             kbucket::Entry::Pending(mut entry, _) => {
-                let id = entry.value_mut().update_with_fork_id(fork_id);
+                let id = entry.value_mut().update_with_fork_id(&from, fork_id);
                 (entry.value().record, id)
             }
             _ => return,
@@ -2740,9 +2741,19 @@ impl NodeEntry {
         self.find_node_failures += 1;
     }
 
-    /// Updates the last timestamp and sets the enr seq
-    fn update_with_fork_id(&mut self, fork_id: Option<ForkId>) -> Option<ForkId> {
-        self.update_now(|s| std::mem::replace(&mut s.fork_id, fork_id))
+    /// Sets the fork id from an ENR response sent from the given endpoint.
+    ///
+    /// Like [`Self::update_on_ping`], only a response from the stored endpoint updates the last
+    /// timestamp.
+    fn update_with_fork_id(
+        &mut self,
+        from: &NodeRecord,
+        fork_id: Option<ForkId>,
+    ) -> Option<ForkId> {
+        if self.matches_udp_endpoint(from) {
+            return self.update_now(|s| std::mem::replace(&mut s.fork_id, fork_id))
+        }
+        std::mem::replace(&mut self.fork_id, fork_id)
     }
 
     /// Updates the `last_seen` timestamp and calls the closure
@@ -3937,6 +3948,34 @@ mod tests {
             service.on_ping(ping, record.udp_addr(), record.id, B256::random());
             assert_eq!(service.on_entry(record.id, NodeEntry::is_expired), Some(false));
         }
+    }
+
+    #[tokio::test]
+    async fn test_enr_response_from_other_endpoint_does_not_defer_reping() {
+        let (_remote, remote) = create_discv4().await;
+        let (_discv4, mut service) = create_discv4().await;
+        let record = remote.local_node_record;
+        let other = SocketAddr::new(record.address, record.udp_port + 1);
+
+        // The stored endpoint is due for a re-ping.
+        insert_proven_node(&mut service, record);
+        match service.kbuckets.entry(&kad_key(record.id)) {
+            kbucket::Entry::Present(mut entry, _) => {
+                entry.value_mut().last_seen -= ENDPOINT_PROOF_EXPIRATION;
+            }
+            ev => unreachable!("{ev:?}"),
+        }
+
+        // The node answers the ENR request from another endpoint.
+        service.send_enr_request(record);
+        let request_hash = service.pending_enr_requests[&record.id].echo_hash;
+        service.on_enr_response(
+            EnrResponse { request_hash, enr: remote.local_eip_868_enr.clone() },
+            other,
+            record.id,
+        );
+        assert!(!service.pending_enr_requests.contains_key(&record.id));
+        assert_eq!(service.on_entry(record.id, NodeEntry::is_expired), Some(true));
     }
 
     #[tokio::test]
