@@ -59,7 +59,8 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
     }
 
     /// Stores the body of `tx` sent by `peer` if it fits in `room` bytes, keeping the first body.
-    pub(super) fn body(&mut self, peer: PeerId, tx: T, room: usize) -> Result<(), StoreError> {
+    /// Returns the bytes stored.
+    pub(super) fn body(&mut self, peer: PeerId, tx: T, room: usize) -> Result<usize, StoreError> {
         let Some(sidecar) = tx.blob_sidecar().and_then(|sidecar| sidecar.as_eip7594()) else {
             return Err(StoreError::Invalid)
         };
@@ -93,10 +94,11 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         }
         self.body = Some((peer, tx));
         self.bytes += size;
-        Ok(())
+        Ok(size)
     }
 
-    /// Stores the `cells` at the columns in `mask`, which must match the stored body.
+    /// Stores the `cells` at the columns in `mask`, which must match the stored body, and returns
+    /// the bytes stored.
     ///
     /// Cells overlapping stored columns are duplicates, which only a stale reply can be since
     /// requests ask for missing columns.
@@ -104,7 +106,7 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         &mut self,
         mask: BlobCellMask,
         mut cells: Vec<Cell>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<usize, StoreError> {
         let Some(blobs) = self.blobs() else { return Err(StoreError::Invalid) };
         if mask.count() == 0 || cells.len() != mask.count() * blobs {
             return Err(StoreError::Invalid)
@@ -118,7 +120,7 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         self.mask = BlobCellMask::from_bits(self.mask.bits() | mask.bits());
         self.replies.push(CellReply { mask, cells });
         self.bytes += size;
-        Ok(())
+        Ok(size)
     }
 
     /// Checks the cells against the body's commitments and proofs, and attaches them to it.
@@ -182,10 +184,10 @@ mod tests {
         let (tx, cells) = blob_tx_without_blobs(1);
         let peer = PeerId::random();
         let mut unverified = UnverifiedBlobTx::default();
-        assert_eq!(unverified.body(peer, tx, usize::MAX), Ok(()));
+        assert!(unverified.body(peer, tx, usize::MAX).is_ok());
         assert!(!unverified.is_ready(DATA_COLUMNS));
         let data = cells.get_cells(DATA_COLUMNS).unwrap();
-        assert_eq!(unverified.cells(DATA_COLUMNS, data), Ok(()));
+        assert!(unverified.cells(DATA_COLUMNS, data).is_ok());
         assert!(unverified.is_ready(DATA_COLUMNS));
         let (sender, tx) = unverified.verify().unwrap();
         assert_eq!(sender, peer);
@@ -196,10 +198,10 @@ mod tests {
     fn cells_of_several_blobs_from_several_replies_are_merged() {
         let (tx, cells) = blob_tx_without_blobs(3);
         let mut unverified = UnverifiedBlobTx::default();
-        assert_eq!(unverified.body(PeerId::random(), tx, usize::MAX), Ok(()));
+        assert!(unverified.body(PeerId::random(), tx, usize::MAX).is_ok());
         let (low, high) = (BlobCellMask::from_bits(0b0011), BlobCellMask::from_bits(0b1100));
-        assert_eq!(unverified.cells(high, cells.get_cells(high).unwrap()), Ok(()));
-        assert_eq!(unverified.cells(low, cells.get_cells(low).unwrap()), Ok(()));
+        assert!(unverified.cells(high, cells.get_cells(high).unwrap()).is_ok());
+        assert!(unverified.cells(low, cells.get_cells(low).unwrap()).is_ok());
         let both = BlobCellMask::from_bits(0b1111);
         assert!(unverified.is_ready(both));
         let (_, tx) = unverified.verify().unwrap();
@@ -246,7 +248,7 @@ mod tests {
         let (tx, _) = blob_tx_without_blobs(1);
         let (first, second) = (PeerId::random(), PeerId::random());
         let mut unverified = UnverifiedBlobTx::default();
-        assert_eq!(unverified.body(first, tx.clone(), usize::MAX), Ok(()));
+        assert!(unverified.body(first, tx.clone(), usize::MAX).is_ok());
         assert_eq!(unverified.body(second, tx, usize::MAX), Err(StoreError::Duplicate));
         assert_eq!(unverified.body.unwrap().0, first);
     }
@@ -256,8 +258,8 @@ mod tests {
         let (tx, cells) = blob_tx_without_blobs(1);
         let mask = BlobCellMask::from_bits(1);
         let mut unverified = UnverifiedBlobTx::default();
-        assert_eq!(unverified.body(PeerId::random(), tx, usize::MAX), Ok(()));
-        assert_eq!(unverified.cells(mask, cells.get_cells(mask).unwrap()), Ok(()));
+        assert!(unverified.body(PeerId::random(), tx, usize::MAX).is_ok());
+        assert!(unverified.cells(mask, cells.get_cells(mask).unwrap()).is_ok());
         assert_eq!(
             unverified.cells(mask, cells.get_cells(mask).unwrap()),
             Err(StoreError::Duplicate)
@@ -276,12 +278,12 @@ mod tests {
             unverified.cells(mask, cells.get_cells(mask).unwrap()),
             Err(StoreError::Invalid)
         );
-        assert_eq!(unverified.body(PeerId::random(), tx, usize::MAX), Ok(()));
+        assert!(unverified.body(PeerId::random(), tx, usize::MAX).is_ok());
         assert_eq!(
             unverified.cells(mask, single.get_cells(mask).unwrap()),
             Err(StoreError::Invalid)
         );
-        assert_eq!(unverified.cells(mask, cells.get_cells(mask).unwrap()), Ok(()));
+        assert!(unverified.cells(mask, cells.get_cells(mask).unwrap()).is_ok());
         assert_eq!(unverified.columns(), mask);
     }
 
@@ -293,16 +295,16 @@ mod tests {
         // A body larger than the room isn't stored.
         assert_eq!(unverified.body(PeerId::random(), tx.clone(), 0), Err(StoreError::NoRoom));
         assert_eq!(unverified.bytes(), 0);
-        assert_eq!(unverified.body(PeerId::random(), tx, usize::MAX), Ok(()));
-        let body = unverified.bytes();
+        let body = unverified.body(PeerId::random(), tx, usize::MAX).unwrap();
         assert!(body > 0);
+        assert_eq!(unverified.bytes(), body);
 
         // Cells count by their number, without the spare capacity decoding leaves.
         let kept = cells.get_cells(mask).unwrap();
         let size = kept.len() * size_of::<Cell>();
         let mut decoded = Vec::with_capacity(2 * kept.len());
         decoded.extend(kept);
-        assert_eq!(unverified.cells(mask, decoded), Ok(()));
+        assert_eq!(unverified.cells(mask, decoded), Ok(size));
         assert_eq!(unverified.bytes(), body + size);
     }
 }

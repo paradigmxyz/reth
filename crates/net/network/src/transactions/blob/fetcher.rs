@@ -130,16 +130,17 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         if pending.state == State::Verifying {
             return true
         }
-        let room = MAX_BUFFERED_BYTES.saturating_sub(self.bytes);
-        match track_bytes(&mut self.bytes, &mut pending.tx, |unverified| {
-            unverified.body(peer, tx, room)
-        }) {
+        match pending.tx.body(peer, tx, MAX_BUFFERED_BYTES.saturating_sub(self.bytes)) {
+            Ok(size) => {
+                self.bytes += size;
+                true
+            }
             Err(StoreError::Invalid) => false,
             Err(StoreError::TooLarge | StoreError::NoRoom) => {
                 self.remove(&hash);
                 true
             }
-            Ok(()) | Err(StoreError::Duplicate) => true,
+            Err(StoreError::Duplicate) => true,
         }
     }
 
@@ -314,10 +315,12 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         {
             let mask = cell_mask.mask_at(0).map(BlobCellMask::new).unwrap_or_default();
             // The reply fits in the bytes reserved for it, since it only holds requested columns.
-            track_bytes(&mut self.bytes, &mut pending.tx, |unverified| {
-                unverified.cells(mask, cells)
-            })
-            .is_ok()
+            if let Ok(size) = pending.tx.cells(mask, cells) {
+                self.bytes += size;
+                true
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -412,18 +415,6 @@ async fn verify<T: PoolTransaction + 'static>(
 ) -> (B256, Option<(PeerId, T)>) {
     let result = tokio::task::spawn_blocking(move || tx.verify()).await.ok().flatten();
     (hash, result)
-}
-
-// Runs `store` on `tx`, adding the bytes it stores to `bytes`.
-fn track_bytes<T: PoolTransaction>(
-    bytes: &mut usize,
-    tx: &mut UnverifiedBlobTx<T>,
-    store: impl FnOnce(&mut UnverifiedBlobTx<T>) -> Result<(), StoreError>,
-) -> Result<(), StoreError> {
-    let before = tx.bytes();
-    let outcome = store(tx);
-    *bytes += tx.bytes() - before;
-    outcome
 }
 
 // Decrements the count of `peer`, removing it at zero.
