@@ -248,7 +248,8 @@ pub trait Trace: LoadState<Error: FromEvmError<Self::Evm>> + Call {
     where
         I: evm2::Inspector<EvmTypesFor<Self::Evm>> + 'static,
     {
-        self.inspect_transaction_in_block_with_hook(
+        inspect_transaction_in_block_with_hook(
+            self,
             block,
             db,
             inspector,
@@ -258,9 +259,14 @@ pub trait Trace: LoadState<Error: FromEvmError<Self::Evm>> + Call {
         )
     }
 
-    /// Like [`Self::inspect_transaction_in_block`], but calls `before_inspect` with the inspector
-    /// right before the target transaction runs, together with the number of logs in the receipts
-    /// of the replayed transactions (zero when the BAL is used).
+    /// Configures the inspector before calling [`Self::inspect_transaction_in_block`].
+    ///
+    /// The default invokes `before_inspect` with zero replayed logs and preserves existing
+    /// overrides of `inspect_transaction_in_block`. Implementors that support block-global log
+    /// indices should override this method and invoke the hook after replay, with the committed
+    /// prefix log count. Existing implementations can keep their previous log-index behavior.
+    /// The default executor implementation is
+    /// [`crate::helpers::trace::inspect_transaction_in_block_with_hook`].
     #[expect(clippy::type_complexity)]
     fn inspect_transaction_in_block_with_hook<I>(
         &self,
@@ -274,44 +280,8 @@ pub trait Trace: LoadState<Error: FromEvmError<Self::Evm>> + Call {
     where
         I: evm2::Inspector<EvmTypesFor<Self::Evm>> + 'static,
     {
-        let Some(target_tx) = block.transactions_recovered().nth(target_tx_index) else {
-            return Err(EthApiError::InvalidParams(format!(
-                "tx_index {target_tx_index} out of bounds for block with {} transactions",
-                block.transaction_count()
-            ))
-            .into())
-        };
-
-        if let Some(bal) = bal {
-            // the BAL also covers the block's pre-execution changes
-            attach_bal_before_tx(db, bal, target_tx_index);
-        } else {
-            self.apply_pre_execution_changes(block, db)?;
-        }
-
-        let evm_env = self.evm_env_for_header(block.sealed_block().sealed_header())?;
-        let mut executor = self.block_executor(block, db, evm_env.clone())?;
-
-        if bal.is_some() {
-            executor
-                .set_block_access_index(BlockAccessIndex::from_tx_index(target_tx_index as u64));
-        } else {
-            self.replay_transactions_until_with_executor(
-                &mut executor,
-                block.transactions_recovered(),
-                target_tx_index,
-            )?;
-        }
-        let replayed_logs = executor.receipts().iter().map(|receipt| receipt.logs().len()).sum();
-        before_inspect(&mut inspector, replayed_logs);
-        let (inspector, result) = executor
-            .inspect_transaction_without_commit(target_tx, inspector)
-            .map(|(inspector, output)| (inspector, output.into_result()))
-            .map_err(Self::Error::from_evm_err)?;
-        let cache = executor.evm_mut().take_state_cache();
-        drop(executor);
-        db.cache.merge(cache);
-        Ok((inspector, result, evm_env))
+        before_inspect(&mut inspector, 0);
+        self.inspect_transaction_in_block(block, db, inspector, target_tx_index, bal)
     }
 
     /// Executes all transactions of a block up to a given index.
@@ -601,4 +571,67 @@ impl RequestTraceBudget {
     pub fn charge(&self, recorded: usize) {
         self.recorded.fetch_add(recorded, Ordering::Relaxed);
     }
+}
+
+/// Executes the default block-transaction inspection with a replay-aware inspector hook.
+///
+/// Positions `db` by replaying the prefix or using the cached BAL, then invokes `before_inspect`
+/// with the inspector and the committed prefix log count (zero with a BAL), immediately before
+/// the target runs. Implementors can use this to opt into the replay-aware hook without
+/// duplicating the default executor logic. This does not call an override of
+/// [`Trace::inspect_transaction_in_block`].
+///
+/// Returns [`EthApiError::InvalidParams`] for an out-of-bounds target index and propagates
+/// state-provider and execution errors.
+#[expect(clippy::type_complexity)]
+pub fn inspect_transaction_in_block_with_hook<Eth, I>(
+    eth: &Eth,
+    block: &RecoveredBlock<BlockTy<Eth::Primitives>>,
+    db: &mut StateCacheDb,
+    mut inspector: I,
+    target_tx_index: usize,
+    bal: Option<&DecodedBal<Arc<EvmBal>>>,
+    before_inspect: impl FnOnce(&mut I, usize),
+) -> Result<(I, TxResultWithStateFor<Eth::Evm>, EvmEnvFor<Eth::Evm>), Eth::Error>
+where
+    Eth: Trace,
+    I: evm2::Inspector<EvmTypesFor<Eth::Evm>> + 'static,
+{
+    let Some(target_tx) = block.transactions_recovered().nth(target_tx_index) else {
+        return Err(EthApiError::InvalidParams(format!(
+            "tx_index {target_tx_index} out of bounds for block with {} transactions",
+            block.transaction_count()
+        ))
+        .into())
+    };
+
+    if let Some(bal) = bal {
+        // The BAL also covers the block's pre-execution changes.
+        attach_bal_before_tx(db, bal, target_tx_index);
+    } else {
+        eth.apply_pre_execution_changes(block, db)?;
+    }
+
+    let evm_env = eth.evm_env_for_header(block.sealed_block().sealed_header())?;
+    let mut executor = eth.block_executor(block, db, evm_env.clone())?;
+
+    if bal.is_some() {
+        executor.set_block_access_index(BlockAccessIndex::from_tx_index(target_tx_index as u64));
+    } else {
+        eth.replay_transactions_until_with_executor(
+            &mut executor,
+            block.transactions_recovered(),
+            target_tx_index,
+        )?;
+    }
+    let replayed_logs = executor.receipts().iter().map(|receipt| receipt.logs().len()).sum();
+    before_inspect(&mut inspector, replayed_logs);
+    let (inspector, result) = executor
+        .inspect_transaction_without_commit(target_tx, inspector)
+        .map(|(inspector, output)| (inspector, output.into_result()))
+        .map_err(Eth::Error::from_evm_err)?;
+    let cache = executor.evm_mut().take_state_cache();
+    drop(executor);
+    db.cache.merge(cache);
+    Ok((inspector, result, evm_env))
 }

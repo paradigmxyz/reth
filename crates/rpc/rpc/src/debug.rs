@@ -1856,14 +1856,21 @@ mod tests {
     use super::*;
     use crate::{eth::helpers::types::EthRpcConverter, EthApi};
     use alloy_consensus::{Header, TxLegacy};
+    use alloy_eip7928::bal::DecodedBal;
     use alloy_genesis::{Genesis, GenesisAccount};
     use alloy_primitives::{bytes, keccak256, TxKind, U256};
     use alloy_rpc_types_eth::TransactionRequest;
-    use evm2::{bytecode::Bytecode, evm::AccountInfo};
+    use alloy_rpc_types_trace::geth::GethTrace;
+    use evm2::{
+        bytecode::Bytecode,
+        evm::{self, AccountInfo},
+    };
+    use evm2_inspectors::tracing::TracingInspectorConfig;
     use reth_chainspec::{ChainSpec, ChainSpecBuilder};
     use reth_db_api::{tables, transaction::DbTxMut};
     use reth_db_common::init::init_genesis;
     use reth_ethereum_primitives::{Block, BlockBody, Transaction};
+    use reth_evm::{EvmTypesFor, TxResultWithStateFor};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
     use reth_primitives_traits::StorageEntry;
@@ -1871,10 +1878,20 @@ mod tests {
         create_test_provider_factory, create_test_provider_factory_with_chain_spec,
         ExtendedAccount, MockEthProvider, NoopProvider,
     };
-    use reth_rpc_eth_api::EthApiServer;
+    use reth_rpc_eth_api::{
+        helpers::{
+            pending_block::PendingEnvBuilder, Call, GetBlockAccessList, LoadBlock,
+            LoadPendingBlock, LoadState, LoadTransaction, SpawnBlocking, Trace,
+        },
+        node::{RpcNodeCoreAdapter, RpcNodeCoreExt},
+        EthApiServer, EthApiTypes,
+    };
+    use reth_rpc_eth_types::{EthApiSettings, EthStateCache, PendingBlock};
+    use reth_tasks::pool::BlockingTaskPool;
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
-    use reth_transaction_pool::test_utils::testing_pool;
+    use reth_transaction_pool::test_utils::{testing_pool, TestPool};
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
+    use tokio::sync::{Mutex, Semaphore};
 
     #[tokio::test]
     async fn trace_call_out_of_range_block_error() {
@@ -2340,5 +2357,206 @@ mod tests {
                 config = serde_json::json!({ "muxTracer": config });
             }
         }
+    }
+
+    type MockTraceEthApi = EthApi<
+        RpcNodeCoreAdapter<MockEthProvider, TestPool, NoopNetwork, EthEvmConfig>,
+        EthRpcConverter<ChainSpec>,
+    >;
+
+    #[derive(Clone)]
+    struct TraceOverrideApi(MockTraceEthApi);
+
+    impl EthApiTypes for TraceOverrideApi {
+        type Error = EthApiError;
+        type NetworkTypes = <MockTraceEthApi as EthApiTypes>::NetworkTypes;
+        type RpcConvert = <MockTraceEthApi as EthApiTypes>::RpcConvert;
+
+        fn eth_api_settings(&self) -> &EthApiSettings {
+            self.0.eth_api_settings()
+        }
+
+        fn converter(&self) -> &Self::RpcConvert {
+            self.0.converter()
+        }
+    }
+
+    impl RpcNodeCore for TraceOverrideApi {
+        type Primitives = <MockTraceEthApi as RpcNodeCore>::Primitives;
+        type Provider = <MockTraceEthApi as RpcNodeCore>::Provider;
+        type Pool = <MockTraceEthApi as RpcNodeCore>::Pool;
+        type Evm = <MockTraceEthApi as RpcNodeCore>::Evm;
+        type Network = <MockTraceEthApi as RpcNodeCore>::Network;
+
+        fn pool(&self) -> &Self::Pool {
+            self.0.pool()
+        }
+
+        fn evm_config(&self) -> &Self::Evm {
+            self.0.evm_config()
+        }
+
+        fn network(&self) -> &Self::Network {
+            self.0.network()
+        }
+
+        fn provider(&self) -> &Self::Provider {
+            self.0.provider()
+        }
+    }
+
+    impl RpcNodeCoreExt for TraceOverrideApi {
+        fn cache(&self) -> &EthStateCache<Self::Primitives> {
+            self.0.cache()
+        }
+    }
+
+    impl SpawnBlocking for TraceOverrideApi {
+        fn io_task_spawner(&self) -> &Runtime {
+            self.0.io_task_spawner()
+        }
+
+        fn tracing_task_pool(&self) -> &BlockingTaskPool {
+            self.0.tracing_task_pool()
+        }
+
+        fn tracing_task_guard(&self) -> &BlockingTaskGuard {
+            self.0.tracing_task_guard()
+        }
+
+        fn blocking_io_task_guard(&self) -> &Arc<Semaphore> {
+            self.0.blocking_io_task_guard()
+        }
+    }
+
+    impl LoadPendingBlock for TraceOverrideApi {
+        fn pending_block(&self) -> &Mutex<Option<PendingBlock<Self::Primitives>>> {
+            self.0.pending_block()
+        }
+
+        fn pending_env_builder(&self) -> &dyn PendingEnvBuilder<Self::Evm> {
+            self.0.pending_env_builder()
+        }
+    }
+
+    impl LoadState for TraceOverrideApi {}
+    impl LoadBlock for TraceOverrideApi {}
+    impl LoadTransaction for TraceOverrideApi {}
+    impl Call for TraceOverrideApi {}
+    impl GetBlockAccessList for TraceOverrideApi {}
+
+    impl Trace for TraceOverrideApi {
+        fn apply_pre_execution_changes(
+            &self,
+            _block: &RecoveredBlock<ProviderBlock<Self::Provider>>,
+            _db: &mut StateCacheDb,
+        ) -> Result<BundleState, Self::Error> {
+            Err(EthApiError::InvalidParams("unexpected prefix replay".into()))
+        }
+
+        fn inspect_transaction_in_block<I>(
+            &self,
+            _block: &RecoveredBlock<BlockTy<Self::Primitives>>,
+            _db: &mut StateCacheDb,
+            _inspector: I,
+            _target_tx_index: usize,
+            _bal: Option<&DecodedBal<Arc<evm::Bal>>>,
+        ) -> Result<(I, TxResultWithStateFor<Self::Evm>, EvmEnvFor<Self::Evm>), Self::Error>
+        where
+            I: evm2::Inspector<EvmTypesFor<Self::Evm>> + 'static,
+        {
+            Err(EthApiError::InvalidParams("legacy trace override".into()))
+        }
+    }
+
+    fn mock_log_trace_api() -> (MockTraceEthApi, B256, B256) {
+        let provider = MockEthProvider::default();
+        let target = Address::with_last_byte(0x42);
+        provider.add_account(
+            target,
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("60006000a060006000a000")),
+        );
+        let key = generate_key(&mut generators::rng());
+        let transactions = (0..2)
+            .map(|nonce| {
+                sign_tx_with_key_pair(
+                    key,
+                    Transaction::Legacy(TxLegacy {
+                        nonce,
+                        gas_limit: 100_000,
+                        to: TxKind::Call(target),
+                        ..Default::default()
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        let tx_hash = *transactions[1].tx_hash();
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        let block_hash = header.hash_slow();
+        provider.add_block(
+            block_hash,
+            Block { header, body: BlockBody { transactions, ..Default::default() } },
+        );
+        let evm_config = EthEvmConfig::new(provider.chain_spec());
+        let api =
+            EthApi::builder(provider, testing_pool(), NoopNetwork::default(), evm_config).build();
+        (api, tx_hash, block_hash)
+    }
+
+    #[tokio::test]
+    async fn debug_trace_transaction_preserves_legacy_override() {
+        let (inner, tx_hash, _) = mock_log_trace_api();
+        let api = TraceOverrideApi(inner);
+        let debug = DebugApi::new(
+            api.clone(),
+            BlockingTaskGuard::new(1),
+            &Runtime::test(),
+            futures::stream::empty(),
+        );
+        for result in [
+            api.spawn_trace_transaction_in_block(
+                tx_hash,
+                TracingInspectorConfig::default(),
+                |_, _, _, _| Ok(()),
+            )
+            .await
+            .map(|_| ()),
+            debug.debug_trace_transaction(tx_hash, Default::default()).await.map(|_| ()),
+            debug
+                .debug_trace_transaction(
+                    tx_hash,
+                    GethDebugTracingOptions::call_tracer(CallConfig::default().with_log()),
+                )
+                .await
+                .map(|_| ()),
+        ] {
+            let Err(EthApiError::InvalidParams(message)) = result else {
+                panic!("expected legacy trace override error")
+            };
+            assert_eq!(message, "legacy trace override");
+        }
+    }
+
+    #[tokio::test]
+    async fn debug_trace_transaction_counts_pruned_logs() {
+        let (api, tx_hash, block_hash) = mock_log_trace_api();
+        assert!(api.cache().get_receipts(block_hash).await.unwrap().is_none());
+        let debug = DebugApi::new(
+            api,
+            BlockingTaskGuard::new(1),
+            &Runtime::test(),
+            futures::stream::empty(),
+        );
+        let trace = debug
+            .debug_trace_transaction(
+                tx_hash,
+                GethDebugTracingOptions::call_tracer(CallConfig::default().with_log()),
+            )
+            .await
+            .unwrap();
+        let DebugTrace::Geth(GethTrace::CallTracer(frame)) = trace else {
+            panic!("expected call trace")
+        };
+        assert_eq!(frame.logs.iter().map(|log| log.index.unwrap()).collect::<Vec<_>>(), [2, 3]);
     }
 }
