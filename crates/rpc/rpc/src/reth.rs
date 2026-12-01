@@ -4,7 +4,11 @@ use alloy_consensus::BlockHeader;
 use alloy_eips::{BlockId, NumHash};
 use alloy_primitives::{map::AddressMap, U256, U64};
 use futures::{Stream, StreamExt};
-use jsonrpsee::{core::RpcResult, PendingSubscriptionSink, SubscriptionMessage, SubscriptionSink};
+use jsonrpsee::{
+    core::{RpcResult, SubscriptionError, SubscriptionResult},
+    types::{error::INTERNAL_ERROR_CODE, ErrorObjectOwned},
+    PendingSubscriptionSink, SubscriptionMessage, SubscriptionSink,
+};
 use reth_chain_state::{
     CanonStateNotification, CanonStateSubscriptions, ForkChoiceSubscriptions,
     PersistedBlockSubscriptions,
@@ -23,6 +27,7 @@ use reth_tasks::{pool::BlockingTaskGuard, CancelOnDrop, Runtime};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use tokio::sync::oneshot;
+use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream};
 
 /// `reth` API implementation.
 ///
@@ -293,14 +298,10 @@ where
         pending: PendingSubscriptionSink,
     ) -> jsonrpsee::core::SubscriptionResult {
         let sink = pending.accept().await?;
-        let canon_stream = self.provider().canonical_state_stream();
+        // Keep lag visible so a missed reorg ends the subscription instead of hiding a gap.
+        let canon_stream = BroadcastStream::new(self.provider().subscribe_to_canonical_state());
         let finalized_stream = self.provider().finalized_block_stream();
-        let this = self.clone();
-        self.inner.task_spawner.spawn_task(async move {
-            finalized_chain_notifications(sink, canon_stream, finalized_stream, this.provider()).await;
-        });
-
-        Ok(())
+        finalized_chain_notifications(sink, canon_stream, finalized_stream, self.provider()).await
     }
 }
 
@@ -337,10 +338,12 @@ where
 /// Buffers committed chains and rechecks finalized delivery after either stream advances.
 async fn finalized_chain_notifications<N>(
     sink: SubscriptionSink,
-    mut canon_stream: impl Stream<Item = CanonStateNotification<N>> + Unpin,
+    mut canon_stream: impl Stream<Item = Result<CanonStateNotification<N>, BroadcastStreamRecvError>>
+        + Unpin,
     mut finalized_stream: impl Stream<Item = SealedHeader<N::BlockHeader>> + Unpin,
     provider: impl BlockHashReader,
-) where
+) -> SubscriptionResult
+where
     N: NodePrimitives,
 {
     let mut buffered: Vec<CanonStateNotification<N>> = Vec::new();
@@ -353,7 +356,19 @@ async fn finalized_chain_notifications<N>(
                 break
             }
             maybe_canon = canon_stream.next() => {
-                let Some(notification) = maybe_canon else { break };
+                let notification = match maybe_canon {
+                    Some(Ok(notification)) => notification,
+                    Some(Err(BroadcastStreamRecvError::Lagged(skipped))) => {
+                        tracing::debug!(target: "rpc::reth", skipped, "Finalized subscription missed canonical notifications");
+                        let error = ErrorObjectOwned::owned(
+                            INTERNAL_ERROR_CODE,
+                            "Canonical notifications missed; resynchronize and resubscribe",
+                            Some(skipped),
+                        );
+                        return Err(SubscriptionError::from_json(serde_json::value::to_raw_value(&error)?))
+                    }
+                    None => break,
+                };
                 match &notification {
                     CanonStateNotification::Commit { .. } => {
                         buffered.push(notification);
@@ -479,6 +494,7 @@ async fn finalized_chain_notifications<N>(
             break;
         }
     }
+    Ok(())
 }
 
 impl<Provider, EvmConfig> std::fmt::Debug for RethApi<Provider, EvmConfig> {
@@ -532,7 +548,6 @@ mod tests {
         time::Duration,
     };
     use tokio::sync::mpsc;
-    use tokio_stream::wrappers::BroadcastStream;
 
     #[test]
     fn balance_changes_ignore_account_existence() {
@@ -645,16 +660,16 @@ mod tests {
                     let sink = pending.accept().await.unwrap();
                     let canon_ack = context.1.clone();
                     let finalized_ack = context.1.clone();
-                    let canon = BroadcastStream::new(context.0.subscribe_canon_state())
-                        .map(Result::unwrap)
-                        .inspect(move |_| {
+                    let canon = BroadcastStream::new(context.0.subscribe_canon_state()).inspect(
+                        move |_| {
                             canon_ack.send(0).unwrap();
-                        });
+                        },
+                    );
                     let finalized = ForkChoiceStream::new(context.0.subscribe_finalized_block())
                         .inspect(move |_| {
                             finalized_ack.send(1).unwrap();
                         });
-                    finalized_chain_notifications(sink, canon, finalized, context.2.clone()).await;
+                    finalized_chain_notifications(sink, canon, finalized, context.2.clone()).await
                 })
                 .unwrap();
             let (_, mut responses) = module
@@ -794,16 +809,15 @@ mod tests {
                 let sink = pending.accept().await.unwrap();
                 let canon_ack = context.1.clone();
                 let finalized_ack = context.1.clone();
-                let canon = BroadcastStream::new(context.0.subscribe_canon_state())
-                    .map(Result::unwrap)
-                    .inspect(move |_| {
+                let canon =
+                    BroadcastStream::new(context.0.subscribe_canon_state()).inspect(move |_| {
                         canon_ack.send(0).unwrap();
                     });
                 let finalized = ForkChoiceStream::new(context.0.subscribe_finalized_block())
                     .inspect(move |_| {
                         finalized_ack.send(1).unwrap();
                     });
-                finalized_chain_notifications(sink, canon, finalized, context.2.clone()).await;
+                finalized_chain_notifications(sink, canon, finalized, context.2.clone()).await
             })
             .unwrap();
         let (_, mut responses) =
@@ -904,16 +918,16 @@ mod tests {
                     let sink = pending.accept().await.unwrap();
                     let canon_ack = context.1.clone();
                     let finalized_ack = context.1.clone();
-                    let canon = BroadcastStream::new(context.0.subscribe_canon_state())
-                        .map(Result::unwrap)
-                        .inspect(move |_| {
+                    let canon = BroadcastStream::new(context.0.subscribe_canon_state()).inspect(
+                        move |_| {
                             canon_ack.send(0).unwrap();
-                        });
+                        },
+                    );
                     let finalized = ForkChoiceStream::new(context.0.subscribe_finalized_block())
                         .inspect(move |_| {
                             finalized_ack.send(1).unwrap();
                         });
-                    finalized_chain_notifications(sink, canon, finalized, context.2.clone()).await;
+                    finalized_chain_notifications(sink, canon, finalized, context.2.clone()).await
                 })
                 .unwrap();
             let (_, mut responses) = module
@@ -975,6 +989,75 @@ mod tests {
                 assert_eq!(notification.tip().hash(), block.hash());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn finalized_subscription_reports_lag_and_releases_buffer() {
+        let (tx, _) = tokio::sync::broadcast::channel::<CanonStateNotification>(1);
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+        let mut module = jsonrpsee::RpcModule::new((tx.clone(), observed_tx));
+        module
+            .register_subscription("sub", "notif", "unsub", |_, pending, context| async move {
+                let observed = context.1.clone();
+                let canon = BroadcastStream::new(context.0.subscribe()).inspect(move |event| {
+                    if event.is_ok() {
+                        observed.send(()).unwrap();
+                    }
+                });
+                let sink = pending.accept().await?;
+                finalized_chain_notifications(
+                    sink,
+                    canon,
+                    futures::stream::pending(),
+                    MockEthProvider::default(),
+                )
+                .await
+            })
+            .unwrap();
+        let (_, mut responses) =
+            module.raw_json_request(r#"{"jsonrpc":"2.0","id":1,"method":"sub"}"#, 8).await.unwrap();
+        let mut rng = generators::rng();
+        let blocks = (0..2)
+            .map(|_| {
+                generators::random_block(
+                    &mut rng,
+                    1,
+                    BlockParams {
+                        parent: Some(B256::ZERO),
+                        tx_count: Some(0),
+                        ..Default::default()
+                    },
+                )
+                .try_recover()
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let old = Arc::new(Chain::new([blocks[0].clone()], Default::default(), BTreeMap::new()));
+        tx.send(CanonStateNotification::Commit { new: old.clone() }).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+            Some(())
+        );
+        // No await between sends: the capacity-one receiver must lose the rewind.
+        tx.send(CanonStateNotification::Reorg { old, new: Default::default() }).unwrap();
+        tx.send(CanonStateNotification::Commit {
+            new: Arc::new(Chain::new([blocks[1].clone()], Default::default(), BTreeMap::new())),
+        })
+        .unwrap();
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), responses.recv()).await.unwrap().unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["params"]["error"]["code"], INTERNAL_ERROR_CODE);
+        assert_eq!(
+            response["params"]["error"]["message"],
+            "Canonical notifications missed; resynchronize and resubscribe"
+        );
+        assert_eq!(response["params"]["error"]["data"], 1);
+        assert_eq!(tx.receiver_count(), 0);
+        assert!(tokio::time::timeout(Duration::from_secs(5), responses.recv())
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[derive(Clone)]

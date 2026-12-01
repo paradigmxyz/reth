@@ -756,6 +756,8 @@ where
 
             if let Some((error, mut deadline)) = this.pending_backfill_error.take() {
                 if notifications_closed || deadline.as_mut().poll(cx).is_ready() {
+                    // A consumer may retry after Err; it must still catch up before live delivery.
+                    this.pending_check_backfill = true;
                     return Poll::Ready(Some(Err(error.into())))
                 }
                 this.pending_backfill_error = Some((error, deadline));
@@ -2307,7 +2309,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn backfill_reorg_after_head_check_preserves_delivered_chain() -> eyre::Result<()> {
-        for mode in ["reorg", "mixed batch", "closed", "timeout"] {
+        for mode in ["reorg", "mixed batch", "closed", "timeout", "timeout before fork"] {
             let temp = tempfile::tempdir()?;
             let wal = Wal::new(temp.path())?;
             let provider = MockEthProvider::default().with_genesis_block();
@@ -2331,8 +2333,12 @@ mod tests {
                     block
                 })
                 .collect::<Vec<_>>();
-            let mut parent = blocks[5].hash();
-            let replacement = (7..=9)
+            let catch_up_prefix = mode == "timeout before fork";
+            let delivered = &blocks[if catch_up_prefix { 5 } else { 6 }];
+            let first_removed = if catch_up_prefix { 7 } else { 6 };
+            let fork = &blocks[first_removed - 1];
+            let mut parent = fork.hash();
+            let replacement = (fork.number() + 1..=9)
                 .map(|number| {
                     let block = random_block(
                         &mut rng,
@@ -2357,23 +2363,28 @@ mod tests {
                 rx,
                 wal.handle(),
             )
-            .with_head(ExExHead { block: blocks[6].num_hash() });
+            .with_head(ExExHead { block: delivered.num_hash() });
             notifications.pending_check_canonical = false;
             {
-                // The restart check passes on A7, while the spawned block reads stay blocked.
+                // Block reads stay blocked until the restart check passes.
                 let mut stored = provider.blocks.lock();
                 let waker = futures::task::noop_waker();
                 let mut cx = Context::from_waker(&waker);
                 assert!(notifications.poll_next_unpin(&mut cx).is_pending());
                 assert!(notifications.backfill_job.is_some());
                 assert!(!notifications.pending_check_backfill);
-                let first = if mode == "mixed batch" { 8 } else { 6 };
+                let first =
+                    if mode == "mixed batch" || catch_up_prefix { 8 } else { first_removed };
                 for old in &blocks[first..] {
                     stored.remove(&old.hash());
                     provider.headers.lock().remove(&old.hash());
                 }
                 // A8 followed by B9 models reads on opposite sides of a provider reorg.
-                let first = if mode == "mixed batch" { 2 } else { 0 };
+                let first = if mode == "mixed batch" || catch_up_prefix {
+                    replacement.len() - 1
+                } else {
+                    0
+                };
                 for new in &replacement[first..] {
                     stored.insert(new.hash(), new.sealed_block().clone().into_block());
                     provider.headers.lock().insert(new.hash(), new.header().clone());
@@ -2388,11 +2399,11 @@ mod tests {
                 }
             })
             .await;
-            assert_eq!(notifications.exex_head.block, blocks[6].num_hash());
+            assert_eq!(notifications.exex_head.block, delivered.num_hash());
             assert!(notifications.backfill_job.is_none());
-            if matches!(mode, "closed" | "timeout") {
+            if matches!(mode, "closed" | "timeout" | "timeout before fork") {
                 if mode == "closed" {
-                    drop(tx);
+                    notifications.notifications.receiver.close();
                 } else {
                     tokio::time::advance(REWIND_NOTIFICATION_TIMEOUT).await;
                 }
@@ -2402,13 +2413,16 @@ mod tests {
                         .and_then(BlockExecutionError::as_internal)
                         .and_then(|error| error.downcast_other::<ProviderError>()),
                     Some(ProviderError::ConsistentView(error)) if matches!(
-                        error.as_ref(), ConsistentViewError::Reorged { block } if *block == blocks[6].hash()
+                        error.as_ref(), ConsistentViewError::Reorged { block } if *block == delivered.hash()
                     )
                 ));
-                assert_eq!(notifications.exex_head.block, blocks[6].num_hash());
-                continue
+                assert_eq!(notifications.exex_head.block, delivered.num_hash());
+                assert!(notifications.pending_check_backfill);
+                if !catch_up_prefix {
+                    continue
+                }
             }
-            for old in &blocks[6..] {
+            for old in &blocks[first_removed..] {
                 provider.blocks.lock().remove(&old.hash());
                 provider.headers.lock().remove(&old.hash());
             }
@@ -2417,21 +2431,28 @@ mod tests {
             }
             tx.send(ExExNotification::ChainReorged {
                 old: Arc::new(Chain::new(
-                    blocks[6..].to_vec(),
-                    ExecutionOutcome::new(Default::default(), vec![vec![]; 3], 7, vec![]),
+                    blocks[first_removed..].to_vec(),
+                    ExecutionOutcome::new(
+                        Default::default(),
+                        vec![vec![]; 9 - first_removed],
+                        fork.number() + 1,
+                        vec![],
+                    ),
                     BTreeMap::new(),
                 )),
                 new: Arc::new(Chain::new(replacement.clone(), Default::default(), BTreeMap::new())),
             })
             .await?;
             drop(tx);
-            let Some(ExExNotification::ChainReverted { old }) =
-                notifications.next().await.transpose()?
-            else {
-                panic!("expected the delivered A7 to be reverted")
-            };
-            assert_eq!(old.range(), 7..=7);
-            assert_eq!(old.tip().hash(), blocks[6].hash());
+            if !catch_up_prefix {
+                let Some(ExExNotification::ChainReverted { old }) =
+                    notifications.next().await.transpose()?
+                else {
+                    panic!("expected the delivered A7 to be reverted")
+                };
+                assert_eq!(old.range(), 7..=7);
+                assert_eq!(old.tip().hash(), blocks[6].hash());
+            }
             let Some(ExExNotification::ChainCommitted { new }) =
                 notifications.next().await.transpose()?
             else {
@@ -2439,8 +2460,11 @@ mod tests {
             };
             assert_eq!(new.range(), 7..=9);
             assert_eq!(new.first().parent_hash(), blocks[5].hash());
-            assert_eq!(new.first().hash(), replacement[0].hash());
-            assert_eq!(new.tip().hash(), replacement[2].hash());
+            assert_eq!(
+                new.first().hash(),
+                if catch_up_prefix { blocks[6].hash() } else { replacement[0].hash() }
+            );
+            assert_eq!(new.tip().hash(), replacement.last().unwrap().hash());
             assert_eq!(notifications.next().await.transpose()?, None);
         }
         Ok(())
