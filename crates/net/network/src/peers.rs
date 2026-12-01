@@ -3334,14 +3334,19 @@ mod tests {
         peer_manager.add_peer(peer_id, PeerAddr::from_tcp(addr), None);
         let peer = peer_manager.peers.get_mut(&peer_id).unwrap();
         peer.state = PeerConnectionState::Out;
-        peer.reputation = DEFAULT_REPUTATION - 2;
+        peer.reputation = DEFAULT_REPUTATION - 3;
 
+        tokio::time::advance(Duration::from_millis(600)).await;
+        peer_manager.tick();
+        assert_eq!(peer_manager.get_reputation(&peer_id), Some(DEFAULT_REPUTATION - 3));
+
+        // both ticks together cover one second, 200 ms are left
         tokio::time::advance(Duration::from_millis(600)).await;
         peer_manager.tick();
         assert_eq!(peer_manager.get_reputation(&peer_id), Some(DEFAULT_REPUTATION - 2));
 
-        // both ticks together cover one second
-        tokio::time::advance(Duration::from_millis(600)).await;
+        // the 200 ms left complete the next second
+        tokio::time::advance(Duration::from_millis(800)).await;
         peer_manager.tick();
         assert_eq!(peer_manager.get_reputation(&peer_id), Some(DEFAULT_REPUTATION - 1));
     }
