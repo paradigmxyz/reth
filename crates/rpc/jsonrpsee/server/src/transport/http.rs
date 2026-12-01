@@ -84,7 +84,7 @@ pub mod response {
         ErrorObjectOwned, Id, Response, ResponsePayload,
     };
 
-    use crate::{HttpBody, HttpResponse, LOG_TARGET};
+    use crate::{HttpBody, HttpResponse};
 
     const JSON: &str = "application/json; charset=utf-8";
     const TEXT: &str = "text/plain";
@@ -149,7 +149,9 @@ pub mod response {
             ResponseBody::Json(json) => HttpBody::from(json),
             ResponseBody::Stream(stream) => HttpBody::new(StreamBody::new(stream.map(|part| {
                 part.map(Frame::data).inspect_err(|err| {
-                    tracing::warn!(target: LOG_TARGET, code = err.code(), "Aborting streamed response");
+                    // Not `LOG_TARGET`: reth turns `jsonrpsee-server` off by default, and the
+                    // client only sees the connection drop.
+                    tracing::warn!(target: "rpc", code = err.code(), "Aborting streamed response");
                 })
             }))),
         };
