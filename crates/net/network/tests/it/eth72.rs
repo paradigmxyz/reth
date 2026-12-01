@@ -20,14 +20,16 @@ use reth_ethereum_forks::EthereumHardfork;
 use reth_ethereum_primitives::Block;
 use reth_network::{
     config::rng_secret_key,
-    test_utils::{transactions::blob_tx_without_blobs, PeerConfig, Testnet},
+    test_utils::{PeerConfig, Testnet},
     transactions::config::{TransactionPropagationMode, TransactionsManagerConfig},
     PeersInfo,
 };
 use reth_network_p2p::error::RequestError;
 use reth_network_peers::pk2id;
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
-use reth_transaction_pool::{EthPoolTransaction, PoolTransaction, TransactionPool};
+use reth_transaction_pool::{
+    test_utils::blob_tx_without_blobs, EthPoolTransaction, PoolTransaction, TransactionPool,
+};
 use std::time::Duration;
 use test_case::test_case;
 use tokio::net::TcpStream;
