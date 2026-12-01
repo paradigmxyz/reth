@@ -448,7 +448,7 @@ mod tests {
         provider.commit().unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn every_list_a_response_carries_is_applied_in_block_order() {
         let chain = chain();
         let (factory, write) = started(&chain, &accounts());

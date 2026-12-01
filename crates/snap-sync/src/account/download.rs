@@ -269,7 +269,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn downloads_the_trie_in_key_order_and_stops() {
         let accounts = accounts();
         let factory = started(&accounts);
