@@ -6,7 +6,7 @@ use alloy_primitives::{
 };
 use alloy_rpc_types_eth::{
     state::{EvmOverrides, StateOverride},
-    BlockOverrides,
+    BlockOverrides, RawCallMany,
 };
 use alloy_rpc_types_trace::{
     filter::{TraceFilter, TraceFilterBlockOption},
@@ -29,7 +29,7 @@ use reth_rpc_api::{TraceAddressIndex, TraceApiServer};
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
     helpers::{LoadTransaction, RequestTraceBudget, Trace, TraceExt},
-    CallManyRequest, FromEthApiError, RpcNodeCore,
+    parse_call_many, FromEthApiError, RpcNodeCore,
 };
 use reth_rpc_eth_types::{
     cache::db::apply_block_overrides, error::EthApiError, utils::CallManyBudget, EthConfig,
@@ -758,14 +758,14 @@ where
     /// Handler for `trace_callMany`
     async fn trace_call_many(
         &self,
-        calls: CallManyRequest<Vec<(RpcTxReq<Eth::NetworkTypes>, HashSet<TraceType>)>>,
+        calls: RawCallMany<Vec<(RpcTxReq<Eth::NetworkTypes>, HashSet<TraceType>)>>,
         block_id: Option<BlockId>,
         state_overrides: Option<StateOverride>,
         block_overrides: Option<Box<BlockOverrides>>,
     ) -> RpcResult<Vec<TraceResults>> {
         // Decoding is bounded by the call limit, so malformed input is rejected without waiting
         // for a tracing permit.
-        let calls = calls.into_inner()?;
+        let calls = parse_call_many(calls)?;
         let _permit = self.acquire_trace_permit().await;
         Self::trace_call_many(
             self,
