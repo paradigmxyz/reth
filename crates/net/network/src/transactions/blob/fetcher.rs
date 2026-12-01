@@ -189,10 +189,22 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             return
         }
         let pending = self.pending.entry(hash).or_insert_with(|| Pending::new(now));
-        if let Some((_, announced)) = pending.providers.iter_mut().find(|(id, _)| *id == peer) {
+        let providers = &mut pending.providers;
+        if let Some((_, announced)) = providers.iter_mut().find(|(id, _)| *id == peer) {
             *announced = mask;
-        } else if pending.providers.len() < MAX_PROVIDERS_PER_TRANSACTION {
-            pending.providers.push((peer, mask));
+        } else if providers.len() < MAX_PROVIDERS_PER_TRANSACTION {
+            providers.push((peer, mask));
+        } else {
+            // A full list swaps its peer with the fewest data columns for one with more, so early
+            // peers with a few columns can't shut out one that has them all.
+            let data = |mask: BlobCellMask| (mask.bits() & DATA_COLUMNS.bits()).count_ones();
+            if let Some(weakest) = providers
+                .iter_mut()
+                .min_by_key(|(_, announced)| data(*announced))
+                .filter(|(_, announced)| data(*announced) < data(mask))
+            {
+                *weakest = (peer, mask);
+            }
         }
     }
 
@@ -670,6 +682,25 @@ mod tests {
         let hash = B256::random();
         fetcher.announce(hash, PeerId::random(), ALL_COLUMNS);
         assert_eq!(fetcher.pending.keys().collect::<Vec<_>>(), [&hash]);
+    }
+
+    #[test]
+    fn full_provider_list_keeps_the_most_data_columns() {
+        let hash = B256::random();
+        let mut fetcher = BlobFetcher::<EthPooledTransaction>::new();
+        for column in 0..MAX_PROVIDERS_PER_TRANSACTION {
+            fetcher.announce(hash, PeerId::random(), BlobCellMask::from_bits(1 << column));
+        }
+        // A peer with no more data columns than the weakest provider isn't kept.
+        let partial = PeerId::random();
+        fetcher.announce(hash, partial, BlobCellMask::from_bits(1));
+        // A peer with every data column replaces one with a single column.
+        let full = PeerId::random();
+        fetcher.announce(hash, full, ALL_COLUMNS);
+        let providers = &fetcher.pending[&hash].providers;
+        assert_eq!(providers.len(), MAX_PROVIDERS_PER_TRANSACTION);
+        assert!(providers.iter().any(|(id, _)| *id == full));
+        assert!(providers.iter().all(|(id, _)| *id != partial));
     }
 
     #[test]
