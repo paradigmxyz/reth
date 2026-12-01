@@ -4,6 +4,7 @@ use alloy_node_bindings::Reth;
 use alloy_primitives::{Address, U256};
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_rpc_types_eth::TransactionRequest;
+use reth_ethereum_cli::chainspec::chain_value_parser;
 use std::{fs, path::Path, process::Command};
 
 mod db;
@@ -298,13 +299,39 @@ fn dump_genesis_mainnet_valid_json() {
 }
 
 #[test]
-fn dump_genesis_sepolia_valid_json() {
-    let stdout = reth_ok(&["dump-genesis", "--chain", "sepolia"]);
+fn dump_genesis_sepolia_round_trip() {
+    let output = Command::new(RETH)
+        .env_remove("RUST_LOG")
+        .args(["dump-genesis", "--chain", "sepolia"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let restored = chain_value_parser(&stdout).unwrap();
+    let builtin = chain_value_parser("sepolia").unwrap();
 
-    let genesis: serde_json::Value = serde_json::from_str(&stdout)
-        .expect("dump-genesis --chain sepolia did not produce valid JSON");
+    assert_eq!(restored.chain, builtin.chain);
+    assert_eq!(restored.genesis_hash(), builtin.genesis_hash());
+    assert_eq!(restored.hardforks, builtin.hardforks);
+    assert_eq!(restored.paris_block_and_final_difficulty, builtin.paris_block_and_final_difficulty);
+}
 
-    assert!(genesis.get("alloc").is_some(), "missing alloc in sepolia genesis JSON");
+#[test]
+fn dump_genesis_keeps_custom_chain_fields() {
+    let mut genesis = serde_json::from_str::<serde_json::Value>(&reth_ok(&[
+        "dump-genesis",
+        "--chain",
+        "sepolia",
+    ]))
+    .unwrap();
+    genesis["config"]["chainId"] = 12345.into();
+    genesis["config"]["customFork"] = serde_json::json!({"activation": 42});
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("genesis.json");
+    fs::write(&path, genesis.to_string()).unwrap();
+
+    let stdout = reth_ok(&["dump-genesis", "--chain", path.to_str().unwrap()]);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&stdout).unwrap(), genesis);
 }
 
 // ── Dev node: send transaction round-trip ────────────────────────────────────

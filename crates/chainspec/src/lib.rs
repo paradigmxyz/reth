@@ -16,6 +16,9 @@ mod constants;
 pub use constants::*;
 
 mod api;
+mod chain_config;
+pub use chain_config::chain_config;
+
 /// The chain info module.
 mod info;
 /// The chain spec module.
