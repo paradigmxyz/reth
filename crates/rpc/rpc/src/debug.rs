@@ -448,6 +448,13 @@ where
             block_overrides,
             tx_index,
         } = opts;
+        // Withdrawals are processed after the transactions and cannot be applied to a trace call.
+        if block_overrides.as_ref().is_some_and(|overrides| overrides.withdrawals.is_some()) {
+            return Err(EthApiError::InvalidParams(
+                "block override \"withdrawals\" is not supported for this RPC method".into(),
+            )
+            .into())
+        }
         let overrides = EvmOverrides::new(state_overrides, block_overrides.map(Box::new));
 
         // Check if we need to replay transactions for a specific tx_index
