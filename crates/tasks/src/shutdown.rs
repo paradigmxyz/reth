@@ -2,14 +2,16 @@
 
 use futures_util::FutureExt;
 use reth_concurrency::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    Arc, Mutex, PoisonError,
+    atomic::{AtomicUsize, Ordering},
+    Arc,
 };
 use std::{
+    fmt,
     future::Future,
     pin::Pin,
     task::{ready, Context, Poll, Waker},
 };
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 
 /// A Future that resolves when the shutdown event has been fired.
 #[derive(Debug)]
@@ -71,64 +73,68 @@ impl Drop for GracefulShutdownGuard {
 /// A Future that resolves when the shutdown event has been fired.
 ///
 /// Every task spawned on the runtime polls it before the task itself, so a poll by the task that
-/// already registered its waker only reads the fired flag and takes no lock.
-#[derive(Debug)]
+/// is already waiting with the same waker only reads the semaphore's closed flag and takes no
+/// lock.
 pub struct Shutdown {
-    state: Arc<SignalState>,
-    /// The waker this handle registered and its slot in the shared list, once polled.
-    registered: Option<(usize, Waker)>,
+    /// Closed when the signal fires. It never holds a permit, so a waiter only wakes on close.
+    ///
+    /// A Tokio primitive rather than a [`reth_concurrency::sync`] one: every spawned task polls a
+    /// [`Shutdown`], including tasks on native Tokio runtimes in `--cfg dst` builds, where the
+    /// simulated primitives only work inside a simulation.
+    semaphore: Arc<Semaphore>,
+    /// The pending acquire that keeps this handle's waker queued on the semaphore, and that
+    /// waker, once polled.
+    waiting: Option<(Acquire, Waker)>,
 }
+
+/// An acquire of the signal's semaphore, pending until the signal fires.
+type Acquire =
+    Pin<Box<dyn Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send + Sync>>;
 
 impl Future for Shutdown {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        if this.state.fired.load(Ordering::Acquire) {
+        if this.semaphore.is_closed() {
             return Poll::Ready(())
         }
-        if this.registered.as_ref().is_some_and(|(_, waker)| waker.will_wake(cx.waker())) {
+        if this.waiting.as_ref().is_some_and(|(_, waker)| waker.will_wake(cx.waker())) {
             return Poll::Pending
         }
 
-        let waker = cx.waker().clone();
-        let mut wakers = this.state.wakers.lock().unwrap_or_else(PoisonError::into_inner);
-        let slot = match &this.registered {
-            Some((slot, _)) => {
-                wakers.slots[*slot] = Some(waker.clone());
-                *slot
-            }
-            None => wakers.insert(waker.clone()),
+        // Queues this handle's waker, or replaces the one it queued.
+        let mut acquire = match this.waiting.take() {
+            Some((acquire, _)) => acquire,
+            None => Box::pin(Arc::clone(&this.semaphore).acquire_owned()),
         };
-        drop(wakers);
-        this.registered = Some((slot, waker));
-
-        // The signal may have fired before the waker was registered.
-        if this.state.fired.load(Ordering::Acquire) {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
+        if acquire.as_mut().poll(cx).is_ready() {
+            // The semaphore never holds a permit, so the acquire only completes once closed.
+            return Poll::Ready(())
         }
+        this.waiting = Some((acquire, cx.waker().clone()));
+        Poll::Pending
     }
 }
 
 impl Clone for Shutdown {
     fn clone(&self) -> Self {
-        Self { state: Arc::clone(&self.state), registered: None }
+        Self { semaphore: Arc::clone(&self.semaphore), waiting: None }
     }
 }
 
-impl Drop for Shutdown {
-    fn drop(&mut self) {
-        if let Some((slot, _)) = self.registered.take() {
-            self.state.wakers.lock().unwrap_or_else(PoisonError::into_inner).remove(slot);
-        }
+impl fmt::Debug for Shutdown {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Shutdown")
+            .field("fired", &self.semaphore.is_closed())
+            .field("waiting", &self.waiting.is_some())
+            .finish()
     }
 }
 
 /// Shutdown signal that fires either manually or on drop
 #[derive(Debug)]
-pub struct Signal(Arc<SignalState>);
+pub struct Signal(Arc<Semaphore>);
 
 impl Signal {
     /// Fire the signal manually.
@@ -139,50 +145,15 @@ impl Signal {
 
 impl Drop for Signal {
     fn drop(&mut self) {
-        self.0.fired.store(true, Ordering::Release);
-        let mut wakers = self.0.wakers.lock().unwrap_or_else(PoisonError::into_inner);
-        for waker in wakers.slots.iter_mut().filter_map(Option::take) {
-            waker.wake();
-        }
+        // Wakes every queued handle, after releasing the semaphore's lock.
+        self.0.close();
     }
 }
 
 /// Create a signal pair that's used to propagate shutdown event
 pub fn signal() -> (Signal, Shutdown) {
-    let state = Arc::new(SignalState::default());
-    (Signal(Arc::clone(&state)), Shutdown { state, registered: None })
-}
-
-/// State shared by a [`Signal`] and its [`Shutdown`] handles.
-#[derive(Debug, Default)]
-struct SignalState {
-    fired: AtomicBool,
-    wakers: Mutex<Wakers>,
-}
-
-/// The wakers of the [`Shutdown`] handles waiting for the signal, by slot.
-#[derive(Debug, Default)]
-struct Wakers {
-    slots: Vec<Option<Waker>>,
-    /// Slots of dropped handles, reused by new ones.
-    free: Vec<usize>,
-}
-
-impl Wakers {
-    fn insert(&mut self, waker: Waker) -> usize {
-        if let Some(slot) = self.free.pop() {
-            self.slots[slot] = Some(waker);
-            slot
-        } else {
-            self.slots.push(Some(waker));
-            self.slots.len() - 1
-        }
-    }
-
-    fn remove(&mut self, slot: usize) {
-        self.slots[slot] = None;
-        self.free.push(slot);
-    }
+    let semaphore = Arc::new(Semaphore::new(0));
+    (Signal(Arc::clone(&semaphore)), Shutdown { semaphore, waiting: None })
 }
 
 // These tests exercise native Tokio tasks and OS-thread shutdown, not logical workers.
@@ -254,17 +225,16 @@ mod tests {
         assert!(shutdown.poll_unpin(&mut Context::from_waker(&second_waker)).is_ready());
     }
 
+    /// A dropped handle takes its waker out of the semaphore's queue.
     #[test]
-    fn test_dropped_shutdown_frees_its_slot() {
-        let (_signal, shutdown) = signal();
-        let waker = futures_util::task::noop_waker();
-        let mut cx = Context::from_waker(&waker);
-        for _ in 0..3 {
-            let mut handle = shutdown.clone();
-            assert!(handle.poll_unpin(&mut cx).is_pending());
-        }
-        let wakers = shutdown.state.wakers.lock().unwrap();
-        assert_eq!((wakers.slots.len(), wakers.free.as_slice()), (1, [0].as_slice()));
+    fn test_dropped_shutdown_releases_its_waker() {
+        let (_signal, mut handle) = signal();
+        let counter = Arc::new(CountWaker::default());
+        let waker = Waker::from(Arc::clone(&counter));
+        assert!(handle.poll_unpin(&mut Context::from_waker(&waker)).is_pending());
+        assert!(Arc::strong_count(&counter) > 2);
+        drop(handle);
+        assert_eq!(Arc::strong_count(&counter), 2);
     }
 
     #[tokio::test(flavor = "multi_thread")]
