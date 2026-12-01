@@ -776,6 +776,7 @@ mod tests {
     use crate::{test_utils::TestStage, UnwindOutput};
     use alloy_eips::{eip1898::BlockWithParent, BlockNumHash};
     use assert_matches::assert_matches;
+    use futures_util::future::join;
     use reth_consensus::ConsensusError;
     use reth_errors::ProviderError;
     use reth_provider::test_utils::{
@@ -859,7 +860,7 @@ mod tests {
     }
 
     /// Runs a simple pipeline.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn run_pipeline() {
         let provider_factory = create_test_provider_factory();
 
@@ -884,13 +885,14 @@ mod tests {
         let events = pipeline.events();
 
         // Run pipeline
-        tokio::spawn(async move {
+        let run = async move {
             pipeline.run().await.unwrap();
-        });
+        };
+        let ((), events) = join(run, events.collect::<Vec<PipelineEvent>>()).await;
 
         // Check that the stages were run in order
         assert_eq!(
-            events.collect::<Vec<PipelineEvent>>().await,
+            events,
             vec![
                 PipelineEvent::Prepare {
                     pipeline_stages_progress: PipelineStagesProgress { current: 1, total: 2 },
@@ -937,7 +939,7 @@ mod tests {
     }
 
     /// Unwinds a simple pipeline.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unwind_pipeline() {
         let provider_factory = create_test_provider_factory();
 
@@ -971,17 +973,18 @@ mod tests {
         let events = pipeline.events();
 
         // Run pipeline
-        tokio::spawn(async move {
+        let run = async move {
             // Sync first
             pipeline.run().await.expect("Could not run pipeline");
 
             // Unwind
             pipeline.unwind(1, None).expect("Could not unwind pipeline");
-        });
+        };
+        let ((), events) = join(run, events.collect::<Vec<PipelineEvent>>()).await;
 
         // Check that the stages were unwound in reverse order
         assert_eq!(
-            events.collect::<Vec<PipelineEvent>>().await,
+            events,
             vec![
                 // Executing
                 PipelineEvent::Prepare {
@@ -1086,7 +1089,7 @@ mod tests {
     }
 
     /// Unwinds a pipeline with intermediate progress.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unwind_pipeline_with_intermediate_progress() {
         let provider_factory = create_test_provider_factory();
 
@@ -1108,17 +1111,18 @@ mod tests {
         let events = pipeline.events();
 
         // Run pipeline
-        tokio::spawn(async move {
+        let run = async move {
             // Sync first
             pipeline.run().await.expect("Could not run pipeline");
 
             // Unwind
             pipeline.unwind(50, None).expect("Could not unwind pipeline");
-        });
+        };
+        let ((), events) = join(run, events.collect::<Vec<PipelineEvent>>()).await;
 
         // Check that the stages were unwound in reverse order
         assert_eq!(
-            events.collect::<Vec<PipelineEvent>>().await,
+            events,
             vec![
                 // Executing
                 PipelineEvent::Prepare {
@@ -1186,7 +1190,7 @@ mod tests {
     /// - Stage A syncs back up to block 10
     /// - Stage B syncs to block 10
     /// - The pipeline finishes
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn run_pipeline_with_unwind() {
         let provider_factory = create_test_provider_factory();
 
@@ -1218,13 +1222,14 @@ mod tests {
         let events = pipeline.events();
 
         // Run pipeline
-        tokio::spawn(async move {
+        let run = async move {
             pipeline.run().await.expect("Could not run pipeline");
-        });
+        };
+        let ((), events) = join(run, events.collect::<Vec<PipelineEvent>>()).await;
 
         // Check that the stages were unwound in reverse order
         assert_eq!(
-            events.collect::<Vec<PipelineEvent>>().await,
+            events,
             vec![
                 PipelineEvent::Prepare {
                     pipeline_stages_progress: PipelineStagesProgress { current: 1, total: 2 },
