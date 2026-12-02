@@ -17,6 +17,13 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::{mpsc, thread};
+#[cfg(all(feature = "fuzz", dst))]
+use std::panic::resume_unwind;
+#[cfg(all(feature = "fuzz", dst))]
+use tokio::sync::oneshot;
+
 /// A [`BodiesClient`] for testing.
 #[derive(Debug, Default)]
 pub struct TestBodiesClient {
@@ -104,7 +111,32 @@ impl BodiesClient for TestBodiesClient {
             }
 
             if should_delay {
-                tokio::time::sleep(Duration::from_millis((hashes[0][0] % 100) as u64)).await;
+                let duration = Duration::from_millis((hashes[0][0] % 100) as u64);
+                #[cfg(not(all(feature = "fuzz", dst)))]
+                tokio::time::sleep(duration).await;
+                #[cfg(all(feature = "fuzz", dst))]
+                {
+                    // Each response waits independently without blocking the executor's poll.
+                    let (cancel, cancellation) = mpsc::sync_channel::<()>(0);
+                    let (complete, completion) = oneshot::channel();
+                    let span = tracing::Span::current();
+                    let worker = thread::spawn(move || {
+                        let _entered = span.enter();
+                        match cancellation.recv_timeout(duration) {
+                            Err(mpsc::RecvTimeoutError::Timeout) => {
+                                // The response may have been cancelled as the timer fired.
+                                match complete.send(()) {
+                                    Ok(()) | Err(()) => {}
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+                            Ok(()) => unreachable!("cancellation only disconnects the channel"),
+                        }
+                    });
+                    let delay = BodyResponseDelay { cancel: Some(cancel), worker: Some(worker) };
+                    completion.await.expect("body response delay worker failed");
+                    drop(delay);
+                }
             }
 
             let bodies = &mut *bodies.lock().await;
@@ -122,5 +154,25 @@ impl BodiesClient for TestBodiesClient {
             )
                 .into())
         })
+    }
+}
+
+// Cancellation must remove the virtual timer before the simulation workload returns.
+#[cfg(all(feature = "fuzz", dst))]
+struct BodyResponseDelay {
+    cancel: Option<mpsc::SyncSender<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(all(feature = "fuzz", dst))]
+impl Drop for BodyResponseDelay {
+    fn drop(&mut self) {
+        drop(self.cancel.take());
+        if let Some(worker) = self.worker.take() &&
+            let Err(panic) = worker.join() &&
+            !thread::panicking()
+        {
+            resume_unwind(panic);
+        }
     }
 }

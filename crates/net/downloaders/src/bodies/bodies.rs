@@ -621,7 +621,7 @@ mod tests {
 
     // Check that the blocks are emitted in order of block number, not in order of
     // first-downloaded
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn streams_bodies_in_order() {
         // Generate some random blocks
         let factory = create_test_provider_factory();
@@ -687,7 +687,7 @@ mod tests {
 
     // Check that bodies are returned in correct order
     // after resetting the download range multiple times.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn streams_bodies_in_order_after_range_reset() {
         // Generate some random blocks
         let factory = create_test_provider_factory();

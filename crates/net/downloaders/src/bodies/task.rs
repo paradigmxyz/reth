@@ -141,7 +141,7 @@ mod tests {
     use reth_provider::test_utils::{create_test_provider_factory, insert_headers};
     use std::sync::Arc;
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test]
     async fn download_one_by_one_on_task() {
         reth_tracing::init_test_tracing();
 
@@ -171,7 +171,7 @@ mod tests {
         assert_eq!(client.times_requested(), 1);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test]
     #[expect(clippy::reversed_empty_ranges)]
     async fn set_download_range_error_returned() {
         reth_tracing::init_test_tracing();
