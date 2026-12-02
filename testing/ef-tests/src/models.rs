@@ -783,7 +783,7 @@ pub struct FrameTransaction {
     #[serde(deserialize_with = "deserialize_fixture_frames")]
     pub frames: Vec<Frame>,
     /// Signature entries available to the frames.
-    #[serde(default, deserialize_with = "deserialize_fixture_signatures")]
+    #[serde(default)]
     pub signatures: Vec<FrameSignature>,
     /// Total fee budget.
     pub max_fee: Option<U256>,
@@ -822,41 +822,15 @@ fn deserialize_fixture_frames<'de, D: serde::Deserializer<'de>>(
         .into_iter()
         .map(|mut value| {
             if let Some(frame) = value.as_object_mut() {
+                // Fixture JSON keeps the gas budgets flat; only its RLP nests the pair.
                 if !frame.contains_key("limits") {
-                    let execution = frame
-                        .remove("gasLimit")
-                        .or_else(|| frame.remove("executionGas"))
-                        .ok_or_else(|| serde::de::Error::custom("missing frame execution gas"))?;
-                    let state = frame
-                        .remove("stateGasLimit")
-                        .or_else(|| frame.remove("stateGas"))
-                        .ok_or_else(|| serde::de::Error::custom("missing frame state gas"))?;
-                    frame.insert(
-                        "limits".to_owned(),
-                        serde_json::json!({"execution": execution, "state": state}),
-                    );
+                    let limits = serde_json::json!({
+                        "execution": frame.remove("gasLimit").or_else(|| frame.remove("executionGas")),
+                        "state": frame.remove("stateGasLimit").or_else(|| frame.remove("stateGas")),
+                    });
+                    frame.insert("limits".to_owned(), limits);
                 }
-                for (field, default) in
-                    [("flags", "0x0"), ("target", "0x"), ("value", "0x0"), ("data", "0x")]
-                {
-                    frame.entry(field).or_insert_with(|| serde_json::json!(default));
-                }
-            }
-            serde_json::from_value(value).map_err(serde::de::Error::custom)
-        })
-        .collect()
-}
-
-fn deserialize_fixture_signatures<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<FrameSignature>, D::Error> {
-    Vec::<serde_json::Value>::deserialize(deserializer)?
-        .into_iter()
-        .map(|mut value| {
-            if let Some(signature) = value.as_object_mut() {
-                for field in ["signer", "msg", "signature"] {
-                    signature.entry(field).or_insert_with(|| serde_json::json!("0x"));
-                }
+                frame.entry("target").or_insert(serde_json::Value::Null);
             }
             serde_json::from_value(value).map_err(serde::de::Error::custom)
         })
