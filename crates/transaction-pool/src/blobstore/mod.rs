@@ -491,7 +491,8 @@ struct RebuiltCache {
 ///
 /// Evicts the least recently used cells past [`MAX_COMPUTED_CELLS_SIZE`]. A transaction hash
 /// commits to its versioned hashes, which full sidecars are checked against when stored, so cached
-/// cells never go stale.
+/// cells never go stale. A delete racing a computation can leave its cells cached until evicted,
+/// but stores only read them while the sidecar is stored.
 #[derive(Debug)]
 pub(crate) struct ComputedCells {
     cache: Mutex<ComputedCache>,
@@ -525,9 +526,8 @@ impl ComputedCells {
                     .map_err(|err| BlobStoreError::Other(Box::new(err)))?
                     .into();
                 let cache = &mut *self.cache.lock();
-                // A concurrent request may have computed them first. A concurrent delete leaves
-                // them cached until evicted, which is harmless since stores look up `tx` first.
-                // Empty cells add no size, so caching them would escape the eviction.
+                // A concurrent request may have computed them first. Empty cells add no size, so
+                // caching them would escape the eviction.
                 if !cells.is_empty() && !cache.cells.contains(&tx) {
                     cache.size += size_of_val(&*cells);
                     cache.cells.insert(tx, Arc::clone(&cells));
