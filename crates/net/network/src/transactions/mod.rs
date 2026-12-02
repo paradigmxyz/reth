@@ -387,13 +387,11 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     pending_pool_imports_info: PendingPoolImportsInfo,
     /// Bad imports.
     bad_imports: LruCache<TxHash, FbBuildHasher<32>>,
-    /// Blob transactions whose cells passed the check and whose import is in flight while the
-    /// previous nonce of their sender wasn't pooled, with the peer that sent each body, so one the
-    /// pool turns away for a nonce gap can be retried.
+    /// Blob transactions whose sender's previous nonce wasn't pooled, kept while their import runs
+    /// so a nonce gap can be retried.
     importing_blob_txs: B256Map<VerifiedBlobTx<Pool::Transaction>>,
-    /// Blob transactions the pool turned away because the previous nonce of their sender was
-    /// missing, by sender and nonce, imported again once that nonce is. Checks finish in any
-    /// order, so a sender's next transaction can reach the pool first.
+    /// Blob transactions turned away for a nonce gap, by sender and nonce, imported again once the
+    /// previous nonce is, since cell checks finish in any order.
     nonce_gapped_blob_txs: LruMap<(Address, u64), VerifiedBlobTx<Pool::Transaction>>,
     /// All the connected peers.
     peers: HashMap<PeerId, PeerMetadata<N>, FbBuildHasher<64>>,
@@ -1627,8 +1625,8 @@ where
         }
     }
 
-    /// Keeps a verified blob transaction the pool turned away for a nonce gap until the previous
-    /// nonce of its sender is imported, or imports it again if that nonce arrived since.
+    // Keeps a verified blob transaction the pool turned away for a nonce gap until the previous
+    // nonce of its sender is imported, or imports it again if that nonce arrived since.
     fn on_blob_nonce_gap(&mut self, peer_id: PeerId, tx: Box<Pool::Transaction>) {
         let (sender, nonce) = (tx.sender(), tx.nonce());
         if nonce > 0 && self.pool.get_transaction_by_sender_and_nonce(sender, nonce - 1).is_some() {
@@ -1638,8 +1636,8 @@ where
         }
     }
 
-    /// Imports the blob transaction waiting for the nonce after the imported transaction `hash`,
-    /// if any. `imported` is the transaction if it came from the blob fetcher.
+    // Imports the blob transaction waiting for the nonce after the imported transaction `hash`,
+    // if any. `imported` is the transaction if it came from the blob fetcher.
     fn import_next_nonce_gapped(
         &mut self,
         hash: TxHash,
