@@ -9,16 +9,13 @@ use reth_db_api::{
 };
 use reth_etl::Collector;
 use reth_primitives_traits::Account;
-use reth_provider::{
-    AccountExtReader, DBProvider, HashingWriter, StatsReader, StorageSettingsCache,
-};
+use reth_provider::{DBProvider, HashingWriter, StatsReader, StorageSettingsCache};
 use reth_stages_api::{
     AccountHashingCheckpoint, BlockRangeOutput, EntitiesCheckpoint, ExecInput, ExecOutput, Stage,
     StageCheckpoint, StageError, StageId, UnwindInput, UnwindOutput,
 };
 use reth_storage_errors::provider::ProviderResult;
 use std::{
-    collections::BTreeSet,
     fmt::Debug,
     ops::{Range, RangeInclusive},
 };
@@ -144,11 +141,7 @@ impl Default for AccountHashingStage {
 
 impl<Provider> Stage<Provider> for AccountHashingStage
 where
-    Provider: DBProvider<Tx: DbTxMut>
-        + HashingWriter
-        + AccountExtReader
-        + StatsReader
-        + StorageSettingsCache,
+    Provider: DBProvider<Tx: DbTxMut> + HashingWriter + StatsReader + StorageSettingsCache,
 {
     /// Return the id of the stage
     fn id(&self) -> StageId {
@@ -226,7 +219,7 @@ where
 
             let tx = provider.tx_ref();
             let mut changeset_cursor = tx.cursor_read::<tables::AccountChangeSets>()?;
-            let mut changed = BTreeSet::new();
+            let mut changed = Vec::new();
             let mut total_entries = 0u64;
             let mut last_block = from_block;
 
@@ -241,12 +234,13 @@ where
                 }
 
                 last_block = block_number;
-                changed.insert(account_before.address);
+                changed.push(account_before.address);
                 total_entries += 1;
             }
 
-            let accounts = provider.basic_accounts(changed)?;
-            provider.insert_account_for_hashing(accounts)?;
+            changed.par_sort_unstable();
+            changed.dedup();
+            hash_changed_accounts(tx, &changed)?;
 
             let exhausted = total_entries < self.commit_entries;
             let done = exhausted && is_final_range;
@@ -288,6 +282,57 @@ where
                 .with_account_hashing_stage_checkpoint(stage_checkpoint),
         })
     }
+}
+
+/// Writes the plain state of every address in `addresses`, which must be sorted and unique, to
+/// `HashedAccounts`, and removes the accounts that are not in the plain state.
+///
+/// The rayon pool hashes the addresses and sorts them by hash while this thread reads their plain
+/// state, so hashing overlaps the database reads. The database is only accessed from this thread.
+fn hash_changed_accounts<TX: DbTx + DbTxMut>(
+    tx: &TX,
+    addresses: &[Address],
+) -> Result<(), StageError> {
+    let hash = || {
+        let mut hashed = addresses
+            .par_iter()
+            .enumerate()
+            .with_min_len(HASH_CHUNK_SIZE)
+            .map(|(index, address)| (keccak256(address), index))
+            .collect::<Vec<_>>();
+        // Addresses are unique, so an unstable sort is deterministic.
+        hashed.par_sort_unstable();
+        hashed
+    };
+    let mut plain_accounts = tx.cursor_read::<tables::PlainAccountState>()?;
+    let mut read = || {
+        addresses
+            .iter()
+            .map(|address| Ok(plain_accounts.seek_exact(*address)?.map(|(_, account)| account)))
+            .collect::<Result<Vec<_>, StageError>>()
+    };
+    let (hashed, accounts) = if addresses.len() < HASH_CHUNK_SIZE {
+        // Hashing less than one task's worth of addresses is cheaper than waking the rayon pool,
+        // such as for the changes of a single block.
+        (hash(), read()?)
+    } else {
+        let mut hashed = Vec::new();
+        let accounts = rayon::in_place_scope(|scope| {
+            scope.spawn(|_| hashed = hash());
+            read()
+        })?;
+        (hashed, accounts)
+    };
+
+    let mut hashed_accounts = tx.cursor_write::<tables::HashedAccounts>()?;
+    for (hashed_address, index) in hashed {
+        if let Some(account) = &accounts[index] {
+            hashed_accounts.upsert(hashed_address, account)?;
+        } else if hashed_accounts.seek_exact(hashed_address)?.is_some() {
+            hashed_accounts.delete_current()?;
+        }
+    }
+    Ok(())
 }
 
 /// A batch of raw plain accounts and the hashes of their addresses.
@@ -541,6 +586,91 @@ mod tests {
     fn execute_clean_account_hashing_spills() {
         // A tiny ETL buffer spills dozens of sorted files, merged while writing the hashed table.
         assert_clean_account_hashing(2 * CLEAN_BATCH_SIZE + 123, 64 * 1024);
+    }
+
+    /// Hashes the accounts changed in blocks 2 to 4 and checks that `HashedAccounts` holds the
+    /// plain state of every changed account, no longer holds the changed accounts that are not in
+    /// the plain state, and keeps the accounts that did not change.
+    #[test]
+    fn execute_incremental_account_hashing() {
+        use crate::test_utils::TestStageDB;
+        use reth_db_api::models::AccountBeforeTx;
+        use reth_provider::DatabaseProviderFactory;
+        use std::collections::BTreeMap;
+
+        let address = |i: u64| Address::from_word(keccak256(i.to_be_bytes()));
+        let account = |nonce: u64| Account { nonce, ..Default::default() };
+        // More changed accounts than are hashed per rayon task.
+        let num_changed = 3 * HASH_CHUNK_SIZE as u64 + 5;
+        let in_plain_state = |i: u64| !i.is_multiple_of(5);
+
+        let db = TestStageDB::default();
+        let mut expected = BTreeMap::new();
+        db.commit(|tx| {
+            for i in 0..num_changed + 10 {
+                if in_plain_state(i) {
+                    tx.put::<tables::PlainAccountState>(address(i), account(i + 1))?;
+                }
+                // The hashed state before the changes holds every other account.
+                if i.is_multiple_of(2) {
+                    tx.put::<tables::HashedAccounts>(keccak256(address(i)), account(0))?;
+                    expected.insert(keccak256(address(i)), account(0));
+                }
+            }
+            for i in 0..num_changed {
+                let info = Some(account(0));
+                tx.put::<tables::AccountChangeSets>(
+                    2 + i % 2,
+                    AccountBeforeTx { address: address(i), info },
+                )?;
+                // Some accounts change again in a later block.
+                if i.is_multiple_of(7) {
+                    let info = Some(account(0));
+                    tx.put::<tables::AccountChangeSets>(
+                        4,
+                        AccountBeforeTx { address: address(i), info },
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        for i in 0..num_changed {
+            if in_plain_state(i) {
+                expected.insert(keccak256(address(i)), account(i + 1));
+            } else {
+                expected.remove(&keccak256(address(i)));
+            }
+        }
+
+        let provider = db.factory.database_provider_rw().unwrap();
+        let output = AccountHashingStage::default()
+            .execute(
+                &provider,
+                ExecInput { target: Some(4), checkpoint: Some(StageCheckpoint::new(1)) },
+            )
+            .unwrap();
+        provider.commit().unwrap();
+
+        let total = db.count_entries::<tables::PlainAccountState>().unwrap() as u64;
+        assert_eq!(
+            output,
+            ExecOutput::done(StageCheckpoint::new(4).with_account_hashing_stage_checkpoint(
+                AccountHashingCheckpoint {
+                    progress: EntitiesCheckpoint { processed: expected.len() as u64, total },
+                    ..Default::default()
+                }
+            ))
+        );
+        let hashed = db
+            .query(|tx| {
+                Ok(tx
+                    .cursor_read::<tables::HashedAccounts>()?
+                    .walk(None)?
+                    .collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap();
+        assert_eq!(hashed, expected.into_iter().collect::<Vec<_>>());
     }
 
     mod test_utils {

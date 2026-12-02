@@ -2,7 +2,7 @@ use alloy_primitives::{keccak256, Address, B256};
 use reth_concurrency::sync::rayon::{self, prelude::*};
 use reth_config::config::{EtlConfig, HashingConfig};
 use reth_db_api::{
-    cursor::{DbCursorRO, DbDupCursorRW},
+    cursor::{DbCursorRO, DbCursorRW, DbDupCursorRO, DbDupCursorRW},
     models::{BlockNumberAddress, CompactU256},
     table::Decompress,
     tables,
@@ -10,17 +10,14 @@ use reth_db_api::{
 };
 use reth_etl::Collector;
 use reth_primitives_traits::StorageEntry;
-use reth_provider::{DBProvider, HashingWriter, StatsReader, StorageReader};
+use reth_provider::{DBProvider, HashingWriter, StatsReader};
 use reth_stages_api::{
     BlockRangeOutput, EntitiesCheckpoint, ExecInput, ExecOutput, Stage, StageCheckpoint,
     StageError, StageId, StorageHashingCheckpoint, UnwindInput, UnwindOutput,
 };
 use reth_storage_api::StorageSettingsCache;
 use reth_storage_errors::provider::ProviderResult;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt::Debug,
-};
+use std::fmt::Debug;
 use tracing::*;
 
 /// Number of plain storage entries read per batch when hashing all storage.
@@ -73,11 +70,7 @@ impl Default for StorageHashingStage {
 
 impl<Provider> Stage<Provider> for StorageHashingStage
 where
-    Provider: DBProvider<Tx: DbTxMut>
-        + StorageReader
-        + HashingWriter
-        + StatsReader
-        + StorageSettingsCache,
+    Provider: DBProvider<Tx: DbTxMut> + HashingWriter + StatsReader + StorageSettingsCache,
 {
     /// Return the id of the stage
     fn id(&self) -> StageId {
@@ -154,7 +147,7 @@ where
             let (from_block, to_block) = block_range.into_inner();
 
             let mut changeset_cursor = tx.cursor_read::<tables::StorageChangeSets>()?;
-            let mut changed: BTreeMap<Address, BTreeSet<B256>> = BTreeMap::new();
+            let mut changed = Vec::new();
             let mut total_entries = 0u64;
             let mut last_block = from_block;
 
@@ -171,12 +164,13 @@ where
                 }
 
                 last_block = block_number;
-                changed.entry(address).or_default().insert(storage_entry.key);
+                changed.push((address, storage_entry.key));
                 total_entries += 1;
             }
 
-            let storages = provider.plain_state_storages(changed)?;
-            provider.insert_storage_for_hashing(storages)?;
+            changed.par_sort_unstable();
+            changed.dedup();
+            hash_changed_storage(tx, &changed)?;
 
             let exhausted = total_entries < self.commit_entries;
             let done = exhausted && is_final_range;
@@ -254,16 +248,9 @@ impl StorageBatch {
             .par_chunks(HASH_CHUNK_SIZE)
             .zip(self.keys.par_chunks_mut(HASH_CHUNK_SIZE))
             .for_each(|(entries, keys)| {
-                let mut last: Option<(Address, B256)> = None;
+                let mut last = None;
                 for ((address, entry), key) in entries.iter().zip(keys) {
-                    let hashed_address = match last {
-                        Some((last_address, hashed)) if last_address == *address => hashed,
-                        _ => {
-                            let hashed = keccak256(address);
-                            last = Some((*address, hashed));
-                            hashed
-                        }
-                    };
+                    let hashed_address = hash_address(&mut last, *address);
                     key[..32].copy_from_slice(hashed_address.as_slice());
                     key[32..].copy_from_slice(keccak256(entry.key).as_slice());
                 }
@@ -310,6 +297,89 @@ where
     Ok(())
 }
 
+/// Writes the plain value of every slot in `slots`, which must be sorted and unique, to
+/// `HashedStorages`, and removes the slots that are zero or not in the plain state.
+///
+/// The rayon pool hashes the addresses and slots and sorts them by hash while this thread reads
+/// their plain values, so hashing overlaps the database reads. The database is only accessed from
+/// this thread.
+fn hash_changed_storage<TX: DbTx + DbTxMut>(
+    tx: &TX,
+    slots: &[(Address, B256)],
+) -> Result<(), StageError> {
+    let hash = || {
+        let mut hashed = slots
+            .par_chunks(HASH_CHUNK_SIZE)
+            .enumerate()
+            .flat_map_iter(|(chunk, slots)| {
+                let mut last = None;
+                slots.iter().enumerate().map(move |(index, (address, slot))| {
+                    let hashed_address = hash_address(&mut last, *address);
+                    (hashed_address, keccak256(slot), chunk * HASH_CHUNK_SIZE + index)
+                })
+            })
+            .collect::<Vec<_>>();
+        // Slots are unique, so an unstable sort is deterministic.
+        hashed.par_sort_unstable();
+        hashed
+    };
+    let mut plain_storage = tx.cursor_dup_read::<tables::PlainStorageState>()?;
+    let mut read = || {
+        slots
+            .iter()
+            .map(|(address, slot)| {
+                Ok(plain_storage
+                    .seek_by_key_subkey(*address, *slot)?
+                    .filter(|entry| entry.key == *slot)
+                    .map(|entry| entry.value)
+                    .unwrap_or_default())
+            })
+            .collect::<Result<Vec<_>, StageError>>()
+    };
+    let (hashed, values) = if slots.len() < HASH_CHUNK_SIZE {
+        // Hashing less than one task's worth of slots is cheaper than waking the rayon pool, such
+        // as for the changes of a single block.
+        (hash(), read()?)
+    } else {
+        let mut hashed = Vec::new();
+        let values = rayon::in_place_scope(|scope| {
+            scope.spawn(|_| hashed = hash());
+            read()
+        })?;
+        (hashed, values)
+    };
+
+    let mut hashed_storages = tx.cursor_dup_write::<tables::HashedStorages>()?;
+    for (hashed_address, hashed_slot, index) in hashed {
+        let value = values[index];
+        if let Some(existing) = hashed_storages
+            .seek_by_key_subkey(hashed_address, hashed_slot)?
+            .filter(|existing| existing.key == hashed_slot)
+        {
+            if existing.value == value && !value.is_zero() {
+                // The slot already holds the new value.
+                continue;
+            }
+            hashed_storages.delete_current()?;
+        }
+        if !value.is_zero() {
+            hashed_storages.upsert(hashed_address, &StorageEntry { key: hashed_slot, value })?;
+        }
+    }
+    Ok(())
+}
+
+/// Returns the hash of `address`, reusing the hash in `last` if it is of the same address, and
+/// stores the address and its hash in `last`.
+///
+/// Storage entries are grouped by address, so consecutive entries hash each address only once.
+fn hash_address(last: &mut Option<(Address, B256)>, address: Address) -> B256 {
+    match *last {
+        Some((last_address, hashed)) if last_address == address => hashed,
+        _ => last.insert((address, keccak256(address))).1,
+    }
+}
+
 fn stage_checkpoint_progress(provider: &impl StatsReader) -> ProviderResult<EntitiesCheckpoint> {
     Ok(EntitiesCheckpoint {
         processed: provider.count_entries::<tables::HashedStorages>()? as u64,
@@ -337,6 +407,7 @@ mod tests {
     use reth_testing_utils::generators::{
         self, random_block_range, random_contract_account_range, BlockRangeParams,
     };
+    use std::collections::BTreeMap;
 
     stage_test_suite_ext!(StorageHashingTestRunner, storage_hashing);
 
@@ -499,6 +570,111 @@ mod tests {
     fn execute_clean_storage_hashing_spills() {
         // A tiny ETL buffer spills dozens of sorted files, merged while writing the hashed table.
         assert_clean_storage_hashing(&many_contracts(), 64 * 1024);
+    }
+
+    /// Hashes the slots changed in blocks 2 to 4 and checks that `HashedStorages` holds the plain
+    /// value of every changed slot, no longer holds the changed slots that are not in the plain
+    /// state, and keeps the slots that did not change.
+    #[test]
+    fn execute_incremental_storage_hashing() {
+        use reth_provider::DatabaseProviderFactory;
+
+        let address = |i: u64| Address::from_word(keccak256(i.to_be_bytes()));
+        let slot = |i: u64| keccak256((i + 1_000_000).to_be_bytes());
+        // Two contracts with more changed slots than are hashed per rayon task, so tasks split
+        // their slots, and a few small contracts. The last contract does not change.
+        let slots_per_contract =
+            [2 * HASH_CHUNK_SIZE as u64 + 7, 3 * HASH_CHUNK_SIZE as u64, 1, 5, 9];
+        let unchanged_contract = slots_per_contract.len() as u64;
+        let plain_value = |j: u64| (!j.is_multiple_of(4)).then(|| U256::from(j + 1));
+
+        let db = TestStageDB::default();
+        let mut expected = BTreeMap::new();
+        db.commit(|tx| {
+            for (contract, &num_slots) in slots_per_contract.iter().enumerate() {
+                let address = address(contract as u64);
+                for j in 0..num_slots {
+                    if let Some(value) = plain_value(j) {
+                        tx.put::<tables::PlainStorageState>(
+                            address,
+                            StorageEntry { key: slot(j), value },
+                        )?;
+                    }
+                    // The hashed state before the changes holds every third slot, some of them
+                    // with the value they still have.
+                    if j.is_multiple_of(3) {
+                        let value = U256::from(j % 2 + j);
+                        let key = (keccak256(address), keccak256(slot(j)));
+                        tx.put::<tables::HashedStorages>(
+                            key.0,
+                            StorageEntry { key: key.1, value },
+                        )?;
+                        expected.insert(key, value);
+                    }
+                    let entry = StorageEntry { key: slot(j), value: U256::ZERO };
+                    tx.put::<tables::StorageChangeSets>(
+                        BlockNumberAddress((2 + j % 2, address)),
+                        entry,
+                    )?;
+                    // Some slots change again in a later block.
+                    if j.is_multiple_of(5) {
+                        tx.put::<tables::StorageChangeSets>(
+                            BlockNumberAddress((4, address)),
+                            entry,
+                        )?;
+                    }
+                }
+            }
+            let address = address(unchanged_contract);
+            let entry = StorageEntry { key: keccak256(slot(0)), value: U256::from(1) };
+            tx.put::<tables::HashedStorages>(keccak256(address), entry)?;
+            expected.insert((keccak256(address), entry.key), entry.value);
+            Ok(())
+        })
+        .unwrap();
+        for (contract, &num_slots) in slots_per_contract.iter().enumerate() {
+            let hashed_address = keccak256(address(contract as u64));
+            for j in 0..num_slots {
+                let key = (hashed_address, keccak256(slot(j)));
+                match plain_value(j) {
+                    Some(value) => expected.insert(key, value),
+                    None => expected.remove(&key),
+                };
+            }
+        }
+
+        let provider = db.factory.database_provider_rw().unwrap();
+        let output = StorageHashingStage::default()
+            .execute(
+                &provider,
+                ExecInput { target: Some(4), checkpoint: Some(StageCheckpoint::new(1)) },
+            )
+            .unwrap();
+        provider.commit().unwrap();
+
+        let total = db.count_entries::<tables::PlainStorageState>().unwrap() as u64;
+        assert_eq!(
+            output,
+            ExecOutput::done(StageCheckpoint::new(4).with_storage_hashing_stage_checkpoint(
+                StorageHashingCheckpoint {
+                    progress: EntitiesCheckpoint { processed: expected.len() as u64, total },
+                    ..Default::default()
+                }
+            ))
+        );
+        let hashed = db
+            .query(|tx| {
+                Ok(tx
+                    .cursor_dup_read::<tables::HashedStorages>()?
+                    .walk(None)?
+                    .collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap();
+        let expected = expected
+            .into_iter()
+            .map(|((hashed_address, key), value)| (hashed_address, StorageEntry { key, value }))
+            .collect::<Vec<_>>();
+        assert_eq!(hashed, expected);
     }
 
     struct StorageHashingTestRunner {
