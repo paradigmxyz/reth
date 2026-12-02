@@ -58,7 +58,7 @@ serde = [
     "secp256k1/serde",
     "reth-ethereum-forks/serde",
 ]
-test-utils = ["dep:rand"]
+test-utils = ["dep:rand", "secp256k1/rand"]
 
 [[bench]]
 name = "codec"
