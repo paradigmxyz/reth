@@ -4541,7 +4541,7 @@ mod tests {
     /// A proof can give a blinded child with an embedded RLP a hash-mask bit. Recording the
     /// branch's update must then fail the same way as reading that child's hash does, rather than
     /// copying 32 bytes out of the shorter RLP.
-    #[test]
+    #[reth_concurrency::test]
     #[should_panic(expected = "blinded child must be a hash")]
     fn hash_masked_embedded_blinded_child_fails_update_record() {
         let (mut trie, leaf_key, _) = trie_with_hash_masked_embedded_child(true);
@@ -4556,7 +4556,7 @@ mod tests {
 
     /// Without recording updates the branch's hashes are never read, so the embedded child is
     /// encoded inline like any other.
-    #[test]
+    #[reth_concurrency::test]
     fn hash_masked_embedded_blinded_child_hashes_without_update_record() {
         use alloy_trie::{
             nodes::{BranchNode, LeafNode},
@@ -4589,7 +4589,7 @@ mod tests {
 
     /// A dirty leaf below a branch that was never marked dirty must fail hashing instead of
     /// leaving the branch's stale hash in place.
-    #[test]
+    #[reth_concurrency::test]
     #[should_panic(expected = "1 dirty leaves tracked but 0 reachable through dirty branches")]
     fn hashing_rejects_dirty_leaf_below_clean_branch() {
         let mut subtrie = ArenaSparseSubtrie::new(false);
@@ -5001,7 +5001,7 @@ mod tests {
 
     /// Pruning only compacts arenas that are mostly dead, so a long run of
     /// reveal/update/prune cycles must keep reusing freed slots rather than growing the arenas.
-    #[test]
+    #[reth_concurrency::test]
     fn prune_cycles_keep_arena_slots_bounded() {
         use rand::seq::IndexedRandom;
 
