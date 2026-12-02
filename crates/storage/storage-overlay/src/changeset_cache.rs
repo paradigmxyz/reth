@@ -1708,6 +1708,6 @@ mod tests {
             manager.rewind_block_trie_updates(&*provider_b, &mut rewind, 1).unwrap(),
             expected_b
         );
-        assert!(std::ptr::eq(rewind.as_ref().unwrap().provider(), &*provider_b));
+        assert!(std::ptr::eq(rewind.as_ref().unwrap().provider(), &raw const *provider_b));
     }
 }
