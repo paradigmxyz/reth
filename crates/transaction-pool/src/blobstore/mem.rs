@@ -523,6 +523,21 @@ mod tests {
     }
 
     #[test]
+    fn mem_delete_drops_computed_cells() {
+        let store = InMemoryBlobStore::default();
+        let tx_hash = B256::random();
+        let (sidecar, _, _) = eip7594_single_blob_sidecar();
+        store.insert(tx_hash, sidecar.into()).unwrap();
+
+        // A parity column, so the cells are computed and cached.
+        store.get_cells(tx_hash, BlobCellMask::from_bits(1 << 100)).unwrap().unwrap();
+        assert!(store.inner.computed.cache.lock().cells.contains(&tx_hash));
+
+        store.delete(tx_hash).unwrap();
+        assert!(store.inner.computed.cache.lock().cells.is_empty());
+    }
+
+    #[test]
     fn mem_get_blobs_v3_rebuilds_a_shared_blob_once() {
         let store = InMemoryBlobStore::default();
         let (_, all) = fixture();

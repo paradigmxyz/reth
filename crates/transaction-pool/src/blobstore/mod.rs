@@ -3,7 +3,10 @@
 pub use alloy_eips::eip7594::BlobTransactionCellSidecar;
 use alloy_eips::{
     eip4844::{env_settings::EnvKzgSettings, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
-    eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell},
+    eip7594::{
+        BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell,
+        BYTES_PER_CELL, CELLS_PER_EXT_BLOB,
+    },
 };
 use alloy_primitives::{map::FbBuildHasher, TxHash, B256};
 pub use converter::BlobSidecarConverter;
@@ -35,6 +38,9 @@ const MAX_REBUILT_SIDECARS_SIZE: usize = 64 * 1024 * 1024;
 
 /// Most bytes of cells computed from full sidecars to keep in memory.
 const MAX_COMPUTED_CELLS_SIZE: usize = 64 * 1024 * 1024;
+
+/// The first half of the columns, whose cells are the blob itself.
+const DATA_COLUMNS: BlobCellMask = BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2);
 
 /// Blob cell availability stored for a transaction.
 ///
@@ -480,11 +486,12 @@ struct RebuiltCache {
     size: usize,
 }
 
-/// Every cell of the full sidecars whose cells were requested, so serving them to several peers
-/// computes them once.
+/// Every cell of the full sidecars whose parity cells were requested, so serving them to several
+/// peers computes them once.
 ///
 /// Evicts the least recently used cells past [`MAX_COMPUTED_CELLS_SIZE`]. A transaction hash
-/// commits to its blobs, so cached cells never go stale.
+/// commits to its versioned hashes, which full sidecars are checked against when stored, so cached
+/// cells never go stale.
 #[derive(Debug)]
 pub(crate) struct ComputedCells {
     cache: Mutex<ComputedCache>,
@@ -493,14 +500,22 @@ pub(crate) struct ComputedCells {
 }
 
 impl ComputedCells {
-    /// Returns the cells of `sidecar` at the columns in `cell_mask`, computing every cell of `tx`
-    /// outside the lock unless they are cached.
+    /// Returns the cells of `sidecar` at the columns in `cell_mask`. Data cells are copied from the
+    /// blobs, any parity cell computes every cell of `tx` outside the lock unless they are cached.
     pub(crate) fn matching_cells(
         &self,
         tx: TxHash,
         sidecar: &BlobTransactionSidecarEip7594,
         cell_mask: BlobCellMask,
     ) -> Result<Option<Vec<Cell>>, BlobStoreError> {
+        if cell_mask.is_subset_of(DATA_COLUMNS) {
+            let mut cells = Vec::with_capacity(sidecar.blobs.len() * cell_mask.count());
+            for blob in &sidecar.blobs {
+                let data = blob.as_chunks::<BYTES_PER_CELL>().0;
+                cells.extend(cell_mask.selected_indices().map(|index| Cell::from(data[index])));
+            }
+            return Ok(Some(cells))
+        }
         let cached = self.cache.lock().cells.get(&tx).cloned();
         let cells = match cached {
             Some(cells) => cells,
@@ -510,7 +525,8 @@ impl ComputedCells {
                     .map_err(|err| BlobStoreError::Other(Box::new(err)))?
                     .into();
                 let cache = &mut *self.cache.lock();
-                // A concurrent request may have computed them first.
+                // A concurrent request may have computed them first. A concurrent delete leaves
+                // them cached until evicted, which is harmless since stores look up `tx` first.
                 if !cache.cells.contains(&tx) {
                     cache.size += size_of_val(&*cells);
                     cache.cells.insert(tx, Arc::clone(&cells));
@@ -567,7 +583,7 @@ pub struct BlobStoreCleanupStat {
 mod tests {
     use super::*;
     use crate::blobstore::cells::tests::{fixture, subset};
-    use alloy_eips::eip7594::CELLS_PER_EXT_BLOB;
+    use alloy_eips::eip4844::Blob;
 
     // A store with the sizes it counts for a cell sidecar and for the full sidecar.
     struct TestStore {
@@ -648,9 +664,32 @@ mod tests {
     }
 
     #[test]
+    fn data_cells_are_copied_from_the_blobs() {
+        // Distinct bytes in every field element, whose first byte keeps it below the modulus.
+        let mut blob = Blob::default();
+        for (index, byte) in blob.iter_mut().enumerate() {
+            if index % 32 != 0 {
+                *byte = index as u8 ^ (index >> 8) as u8;
+            }
+        }
+        let full =
+            BlobTransactionSidecarEip7594::try_from_blobs(vec![blob, Blob::default()]).unwrap();
+        let all = full.compute_cells().unwrap();
+        let computed = ComputedCells::default();
+
+        for mask in [DATA_COLUMNS, BlobCellMask::from_bits(0b1011 << 60)] {
+            let expected = mask.matching_cells_from_computed_cells(&all);
+            assert_eq!(computed.matching_cells(B256::ZERO, &full, mask).unwrap(), expected);
+        }
+        // No parity cell was asked for, so nothing was computed.
+        assert!(computed.cache.lock().cells.is_empty());
+    }
+
+    #[test]
     fn computed_cells_are_cached_within_their_size() {
         let (full, all) = fixture();
-        let mask = BlobCellMask::from_bits(0b101);
+        // A parity column, so the cells are computed.
+        let mask = BlobCellMask::from_bits(0b101 << 63);
         let expected = all.matching_cells(mask);
         // No blobs to compute cells from, so only cached cells can be returned for it.
         let empty = BlobTransactionSidecarEip7594::default();
