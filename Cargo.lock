@@ -8887,6 +8887,7 @@ dependencies = [
  "futures-util",
  "reqwest",
  "reth-codecs",
+ "reth-concurrency",
  "reth-db-api",
  "reth-db-common",
  "reth-era",
