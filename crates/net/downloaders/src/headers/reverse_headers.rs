@@ -807,6 +807,10 @@ where
 
                     trace!(target: "downloaders::headers", new=?target, "Request new sync target");
                     self.metrics.out_of_order_requests.increment(1);
+                    // Pending work for the old target may belong to another chain, and buffered
+                    // responses would block requests for the new range, so start over. The sync
+                    // target response sets the new request trackers.
+                    self.clear();
                     self.sync_target = Some(new_sync_target);
                     self.sync_target_request = Some(
                         self.request_fut(self.get_sync_target_request(tip.into()), Priority::High),
@@ -986,6 +990,17 @@ where
             let next_batch = this.split_next_batch();
             if next_batch.is_empty() {
                 this.clear();
+                let local_head = this.existing_local_block_number();
+                let next = this.next_chain_tip_block_number;
+                if next > local_head {
+                    // No request covers the missing range, so ending the stream would leave a gap.
+                    // Reset so that the next sync target update starts over.
+                    this.reset();
+                    return Poll::Ready(Some(Err(HeadersDownloaderError::IncompleteDownload {
+                        local_head,
+                        next,
+                    })))
+                }
                 return Poll::Ready(None)
             }
             this.metrics.total_flushed.increment(next_batch.len() as u64);
@@ -1888,6 +1903,72 @@ mod tests {
         // The buffer may exceed `max_buffered_responses` by the requests already in flight: the two
         // lower ranges plus the one suffix requested while the buffer had room.
         assert_eq!(downloader.buffered_responses.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn new_tip_discards_pending_work_of_old_target() {
+        let mut chain = vec![SealedHeader::default()];
+        for _ in 0..10 {
+            chain.push(child_header(chain.last().unwrap()));
+        }
+        let mut fork = chain[..4].to_vec();
+        for _ in 0..8 {
+            let mut child = child_header(fork.last().unwrap()).unseal();
+            child.timestamp += 1;
+            fork.push(SealedHeader::seal_slow(child));
+        }
+
+        let client = Arc::new(TestHeadersClient::default());
+        let mut downloader = ReverseHeadersDownloaderBuilder::default()
+            .max_buffered_responses(2)
+            .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
+        downloader.update_local_head(chain[0].clone());
+
+        // An old download toward the fork tip left validated headers and a full response buffer.
+        downloader.sync_target = Some(SyncTargetBlock::from_hash(fork[11].hash()));
+        downloader.queued_validated_headers = fork[8..].iter().rev().cloned().collect();
+        for header in [&fork[7], &fork[5]] {
+            downloader.buffered_responses.push(OrderedHeadersResponse {
+                headers: vec![header.as_ref().clone()],
+                request: HeadersRequest::falling(header.number.into(), 1),
+                peer_id: PeerId::default(),
+                deferred_missing_headers: 0,
+            });
+        }
+
+        downloader.update_sync_target(SyncTarget::Tip(chain[10].hash()));
+        client.extend(chain[1..].iter().rev().map(|header| header.as_ref().clone())).await;
+
+        let headers = downloader.next().await.unwrap().unwrap();
+        assert_eq!(headers, chain[1..].iter().rev().cloned().collect::<Vec<_>>());
+        assert!(downloader.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reports_download_stopped_above_local_head() {
+        let client = CappedHeadersClient::new(Vec::new(), 0);
+        let mut downloader = ReverseHeadersDownloaderBuilder::default()
+            .max_buffered_responses(1)
+            .build(client.clone(), Arc::new(TestConsensus::default()));
+        downloader.local_head = Some(SealedHeader::default());
+        downloader.sync_target = Some(SyncTargetBlock::from_number(11));
+        downloader.next_request_block_number = 10;
+        downloader.next_chain_tip_block_number = 10;
+
+        // A full buffer blocks the request for the next expected range, and nothing is in flight.
+        downloader.buffered_responses.push(OrderedHeadersResponse {
+            headers: vec![Header { number: 5, ..Default::default() }],
+            request: HeadersRequest::falling(5u64.into(), 1),
+            peer_id: PeerId::default(),
+            deferred_missing_headers: 0,
+        });
+
+        assert_matches!(
+            downloader.next().await,
+            Some(Err(HeadersDownloaderError::IncompleteDownload { local_head: 0, next: 10 }))
+        );
+        assert!(client.numeric_requests().is_empty());
+        assert!(downloader.sync_target.is_none());
     }
 
     #[test]
