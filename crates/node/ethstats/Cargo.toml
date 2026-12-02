@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-network-api.workspace = true
 reth-transaction-pool.workspace = true
 reth-primitives-traits.workspace = true
@@ -23,7 +24,6 @@ alloy-consensus.workspace = true
 tokio.workspace = true
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
 futures-util.workspace = true
-tokio-stream.workspace = true
 
 serde.workspace = true
 serde_json.workspace = true
@@ -32,3 +32,14 @@ tracing.workspace = true
 url.workspace = true
 jiff = { workspace = true, features = ["tz-system", "tzdb-bundle-platform", "tzdb-zoneinfo"] }
 thiserror = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
+
+[features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-chain-state/fuzz",
+    "reth-storage-api/fuzz",
+    "reth-transaction-pool/fuzz",
+]

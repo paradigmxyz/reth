@@ -41,6 +41,12 @@ use enr::Enr;
 use itertools::Itertools;
 use parking_lot::Mutex;
 use proto::{EnrRequest, EnrResponse};
+use reth_concurrency::_async::{
+    stream::wrappers::ReceiverStream,
+    sync::{mpsc, mpsc::error::TrySendError, oneshot, oneshot::Sender as OneshotSender},
+    task::{JoinHandle, JoinSet},
+    time::Interval,
+};
 use reth_ethereum_forks::ForkId;
 use reth_network_peers::{pk2id, PeerId};
 use secp256k1::SecretKey;
@@ -55,13 +61,8 @@ use std::{
     task::{ready, Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{
-    net::UdpSocket,
-    sync::{mpsc, mpsc::error::TrySendError, oneshot, oneshot::Sender as OneshotSender},
-    task::{JoinHandle, JoinSet},
-    time::Interval,
-};
-use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
+use tokio::net::UdpSocket;
+use tokio_stream::{Stream, StreamExt};
 use tracing::{debug, trace};
 
 pub mod error;
@@ -633,17 +634,17 @@ impl Discv4Service {
             None,
         );
 
-        let self_lookup_interval = tokio::time::interval(config.lookup_interval);
+        let self_lookup_interval = reth_concurrency::_async::time::interval(config.lookup_interval);
 
         // Wait `ping_interval` and then start pinging every `ping_interval` because we want to wait
         // for
-        let ping_interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + config.ping_interval,
+        let ping_interval = reth_concurrency::_async::time::interval_at(
+            reth_concurrency::_async::time::Instant::now() + config.ping_interval,
             config.ping_interval,
         );
 
-        let evict_expired_requests_interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + config.request_timeout,
+        let evict_expired_requests_interval = reth_concurrency::_async::time::interval_at(
+            reth_concurrency::_async::time::Instant::now() + config.request_timeout,
             config.request_timeout,
         );
 
@@ -710,7 +711,7 @@ impl Discv4Service {
             config,
             queued_events: Default::default(),
             received_pongs: Default::default(),
-            expire_interval: tokio::time::interval(EXPIRE_DURATION),
+            expire_interval: reth_concurrency::_async::time::interval(EXPIRE_DURATION),
             cached_find_node: None,
         }
     }
@@ -731,7 +732,7 @@ impl Discv4Service {
 
     /// Sets the [Interval] used for periodically looking up targets over the network
     pub fn set_lookup_interval(&mut self, duration: Duration) {
-        self.lookup_interval = tokio::time::interval(duration);
+        self.lookup_interval = reth_concurrency::_async::time::interval(duration);
     }
 
     /// Sets the external Ip to the configured external IP if [`NatResolver::ExternalIp`] or
@@ -843,7 +844,7 @@ impl Discv4Service {
     ///
     /// Note: requires a running tokio runtime
     pub fn spawn(mut self) -> JoinHandle<()> {
-        tokio::task::spawn(async move {
+        reth_concurrency::_async::task::spawn(async move {
             self.bootstrap();
 
             while let Some(event) = self.next().await {
@@ -2877,7 +2878,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_duplicate_packet_rejected_without_decoding() {
         let secret_key = SecretKey::new(&mut rand::rng());
         let local_id = pk2id(&secret_key.public_key());
@@ -2905,7 +2906,7 @@ mod tests {
         assert!(handler.cache.contains_packet(hash, src.ip()));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_undecodable_packet_does_not_poison_cache() {
         let secret_key = SecretKey::new(&mut rand::rng());
         let local_id = pk2id(&secret_key.public_key());
@@ -2983,7 +2984,7 @@ mod tests {
         assert_eq!(cache.ip_messages.peek_newest(), Some((&busy, &(busy_count + 1 - 2 * tick))));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_configured_enr_forkid_entry() {
         let fork: ForkId = ForkId { hash: ForkHash([220, 233, 108, 45]), next: 0u64 };
         let mut disc_conf = Discv4Config::default();
@@ -3001,7 +3002,7 @@ mod tests {
         assert_eq!(expected, decoded);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_secondary_advertised_ip_in_enr() {
         let (Ok(secondary), Ok(secondary2)) =
             (UdpSocket::bind("[::1]:0").await, UdpSocket::bind("[::1]:0").await)
@@ -3044,7 +3045,7 @@ mod tests {
         assert_eq!(enr.tcp6(), None);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_secondary_advertised_ip_requires_secondary_socket() {
         let ip6: Ipv6Addr = "2001:db8::1".parse().unwrap();
         let config = Discv4Config::builder().secondary_advertised_ip(ip6.into()).build();
@@ -3056,7 +3057,7 @@ mod tests {
         assert_eq!(enr.tcp6(), None);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_external_ip_completes_unspecified_enr_endpoint() {
         let mut rng = rand::rng();
         let socket: SocketAddr = "127.0.0.1:0".parse().unwrap();
@@ -3085,7 +3086,7 @@ mod tests {
         assert_eq!(enr.tcp4(), Some(30303));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_send_loop_routes_by_destination_family() {
         let (Ok(secondary), Ok(sink6)) =
             (UdpSocket::bind("[::1]:0").await, UdpSocket::bind("[::1]:0").await)
@@ -3097,21 +3098,27 @@ mod tests {
         let sink4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
         let (tx, rx) = mpsc::channel(8);
-        tokio::spawn(send_loop(primary, Some(Arc::new(secondary)), true, rx));
+        reth_concurrency::_async::spawn(send_loop(primary, Some(Arc::new(secondary)), true, rx));
 
         tx.send((Bytes::from_static(b"v4"), sink4.local_addr().unwrap())).await.unwrap();
         tx.send((Bytes::from_static(b"v6"), sink6.local_addr().unwrap())).await.unwrap();
 
         let mut buf = [0u8; 2];
-        let (read, _) = tokio::time::timeout(Duration::from_secs(5), sink4.recv_from(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
+        let (read, _) = reth_concurrency::_async::time::timeout(
+            Duration::from_secs(5),
+            sink4.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(&buf[..read], b"v4");
-        let (read, _) = tokio::time::timeout(Duration::from_secs(5), sink6.recv_from(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
+        let (read, _) = reth_concurrency::_async::time::timeout(
+            Duration::from_secs(5),
+            sink6.recv_from(&mut buf),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(&buf[..read], b"v6");
     }
 
@@ -3136,7 +3143,7 @@ mod tests {
         assert_eq!(&expected[..], encoded.as_slice());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_request_enr_of_proven_node() {
         reth_tracing::init_test_tracing();
         let mut rng = rand::rng();
@@ -3192,7 +3199,7 @@ mod tests {
         assert_eq!(rotator.next(&id), id);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ping_establishes_bond_per_ip() {
         for (primary, secondary) in
             [("127.0.0.1:30303", "[::1]:30303"), ("[::1]:30303", "127.0.0.1:30303")]
@@ -3261,7 +3268,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_neighbours_exclude_unproven_nodes() {
         let (_, mut service) = create_discv4().await;
         let (egress, mut packets) = mpsc::channel(16);
@@ -3291,7 +3298,7 @@ mod tests {
         assert_eq!(neighbours.nodes, vec![proven]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ping_advertises_tcp_port_per_family() {
         let (_, mut service) = create_discv4().await;
         let (egress, mut packets) = mpsc::channel(16);
@@ -3316,7 +3323,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn proven_renewal_supersedes_queued_wrong_port() {
         let (_, mut service) = create_discv4().await;
         let proven = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
@@ -3329,7 +3336,7 @@ mod tests {
         assert!(service.queued_pings.iter().all(|(node, _)| node.id != proven.id));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn queued_proven_renewal_supersedes_wrong_port() {
         let (_, mut service) = create_discv4().await;
         let proven = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
@@ -3349,7 +3356,7 @@ mod tests {
         assert!(service.queued_pings.iter().all(|(node, _)| node.id != proven.id));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_pending_ping() {
         let (_, mut service) = create_discv4().await;
 
@@ -3381,7 +3388,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn reserved_pings_admit_lookups() {
         let (_, mut service) = create_discv4().await;
         fill_unreserved_pings(&mut service);
@@ -3392,7 +3399,7 @@ mod tests {
         assert!(service.pending_pings.contains_key(&lookup.id));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn reserved_pings_admit_proven_renewals() {
         // The proven endpoint may be stored as IPv4-mapped IPv6.
         for stored in ["127.0.0.3:30303", "[::ffff:127.0.0.3]:30303"] {
@@ -3419,7 +3426,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn ping_buffered_keeps_unreserved_pings_queued() {
         let (_, mut service) = create_discv4().await;
         fill_unreserved_pings(&mut service);
@@ -3441,7 +3448,7 @@ mod tests {
     }
 
     // Bootstraps with mainnet boot nodes
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     #[ignore]
     async fn test_mainnet_lookup() {
         reth_tracing::init_test_tracing();
@@ -3477,7 +3484,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_mapped_ipv4() {
         reth_tracing::init_test_tracing();
         let mut rng = rand::rng();
@@ -3509,7 +3516,7 @@ mod tests {
         };
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_respect_ping_expiration() {
         reth_tracing::init_test_tracing();
         let mut rng = rand::rng();
@@ -3537,7 +3544,7 @@ mod tests {
         };
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_single_lookups() {
         reth_tracing::init_test_tracing();
 
@@ -3569,7 +3576,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_on_neighbours_recursive_lookup() {
         reth_tracing::init_test_tracing();
 
@@ -3626,7 +3633,7 @@ mod tests {
         assert_eq!(service.pending_find_nodes.len(), 2);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_no_local_in_closest() {
         reth_tracing::init_test_tracing();
 
@@ -3659,7 +3666,7 @@ mod tests {
         assert!(!closest.iter().any(|r| r.id == *service.local_peer_id()));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_random_lookup() {
         reth_tracing::init_test_tracing();
 
@@ -3693,7 +3700,7 @@ mod tests {
         assert_eq!(ctx.inner.closest_nodes.borrow().len(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_reping_on_find_node_failures() {
         reth_tracing::init_test_tracing();
 
@@ -3732,7 +3739,7 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_service_commands() {
         reth_tracing::init_test_tracing();
 
@@ -3746,7 +3753,7 @@ mod tests {
         let _ = discv4.lookup_self().await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_requests_timeout() {
         reth_tracing::init_test_tracing();
         let fork_id = ForkId { hash: ForkHash(hex!("743f3d89")), next: 16191202 };
@@ -3798,7 +3805,7 @@ mod tests {
 
         assert_eq!(service.pending_pings.len(), 1);
 
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        reth_concurrency::_async::time::sleep(Duration::from_secs(1)).await;
 
         poll_fn(|cx| {
             let _ = service.poll(cx);
@@ -3813,7 +3820,7 @@ mod tests {
     }
 
     // sends a PING packet with wrong 'to' field and expects a PONG response.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_check_wrong_to() {
         reth_tracing::init_test_tracing();
 
@@ -3851,7 +3858,7 @@ mod tests {
         assert_eq!(event, Discv4Event::Ping);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_check_ping_pong() {
         reth_tracing::init_test_tracing();
 
@@ -3895,7 +3902,7 @@ mod tests {
         // Drain events from service_2 until we see the Pong. Intermediate EnrRequest and
         // FindNode events are expected: ENR requests come from the ping handshake, and FindNode
         // arrives because service_1 resets its lookup interval on the first bootnode pong.
-        tokio::time::timeout(Duration::from_secs(5), async {
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
             loop {
                 let event = poll_fn(|cx| service_2.poll(cx)).await;
                 match event {
@@ -3953,7 +3960,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_bootnode_in_update_stream() {
         reth_tracing::init_test_tracing();
         let (_, service_1) = create_discv4().await;
@@ -3970,11 +3977,11 @@ mod tests {
 
         // Poll for events for a reasonable time
         let mut bootnode_appeared = false;
-        let timeout = tokio::time::sleep(Duration::from_secs(1));
-        tokio::pin!(timeout);
+        let timeout = reth_concurrency::_async::time::sleep(Duration::from_secs(1));
+        reth_concurrency::_async::pin!(timeout);
 
         loop {
-            tokio::select! {
+            reth_concurrency::_async::select! {
                 Some(update) = updates.next() => {
                     if let DiscoveryUpdate::Added(record) = update
                         && record.id == peerid_1 {
@@ -4025,7 +4032,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_pong_from_unpinged_ip_does_not_establish_bond() {
         let (_discv4, mut service) = create_discv4().await;
         let record = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
@@ -4044,7 +4051,7 @@ mod tests {
         assert!(service.has_bond(record.id, expected_addr.ip()));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ping_at_capacity_announced_after_pong() {
         let (_discv4, mut service) = create_discv4().await;
         let (egress, mut packets) = mpsc::channel(16);
@@ -4084,7 +4091,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_at_capacity_pong_proves_node_inserted_meanwhile() {
         let (_discv4, mut service) = create_discv4().await;
         let record =
@@ -4107,7 +4114,7 @@ mod tests {
         assert_eq!(service.on_entry(record.id, |entry| entry.has_endpoint_proof), Some(true));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_failed_ping_to_other_endpoint_revalidates_proven_node() {
         let (_discv4, mut service) = create_discv4().await;
         let expired = Instant::now() + service.config.ping_expiration * 2;
@@ -4131,7 +4138,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_failed_ping_to_other_endpoint_evicts_unproven_node() {
         let (_discv4, mut service) = create_discv4().await;
         let record = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
@@ -4146,7 +4153,7 @@ mod tests {
         assert!(service.on_entry(record.id, |_| ()).is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_find_node_timeout_counts_only_at_stored_address() {
         let (_discv4, mut service) = create_discv4().await;
         let record = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
@@ -4165,7 +4172,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_lookup_reset_on_first_bootnode_pong() {
         let record = NodeRecord::new("0.0.0.0:0".parse().unwrap(), PeerId::random());
         let config = Discv4Config::builder().add_boot_node(record).build();
@@ -4185,7 +4192,7 @@ mod tests {
         assert!(!service.pending_lookup_reset, "flag should be consumed");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_lookup_reset_fires_only_once() {
         let records: Vec<_> = (0..2)
             .map(|_| NodeRecord::new("0.0.0.0:0".parse().unwrap(), PeerId::random()))
@@ -4209,7 +4216,7 @@ mod tests {
         assert!(!service.pending_lookup_reset);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_lookup_reset_not_triggered_by_non_bootnode() {
         let bootnode = NodeRecord::new("0.0.0.0:0".parse().unwrap(), PeerId::random());
         let config = Discv4Config::builder().add_boot_node(bootnode).build();
@@ -4226,7 +4233,7 @@ mod tests {
         assert!(service.pending_lookup_reset, "flag should not be consumed by non-bootnode");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_lookup_reset_disabled_when_lookup_disabled() {
         let config = Discv4Config::builder().enable_lookup(false).build();
         let (_discv4, service) = create_discv4_with_config(config).await;
@@ -4235,7 +4242,7 @@ mod tests {
         assert!(!service.pending_lookup_reset);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_enr_response_preserves_pending_request() {
         let fork_id = ForkId { hash: ForkHash([1, 2, 3, 4]), next: 0 };
         let mut config = Discv4Config::default();
@@ -4321,7 +4328,7 @@ mod tests {
         (service, record)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_neighbours_from_unexpected_ip_ignored() {
         reth_tracing::init_test_tracing();
 
@@ -4360,7 +4367,7 @@ mod tests {
         assert_eq!(ctx.inner.closest_nodes.borrow().len(), lookup_nodes + 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_neighbours_at_capacity_announced_after_pong() {
         let node_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
         let (mut service, record) = pending_find_node_service(node_addr).await;
@@ -4388,7 +4395,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_neighbours_at_capacity_ping_timeout_keeps_node() {
         let node_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
         let (mut service, record) = pending_find_node_service(node_addr).await;
@@ -4416,7 +4423,7 @@ mod tests {
         assert!(service.on_entry(id, |_| ()).is_some());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_at_capacity_pong_does_not_prove_node_at_other_endpoint() {
         let node_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
         let (mut service, record) = pending_find_node_service(node_addr).await;
@@ -4448,7 +4455,7 @@ mod tests {
         assert!(matches!(request.reason, PingReason::InitialInsert));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_at_capacity_pong_announces_stored_record() {
         let node_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
         let (mut service, record) = pending_find_node_service(node_addr).await;
@@ -4481,7 +4488,7 @@ mod tests {
         assert_eq!(added, Some(node));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_neighbours_ipv4_mapped_ip_accepted() {
         reth_tracing::init_test_tracing();
 
@@ -4498,7 +4505,7 @@ mod tests {
         assert!(request.answered);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_neighbours_wrong_ip_replay_does_not_poison_cache() {
         let (_discv4, mut service) = create_discv4().await;
         let remote_key = SecretKey::new(&mut rand::rng());
@@ -4553,7 +4560,7 @@ mod tests {
         assert_matches::assert_matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ban_until_is_evicted() {
         let permanent_ip: IpAddr = [1, 1, 1, 1].into();
         let expired_ip: IpAddr = [2, 2, 2, 2].into();
@@ -4575,7 +4582,7 @@ mod tests {
         discv4.ban_until(active_peer, active_peer_ip, active);
 
         // Drains the commands, then waits for the first expire interval tick to evict.
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
             poll_fn(|cx| {
                 while service.poll(cx).is_ready() {}

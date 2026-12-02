@@ -13,13 +13,13 @@ use alloy_primitives::{
     TxHash, B256,
 };
 use futures_util::Stream;
+use reth_concurrency::_async::sync::mpsc::{
+    self as mpsc, error::TrySendError, Receiver, Sender, UnboundedReceiver, UnboundedSender,
+};
 use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-};
-use tokio::sync::mpsc::{
-    self as mpsc, error::TrySendError, Receiver, Sender, UnboundedReceiver, UnboundedSender,
 };
 use tracing::debug;
 
@@ -129,7 +129,7 @@ impl<T: PoolTransaction> PoolEventBroadcast<T> {
 
     /// Create a new subscription for the given transaction hash.
     pub fn subscribe(&mut self, tx_hash: TxHash) -> TransactionEvents {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = reth_concurrency::_async::sync::mpsc::unbounded_channel();
 
         match self.broadcasters_by_hash.entry(tx_hash) {
             Entry::Occupied(mut entry) => {
@@ -144,7 +144,7 @@ impl<T: PoolTransaction> PoolEventBroadcast<T> {
 
     /// Create a new subscription for all transactions.
     pub fn subscribe_all(&mut self) -> AllTransactionsEvents<T> {
-        let (tx, rx) = tokio::sync::mpsc::channel(TX_POOL_EVENT_CHANNEL_SIZE);
+        let (tx, rx) = reth_concurrency::_async::sync::mpsc::channel(TX_POOL_EVENT_CHANNEL_SIZE);
         self.all_events_broadcaster.senders.push(tx);
         AllTransactionsEvents::new(rx)
     }
@@ -221,7 +221,7 @@ impl<T: PoolTransaction> PoolEventBroadcast<T> {
 
 /// All Sender half(s) of the event channels for all transactions.
 ///
-/// This mimics [`tokio::sync::broadcast`] but uses separate channels.
+/// This mimics [`reth_concurrency::_async::sync::broadcast`] but uses separate channels.
 #[derive(Debug)]
 struct AllPoolEventsBroadcaster<T: PoolTransaction> {
     /// Corresponding sender half(s) for event listener channel
@@ -252,7 +252,8 @@ impl<T: PoolTransaction> AllPoolEventsBroadcaster<T> {
 
 /// All Sender half(s) of the event channels for a specific transaction.
 ///
-/// This mimics [`tokio::sync::broadcast`] but uses separate channels and is unbounded.
+/// This mimics [`reth_concurrency::_async::sync::broadcast`] but uses separate channels and is
+/// unbounded.
 #[derive(Default, Debug)]
 struct PoolEventBroadcaster {
     /// Corresponding sender half(s) for event listener channel

@@ -13,7 +13,7 @@ use reth_transaction_pool::{
     TransactionPool, TransactionPoolExt,
 };
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn only_blobs_eviction() {
     // This test checks that blob transactions can be inserted into the pool, and at each step the
     // blob pool can be truncated to the correct size
@@ -135,7 +135,7 @@ async fn only_blobs_eviction() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn mixed_eviction() {
     // This test checks that many transaction types can be inserted into the pool. The fees need
     // to be set so that the transactions will actually pass validation. Transactions here do not
@@ -242,7 +242,7 @@ async fn mixed_eviction() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn nonce_gaps_eviction() {
     // This test checks that many transaction types can be inserted into the pool.
     //

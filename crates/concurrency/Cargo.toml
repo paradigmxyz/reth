@@ -12,7 +12,10 @@ description = "Concurrency primitives for native execution and fuzz simulation"
 workspace = true
 
 [dependencies]
-reth-primitives-traits.workspace = true
+once_cell.workspace = true
+
+# fast-time
+reth-primitives-traits = { workspace = true, optional = true }
 
 # std
 reth-concurrency-macros = { workspace = true, optional = true }
@@ -27,6 +30,8 @@ shuttle-sync = { workspace = true, optional = true }
 shuttle-parking_lot = { workspace = true, optional = true, features = ["send_guard", "arc_lock"] }
 
 # async
+shuttle-tokio-stream = { workspace = true, optional = true, features = ["sync"] }
+tokio-stream = { workspace = true, optional = true, features = ["sync", "time"] }
 futures-util = { workspace = true, optional = true, features = ["sink"] }
 shuttle-tokio-util = { workspace = true, optional = true, features = ["rt"] }
 tokio-util = { workspace = true, optional = true, features = ["rt"] }
@@ -34,10 +39,11 @@ shuttle-tokio = { workspace = true, optional = true, features = ["rt", "sync", "
 tokio = { workspace = true, optional = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
 
 [features]
-default = ["std"]
+default = ["std", "fast-time"]
 std = [
     "dep:reth-concurrency-macros",
-    "reth-primitives-traits/std",
+    "reth-primitives-traits?/std",
+    "once_cell/std",
     "dep:crossbeam-channel",
     "dep:rayon",
     "dep:parking_lot",
@@ -52,9 +58,21 @@ fuzz = [
     "shuttle-parking_lot/shuttle",
     "shuttle-tokio?/shuttle",
     "shuttle-tokio-util?/shuttle",
+    "shuttle-tokio-stream?/shuttle",
 ]
-test-utils = ["reth-primitives-traits/test-utils"]
-async = ["std", "dep:tokio", "dep:shuttle-tokio", "dep:tokio-util", "dep:shuttle-tokio-util", "dep:futures-util"]
+# Keep the chain-primitives clock adapter out of generic async host dependencies.
+fast-time = ["std", "dep:reth-primitives-traits"]
+test-utils = ["fast-time", "reth-primitives-traits/test-utils"]
+async = [
+    "std",
+    "dep:tokio",
+    "dep:shuttle-tokio",
+    "dep:tokio-util",
+    "dep:shuttle-tokio-util",
+    "dep:futures-util",
+    "dep:shuttle-tokio-stream",
+    "dep:tokio-stream",
+]
 async-test = ["async", "tokio/test-util"]
 
 # DST builds replace the native Rayon backend.

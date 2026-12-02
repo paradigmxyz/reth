@@ -10,6 +10,7 @@ repository.workspace = true
 exclude.workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # alloy
 alloy-consensus.workspace = true
 alloy-primitives.workspace = true
@@ -28,7 +29,6 @@ reth-storage-api.workspace = true
 reth-primitives-traits.workspace = true
 
 # async
-tokio = { workspace = true, features = ["fs", "io-util", "macros", "rt-multi-thread"] }
 futures-util.workspace = true
 
 # errors
@@ -36,6 +36,7 @@ eyre.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 # reth
 reth-provider.workspace = true
 reth-provider.features = ["test-utils"]
@@ -55,3 +56,12 @@ tempfile.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+fuzz = [
+    "reth-era-downloader/fuzz",
+    "reth-etl/fuzz",
+    "reth-provider/fuzz",
+    "reth-storage-api/fuzz",
+    "reth-concurrency/fuzz",
+]

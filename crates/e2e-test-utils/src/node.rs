@@ -434,7 +434,7 @@ where
                     self.advance_block().await?;
                 }
             };
-            tokio::time::timeout(WAIT_TIMEOUT, wait)
+            reth_concurrency::_async::time::timeout(WAIT_TIMEOUT, wait)
                 .await
                 .map_err(|_| eyre!("timed out waiting for the receipt of transaction {hash}"))?
         })
@@ -475,7 +475,7 @@ where
             }
             Ok(chain)
         };
-        tokio::time::timeout(WAIT_TIMEOUT, wait).await.map_err(|_| {
+        reth_concurrency::_async::time::timeout(WAIT_TIMEOUT, wait).await.map_err(|_| {
             eyre!(
                 "timed out advancing the chain until the transaction pool has no pending \
                  transactions, {}",
@@ -497,7 +497,8 @@ where
         let wait = async {
             let mut fut = pin!(fut);
             loop {
-                if let Result::Ok(output) = tokio::time::timeout(POLL_INTERVAL, fut.as_mut()).await
+                if let Result::Ok(output) =
+                    reth_concurrency::_async::time::timeout(POLL_INTERVAL, fut.as_mut()).await
                 {
                     return Ok(output)
                 }
@@ -515,7 +516,7 @@ where
                 }
             }
         };
-        tokio::time::timeout(WAIT_TIMEOUT, wait)
+        reth_concurrency::_async::time::timeout(WAIT_TIMEOUT, wait)
             .await
             .map_err(|_| eyre!("timed out advancing the chain until the future completed"))?
     }
@@ -940,11 +941,11 @@ where
         let latest = || provider.sealed_header_by_number_or_tag(BlockNumberOrTag::Latest);
         let wait = async {
             while latest()?.is_none_or(|head| head.hash() != hash) {
-                tokio::time::sleep(POLL_INTERVAL).await;
+                reth_concurrency::_async::time::sleep(POLL_INTERVAL).await;
             }
             Ok(())
         };
-        tokio::time::timeout(WAIT_TIMEOUT, wait).await.map_err(|_| {
+        reth_concurrency::_async::time::timeout(WAIT_TIMEOUT, wait).await.map_err(|_| {
             let head = latest().ok().flatten().map_or_else(
                 || "unknown".to_string(),
                 |head| format!("block {} ({})", head.number(), head.hash()),
@@ -1036,7 +1037,7 @@ where
                 .sealed_header_by_id(BlockId::latest())?
                 .is_none_or(|h| h.hash() != block)
             {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                reth_concurrency::_async::time::sleep(Duration::from_millis(100)).await;
                 self.inner
                     .add_ons_handle
                     .beacon_engine_handle
@@ -1045,14 +1046,18 @@ where
             }
             Ok(())
         };
-        tokio::time::timeout(WAIT_TIMEOUT, sync)
+        reth_concurrency::_async::time::timeout(WAIT_TIMEOUT, sync)
             .await
             .map_err(|_| eyre!("timed out syncing to block {block}"))??;
 
         // The transaction pool processes the canonical state update in the background, and
         // advancing the chain before it did can fail with e.g. "nonce too low" errors. Blocks
         // synced by backfill don't notify the pool, so wait for at most a second.
-        let _ = tokio::time::timeout(Duration::from_secs(1), self.wait_for_pool_head(block)).await;
+        let _ = reth_concurrency::_async::time::timeout(
+            Duration::from_secs(1),
+            self.wait_for_pool_head(block),
+        )
+        .await;
 
         Ok(())
     }
@@ -1445,7 +1450,7 @@ where
             .engine_shutdown
             .shutdown()
             .ok_or_eyre("engine shutdown was already requested")?;
-        tokio::time::timeout(WAIT_TIMEOUT, done)
+        reth_concurrency::_async::time::timeout(WAIT_TIMEOUT, done)
             .await
             .map_err(|_| eyre!("the engine did not shut down within {WAIT_TIMEOUT:?}"))??;
         Ok(())
@@ -1503,7 +1508,7 @@ where
 
         // The consensus engine is a graceful task that persists the canonical chain before it
         // exits. Waiting for graceful tasks blocks the thread.
-        let shut_down = tokio::task::spawn_blocking(move || {
+        let shut_down = reth_concurrency::_async::task::spawn_blocking(move || {
             runtime.graceful_shutdown_with_timeout(WAIT_TIMEOUT)
         })
         .await?;
@@ -1553,7 +1558,7 @@ async fn wait_for_committed_chain<N: NodePrimitives>(
             }
         }
     };
-    tokio::time::timeout(WAIT_TIMEOUT, wait)
+    reth_concurrency::_async::time::timeout(WAIT_TIMEOUT, wait)
         .await
         .map_err(|_| eyre!("timed out waiting for block {block_number}"))?
 }
@@ -1567,9 +1572,9 @@ async fn close_database(
     data_dir: &ChainPath<DataDirPath>,
     release_timeout: Duration,
 ) -> eyre::Result<()> {
-    let released = tokio::time::timeout(release_timeout, async {
+    let released = reth_concurrency::_async::time::timeout(release_timeout, async {
         while Arc::strong_count(&database) > 1 {
-            tokio::time::sleep(POLL_INTERVAL).await;
+            reth_concurrency::_async::time::sleep(POLL_INTERVAL).await;
         }
     })
     .await;
@@ -1598,7 +1603,7 @@ async fn close_database(
     let deadline = Instant::now() + release_timeout;
     loop {
         let path = data_dir.rocksdb();
-        let opened = tokio::task::spawn_blocking(move || {
+        let opened = reth_concurrency::_async::task::spawn_blocking(move || {
             RocksDBProvider::builder(path).with_default_tables().build().map(drop)
         })
         .await?;
@@ -1611,7 +1616,7 @@ async fn close_database(
                      `inner.provider.rocksdb_provider()`, before stopping the node"
                 ))
             }
-            Err(_) => tokio::time::sleep(POLL_INTERVAL).await,
+            Err(_) => reth_concurrency::_async::time::sleep(POLL_INTERVAL).await,
         }
     }
 }
@@ -1899,7 +1904,7 @@ mod tests {
     }
 
     // The paused clock lets the waits run into their timeout without waiting for it.
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn pool_transaction_waits_list_pending_transactions_on_timeout() {
         let pool = testing_pool();
         let tx = MockTransaction::eip1559();

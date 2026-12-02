@@ -12,6 +12,7 @@ description = "traits and commonly used types for p2p and network communication"
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-ethereum-primitives.workspace = true
 reth-primitives-traits.workspace = true
@@ -29,7 +30,6 @@ alloy-primitives = { workspace = true, features = ["rand"] }
 
 # async
 futures.workspace = true
-tokio = { workspace = true, features = ["sync"] }
 
 # misc
 auto_impl.workspace = true
@@ -38,11 +38,11 @@ derive_more.workspace = true
 parking_lot = { workspace = true, optional = true }
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-consensus = { workspace = true, features = ["test-utils"] }
 
 parking_lot.workspace = true
 test-case.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [features]
 default = ["std"]
@@ -54,6 +54,7 @@ test-utils = [
     "reth-primitives-traits/test-utils",
     "alloy-eip7928/std",
     "alloy-primitives/rand",
+    "reth-concurrency/test-utils",
 ]
 std = [
     "reth-consensus/std",
@@ -67,4 +68,5 @@ std = [
     "reth-network-peers/std",
     "reth-storage-errors/std",
     "tracing/std",
+    "reth-concurrency/std",
 ]

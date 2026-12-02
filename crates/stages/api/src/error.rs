@@ -1,6 +1,7 @@
 use crate::PipelineEvent;
 use alloy_eips::eip1898::BlockWithParent;
 use reth_codecs::DecompressError;
+use reth_concurrency::_async::sync::broadcast::error::SendError;
 use reth_consensus::ConsensusError;
 use reth_errors::{BlockExecutionError, DatabaseError, RethError};
 use reth_network_p2p::error::DownloadError;
@@ -9,7 +10,6 @@ use reth_prune::{PruneSegment, PruneSegmentError, PrunerError, UnwindTargetPrune
 use reth_stages_types::StageId;
 use reth_static_file_types::StaticFileSegment;
 use thiserror::Error;
-use tokio::sync::broadcast::error::SendError;
 
 /// Represents the specific error type within a block error.
 #[derive(Error, Debug)]

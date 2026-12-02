@@ -12,8 +12,13 @@ pub use std::time::{Duration, SystemTimeError};
 #[cfg(all(feature = "fuzz", dst))]
 pub use self::Instant as FastInstant;
 
-#[cfg(not(all(feature = "fuzz", dst)))]
+/// The optional `fast-time` adapter preserves the clock chosen by reth primitives.
+#[cfg(all(feature = "fast-time", not(all(feature = "fuzz", dst))))]
 pub use reth_primitives_traits::FastInstant;
+
+/// Without `fast-time`, generic runtime consumers use the standard monotonic clock.
+#[cfg(all(not(feature = "fast-time"), not(all(feature = "fuzz", dst))))]
+pub use std::time::Instant as FastInstant;
 #[cfg(not(all(feature = "fuzz", dst)))]
 pub use std::time::{Instant, SystemTime, UNIX_EPOCH};
 

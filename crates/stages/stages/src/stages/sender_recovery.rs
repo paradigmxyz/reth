@@ -349,7 +349,7 @@ where
     let (tx_sender, tx_receiver) = mpsc::channel::<Vec<(Range<u64>, RecoveryResultSender)>>();
     let static_file_provider = provider.static_file_provider();
 
-    // We do not use `tokio::task::spawn_blocking` because, during a shutdown,
+    // We do not use `reth_concurrency::_async::task::spawn_blocking` because, during a shutdown,
     // there will be a timeout grace period in which Tokio does not allow spawning
     // additional blocking tasks. This would cause this function to return
     // `SenderRecoveryStageError::RecoveredSendersMismatch` at the end.
@@ -498,7 +498,7 @@ mod tests {
     stage_test_suite_ext!(SenderRecoveryTestRunner, sender_recovery);
 
     /// Execute a block range with a single transaction
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_single_transaction() {
         let (previous_stage, stage_progress) = (500, 100);
         let mut rng = generators::rng();
@@ -551,7 +551,7 @@ mod tests {
     /// A transaction with an unrecoverable signature that is not the last one in its block must
     /// unwind the block instead of failing with a database integrity error, and must not leave
     /// the senders appended before it in the shared static file writer.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_unrecoverable_sender_before_last_transaction() {
         let (stage_progress, target) = (0, 2);
         let mut rng = generators::rng();
@@ -609,7 +609,7 @@ mod tests {
     }
 
     /// Ensure the static file header advances to trailing empty blocks.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_advances_static_file_for_trailing_empty_blocks() {
         let (stage_progress, target) = (0, 3);
         let mut rng = generators::rng();
@@ -651,7 +651,7 @@ mod tests {
     }
 
     /// Execute the stage twice with input range that exceeds the commit threshold
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_intermediate_commit() {
         let mut rng = generators::rng();
 

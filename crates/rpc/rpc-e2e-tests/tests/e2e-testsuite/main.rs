@@ -1,16 +1,24 @@
 //! RPC compatibility tests using execution-apis test data
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 use alloy_genesis::Genesis;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use eyre::Result;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_chainspec::ChainSpec;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_e2e_test_utils::testsuite::{
     actions::{MakeCanonical, UpdateBlockInfo},
     setup::{NetworkSetup, Setup},
     TestBuilder,
 };
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_node_ethereum::{EthEngineTypes, EthereumNode};
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_rpc_e2e_tests::rpc_compat::{InitializeFromExecutionApis, RunRpcCompatTests};
+#[cfg(not(all(feature = "fuzz", dst)))]
 use std::{env, path::PathBuf, sync::Arc};
+#[cfg(not(all(feature = "fuzz", dst)))]
 use tracing::{debug, info};
 
 /// Test repo-local RPC method compatibility with execution-apis test data
@@ -19,6 +27,7 @@ use tracing::{debug, info};
 /// 1. Initializes a node with chain data from testdata (chain.rlp)
 /// 2. Applies the forkchoice state from headfcu.json
 /// 3. Runs tests cases in the local repository, some of which are execution-api tests
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_local_rpc_tests_compat() -> Result<()> {
     reth_tracing::init_test_tracing();
@@ -92,6 +101,7 @@ async fn test_local_rpc_tests_compat() -> Result<()> {
 /// 3. Initializes a node with chain data from that directory (chain.rlp)
 /// 4. Applies the forkchoice state from headfcu.json
 /// 5. Runs all discovered RPC test cases individually (each test file reported separately)
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_execution_apis_compat() -> Result<()> {
     reth_tracing::init_test_tracing();

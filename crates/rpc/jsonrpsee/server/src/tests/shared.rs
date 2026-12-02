@@ -1,20 +1,27 @@
+#[cfg(not(all(feature = "fuzz", dst)))]
 use crate::{
     tests::helpers::{init_logger, server_with_handles},
     HttpBody, HttpRequest, HttpResponse, ServerConfig,
 };
+#[cfg(not(all(feature = "fuzz", dst)))]
 use hyper::StatusCode;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use jsonrpsee_core::BoxError;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use jsonrpsee_test_utils::{
     helpers::{http_request, ok_response, to_http_uri},
     mocks::{Id, WebSocketTestClient, WebSocketTestError},
     TimeoutFutureExt,
 };
+#[cfg(not(all(feature = "fuzz", dst)))]
 use std::{net::SocketAddr, time::Duration};
+#[cfg(not(all(feature = "fuzz", dst)))]
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn stop_works() {
     init_logger();
@@ -31,6 +38,7 @@ async fn stop_works() {
     assert!(server_handle.stop().is_err());
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn run_forever() {
     const TIMEOUT: Duration = Duration::from_millis(200);
@@ -48,6 +56,7 @@ async fn run_forever() {
     server_handle.stopped().with_timeout(TIMEOUT).await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn http_only_works() {
     use crate::{RpcModule, ServerBuilder};
@@ -80,6 +89,7 @@ async fn http_only_works() {
     assert!(matches!(err, WebSocketTestError::RejectedWithStatusCode(code) if code == 403));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn ws_only_works() {
     use crate::{RpcModule, ServerBuilder};
@@ -112,6 +122,7 @@ async fn ws_only_works() {
     assert_eq!(response, ok_response("hello".to_string().into(), Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 async fn server_with_first_request_timeout(first_request_timeout: Duration) -> SocketAddr {
     use crate::{RpcModule, ServerBuilder};
 
@@ -127,16 +138,17 @@ async fn server_with_first_request_timeout(first_request_timeout: Duration) -> S
     module.register_method("say_hello", |_, _| "hello").unwrap();
     module
         .register_async_method("slow_hello", move |_, _| async move {
-            tokio::time::sleep(first_request_timeout * 3).await;
+            reth_concurrency::_async::time::sleep(first_request_timeout * 3).await;
             "hello"
         })
         .unwrap();
 
     let addr = server.local_addr().unwrap();
-    tokio::spawn(server.start(module).stopped());
+    reth_concurrency::_async::spawn(server.start(module).stopped());
     addr
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn first_request_timeout_closes_connection_that_sends_nothing() {
     let addr = server_with_first_request_timeout(Duration::from_millis(100)).await;
@@ -146,6 +158,7 @@ async fn first_request_timeout_closes_connection_that_sends_nothing() {
     assert!(closed.is_ok(), "connection that never sent a request was kept open");
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn first_request_timeout_closes_connection_with_incomplete_header() {
     let addr = server_with_first_request_timeout(Duration::from_millis(100)).await;
@@ -156,6 +169,7 @@ async fn first_request_timeout_closes_connection_with_incomplete_header() {
     assert!(closed.is_ok(), "connection whose request header never completed was kept open");
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn first_request_timeout_closes_connection_with_incomplete_http2_preface() {
     let addr = server_with_first_request_timeout(Duration::from_millis(100)).await;
@@ -166,6 +180,7 @@ async fn first_request_timeout_closes_connection_with_incomplete_http2_preface()
     assert!(closed.is_ok(), "connection whose HTTP/2 preface never completed was kept open");
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn first_request_timeout_closes_http2_connection_without_request() {
     let addr = server_with_first_request_timeout(Duration::from_millis(100)).await;
@@ -176,6 +191,7 @@ async fn first_request_timeout_closes_http2_connection_without_request() {
     assert!(closed.is_ok(), "HTTP/2 connection without a request was kept open");
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn first_request_timeout_does_not_cut_slow_request() {
     let addr = server_with_first_request_timeout(Duration::from_millis(100)).await;
@@ -187,11 +203,12 @@ async fn first_request_timeout_does_not_cut_slow_request() {
     assert_eq!(response.body, ok_response("hello".to_string().into(), Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn first_request_timeout_counts_request_waiting_for_middleware() {
     use crate::{RpcModule, ServerBuilder};
+    use reth_concurrency::_async::sync::Notify;
     use std::sync::Arc;
-    use tokio::sync::Notify;
 
     // Only one request is processed at a time, a second one waits in `poll_ready` of the
     // middleware.
@@ -212,14 +229,14 @@ async fn first_request_timeout_counts_request_waiting_for_middleware() {
     module
         .register_async_method("slow_hello", |_, slow_started| async move {
             slow_started.notify_one();
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            reth_concurrency::_async::time::sleep(Duration::from_millis(300)).await;
             "hello"
         })
         .unwrap();
     let uri = to_http_uri(server.local_addr().unwrap());
-    tokio::spawn(server.start(module).stopped());
+    reth_concurrency::_async::spawn(server.start(module).stopped());
 
-    let slow = tokio::spawn(http_request(
+    let slow = reth_concurrency::_async::spawn(http_request(
         r#"{"jsonrpc":"2.0","method":"slow_hello","id":1}"#.into(),
         uri.clone(),
     ));
@@ -235,17 +252,19 @@ async fn first_request_timeout_counts_request_waiting_for_middleware() {
     assert!(slow.await.unwrap().is_ok());
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn first_request_timeout_keeps_idle_websocket_open() {
     let addr = server_with_first_request_timeout(Duration::from_millis(100)).await;
     let mut client = WebSocketTestClient::new(addr).with_default_timeout().await.unwrap().unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    reth_concurrency::_async::time::sleep(Duration::from_millis(300)).await;
 
     let req = r#"{"jsonrpc":"2.0","method":"say_hello","id":1}"#;
     let response = client.send_request_text(req).with_default_timeout().await.unwrap().unwrap();
     assert_eq!(response, ok_response("hello".to_string().into(), Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(start_paused = true)]
 async fn serve_closes_connection_that_sends_nothing() {
     let (_client, io) = tokio::io::duplex(1024);
@@ -259,6 +278,7 @@ async fn serve_closes_connection_that_sends_nothing() {
     assert!(served.is_ok(), "connection that never sent a request was kept open");
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(start_paused = true)]
 async fn serve_closes_connection_with_incomplete_header() {
     let (mut client, io) = tokio::io::duplex(1024);

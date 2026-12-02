@@ -569,7 +569,7 @@ mod tests {
         StorageRangeDownloader::new(client, request, &range.batch(), Runtime::test())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn complete_ranges_for_multiple_accounts_are_verified() {
         let first = slots(&[(key(1), 11), (key(2), 12)]);
         let second = slots(&[(key(3), 13)]);
@@ -594,7 +594,7 @@ mod tests {
         assert!(client.reported().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn partial_final_range_reports_its_slot_continuation() {
         let all = slots(&[(key(1), 11), (key(2), 12), (key(3), 13)]);
         let (root, proof) = storage_root(&all, &[B256::ZERO, key(1)]);
@@ -622,7 +622,7 @@ mod tests {
         assert!(client.reported().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn an_omitted_account_resumes_at_the_next_position() {
         let first = slots(&[(key(1), 11)]);
         let (first_root, _) = storage_root(&first, &[]);
@@ -675,7 +675,7 @@ mod tests {
         assert_eq!(*client.priorities(), [Priority::Normal]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_response_without_slots_or_proof_reports_the_state_unavailable() {
         let batches = [
             vec![(key(100), account(B256::repeat_byte(0xbb)))],
@@ -699,7 +699,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_mismatched_request_id_exhausts_the_retry_budget() {
         let all = slots(&[(key(1), 11)]);
         let (root, _) = storage_root(&all, &[]);
@@ -716,7 +716,7 @@ mod tests {
         assert_eq!(client.reported().len(), usize::from(MAX_RETRIES) + 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_range_proved_against_another_root_is_rejected() {
         let all = slots(&[(key(1), 11)]);
         let accounts = vec![(key(100), account(B256::repeat_byte(0xcc)))];
@@ -731,7 +731,7 @@ mod tests {
         assert_eq!(client.reported().len(), usize::from(MAX_RETRIES) + 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn slots_that_are_not_strictly_ordered_penalize_the_peer_before_a_retry_succeeds() {
         let all = slots(&[(key(1), 11), (key(2), 12)]);
         let (root, _) = storage_root(&all, &[]);
@@ -803,7 +803,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_trie_continuing_past_the_limit_needs_no_follow_up() {
         let all = slots(&[(key(1), 11), (key(2), 12), (key(3), 13)]);
         let (root, proof) = storage_root(&all, &[B256::ZERO, key(2)]);
@@ -825,7 +825,7 @@ mod tests {
         assert_eq!(verified.into_ranges()[0].slots, all[..2]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_follow_up_keeps_the_limit_only_at_the_first_account() {
         let all = slots(&[(key(1), 11), (key(2), 12), (key(3), 13)]);
         let (root, proof) = storage_root(&all, &[B256::ZERO, key(1)]);
@@ -855,7 +855,7 @@ mod tests {
 
     // Every account after the first is authenticated as a whole trie, so its follow-up must drop
     // the bounds the first account was requested with.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_follow_up_past_the_first_account_is_unbounded() {
         let first = slots(&[(key(1), 11)]);
         let second = slots(&[(key(1), 21), (key(2), 22)]);
@@ -896,7 +896,7 @@ mod tests {
     }
 
     // A first account cut off part way resumes alone, without the whole accounts after it.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_first_account_resuming_part_way_is_followed_up_alone() {
         let first = slots(&[(key(1), 11), (key(2), 12)]);
         let second = slots(&[(key(1), 21)]);
@@ -924,7 +924,7 @@ mod tests {
     }
 
     // Each follow-up must resume strictly past the last one, so the loop terminates.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn resuming_a_partial_range_advances_until_the_trie_is_exhausted() {
         let all = slots(&[(key(1), 11), (key(2), 12), (key(3), 13)]);
         let (root, _) = storage_root(&all, &[]);
@@ -1014,7 +1014,7 @@ mod tests {
 
     // Consecutive account transitions must chain: each follow-up is driven by the batch the
     // previous one returned, never by accounts the caller re-derived.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn consecutive_account_transitions_carry_their_batch_forward() {
         let served = slots(&[(key(1), 11)]);
         let (root, _) = storage_root(&served, &[]);
@@ -1055,7 +1055,7 @@ mod tests {
         assert_eq!(request.account_hashes, vec![key(300)]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_follow_up_refuses_a_batch_from_another_request() {
         let served = slots(&[(key(1), 11)]);
         let (root, _) = storage_root(&served, &[]);

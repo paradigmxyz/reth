@@ -1,6 +1,6 @@
 use crate::subprotocol::connection::CustomCommand;
+use reth_concurrency::_async::sync::mpsc;
 use reth_ethereum::network::{api::PeerId, Direction};
-use tokio::sync::mpsc;
 
 /// The events that can be emitted by our custom protocol.
 #[derive(Debug)]

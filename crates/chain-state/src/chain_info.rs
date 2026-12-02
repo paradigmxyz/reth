@@ -2,7 +2,7 @@ use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::BlockNumber;
 use reth_chainspec::ChainInfo;
-use reth_concurrency::sync::parking_lot::RwLock;
+use reth_concurrency::{_async::sync::watch, sync::parking_lot::RwLock};
 use reth_primitives_traits::{NodePrimitives, SealedHeader};
 use std::{
     sync::{
@@ -11,7 +11,6 @@ use std::{
     },
     time::Instant,
 };
-use tokio::sync::watch;
 
 /// Tracks the chain info: canonical head, safe block, finalized block.
 #[derive(Debug, Clone)]

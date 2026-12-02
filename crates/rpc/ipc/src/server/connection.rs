@@ -3,6 +3,7 @@
 use super::MESSAGE_BUFFER_CAPACITY;
 use crate::stream_codec::StreamCodec;
 use futures::{stream::FuturesUnordered, FutureExt, Sink, Stream};
+use reth_concurrency::_async::sync::mpsc;
 use std::{
     collections::VecDeque,
     future::Future,
@@ -10,10 +11,7 @@ use std::{
     pin::Pin,
     task::{Context, Poll},
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    sync::mpsc,
-};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::Framed;
 use tower::Service;
 

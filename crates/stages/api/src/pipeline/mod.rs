@@ -5,6 +5,7 @@ use crate::{PipelineTarget, StageCheckpoint, StageId};
 use alloy_primitives::{BlockNumber, B256};
 pub use event::*;
 use futures_util::Future;
+use reth_concurrency::_async::sync::watch;
 use reth_primitives_traits::constants::BEACON_CONSENSUS_REORG_UNWIND_DEPTH;
 use reth_provider::{
     providers::ProviderNodeTypes, BlockHashReader, BlockNumReader, ChainStateBlockReader,
@@ -19,7 +20,6 @@ use std::{
     pin::Pin,
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
 use tracing::*;
 
 mod builder;
@@ -814,7 +814,7 @@ mod tests {
     }
 
     /// Runs only the requested prefix of the pipeline.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn run_until_stops_after_the_named_stage() {
         let provider_factory = create_test_provider_factory();
 
@@ -842,7 +842,7 @@ mod tests {
     }
 
     /// A prefix run naming a stage the pipeline does not have is an error, not a full run.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn run_until_rejects_an_unknown_stage() {
         let provider_factory = create_test_provider_factory();
 
@@ -859,7 +859,7 @@ mod tests {
     }
 
     /// Runs a simple pipeline.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn run_pipeline() {
         let provider_factory = create_test_provider_factory();
 
@@ -884,7 +884,7 @@ mod tests {
         let events = pipeline.events();
 
         // Run pipeline
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             pipeline.run().await.unwrap();
         });
 
@@ -937,7 +937,7 @@ mod tests {
     }
 
     /// Unwinds a simple pipeline.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unwind_pipeline() {
         let provider_factory = create_test_provider_factory();
 
@@ -971,7 +971,7 @@ mod tests {
         let events = pipeline.events();
 
         // Run pipeline
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             // Sync first
             pipeline.run().await.expect("Could not run pipeline");
 
@@ -1086,7 +1086,7 @@ mod tests {
     }
 
     /// Unwinds a pipeline with intermediate progress.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unwind_pipeline_with_intermediate_progress() {
         let provider_factory = create_test_provider_factory();
 
@@ -1108,7 +1108,7 @@ mod tests {
         let events = pipeline.events();
 
         // Run pipeline
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             // Sync first
             pipeline.run().await.expect("Could not run pipeline");
 
@@ -1186,7 +1186,7 @@ mod tests {
     /// - Stage A syncs back up to block 10
     /// - Stage B syncs to block 10
     /// - The pipeline finishes
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn run_pipeline_with_unwind() {
         let provider_factory = create_test_provider_factory();
 
@@ -1218,7 +1218,7 @@ mod tests {
         let events = pipeline.events();
 
         // Run pipeline
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             pipeline.run().await.expect("Could not run pipeline");
         });
 
@@ -1307,7 +1307,7 @@ mod tests {
     }
 
     /// Checks that the pipeline re-runs stages on non-fatal errors and stops on fatal ones.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pipeline_error_handling() {
         // Non-fatal
         let provider_factory = create_test_provider_factory();
@@ -1452,7 +1452,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn forward_sync_resumes_unwind_first() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(reth_provider::StorageSettings::v2());

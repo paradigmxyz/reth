@@ -21,10 +21,12 @@ use enr::{discv4_id_to_discv5_id, EnrCombinedKeyWrapper};
 use futures::future::join_all;
 use itertools::Itertools;
 use rand::{Rng, RngCore};
+use reth_concurrency::_async::task;
 use reth_ethereum_forks::{EnrForkIdEntry, ForkId};
 use reth_network_peers::{NodeRecord, PeerId};
 use secp256k1::SecretKey;
-use tokio::{sync::mpsc, task};
+// The external discv5 service owns this native channel.
+use tokio::sync::mpsc;
 use tracing::{debug, error, trace};
 
 pub mod config;
@@ -187,6 +189,16 @@ impl Discv5 {
     /// Spawns [`discv5::Discv5`]. Returns [`discv5::Discv5`] handle in reth compatible wrapper type
     /// [`Discv5`], a receiver of [`discv5::Event`]s from the underlying node, and the local
     /// [`Enr`](discv5::Enr) converted into the reth compatible [`NodeRecord`] type.
+    ///
+    /// The external service and its returned receiver require native Tokio I/O; they are not
+    /// deterministic resources supplied by the selected concurrency backend.
+    #[cfg_attr(
+        all(feature = "fuzz", dst),
+        expect(
+            clippy::disallowed_types,
+            reason = "The external discv5 service supplies a native Tokio receiver, not a deterministic workload."
+        )
+    )]
     pub async fn start(
         sk: &SecretKey,
         discv5_config: Config,
@@ -641,7 +653,7 @@ pub fn spawn_populate_kbuckets_bg(
                 lookup(target, &discv5_handle, &metrics).await;
             }
 
-            tokio::time::sleep(pulse_lookup_interval).await;
+            reth_concurrency::_async::time::sleep(pulse_lookup_interval).await;
         }
 
         // initiate regular lookups to populate kbuckets
@@ -671,7 +683,7 @@ pub fn spawn_populate_kbuckets_bg(
                 kbucket_index = MAX_KBUCKET_INDEX
             }
 
-            tokio::time::sleep(lookup_interval).await;
+            reth_concurrency::_async::time::sleep(lookup_interval).await;
         }
     });
 }
@@ -771,6 +783,13 @@ mod test {
         }
     }
 
+    #[cfg_attr(
+        all(feature = "fuzz", dst),
+        expect(
+            clippy::disallowed_types,
+            reason = "The external discv5 service supplies a native Tokio receiver, not a deterministic workload."
+        )
+    )]
     async fn start_discovery_node(udp_port_discv5: u16) -> (Discv5, mpsc::Receiver<discv5::Event>) {
         let secret_key = SecretKey::new(&mut rng());
 
@@ -785,6 +804,13 @@ mod test {
         Discv5::start(&secret_key, discv5_config).await.expect("should build discv5")
     }
 
+    #[cfg_attr(
+        all(feature = "fuzz", dst),
+        expect(
+            clippy::disallowed_types,
+            reason = "The external discv5 service supplies a native Tokio receiver, not a deterministic workload."
+        )
+    )]
     async fn start_discovery_node_with_key(
         secret_key: &SecretKey,
         udp_port_discv5: u16,
@@ -815,14 +841,14 @@ mod test {
                 }
                 Err(err) if Instant::now() < deadline => {
                     trace!(target: "net::discv5::test", %port, %err, "waiting for discv5 port release");
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    reth_concurrency::_async::time::sleep(Duration::from_millis(10)).await;
                 }
                 Err(err) => panic!("discv5 did not release port {port} before timeout: {err}"),
             }
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn discv5_releases_port_on_drop() {
         reth_tracing::init_test_tracing();
 
@@ -840,7 +866,7 @@ mod test {
         assert!(restarted.is_ok(), "discv5 failed to rebind dropped port: {restarted:?}");
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn discv5() {
         reth_tracing::init_test_tracing();
 

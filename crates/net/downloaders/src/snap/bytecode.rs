@@ -225,7 +225,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn every_requested_code_is_authenticated_by_its_hash() {
         let codes = vec![code(1), code(2), code(3)];
         let client = Arc::new(TestSnapClient::new([response(PeerId::random(), 1, codes.clone())]));
@@ -241,7 +241,7 @@ mod tests {
         assert!(client.reported().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn an_ordered_subsequence_reports_the_omitted_hashes() {
         let codes = vec![code(1), code(2), code(3)];
         let request = request(&codes);
@@ -262,7 +262,7 @@ mod tests {
         assert!(client.reported().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn an_empty_response_is_unavailable_and_not_a_peer_fault() {
         let codes = vec![code(1)];
         let peer = PeerId::random();
@@ -274,7 +274,7 @@ mod tests {
         assert!(client.reported().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unrequested_code_is_reported_and_retried_against_another_peer() {
         let codes = vec![code(1)];
         let bad_peer = PeerId::random();
@@ -290,7 +290,7 @@ mod tests {
         assert_eq!(*client.priorities(), [Priority::Normal, Priority::High]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn out_of_order_repeated_and_oversized_responses_are_rejected() {
         let codes = vec![code(1), code(2)];
         let peer = PeerId::random();
@@ -312,7 +312,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_response_for_another_request_id_is_rejected() {
         let codes = vec![code(1)];
         let peer = PeerId::random();
@@ -324,7 +324,7 @@ mod tests {
         assert_eq!(client.reported().len(), usize::from(MAX_RETRIES) + 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_wrong_response_type_exhausts_the_retry_budget() {
         let codes = vec![code(1)];
         let peers = [PeerId::random(), PeerId::random(), PeerId::random()];

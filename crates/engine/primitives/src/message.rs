@@ -14,11 +14,11 @@ use core::{
     task::{ready, Context, Poll},
 };
 use futures::{future::Either, FutureExt, TryFutureExt};
+use reth_concurrency::_async::sync::{mpsc::UnboundedSender, oneshot};
 use reth_errors::RethResult;
 use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_payload_primitives::PayloadTypes;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc::UnboundedSender, oneshot};
 use tracing::Span;
 
 /// Type alias for backwards compat

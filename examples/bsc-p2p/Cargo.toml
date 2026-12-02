@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-chainspec.workspace = true
 reth-discv4 = { workspace = true, features = ["test-utils"] }
@@ -34,15 +35,24 @@ secp256k1 = { workspace = true, features = ["global-context", "std", "recovery"]
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
 tokio-stream.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-ethereum-primitives.workspace = true
 reth-node-ethereum.workspace = true
 
 [features]
+fuzz = [
+    "reth-engine-primitives/fuzz",
+    "reth-network/fuzz",
+    "reth-payload-primitives/fuzz",
+    "reth-provider/fuzz",
+    "reth-tasks/fuzz",
+    "reth-concurrency/fuzz",
+    "reth-node-ethereum/fuzz",
+]
 serde = [
     "dep:serde",
     "alloy-primitives/serde",

@@ -13,6 +13,7 @@ use crate::{
     NetworkManager,
 };
 use alloy_primitives::TxHash;
+use reth_concurrency::_async::sync::{mpsc, oneshot};
 use reth_eth_wire::{
     EthNetworkPrimitives, EthVersion, GetPooledTransactions, NewPooledTransactionHashes,
     PooledTransactions,
@@ -34,7 +35,6 @@ use std::{
     },
     task::{Context, Wake, Waker},
 };
-use tokio::sync::{mpsc, oneshot};
 
 /// Number of requests a mock session buffers before the manager fails to send to it.
 const SESSION_CHANNEL_CAPACITY: usize = 16;
@@ -115,8 +115,9 @@ impl TxFetchHarness {
         // stop making progress after a number of polls and defer a wake that this loop would
         // never see, leaving responses unprocessed.
         let manager = &mut self.manager;
-        let mut manager =
-            tokio::task::unconstrained(poll_fn(|cx| Pin::new(&mut *manager).poll(cx)));
+        let mut manager = reth_concurrency::_async::task::unconstrained(poll_fn(|cx| {
+            Pin::new(&mut *manager).poll(cx)
+        }));
         let mut polls = 0;
         loop {
             self.wake_flag.0.store(false, Ordering::Relaxed);
@@ -235,7 +236,7 @@ mod tests {
         })
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn failed_request_is_retried_from_alternate_peer() {
         let txs = pooled_txs(3);
         let hashes = txs.iter().map(|tx| *tx.tx_hash()).collect::<Vec<_>>();
@@ -269,7 +270,7 @@ mod tests {
         assert_eq!(harness.pool().get_all(hashes).len(), 3, "delivered transactions are imported");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn responses_are_processed_across_polls() {
         // one request per peer, more than the manager processes per poll iteration
         let peers = (1..=64).map(peer).collect::<Vec<_>>();
@@ -302,7 +303,7 @@ mod tests {
         assert!(harness.take_requests().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn concurrent_responses_wait_for_pool_import_capacity() {
         let txs = pooled_txs(2);
         let hashes = txs.iter().map(|tx| *tx.tx_hash()).collect::<Vec<_>>();
@@ -330,7 +331,7 @@ mod tests {
         assert_eq!(harness.pool().get_all(hashes).len(), 2);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fetched_response_can_overshoot_soft_import_limit() {
         let txs = pooled_txs(257);
         let hashes = txs.iter().map(|tx| *tx.tx_hash()).collect::<Vec<_>>();
@@ -382,7 +383,7 @@ mod tests {
         assert_eq!(harness.manager.remaining_pool_import_capacity(), 256);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn stalled_fetches_cannot_starve_broadcasts() {
         let txs = pooled_txs(1);
         let tx_hash = *txs[0].tx_hash();
@@ -407,7 +408,7 @@ mod tests {
         drop(requests);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn broadcasts_cannot_starve_announced_transactions() {
         let txs = pooled_txs(3);
         let hashes = txs.iter().map(|tx| *tx.tx_hash()).collect::<Vec<_>>();
@@ -434,7 +435,7 @@ mod tests {
         assert_eq!(harness.pool().get_all(vec![hashes[0]]).len(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pending_import_bytes_pause_imports_until_released() {
         let txs = pooled_txs(3);
         let hashes = txs.iter().map(|tx| *tx.tx_hash()).collect::<Vec<_>>();
@@ -483,7 +484,7 @@ mod tests {
         assert_eq!(harness.take_requests().pop().unwrap().request.0, hashes[2..]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn broadcasts_leave_import_bytes_for_fetched_transactions() {
         let txs = pooled_txs(3);
         let hashes = txs.iter().map(|tx| *tx.tx_hash()).collect::<Vec<_>>();

@@ -2,6 +2,7 @@
 
 use alloy_primitives::B256;
 use futures::{FutureExt, StreamExt};
+use reth_concurrency::_async::sync::watch;
 use reth_config::Config;
 use reth_consensus::FullConsensus;
 use reth_db_api::{tables, transaction::DbTx};
@@ -26,7 +27,6 @@ use reth_stages::{prelude::*, ControlFlow, Pipeline, StageId, StageSet};
 use reth_static_file::StaticFileProducer;
 use reth_storage_api::StorageSettingsCache;
 use std::{path::Path, sync::Arc};
-use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
 /// Configuration for importing blocks from RLP files.
@@ -173,7 +173,7 @@ where
 
         let latest_block_number =
             provider_factory.get_stage_checkpoint(StageId::Finish)?.map(|ch| ch.block_number);
-        tokio::spawn(
+        reth_concurrency::_async::spawn(
             reth_node_events::node::handle_events(None, latest_block_number, events).boxed(),
         );
 
@@ -181,7 +181,7 @@ where
         info!(target: "reth::import", "Starting sync pipeline");
         if import_config.fail_on_invalid_block {
             // Original behavior: fail on unwind
-            tokio::select! {
+            reth_concurrency::_async::select! {
                 res = pipeline.run() => res?,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");
@@ -190,7 +190,7 @@ where
             }
         } else {
             // Default behavior: Use run_loop() to handle unwinds gracefully
-            let result = tokio::select! {
+            let result = reth_concurrency::_async::select! {
                 res = pipeline.run_loop() => res,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");

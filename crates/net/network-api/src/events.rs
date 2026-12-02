@@ -1,5 +1,10 @@
 //! API related to listening for network events.
 
+use futures::{Stream, StreamExt};
+use reth_concurrency::_async::{
+    stream::wrappers::UnboundedReceiverStream,
+    sync::{mpsc, oneshot},
+};
 use reth_eth_wire_types::{
     message::RequestPair, snap::SnapProtocolMessage, BlockAccessLists, BlockBodies, BlockHeaders,
     Capabilities, Cells, DisconnectReason, EthMessage, EthNetworkPrimitives, EthVersion,
@@ -22,8 +27,6 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use tokio::sync::{mpsc, oneshot};
-use tokio_stream::{wrappers::UnboundedReceiverStream, Stream, StreamExt};
 
 /// A boxed stream of network peer events that provides a type-erased interface.
 pub struct PeerEventStream(Pin<Box<dyn Stream<Item = PeerEvent> + Send + Sync>>);
@@ -459,7 +462,7 @@ mod tests {
     use super::*;
     use alloy_primitives::{B128, B256};
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_get_block_access_lists_version_support() {
         let (tx, _rx) = oneshot::channel();
         let req: PeerRequest<EthNetworkPrimitives> =
@@ -469,7 +472,7 @@ mod tests {
         assert!(req.is_supported_by_eth_version(EthVersion::Eth71));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_get_cells_version_support() {
         let (tx, _rx) = oneshot::channel();
         let req: PeerRequest<EthNetworkPrimitives> =
@@ -491,7 +494,7 @@ mod tests {
         assert!(req.is_supported_by_eth_version(EthVersion::Eth73));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_get_receipts_version_support() {
         let (tx, _rx) = oneshot::channel();
         let req = PeerRequest::<EthNetworkPrimitives>::GetReceipts {

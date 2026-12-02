@@ -268,7 +268,7 @@ where
     let (tx, rx) = mpsc::channel();
 
     // Handle IO-bound async download in a background tokio task
-    tokio::spawn(
+    reth_concurrency::_async::spawn(
         async move {
             while let Some(file) = downloader.next().await {
                 if tx.send(Some(file)).is_err() {
@@ -1049,7 +1049,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn import_stops_at_to_block() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1076,7 +1076,7 @@ mod tests {
         assert_eq!(height, 1);
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn backfill_does_not_move_header_checkpoints_backwards() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1129,7 +1129,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_requires_an_executed_range() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1150,7 +1150,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_rejects_a_to_block_off_the_execution_checkpoint() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1175,7 +1175,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_backfills_a_completely_absent_segment() {
         // No genesis, so the Receipts segment does not exist at all.
         let pf = create_test_provider_factory();
@@ -1238,7 +1238,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_backfills_an_absent_segment_after_non_zero_genesis() {
         const GENESIS: u64 = 100;
 
@@ -1304,7 +1304,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_rejects_a_prune_config_that_bypasses_static_files() {
         let prune_modes = PruneModes {
             receipts_log_filter: ReceiptsLogPruneConfig(
@@ -1334,7 +1334,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_rejects_a_repair_starting_before_byzantium() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();
@@ -1359,7 +1359,7 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[reth_concurrency::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_errors_when_the_source_stops_short() {
         let pf = create_test_provider_factory();
         init_genesis(&pf).unwrap();

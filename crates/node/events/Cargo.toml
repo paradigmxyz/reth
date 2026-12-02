@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-storage-api = { workspace = true, features = ["std"] }
 reth-network-api.workspace = true
@@ -28,9 +29,6 @@ alloy-consensus.workspace = true
 alloy-eips.workspace = true
 
 # async
-tokio.workspace = true
-
-# async
 futures.workspace = true
 
 tracing.workspace = true
@@ -38,3 +36,11 @@ tracing.workspace = true
 # misc
 pin-project.workspace = true
 derive_more.workspace = true
+
+[features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-engine-primitives/fuzz",
+    "reth-stages/fuzz",
+    "reth-storage-api/fuzz",
+]

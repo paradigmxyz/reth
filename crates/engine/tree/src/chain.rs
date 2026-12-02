@@ -232,6 +232,6 @@ pub enum FromOrchestrator {
     /// a signal is sent through the oneshot channel to notify the caller.
     Terminate {
         /// Channel to signal termination completion.
-        tx: tokio::sync::oneshot::Sender<()>,
+        tx: reth_concurrency::_async::sync::oneshot::Sender<()>,
     },
 }

@@ -1,16 +1,18 @@
 //! BAL read-set prewarming pool.
 
 use alloy_primitives::{Address, StorageKey};
-use reth_concurrency::sync::{
-    atomic::{AtomicUsize, Ordering},
-    channel,
-    channel::{Receiver, Sender},
-    thread::{self, Builder, JoinHandle},
+use reth_concurrency::{
+    _async::sync::oneshot,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        channel,
+        channel::{Receiver, Sender},
+        thread::{self, Builder, JoinHandle},
+    },
 };
 use reth_execution_cache::{CachedStateProvider, ExecutionCache, TxPoolPrewarmCacheSnapshot};
 use reth_provider::{EvmStateProvider, EvmStateProviderBox, ProviderResult};
 use std::sync::Arc;
-use tokio::sync::oneshot;
 use tracing::{error, trace};
 
 /// Builds a fresh EVM provider over the block's parent state. Type-erased so the pool is not

@@ -9,11 +9,11 @@
 
 use alloy_primitives::B256;
 use futures::FutureExt;
+use reth_concurrency::_async::sync::oneshot;
 use reth_provider::providers::ProviderNodeTypes;
 use reth_stages_api::{ControlFlow, Pipeline, PipelineError, PipelineTarget, PipelineWithResult};
 use reth_tasks::Runtime;
 use std::task::{ready, Context, Poll};
-use tokio::sync::oneshot;
 use tracing::trace;
 
 /// Represents the state of the backfill synchronization process.
@@ -341,7 +341,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pipeline_started_and_finished() {
         const TOTAL_BLOCKS: usize = 10;
         const PIPELINE_DONE_AFTER: u64 = 5;
@@ -372,7 +372,7 @@ mod tests {
         });
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn target_updates_do_not_start_the_pipeline() {
         let TestHarness { mut pipeline_sync, tip } = TestHarness::new(10, 5);
 

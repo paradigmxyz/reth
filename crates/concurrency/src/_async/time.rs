@@ -9,6 +9,9 @@ use std::{
     task::{ready, Context, Poll, Waker},
 };
 
+#[cfg(all(feature = "async-test", feature = "fuzz", dst))]
+use crate::sync::deterministic;
+
 pub use tokio::time::MissedTickBehavior;
 
 #[cfg(not(all(feature = "fuzz", dst)))]
@@ -17,13 +20,50 @@ pub use tokio::time::{
     Interval, Sleep, Timeout,
 };
 
+#[cfg(all(feature = "async-test", not(all(feature = "fuzz", dst))))]
+pub use tokio::time::{advance, pause, resume};
+
 #[cfg(all(feature = "fuzz", dst))]
 pub use crate::sync::time::{Duration, Instant};
 
+/// Enables explicit paused-clock controls for the current simulation.
+///
+/// DST time is always virtual and automatically advances only when all workload tasks are
+/// blocked, before and after this call. Unlike native Tokio, no wall clock is frozen here.
+/// Panics outside the runtime or when paused controls are already enabled (including by
+/// `start_paused = true`).
+#[cfg(all(feature = "async-test", feature = "fuzz", dst))]
+pub fn pause() {
+    deterministic::pause_time();
+}
+
+/// Disables explicit paused-clock controls for the current simulation.
+///
+/// This does not switch DST to host time: it retains idle-only virtual auto-advancement.
+/// Panics outside the runtime or when paused controls are not enabled. After this call,
+/// [`advance`] panics until [`pause`] enables the controls again.
+#[cfg(all(feature = "async-test", feature = "fuzz", dst))]
+pub fn resume() {
+    deterministic::resume_time();
+}
+
+/// Jumps the virtual clock forward, notifies all due timers, then yields once.
+///
+/// The jump is immediate rather than a sleep: intermediate deadlines all observe the final
+/// clock value. Awakened tasks need not finish before this returns. Panics outside the runtime,
+/// if paused controls are not enabled, or on clock overflow. Idle-only automatic advancement
+/// remains enabled, just as it does for Tokio's paused clock.
+#[cfg(all(feature = "async-test", feature = "fuzz", dst))]
+pub async fn advance(duration: Duration) {
+    deterministic::advance_time(duration);
+    crate::_async::task::yield_now().await;
+}
+
 /// A cancellable timer owned by the current runtime execution.
 ///
-/// Dropping the future removes its timer. Virtual time advances only when all workload tasks
-/// are blocked, using the same clock as [`crate::sync::time`].
+/// Dropping the future removes its timer. Virtual time automatically advances only when all
+/// workload tasks are blocked; paused-clock controls can also advance it explicitly. Timers
+/// share the same clock as [`crate::sync::time`].
 #[cfg(all(feature = "fuzz", dst))]
 #[derive(Debug)]
 #[must_use = "timers do nothing unless polled"]

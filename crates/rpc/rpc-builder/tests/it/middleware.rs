@@ -1,14 +1,21 @@
+#[cfg(not(all(feature = "fuzz", dst)))]
 use crate::utils::{test_address, test_rpc_builder};
+#[cfg(not(all(feature = "fuzz", dst)))]
 use alloy_primitives::U64;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use jsonrpsee::{
     core::middleware::{Batch, Notification},
     server::middleware::rpc::RpcServiceT,
     types::Request,
     MethodResponse,
 };
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_rpc_builder::{RpcServerConfig, TransportRpcModuleConfig};
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_rpc_server_types::RpcModuleSelection;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_tokio_util::EventSender;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use std::{
     future::Future,
     sync::{
@@ -16,13 +23,16 @@ use std::{
         Arc,
     },
 };
+#[cfg(not(all(feature = "fuzz", dst)))]
 use tower::Layer;
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[derive(Clone, Default)]
 struct MyMiddlewareLayer {
     count: Arc<AtomicUsize>,
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 impl<S> Layer<S> for MyMiddlewareLayer {
     type Service = MyMiddlewareService<S>;
 
@@ -31,12 +41,14 @@ impl<S> Layer<S> for MyMiddlewareLayer {
     }
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[derive(Clone)]
 struct MyMiddlewareService<S> {
     service: S,
     count: Arc<AtomicUsize>,
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 impl<S> RpcServiceT for MyMiddlewareService<S>
 where
     S: RpcServiceT + Send + Sync + Clone + 'static,
@@ -65,6 +77,7 @@ where
     }
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_rpc_middleware() {
     let builder = test_rpc_builder();

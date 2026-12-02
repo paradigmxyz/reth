@@ -363,7 +363,7 @@ mod tests {
         (factory, write)
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn an_interrupted_chunk_commit_keeps_the_last_committed_progress() {
         let (factory, write) = started();
         let provider = factory.database_provider_rw().unwrap();
@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(stored_slots(&provider, CONTRACT), slots()[..1]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_chunk_must_continue_its_contract_before_another_starts() {
         let (factory, write) = started();
         let provider = factory.database_provider_rw().unwrap();
@@ -425,7 +425,7 @@ mod tests {
         assert_eq!(stored_slots(&provider, CONTRACT), slots()[..1]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn starting_a_contract_replaces_what_an_earlier_attempt_left() {
         let (factory, write) = started();
         let provider = factory.database_provider_rw().unwrap();
@@ -456,7 +456,7 @@ mod tests {
         StorageChunk::new(account, root(), B256::ZERO, slots(), None)
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn progress_survives_the_pivot_moving_with_its_root_unproved() {
         let (factory, write, advanced) = carried();
         let provider = factory.database_provider_rw().unwrap();
@@ -482,7 +482,7 @@ mod tests {
         assert_eq!(stored_slots(&provider, CONTRACT), slots());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_carried_contract_does_not_block_the_contracts_the_new_root_holds() {
         let (factory, _, advanced) = carried();
         let provider = factory.database_provider_rw().unwrap();
@@ -500,7 +500,7 @@ mod tests {
         assert!(progress.partial.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_new_contract_part_way_keeps_the_carried_one_resumable() {
         let (factory, _, advanced) = carried();
         let provider = factory.database_provider_rw().unwrap();
@@ -522,7 +522,7 @@ mod tests {
         assert_eq!(progress.resume_at(CONTRACT), Some(slot(2)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_contract_resuming_part_way_leads_its_request() {
         let progress = StorageProgress {
             complete: None,
@@ -537,7 +537,7 @@ mod tests {
         assert_eq!(StorageProgress::START.request_end(&contracts, 0, B256::ZERO, 10), 3);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn storage_outside_the_range_being_downloaded_is_refused() {
         let (factory, write) = started();
         let provider = factory.database_provider_rw().unwrap();
@@ -551,7 +551,7 @@ mod tests {
         assert!(stored_slots(&provider, CONTRACT).is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_record_this_build_cannot_read_is_reported() {
         let (factory, write) = started();
 

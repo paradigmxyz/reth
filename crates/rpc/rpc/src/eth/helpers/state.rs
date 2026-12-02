@@ -52,17 +52,16 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::eth::helpers::types::EthRpcConverter;
-
     use super::*;
+    use crate::eth::helpers::types::EthRpcConverter;
     use alloy_eips::BlockId;
     use alloy_primitives::{
         map::{AddressMap, B256Map},
         Address, StorageKey, StorageValue, B256, U256,
     };
-    use alloy_rpc_types_eth::TransactionRequest;
     use alloy_serde::JsonStorageKey;
     use reth_chainspec::ChainSpec;
+    use reth_concurrency::_async::sync::{Mutex, Semaphore};
     use reth_ethereum_primitives::Block;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
@@ -71,7 +70,7 @@ mod tests {
         ChainSpecProvider,
     };
     use reth_rpc_eth_api::{
-        helpers::{pending_block::PendingEnvBuilder, EthCall, EthState, SpawnBlocking},
+        helpers::{pending_block::PendingEnvBuilder, EthState, SpawnBlocking},
         node::{RpcNodeCoreAdapter, RpcNodeCoreExt},
         EthApiTypes,
     };
@@ -86,8 +85,14 @@ mod tests {
         test_utils::{testing_pool, MockTransaction, TestPool},
         TransactionOrigin, TransactionPool,
     };
-    use std::{future::Future, sync::Arc, time::Duration};
-    use tokio::sync::{Mutex, Semaphore};
+    use std::{future::Future, sync::Arc};
+
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    use alloy_rpc_types_eth::TransactionRequest;
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    use reth_rpc_eth_api::helpers::EthCall;
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    use std::time::Duration;
 
     fn noop_eth_api() -> EthApi<
         RpcNodeCoreAdapter<NoopProvider, TestPool, NoopNetwork, EthEvmConfig>,
@@ -198,7 +203,7 @@ mod tests {
     }
 
     #[cfg(feature = "account-ext")]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_get_account_extension() {
         let address = Address::random();
         let extension = reth_primitives_traits::AccountExtension::copy_from_slice(&[0x01]);
@@ -225,6 +230,7 @@ mod tests {
         assert!(serde_json::to_value(missing).unwrap().get("extension").is_none());
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn pending_state_and_access_list_do_not_deadlock() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -246,7 +252,7 @@ mod tests {
             block.header.gas_limit = 30_000_000;
             block.header.base_fee_per_gas = Some(1_000_000_000);
             eth_api.provider().add_block(B256::ZERO, block);
-            tokio::time::timeout(Duration::from_secs(10), async {
+            reth_concurrency::_async::time::timeout(Duration::from_secs(10), async {
                 let balance = eth_api.balance(address, Some(BlockId::pending())).await?;
                 eth_api
                     .create_access_list_at(
@@ -361,7 +367,7 @@ mod tests {
 
     impl EthState for CustomPendingState {}
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pending_state_reads_use_existing_override() {
         let address = Address::random();
         let chain = AddressMap::from_iter([(address, ExtendedAccount::new(0, U256::from(1337)))]);

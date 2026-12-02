@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::BlockTy;
 use alloy_primitives::{BlockNumber, B256};
+use reth_concurrency::_async::sync::watch;
 use reth_config::{config::StageConfig, PruneConfig};
 use reth_consensus::FullConsensus;
 use reth_downloaders::{
@@ -25,7 +26,6 @@ use reth_stages::{
 use reth_static_file::StaticFileProducer;
 use reth_tasks::TaskExecutor;
 use reth_tracing::tracing::debug;
-use tokio::sync::watch;
 
 /// Constructs a [Pipeline] that's wired to the network
 #[expect(clippy::too_many_arguments)]

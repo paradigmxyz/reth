@@ -27,8 +27,8 @@
 use std::time::Duration;
 
 use jsonrpsee_types::{ErrorCode, ErrorObject, Id, InvalidRequest, Response, ResponsePayload};
+use reth_concurrency::_async::sync::mpsc;
 use serde_json::value::RawValue;
-use tokio::sync::mpsc;
 
 use super::{DisconnectError, SendTimeoutError, TrySendError};
 
@@ -57,7 +57,7 @@ impl MethodSink {
         self.tx.is_closed()
     }
 
-    /// Same as [`tokio::sync::mpsc::Sender::closed`].
+    /// Same as [`reth_concurrency::_async::sync::mpsc::Sender::closed`].
     ///
     /// # Cancel safety
     /// This method is cancel safe. Once the channel is closed,
@@ -103,7 +103,18 @@ impl MethodSink {
         msg: String,
         timeout: Duration,
     ) -> Result<(), SendTimeoutError> {
-        self.tx.send_timeout(msg, timeout).await.map_err(Into::into)
+        match reth_concurrency::_async::time::timeout(timeout, self.tx.reserve()).await {
+            Ok(Ok(permit)) => {
+                permit.send(msg);
+                Ok(())
+            }
+            Ok(Err(_)) => Err(SendTimeoutError::Closed(
+                super::SubscriptionMessage::from_complete_message(msg),
+            )),
+            Err(_) => Err(SendTimeoutError::Timeout(
+                super::SubscriptionMessage::from_complete_message(msg),
+            )),
+        }
     }
 
     /// Get the capacity of the channel.

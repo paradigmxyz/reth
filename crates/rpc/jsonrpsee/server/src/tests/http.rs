@@ -24,6 +24,30 @@
 // IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 
+use crate::{RegisterMethodError, RpcModule};
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use super::helpers::{MyAppError, TestContext};
+#[cfg(not(all(feature = "fuzz", dst)))]
+use crate::{
+    middleware::rpc::RpcServiceBuilder, BatchRequestConfig, ServerBuilder, ServerConfig,
+    ServerHandle,
+};
+#[cfg(not(all(feature = "fuzz", dst)))]
+use jsonrpsee_core::RpcResult;
+#[cfg(not(all(feature = "fuzz", dst)))]
+use jsonrpsee_test_utils::{
+    helpers::*,
+    mocks::{Id, StatusCode},
+    TimeoutFutureExt,
+};
+#[cfg(not(all(feature = "fuzz", dst)))]
+use jsonrpsee_types::ErrorObjectOwned;
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_concurrency::_async::sync::Notify;
+#[cfg(not(all(feature = "fuzz", dst)))]
+use serde_json::Value as JsonValue;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use std::{
     net::SocketAddr,
     sync::{
@@ -32,33 +56,20 @@ use std::{
     },
     time::Duration,
 };
-
-use crate::{
-    middleware::rpc::RpcServiceBuilder, BatchRequestConfig, RegisterMethodError, RpcModule,
-    ServerBuilder, ServerConfig, ServerHandle,
-};
-use jsonrpsee_core::RpcResult;
-use jsonrpsee_test_utils::{
-    helpers::*,
-    mocks::{Id, StatusCode},
-    TimeoutFutureExt,
-};
-use jsonrpsee_types::ErrorObjectOwned;
-use serde_json::Value as JsonValue;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::Notify,
 };
 
-use super::helpers::{MyAppError, TestContext};
-
+#[cfg(not(all(feature = "fuzz", dst)))]
 fn init_logger() {
     let _ = tracing_subscriber::FmtSubscriber::builder()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .try_init();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 async fn server() -> (SocketAddr, ServerHandle) {
     let server = ServerBuilder::default().build("127.0.0.1:0").await.unwrap();
     let ctx = TestContext;
@@ -112,6 +123,7 @@ async fn server() -> (SocketAddr, ServerHandle) {
     (addr, server_handle)
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn single_method_call_works() {
     init_logger();
@@ -127,6 +139,7 @@ async fn single_method_call_works() {
     }
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn async_method_call_works() {
     init_logger();
@@ -141,6 +154,7 @@ async fn async_method_call_works() {
     }
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn invalid_single_method_call() {
     init_logger();
@@ -154,6 +168,7 @@ async fn invalid_single_method_call() {
     assert_eq!(response.body, invalid_request(Id::Null));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn single_method_call_with_params() {
     let (addr, _handle) = server().with_default_timeout().await.unwrap();
@@ -165,6 +180,7 @@ async fn single_method_call_with_params() {
     assert_eq!(response.body, ok_response(JsonValue::Number(3.into()), Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn single_method_call_with_multiple_params_of_different_types() {
     let (addr, _handle) = server().with_default_timeout().await.unwrap();
@@ -180,6 +196,7 @@ async fn single_method_call_with_multiple_params_of_different_types() {
     );
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn single_method_call_with_faulty_params_returns_err() {
     let (addr, _handle) = server().with_default_timeout().await.unwrap();
@@ -192,6 +209,7 @@ async fn single_method_call_with_faulty_params_returns_err() {
     assert_eq!(response.body, expected);
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn single_method_call_with_faulty_context() {
     let (addr, _handle) = server().with_default_timeout().await.unwrap();
@@ -203,6 +221,7 @@ async fn single_method_call_with_faulty_context() {
     assert_eq!(response.body, call_execution_failed("MyAppError", Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn single_method_call_with_ok_context() {
     let (addr, _handle) = server().with_default_timeout().await.unwrap();
@@ -214,6 +233,7 @@ async fn single_method_call_with_ok_context() {
     assert_eq!(response.body, ok_response("ok".into(), Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn async_method_call_with_ok_context() {
     let (addr, _handle) = server().with_default_timeout().await.unwrap();
@@ -225,6 +245,7 @@ async fn async_method_call_with_ok_context() {
     assert_eq!(response.body, ok_response("ok".into(), Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn valid_batched_method_calls() {
     init_logger();
@@ -246,6 +267,7 @@ async fn valid_batched_method_calls() {
     );
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn batched_notifications() {
     init_logger();
@@ -260,6 +282,7 @@ async fn batched_notifications() {
     assert_eq!(response.body, "null");
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn invalid_batch_calls() {
     init_logger();
@@ -299,6 +322,7 @@ async fn invalid_batch_calls() {
     assert_eq!(response.body, parse_error(Id::Null));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn batch_with_mixed_calls() {
     init_logger();
@@ -319,6 +343,7 @@ async fn batch_with_mixed_calls() {
     assert_eq!(response.body, res);
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn batch_notif_without_params_works() {
     init_logger();
@@ -337,6 +362,7 @@ async fn batch_notif_without_params_works() {
     assert_eq!(response.body, res);
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn garbage_request_fails() {
     let (addr, _handle) = server().await;
@@ -375,6 +401,7 @@ async fn garbage_request_fails() {
     assert_eq!(response.body, parse_error(Id::Null));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn whitespace_is_not_significant() {
     let (addr, _handle) = server().with_default_timeout().await.unwrap();
@@ -414,6 +441,7 @@ async fn whitespace_is_not_significant() {
     assert_eq!(response.body, parse_error(Id::Null));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn should_return_method_not_found() {
     let (addr, _handle) = server().with_default_timeout().await.unwrap();
@@ -425,6 +453,7 @@ async fn should_return_method_not_found() {
     assert_eq!(response.body, method_not_found(Id::Str("foo".into())));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn invalid_json_id_missing_value() {
     let (addr, _handle) = server().with_default_timeout().await.unwrap();
@@ -437,6 +466,7 @@ async fn invalid_json_id_missing_value() {
     assert_eq!(response.body, parse_error(Id::Null));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn shared_server_behavior_http_and_websocket_invalid_envelopes() {
     let (addr, _handle) = server().with_default_timeout().await.unwrap();
@@ -456,6 +486,7 @@ async fn shared_server_behavior_http_and_websocket_invalid_envelopes() {
     }
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn invalid_request_object() {
     let (addr, _handle) = server().with_default_timeout().await.unwrap();
@@ -467,6 +498,7 @@ async fn invalid_request_object() {
     assert_eq!(response.body, invalid_request(Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn unknown_field_is_ok() {
     let (addr, _handle) = server().with_default_timeout().await.unwrap();
@@ -478,6 +510,7 @@ async fn unknown_field_is_ok() {
     assert_eq!(response.body, ok_response(JsonValue::String("lo".to_owned()), Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn notif_works() {
     let (addr, _handle) = server().with_default_timeout().await.unwrap();
@@ -489,7 +522,7 @@ async fn notif_works() {
     assert_eq!(response.body, "null");
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_register_modules() {
     let cx = String::new();
     let mut mod1 = RpcModule::new(cx);
@@ -514,6 +547,7 @@ async fn can_register_modules() {
     assert_eq!(mod1.method_names().count(), 2);
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn can_set_the_max_request_body_size() {
     let addr = "127.0.0.1:0";
@@ -542,6 +576,7 @@ async fn can_set_the_max_request_body_size() {
     handle.stopped().await;
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn can_set_the_max_response_size() {
     let addr = "127.0.0.1:0";
@@ -564,6 +599,7 @@ async fn can_set_the_max_response_size() {
     handle.stopped().await;
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn can_set_the_max_response_size_to_batch() {
     let addr = "127.0.0.1:0";
@@ -586,6 +622,7 @@ async fn can_set_the_max_response_size_to_batch() {
     handle.stopped().await;
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn disabled_batches() {
     let addr = "127.0.0.1:0";
@@ -612,6 +649,7 @@ async fn disabled_batches() {
     handle.stopped().await;
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn batch_limit_works() {
     let addr = "127.0.0.1:0";
@@ -638,6 +676,7 @@ async fn batch_limit_works() {
     handle.stopped().await;
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn http2_method_call_works() {
     init_logger();
@@ -651,6 +690,7 @@ async fn http2_method_call_works() {
     assert_eq!(response.body, ok_response(JsonValue::Number(3.into()), Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn notification_id_classification_http_singles_and_mixed_batches() {
     use serde_json::json;
@@ -732,6 +772,7 @@ async fn notification_id_classification_http_singles_and_mixed_batches() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn panicking_call_returns_internal_error() {
     init_logger();
@@ -779,6 +820,7 @@ async fn panicking_call_returns_internal_error() {
     handle.stopped().await;
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn batch_array_entries_are_invalid_requests() {
     init_logger();
@@ -811,6 +853,7 @@ async fn batch_array_entries_are_invalid_requests() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn batch_limit_applies_while_reading() {
     init_logger();
@@ -846,14 +889,18 @@ async fn batch_limit_applies_while_reading() {
     handle.stopped().await;
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 const BIG_RESPONSE_LEN: usize = 32 * 1024 * 1024;
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 const BIG_REQUEST: &str = r#"{"jsonrpc":"2.0","method":"big","id":1}"#;
 
 /// Starts a server that allows a single connection. Its `big` method returns a response too large
 /// for the socket buffers and notifies the returned `Notify` when it is called.
+#[cfg(not(all(feature = "fuzz", dst)))]
 async fn server_with_big_response() -> (SocketAddr, ServerHandle, Arc<Notify>) {
     let config = ServerConfig::builder()
         .max_connections(1)
@@ -875,6 +922,7 @@ async fn server_with_big_response() -> (SocketAddr, ServerHandle, Arc<Notify>) {
 }
 
 /// Sends the `big` request on a new connection, without reading the response.
+#[cfg(not(all(feature = "fuzz", dst)))]
 async fn send_big_request(addr: SocketAddr) -> TcpStream {
     let mut client = TcpStream::connect(addr).with_default_timeout().await.unwrap().unwrap();
     let request = format!(
@@ -886,6 +934,7 @@ async fn send_big_request(addr: SocketAddr) -> TcpStream {
     client
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn http_permit_is_held_until_response_is_written() {
     init_logger();
@@ -910,7 +959,7 @@ async fn http_permit_is_held_until_response_is_written() {
                 break response;
             }
             assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            reth_concurrency::_async::time::sleep(Duration::from_millis(50)).await;
         }
     }
     .with_timeout(WRITE_TIMEOUT * 10)
@@ -922,6 +971,7 @@ async fn http_permit_is_held_until_response_is_written() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn http_response_is_delivered_to_slow_reader() {
     init_logger();
@@ -939,7 +989,7 @@ async fn http_response_is_delivered_to_slow_reader() {
             break;
         }
         response.extend_from_slice(&chunk[..read]);
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        reth_concurrency::_async::time::sleep(Duration::from_millis(10)).await;
     }
 
     let body_start = response.windows(4).position(|window| window == b"\r\n\r\n").unwrap() + 4;
@@ -952,6 +1002,7 @@ async fn http_response_is_delivered_to_slow_reader() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn only_json_whitespace_is_skipped_before_request() {
     init_logger();
@@ -983,6 +1034,7 @@ async fn only_json_whitespace_is_skipped_before_request() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn rpc_middleware_is_built_once_per_connection() {
     init_logger();

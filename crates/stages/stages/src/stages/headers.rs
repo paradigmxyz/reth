@@ -27,7 +27,7 @@ use reth_stages_api::{
 use reth_static_file_types::StaticFileSegment;
 use std::task::{ready, Context, Poll};
 
-use tokio::sync::watch;
+use reth_concurrency::_async::sync::watch;
 use tracing::*;
 
 /// The headers stage.
@@ -400,13 +400,13 @@ mod tests {
     mod test_runner {
         use super::*;
         use crate::test_utils::{TestRunnerError, TestStageDB};
+        use reth_concurrency::_async::sync::watch;
         use reth_consensus::test_utils::TestConsensus;
         use reth_downloaders::headers::reverse_headers::{
             ReverseHeadersDownloader, ReverseHeadersDownloaderBuilder,
         };
         use reth_network_p2p::test_utils::{TestHeaderDownloader, TestHeadersClient};
         use reth_provider::{test_utils::MockNodeTypesWithDB, BlockNumReader, HeaderProvider};
-        use tokio::sync::watch;
 
         pub(crate) struct HeadersTestRunner<D: HeaderDownloader> {
             pub(crate) client: TestHeadersClient,
@@ -563,7 +563,7 @@ mod tests {
 
     /// Execute the stage with linear downloader, unwinds, and ensures that the database tables
     /// along with the static files are cleaned up.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_with_linear_downloader_unwind() {
         let mut runner = HeadersTestRunner::with_linear_downloader();
         let (checkpoint, previous_stage) = (1000, 1200);
@@ -627,7 +627,7 @@ mod tests {
     }
 
     /// Execute the stage with linear downloader
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_with_linear_downloader() {
         let mut runner = HeadersTestRunner::with_linear_downloader();
         let (checkpoint, previous_stage) = (1000, 1200);

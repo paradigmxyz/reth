@@ -5,11 +5,11 @@ use alloy_eips::eip2718::Decodable2718;
 use alloy_primitives::{map::AddressMap, Address, Signature, B256};
 use alloy_signer::SignerSync;
 use alloy_signer_local::{coins_bip39::English, MnemonicBuilder, PrivateKeySigner};
+use reth_concurrency::_async::sync::Mutex;
 use reth_rpc_convert::SignableTxRequest;
 use reth_rpc_eth_api::helpers::{signer::Result, EthSigner};
 use reth_rpc_eth_types::SignError;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 /// Holds developer keys
 #[derive(Debug, Clone)]
@@ -131,7 +131,7 @@ mod tests {
         DevSigner { addresses, accounts, nonce_lock: Default::default() }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_sign_type_data() {
         let eip_712_example = r#"{
             "types": {
@@ -220,7 +220,7 @@ mod tests {
         assert_eq!(sig, expected)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_signer() {
         let message = b"Test message";
         let signer = build_signer();
@@ -245,7 +245,7 @@ mod tests {
         assert_eq!(sig, expected)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_sign_transaction() {
         let message = b"Test message";
         let signer = build_signer();

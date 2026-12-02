@@ -376,7 +376,7 @@ where
     }
 }
 
-#[tokio::main]
+#[reth_concurrency::main]
 async fn main() -> eyre::Result<()> {
     let _guard = RethTracer::new().init()?;
 

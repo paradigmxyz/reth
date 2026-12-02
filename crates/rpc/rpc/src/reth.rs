@@ -9,6 +9,7 @@ use reth_chain_state::{
     CanonStateNotification, CanonStateSubscriptions, ForkChoiceSubscriptions,
     PersistedBlockSubscriptions,
 };
+use reth_concurrency::_async::sync::oneshot;
 use reth_errors::{RethError, RethResult};
 use reth_evm::{database::StateProviderDatabase, execute::Executor, ConfigureEvm};
 use reth_execution_types::{Chain, ExecutionOutcome};
@@ -22,7 +23,6 @@ use reth_storage_api::{
 use reth_tasks::{pool::BlockingTaskGuard, CancelOnDrop, Runtime};
 use serde::Serialize;
 use serde_json::value::RawValue;
-use tokio::sync::oneshot;
 
 /// `reth` API implementation.
 ///
@@ -312,7 +312,7 @@ where
     T: Serialize,
 {
     loop {
-        tokio::select! {
+        reth_concurrency::_async::select! {
             _ = sink.closed() => {
                 break
             }
@@ -346,7 +346,7 @@ async fn finalized_chain_notifications<N>(
     let mut buffered: Vec<CanonStateNotification<N>> = Vec::new();
 
     loop {
-        tokio::select! {
+        reth_concurrency::_async::select! {
             _ = sink.closed() => {
                 break
             }
@@ -462,7 +462,7 @@ mod tests {
     };
     use reth_trie_common::{bundle_state::BundleState, HashedPostState, KeccakKeyHasher};
 
-    #[test]
+    #[reth_concurrency::test]
     fn balance_changes_ignore_account_existence() {
         let transitions = [
             (1, None, Some(0)),      // Zero-balance creation.

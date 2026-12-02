@@ -1,10 +1,10 @@
 use eyre::eyre;
 use futures_util::StreamExt;
+use reth_concurrency::_async::stream::wrappers::BroadcastStream;
 use reth_node_api::{PayloadAttributes, PayloadKind};
 use reth_payload_builder::{PayloadBuilderHandle, PayloadId};
 use reth_payload_builder_primitives::Events;
 use reth_payload_primitives::PayloadTypes;
-use tokio_stream::wrappers::BroadcastStream;
 
 /// Helper for payload operations
 #[derive(derive_more::Debug)]

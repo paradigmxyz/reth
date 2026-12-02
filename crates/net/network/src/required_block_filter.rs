@@ -5,11 +5,11 @@
 
 use alloy_eips::BlockNumHash;
 use futures::{FutureExt, StreamExt};
+use reth_concurrency::_async::sync::oneshot;
 use reth_eth_wire_types::{GetBlockHeaders, HeadersDirection};
 use reth_network_api::{
     NetworkEvent, NetworkEventListenerProvider, PeerRequest, Peers, ReputationChangeKind,
 };
-use tokio::sync::oneshot;
 use tracing::{debug, info, trace};
 
 /// Task that filters peers based on required block hashes.
@@ -46,7 +46,7 @@ where
 
         info!(target: "net::filter", "Starting required block peer filter with {} block hashes", self.block_num_hashes.len());
 
-        tokio::spawn(self.run().boxed());
+        reth_concurrency::_async::spawn(self.run().boxed());
     }
 
     /// Main loop for the required block peer filter.
@@ -63,7 +63,7 @@ where
                 let block_num_hashes = self.block_num_hashes.clone();
                 let peer_block_number = info.status.latest_block.unwrap_or(0);
 
-                tokio::spawn(
+                reth_concurrency::_async::spawn(
                     Self::check_peer_blocks(
                         network,
                         peer_id,
@@ -162,7 +162,7 @@ mod tests {
     use alloy_primitives::B256;
     use reth_network_api::noop::NoopNetwork;
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_required_block_filter_creation() {
         let network = NoopNetwork::default();
         let block_num_hashes = vec![
@@ -175,7 +175,7 @@ mod tests {
         assert_eq!(filter.block_num_hashes, block_num_hashes);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_required_block_filter_empty_hashes_does_not_spawn() {
         let network = NoopNetwork::default();
         let block_num_hashes = vec![];
@@ -185,7 +185,7 @@ mod tests {
         filter.spawn();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_required_block_filter_with_mock_peer() {
         // This test would require a more complex setup with mock network components
         // For now, we ensure the basic structure is correct

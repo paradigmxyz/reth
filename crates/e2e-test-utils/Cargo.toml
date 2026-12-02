@@ -11,6 +11,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+tokio-stream.workspace = true
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-chainspec.workspace = true
 reth-tracing.workspace = true
 reth-db = { workspace = true, features = ["test-utils"] }
@@ -68,15 +70,13 @@ alloy-provider = { workspace = true, features = ["reqwest"] }
 
 futures-util.workspace = true
 eyre.workspace = true
-tokio.workspace = true
-tokio-stream.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 derive_more.workspace = true
 parking_lot.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+reth-concurrency = { workspace = true, features = ["async-test"] }
 
 [[test]]
 name = "e2e_testsuite"
@@ -88,6 +88,27 @@ name = "rocksdb"
 path = "tests/rocksdb/main.rs"
 
 [features]
+fuzz = [
+    "reth-db/fuzz",
+    "reth-rpc-server-types/fuzz",
+    "reth-rpc-builder/fuzz",
+    "reth-rpc-eth-api/fuzz",
+    "reth-payload-builder/fuzz",
+    "reth-payload-builder-primitives/fuzz",
+    "reth-payload-primitives/fuzz",
+    "reth-provider/fuzz",
+    "reth-node-core/fuzz",
+    "reth-node-builder/fuzz",
+    "reth-tokio-util/fuzz",
+    "reth-storage-overlay/fuzz",
+    "reth-engine-primitives/fuzz",
+    "reth-tasks/fuzz",
+    "reth-node-ethereum/fuzz",
+    "reth-cli-commands/fuzz",
+    "reth-trie/fuzz",
+    "reth-transaction-pool/fuzz",
+    "reth-concurrency/fuzz",
+]
 default = ["chain-import"]
 # Chain import setup (`setup_import`, `Setup::apply_with_import`). It launches an `EthereumNode`
 # from non-generic code, which every dependent compiles even if it never imports a chain.

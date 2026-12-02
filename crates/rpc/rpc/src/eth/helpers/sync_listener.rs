@@ -60,6 +60,9 @@ mod tests {
     use super::*;
     use alloy_rpc_types_admin::EthProtocolInfo;
     use futures::stream;
+    use reth_concurrency::_async::{
+        stream::wrappers::UnboundedReceiverStream, sync::mpsc::unbounded_channel,
+    };
     use reth_network_api::{CellCustody, NetworkError, NetworkStatus};
     use std::{
         net::{IpAddr, SocketAddr},
@@ -68,8 +71,6 @@ mod tests {
             Arc,
         },
     };
-    use tokio::sync::mpsc::unbounded_channel;
-    use tokio_stream::wrappers::UnboundedReceiverStream;
 
     #[derive(Clone)]
     struct TestNetwork {
@@ -115,20 +116,20 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn completes_immediately_if_not_syncing() {
         let network = TestNetwork { syncing: Arc::new(AtomicBool::new(false)) };
         let fut = SyncListener::new(network, stream::pending::<()>());
         fut.await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn resolves_when_syncing_stops() {
         let syncing = Arc::new(AtomicBool::new(true));
         let network = TestNetwork { syncing: syncing.clone() };
         let (tx, rx) = unbounded_channel();
         let listener = SyncListener::new(network, UnboundedReceiverStream::new(rx));
-        let handle = tokio::spawn(listener);
+        let handle = reth_concurrency::_async::spawn(listener);
 
         syncing.store(false, Ordering::Relaxed);
         let _ = tx.send(());

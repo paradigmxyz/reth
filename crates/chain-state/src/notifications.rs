@@ -2,17 +2,19 @@
 
 use alloy_eips::BlockNumHash;
 use derive_more::{Deref, DerefMut};
+use reth_concurrency::_async::{
+    stream::{
+        wrappers::{BroadcastStream, WatchStream},
+        Stream,
+    },
+    sync::{broadcast, watch},
+};
 use reth_execution_types::{BlockReceipts, Chain};
 use reth_primitives_traits::{NodePrimitives, RecoveredBlock, SealedHeader};
 use std::{
     pin::Pin,
     sync::Arc,
     task::{ready, Context, Poll},
-};
-use tokio::sync::{broadcast, watch};
-use tokio_stream::{
-    wrappers::{BroadcastStream, WatchStream},
-    Stream,
 };
 use tracing::debug;
 

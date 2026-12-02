@@ -28,12 +28,15 @@ use alloy_eips::eip4895::Withdrawal;
 use alloy_primitives::keccak256;
 use evm2::evm::Database;
 use metrics::{Counter, Gauge, Histogram};
-use reth_concurrency::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    channel::mpsc::{self, channel, Receiver, Sender},
-    rayon::prelude::*,
-    thread,
-    time::FastInstant as Instant,
+use reth_concurrency::{
+    _async::sync::oneshot,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        channel::mpsc::{self, channel, Receiver, Sender},
+        rayon::prelude::*,
+        thread,
+        time::FastInstant as Instant,
+    },
 };
 use reth_evm::{
     database::StateProviderDatabase, precompile_cache::PrecompileCacheMap, ConfigureEvm,
@@ -52,7 +55,6 @@ use reth_storage_overlay::OverlayStateProviderFactory;
 use reth_tasks::{Runtime, WorkerStatefulPool};
 use reth_trie_common::MultiProofTargetsV2;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::oneshot;
 use tracing::{debug, debug_span, instrument, trace, trace_span, warn, Span};
 
 /// Maximum number of consecutive rounds that execute stale prewarm results again.

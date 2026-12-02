@@ -32,6 +32,7 @@ use futures::future::{BoxFuture, Either};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use jsonrpsee::server::{HttpBody, HttpRequest, HttpResponse};
 use reth_chainspec::{EthereumHardfork, EthereumHardforks};
+use reth_concurrency::_async::sync::RwLock;
 use reth_engine_primitives::EngineApiValidator;
 use reth_ethereum_engine_primitives::{EthBuiltPayload, EthEngineTypes};
 use reth_payload_primitives::EngineApiMessageVersion;
@@ -46,7 +47,6 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use tokio::sync::RwLock;
 use tower::{BoxError, Layer, Service};
 
 const OCTET_STREAM: &str = "application/octet-stream";
@@ -1363,6 +1363,7 @@ mod tests {
         ForkchoiceUpdateError, PayloadStatus,
     };
     use reth_chainspec::{ChainSpecBuilder, ForkCondition, MAINNET};
+    use reth_concurrency::_async::sync::mpsc::unbounded_channel;
     use reth_engine_primitives::{
         BeaconEngineMessage, BeaconForkChoiceUpdateError, ConsensusEngineHandle,
     };
@@ -1374,9 +1375,8 @@ mod tests {
     use reth_tasks::Runtime;
     use reth_transaction_pool::noop::NoopTransactionPool;
     use ssz::Encode;
-    use tokio::sync::mpsc::unbounded_channel;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn witness_capabilities_follow_both_wiring_orders() {
         #[derive(Clone)]
         struct Api(bool);
@@ -1411,7 +1411,7 @@ mod tests {
         assert!(handle.witness_enabled().await);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn witness_is_only_advertised_when_configured() {
         for enabled in [false, true] {
             let body = handle_capabilities(enabled).into_body().collect().await.unwrap().to_bytes();
@@ -1495,7 +1495,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn new_payload_keeps_invalid_status_with_long_validation_error() {
         let (to_engine, mut engine_rx) = unbounded_channel();
         let chain_spec = MAINNET.clone();
@@ -1523,7 +1523,7 @@ mod tests {
         // `€` is 3 bytes, so `MAX_ERROR_BYTES` falls inside a character.
         let validation_error = "€".repeat(MAX_ERROR_BYTES);
 
-        let (response, ()) = tokio::join!(
+        let (response, ()) = reth_concurrency::_async::join!(
             api.new_payload(EngineSszFork::Paris, envelope.as_ssz_bytes().into()),
             async {
                 let Some(BeaconEngineMessage::NewPayload { tx, .. }) = engine_rx.recv().await
@@ -1608,7 +1608,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn engine_errors_preserve_validation_semantics() {
         for (error, status, kind) in [
             (EngineApiError::UnknownPayload, 404, "unknown-payload"),
@@ -1708,7 +1708,7 @@ mod tests {
         assert!(timestamp_matches_fork(&chain_spec, EngineSszFork::Amsterdam, 50));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn payload_bodies_hash_request_limits_and_media_type() {
         for content_length in [false, true] {
             for count in [32, 33] {
@@ -1744,7 +1744,7 @@ mod tests {
         assert_eq!(response.status(), STATUS_UNSUPPORTED_MEDIA_TYPE);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn payload_bodies_errors_and_capabilities_match_rest_spec() {
         let response =
             engine_error_response(EngineApiError::InvalidBodiesRange { start: 0, count: 1 });
@@ -1868,7 +1868,7 @@ mod tests {
         assert!(custody_columns.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn built_payload_witness_route_validation() {
         let handle =
             EngineSszProxyHandle::with_engine_api(reth_node_builder::rpc::NoopEngineApi::default());
@@ -1907,7 +1907,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn built_payload_witness_failure_returns_internal_error() {
         struct Witness(bool);
         impl EngineSszWitness for Witness {

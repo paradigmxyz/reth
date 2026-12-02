@@ -12,13 +12,16 @@ exclude.workspace = true
 workspace = true
 
 [dependencies]
+tokio-stream.workspace = true
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-payload-primitives.workspace = true
 
 # async
 pin-project.workspace = true
-tokio = { workspace = true, features = ["sync"] }
-tokio-stream = { workspace = true, features = ["sync"] }
 
 # misc
 tracing.workspace = true
+
+[features]
+fuzz = ["reth-payload-primitives/fuzz", "reth-concurrency/fuzz"]

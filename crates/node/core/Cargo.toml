@@ -70,11 +70,25 @@ secp256k1 = { workspace = true, features = ["global-context", "std", "recovery"]
 futures.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 # test vectors generation
 proptest.workspace = true
-tokio.workspace = true
 
 [features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-db/fuzz",
+    "reth-discv5/fuzz",
+    "reth-engine-local/fuzz",
+    "reth-engine-primitives/fuzz",
+    "reth-net-nat/fuzz",
+    "reth-network/fuzz",
+    "reth-rpc-eth-types/fuzz",
+    "reth-rpc-server-types/fuzz",
+    "reth-storage-api/fuzz",
+    "reth-tasks/fuzz",
+    "reth-transaction-pool/fuzz",
+]
 jemalloc = ["reth-cli-util/jemalloc"]
 asm-keccak = [
     "alloy-primitives/asm-keccak",

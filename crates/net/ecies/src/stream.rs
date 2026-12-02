@@ -7,7 +7,8 @@ use alloy_primitives::{
     bytes::{Bytes, BytesMut},
     B512 as PeerId,
 };
-use futures::{ready, Sink, SinkExt};
+use futures::{ready, Sink, SinkExt, Stream, TryStreamExt};
+use reth_concurrency::_async::time::timeout;
 use secp256k1::SecretKey;
 use std::{
     fmt::Debug,
@@ -16,11 +17,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    time::timeout,
-};
-use tokio_stream::{Stream, StreamExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::codec::{Decoder, Framed};
 use tracing::{instrument, trace};
 
@@ -201,16 +198,17 @@ where
 mod tests {
     use super::*;
     use crate::codec::MAX_FRAME_SIZE;
+    use futures::StreamExt;
     use reth_network_peers::pk2id;
     use tokio::net::{TcpListener, TcpStream};
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_write_and_read() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server_key = SecretKey::new(&mut rand::rng());
 
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let mut stream = ECIESStream::incoming(incoming, server_key).await.unwrap();
@@ -233,15 +231,15 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn connection_should_timeout() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server_key = SecretKey::new(&mut rand::rng());
 
-        let _handle = tokio::spawn(async move {
+        let _handle = reth_concurrency::_async::spawn(async move {
             // Delay accepting the connection for longer than the client's timeout period
-            tokio::time::sleep(Duration::from_secs(11)).await;
+            reth_concurrency::_async::time::sleep(Duration::from_secs(11)).await;
             let (incoming, _) = listener.accept().await.unwrap();
             let mut stream = ECIESStream::incoming(incoming, server_key).await.unwrap();
 
@@ -271,13 +269,13 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn rejects_frame_larger_than_header_can_describe() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server_key = SecretKey::new(&mut rand::rng());
 
-        let handle = tokio::spawn(async move {
+        let handle = reth_concurrency::_async::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             ECIESStream::incoming(incoming, server_key).await.unwrap()
         });
@@ -308,7 +306,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn incoming_eof_before_auth_is_unreadable_stream() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

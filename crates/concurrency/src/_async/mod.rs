@@ -10,11 +10,16 @@
 //! Shuttle task panics fail the execution instead of becoming recoverable join errors;
 //! its blocking tasks are logical tasks, not an operating-system blocking pool.
 
+pub mod runtime;
+pub mod stream;
 pub mod time;
 pub mod util;
 
 #[cfg(all(feature = "fuzz", dst))]
 mod broadcast;
+
+#[cfg(all(feature = "fuzz", dst))]
+mod mpsc;
 
 pub mod task;
 
@@ -22,8 +27,7 @@ pub use task::{spawn, spawn_blocking};
 
 /// Async synchronization selected for the execution backend.
 ///
-/// The initial surface includes locks, semaphores, notifications and channels.
-/// `mpsc::Sender::closed` remains unsupported in DST by the upstream implementation.
+/// Includes locks, semaphores, notifications and cancellation-safe channels.
 pub mod sync {
     /// Bounded broadcast channels with independent receiver cursors.
     #[cfg(all(feature = "fuzz", dst))]
@@ -31,12 +35,18 @@ pub mod sync {
         pub use super::super::broadcast::*;
     }
 
+    /// Bounded and unbounded channels with deterministic closure notification.
+    #[cfg(all(feature = "fuzz", dst))]
+    pub mod mpsc {
+        pub use super::super::mpsc::*;
+    }
+
     #[cfg(not(all(feature = "fuzz", dst)))]
     pub use tokio::sync::broadcast;
 
     #[cfg(all(feature = "fuzz", dst))]
     pub use shuttle_tokio::sync::{
-        mpsc, oneshot, watch, AcquireError, Mutex, MutexGuard, Notify, OnceCell, OwnedMutexGuard,
+        oneshot, watch, AcquireError, Mutex, MutexGuard, Notify, OnceCell, OwnedMutexGuard,
         OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, RwLockReadGuard,
         RwLockWriteGuard, Semaphore, SemaphorePermit, TryAcquireError, TryLockError,
     };
@@ -55,3 +65,6 @@ pub use shuttle_tokio::{join, pin, select, try_join};
 
 #[cfg(not(all(feature = "fuzz", dst)))]
 pub use tokio::{join, pin, select, try_join};
+
+/// Runs an async entrypoint in the selected execution backend.
+pub use reth_concurrency_macros::main;

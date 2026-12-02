@@ -3,17 +3,6 @@
 #[cfg(all(feature = "fuzz", dst))]
 use super::deterministic;
 
-#[cfg(all(feature = "async-test", feature = "fuzz", dst))]
-use std::rc::Rc;
-#[cfg(all(feature = "async-test", feature = "fuzz", dst))]
-use tokio::{runtime::Handle, task::LocalSet};
-
-#[cfg(all(feature = "async-test", feature = "fuzz", dst))]
-tokio::task_local! {
-    // Scoped around the whole simulation workload so logical workers can enqueue service tasks.
-    static SERVICES: (tokio::runtime::Id, Rc<LocalSet>);
-}
-
 /// Runs a workload using the backend selected by the `fuzz` feature and `dst` cfg.
 ///
 /// Runtime construction exposes no scheduler configuration. Simulation runs one
@@ -40,8 +29,9 @@ impl Runtime {
     /// finish or join spawned work before `work` returns.
     ///
     /// Simulation has no step limit and Shuttle retains every scheduling step. Run workloads
-    /// in a worker process with external time and memory limits. Virtual time advances only
-    /// when no workload task is runnable; yielding while polling for a timer can run forever.
+    /// in a worker process with external time and memory limits. Virtual time advances
+    /// automatically only when no workload task is runnable, or explicitly through async
+    /// paused-clock controls; yielding while polling for a timer can run forever.
     /// After a failed execution, Shuttle may abandon suspended task stacks without running
     /// destructors, retaining resources owned by those stacks. Restart the worker instead of
     /// repeatedly catching execution failures and continuing in the same process.
@@ -66,70 +56,92 @@ impl Runtime {
     /// Native workloads use a current-thread Tokio runtime. In DST, selected async
     /// tasks and timers share the synchronous workload's scheduler and virtual clock.
     /// Finish or cancel and await all spawned tasks before returning.
-    ///
-    /// The `async-test` feature additionally hosts legacy Tokio service tasks in a local
-    /// set, cancelling unfinished services at exit. Those services are not independently
-    /// scheduled by Shuttle; native Tokio timers stay paused. Use the async facade for
-    /// deterministic scheduling and elapsed time.
     #[cfg(feature = "async")]
     pub fn run_async<F, T>(&self, work: impl FnOnce() -> F + Send + 'static) -> T
     where
         F: Future<Output = T>,
         T: Send + 'static,
     {
-        #[cfg(all(feature = "fuzz", dst, not(feature = "async-test")))]
-        {
-            self.run(move || shuttle::future::block_on(work()))
-        }
-        #[cfg(any(not(all(feature = "fuzz", dst)), feature = "async-test"))]
-        self.run(move || {
-            let mut builder = tokio::runtime::Builder::new_current_thread();
-            #[cfg(all(feature = "fuzz", dst))]
-            builder.start_paused(true);
-            let runtime = builder.enable_all().build().unwrap();
-            #[cfg(not(all(feature = "fuzz", dst)))]
-            {
-                runtime.block_on(async move { work().await })
-            }
-            #[cfg(all(feature = "fuzz", dst))]
-            {
-                let _entered = runtime.enter();
-                let services = Rc::new(LocalSet::new());
-                SERVICES.sync_scope((runtime.handle().id(), services.clone()), || {
-                    shuttle::future::block_on(services.run_until(work()))
-                })
-            }
-        })
+        self.run_async_with_config(AsyncConfig::default(), work)
     }
 
-    /// Returns the service executor for `handle` inside its active async simulation.
-    /// Other Tokio runtimes and callers outside that simulation use their own executors.
-    #[cfg(all(feature = "async-test", feature = "fuzz", dst))]
-    pub fn local_services(handle: &Handle) -> Option<Rc<LocalSet>> {
-        SERVICES
-            .try_with(|(id, services)| (*id == handle.id()).then(|| Rc::clone(services)))
-            .ok()
-            .flatten()
+    /// Runs an async workload with native Tokio test configuration.
+    ///
+    /// Native execution honors the runtime flavor, worker count and paused clock. DST models
+    /// either flavor on one scheduler: `worker_threads` does not create OS threads, and time
+    /// stays virtual even without `start_paused`. The latter controls the preconditions of
+    /// explicit clock operations. Native I/O and native Tokio service tasks are unsupported;
+    /// use selected tasks and timers, finishing or cancelling them before returning.
+    ///
+    /// Panics for a zero worker count, a worker count on the current-thread flavor, a paused
+    /// multi-thread runtime, or `start_paused` without the `async-test` feature.
+    #[cfg(feature = "async")]
+    pub fn run_async_with_config<F, T>(
+        &self,
+        config: AsyncConfig,
+        work: impl FnOnce() -> F + Send + 'static,
+    ) -> T
+    where
+        F: Future<Output = T>,
+        T: Send + 'static,
+    {
+        assert!(config.worker_threads != Some(0), "worker_threads must be greater than zero");
+        assert!(
+            config.worker_threads.is_none() || config.flavor == AsyncRuntimeFlavor::MultiThread,
+            "worker_threads requires the multi-thread runtime"
+        );
+        assert!(
+            !config.start_paused || config.flavor == AsyncRuntimeFlavor::CurrentThread,
+            "start_paused requires the current-thread runtime"
+        );
+        assert!(
+            !config.start_paused || cfg!(feature = "async-test"),
+            "start_paused requires the async-test feature"
+        );
+        #[cfg(all(feature = "fuzz", dst))]
+        {
+            self.run(move || {
+                #[cfg(feature = "async-test")]
+                deterministic::set_start_paused(config.start_paused);
+                shuttle::future::block_on(work())
+            })
+        }
+        #[cfg(not(all(feature = "fuzz", dst)))]
+        {
+            let mut builder = match config.flavor {
+                AsyncRuntimeFlavor::CurrentThread => tokio::runtime::Builder::new_current_thread(),
+                AsyncRuntimeFlavor::MultiThread => tokio::runtime::Builder::new_multi_thread(),
+            };
+            if let Some(threads) = config.worker_threads {
+                builder.worker_threads(threads);
+            }
+            #[cfg(feature = "async-test")]
+            builder.start_paused(config.start_paused);
+            let runtime = builder.enable_all().build().expect("async runtime construction failed");
+            runtime.block_on(async move { work().await })
+        }
     }
 }
 
-#[cfg(all(test, feature = "async-test", feature = "fuzz", dst))]
-mod tests {
-    use super::*;
-    use std::future::pending;
+/// Native runtime flavor used by an async workload; DST models either on one scheduler.
+#[cfg(feature = "async")]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AsyncRuntimeFlavor {
+    /// Polls native tasks on the calling thread.
+    #[default]
+    CurrentThread,
+    /// Polls native tasks on Tokio's worker pool.
+    MultiThread,
+}
 
-    #[test]
-    fn local_services_are_scoped_to_the_test_runtime() {
-        let other = tokio::runtime::Builder::new_current_thread().build().unwrap();
-        let other_handle = other.handle().clone();
-        let (handle, service) = Runtime::new().run_async(move || async move {
-            assert!(Runtime::local_services(&other_handle).is_none());
-            let handle = Handle::current();
-            let service = Runtime::local_services(&handle).unwrap().spawn_local(pending::<()>());
-            (handle, service)
-        });
-
-        assert!(Runtime::local_services(&handle).is_none());
-        assert!(other.block_on(service).unwrap_err().is_cancelled());
-    }
+/// Tokio-compatible async workload settings, validated before entering the runtime.
+#[cfg(feature = "async")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AsyncConfig {
+    /// Native task executor flavor; DST always uses one modeled scheduler.
+    pub flavor: AsyncRuntimeFlavor,
+    /// Native worker count, or `None` for Tokio's default. Requires `MultiThread`.
+    pub worker_threads: Option<usize>,
+    /// Enables paused-clock controls. Requires `CurrentThread` and `async-test`.
+    pub start_paused: bool,
 }

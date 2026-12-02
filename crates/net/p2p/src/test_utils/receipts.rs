@@ -6,10 +6,10 @@ use crate::{
 };
 use alloy_primitives::B256;
 use futures::FutureExt;
+use reth_concurrency::_async::sync::oneshot;
 use reth_ethereum_primitives::Receipt;
 use reth_network_peers::PeerId;
 use std::fmt::{Debug, Formatter};
-use tokio::sync::oneshot;
 
 /// A test client for fetching receipts
 pub struct TestReceiptsClient<F> {

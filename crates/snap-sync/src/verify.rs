@@ -9,6 +9,7 @@ use crate::{
 };
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{B256, KECCAK256_EMPTY};
+use reth_concurrency::_async::util::sync::CancellationToken;
 use reth_db_api::{
     cursor::DbCursorRO,
     tables,
@@ -24,7 +25,6 @@ use reth_storage_api::{
 };
 use reth_storage_errors::provider::{ProviderError, RootMismatch};
 use serde::{Deserialize, Serialize};
-use tokio_util::sync::CancellationToken;
 
 /// Accounts scanned between cancellation checks, bounding how long a cancelled session keeps
 /// running.
@@ -407,7 +407,7 @@ mod tests {
         provider.get_stage_checkpoint(StageId::MerkleExecute).unwrap().map(|c| c.block_number)
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn complete_state_is_verified_once_the_merkle_stage_reaches_the_pivot() {
         let root = state_root(&accounts());
         let (factory, write, blocks) = downloaded(root, accounts().len());
@@ -425,7 +425,7 @@ mod tests {
         assert!(matches!(provider.verify_state_root(write), Err(SnapSyncError::StaleWrite { .. })));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn unfinished_accounts_prevent_the_hand_off() {
         let (factory, write, _) = downloaded(state_root(&accounts()), 1);
         let provider = factory.database_provider_rw().unwrap();
@@ -437,7 +437,7 @@ mod tests {
         assert_eq!(merkle_checkpoint(&provider), None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn missing_code_prevents_the_hand_off() {
         let (factory, write, _) = downloaded(state_root(&accounts()), accounts().len());
         let provider = factory.database_provider_rw().unwrap();
@@ -449,7 +449,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn catch_up_short_of_the_pivot_prevents_the_hand_off() {
         let root = state_root(&accounts());
         let (factory, write, blocks) = downloaded(root, accounts().len());
@@ -463,7 +463,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_cancelled_session_stops_the_completeness_scan() {
         let (factory, write, _) = downloaded(state_root(&accounts()), accounts().len());
         let provider = factory.database_provider_rw().unwrap();
@@ -477,7 +477,7 @@ mod tests {
         assert_eq!(merkle_checkpoint(&provider), None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn corrupted_state_never_reaches_the_pivot() {
         let (factory, write, _) = downloaded(state_root(&accounts()), accounts().len());
         let provider = factory.database_provider_rw().unwrap();
@@ -493,7 +493,7 @@ mod tests {
         assert!(provider.snap_attempt().unwrap().unwrap().is_unfinished());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn an_interrupted_rebuild_is_not_verified() {
         let (factory, write, _) = downloaded(state_root(&accounts()), accounts().len());
         let provider = factory.database_provider_rw().unwrap();
@@ -510,7 +510,7 @@ mod tests {
         provider.verify_state_root(write).unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_rebuild_for_an_earlier_attempt_is_not_trusted() {
         let root = state_root(&accounts());
         let (factory, write, blocks) = downloaded(root, accounts().len());
@@ -528,7 +528,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn moving_the_pivot_after_the_hand_off_requires_a_new_one() {
         let root = state_root(&accounts());
         let (factory, write, blocks) = downloaded(root, accounts().len());
@@ -545,7 +545,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_genesis_pivot_is_not_handed_off() {
         let root = state_root(&accounts());
         let (factory, _, blocks) = downloaded(root, accounts().len());
@@ -556,7 +556,7 @@ mod tests {
         assert_eq!(merkle_checkpoint(&provider), None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn publishing_moves_the_covered_stages_and_prunes_the_history_below_the_pivot() {
         let factory = hashed_factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -579,7 +579,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn publishing_refuses_the_genesis_pivot() {
         let factory = hashed_factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -587,7 +587,7 @@ mod tests {
         assert!(matches!(provider.publish_snap_state(0), Err(SnapSyncError::GenesisPivot)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn bodies_downloaded_past_the_pivot_can_be_written_again_after_publishing() {
         let factory = hashed_factory();
         insert_chain(&factory, B256::ZERO);
@@ -623,7 +623,7 @@ mod tests {
         provider.commit().unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn published_state_can_unwind_bodies_to_the_pivot() {
         for tx_count in [0, 2] {
             let factory = hashed_factory();
@@ -675,7 +675,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn startup_heals_an_interrupted_first_write_after_publishing() {
         // An empty block is covered too, since transaction counts alone can't see its height.
         for tx_count in [0, 1] {
@@ -724,7 +724,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn publishing_clears_transaction_lookups_in_the_active_backend() {
         for settings in [StorageSettings::v1(), StorageSettings::v2()] {
             let factory = hashed_factory();
@@ -764,7 +764,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn publishing_resets_database_receipts_before_reusing_transaction_numbers() {
         let factory = hashed_factory().with_prune_modes(PruneModes {
             receipts_log_filter: ReceiptsLogPruneConfig(BTreeMap::from([(

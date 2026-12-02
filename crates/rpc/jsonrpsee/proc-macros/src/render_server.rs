@@ -204,7 +204,7 @@ impl RpcDescription {
                 let sub_err = self.jrps_server_item(quote! { SubscriptionCloseResponse });
                 let reexports = self.jrps_server_item(quote! { core::__reexports });
                 let reject = quote! {
-                    #reexports::tokio::spawn(#pending.reject(e));
+                    #reexports::_async::spawn(#pending.reject(e));
                     return #sub_err::None;
                 };
                 let (parsing, params_seq) = self.render_params_decoding(&sub.params, reject);

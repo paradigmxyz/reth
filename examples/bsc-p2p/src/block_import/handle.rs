@@ -1,10 +1,10 @@
 use std::task::{Context, Poll};
 
+use reth_concurrency::_async::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use reth_engine_primitives::EngineTypes;
 use reth_network::import::BlockImportError;
 use reth_network_api::PeerId;
 use reth_payload_primitives::PayloadTypes;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use super::service::{BlockMsg, ImportEvent, IncomingBlock, Outcome};
 

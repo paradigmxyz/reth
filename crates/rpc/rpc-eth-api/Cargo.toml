@@ -12,6 +12,7 @@ description = "Reth RPC 'eth' namespace API"
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-execution-types.workspace = true
 # reth
 evm2.workspace = true
@@ -52,7 +53,6 @@ jsonrpsee-types.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 parking_lot.workspace = true
-tokio.workspace = true
 
 # misc
 auto_impl.workspace = true
@@ -61,9 +61,21 @@ serde = { workspace = true, features = ["derive"] }
 tracing.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 serde_json.workspace = true
 
 [features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-chain-state/fuzz",
+    "reth-evm/fuzz",
+    "reth-rpc-eth-types/fuzz",
+    "reth-rpc-server-types/fuzz",
+    "reth-storage-api/fuzz",
+    "reth-tasks/fuzz",
+    "reth-transaction-pool/fuzz",
+    "reth-trie-common/fuzz",
+]
 js-tracer = ["evm2-inspectors/js-tracer", "reth-rpc-eth-types/js-tracer"]
 account-ext = [
     "alloy-rpc-types-eth/account-ext",

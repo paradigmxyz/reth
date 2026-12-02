@@ -31,12 +31,12 @@ use std::sync::{
     Arc,
 };
 
-use tokio::sync::watch;
+use reth_concurrency::_async::sync::watch;
 
 /// Create channel to determine whether
 /// the server shall continue to run or not.
 pub fn stop_channel() -> (StopHandle, ServerHandle) {
-    let (tx, rx) = tokio::sync::watch::channel(());
+    let (tx, rx) = reth_concurrency::_async::sync::watch::channel(());
     (StopHandle::new(rx), ServerHandle::new(tx))
 }
 

@@ -54,6 +54,7 @@ use reth_provider::{
 };
 use reth_prune_types::{PruneCheckpoint, PruneSegment};
 pub mod rpc_response;
+use reth_concurrency::_async::{runtime::Handle, sync::broadcast};
 use reth_stages_types::{StageCheckpoint, StageId};
 use reth_storage_api::{
     BlockBodyIndicesProvider, BlockReaderIdExt, BlockSource, DBProvider, DbTxProvider,
@@ -69,7 +70,6 @@ use std::{
     ops::{RangeBounds, RangeInclusive},
     sync::Arc,
 };
-use tokio::{runtime::Handle, sync::broadcast};
 use tracing::{trace, warn};
 
 /// Configuration for `RpcBlockchainProvider`
@@ -226,12 +226,15 @@ impl<P, Node: NodeTypes, N: Network> RpcBlockchainProvider<P, Node, N> {
         Self { chain_spec, ..self }
     }
 
-    /// Helper function to execute async operations in a blocking context
+    /// Executes async operations in a blocking context.
+    ///
+    /// Real remote RPC is a native I/O boundary, not simulated transport. DST callers must
+    /// supply a deterministic provider transport as well as entering the selected runtime.
     fn block_on_async<F, T>(&self, fut: F) -> T
     where
         F: Future<Output = T>,
     {
-        tokio::task::block_in_place(move || Handle::current().block_on(fut))
+        reth_concurrency::_async::task::block_in_place(move || Handle::current().block_on(fut))
     }
 
     /// Get a reference to the canon state notification sender
@@ -972,12 +975,15 @@ impl<P: Clone, Node: NodeTypes, N> RpcBlockchainStateProvider<P, Node, N> {
         }
     }
 
-    /// Helper function to execute async operations in a blocking context
+    /// Executes async operations in a blocking context.
+    ///
+    /// Real remote RPC is a native I/O boundary, not simulated transport. DST callers must
+    /// supply a deterministic provider transport as well as entering the selected runtime.
     fn block_on_async<F, T>(&self, fut: F) -> T
     where
         F: Future<Output = T>,
     {
-        tokio::task::block_in_place(move || Handle::current().block_on(fut))
+        reth_concurrency::_async::task::block_in_place(move || Handle::current().block_on(fut))
     }
 
     /// Helper function to create a new state provider with a different block ID
@@ -1042,7 +1048,7 @@ impl<P: Clone, Node: NodeTypes, N> RpcBlockchainStateProvider<P, Node, N> {
             let balance = self.provider.get_balance(address).block_id(self.block_id);
             let code = self.provider.get_code_at(address).block_id(self.block_id);
 
-            let (nonce, balance, code) = tokio::join!(nonce, balance, code,);
+            let (nonce, balance, code) = reth_concurrency::_async::join!(nonce, balance, code,);
 
             let account_info = AccountInfo {
                 balance: balance.map_err(ProviderError::other)?,

@@ -2,6 +2,11 @@ use alloy_primitives::BlockNumber;
 use futures::Stream;
 use futures_util::StreamExt;
 use pin_project::pin_project;
+use reth_concurrency::_async::{
+    stream::wrappers::{ReceiverStream, UnboundedReceiverStream},
+    sync::{mpsc, mpsc::UnboundedSender},
+    util::sync::PollSender,
+};
 use reth_network_p2p::{
     bodies::downloader::{BodyDownloader, BodyDownloaderResult},
     error::DownloadResult,
@@ -15,9 +20,6 @@ use std::{
     pin::Pin,
     task::{ready, Context, Poll},
 };
-use tokio::sync::{mpsc, mpsc::UnboundedSender};
-use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
-use tokio_util::sync::PollSender;
 
 /// The maximum number of [`BodyDownloaderResult`]s to hold in the buffer.
 pub const BODIES_TASK_BUFFER_SIZE: usize = 4;
@@ -141,7 +143,7 @@ mod tests {
     use reth_provider::test_utils::{create_test_provider_factory, insert_headers};
     use std::sync::Arc;
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn download_one_by_one_on_task() {
         reth_tracing::init_test_tracing();
 
@@ -171,7 +173,7 @@ mod tests {
         assert_eq!(client.times_requested(), 1);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     #[expect(clippy::reversed_empty_ranges)]
     async fn set_download_range_error_returned() {
         reth_tracing::init_test_tracing();

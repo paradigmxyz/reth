@@ -12,6 +12,14 @@ use alloy_primitives::{BlockTimestamp, B256};
 use alloy_rpc_types::engine::PayloadId;
 use futures_util::{future::FutureExt, Stream, StreamExt};
 use reth_chain_state::CanonStateNotification;
+use reth_concurrency::_async::{
+    stream::wrappers::UnboundedReceiverStream,
+    sync::{
+        broadcast, mpsc,
+        oneshot::{self, Receiver},
+        watch,
+    },
+};
 use reth_execution_cache::SavedCache;
 use reth_payload_builder_primitives::{Events, PayloadBuilderError, PayloadEvents};
 use reth_payload_primitives::{BuiltPayload, PayloadAttributes, PayloadKind, PayloadTypes};
@@ -23,12 +31,6 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use tokio::sync::{
-    broadcast, mpsc,
-    oneshot::{self, Receiver},
-    watch,
-};
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, debug_span, info, trace, warn, Span};
 
 type PayloadFuture<P> = Pin<Box<dyn Future<Output = Result<P, PayloadBuilderError>> + Send>>;
@@ -687,33 +689,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn payload_builder_lease_is_held_until_resolve_finishes() {
-        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
-            let (service, handle) = test_payload_service::<EthEngineTypes>();
-            let service = tokio::spawn(service);
-            let dropped = Arc::new(AtomicBool::new(false));
-            let lease = PayloadBuilderLease::new(DropProbe(Arc::clone(&dropped)));
-            let input = BuildNewPayload {
-                attributes: EthPayloadAttributes {
-                    timestamp: 1,
-                    prev_randao: B256::ZERO,
-                    suggested_fee_recipient: Address::ZERO,
-                    withdrawals: None,
-                    parent_beacon_block_root: None,
-                    slot_number: None,
-                    ..Default::default()
-                },
-                parent_hash: B256::ZERO,
-                resources: PayloadBuilderResources::default().with_lease(lease),
-            };
+    #[reth_concurrency::test]
+    async fn payload_builder_lease_is_held_until_resolve_finishes() {
+        let (service, handle) = test_payload_service::<EthEngineTypes>();
+        let service = reth_concurrency::_async::spawn(service);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let lease = PayloadBuilderLease::new(DropProbe(Arc::clone(&dropped)));
+        let input = BuildNewPayload {
+            attributes: EthPayloadAttributes {
+                timestamp: 1,
+                prev_randao: B256::ZERO,
+                suggested_fee_recipient: Address::ZERO,
+                withdrawals: None,
+                parent_beacon_block_root: None,
+                slot_number: None,
+                ..Default::default()
+            },
+            parent_hash: B256::ZERO,
+            resources: PayloadBuilderResources::default().with_lease(lease),
+        };
 
-            let id = handle.send_new_payload(input).await.unwrap().unwrap();
-            assert!(!dropped.load(Ordering::Acquire));
+        let id = handle.send_new_payload(input).await.unwrap().unwrap();
+        assert!(!dropped.load(Ordering::Acquire));
 
-            handle.resolve_kind(id, PayloadKind::Earliest).await.unwrap().unwrap();
-            assert!(dropped.load(Ordering::Acquire));
-            service.abort();
-        });
+        handle.resolve_kind(id, PayloadKind::Earliest).await.unwrap().unwrap();
+        assert!(dropped.load(Ordering::Acquire));
+        service.abort();
+        let _ = service.await;
     }
 }

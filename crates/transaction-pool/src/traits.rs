@@ -80,6 +80,7 @@ use alloy_primitives::{
 };
 use alloy_rlp::{length_of_length, Header};
 use futures_util::{ready, Stream};
+use reth_concurrency::_async::sync::mpsc::Receiver;
 use reth_eth_wire_types::HandleMempoolData;
 use reth_ethereum_primitives::{PooledTransactionVariant, TransactionSigned};
 use reth_execution_types::ChangedAccount;
@@ -94,7 +95,6 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use tokio::sync::mpsc::Receiver;
 
 /// The `PeerId` type.
 pub type PeerId = alloy_primitives::B512;
@@ -2142,7 +2142,8 @@ impl<Tx: PoolTransaction> NewSubpoolTransactionStream<Tx> {
     /// Tries to receive the next value for this stream.
     pub fn try_recv(
         &mut self,
-    ) -> Result<NewTransactionEvent<Tx>, tokio::sync::mpsc::error::TryRecvError> {
+    ) -> Result<NewTransactionEvent<Tx>, reth_concurrency::_async::sync::mpsc::error::TryRecvError>
+    {
         loop {
             let event = self.st.try_recv()?;
             if event.subpool == self.subpool {

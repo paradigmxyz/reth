@@ -1,12 +1,12 @@
 use crate::errors::PingerError;
+use futures::Stream;
+use reth_concurrency::_async::time::{Instant, Sleep};
 use std::{
     future::Future,
     pin::Pin,
     task::{Context, Poll, Waker},
     time::Duration,
 };
-use tokio::time::{Instant, Sleep};
-use tokio_stream::Stream;
 
 /// The pinger is a simple state machine that sends a ping, waits for a pong,
 /// and transitions to timeout if the pong is not received within the timeout.
@@ -43,8 +43,8 @@ impl Pinger {
     /// and timeout duration.
     pub(crate) fn new(ping_interval: Duration, timeout_duration: Duration) -> Self {
         let now = Instant::now();
-        let ping_timer = tokio::time::sleep_until(now + ping_interval);
-        let timeout_timer = tokio::time::sleep(timeout_duration);
+        let ping_timer = reth_concurrency::_async::time::sleep_until(now + ping_interval);
+        let timeout_timer = reth_concurrency::_async::time::sleep(timeout_duration);
         Self {
             state: PingState::Ready,
             ping_timer: Box::pin(ping_timer),
@@ -179,7 +179,7 @@ mod tests {
         task::Wake,
     };
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_poll_ping_with_cached_waker() {
         struct CountingWaker(AtomicUsize);
         impl Wake for CountingWaker {
@@ -203,7 +203,7 @@ mod tests {
         }
 
         // the timer still fires and wakes the task exactly once
-        tokio::time::sleep(ping_interval + slack).await;
+        reth_concurrency::_async::time::sleep(ping_interval + slack).await;
         assert_eq!(first.0.load(Ordering::Relaxed), 1);
         assert!(matches!(pinger.poll_ping(&mut cx), Poll::Ready(Ok(PingerEvent::Ping))));
         pinger.on_pong().unwrap();
@@ -215,19 +215,19 @@ mod tests {
         assert!(pinger.poll_ping(&mut cx).is_pending());
         assert!(pinger.poll_ping(&mut second_cx).is_pending());
 
-        tokio::time::sleep(ping_interval + slack).await;
+        reth_concurrency::_async::time::sleep(ping_interval + slack).await;
         assert_eq!(first.0.load(Ordering::Relaxed), 1);
         assert_eq!(second.0.load(Ordering::Relaxed), 1);
         assert!(matches!(pinger.poll_ping(&mut second_cx), Poll::Ready(Ok(PingerEvent::Ping))));
 
         // without a pong the timeout timer fires and the pinger reports the timeout
         assert!(pinger.poll_ping(&mut second_cx).is_pending());
-        tokio::time::sleep(timeout + slack).await;
+        reth_concurrency::_async::time::sleep(timeout + slack).await;
         assert_eq!(second.0.load(Ordering::Relaxed), 2);
         assert!(matches!(pinger.poll_ping(&mut second_cx), Poll::Ready(Ok(PingerEvent::Timeout))));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ping_timeout() {
         let interval = Duration::from_millis(300);
         // we should wait for the interval to elapse and receive a pong before the timeout elapses
@@ -236,7 +236,7 @@ mod tests {
         pinger.on_pong().unwrap();
         assert_eq!(pinger.next().await.unwrap().unwrap(), PingerEvent::Ping);
 
-        tokio::time::sleep(interval).await;
+        reth_concurrency::_async::time::sleep(interval).await;
         assert_eq!(pinger.next().await.unwrap().unwrap(), PingerEvent::Timeout);
         pinger.on_pong().unwrap();
 

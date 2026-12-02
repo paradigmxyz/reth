@@ -12,7 +12,7 @@ description = "Merkle trie implementation"
 workspace = true
 
 [dependencies]
-reth-concurrency = { workspace = true, features = ["std"] }
+reth-concurrency = { workspace = true, features = ["std", "fast-time"] }
 # reth
 reth-execution-errors.workspace = true
 reth-primitives-traits = { workspace = true, features = ["std"] }
@@ -65,7 +65,13 @@ proptest.workspace = true
 rand.workspace = true
 
 [features]
-fuzz = ["reth-trie-sparse/fuzz", "reth-trie-common/fuzz", "reth-tasks/fuzz", "reth-concurrency/fuzz"]
+fuzz = [
+    "reth-trie-sparse/fuzz",
+    "reth-trie-common/fuzz",
+    "reth-tasks/fuzz",
+    "reth-concurrency/fuzz",
+    "reth-metrics?/fuzz",
+]
 metrics = ["reth-metrics", "dep:metrics"]
 serde = [
     "alloy-primitives/serde",

@@ -12,6 +12,7 @@ use crate::{
 };
 use alloy_consensus::Header;
 use futures::{Future, FutureExt, Stream, StreamExt};
+use reth_concurrency::_async::sync::Mutex;
 use reth_eth_wire_types::HeadersDirection;
 use reth_network_peers::{PeerId, WithPeerId};
 use reth_primitives_traits::SealedHeader;
@@ -24,7 +25,6 @@ use std::{
     },
     task::{ready, Context, Poll},
 };
-use tokio::sync::Mutex;
 
 /// A test downloader which just returns the values that have been pushed to it.
 #[derive(Debug)]

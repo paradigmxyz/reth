@@ -42,6 +42,10 @@ use crate::{
 use futures::{Future, StreamExt};
 use parking_lot::Mutex;
 use reth_chainspec::EnrForkIdEntry;
+use reth_concurrency::_async::{
+    stream::wrappers::UnboundedReceiverStream,
+    sync::mpsc::{self, error::TrySendError},
+};
 use reth_eth_wire::{DisconnectReason, EthNetworkPrimitives, NetworkPrimitives};
 use reth_fs_util::{self as fs, FsPathError};
 use reth_metrics::common::mpsc::MemoryBoundedSender;
@@ -67,8 +71,6 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc::{self, error::TrySendError};
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, error, trace, warn};
 
 #[cfg_attr(doc, aquamarine::aquamarine)]
@@ -1109,7 +1111,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
         F: FnOnce(Self) -> R,
     {
         let mut graceful_guard = None;
-        tokio::select! {
+        reth_concurrency::_async::select! {
             _ = &mut self => {},
             guard = shutdown => {
                 graceful_guard = Some(guard);
@@ -1225,7 +1227,7 @@ mod tests {
     use reth_tasks::Runtime;
     use tokio::net::{TcpListener, TcpStream};
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn rejected_dials_release_slots_and_refill() {
         for limit in [Some(0), Some(1), None] {
             let mut networks = Vec::new();
@@ -1268,7 +1270,7 @@ mod tests {
                 continue
             }
 
-            tokio::time::timeout(
+            reth_concurrency::_async::time::timeout(
                 Duration::from_secs(5),
                 poll_fn(|cx| {
                     assert!(Pin::new(&mut *local).poll(cx).is_pending());
@@ -1288,7 +1290,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn inbound_replacement_refreshes_pending_connection_metrics() {
         let config = || {
             NetworkConfigBuilder::<EthNetworkPrimitives>::new(
@@ -1321,7 +1323,7 @@ mod tests {
             PeerAddr::from_tcp(local.local_addr()),
             None,
         );
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
             poll_fn(|cx| {
                 assert!(Pin::new(&mut local).poll(cx).is_pending());
@@ -1340,7 +1342,7 @@ mod tests {
         assert_eq!(f64::from_bits(total_pending.load(Ordering::Relaxed)), 0.0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn incoming_handshake_failure_refreshes_pending_connection_metrics() {
         let config = NetworkConfigBuilder::<EthNetworkPrimitives>::new(
             SecretKey::new(&mut rand::rng()),
@@ -1354,7 +1356,7 @@ mod tests {
         let total_pending = Arc::new(AtomicU64::new(0));
         network.metrics.total_pending_connections = Gauge::from_arc(total_pending.clone());
         let stream = TcpStream::connect(network.local_addr()).await.unwrap();
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
             poll_fn(|cx| {
                 assert!(Pin::new(&mut network).poll(cx).is_pending());
@@ -1369,7 +1371,7 @@ mod tests {
         .unwrap();
         assert_eq!(f64::from_bits(total_pending.load(Ordering::Relaxed)), 1.0);
         drop(stream);
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
             poll_fn(|cx| {
                 assert!(Pin::new(&mut network).poll(cx).is_pending());

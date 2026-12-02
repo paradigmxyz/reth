@@ -458,7 +458,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_downloader_range_request() {
         const TOTAL_BLOCKS: usize = 10;
         let TestHarness { mut block_downloader, client } = TestHarness::new(TOTAL_BLOCKS);
@@ -500,7 +500,7 @@ mod tests {
         });
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_downloader_deduplicates_range_requests() {
         let TestHarness { mut block_downloader, client } = TestHarness::new(3);
         let hash = client.highest_block().unwrap().hash();
@@ -515,7 +515,7 @@ mod tests {
         assert_eq!(block_downloader.inflight_block_range_requests.len(), 3);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_downloader_set_request() {
         const TOTAL_BLOCKS: usize = 2;
         let TestHarness { mut block_downloader, client } = TestHarness::new(TOTAL_BLOCKS);
@@ -553,7 +553,7 @@ mod tests {
         });
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_downloader_range_request_with_access_lists() {
         const TOTAL_BLOCKS: usize = 4;
         let chain_spec = Arc::new(
@@ -614,7 +614,7 @@ mod tests {
         });
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_downloader_clear_request() {
         const TOTAL_BLOCKS: usize = 10;
         let TestHarness { mut block_downloader, client } = TestHarness::new(TOTAL_BLOCKS);

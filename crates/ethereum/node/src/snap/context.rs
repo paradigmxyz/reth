@@ -1,13 +1,13 @@
 //! Reports the node's headers, peers and forkchoice movement to a snap bootstrap run.
 
 use alloy_primitives::B256;
+use reth_concurrency::_async::{sync::watch, time::Instant};
 use reth_network_p2p::download::DownloadClient;
 use reth_provider::{
     providers::ProviderNodeTypes, BlockNumReader, DatabaseProviderFactory, ProviderFactory,
 };
 use reth_snap_sync::{SnapSyncContext, SnapSyncError};
 use std::{pin::pin, time::Duration};
-use tokio::{sync::watch, time::Instant};
 use tracing::debug;
 
 // Sampling well below the block time resumes a stalled step soon after new peers connect.
@@ -80,10 +80,13 @@ where
     async fn wait_for_progress(&mut self, _head: u64) -> bool {
         // Peers connected before the wait already failed to serve the stalled step.
         let peers = self.client.num_connected_peers();
-        let mut retry = pin!(tokio::time::sleep(self.retry));
-        let mut sample = tokio::time::interval_at(Instant::now() + self.interval, self.interval);
+        let mut retry = pin!(reth_concurrency::_async::time::sleep(self.retry));
+        let mut sample = reth_concurrency::_async::time::interval_at(
+            Instant::now() + self.interval,
+            self.interval,
+        );
         loop {
-            tokio::select! {
+            reth_concurrency::_async::select! {
                 // New headers need the pipeline, which only runs once this run stops. A closed
                 // channel means the backfill is gone.
                 _ = self.targets.changed() => return false,
@@ -139,7 +142,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn the_finalized_block_resolves_once_its_header_is_synced() {
         let factory = create_test_provider_factory();
         let headers = random_header_range(&mut generators::rng(), 0..4, B256::ZERO);
@@ -165,7 +168,7 @@ mod tests {
         assert_eq!(context.finalized().unwrap(), None);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_new_target_ends_the_wait_for_headers() {
         let peers = TestPeers::default();
         let (targets, mut context) = context(&peers);
@@ -175,7 +178,7 @@ mod tests {
         assert!(!context.wait_for_progress(0).await);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_dropped_backfill_ends_the_wait() {
         let peers = TestPeers::default();
         let (targets, mut context) = context(&peers);
@@ -185,21 +188,22 @@ mod tests {
         assert!(!context.wait_for_progress(0).await);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn new_peers_end_the_wait() {
         let peers = TestPeers::default();
         let (_targets, mut context) = context(&peers);
 
         // Peers count as new only once the wait has sampled its baseline.
-        let (progressed, ()) = tokio::join!(context.wait_for_progress(0), async {
-            tokio::time::sleep(TEST_INTERVAL).await;
-            peers.0.fetch_add(1, Ordering::Relaxed);
-        });
+        let (progressed, ()) =
+            reth_concurrency::_async::join!(context.wait_for_progress(0), async {
+                reth_concurrency::_async::time::sleep(TEST_INTERVAL).await;
+                peers.0.fetch_add(1, Ordering::Relaxed);
+            });
 
         assert!(progressed);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn an_unchanged_peer_count_retries_once_the_wait_is_out() {
         // A peer that starts serving the state mid-wait keeps the count where it was.
         let peers = TestPeers(AtomicUsize::new(1));

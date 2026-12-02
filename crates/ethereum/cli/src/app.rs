@@ -159,7 +159,10 @@ where
 
         // Histograms keep every sample until upkeep drains them, even without a metrics endpoint.
         let recorder = install_prometheus_recorder();
-        runner.block_on(async { recorder.spawn_upkeep() });
+        // Node launch registers its own upkeep, including programmatic launches.
+        if !cfg!(all(feature = "fuzz", dst)) || !matches!(self.cli.command, Commands::Node(_)) {
+            recorder.spawn_upkeep_on(&runner.runtime());
+        }
 
         run_commands_with::<C, Ext, Rpc, N, SubCmd>(self.cli, runner, components, launcher)
     }

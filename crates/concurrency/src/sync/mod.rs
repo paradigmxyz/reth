@@ -5,8 +5,8 @@
 //! on one OS thread in fixed round-robin order. Only primitives from this crate may
 //! block simulated tasks; native blocking or OS I/O is outside the simulation.
 
-#[cfg(not(all(feature = "fuzz", dst)))]
-pub use reth_primitives_traits::sync::{LazyLock, OnceLock};
+#[cfg(not(feature = "std"))]
+pub use once_cell::sync::{Lazy as LazyLock, OnceCell as OnceLock};
 
 #[cfg(all(feature = "std", not(all(feature = "fuzz", dst))))]
 pub use std::{sync::*, thread_local};

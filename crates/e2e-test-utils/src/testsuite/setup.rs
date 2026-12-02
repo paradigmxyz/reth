@@ -9,12 +9,12 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_rpc_types_engine::{ForkchoiceState, ForkchoiceUpdated, PayloadAttributes};
 use eyre::{eyre, Result};
 use reth_chainspec::ChainSpec;
+use reth_concurrency::_async::sync::mpsc;
 use reth_node_api::{EngineTypes, PayloadAttrTy, PayloadTypes, TreeConfig};
 use reth_node_core::args::StorageArgs;
 #[cfg(feature = "chain-import")]
 use std::path::Path;
 use std::{marker::PhantomData, sync::Arc, time::Duration};
-use tokio::sync::mpsc;
 use tracing::debug;
 
 /// Configuration for setting up test environment
@@ -37,7 +37,7 @@ pub struct Setup<I> {
     /// Tracks instance generic.
     _phantom: PhantomData<I>,
     /// Holds the import result to keep nodes alive when using imported chain
-    /// This is stored as an option to avoid lifetime issues with `tokio::spawn`
+    /// This is stored as an option to avoid lifetime issues with `reth_concurrency::_async::spawn`
     #[cfg(feature = "chain-import")]
     import_result_holder: Option<crate::setup_import::ChainImportResult>,
     /// Path to RLP file to import during setup
@@ -211,7 +211,7 @@ where
                 }
 
                 // spawn a separate task just to handle the shutdown
-                tokio::spawn(async move {
+                reth_concurrency::_async::spawn(async move {
                     // keep nodes in scope to ensure they're not dropped
                     let _nodes = nodes;
                     // Wait for shutdown signal

@@ -7,6 +7,10 @@ use crate::{
 };
 use alloy_primitives::{hex, B256, B512};
 use rand::{rng, Rng, RngCore};
+use reth_concurrency::_async::{
+    sync::mpsc,
+    task::{JoinHandle, JoinSet},
+};
 use reth_ethereum_forks::{ForkHash, ForkId};
 use reth_network_peers::{pk2id, NodeRecord};
 use secp256k1::SecretKey;
@@ -20,11 +24,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{
-    net::UdpSocket,
-    sync::mpsc,
-    task::{JoinHandle, JoinSet},
-};
+use tokio::net::UdpSocket;
 use tokio_stream::{Stream, StreamExt};
 use tracing::debug;
 
@@ -89,7 +89,7 @@ impl MockDiscovery {
 
     /// Spawn and consume the stream.
     pub fn spawn(self) -> JoinHandle<()> {
-        tokio::task::spawn(async move {
+        reth_concurrency::_async::task::spawn(async move {
             let _: Vec<_> = self.collect().await;
         })
     }
@@ -328,7 +328,7 @@ mod tests {
 
     /// This test creates two local UDP sockets. The mocked discovery service responds to specific
     /// messages and we check the actual service receives answers
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn can_mock_discovery() {
         reth_tracing::init_test_tracing();
 

@@ -12,10 +12,9 @@ description = "Task management"
 workspace = true
 
 [dependencies]
-reth-concurrency = { workspace = true, features = ["std"] }
+reth-concurrency = { workspace = true, features = ["std", "async"] }
 
 # async
-tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread"] }
 tracing-futures.workspace = true
 futures-util = { workspace = true, features = ["std"] }
 
@@ -39,9 +38,8 @@ libc.workspace = true
 
 [dev-dependencies]
 reth-concurrency = { workspace = true, features = ["async-test"] }
-tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "time", "macros"] }
 
 [features]
 rayon = ["dep:crossbeam-utils", "pin-project"]
 test-utils = ["reth-concurrency/test-utils"]
-fuzz = ["reth-concurrency/fuzz", "reth-concurrency/async-test", "dep:shuttle"]
+fuzz = ["reth-metrics/fuzz", "reth-concurrency/fuzz", "reth-concurrency/async-test", "dep:shuttle"]

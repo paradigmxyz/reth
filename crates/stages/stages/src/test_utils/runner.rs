@@ -1,11 +1,11 @@
 use super::TestStageDB;
+use reth_concurrency::_async::sync::oneshot;
 use reth_db::{test_utils::TempDatabase, Database, DatabaseEnv};
 use reth_provider::{test_utils::MockNodeTypesWithDB, DatabaseProvider, ProviderError};
 use reth_stages_api::{
     ExecInput, ExecOutput, Stage, StageError, StageExt, UnwindInput, UnwindOutput,
 };
 use reth_storage_errors::db::DatabaseError;
-use tokio::sync::oneshot;
 
 #[derive(thiserror::Error, Debug)]
 pub(crate) enum TestRunnerError {
@@ -46,7 +46,7 @@ pub(crate) trait ExecuteStageTestRunner: StageTestRunner {
     fn execute(&self, input: ExecInput) -> oneshot::Receiver<Result<ExecOutput, StageError>> {
         let (tx, rx) = oneshot::channel();
         let (db, mut stage) = (self.db().factory.clone(), self.stage());
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             let result = stage.execute_ready(input).await.and_then(|_| {
                 let provider_rw = db.provider_rw().unwrap();
                 let result = stage.execute(&provider_rw, input);
@@ -72,7 +72,7 @@ pub(crate) trait UnwindStageTestRunner: StageTestRunner {
     async fn unwind(&self, input: UnwindInput) -> Result<UnwindOutput, StageError> {
         let (tx, rx) = oneshot::channel();
         let (db, mut stage) = (self.db().factory.clone(), self.stage());
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             let provider = db.provider_rw().unwrap();
             let result = stage.unwind(&provider, input);
             provider.commit().expect("failed to commit");

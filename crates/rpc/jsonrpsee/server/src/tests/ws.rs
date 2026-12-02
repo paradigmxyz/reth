@@ -24,26 +24,36 @@
 // IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 
-use std::{sync::Arc, time::Duration};
+use crate::{RegisterMethodError, RpcModule};
 
+#[cfg(not(all(feature = "fuzz", dst)))]
+use super::helpers::{server, server_with_handles};
+#[cfg(not(all(feature = "fuzz", dst)))]
 use crate::{
     tests::helpers::{deser_call, init_logger, server_with_context},
     types::SubscriptionId,
-    BatchRequestConfig, RegisterMethodError, RpcModule, ServerBuilder, ServerConfig,
+    BatchRequestConfig, ServerBuilder, ServerConfig,
 };
+#[cfg(not(all(feature = "fuzz", dst)))]
 use jsonrpsee_core::{server::SendTimeoutError, traits::IdProvider, SubscriptionError};
+#[cfg(not(all(feature = "fuzz", dst)))]
 use jsonrpsee_test_utils::{
     helpers::*,
     mocks::{Id, WebSocketTestClient, WebSocketTestError, CONNECTION_CLOSED},
     TimeoutFutureExt,
 };
+#[cfg(not(all(feature = "fuzz", dst)))]
 use jsonrpsee_types::SubscriptionResponse;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use serde_json::Value as JsonValue;
+#[cfg(not(all(feature = "fuzz", dst)))]
+use std::{sync::Arc, time::Duration};
+#[cfg(not(all(feature = "fuzz", dst)))]
 use test_case::test_case;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::helpers::{server, server_with_handles};
-
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn can_set_the_max_request_body_size() {
     init_logger();
@@ -75,6 +85,7 @@ async fn can_set_the_max_request_body_size() {
     handle.stopped().await;
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn can_set_the_max_response_body_size() {
     init_logger();
@@ -99,6 +110,7 @@ async fn can_set_the_max_response_body_size() {
     server_handle.stopped().await;
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn can_set_the_max_response_size_to_batch() {
     init_logger();
@@ -123,6 +135,7 @@ async fn can_set_the_max_response_size_to_batch() {
     server_handle.stopped().await;
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn can_set_max_connections() {
     init_logger();
@@ -151,7 +164,7 @@ async fn can_set_max_connections() {
     // Decrement connection count
     drop(conn2);
 
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    reth_concurrency::_async::time::sleep(std::time::Duration::from_millis(100)).await;
 
     // Can connect again
     let conn4 = WebSocketTestClient::new(addr).await;
@@ -161,6 +174,7 @@ async fn can_set_max_connections() {
     server_handle.stopped().await;
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn single_method_calls_works() {
     let addr = server().await;
@@ -174,6 +188,7 @@ async fn single_method_calls_works() {
     }
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn async_method_calls_works() {
     init_logger();
@@ -188,6 +203,7 @@ async fn async_method_calls_works() {
     }
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn slow_method_calls_works() {
     let addr = server().await;
@@ -199,12 +215,13 @@ async fn slow_method_calls_works() {
     assert_eq!(response, ok_response(JsonValue::String("Yawn!".to_owned()), Id::Num(123)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn pending_method_call_is_dropped_when_connection_closes() {
     init_logger();
 
-    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+    let (started_tx, started_rx) = reth_concurrency::_async::sync::oneshot::channel::<()>();
+    let (dropped_tx, dropped_rx) = reth_concurrency::_async::sync::oneshot::channel::<()>();
     let mut module = RpcModule::new(std::sync::Mutex::new(Some((started_tx, dropped_tx))));
     module
         .register_async_method("pending", |_, ctx| async move {
@@ -226,13 +243,14 @@ async fn pending_method_call_is_dropped_when_connection_closes() {
     client.close().await.unwrap();
     drop(client);
 
-    let dropped = tokio::time::timeout(Duration::from_secs(5), dropped_rx).await;
+    let dropped = reth_concurrency::_async::time::timeout(Duration::from_secs(5), dropped_rx).await;
     assert!(dropped.is_ok(), "method call kept running after the connection closed");
 
     handle.stop().unwrap();
     handle.stopped().await;
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn batch_method_call_works() {
     let addr = server().await;
@@ -251,6 +269,7 @@ async fn batch_method_call_works() {
     );
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn batch_method_call_where_some_calls_fail() {
     let addr = server().await;
@@ -271,6 +290,7 @@ async fn batch_method_call_where_some_calls_fail() {
     );
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn garbage_request_fails() {
     let addr = server().await;
@@ -309,6 +329,7 @@ async fn garbage_request_fails() {
     assert_eq!(response, parse_error(Id::Null));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn whitespace_is_not_significant() {
     init_logger();
@@ -343,6 +364,7 @@ async fn whitespace_is_not_significant() {
     assert_eq!(response, parse_error(Id::Null));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn single_method_call_with_params_works() {
     let addr = server().await;
@@ -353,6 +375,7 @@ async fn single_method_call_with_params_works() {
     assert_eq!(response, ok_response(JsonValue::Number(3.into()), Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn single_method_call_with_faulty_params_returns_err() {
     let addr = server().await;
@@ -364,6 +387,7 @@ async fn single_method_call_with_faulty_params_returns_err() {
     assert_eq!(response, expected);
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn single_method_call_with_faulty_context() {
     let addr = server_with_context().await;
@@ -374,6 +398,7 @@ async fn single_method_call_with_faulty_context() {
     assert_eq!(response, call_execution_failed("MyAppError", Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn single_method_call_with_ok_context() {
     let addr = server_with_context().await;
@@ -384,6 +409,7 @@ async fn single_method_call_with_ok_context() {
     assert_eq!(response, ok_response("ok".into(), Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn async_method_call_with_ok_context() {
     let addr = server_with_context().await;
@@ -394,6 +420,7 @@ async fn async_method_call_with_ok_context() {
     assert_eq!(response, ok_response("ok!".into(), Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn async_method_call_with_params() {
     let addr = server().await;
@@ -404,6 +431,7 @@ async fn async_method_call_with_params() {
     assert_eq!(response, ok_response(JsonValue::Number(3.into()), Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn async_method_call_that_fails() {
     let addr = server_with_context().await;
@@ -414,6 +442,7 @@ async fn async_method_call_that_fails() {
     assert_eq!(response, call_execution_failed("MyAppError", Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn single_method_send_binary() {
     let addr = server().await;
@@ -425,6 +454,7 @@ async fn single_method_send_binary() {
     assert_eq!(response, ok_response(JsonValue::Number(3.into()), Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn should_return_method_not_found() {
     let addr = server().await;
@@ -435,6 +465,7 @@ async fn should_return_method_not_found() {
     assert_eq!(response, method_not_found(Id::Str("foo".into())));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn invalid_json_id_missing_value() {
     let addr = server().await;
@@ -447,6 +478,7 @@ async fn invalid_json_id_missing_value() {
     assert_eq!(response, parse_error(Id::Null));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn shared_server_behavior_http_and_websocket_invalid_envelopes() {
     let addr = server().with_default_timeout().await.unwrap();
@@ -466,6 +498,7 @@ async fn shared_server_behavior_http_and_websocket_invalid_envelopes() {
     }
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn invalid_request_object() {
     let addr = server().await;
@@ -476,6 +509,7 @@ async fn invalid_request_object() {
     assert_eq!(response, invalid_request(Id::Num(1)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn unknown_field_is_ok() {
     let addr = server().await;
@@ -486,7 +520,7 @@ async fn unknown_field_is_ok() {
     assert_eq!(response, ok_response(JsonValue::String("hello".to_owned()), Id::Num(1)));
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn register_methods_works() {
     let mut module = RpcModule::new(());
     assert!(module.register_method("say_hello", |_, _| "lo").is_ok());
@@ -513,7 +547,7 @@ async fn register_methods_works() {
     );
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn register_same_subscribe_unsubscribe_is_err() {
     let mut module = RpcModule::new(());
     assert!(matches!(
@@ -527,6 +561,7 @@ async fn register_same_subscribe_unsubscribe_is_err() {
     ));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn parse_error_request_should_not_close_connection() {
     let addr = server().await;
@@ -542,6 +577,7 @@ async fn parse_error_request_should_not_close_connection() {
     assert_eq!(response2, ok_response(JsonValue::String("hello".to_owned()), Id::Num(33)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn invalid_request_should_not_close_connection() {
     let addr = server().await;
@@ -555,6 +591,7 @@ async fn invalid_request_should_not_close_connection() {
     assert_eq!(response, ok_response(JsonValue::String("hello".to_owned()), Id::Num(33)));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn valid_request_that_fails_to_execute_should_not_close_connection() {
     let addr = server().await;
@@ -579,7 +616,7 @@ async fn valid_request_that_fails_to_execute_should_not_close_connection() {
     assert_eq!(response, ok_response(JsonValue::String("hello".to_owned()), Id::Num(333)));
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_register_modules() {
     let cx = String::new();
     let mut mod1 = RpcModule::new(cx);
@@ -602,6 +639,7 @@ async fn can_register_modules() {
     assert_eq!(mod1.method_names().count(), 2);
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn unsubscribe_twice_should_indicate_error() {
     init_logger();
@@ -621,6 +659,7 @@ async fn unsubscribe_twice_should_indicate_error() {
     assert!(!unsub_2);
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn unsubscribe_wrong_sub_id_type() {
     init_logger();
@@ -636,6 +675,7 @@ async fn unsubscribe_wrong_sub_id_type() {
     assert!(!unsub);
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn custom_subscription_id_works() {
     #[derive(Debug, Clone)]
@@ -692,6 +732,7 @@ async fn custom_subscription_id_works() {
     assert_eq!(&unsub, r#"{"jsonrpc":"2.0","id":1,"result":true}"#);
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn disabled_batches() {
     // Disable batches support.
@@ -723,6 +764,7 @@ async fn disabled_batches() {
     server_handle.stopped().await;
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn batch_limit_works() {
     // Disable batches support.
@@ -754,6 +796,7 @@ async fn batch_limit_works() {
     server_handle.stopped().await;
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn invalid_batch_calls() {
     init_logger();
@@ -785,6 +828,7 @@ async fn invalid_batch_calls() {
     assert_eq!(response, parse_error(Id::Null));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn batch_with_mixed_calls() {
     init_logger();
@@ -804,6 +848,7 @@ async fn batch_with_mixed_calls() {
     assert_eq!(response, res);
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn batch_notif_without_params_works() {
     init_logger();
@@ -821,6 +866,7 @@ async fn batch_notif_without_params_works() {
     assert_eq!(response, res);
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn batch_subscription_is_answered_once() {
     init_logger();
@@ -838,11 +884,13 @@ async fn batch_subscription_is_answered_once() {
     assert_eq!(response, r#"[{"jsonrpc":"2.0","id":1,"result":3}]"#);
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn ws_server_backpressure_works() {
     init_logger();
 
-    let (backpressure_tx, mut backpressure_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let (backpressure_tx, mut backpressure_rx) =
+        reth_concurrency::_async::sync::mpsc::channel::<()>(1);
 
     let config = ServerConfig::builder().set_message_buffer_capacity(5).build();
     let server = ServerBuilder::with_config(config)
@@ -868,7 +916,7 @@ async fn ws_server_backpressure_works() {
                 let mut backpressure_signaled = false;
 
                 loop {
-                    tokio::select! {
+                    reth_concurrency::_async::select! {
                         biased;
                         _ = sink.closed() => {
                             // User closed connection.
@@ -938,6 +986,7 @@ async fn ws_server_backpressure_works() {
     assert!(seen_item_after_backpressure);
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn notif_is_ignored() {
     init_logger();
@@ -952,13 +1001,14 @@ async fn notif_is_ignored() {
         .is_err());
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn close_client_with_pending_calls_works() {
     const MAX_TIMEOUT: Duration = Duration::from_secs(60);
     const CONCURRENT_CALLS: usize = 10;
     init_logger();
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = reth_concurrency::_async::sync::mpsc::unbounded_channel();
 
     let (handle, addr) = server_with_infinite_call(tx, ServerConfig::default()).await;
     let mut client = WebSocketTestClient::new(addr).with_default_timeout().await.unwrap().unwrap();
@@ -982,13 +1032,14 @@ async fn close_client_with_pending_calls_works() {
     assert!(handle.stopped().with_timeout(MAX_TIMEOUT).await.is_ok());
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn drop_client_with_pending_calls_works() {
     const MAX_TIMEOUT: Duration = Duration::from_secs(60);
     const CONCURRENT_CALLS: usize = 10;
     init_logger();
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = reth_concurrency::_async::sync::mpsc::unbounded_channel();
     let (handle, addr) = server_with_infinite_call(tx, ServerConfig::default()).await;
 
     {
@@ -1011,8 +1062,9 @@ async fn drop_client_with_pending_calls_works() {
     assert!(handle.stopped().with_timeout(MAX_TIMEOUT).await.is_ok());
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 async fn server_with_infinite_call(
-    tx: tokio::sync::mpsc::UnboundedSender<()>,
+    tx: reth_concurrency::_async::sync::mpsc::UnboundedSender<()>,
     config: ServerConfig,
 ) -> (crate::ServerHandle, std::net::SocketAddr) {
     let server = ServerBuilder::with_config(config)
@@ -1037,6 +1089,7 @@ async fn server_with_infinite_call(
     (server.start(module), addr)
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn notification_id_classification_websocket_singles_and_mixed_batches() {
     use serde_json::json;
@@ -1117,6 +1170,7 @@ async fn notification_id_classification_websocket_singles_and_mixed_batches() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn ws_write_timeout_closes_unread_connection() {
     init_logger();
@@ -1133,7 +1187,7 @@ async fn ws_write_timeout_closes_unread_connection() {
     // The connection task is done and released its permit, so the only connection slot is free.
     async {
         while WebSocketTestClient::new(addr).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            reth_concurrency::_async::time::sleep(Duration::from_millis(50)).await;
         }
     }
     .with_timeout(FLOOD_WRITE_TIMEOUT * 10)
@@ -1150,6 +1204,7 @@ async fn ws_write_timeout_closes_unread_connection() {
     server_handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn ws_write_timeout_keeps_reading_connection() {
     init_logger();
@@ -1170,15 +1225,21 @@ async fn ws_write_timeout_keeps_reading_connection() {
     server_handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 const FLOOD_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 const FLOOD_SUBSCRIBE: &str = r#"{"jsonrpc":"2.0","method":"subscribe_flood","params":[],"id":1}"#;
 
 /// Starts a server that allows a single connection and whose `subscribe_flood` subscription sends
 /// 64 KiB notifications as fast as the connection accepts them. The returned receiver yields once
 /// a subscription ends.
-async fn server_with_flooding_subscription(
-) -> (crate::ServerHandle, std::net::SocketAddr, tokio::sync::mpsc::UnboundedReceiver<()>) {
+#[cfg(not(all(feature = "fuzz", dst)))]
+async fn server_with_flooding_subscription() -> (
+    crate::ServerHandle,
+    std::net::SocketAddr,
+    reth_concurrency::_async::sync::mpsc::UnboundedReceiver<()>,
+) {
     let config = ServerConfig::builder()
         .max_connections(1)
         .set_message_buffer_capacity(4)
@@ -1191,7 +1252,7 @@ async fn server_with_flooding_subscription(
         .unwrap()
         .unwrap();
 
-    let (ended_tx, ended_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (ended_tx, ended_rx) = reth_concurrency::_async::sync::mpsc::unbounded_channel();
     let mut module = RpcModule::new(ended_tx);
     module
         .register_subscription(
@@ -1212,6 +1273,7 @@ async fn server_with_flooding_subscription(
     (server.start(module), addr, ended_rx)
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn panicking_call_returns_internal_error() {
     init_logger();
@@ -1246,6 +1308,7 @@ async fn panicking_call_returns_internal_error() {
     handle.stopped().await;
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn ws_in_flight_calls_are_bounded() {
     const LIMIT: usize = 4;
@@ -1260,8 +1323,8 @@ async fn ws_in_flight_calls_are_bounded() {
         .unwrap();
 
     // Every call reports its start and then waits until the test releases it.
-    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
-    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let (started_tx, mut started_rx) = reth_concurrency::_async::sync::mpsc::unbounded_channel();
+    let release = Arc::new(reth_concurrency::_async::sync::Semaphore::new(0));
     let mut module = RpcModule::new((started_tx, release.clone()));
     module
         .register_async_method("blocked_call", |_, ctx| async move {
@@ -1300,12 +1363,13 @@ async fn ws_in_flight_calls_are_bounded() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn ws_waiting_for_call_permit_observes_server_stop() {
     const LIMIT: usize = 4;
     init_logger();
 
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = reth_concurrency::_async::sync::mpsc::unbounded_channel();
     let config = ServerConfig::builder().set_message_buffer_capacity(LIMIT as u32).build();
     let (handle, addr) = server_with_infinite_call(tx, config).await;
 
@@ -1328,6 +1392,7 @@ async fn ws_waiting_for_call_permit_observes_server_stop() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn ws_connection_cannot_unsubscribe_in_process_subscription() {
     init_logger();
@@ -1380,6 +1445,7 @@ async fn ws_connection_cannot_unsubscribe_in_process_subscription() {
     assert_eq!(resp, r#"{"jsonrpc":"2.0","id":2,"result":true}"#);
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn connection_of_another_server_cannot_unsubscribe() {
     init_logger();
@@ -1437,6 +1503,7 @@ async fn connection_of_another_server_cannot_unsubscribe() {
     assert_eq!(&unsub, r#"{"jsonrpc":"2.0","id":3,"result":true}"#);
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn batch_array_entries_are_invalid_requests() {
     init_logger();
@@ -1465,6 +1532,7 @@ async fn batch_array_entries_are_invalid_requests() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn batch_limit_applies_while_reading() {
     init_logger();
@@ -1506,6 +1574,7 @@ async fn batch_limit_applies_while_reading() {
     handle.stopped().await;
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn only_json_whitespace_is_skipped_before_request() {
     init_logger();
@@ -1537,6 +1606,7 @@ async fn only_json_whitespace_is_skipped_before_request() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn subscription_response_respects_max_response_body_size() {
     init_logger();
@@ -1579,6 +1649,7 @@ async fn subscription_response_respects_max_response_body_size() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn ws_stalled_frame_closes_connection() {
     init_logger();
@@ -1600,6 +1671,7 @@ async fn ws_stalled_frame_closes_connection() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn ws_pongs_keep_silent_connection_open() {
     init_logger();
@@ -1607,7 +1679,7 @@ async fn ws_pongs_keep_silent_connection_open() {
     let mut module = RpcModule::new(());
     module
         .register_async_method("slow", |_, _| async {
-            tokio::time::sleep(PING_INTERVAL * 4).await;
+            reth_concurrency::_async::time::sleep(PING_INTERVAL * 4).await;
             "done"
         })
         .unwrap();
@@ -1623,9 +1695,11 @@ async fn ws_pongs_keep_silent_connection_open() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 const PING_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Starts a server for `module` that pings its WebSocket connections every [`PING_INTERVAL`].
+#[cfg(not(all(feature = "fuzz", dst)))]
 async fn server_with_ping_interval(
     module: RpcModule<()>,
 ) -> (crate::ServerHandle, std::net::SocketAddr) {
@@ -1641,6 +1715,7 @@ async fn server_with_ping_interval(
     (server.start(module), addr)
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn ws_fragmented_oversized_message_closes_connection() {
     init_logger();
@@ -1681,10 +1756,12 @@ async fn ws_fragmented_oversized_message_closes_connection() {
 
 /// A frame with a payload below 126 bytes, masked with a zero key, which leaves the payload as it
 /// is.
+#[cfg(not(all(feature = "fuzz", dst)))]
 fn masked_frame(fin_and_opcode: u8, payload: &[u8]) -> Vec<u8> {
     [&[fin_and_opcode, 0x80 | payload.len() as u8, 0, 0, 0, 0], payload].concat()
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn ws_request_fragments_around_pong_are_answered() {
     init_logger();
@@ -1715,6 +1792,7 @@ async fn ws_request_fragments_around_pong_are_answered() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn ws_large_response_is_sent_in_one_frame() {
     init_logger();
@@ -1763,6 +1841,7 @@ async fn ws_large_response_is_sent_in_one_frame() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn ws_pings_are_not_read_while_pongs_are_unwritten() {
     init_logger();
@@ -1787,6 +1866,7 @@ async fn ws_pings_are_not_read_while_pongs_are_unwritten() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn ws_pings_do_not_restart_read_timeout() {
     init_logger();
@@ -1798,9 +1878,9 @@ async fn ws_pings_do_not_restart_read_timeout() {
 
     // The client pings but answers no ping of the server, so the read timeout closes the
     // connection. A ping written after that may reset it, so only the end of the read is checked.
-    let pings = tokio::spawn(async move {
+    let pings = reth_concurrency::_async::spawn(async move {
         while write.write_all(&masked_frame(0x89, &[])).await.is_ok() {
-            tokio::time::sleep(PING_INTERVAL / 4).await;
+            reth_concurrency::_async::time::sleep(PING_INTERVAL / 4).await;
         }
     });
     let mut received = Vec::new();
@@ -1811,6 +1891,7 @@ async fn ws_pings_do_not_restart_read_timeout() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[test_case(b"\x03\xe8", b"\x03\xe8"; "normal")]
 #[test_case(b"\x03\xe9bye", b"\x03\xe9bye"; "going away with reason")]
 #[test_case(b"", b""; "empty close")]
@@ -1834,6 +1915,7 @@ async fn ws_client_close_is_answered(payload: &[u8], reply: &[u8]) {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn ws_upgrade_accepts_listed_tokens() {
     init_logger();
@@ -1874,6 +1956,7 @@ async fn ws_upgrade_accepts_listed_tokens() {
     handle.stopped().with_default_timeout().await.unwrap();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test]
 async fn ws_pings_before_request_are_answered() {
     init_logger();

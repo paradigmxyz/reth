@@ -6,6 +6,13 @@ use alloy_primitives::B256;
 use enr::Enr;
 use futures::StreamExt;
 use parking_lot::Mutex;
+use reth_concurrency::_async::{
+    stream::wrappers::UnboundedReceiverStream,
+    sync::{
+        mpsc::{self, UnboundedSender},
+        oneshot,
+    },
+};
 use reth_discv4::{Discv4, NatResolver};
 use reth_discv5::Discv5;
 use reth_eth_wire::{
@@ -32,11 +39,6 @@ use std::{
         Arc,
     },
 };
-use tokio::sync::{
-    mpsc::{self, UnboundedSender},
-    oneshot,
-};
-use tokio_stream::wrappers::UnboundedReceiverStream;
 
 /// A _shareable_ network frontend. Used to interact with the network.
 ///

@@ -46,6 +46,7 @@ use crate::{
     StageSet, StageSetBuilder,
 };
 use alloy_primitives::B256;
+use reth_concurrency::_async::sync::watch;
 use reth_config::config::StageConfig;
 use reth_consensus::FullConsensus;
 use reth_evm::ConfigureEvm;
@@ -55,7 +56,6 @@ use reth_provider::HeaderSyncGapProvider;
 use reth_prune_types::{PruneMode, PruneModes};
 use reth_stages_api::Stage;
 use std::sync::Arc;
-use tokio::sync::watch;
 
 /// A set containing all stages to run a fully syncing instance of reth.
 ///

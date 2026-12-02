@@ -12,6 +12,7 @@ description = "Types supporting implementation of 'eth' namespace RPC server API
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-chainspec.workspace = true
 reth-chain-state.workspace = true
 reth-errors.workspace = true
@@ -49,8 +50,6 @@ jsonrpsee-types.workspace = true
 
 # async
 futures.workspace = true
-tokio.workspace = true
-tokio-stream.workspace = true
 reqwest.workspace = true
 
 # metrics
@@ -82,5 +81,9 @@ fuzz = [
     "reth-evm/fuzz",
     "reth-rpc-server-types/fuzz",
     "reth-trie-common/fuzz",
+    "jsonrpsee-core/fuzz",
+    "reth-metrics/fuzz",
+    "reth-storage-api/fuzz",
+    "reth-transaction-pool/fuzz",
 ]
 js-tracer = ["evm2-inspectors/js-tracer"]

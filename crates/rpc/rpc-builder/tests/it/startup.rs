@@ -1,26 +1,34 @@
 //! Startup tests
 
+#[cfg(not(all(feature = "fuzz", dst)))]
+use crate::utils::{
+    launch_http, launch_http_ws_same_port, launch_ws, test_address, test_rpc_builder,
+};
+#[cfg(not(all(feature = "fuzz", dst)))]
 use alloy_rpc_types_engine::Claims;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use http::header::ACCESS_CONTROL_ALLOW_ORIGIN;
+#[cfg(not(all(feature = "fuzz", dst)))]
+use jsonrpsee::Methods;
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_rpc_builder::{
+    error::{RpcError, ServerKind, WsHttpSamePortError},
+    RpcServerConfig, TransportRpcModuleConfig,
+};
+#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_rpc_layer::JwtSecret;
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_rpc_server_types::RethRpcModule;
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_tokio_util::EventSender;
+#[cfg(not(all(feature = "fuzz", dst)))]
 use std::{
     collections::{HashMap, HashSet},
     io,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use jsonrpsee::Methods;
-use reth_rpc_builder::{
-    error::{RpcError, ServerKind, WsHttpSamePortError},
-    RpcServerConfig, TransportRpcModuleConfig,
-};
-use reth_rpc_server_types::RethRpcModule;
-use reth_tokio_util::EventSender;
-
-use crate::utils::{
-    launch_http, launch_http_ws_same_port, launch_ws, test_address, test_rpc_builder,
-};
-
+#[cfg(not(all(feature = "fuzz", dst)))]
 fn is_addr_in_use_kind(err: &RpcError, kind: ServerKind) -> bool {
     match err {
         RpcError::AddressAlreadyInUse { kind: k, error } => {
@@ -30,6 +38,7 @@ fn is_addr_in_use_kind(err: &RpcError, kind: ServerKind) -> bool {
     }
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_rpc_modules_per_transport() {
     let builder = test_rpc_builder();
@@ -57,6 +66,7 @@ async fn test_rpc_modules_per_transport() {
     assert_eq!(namespaces(modules.ws_methods(|_| true).unwrap()).await, expected(["net", "rpc"]));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_http_addr_in_use() {
     let handle = launch_http(vec![RethRpcModule::Admin]).await;
@@ -74,6 +84,7 @@ async fn test_http_addr_in_use() {
     assert!(is_addr_in_use_kind(&err, ServerKind::Http(addr)), "{err}");
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_ws_addr_in_use() {
     let handle = launch_ws(vec![RethRpcModule::Admin]).await;
@@ -90,6 +101,7 @@ async fn test_ws_addr_in_use() {
     assert!(is_addr_in_use_kind(&err, ServerKind::WS(addr)), "{err}");
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_launch_same_port() {
     let handle = launch_http_ws_same_port(vec![RethRpcModule::Admin]).await;
@@ -98,6 +110,7 @@ async fn test_launch_same_port() {
     assert_eq!(ws_addr, http_addr);
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_launch_same_port_different_modules() {
     let builder = test_rpc_builder();
@@ -122,6 +135,7 @@ async fn test_launch_same_port_different_modules() {
     ));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_launch_same_port_same_cors() {
     let builder = test_rpc_builder();
@@ -144,6 +158,7 @@ async fn test_launch_same_port_same_cors() {
     assert!(res.is_ok());
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_launch_same_port_different_cors() {
     let builder = test_rpc_builder();
@@ -170,6 +185,7 @@ async fn test_launch_same_port_different_cors() {
     ));
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_ws_upgrade_origin_allowlist() {
     for with_jwt in [false, true] {

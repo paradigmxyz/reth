@@ -1,5 +1,5 @@
 use crate::EventStream;
-use tokio::sync::broadcast::{self, Sender};
+use reth_concurrency::_async::sync::broadcast::{self, Sender};
 use tracing::trace;
 
 const DEFAULT_SIZE_BROADCAST_CHANNEL: usize = 2000;
@@ -50,13 +50,13 @@ impl<T: Clone + Send + Sync + 'static> EventSender<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::{
+    use reth_concurrency::_async::{
         task,
         time::{timeout, Duration},
     };
     use tokio_stream::StreamExt;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_event_broadcast_to_listener() {
         let sender = EventSender::default();
 
@@ -71,7 +71,7 @@ mod tests {
         assert_eq!(received_event, Some("event1"));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_event_no_listener() {
         let sender = EventSender::default();
 
@@ -82,7 +82,7 @@ mod tests {
         // (this test passes if it runs without errors).
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_multiple_listeners_receive_event() {
         let sender = EventSender::default();
 
@@ -101,7 +101,7 @@ mod tests {
         assert_eq!(event2, Some("event3"));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_bounded_channel_size() {
         // Create a channel with size 2
         let sender = EventSender::new(2);
@@ -122,14 +122,14 @@ mod tests {
         assert_eq!(received_event2, Some("event6"));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_event_listener_timeout() {
         let sender = EventSender::default();
         let mut listener = sender.new_listener();
 
         // Broadcast an event asynchronously
         task::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            reth_concurrency::_async::time::sleep(Duration::from_millis(50)).await;
             sender.notify("delayed_event");
         });
 

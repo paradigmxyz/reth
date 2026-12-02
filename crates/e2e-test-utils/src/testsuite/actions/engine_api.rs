@@ -106,7 +106,10 @@ where
                         );
                         retries += 1;
                         if retries < MAX_RETRIES {
-                            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                            reth_concurrency::_async::time::sleep(
+                                reth_concurrency::_async::time::Duration::from_millis(100),
+                            )
+                            .await;
                         }
                     }
                     Err(e) => return Err(e.into()),

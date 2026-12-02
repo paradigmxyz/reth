@@ -2,9 +2,8 @@ use remote_exex::proto::{
     self,
     remote_ex_ex_server::{RemoteExEx, RemoteExExServer},
 };
+use reth_concurrency::_async::{stream::wrappers::ReceiverStream, sync::mpsc};
 use reth_node_ethereum::EthereumNode;
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::{transport::Server, Request, Response, Status};
 
 struct ExExService {}

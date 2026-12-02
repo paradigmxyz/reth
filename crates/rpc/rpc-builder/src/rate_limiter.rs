@@ -1,14 +1,17 @@
 //! [`jsonrpsee`] helper layer for rate limiting certain methods.
 
 use jsonrpsee::{server::middleware::rpc::RpcServiceT, types::Request, MethodResponse};
+use reth_concurrency::_async::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    util::sync::PollSemaphore,
+};
 use std::{
     future::Future,
     pin::Pin,
     sync::Arc,
     task::{ready, Context, Poll},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio_util::{either::Either, sync::PollSemaphore};
+use tokio_util::either::Either;
 use tower::Layer;
 
 /// Rate limiter for the RPC server.
@@ -142,12 +145,12 @@ mod tests {
         types::Id,
         ResponsePayload,
     };
+    use reth_concurrency::_async::util::sync::CancellationToken;
     use std::{
         future::poll_fn,
         pin::pin,
         sync::atomic::{AtomicUsize, Ordering},
     };
-    use tokio_util::sync::CancellationToken;
 
     /// Counts the calls that reach it and completes them once `gate` is cancelled.
     #[derive(Clone, Default)]
@@ -186,7 +189,7 @@ mod tests {
         poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn limited_call_reaches_inner_service_with_permit() {
         let inner = GatedService::default();
         let service = RpcRequestRateLimiter::new(1).layer(inner.clone());

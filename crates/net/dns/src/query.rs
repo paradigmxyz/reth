@@ -237,7 +237,7 @@ async fn lookup_with_timeout<R: Resolver>(
     query: &str,
     timeout: Duration,
 ) -> LookupResult<Option<String>> {
-    tokio::time::timeout(timeout, r.lookup_txt(query))
+    reth_concurrency::_async::time::timeout(timeout, r.lookup_txt(query))
         .await
         .map_err(|_| LookupError::RequestTimedOut)
 }
@@ -252,7 +252,7 @@ mod tests {
         BASE32_NOPAD.encode(&keccak256(entry_txt.as_bytes()).as_slice()[..16])
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_rate_limit() {
         let resolver = Arc::new(MapResolver::default());
         let config = DnsDiscoveryConfig::default();
@@ -284,7 +284,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_timeouts() {
         let config =
             DnsDiscoveryConfig { lookup_timeout: Duration::from_millis(500), ..Default::default() };

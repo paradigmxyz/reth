@@ -6,7 +6,8 @@ use crate::{
 };
 use alloy_primitives::hex;
 use bytes::{Bytes, BytesMut};
-use futures::{Sink, SinkExt, Stream};
+use futures::{Sink, SinkExt, Stream, StreamExt};
+use reth_concurrency::_async::time::timeout;
 use reth_eth_wire_types::{
     DisconnectReason, EthMessage, EthNetworkPrimitives, ProtocolMessage, StatusMessage,
     UnifiedStatus,
@@ -14,8 +15,6 @@ use reth_eth_wire_types::{
 use reth_ethereum_forks::ForkFilter;
 use reth_primitives_traits::GotExpected;
 use std::{fmt::Debug, future::Future, pin::Pin, time::Duration};
-use tokio::time::timeout;
-use tokio_stream::StreamExt;
 use tracing::{debug, trace};
 
 /// A trait that knows how to perform the P2P handshake.

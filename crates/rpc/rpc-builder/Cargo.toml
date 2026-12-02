@@ -12,6 +12,7 @@ description = "Helpers for configuring RPC"
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-primitives-traits.workspace = true
 reth-ipc.workspace = true
@@ -52,13 +53,14 @@ serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 tracing.workspace = true
 tokio-util = { workspace = true }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
 alloy-provider = { workspace = true, features = ["ws", "ipc"] }
 alloy-network.workspace = true
 alloy-rpc-client = { workspace = true, features = ["reqwest", "ws", "ipc"] }
 alloy-transport.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread"] }
+reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-ethereum-primitives.workspace = true
 reth-network-peers.workspace = true
 reth-evm-ethereum.workspace = true
@@ -86,3 +88,31 @@ alloy-rpc-types-mev.workspace = true
 serde_json.workspace = true
 clap = { workspace = true, features = ["derive"] }
 reqwest.workspace = true
+
+[features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "jsonrpsee-test-utils/fuzz",
+    "reth-chain-state/fuzz",
+    "reth-engine-primitives/fuzz",
+    "reth-evm/fuzz",
+    "reth-evm-ethereum/fuzz",
+    "reth-ipc/fuzz",
+    "reth-metrics/fuzz",
+    "reth-node-core/fuzz",
+    "reth-node-ethereum/fuzz",
+    "reth-payload-builder/fuzz",
+    "reth-payload-primitives/fuzz",
+    "reth-provider/fuzz",
+    "reth-rpc/fuzz",
+    "reth-rpc-engine-api/fuzz",
+    "reth-rpc-eth-api/fuzz",
+    "reth-rpc-eth-types/fuzz",
+    "reth-rpc-layer/fuzz",
+    "reth-rpc-server-types/fuzz",
+    "reth-storage-api/fuzz",
+    "reth-tasks/fuzz",
+    "reth-tokio-util/fuzz",
+    "reth-transaction-pool/fuzz",
+    "reth-trie-common/fuzz",
+]

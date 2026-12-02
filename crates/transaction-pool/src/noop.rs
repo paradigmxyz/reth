@@ -21,10 +21,10 @@ use alloy_eips::{
     eip7594::{BlobCellMask, BlobTransactionSidecarVariant},
 };
 use alloy_primitives::{map::AddressSet, Address, TxHash, B256, U256};
+use reth_concurrency::_async::sync::{mpsc, mpsc::Receiver};
 use reth_eth_wire_types::HandleMempoolData;
 use reth_primitives_traits::Recovered;
 use std::{marker::PhantomData, sync::Arc};
-use tokio::sync::{mpsc, mpsc::Receiver};
 
 /// A [`TransactionPool`] implementation that does nothing.
 ///

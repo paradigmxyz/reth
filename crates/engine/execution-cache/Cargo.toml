@@ -20,7 +20,7 @@ reth-evm = { workspace = true, features = ["std"] }
 reth-metrics = { workspace = true, features = ["common"] }
 reth-primitives-traits = { workspace = true, features = ["std", "dashmap"] }
 reth-storage-api.workspace = true
-reth-concurrency = { workspace = true, features = ["std"] }
+reth-concurrency = { workspace = true, features = ["std", "fast-time"] }
 reth-trie-common.workspace = true
 tracing.workspace = true
 
@@ -35,6 +35,8 @@ fuzz = [
     "reth-evm/fuzz",
     "reth-provider/fuzz",
     "reth-trie-common/fuzz",
+    "reth-metrics/fuzz",
+    "reth-storage-api/fuzz",
 ]
 test-utils = [
     "reth-primitives-traits/test-utils",

@@ -219,7 +219,7 @@ mod tests {
 
     type Body = http_body_util::Full<bytes::Bytes>;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn body_to_bytes_size_limit_works() {
         let headers = http::header::HeaderMap::new();
         let body = Body::from(vec![0; 128]);

@@ -92,7 +92,6 @@ use alloy_primitives::{
     map::{AddressSet, B256Set},
     Address, TxHash, B256,
 };
-use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use reth_eth_wire_types::HandleMempoolData;
 use reth_execution_types::ChangedAccount;
 
@@ -100,6 +99,10 @@ use alloy_eips::{
     eip2718::Encodable2718,
     eip7594::{BlobSidecarEncoding, BlobTransactionSidecarVariant},
     Typed2718,
+};
+use reth_concurrency::{
+    _async::sync::mpsc,
+    sync::parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 use reth_primitives_traits::Recovered;
 use rustc_hash::FxHashMap;
@@ -111,7 +114,6 @@ use std::{
     },
     time::Instant,
 };
-use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 mod events;
 pub use best::{BestTransactionFilter, BestTransactionsWithPrioritizedSenders};
@@ -1784,8 +1786,8 @@ mod tests {
     };
     use alloy_primitives::{Address, B256};
     use futures_util::{FutureExt, StreamExt};
+    use reth_concurrency::_async::sync::mpsc::error::TryRecvError;
     use std::sync::Arc;
-    use tokio::sync::mpsc::error::TryRecvError;
 
     /// Inserts a transaction with an explicit validator snapshot, without running maintenance.
     fn insert_with_state_nonce(pool: &TestPool, nonce: u64, state_nonce: u64, propagate: bool) {
@@ -1816,7 +1818,7 @@ mod tests {
         nonces
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn all_transactions_by_sender_across_reclassification() {
         let pool = testing_pool();
         let sender = Address::with_last_byte(1);

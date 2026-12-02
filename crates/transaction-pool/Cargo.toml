@@ -12,6 +12,8 @@ description = "Transaction pool implementation"
 workspace = true
 
 [dependencies]
+tokio-stream.workspace = true
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-chain-state.workspace = true
 reth-ethereum-primitives.workspace = true
@@ -36,8 +38,6 @@ alloy-consensus = { workspace = true, features = ["kzg"] }
 futures-util.workspace = true
 parking_lot.workspace = true
 pin-project.workspace = true
-tokio = { workspace = true, features = ["sync"] }
-tokio-stream.workspace = true
 
 # metrics
 reth-metrics.workspace = true
@@ -62,6 +62,7 @@ proptest = { workspace = true, optional = true }
 proptest-arbitrary-interop = { workspace = true, optional = true }
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 evm2.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-tracing.workspace = true
@@ -72,12 +73,22 @@ proptest.workspace = true
 proptest-arbitrary-interop.workspace = true
 assert_matches.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
 futures.workspace = true
 criterion.workspace = true
 reth-transaction-pool = { workspace = true, features = ["test-utils"] }
 
 [features]
+fuzz = [
+    "reth-chain-state/fuzz",
+    "reth-evm/fuzz",
+    "reth-evm-ethereum/fuzz",
+    "reth-storage-api/fuzz",
+    "reth-tasks/fuzz",
+    "reth-metrics/fuzz",
+    "reth-concurrency/fuzz",
+    "reth-provider/fuzz",
+    "reth-transaction-pool/fuzz",
+]
 serde = [
     "reth-execution-types/serde",
     "reth-eth-wire-types/serde",
@@ -110,6 +121,7 @@ test-utils = [
     "reth-evm-ethereum/test-utils",
     "reth-tasks/test-utils",
     "reth-transaction-pool/test-utils",
+    "reth-concurrency/test-utils",
 ]
 arbitrary = [
     "proptest",

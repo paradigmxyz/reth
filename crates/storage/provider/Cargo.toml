@@ -25,7 +25,7 @@ reth-db = { workspace = true, features = ["mdbx"] }
 reth-db-api.workspace = true
 reth-prune-types.workspace = true
 reth-stages-types.workspace = true
-reth-concurrency = { workspace = true, features = ["std"] }
+reth-concurrency = { workspace = true, features = ["std", "async"] }
 reth-tasks = { workspace = true, features = ["rayon"] }
 reth-trie = { workspace = true, features = ["metrics"] }
 reth-trie-db = { workspace = true, features = ["metrics"] }
@@ -57,7 +57,6 @@ parking_lot.workspace = true
 smallvec.workspace = true
 strum.workspace = true
 eyre.workspace = true
-tokio = { workspace = true, features = ["sync"], optional = true }
 
 # test-utils
 reth-ethereum-engine-primitives = { workspace = true, optional = true }
@@ -69,6 +68,7 @@ rocksdb.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-db = { workspace = true, features = ["test-utils"] }
 reth-primitives-traits = { workspace = true, features = ["arbitrary", "test-utils"] }
 reth-chain-state = { workspace = true, features = ["test-utils"] }
@@ -82,10 +82,10 @@ tempfile.workspace = true
 assert_matches.workspace = true
 rand.workspace = true
 
-tokio = { workspace = true, features = ["sync", "macros", "rt-multi-thread"] }
-
 [features]
 fuzz = [
+    "reth-storage-api/fuzz",
+    "reth-metrics/fuzz",
     "reth-trie/fuzz",
     "reth-chain-state/fuzz",
     "reth-tasks/fuzz",
@@ -110,7 +110,7 @@ test-utils = [
     "reth-stages-types/test-utils",
     "reth-tasks/test-utils",
     "reth-concurrency/test-utils",
-    "dep:tokio",
+    "reth-concurrency/async",
 ]
 account-ext = [
     "reth-stages-types/account-ext",

@@ -2,11 +2,13 @@ use remote_exex::proto::{
     self,
     remote_ex_ex_server::{RemoteExEx, RemoteExExServer},
 };
+use reth_concurrency::_async::{
+    stream::wrappers::ReceiverStream,
+    sync::{broadcast, mpsc},
+};
 use reth_exex::ExExNotification;
 use reth_node_ethereum::EthereumNode;
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc};
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::{transport::Server, Request, Response, Status};
 
 #[expect(dead_code)]

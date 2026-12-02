@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+reth-concurrency = { git = "https://github.com/paradigmxyz/reth.git", features = ["async"] }
 # reth
 reth = { git = "https://github.com/paradigmxyz/reth.git" }
 reth-exex = { git = "https://github.com/paradigmxyz/reth.git", features = ["serde"] }
@@ -12,8 +13,6 @@ reth-node-api = { git = "https://github.com/paradigmxyz/reth.git" }
 reth-tracing = { git = "https://github.com/paradigmxyz/reth.git" }
 
 # async
-tokio = { version = "1", features = ["full"] }
-tokio-stream = "0.1"
 futures-util = "0.3"
 
 # grpc
@@ -50,3 +49,6 @@ path = "src/exex.rs"
 [[bin]]
 name = "consumer"
 path = "src/consumer.rs"
+
+[features]
+fuzz = ["reth-exex/fuzz", "reth-node-ethereum/fuzz", "reth-concurrency/fuzz"]

@@ -8,9 +8,9 @@ use alloy_provider::{
 use alloy_rpc_types_engine::PayloadExtras;
 use alloy_transport::TransportResult;
 use futures::{future::BoxFuture, stream::BoxStream, StreamExt};
+use reth_concurrency::_async::sync::mpsc::Sender;
 use reth_node_api::ExecutionPayload;
 use std::sync::Arc;
-use tokio::sync::mpsc::Sender;
 use tracing::{debug, warn};
 
 /// Block provider that fetches new blocks from an RPC endpoint using a connection that supports
@@ -59,7 +59,7 @@ where
                 if tx.is_closed() {
                     return;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(5)).await;
                 continue
             };
 

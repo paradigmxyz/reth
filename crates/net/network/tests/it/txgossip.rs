@@ -2,6 +2,7 @@
 use crate::utils::{funded_transaction, poll_until};
 use alloy_consensus::TxLegacy;
 use alloy_primitives::{map::B256Set, Signature, TxHash, U256};
+use reth_concurrency::_async::join;
 use reth_ethereum_primitives::TransactionSigned;
 use reth_network::{
     test_utils::{PeerHandle, Testnet},
@@ -14,9 +15,8 @@ use reth_network_api::{PeerId, PeerKind, PeersInfo};
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use reth_transaction_pool::{test_utils::TransactionGenerator, PoolTransaction, TransactionPool};
 use std::{sync::Arc, time::Duration};
-use tokio::join;
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_tx_gossip() {
     reth_tracing::init_test_tracing();
 
@@ -37,7 +37,7 @@ async fn test_tx_gossip() {
     assert_eq!(peer1_tx_listener.recv().await.unwrap(), hash);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_tx_propagation_policy_trusted_only() {
     reth_tracing::init_test_tracing();
 
@@ -84,7 +84,7 @@ async fn test_tx_propagation_policy_trusted_only() {
     assert!(buff.contains(&outcome_1.hash));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_tx_ingress_policy_trusted_only() {
     reth_tracing::init_test_tracing();
 
@@ -133,7 +133,7 @@ async fn test_tx_ingress_policy_trusted_only() {
     assert!(buff.contains(&outcome_1.hash));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_tx_propagation_policy_trusted_only_on_connect() {
     reth_tracing::init_test_tracing();
 
@@ -164,7 +164,7 @@ async fn test_tx_propagation_policy_trusted_only_on_connect() {
     assert!(!announced.contains(&pending));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_tx_propagation_policy_trusted_only_get_pooled_transactions() {
     reth_tracing::init_test_tracing();
 
@@ -206,7 +206,7 @@ async fn test_tx_propagation_policy_trusted_only_get_pooled_transactions() {
     assert_eq!(txs.iter().map(|tx| *tx.hash()).collect::<Vec<_>>(), vec![pending]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_4844_tx_gossip_penalization() {
     reth_tracing::init_test_tracing();
 
@@ -246,7 +246,7 @@ async fn test_4844_tx_gossip_penalization() {
     assert!(peer1_tx_listener.try_recv().is_err());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_sending_invalid_transactions() {
     reth_tracing::init_test_tracing();
 
@@ -276,11 +276,13 @@ async fn test_sending_invalid_transactions() {
 
     // The listener also receives connection events, and PeerAdded can still be queued after
     // connect_peers returns. Wait specifically for the disconnect after bad transaction spam.
-    let (peer_id, _) =
-        tokio::time::timeout(Duration::from_secs(10), peer1_events.next_session_closed())
-            .await
-            .expect("peer did not disconnect after invalid transaction spam")
-            .expect("network event stream ended before disconnect");
+    let (peer_id, _) = reth_concurrency::_async::time::timeout(
+        Duration::from_secs(10),
+        peer1_events.next_session_closed(),
+    )
+    .await
+    .expect("peer did not disconnect after invalid transaction spam")
+    .expect("network event stream ended before disconnect");
     assert_eq!(peer_id, *peer0.peer_id());
 
     // ensure txs never made it to the pool

@@ -12,6 +12,7 @@ description = "reth metrics utilities"
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, optional = true, features = ["async"] }
 # metrics
 metrics.workspace = true
 metrics-derive.workspace = true
@@ -20,12 +21,11 @@ metrics-derive.workspace = true
 reth-primitives-traits = { workspace = true, optional = true }
 
 # async
-tokio = { workspace = true, features = ["sync"], optional = true }
 futures = { workspace = true, optional = true }
-tokio-util = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
 [features]
-common = ["tokio", "futures", "tokio-util", "reth-primitives-traits"]
+fuzz = ["reth-concurrency?/fuzz"]
+common = ["dep:reth-concurrency", "futures", "reth-primitives-traits"]

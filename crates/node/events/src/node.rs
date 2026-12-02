@@ -9,6 +9,7 @@ use alloy_primitives::{BlockNumber, B256};
 use alloy_rpc_types_engine::ForkchoiceState;
 use futures::Stream;
 use reth_cli_util::parsers::format_duration;
+use reth_concurrency::_async::time::Interval;
 use reth_engine_primitives::{ConsensusEngineEvent, ForkchoiceStatus, SlowBlockInfo};
 use reth_network_api::PeersInfo;
 use reth_primitives_traits::{format_gas, format_gas_throughput, BlockBody, NodePrimitives};
@@ -22,7 +23,6 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::time::Interval;
 use tracing::{debug, info, warn};
 
 /// Interval of reporting node state.
@@ -461,9 +461,11 @@ pub async fn handle_events<E, N: NodePrimitives>(
 {
     let state = NodeState::new(peers_info, latest_block_number);
 
-    let start = tokio::time::Instant::now() + Duration::from_secs(3);
-    let mut info_interval = tokio::time::interval_at(start, INFO_MESSAGE_INTERVAL);
-    info_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let start = reth_concurrency::_async::time::Instant::now() + Duration::from_secs(3);
+    let mut info_interval =
+        reth_concurrency::_async::time::interval_at(start, INFO_MESSAGE_INTERVAL);
+    info_interval
+        .set_missed_tick_behavior(reth_concurrency::_async::time::MissedTickBehavior::Delay);
 
     let handler = EventHandler { state, events, info_interval };
     handler.await

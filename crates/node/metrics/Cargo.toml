@@ -8,6 +8,7 @@ homepage.workspace = true
 repository.workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-metrics.workspace = true
 reth-tasks.workspace = true
 
@@ -42,6 +43,7 @@ tikv-jemalloc-ctl = { workspace = true, optional = true, features = ["stats"] }
 procfs = { version = "0.18.0", default-features = false }
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 socket2.workspace = true
 flate2.workspace = true
 
@@ -49,6 +51,7 @@ flate2.workspace = true
 workspace = true
 
 [features]
+fuzz = ["reth-concurrency/fuzz", "jsonrpsee-server/fuzz", "reth-metrics/fuzz", "reth-tasks/fuzz"]
 jemalloc = ["dep:tikv-jemalloc-ctl"]
 jemalloc-prof = ["jemalloc", "dep:jemalloc_pprof", "dep:mappings", "dep:pprof_util", "dep:reth-fs-util", "dep:tempfile"]
 jemalloc-symbols = ["jemalloc-prof", "jemalloc_pprof?/symbolize"]

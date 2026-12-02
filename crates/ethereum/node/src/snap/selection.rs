@@ -142,7 +142,7 @@ mod tests {
         let pipeline = pipeline_on(
             &factory,
             StageSetBuilder::default(),
-            tokio::sync::watch::channel(B256::ZERO).0,
+            reth_concurrency::_async::sync::watch::channel(B256::ZERO).0,
         );
         backfill(snap_v2, &factory).build(BackfillContext::new(
             pipeline,
@@ -160,7 +160,7 @@ mod tests {
         )
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn the_staged_pipeline_runs_without_the_flag() {
         assert!(matches!(
             build(false, factory(amsterdam())).unwrap(),
@@ -168,7 +168,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn the_flag_selects_snap_sync() {
         let factory = factory(amsterdam());
         recover(true, &factory).unwrap();
@@ -178,7 +178,7 @@ mod tests {
         assert!(matches!(build(true, factory).unwrap(), EthereumBackfillSync::Snap(_)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn building_refuses_snap_into_a_legacy_layout() {
         let factory = factory(amsterdam());
         // Genesis caches the stored layout before the backfill is built.
@@ -192,7 +192,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn recovery_refuses_unverified_snap_state_without_the_flag() {
         let factory = factory(amsterdam());
         factory.set_storage_settings_cache(StorageSettings::v2());

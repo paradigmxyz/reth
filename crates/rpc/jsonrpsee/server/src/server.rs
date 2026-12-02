@@ -73,6 +73,7 @@ use jsonrpsee_types::{
     },
     ErrorObject, Id, Notification, Request, TwoPointZero,
 };
+use reth_concurrency::_async::sync::{mpsc, watch, Notify};
 use serde::{
     de::{
         value::MapAccessDeserializer, DeserializeSeed, Deserializer, Error as _, IgnoredAny,
@@ -80,10 +81,8 @@ use serde::{
     },
     Deserialize,
 };
-use tokio::{
-    net::{TcpListener, TcpStream, ToSocketAddrs},
-    sync::{mpsc, watch, Notify},
-};
+// Socket readiness is native I/O, not a deterministic scheduler event.
+use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tower::{layer::util::Identity, Layer, Service, ServiceExt};
 use tracing::{instrument, Instrument};
@@ -149,9 +148,13 @@ where
         let stop_handle = StopHandle::new(stop_rx);
 
         match self.server_cfg.tokio_runtime.take() {
-            Some(rt) => rt.spawn(self.start_inner(methods, stop_handle)),
-            None => tokio::spawn(self.start_inner(methods, stop_handle)),
-        };
+            Some(rt) => {
+                rt.spawn(self.start_inner(methods, stop_handle));
+            }
+            None => {
+                reth_concurrency::_async::spawn(self.start_inner(methods, stop_handle));
+            }
+        }
 
         ServerHandle::new(stop_tx)
     }
@@ -161,7 +164,7 @@ where
         let listener = self.listener;
 
         let stopped = stop_handle.clone().shutdown();
-        tokio::pin!(stopped);
+        reth_concurrency::_async::pin!(stopped);
 
         let (drop_on_completion, mut process_connection_awaiter) = mpsc::channel::<()>(1);
 
@@ -217,7 +220,7 @@ pub struct ServerConfig {
     /// Whether batch requests are supported by this server or not.
     pub(crate) batch_requests_config: BatchRequestConfig,
     /// Custom tokio runtime to run the server on.
-    pub(crate) tokio_runtime: Option<tokio::runtime::Handle>,
+    pub(crate) tokio_runtime: Option<reth_concurrency::_async::runtime::Handle>,
     /// Enable HTTP.
     pub(crate) enable_http: bool,
     /// Enable WS.
@@ -353,10 +356,10 @@ impl ServerConfigBuilder {
         self
     }
 
-    /// Configure a custom [`tokio::runtime::Handle`] to run the server on.
+    /// Configure a custom [`reth_concurrency::_async::runtime::Handle`] to run the server on.
     ///
-    /// Default: [`tokio::spawn`]
-    pub fn custom_tokio_runtime(mut self, rt: tokio::runtime::Handle) -> Self {
+    /// Default: [`reth_concurrency::_async::spawn`]
+    pub fn custom_tokio_runtime(mut self, rt: reth_concurrency::_async::runtime::Handle) -> Self {
         self.0.tokio_runtime = Some(rt);
         self
     }
@@ -763,7 +766,7 @@ where
 
                     let rpc_service = self.rpc_middleware.service(rpc_service);
 
-                    tokio::spawn(
+                    reth_concurrency::_async::spawn(
                         async move {
                             let upgraded = match hyper::upgrade::on(request).await {
                                 Ok(u) => u,
@@ -932,9 +935,9 @@ fn process_connection<RpcMiddleware, HttpMiddleware, Body>(
         let conn = builder.serve_connection_with_upgrades(io, service);
         let stopped = stop_handle.shutdown();
 
-        tokio::pin!(stopped, conn);
+        reth_concurrency::_async::pin!(stopped, conn);
 
-        let res = tokio::select! {
+        let res = reth_concurrency::_async::select! {
             res = &mut conn => res,
             _ = &mut stopped => {
                 // NOTE: the connection should continue to be polled until shutdown can finish.
@@ -951,7 +954,7 @@ fn process_connection<RpcMiddleware, HttpMiddleware, Body>(
         drop(drop_on_completion)
     };
     // `#[instrument]` only spans this function, so the connection span is carried into the task.
-    tokio::spawn(serve.in_current_span());
+    reth_concurrency::_async::spawn(serve.in_current_span());
 }
 
 enum AcceptConnection<S> {
@@ -965,7 +968,7 @@ where
     S: Future + Unpin,
 {
     let accept = listener.accept();
-    tokio::pin!(accept);
+    reth_concurrency::_async::pin!(accept);
 
     // `select` polls its first argument first and returns as soon as that one is ready, so the
     // stop signal has to come first: with `accept` first, a listener that keeps returning without
@@ -1210,8 +1213,10 @@ impl<'de> Visitor<'de> for BatchSeed<'_, 'de> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::future;
     use test_case::test_case;
+
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    use futures_util::future;
 
     const CALL: &str = r#"{"jsonrpc":"2.0","method":"m","params":[1],"id":1}"#;
 
@@ -1228,6 +1233,7 @@ mod tests {
             .map(|()| format!("{entries:?}"))
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     async fn try_accept_conn_observes_stop_before_a_waiting_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1236,7 +1242,7 @@ mod tests {
         let _client = TcpStream::connect(addr).await.unwrap();
         // Let the kernel put the connection in the backlog, so that `accept` would hand it over on
         // its first poll and only the polling order keeps it waiting.
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        reth_concurrency::_async::time::sleep(Duration::from_millis(50)).await;
 
         let accepted = try_accept_conn(&listener, future::ready(())).await;
         assert!(matches!(accepted, AcceptConnection::Shutdown));
@@ -1306,7 +1312,7 @@ mod tests {
         assert_eq!(parse_batch(body, max_len).unwrap().len(), max_len);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unlimited_batch_holds_what_fits_as_valid_requests() {
         const MAX_REQUEST_SIZE: u32 = 1_000;
         let max_len = MAX_REQUEST_SIZE as usize / (SHORTEST_BATCH_REQUEST.len() + 1);

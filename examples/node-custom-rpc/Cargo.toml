@@ -6,15 +6,19 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-ethereum = { workspace = true, features = ["node", "pool", "cli"] }
 
 clap = { workspace = true, features = ["derive"] }
 jsonrpsee = { workspace = true, features = ["server", "macros"] }
-tokio.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 alloy-primitives.workspace = true
 alloy-provider = { workspace = true, features = ["ws"] }
 alloy-rpc-client = { workspace = true, features = ["reqwest", "ws"] }
 [lints]
+
+[features]
+fuzz = ["reth-concurrency/fuzz"]

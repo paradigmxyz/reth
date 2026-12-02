@@ -26,6 +26,7 @@ use jsonrpsee::RpcModule;
 use parking_lot::Mutex;
 use reth_chain_state::{CanonStateNotification, CanonStateSubscriptions};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks, Hardforks};
+use reth_concurrency::_async::sync::oneshot;
 use reth_node_api::{
     AddOnsContext, BlockTy, EngineApiValidator, EngineTypes, FullNodeComponents, FullNodeTypes,
     NodeAddOns, NodeTypes, PayloadTypes, PayloadValidator, PrimitivesTy, TreeConfig,
@@ -64,7 +65,6 @@ use std::{
     ops::{Deref, DerefMut},
     sync::Arc,
 };
-use tokio::sync::oneshot;
 
 /// Contains the handles to the spawned RPC servers.
 ///
@@ -558,7 +558,7 @@ pub struct RpcAddOns<
     /// auth / Engine API server, giving access to the raw HTTP request.
     auth_http_middleware: AuthHttpMiddleware,
     /// Optional custom tokio runtime for the RPC server.
-    tokio_runtime: Option<tokio::runtime::Handle>,
+    tokio_runtime: Option<reth_concurrency::_async::runtime::Handle>,
 }
 
 impl<Node, EthB, PVB, EB, EVB, RpcMiddleware, AuthHttpMiddleware> Debug
@@ -868,7 +868,10 @@ where
     /// Sets the tokio runtime for the RPC servers.
     ///
     /// Caution: This runtime must not be created from within asynchronous context.
-    pub fn with_tokio_runtime(self, tokio_runtime: Option<tokio::runtime::Handle>) -> Self {
+    pub fn with_tokio_runtime(
+        self,
+        tokio_runtime: Option<reth_concurrency::_async::runtime::Handle>,
+    ) -> Self {
         let Self {
             hooks,
             eth_api_builder,
@@ -1750,7 +1753,7 @@ async fn prewarm_new_block_bals_task<EthApi: GetBlockAccessList, N: NodePrimitiv
     .map(|number| number + 1);
 
     loop {
-        tokio::select! {
+        reth_concurrency::_async::select! {
             // Observe new blocks (including native BAL activation) between startup replays.
             biased;
             Some(event) = events.next() => {
@@ -1794,7 +1797,7 @@ mod tests {
     use reth_rpc_eth_types::EthStateCacheConfig;
     use reth_transaction_pool::noop::NoopTransactionPool;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn bal_prewarming_startup_range_and_native_stop() {
         for (count, native, native_event) in [
             (0, false, false),

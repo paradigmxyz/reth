@@ -7,6 +7,7 @@ use super::{
 use alloy_consensus::{BlockHeader, Sealable};
 use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
+use reth_concurrency::_async::{sync::watch, util::sync::CancellationToken};
 use reth_errors::RethError;
 use reth_network_p2p::{headers::client::HeadersClient, snap::client::SnapClient};
 use reth_provider::{
@@ -18,8 +19,6 @@ use reth_stages::{
 };
 use reth_tasks::Runtime;
 use std::{pin::pin, time::Duration};
-use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 // Minimum time between header refreshes while forkchoice moves.
@@ -175,7 +174,7 @@ where
         .with_cancellation(run_stop.clone())
         .with_shutdown(self.stop.clone());
         let mut run = pin!(session.run());
-        let outcome = tokio::select! {
+        let outcome = reth_concurrency::_async::select! {
             biased;
             outcome = &mut run => outcome,
             () = self.refresh_due(targets) => {
@@ -323,7 +322,7 @@ where
     // Resolves once the refresh interval has passed and forkchoice has moved, or once the
     // backfill is gone.
     async fn refresh_due(&self, targets: &mut watch::Receiver<B256>) {
-        tokio::time::sleep(self.header_refresh).await;
+        reth_concurrency::_async::time::sleep(self.header_refresh).await;
         let _ = targets.changed().await;
     }
 
@@ -335,7 +334,7 @@ where
     ) -> Result<Option<(B256, bool)>, PipelineError> {
         loop {
             let target = *targets.borrow_and_update();
-            let ahead = tokio::select! {
+            let ahead = reth_concurrency::_async::select! {
                 biased;
                 () = self.stop.cancelled() => return Ok(None),
                 Ok(()) = targets.changed() => continue,
@@ -344,11 +343,11 @@ where
             if let Some(ahead) = ahead {
                 return Ok(Some((target, ahead)))
             }
-            tokio::select! {
+            reth_concurrency::_async::select! {
                 biased;
                 () = self.stop.cancelled() => return Ok(None),
                 Ok(()) = targets.changed() => {},
-                () = tokio::time::sleep(HEADER_LOOKUP_RETRY) => {},
+                () = reth_concurrency::_async::time::sleep(HEADER_LOOKUP_RETRY) => {},
             }
         }
     }
@@ -581,7 +580,7 @@ pub(crate) mod tests {
 
     // A downloaded attempt with its trie rebuild started, and a pipeline over the same database
     // running `headers`.
-    fn handoff_ready(
+    async fn handoff_ready(
         headers: TestStage,
     ) -> (
         Pipeline<MockNodeTypesWithDB>,
@@ -589,7 +588,7 @@ pub(crate) mod tests {
         SnapWrite,
         BlockNumHash,
     ) {
-        let (factory, write) = downloaded_attempt();
+        let (factory, write) = downloaded_attempt().await;
         let pivot = factory.sealed_header(PIVOT).unwrap().unwrap().num_hash();
         let provider = factory.database_provider_rw().unwrap();
         provider.start_trie_rebuild(write, DEFAULT_SCAN_CHUNK, &CancellationToken::new()).unwrap();
@@ -617,7 +616,7 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_new_target_refreshes_headers_then_resumes_until_stopped() {
         let (pipeline, factory) = pipeline(
             TestStage::new(StageId::Headers).add_exec(headers_done(0)).add_exec(headers_done(1)),
@@ -625,7 +624,7 @@ pub(crate) mod tests {
         let (targets, receiver) = watch::channel(target());
         let (run, stop) = snap_run(&factory);
         let mut events = pipeline.events();
-        let run = tokio::spawn(run.run(pipeline, receiver));
+        let run = reth_concurrency::_async::spawn(run.run(pipeline, receiver));
         headers_reach(&mut events, 0).await;
 
         targets.send(next_target()).unwrap();
@@ -639,7 +638,7 @@ pub(crate) mod tests {
         assert!(matches!(result, Ok(ControlFlow::NoProgress { block_number: None })));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_target_moved_during_headers_is_synced_before_the_bootstrap() {
         let (open, gate) = watch::channel(false);
         let attempts = Arc::new(Mutex::new(Vec::new()));
@@ -676,16 +675,19 @@ pub(crate) mod tests {
         let (targets, receiver) = watch::channel(target_hash);
         let (run, stop) = snap_run_with(&factory, client);
         let mut events = pipeline.events();
-        let run = tokio::spawn(run.run(pipeline, receiver));
+        let run = reth_concurrency::_async::spawn(run.run(pipeline, receiver));
 
         // Forkchoice moves while the first header pass is still downloading.
         pipeline_tip.wait_for(|tip| *tip == target_hash).await.unwrap();
         targets.send(next_hash).unwrap();
         open.send(true).unwrap();
 
-        tokio::time::timeout(Duration::from_secs(5), headers_reach(&mut events, 2))
-            .await
-            .expect("headers are synced to the moved target");
+        reth_concurrency::_async::time::timeout(
+            Duration::from_secs(5),
+            headers_reach(&mut events, 2),
+        )
+        .await
+        .expect("headers are synced to the moved target");
         stop.cancel();
         let (_pipeline, result) = run.await.unwrap();
         assert!(matches!(result, Ok(ControlFlow::NoProgress { block_number: None })));
@@ -693,7 +695,7 @@ pub(crate) mod tests {
         assert_eq!(*attempts.lock().unwrap(), [false, false]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_detached_head_syncs_headers_again_before_the_bootstrap() {
         let (pipeline, factory) = pipeline(
             TestStage::new(StageId::Headers)
@@ -703,18 +705,21 @@ pub(crate) mod tests {
         let (_targets, receiver) = watch::channel(target());
         let (run, stop) = snap_run(&factory);
         let mut events = pipeline.events();
-        let run = tokio::spawn(run.run(pipeline, receiver));
+        let run = reth_concurrency::_async::spawn(run.run(pipeline, receiver));
 
         // Forkchoice never moves, so only the unwind itself can trigger the second header run.
-        tokio::time::timeout(Duration::from_secs(5), headers_reach(&mut events, 2))
-            .await
-            .expect("headers are synced again after the unwind");
+        reth_concurrency::_async::time::timeout(
+            Duration::from_secs(5),
+            headers_reach(&mut events, 2),
+        )
+        .await
+        .expect("headers are synced again after the unwind");
         stop.cancel();
         let (_pipeline, result) = run.await.unwrap();
         assert!(matches!(result, Ok(ControlFlow::NoProgress { block_number: None })));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn the_pipeline_finishes_to_the_latest_target() {
         let (tip, _) = watch::channel(B256::ZERO);
         let pipeline_tip = tip.subscribe();
@@ -730,10 +735,10 @@ pub(crate) mod tests {
         assert_eq!(*pipeline_tip.borrow(), next_target());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_moved_target_syncs_headers_before_the_handoff() {
         let (mut pipeline, factory, write, pivot) =
-            handoff_ready(TestStage::new(StageId::Headers).add_exec(headers_done(PIVOT)));
+            handoff_ready(TestStage::new(StageId::Headers).add_exec(headers_done(PIVOT))).await;
         let (targets, mut receiver) = watch::channel(target());
         let (run, _stop) = snap_run(&factory);
 
@@ -746,10 +751,10 @@ pub(crate) mod tests {
         assert!(factory.provider().unwrap().snap_attempt().unwrap().unwrap().is_verified());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_reorg_during_the_rebuild_syncs_headers_again_without_a_handoff() {
         let (mut pipeline, factory, write, pivot) =
-            handoff_ready(TestStage::new(StageId::Headers).add_exec(Err(detached_head())));
+            handoff_ready(TestStage::new(StageId::Headers).add_exec(Err(detached_head()))).await;
         let (_targets, mut receiver) = watch::channel(target());
         let (run, _stop) = snap_run(&factory);
 
@@ -760,9 +765,10 @@ pub(crate) mod tests {
         assert!(!factory.provider().unwrap().snap_attempt().unwrap().unwrap().is_verified());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_root_mismatch_starts_a_new_attempt_instead_of_failing() {
-        let (mut pipeline, factory, write, pivot) = handoff_ready(TestStage::new(StageId::Headers));
+        let (mut pipeline, factory, write, pivot) =
+            handoff_ready(TestStage::new(StageId::Headers)).await;
         // State whose root differs from the one the pivot header commits to.
         let provider = factory.database_provider_rw().unwrap();
         provider
@@ -783,10 +789,10 @@ pub(crate) mod tests {
         assert!(factory.provider().unwrap().active_snap_write().unwrap().is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn repeated_root_mismatches_fail_the_run() {
         let (mut pipeline, factory, _, _) =
-            handoff_ready(TestStage::new(StageId::Headers).add_exec(headers_done(PIVOT)));
+            handoff_ready(TestStage::new(StageId::Headers).add_exec(headers_done(PIVOT))).await;
         // State whose root differs from the one the pivot header commits to.
         let provider = factory.database_provider_rw().unwrap();
         provider
@@ -806,7 +812,7 @@ pub(crate) mod tests {
         assert!(factory.provider().unwrap().active_snap_write().unwrap().is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_chain_before_block_access_lists_syncs_with_the_staged_pipeline() {
         let factory = hashed_factory();
         let stages = StageSetBuilder::default()
@@ -828,7 +834,7 @@ pub(crate) mod tests {
         assert!(factory.provider().unwrap().snap_attempt().unwrap().is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_sibling_of_the_local_head_skips_the_header_pass() {
         // A header stage with no outputs, so running it fails the test.
         let (mut pipeline, factory) =
@@ -840,7 +846,7 @@ pub(crate) mod tests {
         assert_eq!(pass, Pass::Done);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_sibling_of_the_local_head_finishes_to_the_local_head() {
         let factory = hashed_factory();
         let stages = StageSetBuilder::default()
@@ -856,7 +862,7 @@ pub(crate) mod tests {
         assert_eq!(*pipeline_tip.borrow(), head);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_header_other_than_the_target_leaves_it_unresolved() {
         let factory = hashed_factory();
         let genesis = Header::default();
@@ -868,7 +874,7 @@ pub(crate) mod tests {
         assert_eq!(run.is_ahead(target()).await.unwrap(), None);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_new_target_replaces_an_unresolved_one_before_headers_start() {
         let (tip, pipeline_tip) = watch::channel(B256::ZERO);
         let (mut pipeline, factory) =
@@ -881,14 +887,14 @@ pub(crate) mod tests {
         assert_eq!(*pipeline_tip.borrow(), B256::ZERO);
         targets.send(next_target()).unwrap();
 
-        let pass = tokio::time::timeout(Duration::from_secs(5), pass)
+        let pass = reth_concurrency::_async::time::timeout(Duration::from_secs(5), pass)
             .await
             .expect("the new target resolves without starting the old header pass");
         assert_eq!(pass.unwrap(), Pass::Done);
         assert_eq!(*pipeline_tip.borrow(), next_target());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_new_target_replaces_an_unresolved_one_before_finishing() {
         let factory = hashed_factory();
         let stages = StageSetBuilder::default()
@@ -904,14 +910,14 @@ pub(crate) mod tests {
         assert_eq!(*pipeline_tip.borrow(), B256::ZERO);
         targets.send(next_target()).unwrap();
 
-        let result = tokio::time::timeout(Duration::from_secs(5), finished)
+        let result = reth_concurrency::_async::time::timeout(Duration::from_secs(5), finished)
             .await
             .expect("the new target resolves before the pipeline starts");
         assert_ne!(result.unwrap(), STOPPED);
         assert_eq!(*pipeline_tip.borrow(), next_target());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_new_target_interrupts_a_pending_header_lookup() {
         let (tip, pipeline_tip) = watch::channel(B256::ZERO);
         let (mut pipeline, factory) =
@@ -925,14 +931,14 @@ pub(crate) mod tests {
         assert_eq!(*pipeline_tip.borrow(), B256::ZERO);
         targets.send(next_target()).unwrap();
 
-        let pass = tokio::time::timeout(Duration::from_secs(5), pass)
+        let pass = reth_concurrency::_async::time::timeout(Duration::from_secs(5), pass)
             .await
             .expect("forkchoice interrupts the pending peer request");
         assert_eq!(pass.unwrap(), Pass::Done);
         assert_eq!(*pipeline_tip.borrow(), next_target());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn an_empty_response_retries_a_stale_target_without_starting_headers() {
         let (tip, pipeline_tip) = watch::channel(B256::ZERO);
         let (mut pipeline, factory) = pipeline_with(TestStage::new(StageId::Headers), tip);
@@ -942,7 +948,7 @@ pub(crate) mod tests {
 
         assert!(futures::poll!(&mut pass).is_pending());
         assert_eq!(*pipeline_tip.borrow(), B256::ZERO);
-        let pass = tokio::time::timeout(Duration::from_secs(5), pass)
+        let pass = reth_concurrency::_async::time::timeout(Duration::from_secs(5), pass)
             .await
             .expect("the same target is retried without another forkchoice update");
 
@@ -950,7 +956,7 @@ pub(crate) mod tests {
         assert_eq!(*pipeline_tip.borrow(), B256::ZERO);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn stopping_an_unresolved_target_leaves_headers_untouched() {
         let (tip, pipeline_tip) = watch::channel(B256::ZERO);
         let (mut pipeline, factory) = pipeline_with(TestStage::new(StageId::Headers), tip);

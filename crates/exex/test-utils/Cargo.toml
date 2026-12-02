@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 ## reth
 reth-chainspec.workspace = true
 reth-config.workspace = true
@@ -38,9 +39,28 @@ alloy-eips.workspace = true
 
 ## async
 futures-util.workspace = true
-tokio.workspace = true
 
 ## misc
 eyre.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
+
+[features]
+fuzz = [
+    "reth-db/fuzz",
+    "reth-evm-ethereum/fuzz",
+    "reth-exex/fuzz",
+    "reth-payload-builder/fuzz",
+    "reth-network/fuzz",
+    "reth-node-core/fuzz",
+    "reth-node-builder/fuzz",
+    "reth-node-ethereum/fuzz",
+    "reth-provider/fuzz",
+    "reth-storage-overlay/fuzz",
+    "reth-tasks/fuzz",
+    "reth-transaction-pool/fuzz",
+    "reth-concurrency/fuzz",
+]

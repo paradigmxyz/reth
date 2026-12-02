@@ -232,7 +232,8 @@ mod tests {
         test_case: TestCase,
         tip: BlockNumber,
     ) {
-        let (_, finished_exex_height_rx) = tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
+        let (_, finished_exex_height_rx) =
+            reth_concurrency::_async::sync::watch::channel(FinishedExExHeight::NoExExs);
 
         // Capture highest block before pruning
         let static_provider = factory.static_file_provider();
@@ -296,7 +297,7 @@ mod tests {
         setup_static_file_jars(&factory, tip);
 
         let (_, _finished_exex_height_rx) =
-            tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
+            reth_concurrency::_async::sync::watch::channel(FinishedExExHeight::NoExExs);
 
         let test_cases = vec![
             // Test 1: PruneMode::Before(750_000) → deletes jar 0 (0-499_999)
@@ -349,7 +350,8 @@ mod tests {
         let bodies = Bodies::new(PruneMode::Before(900_000), None);
         let segments: Vec<Box<dyn Segment<_>>> = vec![Box::new(bodies)];
 
-        let (_, finished_exex_height_rx) = tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
+        let (_, finished_exex_height_rx) =
+            reth_concurrency::_async::sync::watch::channel(FinishedExExHeight::NoExExs);
 
         let mut pruner =
             Pruner::new_with_factory(factory, segments, 5, 10000, None, finished_exex_height_rx);

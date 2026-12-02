@@ -14,6 +14,10 @@ use alloy_primitives::{B256, U256};
 use futures_core::ready;
 use futures_util::FutureExt;
 use reth_chain_state::CanonStateNotification;
+use reth_concurrency::_async::{
+    sync::{oneshot, Semaphore},
+    time::{Interval, Sleep},
+};
 use reth_evm::cached::CachedReads;
 use reth_execution_cache::SavedCache;
 use reth_payload_builder::{
@@ -34,10 +38,6 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
-};
-use tokio::{
-    sync::{oneshot, Semaphore},
-    time::{Interval, Sleep},
 };
 use tracing::{debug, debug_span, trace, warn, Span};
 
@@ -114,11 +114,11 @@ impl<Client, Builder> BasicPayloadJobGenerator<Client, Builder> {
         self.config.deadline + duration_until_timestamp
     }
 
-    /// Returns the [Instant](tokio::time::Instant) at which the job should be terminated because it
+    /// Returns the [Instant](reth_concurrency::_async::time::Instant) at which the job should be terminated because it
     /// is considered timed out.
     #[inline]
-    fn job_deadline(&self, unix_timestamp: u64) -> tokio::time::Instant {
-        tokio::time::Instant::now() + self.max_job_duration(unix_timestamp)
+    fn job_deadline(&self, unix_timestamp: u64) -> reth_concurrency::_async::time::Instant {
+        reth_concurrency::_async::time::Instant::now() + self.max_job_duration(unix_timestamp)
     }
 
     /// Returns a reference to the tasks type
@@ -186,14 +186,14 @@ where
             .with_parent_block_info(parent_block_info);
 
         let until = self.job_deadline(config.attributes.timestamp());
-        let deadline = Box::pin(tokio::time::sleep_until(until));
+        let deadline = Box::pin(reth_concurrency::_async::time::sleep_until(until));
 
         let mut job = BasicPayloadJob {
             config,
             executor: self.executor.clone(),
             deadline,
             // ticks immediately
-            interval: tokio::time::interval(self.config.interval),
+            interval: reth_concurrency::_async::time::interval(self.config.interval),
             best_payload: PayloadState::Missing,
             pending_block: None,
             cached_reads,
@@ -284,7 +284,7 @@ impl PayloadTaskGuard {
     }
 
     /// Acquires an owned permit for a payload build task.
-    async fn acquire_owned(&self) -> tokio::sync::OwnedSemaphorePermit {
+    async fn acquire_owned(&self) -> reth_concurrency::_async::sync::OwnedSemaphorePermit {
         self.0.clone().acquire_owned().await.expect("payload task semaphore closed")
     }
 }

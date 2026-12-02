@@ -30,7 +30,7 @@ reth-provider.workspace = true
 reth-prune.workspace = true
 reth-stages-api.workspace = true
 reth-storage-overlay = { workspace = true, features = ["rayon"] }
-reth-concurrency = { workspace = true, features = ["std"] }
+reth-concurrency = { workspace = true, features = ["std", "fast-time", "async"] }
 reth-tasks = { workspace = true, features = ["rayon"] }
 reth-trie-parallel.workspace = true
 reth-trie-sparse = { workspace = true, features = ["std", "metrics"] }
@@ -49,7 +49,6 @@ alloy-rpc-types-engine.workspace = true
 # common
 futures.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "macros"] }
 
 # metrics
 metrics.workspace = true
@@ -88,7 +87,7 @@ reth-testing-utils.workspace = true
 reth-tracing.workspace = true
 reth-node-ethereum.workspace = true
 reth-e2e-test-utils.workspace = true
-reth-concurrency = { workspace = true, features = ["std"] }
+reth-concurrency = { workspace = true, features = ["async-test"] }
 
 assert_matches.workspace = true
 eyre.workspace = true
@@ -98,6 +97,11 @@ tracing-subscriber = { workspace = true, features = ["registry"] }
 
 [features]
 fuzz = [
+    "reth-engine-primitives/fuzz",
+    "reth-payload-builder/fuzz",
+    "reth-payload-primitives/fuzz",
+    "reth-stages-api/fuzz",
+    "reth-metrics/fuzz",
     "reth-execution-cache/fuzz",
     "reth-trie/fuzz",
     "reth-chain-state/fuzz",
@@ -114,6 +118,8 @@ fuzz = [
     "reth-stages?/fuzz",
     "reth-static-file?/fuzz",
     "reth-prune/fuzz",
+    "reth-e2e-test-utils/fuzz",
+    "reth-node-ethereum/fuzz",
 ]
 asm-keccak = [
     "reth-evm/asm-keccak",

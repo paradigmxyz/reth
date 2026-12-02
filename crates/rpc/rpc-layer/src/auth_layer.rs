@@ -151,23 +151,33 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(all(feature = "fuzz", dst)))]
     use super::*;
+    #[cfg(not(all(feature = "fuzz", dst)))]
     use crate::JwtAuthValidator;
+    #[cfg(not(all(feature = "fuzz", dst)))]
     use alloy_rpc_types_engine::{Claims, JwtError, JwtSecret};
+    #[cfg(not(all(feature = "fuzz", dst)))]
     use jsonrpsee::{
         server::{RandomStringIdProvider, ServerBuilder, ServerConfig, ServerHandle},
         RpcModule,
     };
+    #[cfg(not(all(feature = "fuzz", dst)))]
     use reqwest::{header, StatusCode};
+    #[cfg(not(all(feature = "fuzz", dst)))]
     use std::{
         net::SocketAddr,
         time::{SystemTime, UNIX_EPOCH},
     };
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     const AUTH_PORT: u32 = 8551;
+    #[cfg(not(all(feature = "fuzz", dst)))]
     const AUTH_ADDR: &str = "0.0.0.0";
+    #[cfg(not(all(feature = "fuzz", dst)))]
     const SECRET: &str = "f79ae8046bc11c9927afe911db7143c51a806c4a537cc08e0d37140b0192f430";
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     async fn test_jwt_layer() {
         // We group all tests into one to avoid individual #[tokio::test]
@@ -179,6 +189,7 @@ mod tests {
         jwt_decode_error().await
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     async fn valid_jwt() {
         let claims = Claims { iat: to_u64(SystemTime::now()), exp: Some(10000000000) };
         let secret = JwtSecret::from_hex(SECRET).unwrap(); // Same secret as the server
@@ -187,6 +198,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     async fn missing_jwt_error() {
         let (status, body) = send_request(None).await;
         let expected = JwtError::MissingOrInvalidAuthorizationHeader;
@@ -194,6 +206,7 @@ mod tests {
         assert_eq!(body, expected.to_string());
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     async fn wrong_jwt_signature_error() {
         // This secret is different from the server. This will generate a
         // different signature
@@ -207,6 +220,7 @@ mod tests {
         assert_eq!(body, expected.to_string());
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     async fn invalid_issuance_timestamp_error() {
         let secret = JwtSecret::from_hex(SECRET).unwrap(); // Same secret as the server
 
@@ -220,6 +234,7 @@ mod tests {
         assert_eq!(body, expected.to_string());
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     async fn jwt_decode_error() {
         let jwt = "this jwt has serious encoding problems".to_string();
         let (status, body) = send_request(Some(jwt)).await;
@@ -227,6 +242,7 @@ mod tests {
         assert_eq!(body, "JWT decoding error: InvalidToken".to_string());
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     async fn send_request(jwt: Option<String>) -> (StatusCode, String) {
         let server = spawn_server().await;
         let client =
@@ -251,6 +267,7 @@ mod tests {
     }
 
     /// Spawn a new RPC server equipped with a `JwtLayer` auth middleware.
+    #[cfg(not(all(feature = "fuzz", dst)))]
     async fn spawn_server() -> ServerHandle {
         let secret = JwtSecret::from_hex(SECRET).unwrap();
         let addr = format!("{AUTH_ADDR}:{AUTH_PORT}");
@@ -275,6 +292,7 @@ mod tests {
         server.start(module)
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     fn to_u64(time: SystemTime) -> u64 {
         time.duration_since(UNIX_EPOCH).unwrap().as_secs()
     }

@@ -182,8 +182,8 @@ where
             .request_handler::<C>(client)
             .split_with_handle();
 
-        tokio::task::spawn(network.boxed());
-        tokio::task::spawn(eth.boxed());
+        reth_concurrency::_async::task::spawn(network.boxed());
+        reth_concurrency::_async::task::spawn(eth.boxed());
         Ok(handle)
     }
 }

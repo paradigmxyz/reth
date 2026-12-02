@@ -31,11 +31,13 @@ use crate::{
 };
 use bytes::{Bytes, BytesMut};
 use futures::{Sink, SinkExt, Stream, StreamExt, TryStream, TryStreamExt};
+use reth_concurrency::_async::{
+    stream::wrappers::{ReceiverStream, UnboundedReceiverStream},
+    sync::{mpsc, mpsc::UnboundedSender},
+};
 use reth_eth_wire_types::NetworkPrimitives;
 use reth_ethereum_forks::ForkFilter;
 use reth_metrics::metrics::counter;
-use tokio::sync::{mpsc, mpsc::UnboundedSender};
-use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 
 /// A Stream and Sink type that wraps a raw rlpx stream [`P2PStream`] and handles message ID
 /// multiplexing.
@@ -187,7 +189,7 @@ impl<St> RlpxProtocolMultiplexer<St> {
         // this polls the connection and the primary stream concurrently until the handshake is
         // complete
         loop {
-            tokio::select! {
+            reth_concurrency::_async::select! {
                 biased;
                 res = &mut f => {
                     let (st, extra) = res?;
@@ -1012,7 +1014,7 @@ impl fmt::Debug for ProtocolStream {
     }
 }
 
-/// Helper to poll multiple protocol streams in a `tokio::select`! branch
+/// Helper to poll multiple protocol streams in a `reth_concurrency::_async::select`! branch
 struct ProtocolsPoller<'a> {
     protocols: &'a mut VecDeque<ProtocolStream>,
 }
@@ -1145,9 +1147,10 @@ mod tests {
         UnauthedEthStream, UnauthedP2PStream,
     };
     use futures::{stream, task::noop_waker_ref};
+    use reth_concurrency::_async::sync::oneshot;
     use reth_eth_wire_types::EthNetworkPrimitives;
     use std::{sync::atomic::AtomicBool, task::Poll};
-    use tokio::{net::TcpListener, sync::oneshot};
+    use tokio::net::TcpListener;
     use tokio_util::codec::Decoder;
 
     #[derive(Debug)]
@@ -1342,7 +1345,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn inbound_channel_enforces_and_releases_protocol_limits() {
         let capability = shared_test_capability("test", 0x10);
         let limits =
@@ -1360,7 +1363,7 @@ mod tests {
         sender.try_send(BytesMut::zeroed(1)).unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn inbound_channels_share_connection_byte_budget() {
         let aggregate = Arc::new(InboundBudget::new(6));
         let limits = ProtocolIngressLimits::new(16)
@@ -1381,7 +1384,7 @@ mod tests {
         second.try_send(BytesMut::zeroed(4)).unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn stalled_satellite_fails_when_its_inbound_queue_is_full() {
         let (mut mux, eth, test) = test_multiplexer(2);
         let limits =
@@ -1405,7 +1408,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn satellite_is_polled_between_inbound_frames() {
         let (mut mux, eth, _) = test_multiplexer(2 * MAX_INBOUND_MESSAGES_PER_POLL);
         let limits =
@@ -1425,7 +1428,7 @@ mod tests {
         assert_eq!(stream.inner.conn.inner().frames.len(), MAX_INBOUND_MESSAGES_PER_POLL);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn outbound_backpressure_preserves_inbound_fairness() {
         let (hello, _) = test_hello();
         let shared_capabilities =
@@ -1473,7 +1476,7 @@ mod tests {
         assert_eq!(stream.inner.conn.inner().frames.len(), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn satellite_is_polled_between_frames_during_primary_handshake() {
         let (mut mux, eth, _) = test_multiplexer(2);
         let limits =
@@ -1494,7 +1497,7 @@ mod tests {
         assert!(stream.is_ok());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn satellite_mux_stops_polling_protocols_when_out_buffer_is_full() {
         let (hello, _) = test_hello();
         let shared_capabilities =
@@ -1528,7 +1531,7 @@ mod tests {
         assert!(st.inner.out_buffer.messages.len() < MESSAGE_COUNT);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn satellite_mux_round_robins_ready_protocols_when_out_buffer_fills() {
         let (mut hello, _) = eth_hello();
         let cap_a = Capability::new_static("aaa", 1);
@@ -1572,7 +1575,7 @@ mod tests {
         assert!(message_ids.contains(&cap_b_offset));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn eth_satellite() {
         reth_tracing::init_test_tracing();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1580,7 +1583,7 @@ mod tests {
         let (status, fork_filter) = eth_handshake();
         let other_status = status;
         let other_fork_filter = fork_filter.clone();
-        let _handle = tokio::spawn(async move {
+        let _handle = reth_concurrency::_async::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = crate::PassthroughCodec::default().framed(incoming);
             let (server_hello, _) = eth_hello();
@@ -1592,7 +1595,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            reth_concurrency::_async::time::sleep(std::time::Duration::from_millis(100)).await;
         });
 
         let conn = connect_passthrough(local_addr, eth_hello().0).await;
@@ -1610,7 +1613,7 @@ mod tests {
     }
 
     /// A test that install a satellite stream eth+test protocol and sends messages between them.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn eth_test_protocol_satellite() {
         reth_tracing::init_test_tracing();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1618,7 +1621,7 @@ mod tests {
         let (status, fork_filter) = eth_handshake();
         let other_status = status;
         let other_fork_filter = fork_filter.clone();
-        let _handle = tokio::spawn(async move {
+        let _handle = reth_concurrency::_async::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = crate::PassthroughCodec::default().framed(incoming);
             let (server_hello, _) = test_hello();
@@ -1699,7 +1702,7 @@ mod tests {
         .unwrap();
 
         loop {
-            tokio::select! {
+            reth_concurrency::_async::select! {
                 _ = &mut rx => {
                     break
                 }
@@ -1709,7 +1712,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn satellite_sink_drains_accepted_primary_messages() {
         let (mux, eth, _) = test_multiplexer(0);
         let mut stream = mux

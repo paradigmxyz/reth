@@ -8,12 +8,12 @@ use crate::{
 };
 use futures_util::FutureExt;
 use pin_project::pin_project;
+use reth_concurrency::_async::sync::{mpsc, oneshot};
 use std::{
     future::Future,
     pin::Pin,
     task::{ready, Context, Poll},
 };
-use tokio::sync::{mpsc, oneshot};
 
 /// A single batch transaction request
 #[derive(Debug)]
@@ -122,7 +122,7 @@ where
             if !this.buf.is_empty() {
                 let batch = std::mem::take(this.buf);
                 let pool = this.pool.clone();
-                tokio::spawn(
+                reth_concurrency::_async::spawn(
                     async move {
                         Self::process_batch(&pool, batch).await;
                     }
@@ -144,10 +144,10 @@ mod tests {
     use super::*;
     use crate::test_utils::{testing_pool, MockTransaction};
     use futures::stream::{FuturesUnordered, StreamExt};
+    use reth_concurrency::_async::time::timeout;
     use std::time::Duration;
-    use tokio::time::timeout;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_process_batch() {
         let pool = testing_pool();
 
@@ -156,7 +156,7 @@ mod tests {
 
         for i in 0..100 {
             let tx = MockTransaction::legacy().with_nonce(i).with_gas_price(100);
-            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            let (response_tx, response_rx) = reth_concurrency::_async::sync::oneshot::channel();
 
             batch_requests.push(BatchTxRequest::new(TransactionOrigin::Local, tx, response_tx));
             responses.push(response_rx);
@@ -173,7 +173,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_process_batch_mixed_origins() {
         let pool = testing_pool();
 
@@ -186,7 +186,7 @@ mod tests {
             (2, TransactionOrigin::Private),
         ] {
             let tx = MockTransaction::legacy().with_nonce(nonce).with_gas_price(100);
-            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            let (response_tx, response_rx) = reth_concurrency::_async::sync::oneshot::channel();
 
             batch_requests.push(BatchTxRequest::new(origin, tx, response_tx));
             responses.push(response_rx);
@@ -203,19 +203,19 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_batch_processor() {
         let pool = testing_pool();
         let (processor, request_tx) = BatchTxProcessor::new(pool.clone(), 1000);
 
         // Spawn the processor
-        let handle = tokio::spawn(processor);
+        let handle = reth_concurrency::_async::spawn(processor);
 
         let mut responses = Vec::new();
 
         for i in 0..50 {
             let tx = MockTransaction::legacy().with_nonce(i).with_gas_price(100);
-            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            let (response_tx, response_rx) = reth_concurrency::_async::sync::oneshot::channel();
 
             request_tx
                 .send(BatchTxRequest::new(TransactionOrigin::Local, tx, response_tx))
@@ -223,7 +223,7 @@ mod tests {
             responses.push(response_rx);
         }
 
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        reth_concurrency::_async::time::sleep(Duration::from_millis(10)).await;
 
         for rx in responses {
             let result = timeout(Duration::from_millis(10), rx)
@@ -237,18 +237,18 @@ mod tests {
         handle.abort();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_add_transaction() {
         let pool = testing_pool();
         let (processor, request_tx) = BatchTxProcessor::new(pool.clone(), 1000);
 
         // Spawn the processor
-        let handle = tokio::spawn(processor);
+        let handle = reth_concurrency::_async::spawn(processor);
 
         let mut results = Vec::new();
         for i in 0..10 {
             let tx = MockTransaction::legacy().with_nonce(i).with_gas_price(100);
-            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            let (response_tx, response_rx) = reth_concurrency::_async::sync::oneshot::channel();
             let request = BatchTxRequest::new(TransactionOrigin::Local, tx, response_tx);
             request_tx.send(request).expect("Could not send batch tx");
             results.push(response_rx);
@@ -264,19 +264,19 @@ mod tests {
         handle.abort();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_max_batch_size() {
         let pool = testing_pool();
         let max_batch_size = 10;
         let (processor, request_tx) = BatchTxProcessor::new(pool.clone(), max_batch_size);
 
         // Spawn batch processor with threshold
-        let handle = tokio::spawn(processor);
+        let handle = reth_concurrency::_async::spawn(processor);
 
         let mut futures = FuturesUnordered::new();
         for i in 0..max_batch_size {
             let tx = MockTransaction::legacy().with_nonce(i as u64).with_gas_price(100);
-            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+            let (response_tx, response_rx) = reth_concurrency::_async::sync::oneshot::channel();
             let request = BatchTxRequest::new(TransactionOrigin::Local, tx, response_tx);
             let request_tx_clone = request_tx.clone();
 

@@ -19,6 +19,7 @@ use alloy_rpc_types_engine::{
 };
 use jsonrpsee_core::{server::RpcModule, RpcResult};
 use reth_chainspec::EthereumHardforks;
+use reth_concurrency::_async::sync::oneshot;
 use reth_engine_primitives::{ConsensusEngineHandle, EngineApiValidator, EngineTypes};
 use reth_network_api::{CellCustody, NetworkInfo};
 use reth_payload_builder::PayloadStore;
@@ -37,7 +38,6 @@ use std::{
     sync::Arc,
     time::{Instant, SystemTime},
 };
-use tokio::sync::oneshot;
 use tracing::{debug, trace, warn};
 
 /// The Engine API response sender.
@@ -1039,7 +1039,7 @@ where
             });
         let block_access_lists = self.get_block_access_lists_by_hashes(hashes);
         let (mut payload_bodies, block_access_lists) =
-            tokio::try_join!(payload_bodies, block_access_lists)?;
+            reth_concurrency::_async::try_join!(payload_bodies, block_access_lists)?;
 
         for (payload_body, block_access_list) in payload_bodies.iter_mut().zip(block_access_lists) {
             if let Some(payload_body) = payload_body {
@@ -1842,6 +1842,9 @@ mod tests {
     use assert_matches::assert_matches;
     use jsonrpsee_types::ErrorObject;
     use reth_chainspec::{ChainSpec, ChainSpecBuilder, MAINNET};
+    use reth_concurrency::_async::sync::mpsc::{
+        error::TryRecvError, unbounded_channel, UnboundedReceiver,
+    };
     use reth_engine_primitives::{BeaconEngineMessage, OnForkChoiceUpdated};
     use reth_ethereum_engine_primitives::EthEngineTypes;
     use reth_ethereum_primitives::{Block, TransactionSigned};
@@ -1861,7 +1864,6 @@ mod tests {
         CoinbaseTipOrdering, EthPooledTransaction, Pool, PoolTransaction, TransactionOrigin,
     };
     use std::time::Duration;
-    use tokio::sync::mpsc::{error::TryRecvError, unbounded_channel, UnboundedReceiver};
 
     type EthTestPool = Pool<
         OkValidator<EthPooledTransaction>,
@@ -1948,7 +1950,7 @@ mod tests {
         (handle, api)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn engine_client_version_v1() {
         let client = ClientVersionV1 {
             code: ClientCode::RH,
@@ -1961,7 +1963,7 @@ mod tests {
         assert_eq!(res.unwrap(), vec![client]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_inclusion_list_v1_stops_at_size_limit() {
         let pool = eth_test_pool();
         let first = pooled_transaction(
@@ -2009,7 +2011,7 @@ mod tests {
         panic!("could not construct a transaction of {size} bytes")
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_inclusion_list_v1_transaction_byte_boundaries() {
         let limit = MAX_BYTES_PER_INCLUSION_LIST as usize;
         for typed in [false, true] {
@@ -2029,7 +2031,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_inclusion_list_v1_cumulative_transaction_byte_boundaries() {
         let limit = MAX_BYTES_PER_INCLUSION_LIST as usize;
         for extra in [0, 1] {
@@ -2052,7 +2054,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_inclusion_list_v1_excludes_blob_transactions() {
         let pool = eth_test_pool();
         let blob = pooled_transaction(
@@ -2077,7 +2079,7 @@ mod tests {
         assert_eq!(res, vec![expected]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn has_blobs_returns_ordered_availability() {
         let (_, api) = setup_engine_api();
 
@@ -2085,7 +2087,7 @@ mod tests {
         assert_eq!(res, vec![false, false]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn has_blobs_rejects_large_requests() {
         let (_, api) = setup_engine_api();
 
@@ -2096,7 +2098,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn payload_bodies_with_timestamps_preserve_missing_entries_and_head_truncation() {
         let mut provider = MockEthProvider::default();
         provider.bal_store = BalStoreHandle::new(InMemoryBalStore::default());
@@ -2138,7 +2140,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_payload_bodies_by_hash_v2_returns_block_access_list_from_store() {
         let bal_store = BalStoreHandle::new(InMemoryBalStore::default());
         let mut provider = MockEthProvider::default();
@@ -2193,7 +2195,7 @@ mod tests {
         assert!(response[2].is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_payload_bodies_by_range_v2_returns_block_access_lists_from_store() {
         let bal_store = BalStoreHandle::new(InMemoryBalStore::default());
         let mut provider = MockEthProvider::default();
@@ -2251,11 +2253,11 @@ mod tests {
         from_api: UnboundedReceiver<BeaconEngineMessage<EthEngineTypes>>,
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn forwards_responses_to_consensus_engine() {
         let (mut handle, api) = setup_engine_api();
 
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             let payload_v1 = ExecutionPayloadV1::from_block_slow(&Block::default());
             let execution_data = ExecutionData {
                 payload: payload_v1.into(),
@@ -2267,7 +2269,7 @@ mod tests {
         assert_matches!(handle.from_api.recv().await, Some(BeaconEngineMessage::NewPayload { .. }));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn new_payload_v5_accepts_amsterdam_payloads() {
         let chain_spec = Arc::new(ChainSpecBuilder::mainnet().amsterdam_activated().build());
         let provider = Arc::new(MockEthProvider::default());
@@ -2293,7 +2295,7 @@ mod tests {
             NoopNetwork::default(),
         );
 
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             let payload_v1 = ExecutionPayloadV1::from_block_slow(&Block::default());
             let payload = ExecutionPayloadV4 {
                 payload_inner: ExecutionPayloadV3 {
@@ -2388,7 +2390,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn new_payload_v5_rejects_pre_amsterdam_payloads() {
         let (mut handle, api) = setup_pre_amsterdam_engine_api();
 
@@ -2408,7 +2410,7 @@ mod tests {
         assert!(handle.from_api.try_recv().is_err(), "rejected payload must not reach the engine");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn new_payload_v6_rejects_pre_amsterdam_payloads() {
         let (mut handle, api) = setup_pre_amsterdam_engine_api();
 
@@ -2428,7 +2430,7 @@ mod tests {
         assert!(handle.from_api.try_recv().is_err(), "rejected payload must not reach the engine");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fcu_v4_rejects_pre_amsterdam_payload_attributes() {
         let (mut handle, api) = setup_pre_amsterdam_engine_api();
 
@@ -2447,16 +2449,18 @@ mod tests {
             target_gas_limit: Some(30_000_000),
         };
 
-        let api_task = tokio::spawn(async move {
+        let api_task = reth_concurrency::_async::spawn(async move {
             api.fork_choice_updated_v4(state, Some(payload_attributes), None).await
         });
 
         // Invalid attributes never start a build, the forkchoice update is applied without them.
-        let request =
-            tokio::time::timeout(std::time::Duration::from_secs(1), handle.from_api.recv())
-                .await
-                .expect("timed out waiting for forkchoiceUpdated request")
-                .expect("expected forkchoiceUpdated request");
+        let request = reth_concurrency::_async::time::timeout(
+            std::time::Duration::from_secs(1),
+            handle.from_api.recv(),
+        )
+        .await
+        .expect("timed out waiting for forkchoiceUpdated request")
+        .expect("expected forkchoiceUpdated request");
         let response_tx = match request {
             BeaconEngineMessage::ForkchoiceUpdated { payload_attrs, tx, .. } => {
                 assert!(payload_attrs.is_none());
@@ -2528,7 +2532,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_blobs_v3_returns_null_when_syncing() {
         let chain_spec: Arc<ChainSpec> =
             Arc::new(ChainSpecBuilder::mainnet().osaka_activated().build());
@@ -2559,7 +2563,7 @@ mod tests {
         assert_matches!(res, Ok(None));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_blobs_v4_returns_null_when_syncing() {
         let chain_spec: Arc<ChainSpec> =
             Arc::new(ChainSpecBuilder::mainnet().osaka_activated().build());
@@ -2590,7 +2594,7 @@ mod tests {
         assert_matches!(res, Ok(None));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fcu_v4_updates_shared_cell_custody_before_forkchoice_result() {
         let chain_spec: Arc<ChainSpec> =
             Arc::new(ChainSpecBuilder::mainnet().amsterdam_activated().build());
@@ -2627,14 +2631,17 @@ mod tests {
         let custody_columns = B128::from(0b1010u128.to_le_bytes());
         let expected_custody_columns = BlobCellMask::from_bits(0b1010);
 
-        let api_task = tokio::spawn(async move {
+        let api_task = reth_concurrency::_async::spawn(async move {
             api.fork_choice_updated_v4(state, None, Some(custody_columns)).await
         });
 
-        let request = tokio::time::timeout(std::time::Duration::from_secs(1), engine_rx.recv())
-            .await
-            .expect("timed out waiting for forkchoiceUpdated request")
-            .expect("expected forkchoiceUpdated request");
+        let request = reth_concurrency::_async::time::timeout(
+            std::time::Duration::from_secs(1),
+            engine_rx.recv(),
+        )
+        .await
+        .expect("timed out waiting for forkchoiceUpdated request")
+        .expect("expected forkchoiceUpdated request");
         let response_tx = match request {
             BeaconEngineMessage::ForkchoiceUpdated { payload_attrs, tx, .. } => {
                 assert!(payload_attrs.is_none());
@@ -2657,7 +2664,7 @@ mod tests {
         assert_eq!(cell_custody.get(), expected_custody_columns);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fcu_v4_updates_shared_cell_custody_when_payload_attrs_invalid() {
         let chain_spec: Arc<ChainSpec> =
             Arc::new(ChainSpecBuilder::mainnet().amsterdam_activated().build());
@@ -2703,14 +2710,17 @@ mod tests {
         let custody_columns = B128::from(0b1010u128.to_le_bytes());
         let expected_custody_columns = BlobCellMask::from_bits(0b1010);
 
-        let api_task = tokio::spawn(async move {
+        let api_task = reth_concurrency::_async::spawn(async move {
             api.fork_choice_updated_v4(state, Some(payload_attributes), Some(custody_columns)).await
         });
 
-        let request = tokio::time::timeout(std::time::Duration::from_secs(1), engine_rx.recv())
-            .await
-            .expect("timed out waiting for forkchoiceUpdated request")
-            .expect("expected forkchoiceUpdated request");
+        let request = reth_concurrency::_async::time::timeout(
+            std::time::Duration::from_secs(1),
+            engine_rx.recv(),
+        )
+        .await
+        .expect("timed out waiting for forkchoiceUpdated request")
+        .expect("expected forkchoiceUpdated request");
         let response_tx = match request {
             BeaconEngineMessage::ForkchoiceUpdated { payload_attrs, tx, .. } => {
                 assert!(
@@ -2738,7 +2748,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fcu_v3_syncing_precedes_invalid_payload_attributes_validation() {
         let (mut handle, api) = setup_engine_api();
 
@@ -2758,15 +2768,17 @@ mod tests {
             ..Default::default()
         };
 
-        let api_task = tokio::spawn(async move {
+        let api_task = reth_concurrency::_async::spawn(async move {
             api.fork_choice_updated_v3(state, Some(payload_attributes)).await
         });
 
-        let request =
-            tokio::time::timeout(std::time::Duration::from_secs(1), handle.from_api.recv())
-                .await
-                .expect("timed out waiting for forkchoiceUpdated request")
-                .expect("expected forkchoiceUpdated request");
+        let request = reth_concurrency::_async::time::timeout(
+            std::time::Duration::from_secs(1),
+            handle.from_api.recv(),
+        )
+        .await
+        .expect("timed out waiting for forkchoiceUpdated request")
+        .expect("expected forkchoiceUpdated request");
         let response_tx = match request {
             BeaconEngineMessage::ForkchoiceUpdated { payload_attrs, tx, .. } => {
                 assert!(
@@ -2788,7 +2800,7 @@ mod tests {
         assert!(response.payload_id.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fcu_v3_valid_forkchoice_missing_beacon_root_returns_invalid_attributes() {
         let (mut handle, api) = setup_engine_api();
 
@@ -2807,15 +2819,17 @@ mod tests {
             ..Default::default()
         };
 
-        let api_task = tokio::spawn(async move {
+        let api_task = reth_concurrency::_async::spawn(async move {
             api.fork_choice_updated_v3(state, Some(payload_attributes)).await
         });
 
-        let request =
-            tokio::time::timeout(std::time::Duration::from_secs(1), handle.from_api.recv())
-                .await
-                .expect("timed out waiting for forkchoiceUpdated request")
-                .expect("expected forkchoiceUpdated request");
+        let request = reth_concurrency::_async::time::timeout(
+            std::time::Duration::from_secs(1),
+            handle.from_api.recv(),
+        )
+        .await
+        .expect("timed out waiting for forkchoiceUpdated request")
+        .expect("expected forkchoiceUpdated request");
 
         let response_tx = match request {
             BeaconEngineMessage::ForkchoiceUpdated { payload_attrs, tx, .. } => {
@@ -2842,8 +2856,11 @@ mod tests {
             ))
         );
 
-        match tokio::time::timeout(std::time::Duration::from_millis(100), handle.from_api.recv())
-            .await
+        match reth_concurrency::_async::time::timeout(
+            std::time::Duration::from_millis(100),
+            handle.from_api.recv(),
+        )
+        .await
         {
             Err(_) | Ok(None) => {}
             Ok(Some(BeaconEngineMessage::ForkchoiceUpdated { .. })) => {
@@ -2859,7 +2876,7 @@ mod tests {
         use alloy_rpc_types_engine::ExecutionPayloadBodyV1;
         use reth_testing_utils::generators::{self, random_block_range, BlockRangeParams};
 
-        #[tokio::test]
+        #[reth_concurrency::test]
         async fn invalid_params() {
             let (_, api) = setup_engine_api();
 
@@ -2877,7 +2894,7 @@ mod tests {
             }
         }
 
-        #[tokio::test]
+        #[reth_concurrency::test]
         async fn request_too_large() {
             let (_, api) = setup_engine_api();
 
@@ -2886,7 +2903,7 @@ mod tests {
             assert_matches!(res, Err(EngineApiError::PayloadRequestTooLarge { .. }));
         }
 
-        #[tokio::test]
+        #[reth_concurrency::test]
         async fn returns_payload_bodies() {
             let mut rng = generators::rng();
             let (handle, api) = setup_engine_api();
@@ -2911,7 +2928,7 @@ mod tests {
             assert_eq!(res, expected);
         }
 
-        #[tokio::test]
+        #[reth_concurrency::test]
         async fn returns_payload_bodies_with_gaps() {
             let mut rng = generators::rng();
             let (handle, api) = setup_engine_api();
@@ -2976,12 +2993,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn new_payload_rejects_pre_shanghai_timestamps() {
         let (mut handle, api) = setup_engine_api();
         assert!(!handle.chain_spec.is_shanghai_active_at_timestamp(0));
 
-        let errors = tokio::time::timeout(Duration::from_secs(1), async {
+        let errors = reth_concurrency::_async::time::timeout(Duration::from_secs(1), async {
             [
                 api.new_payload_v5(complete_amsterdam_execution_data()).await.unwrap_err(),
                 api.new_payload_v6(complete_amsterdam_execution_data()).await.unwrap_err(),
@@ -3002,7 +3019,7 @@ mod tests {
         assert_matches!(handle.from_api.try_recv(), Err(TryRecvError::Empty));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fcu_rejects_pre_shanghai_timestamps() {
         for version in [EngineApiMessageVersion::V4, EngineApiMessageVersion::V5] {
             let (mut handle, api) = setup_engine_api();
@@ -3016,7 +3033,7 @@ mod tests {
                 target_gas_limit: Some(30_000_000),
                 ..Default::default()
             };
-            let api_task = tokio::spawn(async move {
+            let api_task = reth_concurrency::_async::spawn(async move {
                 match version {
                     EngineApiMessageVersion::V4 => {
                         api.fork_choice_updated_v4(state, Some(attributes), None).await.map(|_| ())
@@ -3028,10 +3045,13 @@ mod tests {
                 }
             });
 
-            let request = tokio::time::timeout(Duration::from_secs(1), handle.from_api.recv())
-                .await
-                .expect("timed out waiting for forkchoiceUpdated request")
-                .expect("expected forkchoiceUpdated request");
+            let request = reth_concurrency::_async::time::timeout(
+                Duration::from_secs(1),
+                handle.from_api.recv(),
+            )
+            .await
+            .expect("timed out waiting for forkchoiceUpdated request")
+            .expect("expected forkchoiceUpdated request");
             let BeaconEngineMessage::ForkchoiceUpdated { payload_attrs, tx, .. } = request else {
                 panic!("unexpected engine message: {request:?}");
             };
@@ -3041,7 +3061,7 @@ mod tests {
             ))))
             .expect("send valid response");
 
-            let error = tokio::time::timeout(Duration::from_secs(1), api_task)
+            let error = reth_concurrency::_async::time::timeout(Duration::from_secs(1), api_task)
                 .await
                 .expect("forkchoiceUpdated must complete after the engine response")
                 .expect("api task should not panic")

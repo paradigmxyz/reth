@@ -132,7 +132,10 @@ struct Clock {
     next_timer: u64,
     driver: Option<thread::Thread>,
     stopped: bool,
-    waking_timers: bool,
+    // Notifications may yield, so concurrent explicit advance batches must each hold a freeze.
+    waking_timers: usize,
+    #[cfg(feature = "async-test")]
+    time_paused: bool,
     pools: HashMap<usize, Slots>,
     // Construct before user tasks: Shuttle's lazy-static Once can spuriously poison on unwind.
     rendezvous_selection: Rc<super::Mutex<()>>,
@@ -195,7 +198,7 @@ impl Scheduler for ClockScheduler {
         assert!(!runnable.is_empty(), "simulated workload deadlocked without a pending timer");
         let tasks = &runnable;
         let mut clock = self.clock.borrow_mut();
-        if !clock.waking_timers &&
+        if clock.waking_timers == 0 &&
             tasks.len() == 1 &&
             clock
                 .driver
@@ -283,24 +286,13 @@ fn drive_clock() {
     with_clock(|clock| clock.driver = Some(thread::current()));
     loop {
         let state = with_clock(|clock| {
-            let now = clock.now;
-            let ready = clock
-                .timers
-                .extract_if(.., |timer| timer.deadline.0 <= now)
-                .map(|timer| timer.notification)
-                .collect::<Vec<_>>();
-            // A notification schedules before making its waiter runnable. Keep the clock frozen
-            // until every due waiter has actually been notified.
-            clock.waking_timers = !ready.is_empty();
+            let ready = clock.take_due_timers();
             DriverState { stopped: clock.stopped, pending: !clock.timers.is_empty(), ready }
         });
+        notify_timers(state.ready);
         if state.stopped {
             return;
         }
-        for notification in state.ready {
-            notification.notify();
-        }
-        with_clock(|clock| clock.waking_timers = false);
         if state.pending {
             thread::yield_now();
         } else {
@@ -322,4 +314,69 @@ pub(super) fn with_pool_slots<T>(id: usize, threads: usize, f: impl FnOnce(&mut 
 /// Clones the execution's arbiter before locking so no clock borrow spans a scheduling point.
 pub(super) fn rendezvous_selection() -> Rc<super::Mutex<()>> {
     with_clock(|clock| clock.rendezvous_selection.clone())
+}
+
+impl Clock {
+    fn take_due_timers(&mut self) -> Vec<TimerNotification> {
+        let now = self.now;
+        let ready = self
+            .timers
+            .extract_if(.., |timer| timer.deadline.0 <= now)
+            .map(|timer| timer.notification)
+            .collect::<Vec<_>>();
+        // A notification can schedule before its waiter is runnable. Freeze auto-advancement
+        // until this entire batch has been delivered, including across reentrant clock access.
+        self.waking_timers += 1;
+        ready
+    }
+}
+
+fn notify_timers(ready: Vec<TimerNotification>) {
+    for notification in ready {
+        notification.notify();
+    }
+    with_clock(|clock| clock.waking_timers -= 1);
+}
+
+#[cfg(feature = "async-test")]
+pub(crate) fn set_start_paused(paused: bool) {
+    with_clock(|clock| clock.time_paused = paused);
+}
+
+#[cfg(feature = "async-test")]
+pub(crate) fn pause_time() {
+    with_clock(|clock| {
+        assert!(!clock.time_paused, "time is already frozen");
+        clock.time_paused = true;
+    });
+}
+
+#[cfg(feature = "async-test")]
+pub(crate) fn resume_time() {
+    with_clock(|clock| {
+        assert!(clock.time_paused, "time is not frozen");
+        clock.time_paused = false;
+    });
+}
+
+#[cfg(feature = "async-test")]
+pub(crate) fn advance_time(duration: std::time::Duration) {
+    let ready = with_clock(|clock| {
+        assert!(clock.time_paused, "time is not frozen");
+        assert!(!clock.stopped, "cannot advance time after the workload returned");
+        clock.now = clock
+            .now
+            .checked_add(duration.as_nanos() as i128)
+            .expect("overflow when advancing virtual time");
+        clock.take_due_timers()
+    });
+    // RawWaker callbacks and blocking notifications may access the clock or yield. Never
+    // invoke either while holding the clock's RefCell borrow.
+    notify_timers(ready);
+}
+
+/// Reports whether this host thread has an active reth deterministic execution.
+#[cfg(feature = "async")]
+pub(crate) fn is_running() -> bool {
+    CLOCK.with(|slot| slot.borrow().is_some())
 }

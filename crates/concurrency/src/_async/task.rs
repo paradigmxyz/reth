@@ -9,13 +9,20 @@ use std::future::Future;
 
 #[cfg(all(feature = "fuzz", dst))]
 pub use shuttle_tokio::task::{
-    spawn, spawn_blocking, yield_now, AbortHandle, JoinError, JoinHandle,
+    coop, spawn, spawn_blocking, yield_now, AbortHandle, JoinError, JoinHandle,
 };
 
 #[cfg(not(all(feature = "fuzz", dst)))]
 pub use tokio::task::{
-    block_in_place, spawn, spawn_blocking, yield_now, AbortHandle, JoinError, JoinHandle, JoinSet,
+    block_in_place, coop, spawn, spawn_blocking, yield_now, AbortHandle, JoinError, JoinHandle,
+    JoinSet,
 };
+
+#[cfg(all(feature = "fuzz", dst))]
+pub use shuttle_tokio::task::coop::unconstrained;
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+pub use tokio::task::coop::unconstrained;
 
 /// Runs blocking work on the current logical task in DST.
 ///

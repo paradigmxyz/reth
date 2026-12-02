@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 evm2.workspace = true
 # reth
 reth-ethereum-engine-primitives = { workspace = true, features = ["std"] }
@@ -56,8 +57,6 @@ alloy-rpc-types-eth.workspace = true
 alloy-rpc-types-engine = { workspace = true, features = ["ssz"] }
 
 # async
-tokio = { workspace = true, features = ["sync"] }
-tokio-util.workspace = true
 
 # misc
 eyre.workspace = true
@@ -70,6 +69,7 @@ tower.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-chain-state.workspace = true
 reth-db.workspace = true
 reth-db-common.workspace = true
@@ -96,7 +96,6 @@ alloy-sol-types.workspace = true
 alloy-contract.workspace = true
 alloy-rpc-types-beacon = { workspace = true, features = ["ssz"] }
 
-tokio.workspace = true
 serde_json.workspace = true
 rand.workspace = true
 serde.workspace = true
@@ -111,6 +110,42 @@ reth-static-file.workspace = true
 reth-consensus.workspace = true
 
 [features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-chain-state/fuzz",
+    "reth-db/fuzz",
+    "reth-downloaders/fuzz",
+    "reth-e2e-test-utils/fuzz",
+    "reth-engine-local/fuzz",
+    "reth-engine-primitives/fuzz",
+    "reth-engine-tree/fuzz",
+    "reth-evm/fuzz",
+    "reth-evm-ethereum/fuzz",
+    "reth-exex/fuzz",
+    "reth-network/fuzz",
+    "reth-node-builder/fuzz",
+    "reth-node-core/fuzz",
+    "reth-payload-builder/fuzz",
+    "reth-payload-primitives/fuzz",
+    "reth-provider/fuzz",
+    "reth-prune/fuzz",
+    "reth-rpc/fuzz",
+    "reth-rpc-builder/fuzz",
+    "reth-rpc-engine-api/fuzz",
+    "reth-rpc-eth-api/fuzz",
+    "reth-rpc-eth-types/fuzz",
+    "reth-rpc-layer/fuzz",
+    "reth-rpc-server-types/fuzz",
+    "reth-snap-sync/fuzz",
+    "reth-stages/fuzz",
+    "reth-stages-api/fuzz",
+    "reth-static-file/fuzz",
+    "reth-storage-api/fuzz",
+    "reth-storage-overlay/fuzz",
+    "reth-tasks/fuzz",
+    "reth-transaction-pool/fuzz",
+    "reth-trie-common/fuzz",
+]
 default = []
 gmp = ["evm2/gmp", "reth-evm/gmp", "reth-evm-ethereum/gmp"]
 bn254-mcl = ["evm2/bn254-mcl", "reth-evm/bn254-mcl", "reth-evm-ethereum/bn254-mcl"]
@@ -174,4 +209,5 @@ test-utils = [
     "reth-stages-api/test-utils",
     "reth-payload-builder/test-utils",
     "reth-chain-state/test-utils",
+    "reth-concurrency/test-utils",
 ]

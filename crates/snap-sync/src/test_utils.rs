@@ -244,7 +244,12 @@ fn verified_accounts(
         response_bytes: DEFAULT_RESPONSE_BYTES,
     };
     let downloader = AccountRangeDownloader::new(client, request, Runtime::test()).unwrap();
-    match futures::executor::block_on(downloader).unwrap() {
+    let outcome = if reth_concurrency::sync::IS_SIMULATED {
+        reth_concurrency::_async::runtime::Handle::current().block_on(downloader)
+    } else {
+        futures::executor::block_on(downloader)
+    };
+    match outcome.unwrap() {
         AccountRangeOutcome::Verified(range) => range,
         AccountRangeOutcome::Unavailable { .. } => panic!("fixture serves the requested root"),
     }

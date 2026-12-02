@@ -1,7 +1,7 @@
 use crate::{BuildArguments, BuildOutcome, HeaderForPayload, PayloadBuilder, PayloadConfig};
+use reth_concurrency::_async::sync::broadcast;
 use reth_payload_builder::PayloadBuilderError;
 use std::sync::Arc;
-use tokio::sync::broadcast;
 
 /// Emits events when a payload is built (both `Better` and `Freeze` outcomes).
 /// Delegates the actual payload building to an inner [`PayloadBuilder`].

@@ -1,12 +1,12 @@
 use crate::{metrics::SyncMetrics, StageCheckpoint, StageId};
 use alloy_primitives::BlockNumber;
+use reth_concurrency::_async::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use std::{
     future::Future,
     pin::Pin,
     task::{ready, Context, Poll},
     time::Duration,
 };
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tracing::trace;
 
 /// Alias type for metric producers to use.

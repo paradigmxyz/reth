@@ -42,12 +42,9 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use jsonrpsee_core::{middleware::Notification, BoxError, JsonRawValue};
 use jsonrpsee_types::TwoPointZero;
 use pin_project::pin_project;
+use reth_concurrency::_async::{sync::Notify, time::Sleep};
 use serde::{Deserialize, Deserializer};
-use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::Notify,
-    time::Sleep,
-};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Largest data frame [`PermitBody`] yields.
 const BODY_CHUNK_SIZE: usize = 64 * 1024;
@@ -98,7 +95,9 @@ pub(crate) async fn no_request_within(
     timeout: Option<Duration>,
 ) -> BoxError {
     if let Some(timeout) = timeout &&
-        tokio::time::timeout(timeout, request_received.notified()).await.is_err()
+        reth_concurrency::_async::time::timeout(timeout, request_received.notified())
+            .await
+            .is_err()
     {
         return io::Error::new(io::ErrorKind::TimedOut, "no request received in time").into();
     }
@@ -139,9 +138,9 @@ where
     builder.http1().timer(TokioTimer::new()).header_read_timeout(DEFAULT_FIRST_REQUEST_TIMEOUT);
     let conn = builder.serve_connection_with_upgrades(io, service);
 
-    tokio::pin!(stopped, conn);
+    reth_concurrency::_async::pin!(stopped, conn);
 
-    tokio::select! {
+    reth_concurrency::_async::select! {
         // Return if the connection was completed.
         res = &mut conn => res,
         // If the server is stopped, we should gracefully shutdown
@@ -197,7 +196,9 @@ where
         return Some(stopped);
     }
 
-    match future::select(pin!(tokio::time::sleep(ACCEPT_ERROR_BACKOFF)), stopped).await {
+    match future::select(pin!(reth_concurrency::_async::time::sleep(ACCEPT_ERROR_BACKOFF)), stopped)
+        .await
+    {
         future::Either::Left((_, stopped)) => Some(stopped),
         future::Either::Right(_) => None,
     }
@@ -343,7 +344,8 @@ fn poll_write_timeout(
         return poll;
     }
 
-    let stalled = stalled.get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+    let stalled =
+        stalled.get_or_insert_with(|| Box::pin(reth_concurrency::_async::time::sleep(timeout)));
     match stalled.as_mut().poll(cx) {
         Poll::Ready(()) => Poll::Ready(Err(io::ErrorKind::TimedOut.into())),
         Poll::Pending => Poll::Pending,
@@ -353,7 +355,7 @@ fn poll_write_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::time::Instant;
+    use reth_concurrency::_async::time::Instant;
 
     #[test]
     fn notification_id_classification_notification_metadata() {
@@ -375,7 +377,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn accept_error_backoff_skips_connection_errors() {
         for kind in [
             io::ErrorKind::ConnectionRefused,
@@ -390,7 +392,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn accept_error_backoff_sleeps_on_persistent_errors() {
         let start = Instant::now();
         let err = io::Error::other("too many open files");
@@ -398,7 +400,7 @@ mod tests {
         assert_eq!(start.elapsed(), ACCEPT_ERROR_BACKOFF);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn accept_error_backoff_observes_stop() {
         let start = Instant::now();
         let err = io::Error::other("out of descriptors");

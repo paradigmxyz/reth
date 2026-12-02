@@ -1317,7 +1317,10 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
     }
 
     /// Configures a custom tokio runtime for the rpc server.
-    pub fn with_tokio_runtime(mut self, tokio_runtime: Option<tokio::runtime::Handle>) -> Self {
+    pub fn with_tokio_runtime(
+        mut self,
+        tokio_runtime: Option<reth_concurrency::_async::runtime::Handle>,
+    ) -> Self {
         let Some(tokio_runtime) = tokio_runtime else { return self };
         if let Some(http_server_config) = self.http_server_config {
             self.http_server_config =
@@ -2819,6 +2822,7 @@ mod tests {
         assert!(!closure_called, "Closure should NOT be called when module is not configured");
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_stop_rpc_servers() {
         let modules = TransportRpcModules::default()
@@ -2837,7 +2841,9 @@ mod tests {
 
             handle.stop().unwrap();
             for server in servers {
-                tokio::time::timeout(Duration::from_secs(5), server.stopped()).await.unwrap();
+                reth_concurrency::_async::time::timeout(Duration::from_secs(5), server.stopped())
+                    .await
+                    .unwrap();
             }
             assert!(matches!(cloned.stop(), Err(AlreadyStoppedError)));
         }

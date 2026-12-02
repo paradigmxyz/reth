@@ -4,8 +4,8 @@ use alloc::{boxed::Box, string::ToString};
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::{ForkchoiceUpdateError, PayloadError, PayloadStatusEnum};
 use core::error;
+use reth_concurrency::_async::sync::{mpsc, oneshot};
 use reth_errors::{BlockExecutionError, ProviderError, RethError};
-use tokio::sync::{mpsc, oneshot};
 
 /// Possible error variants during payload building.
 #[derive(Debug, thiserror::Error)]

@@ -11,6 +11,10 @@ use core::marker::PhantomData;
 use evm2::evm::AccountInfo;
 use rand::Rng;
 use reth_chainspec::{ChainSpec, EthereumHardfork, MIN_TRANSACTION_GAS};
+use reth_concurrency::{
+    _async::sync::broadcast::{self, Sender},
+    sync::Mutex,
+};
 use reth_ethereum_primitives::{
     Block, BlockBody, EthPrimitives, Receipt, Transaction, TransactionSigned,
 };
@@ -21,11 +25,7 @@ use reth_primitives_traits::{
     SignedTransaction,
 };
 use reth_trie::{bundle_state::BundleState, root::state_root_unhashed, SortedTrieData};
-use std::{
-    ops::Range,
-    sync::{Arc, Mutex},
-};
-use tokio::sync::broadcast::{self, Sender};
+use std::{ops::Range, sync::Arc};
 
 /// Fixed address used for storage slot writes in test blocks.
 const TEST_STORAGE_ADDRESS: Address = Address::repeat_byte(0xAA);

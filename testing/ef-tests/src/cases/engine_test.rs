@@ -22,6 +22,7 @@ use jsonrpsee::{
 };
 use reth_chain_state::{CanonicalInMemoryStateWriter, InMemoryState};
 use reth_chainspec::{ChainSpec, EthChainSpec};
+use reth_concurrency::_async::stream::wrappers::UnboundedReceiverStream;
 use reth_db::{
     init_db,
     mdbx::{DatabaseArguments, SyncMode},
@@ -65,7 +66,6 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio_stream::wrappers::UnboundedReceiverStream;
 
 /// The cross-block cache size of each fixture's engine, in MB (`--engine.cross-block-cache-size`).
 const CROSS_BLOCK_CACHE_SIZE_MB: usize = 1;
@@ -342,8 +342,8 @@ struct Engine {
     rpc: RpcModule<()>,
     provider: BlockchainProvider<FixtureNode>,
     databases: Databases,
-    handler: tokio::task::JoinHandle<()>,
-    to_handler: tokio::sync::mpsc::UnboundedSender<FromOrchestrator>,
+    handler: reth_concurrency::_async::task::JoinHandle<()>,
+    to_handler: reth_concurrency::_async::sync::mpsc::UnboundedSender<FromOrchestrator>,
 }
 
 impl Engine {
@@ -408,8 +408,8 @@ impl Engine {
             runtime.clone(),
         );
         let payload_builder = PayloadBuilderHandle::<EthEngineTypes>::noop();
-        let (to_engine, from_api) = tokio::sync::mpsc::unbounded_channel();
-        let (sync_metrics_tx, _) = tokio::sync::mpsc::unbounded_channel();
+        let (to_engine, from_api) = reth_concurrency::_async::sync::mpsc::unbounded_channel();
+        let (sync_metrics_tx, _) = reth_concurrency::_async::sync::mpsc::unbounded_channel();
         // Built as the node's engine launcher builds it. A fixture's payloads extend blocks the
         // engine already has, so nothing is downloaded or backfilled: the block client is a no-op
         // and the backfill pipeline has no stages.
@@ -440,10 +440,10 @@ impl Engine {
         // Polls the orchestrator as the node's consensus engine task does, without the network
         // and event bookkeeping, and passes on the runner's terminate request.
         let (to_handler, mut from_runner) =
-            tokio::sync::mpsc::unbounded_channel::<FromOrchestrator>();
+            reth_concurrency::_async::sync::mpsc::unbounded_channel::<FromOrchestrator>();
         let handler = runtime.handle().spawn(async move {
             loop {
-                tokio::select! {
+                reth_concurrency::_async::select! {
                     event = orchestrator.next() => {
                         if matches!(event, None | Some(ChainEvent::FatalError)) {
                             break
@@ -484,9 +484,9 @@ impl Engine {
     async fn stop(self) -> (Databases, Result<(), Error>) {
         let Self { rpc, provider, databases, handler, to_handler } = self;
         drop(rpc);
-        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (tx, rx) = reth_concurrency::_async::sync::oneshot::channel();
         let shutdown = if to_handler.send(FromOrchestrator::Terminate { tx }).is_ok() {
-            match tokio::time::timeout(ENGINE_SHUTDOWN_TIMEOUT, rx).await {
+            match reth_concurrency::_async::time::timeout(ENGINE_SHUTDOWN_TIMEOUT, rx).await {
                 Ok(result) => {
                     result.map_err(|err| Error::engine("engine stopped before persisting", err))
                 }
@@ -496,12 +496,13 @@ impl Engine {
             Err(Error::Assertion("engine handler stopped before termination".to_string()))
         };
         handler.abort();
-        let joined = match tokio::time::timeout(ENGINE_SHUTDOWN_TIMEOUT, handler).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) if err.is_cancelled() => Ok(()),
-            Ok(Err(err)) => Err(Error::engine("engine handler panicked", err)),
-            Err(err) => Err(Error::engine("timed out joining the engine handler", err)),
-        };
+        let joined =
+            match reth_concurrency::_async::time::timeout(ENGINE_SHUTDOWN_TIMEOUT, handler).await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) if err.is_cancelled() => Ok(()),
+                Ok(Err(err)) => Err(Error::engine("engine handler panicked", err)),
+                Err(err) => Err(Error::engine("timed out joining the engine handler", err)),
+            };
         drop(provider);
         (databases, shutdown.and(joined))
     }
@@ -559,11 +560,13 @@ async fn call(
 ) -> Result<Result<Value, RpcError>, Error> {
     let request =
         json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string();
-    let (response, _) =
-        tokio::time::timeout(ENGINE_REQUEST_TIMEOUT, rpc.raw_json_request(&request, 1))
-            .await
-            .map_err(|err| Error::engine(format!("{method} timed out"), err))?
-            .map_err(|err| Error::engine(method, err))?;
+    let (response, _) = reth_concurrency::_async::time::timeout(
+        ENGINE_REQUEST_TIMEOUT,
+        rpc.raw_json_request(&request, 1),
+    )
+    .await
+    .map_err(|err| Error::engine(format!("{method} timed out"), err))?
+    .map_err(|err| Error::engine(method, err))?;
     let response: Response<'_, Value> = serde_json::from_str(&response)
         .map_err(|err| Error::engine(format!("cannot decode {method} response"), err))?;
     Ok(match response.payload {
@@ -955,7 +958,7 @@ mod tests {
         assert!(result.rejections.is_empty());
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn request_timeout_is_not_a_payload_rejection() {
         let mut rpc = RpcModule::new(());
         rpc.register_async_method("engine_newPayloadV1", |_, _| async {

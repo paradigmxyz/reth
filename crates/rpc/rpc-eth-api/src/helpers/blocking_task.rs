@@ -2,13 +2,13 @@
 //! are executed on the `tokio` runtime.
 
 use futures::Future;
+use reth_concurrency::_async::sync::{oneshot, AcquireError, OwnedSemaphorePermit, Semaphore};
 use reth_rpc_eth_types::EthApiError;
 use reth_tasks::{
     pool::{BlockingTaskGuard, BlockingTaskPool},
     CancelOnDrop, Runtime,
 };
 use std::sync::Arc;
-use tokio::sync::{oneshot, AcquireError, OwnedSemaphorePermit, Semaphore};
 
 use crate::EthApiTypes;
 
@@ -54,7 +54,7 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
     /// For blocking IO tasks like `eth_call` or `eth_estimateGas`, use
     /// [`acquire_owned_blocking_io`](Self::acquire_owned_blocking_io) instead.
     ///
-    /// See also [`Semaphore::acquire_owned`](`tokio::sync::Semaphore::acquire_owned`).
+    /// See also [`Semaphore::acquire_owned`](`reth_concurrency::_async::sync::Semaphore::acquire_owned`).
     fn acquire_owned_tracing(
         &self,
     ) -> impl Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send {
@@ -70,7 +70,7 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
     /// Like [`acquire_owned_tracing`](Self::acquire_owned_tracing), this is specifically for
     /// CPU-intensive tracing tasks, not general blocking IO operations.
     ///
-    /// See also [`Semaphore::acquire_many_owned`](`tokio::sync::Semaphore::acquire_many_owned`).
+    /// See also [`Semaphore::acquire_many_owned`](`reth_concurrency::_async::sync::Semaphore::acquire_many_owned`).
     fn acquire_many_owned_tracing(
         &self,
         n: u32,
@@ -83,7 +83,7 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
     /// This should be used for operations like `eth_call`, `eth_estimateGas` and the `eth_getLogs`
     /// queries that read from the provider, which are spawned as blocking tasks.
     ///
-    /// See also [`Semaphore::acquire_owned`](`tokio::sync::Semaphore::acquire_owned`).
+    /// See also [`Semaphore::acquire_owned`](`reth_concurrency::_async::sync::Semaphore::acquire_owned`).
     fn acquire_owned_blocking_io(
         &self,
     ) -> impl Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send {
@@ -95,7 +95,7 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
     /// This should be used for operations that may require more resources than a single permit
     /// allows.
     ///
-    /// See also [`Semaphore::acquire_many_owned`](`tokio::sync::Semaphore::acquire_many_owned`).
+    /// See also [`Semaphore::acquire_many_owned`](`reth_concurrency::_async::sync::Semaphore::acquire_many_owned`).
     fn acquire_many_owned_blocking_io(
         &self,
         n: u32,
@@ -132,7 +132,7 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
     /// This helps prevent resource exhaustion from concurrent expensive operations while allowing
     /// many cheap operations to run in parallel.
     ///
-    /// See also [`Semaphore::acquire_many_owned`](`tokio::sync::Semaphore::acquire_many_owned`).
+    /// See also [`Semaphore::acquire_many_owned`](`reth_concurrency::_async::sync::Semaphore::acquire_many_owned`).
     fn acquire_weighted_blocking_io(
         &self,
         weight: u32,
@@ -200,8 +200,8 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
         let this = self.clone();
         self.io_task_spawner().spawn_blocking_task(async move {
             let fut = f(this);
-            tokio::pin!(fut);
-            let res = tokio::select! {
+            reth_concurrency::_async::pin!(fut);
+            let res = reth_concurrency::_async::select! {
                 // Futures executed here may perform blocking work before their first yield.
                 biased;
                 _ = tx.closed() => None,

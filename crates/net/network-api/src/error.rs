@@ -1,5 +1,5 @@
+use reth_concurrency::_async::sync::{mpsc, oneshot};
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
 
 /// Network Errors
 #[derive(Error, Debug, Clone, PartialEq, Eq)]

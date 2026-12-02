@@ -68,7 +68,7 @@
 //!
 //! // keep a handle to the network and spawn it
 //! let handle = network.handle().clone();
-//! tokio::task::spawn(network);
+//! reth_concurrency::_async::task::spawn(network);
 //!
 //! # }
 //! ```

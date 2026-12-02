@@ -18,7 +18,7 @@ use reth_provider::test_utils::MockEthProvider;
 use reth_tasks::Runtime;
 use std::{net::UdpSocket, sync::Arc, time::Duration};
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_launch_with_net_if_and_shared_discovery_port() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -85,7 +85,7 @@ fn unused_udp_port() -> u16 {
         .port()
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_sync() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -109,7 +109,7 @@ async fn can_sync() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn rejects_downloaded_block_with_invalid_bal_hash() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -156,7 +156,7 @@ async fn rejects_downloaded_block_with_invalid_bal_hash() -> eyre::Result<()> {
         node.inner.add_ons_handle.beacon_engine_handle.fork_choice_updated(state, None).await?;
     assert_eq!(response.payload_status.status, PayloadStatusEnum::Syncing);
 
-    let error = tokio::time::timeout(Duration::from_secs(20), async {
+    let error = reth_concurrency::_async::time::timeout(Duration::from_secs(20), async {
         while let Some(event) = engine_events.next().await {
             match event {
                 ConsensusEngineEvent::InvalidBlock { block, error }
@@ -182,7 +182,7 @@ async fn rejects_downloaded_block_with_invalid_bal_hash() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn e2e_test_send_transactions() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -209,7 +209,7 @@ async fn e2e_test_send_transactions() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_long_reorg() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -250,7 +250,7 @@ async fn test_long_reorg() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_pipeline_sync_target_head_becomes_finalized() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -291,7 +291,7 @@ async fn test_pipeline_sync_target_head_becomes_finalized() -> eyre::Result<()> 
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_reorg_through_backfill() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -325,7 +325,7 @@ async fn test_reorg_through_backfill() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_tx_propagation() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 

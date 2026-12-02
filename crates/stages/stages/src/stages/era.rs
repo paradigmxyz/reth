@@ -355,7 +355,7 @@ mod tests {
     use std::{fs::File, path::PathBuf};
     use test_runner::EraTestRunner;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_era_range_ends_below_target() {
         let era_cap = 2;
         let target = 20000;
@@ -442,7 +442,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn convert_decodes_ere_files() {
         let mut rng = generators::rng();
         let blocks = random_block_range(
@@ -484,6 +484,7 @@ mod tests {
         use crate::test_utils::{TestRunnerError, TestStageDB};
         use alloy_consensus::{BlockBody, Header};
         use futures_util::stream;
+        use reth_concurrency::_async::sync::watch;
         use reth_db_api::{
             cursor::DbCursorRO,
             models::{StoredBlockBodyIndices, StoredBlockOmmers},
@@ -495,7 +496,6 @@ mod tests {
         use reth_testing_utils::generators::{
             random_block_range, random_signed_tx, BlockRangeParams,
         };
-        use tokio::sync::watch;
 
         pub(crate) struct EraTestRunner {
             channel: (watch::Sender<B256>, watch::Receiver<B256>),

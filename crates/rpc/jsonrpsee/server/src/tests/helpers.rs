@@ -1,3 +1,12 @@
+#[cfg(not(all(feature = "fuzz", dst)))]
+use crate::{RpcModule, ServerBuilder, ServerHandle};
+#[cfg(not(all(feature = "fuzz", dst)))]
+use jsonrpsee_core::{DeserializeOwned, RpcResult, SubscriptionError};
+#[cfg(not(all(feature = "fuzz", dst)))]
+use jsonrpsee_test_utils::TimeoutFutureExt;
+#[cfg(not(all(feature = "fuzz", dst)))]
+use jsonrpsee_types::{error::ErrorCode, ErrorObject, ErrorObjectOwned, Response, ResponseSuccess};
+#[cfg(not(all(feature = "fuzz", dst)))]
 use std::{
     fmt,
     net::SocketAddr,
@@ -6,16 +15,13 @@ use std::{
         Arc,
     },
 };
-
-use crate::{RpcModule, ServerBuilder, ServerHandle};
-
-use jsonrpsee_core::{DeserializeOwned, RpcResult, SubscriptionError};
-use jsonrpsee_test_utils::TimeoutFutureExt;
-use jsonrpsee_types::{error::ErrorCode, ErrorObject, ErrorObjectOwned, Response, ResponseSuccess};
+#[cfg(not(all(feature = "fuzz", dst)))]
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 pub(crate) struct TestContext;
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 pub(crate) async fn server_with_call_counter() -> (SocketAddr, ServerHandle, Arc<AtomicUsize>) {
     let server = ServerBuilder::default()
         .build("127.0.0.1:0")
@@ -30,6 +36,7 @@ pub(crate) async fn server_with_call_counter() -> (SocketAddr, ServerHandle, Arc
     (addr, server.start(module), calls)
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 impl TestContext {
     pub(crate) fn ok(&self) -> Result<(), MyAppError> {
         Ok(())
@@ -40,15 +47,17 @@ impl TestContext {
 }
 
 /// Spawns a dummy JSON-RPC server.
+#[cfg(not(all(feature = "fuzz", dst)))]
 pub(crate) async fn server() -> SocketAddr {
     let (addr, handle) = server_with_handles().await;
-    tokio::spawn(handle.stopped());
+    reth_concurrency::_async::spawn(handle.stopped());
     addr
 }
 
 /// Spawns a dummy JSON-RPC server.
 ///
 /// Returns the address together with handle for the server.
+#[cfg(not(all(feature = "fuzz", dst)))]
 pub(crate) async fn server_with_handles() -> (SocketAddr, ServerHandle) {
     let server = ServerBuilder::default()
         .build("127.0.0.1:0")
@@ -122,7 +131,7 @@ pub(crate) async fn server_with_handles() -> (SocketAddr, ServerHandle) {
 
                 loop {
                     let _ = &sink;
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(30)).await;
                 }
             },
         )
@@ -156,6 +165,7 @@ pub(crate) async fn server_with_handles() -> (SocketAddr, ServerHandle) {
 }
 
 /// Run server with user provided context.
+#[cfg(not(all(feature = "fuzz", dst)))]
 pub(crate) async fn server_with_context() -> SocketAddr {
     let server = ServerBuilder::default()
         .build("127.0.0.1:0")
@@ -200,35 +210,42 @@ pub(crate) async fn server_with_context() -> SocketAddr {
     let addr = server.local_addr().unwrap();
     let handle = server.start(rpc_module);
 
-    tokio::spawn(handle.stopped());
+    reth_concurrency::_async::spawn(handle.stopped());
     addr
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 pub(crate) fn init_logger() {
     let _ = FmtSubscriber::builder().with_env_filter(EnvFilter::from_default_env()).try_init();
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 pub(crate) fn deser_call<T: DeserializeOwned + fmt::Debug + Clone>(raw: String) -> T {
     let rp: Response<T> = serde_json::from_str(&raw).unwrap();
     ResponseSuccess::try_from(rp).expect("Successful call").result
 }
 
 /// Applications can/should provide their own error.
+#[cfg(not(all(feature = "fuzz", dst)))]
 #[derive(Copy, Clone, Debug)]
 pub struct MyAppError;
+#[cfg(not(all(feature = "fuzz", dst)))]
 impl fmt::Display for MyAppError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "MyAppError")
     }
 }
+#[cfg(not(all(feature = "fuzz", dst)))]
 impl std::error::Error for MyAppError {}
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 impl From<MyAppError> for ErrorObjectOwned {
     fn from(_: MyAppError) -> Self {
         ErrorObject::owned(-32000, "MyAppError", None::<()>)
     }
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 fn invalid_params() -> ErrorObjectOwned {
     ErrorCode::InvalidParams.into()
 }

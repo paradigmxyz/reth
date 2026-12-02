@@ -10,6 +10,7 @@ pub use api::{AsEthApiError, FromEthApiError, FromEvmError, IntoEthApiError};
 use core::time::Duration;
 use evm2::{interpreter::InstrStop, registry::HandlerError};
 use evm2_inspectors::tracing::{DebugInspectorError, MuxError};
+use reth_concurrency::_async::sync::oneshot::error::RecvError;
 use reth_errors::{BlockExecutionError, BlockValidationError, ProviderError, RethError};
 use reth_primitives_traits::transaction::{error::InvalidTransactionError, signed::RecoveryError};
 use reth_rpc_convert::{CallFeesError, EthTxEnvError, TransactionConversionError};
@@ -21,7 +22,6 @@ use reth_transaction_pool::error::{
     PoolError, PoolErrorKind, PoolTransactionError, RawPoolTransactionError,
 };
 use std::convert::Infallible;
-use tokio::sync::oneshot::error::RecvError;
 
 /// A trait to convert an error to an RPC error.
 pub trait ToRpcError: core::error::Error + Send + Sync + 'static {

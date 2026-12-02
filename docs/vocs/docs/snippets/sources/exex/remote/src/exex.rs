@@ -4,13 +4,15 @@ use remote_exex::proto::{
     remote_ex_ex_server::{RemoteExEx, RemoteExExServer},
 };
 use reth::{builder::NodeTypes, primitives::EthPrimitives};
+use reth_concurrency::_async::{
+    stream::wrappers::ReceiverStream,
+    sync::{broadcast, mpsc},
+};
 use reth_exex::{ExExContext, ExExEvent, ExExNotification};
 use reth_node_api::FullNodeComponents;
 use reth_node_ethereum::EthereumNode;
 use reth_tracing::tracing::info;
 use std::sync::Arc;
-use tokio::sync::{broadcast, mpsc};
-use tokio_stream::wrappers::ReceiverStream;
 use tonic::{transport::Server, Request, Response, Status};
 
 struct ExExService {
@@ -28,7 +30,7 @@ impl RemoteExEx for ExExService {
         let (tx, rx) = mpsc::channel(1);
 
         let mut notifications = self.notifications.subscribe();
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             while let Ok(notification) = notifications.recv().await {
                 let proto_notification = proto::ExExNotification {
                     data: bincode::serialize(&notification).expect("failed to serialize"),
@@ -74,7 +76,7 @@ fn main() -> eyre::Result<()> {
 
         let handle = builder
             .node(EthereumNode::default())
-            .install_exex("remote-exex", async move |ctx| { Ok(remote_exex(ctx, notifications)) })
+            .install_exex("remote-exex", async move |ctx| Ok(remote_exex(ctx, notifications)))
             .launch_with_debug_capabilities()
             .await?;
 

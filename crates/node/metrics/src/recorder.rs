@@ -3,17 +3,24 @@
 use eyre::WrapErr;
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use metrics_util::layers::{PrefixLayer, Stack};
-use parking_lot::Mutex;
-use std::{collections::HashMap, sync::OnceLock};
-use tokio::{runtime, task::JoinHandle};
+use reth_tasks::TaskExecutor;
+use std::sync::OnceLock;
 use tracing::Instrument;
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use parking_lot::Mutex;
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_concurrency::_async::{runtime, task::JoinHandle};
+#[cfg(not(all(feature = "fuzz", dst)))]
+use std::collections::HashMap;
 
 /// Installs the Prometheus recorder as the global recorder.
 ///
 /// Note: This must be installed before any metrics are `described`.
 ///
 /// Caution: This only configures the global recorder and does not spawn the exporter.
-/// Callers must run [`PrometheusRecorder::spawn_upkeep`] manually.
+/// Callers must run [`PrometheusRecorder::spawn_upkeep_on`] manually.
 ///
 /// Use [`init_prometheus_recorder`] to install a custom recorder.
 pub fn install_prometheus_recorder() -> &'static PrometheusRecorder {
@@ -55,16 +62,21 @@ pub fn try_install_prometheus_recorder_with_builder(
 /// A handle to the Prometheus recorder.
 ///
 /// This is intended to be used as the global recorder.
-/// Callers must call [`PrometheusRecorder::spawn_upkeep`] on a runtime that drives upkeep.
+/// Callers must call [`PrometheusRecorder::spawn_upkeep_on`] on a runtime that drives upkeep.
 #[derive(Debug)]
 pub struct PrometheusRecorder {
     handle: PrometheusHandle,
+    #[cfg(not(all(feature = "fuzz", dst)))]
     upkeep: Mutex<HashMap<runtime::Id, JoinHandle<()>>>,
 }
 
 impl PrometheusRecorder {
     fn new(handle: PrometheusHandle) -> Self {
-        Self { handle, upkeep: Default::default() }
+        Self {
+            handle,
+            #[cfg(not(all(feature = "fuzz", dst)))]
+            upkeep: Default::default(),
+        }
     }
 
     /// Returns a reference to the [`PrometheusHandle`].
@@ -72,13 +84,13 @@ impl PrometheusRecorder {
         &self.handle
     }
 
-    /// Spawns one upkeep task per Tokio runtime. Repeated calls on the same runtime reuse it.
+    /// Spawns one upkeep task per native Tokio runtime. Repeated calls reuse it.
     ///
-    /// ## Panics
+    /// # Panics
     ///
-    /// This method must be called from within an existing Tokio runtime or it will panic.
-    ///
-    /// See also [`PrometheusHandle::run_upkeep`]
+    /// Panics unless called within an existing native Tokio runtime.
+    /// Use [`Self::spawn_upkeep_on`] with an explicit executor in DST.
+    #[cfg(not(all(feature = "fuzz", dst)))]
     pub fn spawn_upkeep(&self) {
         let runtime = runtime::Handle::current();
         let mut upkeep = self.upkeep.lock();
@@ -88,7 +100,8 @@ impl PrometheusRecorder {
             runtime.spawn(
                 async move {
                     loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(5))
+                            .await;
                         handle.run_upkeep();
                     }
                 }
@@ -97,10 +110,41 @@ impl PrometheusRecorder {
         });
     }
 
+    /// Spawns upkeep on `executor` using the selected timer and task backend.
+    ///
+    /// Native calls reuse one task per executor runtime, like the no-argument native API.
+    /// In DST, call once per executor: each call starts a task which finishes when the
+    /// executor shuts down. No selected handles or identities survive in the global recorder.
+    pub fn spawn_upkeep_on(&self, executor: &TaskExecutor) {
+        #[cfg(not(all(feature = "fuzz", dst)))]
+        {
+            let _entered = executor.handle().enter();
+            self.spawn_upkeep();
+        }
+        #[cfg(all(feature = "fuzz", dst))]
+        {
+            let handle = self.handle.clone();
+            executor.spawn_with_graceful_shutdown_signal(move |shutdown| {
+                async move {
+                    reth_concurrency::_async::pin!(shutdown);
+                    loop {
+                        reth_concurrency::_async::select! {
+                            biased;
+                            _guard = &mut shutdown => break,
+                            () = reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(5)) => {
+                                handle.run_upkeep();
+                            }
+                        }
+                    }
+                }.in_current_span()
+            });
+        }
+    }
+
     /// Installs Prometheus as the metrics recorder.
     ///
     /// Caution: This only configures the global recorder and does not spawn the exporter.
-    /// Callers must run [`Self::spawn_upkeep`] manually.
+    /// Callers must run [`Self::spawn_upkeep_on`] manually.
     pub fn install() -> eyre::Result<Self> {
         Self::install_with_builder(PrometheusBuilder::new())
     }
@@ -108,7 +152,7 @@ impl PrometheusRecorder {
     /// Installs Prometheus as the metrics recorder with a custom builder.
     ///
     /// Caution: This only configures the global recorder and does not spawn the exporter.
-    /// Callers must run [`Self::spawn_upkeep`] manually.
+    /// Callers must run [`Self::spawn_upkeep_on`] manually.
     pub fn install_with_builder(builder: PrometheusBuilder) -> eyre::Result<Self> {
         let recorder = builder.build_recorder();
         let handle = recorder.handle();
@@ -144,6 +188,7 @@ mod tests {
         assert!(metrics.contains("process_cpu_seconds_total"), "{metrics:?}");
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn upkeep_follows_the_runtime_lifetime() {
         let recorder = PrometheusRecorder::new(PrometheusBuilder::new().build_recorder().handle());

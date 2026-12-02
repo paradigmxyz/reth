@@ -38,7 +38,13 @@ use alloy_eips::eip2124::Head;
 use alloy_primitives::{BlockNumber, B256};
 use eyre::Context;
 use reth_chainspec::{Chain, EthChainSpec, EthereumHardforks};
-use reth_concurrency::sync::rayon::ThreadPoolBuilder;
+use reth_concurrency::{
+    _async::sync::{
+        mpsc::{unbounded_channel, UnboundedSender},
+        oneshot, watch,
+    },
+    sync::rayon::ThreadPoolBuilder,
+};
 use reth_config::{config::EtlConfig, PruneConfig};
 use reth_consensus::noop::NoopConsensus;
 use reth_db_api::{
@@ -90,10 +96,6 @@ use reth_tasks::TaskExecutor;
 use reth_tracing::tracing::{debug, error, info, warn};
 use reth_transaction_pool::TransactionPool;
 use std::{sync::Arc, time::Duration};
-use tokio::sync::{
-    mpsc::{unbounded_channel, UnboundedSender},
-    oneshot, watch,
-};
 
 use futures::{future::Either, stream, Stream, StreamExt};
 use reth_engine_primitives::ConsensusEngineEvent;
@@ -790,7 +792,7 @@ where
         T::ChainSpec: EthereumHardforks,
     {
         // ensure recorder runs upkeep periodically
-        install_prometheus_recorder().spawn_upkeep();
+        install_prometheus_recorder().spawn_upkeep_on(self.task_executor());
 
         let listen_addr = self.node_config().metrics.prometheus;
         if let Some(addr) = listen_addr {

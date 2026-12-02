@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, optional = true, features = ["async"] }
 # reth
 reth-evm = { workspace = true, optional = true }
 reth-execution-errors.workspace = true
@@ -31,7 +32,6 @@ alloy-rpc-types-engine.workspace = true
 alloy-eips.workspace = true
 
 # async
-tokio = { workspace = true, features = ["sync"], optional = true }
 futures = { workspace = true, optional = true }
 
 # misc
@@ -45,6 +45,15 @@ alloy-primitives = { workspace = true, features = ["getrandom"] }
 alloy-rlp.workspace = true
 
 [features]
+fuzz = [
+    "reth-evm?/fuzz",
+    "reth-payload-primitives/fuzz",
+    "reth-payload-builder-primitives?/fuzz",
+    "reth-chain-state/fuzz",
+    "reth-trie-common/fuzz",
+    "reth-storage-api/fuzz",
+    "reth-concurrency?/fuzz",
+]
 default = ["std"]
 trie-debug = []
 std = [
@@ -61,10 +70,11 @@ std = [
     "alloy-rpc-types-engine/std",
     "alloy-eips/std",
     "futures/std",
-    "tokio",
+    "dep:reth-concurrency",
     "serde/std",
     "thiserror/std",
     "tracing/std",
     "reth-evm?/std",
     "alloy-rlp/std",
+    "reth-concurrency/std",
 ]

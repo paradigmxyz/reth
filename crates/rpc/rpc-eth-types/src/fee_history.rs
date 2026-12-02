@@ -210,7 +210,7 @@ struct FeeHistoryCacheInner<H> {
     /// and max number of blocks
     config: FeeHistoryCacheConfig,
     /// Stores the entries of the cache
-    entries: tokio::sync::RwLock<BTreeMap<u64, Arc<FeeHistoryEntry<H>>>>,
+    entries: reth_concurrency::_async::sync::RwLock<BTreeMap<u64, Arc<FeeHistoryEntry<H>>>>,
 }
 
 /// Awaits for new chain events and directly inserts them into the cache so they're available
@@ -245,7 +245,7 @@ pub async fn fee_history_cache_new_blocks_task<St, Provider, N>(
 
         let chain_spec = provider.chain_spec();
 
-        tokio::select! {
+        reth_concurrency::_async::select! {
             res = &mut fetch_missing_block =>  {
                 if let Ok(res) = res {
                     let res = res.as_ref()
@@ -414,7 +414,7 @@ mod tests {
     use alloy_primitives::Signature;
     use reth_ethereum_primitives::{Receipt, Transaction as EthTransaction, TransactionSigned};
 
-    #[test]
+    #[reth_concurrency::test]
     fn reward_percentiles_use_receipt_gas_weight_for_eip8037() {
         const BASE_FEE: u64 = 1;
         const LOW_GAS: u64 = 100_000;

@@ -26,6 +26,12 @@ use alloy_eips::merge::{EPOCH_DURATION, EPOCH_SLOTS};
 use alloy_primitives::Sealable;
 use futures::{stream::Fuse, SinkExt, StreamExt};
 use metrics::{Counter, Gauge};
+use reth_concurrency::_async::{
+    stream::wrappers::ReceiverStream,
+    sync::{mpsc, mpsc::error::TrySendError, oneshot},
+    time::Interval,
+    util::sync::PollSender,
+};
 use reth_eth_wire::{
     errors::{EthHandshakeError, EthStreamError},
     message::{EthBroadcastMessage, MessageError},
@@ -43,12 +49,6 @@ use reth_network_peers::PeerId;
 use reth_network_types::session::config::INITIAL_REQUEST_TIMEOUT;
 use reth_primitives_traits::Block;
 use rustc_hash::FxHashMap;
-use tokio::{
-    sync::{mpsc, mpsc::error::TrySendError, oneshot},
-    time::Interval,
-};
-use tokio_stream::wrappers::ReceiverStream;
-use tokio_util::sync::PollSender;
 use tracing::{debug, error, trace};
 
 /// The recommended interval at which to check if a new range update should be sent to the remote
@@ -213,7 +213,7 @@ pub(crate) struct ActiveSession<N: NetworkPrimitives> {
     /// Used to avoid sending unnecessary updates when block height hasn't changed significantly
     pub(crate) last_sent_latest_block: Option<u64>,
     /// Deadline for flushing the disconnect message, armed when the disconnect starts.
-    pub(crate) disconnect_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    pub(crate) disconnect_deadline: Option<Pin<Box<reth_concurrency::_async::time::Sleep>>>,
 }
 
 impl<N: NetworkPrimitives> ActiveSession<N> {
@@ -727,9 +727,9 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
     fn poll_disconnect(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         debug_assert!(self.is_disconnecting(), "not disconnecting");
 
-        let deadline = self
-            .disconnect_deadline
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(DISCONNECT_TIMEOUT)));
+        let deadline = self.disconnect_deadline.get_or_insert_with(|| {
+            Box::pin(reth_concurrency::_async::time::sleep(DISCONNECT_TIMEOUT))
+        });
 
         // try to close the flush out the remaining Disconnect message, but don't wait forever: a
         // peer that stops reading would otherwise pin this session.
@@ -1270,8 +1270,8 @@ impl<N: NetworkPrimitives> From<EthBroadcastMessage<N>> for OutgoingMessage<N> {
 /// Uses delayed missed-tick behavior because the interval is only polled while requests are in
 /// flight, so ticks that elapsed while the session was idle must not fire in a burst.
 pub(super) fn request_timeout_interval(timeout: Duration) -> Interval {
-    let mut interval = tokio::time::interval(timeout);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut interval = reth_concurrency::_async::time::interval(timeout);
+    interval.set_missed_tick_behavior(reth_concurrency::_async::time::MissedTickBehavior::Delay);
     interval
 }
 
@@ -1378,6 +1378,7 @@ mod tests {
     use alloy_primitives::{B128, B256};
     use futures::task::noop_waker;
     use reth_chainspec::MAINNET;
+    use reth_concurrency::_async::sync::mpsc;
     use reth_ecies::stream::ECIESStream;
     use reth_eth_wire::{
         handshake::EthHandshake, protocol::Protocol, BlockBodies, BlockHeaders,
@@ -1400,10 +1401,7 @@ mod tests {
     use reth_network_types::session::config::PROTOCOL_BREACH_REQUEST_TIMEOUT;
     use secp256k1::SecretKey;
     use std::future::poll_fn;
-    use tokio::{
-        net::{TcpListener, TcpStream},
-        sync::mpsc,
-    };
+    use tokio::net::{TcpListener, TcpStream};
 
     /// Returns a testing `HelloMessage` and new secretkey
     fn eth_hello(server_key: &SecretKey) -> HelloMessageWithProtocols {
@@ -1469,7 +1467,7 @@ mod tests {
             let (_disconnect_tx, disconnect_rx) = oneshot::channel();
             let (pending_sessions_tx, pending_sessions_rx) = mpsc::channel(1);
 
-            tokio::task::spawn(start_pending_incoming_session(
+            reth_concurrency::_async::task::spawn(start_pending_incoming_session(
                 Arc::new(EthHandshake::default()),
                 MAX_MESSAGE_SIZE,
                 MAX_PAYLOAD_SIZE,
@@ -1554,7 +1552,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let (client_tx, client_rx) = oneshot::channel();
             let addr = listener.local_addr().unwrap();
-            tokio::spawn(self.with_client_stream(addr, async move |peer| {
+            reth_concurrency::_async::spawn(self.with_client_stream(addr, async move |peer| {
                 let _ = client_tx.send(peer);
             }));
             let (incoming, _) = listener.accept().await.unwrap();
@@ -1629,7 +1627,7 @@ mod tests {
         (id, rx)
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_disconnect() {
         let mut builder = SessionBuilder::default();
 
@@ -1643,7 +1641,7 @@ mod tests {
             assert_eq!(msg.as_disconnected().unwrap(), expected_disconnect);
         });
 
-        tokio::task::spawn(async move {
+        reth_concurrency::_async::task::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let mut session = builder.connect_incoming(incoming).await;
 
@@ -1654,7 +1652,7 @@ mod tests {
         fut.await;
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_invalid_message_disconnects_with_protocol_breach() {
         let mut builder = SessionBuilder::default();
 
@@ -1676,7 +1674,7 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
 
-        tokio::task::spawn(async move {
+        reth_concurrency::_async::task::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let session = builder.connect_incoming(incoming).await;
             session.await;
@@ -1688,7 +1686,7 @@ mod tests {
         rx.await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_unsolicited_response_disconnects_with_protocol_breach() {
         let mut builder = SessionBuilder::default();
 
@@ -1711,7 +1709,7 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
 
-        tokio::task::spawn(async move {
+        reth_concurrency::_async::task::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let session = builder.connect_incoming(incoming).await;
             session.await;
@@ -1723,7 +1721,7 @@ mod tests {
         rx.await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn handle_dropped_stream() {
         let mut builder = SessionBuilder::default();
 
@@ -1732,12 +1730,12 @@ mod tests {
 
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             drop(client_stream);
-            tokio::time::sleep(Duration::from_secs(1)).await
+            reth_concurrency::_async::time::sleep(Duration::from_secs(1)).await
         });
 
         let (tx, rx) = oneshot::channel();
 
-        tokio::task::spawn(async move {
+        reth_concurrency::_async::task::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let session = builder.connect_incoming(incoming).await;
             session.await;
@@ -1745,12 +1743,12 @@ mod tests {
             tx.send(()).unwrap();
         });
 
-        tokio::task::spawn(fut);
+        reth_concurrency::_async::task::spawn(fut);
 
         rx.await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_send_many_messages() {
         reth_tracing::init_test_tracing();
         let mut builder = SessionBuilder::default();
@@ -1771,7 +1769,7 @@ mod tests {
 
         let (tx, rx) = oneshot::channel();
 
-        tokio::task::spawn(async move {
+        reth_concurrency::_async::task::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let session = builder.connect_incoming(incoming).await;
             session.await;
@@ -1779,12 +1777,12 @@ mod tests {
             tx.send(()).unwrap();
         });
 
-        tokio::task::spawn(fut);
+        reth_concurrency::_async::task::spawn(fut);
 
         rx.await.unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_request_timeout() {
         reth_tracing::init_test_tracing();
 
@@ -1798,9 +1796,9 @@ mod tests {
 
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            tokio::time::sleep(drop_timeout * 60).await;
+            reth_concurrency::_async::time::sleep(drop_timeout * 60).await;
         });
-        tokio::task::spawn(fut);
+        reth_concurrency::_async::task::spawn(fut);
 
         let (incoming, _) = listener.accept().await.unwrap();
         let mut session = builder.connect_incoming(incoming).await;
@@ -1808,15 +1806,17 @@ mod tests {
             .internal_request_timeout
             .store(request_timeout.as_millis() as u64, Ordering::Relaxed);
         session.protocol_breach_request_timeout = drop_timeout;
-        session.internal_request_timeout_interval =
-            tokio::time::interval_at(tokio::time::Instant::now(), request_timeout);
+        session.internal_request_timeout_interval = reth_concurrency::_async::time::interval_at(
+            reth_concurrency::_async::time::Instant::now(),
+            request_timeout,
+        );
         session
             .internal_request_timeout_interval
-            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            .set_missed_tick_behavior(reth_concurrency::_async::time::MissedTickBehavior::Delay);
         let (tx, rx) = oneshot::channel();
         let req = PeerRequest::GetBlockBodies { request: GetBlockBodies(vec![]), response: tx };
         session.on_internal_peer_request(req, Instant::now());
-        tokio::spawn(session);
+        reth_concurrency::_async::spawn(session);
 
         let err = rx.await.unwrap().unwrap_err();
         assert_eq!(err, RequestError::Timeout);
@@ -1829,16 +1829,16 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn snap_request_is_assigned_unique_id_and_response_correlated() {
         let mut builder = snap_session_builder();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
         });
-        tokio::task::spawn(fut);
+        reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
         let mut session = builder.connect_incoming(incoming).await;
 
@@ -1864,16 +1864,16 @@ mod tests {
         ));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn wrong_type_snap_response_is_rejected() {
         let mut builder = snap_session_builder();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
         });
-        tokio::task::spawn(fut);
+        reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
         let mut session = builder.connect_incoming(incoming).await;
 
@@ -1892,22 +1892,22 @@ mod tests {
         ));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn late_snap_response_is_consumed_without_penalty() {
         let mut builder = snap_session_builder();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
         });
-        tokio::task::spawn(fut);
+        reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
         let mut session = builder.connect_incoming(incoming).await;
 
         session.internal_request_timeout.store(1, Ordering::Relaxed);
         let (id, rx) = dispatch_snap_request(&mut session, 0);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        reth_concurrency::_async::time::sleep(Duration::from_millis(20)).await;
         assert!(!session.check_timed_out_requests(Instant::now()));
         assert_eq!(rx.await.unwrap().unwrap_err(), RequestError::Timeout);
 
@@ -1925,16 +1925,16 @@ mod tests {
             .is_none());
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn unknown_snap_response_is_penalized() {
         let mut builder = snap_session_builder();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
         });
-        tokio::task::spawn(fut);
+        reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
         let mut session = builder.connect_incoming(incoming).await;
 
@@ -1954,16 +1954,16 @@ mod tests {
         ));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn wrong_type_eth_response_is_penalized() {
         let mut builder = SessionBuilder::default();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
         });
-        tokio::task::spawn(fut);
+        reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
         let mut session = builder.connect_incoming(incoming).await;
 
@@ -1985,16 +1985,16 @@ mod tests {
         ));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn matching_eth_response_is_not_penalized() {
         let mut builder = SessionBuilder::default();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
         });
-        tokio::task::spawn(fut);
+        reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
         let mut session = builder.connect_incoming(incoming).await;
 
@@ -2012,16 +2012,16 @@ mod tests {
             .is_none());
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn snap_response_to_eth_request_is_penalized() {
         let mut builder = snap_session_builder();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
         });
-        tokio::task::spawn(fut);
+        reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
         let mut session = builder.connect_incoming(incoming).await;
 
@@ -2041,9 +2041,9 @@ mod tests {
         ));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn invalid_local_cells_requests_do_not_affect_session() {
-        tokio::time::timeout(Duration::from_secs(15), async {
+        reth_concurrency::_async::time::timeout(Duration::from_secs(15), async {
             let mut builder = SessionBuilder::default();
             builder.hello = HelloMessageWithProtocols::builder(builder.local_peer_id)
                 .protocols(vec![EthVersion::Eth73.into()])
@@ -2061,7 +2061,7 @@ mod tests {
                 ..Default::default()
             };
             let client_reply = reply.clone();
-            let client = tokio::spawn(builder.with_client_stream(
+            let client = reth_concurrency::_async::spawn(builder.with_client_stream(
                 listener.local_addr().unwrap(),
                 async move |mut stream| {
                     let EthMessage::GetCells(request) = stream.next().await.unwrap().unwrap()
@@ -2132,7 +2132,7 @@ mod tests {
                 deadline,
             );
             assert_eq!(session.next_id, 1);
-            let session_task = tokio::spawn(session);
+            let session_task = reth_concurrency::_async::spawn(session);
             assert_eq!(rx.await.unwrap(), Ok(reply));
             client.await.unwrap();
             session_task.await.unwrap();
@@ -2141,7 +2141,7 @@ mod tests {
         .expect("cell request rejection and subsequent round trip timed out");
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn get_snap_request_rejected_without_negotiated_snap() {
         // A plain `eth`-only session: no `snap/2` was negotiated.
         let mut builder = SessionBuilder::default();
@@ -2149,9 +2149,9 @@ mod tests {
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
         });
-        tokio::task::spawn(fut);
+        reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
         let mut session = builder.connect_incoming(incoming).await;
         assert!(!session.conn.supports_snap());
@@ -2171,16 +2171,16 @@ mod tests {
         assert_eq!(rx.await.unwrap().unwrap_err(), RequestError::UnsupportedCapability);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn inbound_snap_request_round_trips_to_a_response() {
         let mut builder = snap_session_builder();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
         });
-        tokio::task::spawn(fut);
+        reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
         let mut session = builder.connect_incoming(incoming).await;
 
@@ -2287,7 +2287,7 @@ mod tests {
         assert_eq!(2, msg.broadcast_item_count());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_reject_bal_request_for_eth70() {
         let (tx, _rx) = oneshot::channel();
         let request: PeerRequest<EthNetworkPrimitives> =
@@ -2303,7 +2303,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_keep_alive() {
         let mut builder = SessionBuilder::default();
 
@@ -2311,13 +2311,17 @@ mod tests {
         let local_addr = listener.local_addr().unwrap();
 
         let fut = builder.with_client_stream(local_addr, async move |mut client_stream| {
-            let _ = tokio::time::timeout(Duration::from_secs(1), client_stream.next()).await;
+            let _ = reth_concurrency::_async::time::timeout(
+                Duration::from_secs(1),
+                client_stream.next(),
+            )
+            .await;
             client_stream.into_inner().disconnect(DisconnectReason::UselessPeer).await.unwrap();
         });
 
         let (tx, rx) = oneshot::channel();
 
-        tokio::task::spawn(async move {
+        reth_concurrency::_async::task::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let session = builder.connect_incoming(incoming).await;
             session.await;
@@ -2325,13 +2329,13 @@ mod tests {
             tx.send(()).unwrap();
         });
 
-        tokio::task::spawn(fut);
+        reth_concurrency::_async::task::spawn(fut);
 
         rx.await.unwrap();
     }
 
     // This tests that incoming messages are delivered when there's capacity.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_send_at_capacity() {
         let mut builder = SessionBuilder::default();
 
@@ -2343,9 +2347,13 @@ mod tests {
                 .send(EthMessage::NewPooledTransactionHashes68(Default::default()))
                 .await
                 .unwrap();
-            let _ = tokio::time::timeout(Duration::from_secs(100), client_stream.next()).await;
+            let _ = reth_concurrency::_async::time::timeout(
+                Duration::from_secs(100),
+                client_stream.next(),
+            )
+            .await;
         });
-        tokio::task::spawn(fut);
+        reth_concurrency::_async::task::spawn(fut);
 
         let (incoming, _) = listener.accept().await.unwrap();
         let session = builder.connect_incoming(incoming).await;
@@ -2363,11 +2371,11 @@ mod tests {
             num_fill_messages += 1;
         }
 
-        tokio::task::spawn(async move {
+        reth_concurrency::_async::task::spawn(async move {
             session.await;
         });
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        reth_concurrency::_async::time::sleep(Duration::from_millis(100)).await;
 
         for _ in 0..num_fill_messages {
             let message = builder.active_session_rx.next().await.unwrap();
@@ -2387,11 +2395,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn keepalive_timeout_drives_disconnect_in_same_poll() {
         let mut builder = SessionBuilder::default();
         let (mut session, _client_stream) = builder.connect_idle_peer().await;
-        tokio::time::pause();
+        reth_concurrency::_async::time::pause();
 
         let drive_session = poll_fn(|cx| {
             let result = Pin::new(&mut session).poll(cx);
@@ -2400,7 +2408,7 @@ mod tests {
             }
             result
         });
-        tokio::time::timeout(Duration::from_secs(120), drive_session)
+        reth_concurrency::_async::time::timeout(Duration::from_secs(120), drive_session)
             .await
             .expect("keepalive disconnect did not complete");
         assert!(session.is_disconnecting());
@@ -2408,7 +2416,7 @@ mod tests {
 
     // This tests that a disconnect completes even if the remote keeps the connection open but
     // stops reading, so the disconnect message can never be flushed.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_disconnect_completes_when_remote_stops_reading() {
         let mut builder = SessionBuilder::default();
         let (mut session, _client_stream) = builder.connect_idle_peer().await;
@@ -2429,7 +2437,7 @@ mod tests {
                     hashes,
                 ))))
                 .unwrap();
-            let _ = tokio::time::timeout(
+            let _ = reth_concurrency::_async::time::timeout(
                 Duration::from_millis(1),
                 poll_fn(|cx| Pin::new(&mut session).poll(cx)),
             )
@@ -2442,11 +2450,14 @@ mod tests {
         }
 
         // Pause the clock so the disconnect deadline elapses without waiting in real time.
-        tokio::time::pause();
+        reth_concurrency::_async::time::pause();
         commands.try_send(SessionCommand::Disconnect { reason: None }).unwrap();
-        tokio::time::timeout(DISCONNECT_TIMEOUT * 2, poll_fn(|cx| Pin::new(&mut session).poll(cx)))
-            .await
-            .expect("session did not terminate after a disconnect command");
+        reth_concurrency::_async::time::timeout(
+            DISCONNECT_TIMEOUT * 2,
+            poll_fn(|cx| Pin::new(&mut session).poll(cx)),
+        )
+        .await
+        .expect("session did not terminate after a disconnect command");
 
         let msg = futures::FutureExt::now_or_never(builder.active_session_rx.next()).flatten();
         assert!(

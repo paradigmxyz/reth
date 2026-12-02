@@ -7,7 +7,7 @@
 //! - `rayon`: Enable native task-management helpers for rayon thread pools.
 //! - `fuzz`: Enable simulation support; primitives remain native unless `--cfg dst` is also set.
 //!   With both enabled, threads, selected channels, pools, and time use the deterministic backend.
-//!   Existing Tokio channels remain native and are not controlled by Shuttle.
+//!   Async channels and tasks use the same selected backend.
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/paradigmxyz/reth/main/assets/reth-docs.png",
@@ -64,8 +64,7 @@ pub(crate) use task_manager::{wait_for_shutdown_progress, TaskEvent};
 
 #[cfg(test)]
 mod test_utils {
-    use reth_concurrency::sync::Runtime;
-    use tokio::runtime::Builder;
+    use reth_concurrency::{_async::runtime::Builder, sync::Runtime};
 
     // This lock is acquired before entering the selected runtime and serializes simulations.
     #[cfg(all(feature = "fuzz", dst))]
@@ -75,17 +74,18 @@ mod test_utils {
     )]
     use std::sync::Mutex;
 
-    #[cfg(feature = "rayon")]
+    #[cfg(all(feature = "rayon", not(all(feature = "fuzz", dst))))]
     use futures_util::FutureExt;
-    #[cfg(feature = "rayon")]
+    #[cfg(all(feature = "rayon", not(all(feature = "fuzz", dst))))]
     use reth_concurrency::sync::thread;
     #[cfg(feature = "rayon")]
     #[allow(
         clippy::disallowed_types,
         reason = "Host watchdog bounds stalled simulations independently of virtual time."
     )]
+    use std::future::Future;
+    #[cfg(all(feature = "rayon", not(all(feature = "fuzz", dst))))]
     use std::{
-        future::Future,
         pin::pin,
         time::{Duration, Instant},
     };
@@ -105,10 +105,17 @@ mod test_utils {
         #[cfg(all(feature = "fuzz", dst))]
         let _simulation = SIMULATION.lock().unwrap_or_else(|error| error.into_inner());
 
-        let tokio = Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        // Logical threads share the runner's OS thread and its Tokio context.
-        let _entered = tokio.enter();
-        Runtime::new().run(work);
+        Runtime::new().run(move || {
+            let mut builder = Builder::new_multi_thread();
+            #[cfg(not(all(feature = "fuzz", dst)))]
+            builder.worker_threads(2).enable_all();
+            let tokio = builder.build().unwrap();
+            #[cfg(not(all(feature = "fuzz", dst)))]
+            let _entered = tokio.enter();
+            #[cfg(all(feature = "fuzz", dst))]
+            let _ = tokio;
+            work();
+        });
     }
 
     #[cfg(feature = "rayon")]
@@ -118,16 +125,24 @@ mod test_utils {
         reason = "Host watchdog bounds stalled simulations independently of virtual time."
     )]
     pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-        let mut future = pin!(future);
-        // A native watchdog bounds Tokio work even while this runnable poller stalls virtual time.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Some(result) = future.as_mut().now_or_never() {
-                return result;
+        #[cfg(all(feature = "fuzz", dst))]
+        {
+            shuttle::future::block_on(future)
+        }
+        #[cfg(not(all(feature = "fuzz", dst)))]
+        {
+            let mut future = pin!(future);
+            // A native watchdog bounds Tokio work even while this runnable poller stalls virtual
+            // time.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(result) = future.as_mut().now_or_never() {
+                    return result;
+                }
+                assert!(Instant::now() < deadline, "task future did not complete");
+                // Tokio's block_on would park the OS thread instead of scheduling logical workers.
+                thread::yield_now();
             }
-            assert!(Instant::now() < deadline, "task future did not complete");
-            // Tokio's block_on would park the OS thread instead of scheduling logical workers.
-            thread::yield_now();
         }
     }
 }

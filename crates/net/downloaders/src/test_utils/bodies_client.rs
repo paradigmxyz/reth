@@ -1,4 +1,5 @@
 use alloy_primitives::{map::B256Map, B256};
+use reth_concurrency::_async::sync::Mutex;
 use reth_ethereum_primitives::BlockBody;
 use reth_network_p2p::{
     bodies::client::{BodiesClient, BodiesFut},
@@ -15,7 +16,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::Mutex;
 
 /// A [`BodiesClient`] for testing.
 #[derive(Debug, Default)]
@@ -104,7 +104,10 @@ impl BodiesClient for TestBodiesClient {
             }
 
             if should_delay {
-                tokio::time::sleep(Duration::from_millis((hashes[0][0] % 100) as u64)).await;
+                reth_concurrency::_async::time::sleep(Duration::from_millis(
+                    (hashes[0][0] % 100) as u64,
+                ))
+                .await;
             }
 
             let bodies = &mut *bodies.lock().await;
