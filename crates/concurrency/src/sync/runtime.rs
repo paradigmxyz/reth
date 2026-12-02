@@ -60,19 +60,28 @@ impl Runtime {
         }
     }
 
-    /// Runs an in-process async test. Construct the fixture in `work` so its resources live
+    /// Runs an async workload. Construct its resources in `work` so they live
     /// within one execution. The future itself may be non-`Send`.
     ///
-    /// Native tests use a current-thread Tokio runtime. In simulation, Shuttle drives the
-    /// request and the Tokio local set used by Reth's service spawner. Blocking workers run
-    /// as separate logical tasks. The local set cancels unfinished services when the test
-    /// returns. Tokio time stays paused and the test must complete using in-process wakeups.
-    #[cfg(feature = "async-test")]
+    /// Native workloads use a current-thread Tokio runtime. In DST, selected async
+    /// tasks and timers share the synchronous workload's scheduler and virtual clock.
+    /// Finish or cancel and await all spawned tasks before returning.
+    ///
+    /// The `async-test` feature additionally hosts legacy Tokio service tasks in a local
+    /// set, cancelling unfinished services at exit. Those services are not independently
+    /// scheduled by Shuttle; native Tokio timers stay paused. Use the async facade for
+    /// deterministic scheduling and elapsed time.
+    #[cfg(feature = "async")]
     pub fn run_async<F, T>(&self, work: impl FnOnce() -> F + Send + 'static) -> T
     where
         F: Future<Output = T>,
         T: Send + 'static,
     {
+        #[cfg(all(feature = "fuzz", dst, not(feature = "async-test")))]
+        {
+            self.run(move || shuttle::future::block_on(work()))
+        }
+        #[cfg(any(not(all(feature = "fuzz", dst)), feature = "async-test"))]
         self.run(move || {
             let mut builder = tokio::runtime::Builder::new_current_thread();
             #[cfg(all(feature = "fuzz", dst))]

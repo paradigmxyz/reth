@@ -22,3 +22,13 @@ pub mod sync;
 /// feature.
 #[cfg(feature = "std")]
 pub use reth_concurrency_macros::test;
+
+/// Async primitives selected for Tokio or deterministic execution.
+#[cfg(feature = "async")]
+pub mod r#async;
+
+#[cfg(feature = "std")]
+pub use sync::Runtime;
+
+#[cfg(all(feature = "async", not(all(feature = "fuzz", dst))))]
+use shuttle_tokio as _;

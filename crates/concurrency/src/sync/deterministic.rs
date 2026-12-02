@@ -20,6 +20,9 @@ use std::{
     thread_local,
 };
 
+#[cfg(feature = "async")]
+use std::task::Waker;
+
 // Provider and EVM workloads need more than Shuttle's 60 KiB default coroutine stack.
 const DEFAULT_STACK_SIZE: usize = 8 * 1024 * 1024;
 
@@ -66,10 +69,15 @@ impl Waiter {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct Timer(u64);
 
 impl Timer {
-    pub(crate) fn new(deadline: Instant, waiter: Waiter) -> Self {
+    pub(super) fn new(deadline: Instant, waiter: Waiter) -> Self {
+        Self::register(deadline, TimerNotification::Blocking(waiter))
+    }
+
+    fn register(deadline: Instant, notification: TimerNotification) -> Self {
         let (id, driver) = with_clock(|clock| {
             assert!(
                 !clock.stopped,
@@ -77,7 +85,7 @@ impl Timer {
             );
             let id = clock.next_timer;
             clock.next_timer += 1;
-            clock.timers.push(TimerEntry { id, deadline, waiter });
+            clock.timers.push(TimerEntry { id, deadline, notification });
             (id, clock.driver.clone())
         });
         if let Some(driver) = driver {
@@ -85,11 +93,35 @@ impl Timer {
         }
         Self(id)
     }
+
+    #[cfg(feature = "async")]
+    pub(crate) fn new_async(deadline: Instant, waker: Waker) -> Self {
+        Self::register(deadline, TimerNotification::Async(waker))
+    }
+
+    #[cfg(feature = "async")]
+    pub(crate) fn set_waker(&self, waker: Waker) {
+        // Drop the previous waker outside the clock borrow: RawWaker callbacks may reenter it.
+        let mut notification = TimerNotification::Async(waker);
+        with_clock(|clock| {
+            if let Some(timer) = clock.timers.iter_mut().find(|timer| timer.id == self.0) {
+                std::mem::swap(&mut timer.notification, &mut notification);
+            }
+        });
+        drop(notification);
+    }
 }
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        with_clock(|clock| clock.timers.retain(|timer| timer.id != self.0));
+        let removed = with_clock(|clock| {
+            clock
+                .timers
+                .iter()
+                .position(|timer| timer.id == self.0)
+                .map(|index| clock.timers.remove(index))
+        });
+        drop(removed);
     }
 }
 
@@ -116,13 +148,29 @@ pub(super) struct Slots {
 struct TimerEntry {
     id: u64,
     deadline: Instant,
-    waiter: Waiter,
+    notification: TimerNotification,
+}
+
+enum TimerNotification {
+    Blocking(Waiter),
+    #[cfg(feature = "async")]
+    Async(Waker),
+}
+
+impl TimerNotification {
+    fn notify(self) {
+        match self {
+            Self::Blocking(waiter) => waiter.notify(),
+            #[cfg(feature = "async")]
+            Self::Async(waker) => waker.wake(),
+        }
+    }
 }
 
 struct DriverState {
     stopped: bool,
     pending: bool,
-    ready: Vec<Waiter>,
+    ready: Vec<TimerNotification>,
 }
 
 struct ClockScheduler {
@@ -235,15 +283,12 @@ fn drive_clock() {
     with_clock(|clock| clock.driver = Some(thread::current()));
     loop {
         let state = with_clock(|clock| {
-            let mut ready = Vec::new();
-            clock.timers.retain(|timer| {
-                if timer.deadline.0 <= clock.now {
-                    ready.push(timer.waiter.clone());
-                    false
-                } else {
-                    true
-                }
-            });
+            let now = clock.now;
+            let ready = clock
+                .timers
+                .extract_if(.., |timer| timer.deadline.0 <= now)
+                .map(|timer| timer.notification)
+                .collect::<Vec<_>>();
             // A notification schedules before making its waiter runnable. Keep the clock frozen
             // until every due waiter has actually been notified.
             clock.waking_timers = !ready.is_empty();
@@ -252,8 +297,8 @@ fn drive_clock() {
         if state.stopped {
             return;
         }
-        for waiter in state.ready {
-            waiter.notify();
+        for notification in state.ready {
+            notification.notify();
         }
         with_clock(|clock| clock.waking_timers = false);
         if state.pending {

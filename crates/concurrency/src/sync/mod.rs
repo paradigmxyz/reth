@@ -34,7 +34,7 @@ pub mod thread;
 pub mod time;
 
 #[cfg(all(feature = "fuzz", dst))]
-mod deterministic;
+pub(crate) mod deterministic;
 
 #[cfg(all(feature = "fuzz", dst))]
 mod condvar;
