@@ -165,7 +165,7 @@ mod tests {
         assert_eq!(context.finalized().unwrap(), None);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_new_target_ends_the_wait_for_headers() {
         let peers = TestPeers::default();
         let (targets, mut context) = context(&peers);
@@ -175,7 +175,7 @@ mod tests {
         assert!(!context.wait_for_progress(0).await);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_dropped_backfill_ends_the_wait() {
         let peers = TestPeers::default();
         let (targets, mut context) = context(&peers);

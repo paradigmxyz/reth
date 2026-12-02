@@ -71,7 +71,7 @@ tower.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-reth-concurrency = { workspace = true, features = ["std"] }
+reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-chain-state.workspace = true
 reth-db.workspace = true
 reth-db-common.workspace = true

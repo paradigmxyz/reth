@@ -828,7 +828,7 @@ pub(crate) mod tests {
         assert!(factory.provider().unwrap().snap_attempt().unwrap().is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_sibling_of_the_local_head_skips_the_header_pass() {
         // A header stage with no outputs, so running it fails the test.
         let (mut pipeline, factory) =
@@ -856,7 +856,7 @@ pub(crate) mod tests {
         assert_eq!(*pipeline_tip.borrow(), head);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_header_other_than_the_target_leaves_it_unresolved() {
         let factory = hashed_factory();
         let genesis = Header::default();
@@ -950,7 +950,7 @@ pub(crate) mod tests {
         assert_eq!(*pipeline_tip.borrow(), B256::ZERO);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn stopping_an_unresolved_target_leaves_headers_untouched() {
         let (tip, pipeline_tip) = watch::channel(B256::ZERO);
         let (mut pipeline, factory) = pipeline_with(TestStage::new(StageId::Headers), tip);

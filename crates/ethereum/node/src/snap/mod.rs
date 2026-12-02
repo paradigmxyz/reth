@@ -479,8 +479,8 @@ mod tests {
         assert!(matches!(backfill.state, SnapBackfillState::Idle(Some(_))));
     }
 
-    #[tokio::test]
-    async fn an_unwind_target_fails_without_starting_a_run() {
+    #[reth_concurrency::test]
+    fn an_unwind_target_fails_without_starting_a_run() {
         let (mut backfill, _events) = backfill(TestStage::new(StageId::Headers));
 
         backfill.on_action(BackfillAction::Start(PipelineTarget::Unwind(1)));
