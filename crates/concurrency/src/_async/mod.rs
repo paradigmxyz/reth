@@ -6,7 +6,8 @@
 //!
 //! This is a migration surface, not a replacement for the whole Tokio crate. Native
 //! sockets, files, processes and third-party tasks are not made deterministic by
-//! entering the runtime. All selected tasks and resources must finish inside its scope.
+//! entering the runtime. Unfinished selected async tasks are cancelled and drained on
+//! exit; resources must stay inside the execution scope.
 //! Shuttle task panics fail the execution instead of becoming recoverable join errors;
 //! its blocking tasks are logical tasks, not an operating-system blocking pool.
 

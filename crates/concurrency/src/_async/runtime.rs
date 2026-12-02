@@ -2,8 +2,9 @@
 //!
 //! Native builds expose Tokio's runtime API. In DST, these are views of the outer
 //! [`crate::Runtime`] execution, not independently owned schedulers. Construct and use
-//! them inside `Runtime::run` or `Runtime::run_async`, and finish all tasks there.
-//! Dropping a DST runtime does not shut down the outer execution or cancel its tasks.
+//! them inside `Runtime::run` or `Runtime::run_async`, where unfinished tasks are cancelled and
+//! drained on exit. Dropping a DST runtime does not shut down the outer execution or cancel its
+//! tasks.
 //!
 //! DST deliberately omits native worker configuration, thread hooks, runtime metrics,
 //! task dumps, and I/O drivers. Shuttle's corresponding placeholders do not provide
@@ -11,7 +12,10 @@
 //! native runtime and cannot be driven by these deterministic handles.
 
 #[cfg(all(feature = "fuzz", dst))]
-use crate::{_async::task::JoinHandle, sync::deterministic};
+use crate::{
+    _async::task::{self, JoinHandle},
+    sync::deterministic,
+};
 #[cfg(all(feature = "fuzz", dst))]
 use std::{error::Error, fmt, future::Future, io, marker::PhantomData, rc::Rc};
 
@@ -22,7 +26,7 @@ pub use tokio::runtime::*;
 ///
 /// Tasks share the outer execution's scheduler and virtual clock. There is no
 /// independently owned worker pool or I/O driver, and dropping this view does not
-/// cancel tasks. Finish or cancel and await them before leaving the outer execution.
+/// cancel tasks. The outer execution cancels and drains unfinished tasks on exit.
 #[cfg(all(feature = "fuzz", dst))]
 pub struct Runtime {
     inner: shuttle_tokio::runtime::Runtime,
@@ -48,13 +52,13 @@ impl Runtime {
         self.inner.block_on(future)
     }
 
-    /// Spawns a task that must finish within the outer deterministic execution.
+    /// Spawns a task owned by the outer deterministic execution.
     pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.inner.spawn(future)
+        task::spawn(future)
     }
 
     /// Runs blocking work as a logical task, not on an operating-system thread pool.
@@ -66,7 +70,7 @@ impl Runtime {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        self.inner.spawn_blocking(work)
+        task::spawn_blocking(work)
     }
 }
 
@@ -132,13 +136,13 @@ impl Handle {
         Self { inner: shuttle_tokio::runtime::Handle::current() }
     }
 
-    /// Spawns a task that must finish within the outer deterministic execution.
+    /// Spawns a task owned by the outer deterministic execution.
     pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
     where
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.inner.spawn(future)
+        task::spawn(future)
     }
 
     /// Runs blocking work as a logical task on the deterministic scheduler.
@@ -149,7 +153,7 @@ impl Handle {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        self.inner.spawn_blocking(work)
+        task::spawn_blocking(work)
     }
 
     /// Drives a future to completion using the active deterministic scheduler.

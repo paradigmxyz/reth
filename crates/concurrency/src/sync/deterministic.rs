@@ -21,6 +21,10 @@ use std::{
 };
 
 #[cfg(feature = "async")]
+use futures_util::future::{BoxFuture, Shared};
+#[cfg(feature = "async")]
+use shuttle_tokio::task::AbortHandle;
+#[cfg(feature = "async")]
 use std::task::Waker;
 
 // Provider and EVM workloads need more than Shuttle's 60 KiB default coroutine stack.
@@ -136,6 +140,10 @@ struct Clock {
     waking_timers: usize,
     #[cfg(feature = "async-test")]
     time_paused: bool,
+    #[cfg(feature = "async")]
+    async_tasks: Vec<AsyncTask>,
+    #[cfg(feature = "async")]
+    async_stopping: bool,
     pools: HashMap<usize, Slots>,
     // Construct before user tasks: Shuttle's lazy-static Once can spuriously poison on unwind.
     rendezvous_selection: Rc<super::Mutex<()>>,
@@ -259,6 +267,8 @@ where
             .take()
             .expect("one execution");
         let value = work();
+        #[cfg(feature = "async")]
+        shuttle::future::block_on(shutdown_async_tasks());
         with_clock(|clock| {
             assert!(
                 clock.timers.is_empty(),
@@ -379,4 +389,51 @@ pub(crate) fn advance_time(duration: std::time::Duration) {
 #[cfg(feature = "async")]
 pub(crate) fn is_running() -> bool {
     CLOCK.with(|slot| slot.borrow().is_some())
+}
+
+#[cfg(feature = "async")]
+struct AsyncTask {
+    abort: AbortHandle,
+    completion: Shared<BoxFuture<'static, ()>>,
+}
+
+#[cfg(feature = "async")]
+pub(crate) fn async_shutting_down() -> bool {
+    with_clock(|clock| clock.async_stopping)
+}
+
+#[cfg(feature = "async")]
+pub(crate) fn register_async_task(abort: AbortHandle, completion: Shared<BoxFuture<'static, ()>>) {
+    // Do not retain every completed task for the lifetime of a long workload.
+    // Dropping their results may run user code, so release them after the clock borrow.
+    let completed = with_clock(|clock| {
+        let completed =
+            clock.async_tasks.extract_if(.., |task| task.abort.is_finished()).collect::<Vec<_>>();
+        clock.async_tasks.push(AsyncTask { abort, completion });
+        completed
+    });
+    drop(completed);
+}
+
+#[cfg(feature = "async")]
+async fn shutdown_async_tasks() {
+    with_clock(|clock| clock.async_stopping = true);
+    loop {
+        let tasks = with_clock(|clock| std::mem::take(&mut clock.async_tasks));
+        if tasks.is_empty() {
+            break;
+        }
+        for task in &tasks {
+            if !task.abort.is_finished() {
+                task.abort.abort();
+            }
+        }
+        for task in tasks {
+            // Await Shuttle's actual join, which publishes only after dropping the
+            // future and task locals. Polling is_finished in a yield loop would keep
+            // this task runnable and prevent virtual time advancing for blocking jobs.
+            task.completion.await;
+        }
+        // Future, result and task-local destructors may have registered new tasks.
+    }
 }
