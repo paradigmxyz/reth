@@ -121,8 +121,8 @@ impl PooledBlobSidecar {
         Self { sidecar, availability, cells: None }
     }
 
-    /// Creates a sidecar from fetched cells. Validation rejects it unless they can rebuild the
-    /// blobs, and keeps the full sidecar they rebuild.
+    /// Creates a sidecar from fetched cells. Validation keeps the full sidecar they rebuild, or
+    /// keeps a sampler's cells as they are.
     pub fn from_cells(cells: BlobTransactionCellSidecar) -> Self {
         Self {
             sidecar: cells.without_blobs().into(),

@@ -1380,7 +1380,12 @@ where
     /// Inserts a blob transaction into the blob store
     fn insert_blob(&self, hash: TxHash, blob: PooledBlobSidecar) {
         debug!(target: "txpool", "[{:?}] storing blob sidecar", hash);
-        if let Err(err) = self.blob_store.insert(hash, blob) {
+        // A sampler's cells can't rebuild the blobs, so only they are stored.
+        let result = match blob.cells().filter(|cells| !cells.is_recoverable()) {
+            Some(cells) => self.blob_store.insert_cells(hash, cells.clone()),
+            None => self.blob_store.insert(hash, blob),
+        };
+        if let Err(err) = result {
             warn!(target: "txpool", %err, "[{:?}] failed to insert blob", hash);
             self.blob_store_metrics.blobstore_failed_inserts.increment(1);
         }
@@ -2144,6 +2149,41 @@ mod tests {
         assert!(test_pool.get_highest_consecutive_transaction_by_sender(sender, 0).is_none());
         assert!(test_pool.remove_transactions_by_sender(sender).is_empty());
         assert_eq!(test_pool.sender_id(&sender), None);
+    }
+
+    #[test]
+    fn sampled_blob_tx_stores_only_its_cells() {
+        let mask = BlobCellMask::from_bits(0b11 | 1 << 100);
+        let cells = BlobTransactionCellSidecar::new(
+            vec![Bytes48::repeat_byte(2)],
+            vec![Bytes48::repeat_byte(3); CELLS_PER_EXT_BLOB],
+            vec![Cell::repeat_byte(4); mask.count()],
+            mask,
+        )
+        .unwrap();
+        let tx = MockTransaction::eip4844_with_sidecar(cells.without_blobs().into());
+        let hash = *tx.get_hash();
+        let test_pool = &TestPoolBuilder::default().pool;
+        test_pool.add_transactions(
+            TransactionOrigin::External,
+            [TransactionValidationOutcome::Valid {
+                balance: U256::from(1_000),
+                state_nonce: 0,
+                bytecode_hash: None,
+                transaction: ValidTransaction::ValidWithSidecar {
+                    transaction: tx,
+                    sidecar: PooledBlobSidecar::from_cells(cells.clone()),
+                },
+                propagate: true,
+                authorities: None,
+            }],
+        );
+
+        // The cells are served, while blob readers such as block building find no blobs.
+        let blob_store = test_pool.blob_store();
+        assert!(blob_store.contains(hash).unwrap());
+        assert_eq!(blob_store.get_cells(hash, mask).unwrap(), Some(cells.cells().to_vec()));
+        assert_eq!(blob_store.get(hash).unwrap(), None);
     }
 
     #[test]
