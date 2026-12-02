@@ -84,12 +84,15 @@ pub struct DatabaseHashedStorageCursor<C> {
     cursor: C,
     /// Target hashed address of the account that the storage belongs to.
     hashed_address: B256,
+    /// Cached interval `(lower_bound, next_present_address)` from `seek` during
+    /// `is_storage_empty`, avoiding repeated B-tree seeks across consecutive empty EOAs.
+    empty_range: Option<(B256, Option<B256>)>,
 }
 
 impl<C> DatabaseHashedStorageCursor<C> {
     /// Create new [`DatabaseHashedStorageCursor`].
     pub const fn new(cursor: C, hashed_address: B256) -> Self {
-        Self { cursor, hashed_address }
+        Self { cursor, hashed_address, empty_range: None }
     }
 }
 
@@ -117,7 +120,27 @@ where
     C: DbCursorRO<tables::HashedStorages> + DbDupCursorRO<tables::HashedStorages>,
 {
     fn is_storage_empty(&mut self) -> Result<bool, DatabaseError> {
-        Ok(self.cursor.seek_exact(self.hashed_address)?.is_none())
+        if let Some((lower, next)) = self.empty_range &&
+            self.hashed_address >= lower
+        {
+            match next {
+                None => return Ok(true),
+                Some(next_addr) if self.hashed_address < next_addr => return Ok(true),
+                Some(next_addr) if self.hashed_address == next_addr => return Ok(false),
+                _ => {}
+            }
+        }
+
+        match self.cursor.seek(self.hashed_address)? {
+            Some((found_addr, _)) => {
+                self.empty_range = Some((self.hashed_address, Some(found_addr)));
+                Ok(found_addr != self.hashed_address)
+            }
+            None => {
+                self.empty_range = Some((self.hashed_address, None));
+                Ok(true)
+            }
+        }
     }
 
     fn set_hashed_address(&mut self, hashed_address: B256) {

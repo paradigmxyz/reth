@@ -204,10 +204,11 @@ impl reth_codecs::Compact for PackedStoredNibbles {
         33
     }
 
+    #[inline]
     fn from_compact(buf: &[u8], _len: usize) -> (Self, &[u8]) {
         let nibble_count = buf[32] as usize;
-        let packed_len = nibble_count.div_ceil(2);
-        (Self(Nibbles::unpack(&buf[..packed_len]).slice(..nibble_count)), &buf[33..])
+        let arr: &[u8; 32] = buf[..32].try_into().unwrap();
+        (Self(Nibbles::unpack_array(arr).slice(..nibble_count)), &buf[33..])
     }
 }
 
@@ -288,10 +289,11 @@ impl reth_codecs::Compact for PackedStoredNibblesSubKey {
         33
     }
 
+    #[inline]
     fn from_compact(buf: &[u8], _len: usize) -> (Self, &[u8]) {
         let nibble_count = buf[32] as usize;
-        let packed_len = nibble_count.div_ceil(2);
-        (Self(Nibbles::unpack(&buf[..packed_len]).slice(..nibble_count)), &buf[33..])
+        let arr: &[u8; 32] = buf[..32].try_into().unwrap();
+        (Self(Nibbles::unpack_array(arr).slice(..nibble_count)), &buf[33..])
     }
 }
 
@@ -353,6 +355,33 @@ mod tests {
         let (subkey, remaining) = StoredNibblesSubKey::from_compact(&buf, 65);
         assert_eq!(subkey.0.to_vec(), vec![0x02, 0x04]);
         assert_eq!(remaining, &[] as &[u8]);
+    }
+
+    #[test]
+    fn test_packed_from_compact_ignores_padding_bytes() {
+        // `from_compact` unpacks all 32 bytes and slices, so bytes past the packed nibbles (and
+        // the low nibble of an odd-length key) must not leak into the result.
+        let full = Nibbles::unpack([0xa5u8; 32]);
+        for len in 0..=64 {
+            let nibbles = full.slice(..len);
+            let mut buf = BytesMut::new();
+            PackedStoredNibbles(nibbles).to_compact(&mut buf);
+            // Dirty every byte after the packed prefix as well as the trailing nibble.
+            let packed_len = len.div_ceil(2);
+            for byte in &mut buf[packed_len..32] {
+                *byte = 0xff;
+            }
+            if len % 2 == 1 {
+                buf[packed_len - 1] |= 0x0f;
+            }
+            let expected = Nibbles::unpack(&buf[..packed_len]).slice(..len);
+            assert_eq!(expected, nibbles);
+            let (decoded, rest) = PackedStoredNibbles::from_compact(&buf, buf.len());
+            assert_eq!(decoded.0, nibbles);
+            assert!(rest.is_empty());
+            let (decoded, _) = PackedStoredNibblesSubKey::from_compact(&buf, buf.len());
+            assert_eq!(decoded.0, nibbles);
+        }
     }
 
     #[test]
