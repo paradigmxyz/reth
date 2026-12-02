@@ -1978,68 +1978,87 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn restore_bundled_v1_history() -> Result<()> {
-        for (setting, flag, mode) in [
-            ("receipts_in_static_files", "--with-state-history", None),
-            (
-                "transaction_senders_in_static_files",
-                "--minimal",
-                Some(PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE)),
-            ),
-        ] {
-            let source = tempdir()?;
-            let indexed = StageCheckpoint::new(SNAPSHOT_TIP);
-            {
-                let db = snapshot_db(&source)?;
-                let tx = db.tx_mut()?;
-                // v1.10 configured static-file receipts and senders independently of its history.
-                set_layout(&tx, serde_json::json!({(setting): true}));
-                for stage in INDEX_STAGES {
-                    tx.put::<tables::StageCheckpoints>(stage.to_string(), indexed)?;
-                    tx.put::<tables::StageCheckpointProgresses>(stage.to_string(), vec![1, 2, 3])?;
+    #[test]
+    fn restore_bundled_v1_history() -> Result<()> {
+        Runtime::new().run(|| {
+            Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                for (setting, flag, mode) in [
+                    ("receipts_in_static_files", "--with-state-history", None),
+                    (
+                        "transaction_senders_in_static_files",
+                        "--minimal",
+                        Some(PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE)),
+                    ),
+                ] {
+                    let source = tempdir()?;
+                    let indexed = StageCheckpoint::new(SNAPSHOT_TIP);
+                    {
+                        let db = snapshot_db(&source)?;
+                        let tx = db.tx_mut()?;
+                        // v1.10 configured static-file receipts and senders independently of its
+                        // history.
+                        set_layout(&tx, serde_json::json!({(setting): true}));
+                        for stage in INDEX_STAGES {
+                            tx.put::<tables::StageCheckpoints>(stage.to_string(), indexed)?;
+                            tx.put::<tables::StageCheckpointProgresses>(
+                                stage.to_string(),
+                                vec![1, 2, 3],
+                            )?;
+                        }
+                        for segment in
+                            [PruneSegment::StorageHistory, PruneSegment::TransactionLookup]
+                        {
+                            tx.put::<tables::PruneCheckpoints>(segment, SOURCE_HISTORY)?;
+                        }
+                        tx.commit()?;
+                    }
+                    let target = restore_history(&source, flag, mode).await?;
+                    let db = snapshot_db(&target)?;
+                    let tx = db.tx()?;
+                    assert_eq!(history_checkpoints(&tx)?, [None, Some(SOURCE_HISTORY)]);
+                    assert_eq!(
+                        tx.get::<tables::PruneCheckpoints>(PruneSegment::TransactionLookup)?,
+                        Some(SOURCE_HISTORY)
+                    );
+                    for stage in INDEX_STAGES {
+                        assert_eq!(
+                            tx.get::<tables::StageCheckpoints>(stage.to_string())?,
+                            Some(indexed)
+                        );
+                        assert_eq!(
+                            tx.get::<tables::StageCheckpointProgresses>(stage.to_string())?,
+                            Some(vec![1, 2, 3])
+                        );
+                    }
                 }
-                for segment in [PruneSegment::StorageHistory, PruneSegment::TransactionLookup] {
-                    tx.put::<tables::PruneCheckpoints>(segment, SOURCE_HISTORY)?;
-                }
-                tx.commit()?;
-            }
-            let target = restore_history(&source, flag, mode).await?;
-            let db = snapshot_db(&target)?;
-            let tx = db.tx()?;
-            assert_eq!(history_checkpoints(&tx)?, [None, Some(SOURCE_HISTORY)]);
-            assert_eq!(
-                tx.get::<tables::PruneCheckpoints>(PruneSegment::TransactionLookup)?,
-                Some(SOURCE_HISTORY)
-            );
-            for stage in INDEX_STAGES {
-                assert_eq!(tx.get::<tables::StageCheckpoints>(stage.to_string())?, Some(indexed));
-                assert_eq!(
-                    tx.get::<tables::StageCheckpointProgresses>(stage.to_string())?,
-                    Some(vec![1, 2, 3])
-                );
-            }
-        }
-        Ok(())
+                Ok(())
+            })
+        })
     }
 
-    #[tokio::test]
-    async fn future_history_keeps_v1_checkpoint_progress() -> Result<()> {
-        let source = tempdir()?;
-        let interrupted = PruneCheckpoint {
-            block_number: Some(4),
-            tx_number: None,
-            prune_mode: PruneMode::Before(SNAPSHOT_TIP),
-        };
-        let unstarted = PruneCheckpoint { block_number: None, ..SOURCE_HISTORY };
-        snapshot_db(&source)?.update(|tx| set_history_checkpoints(tx, interrupted, unstarted))?;
-        let mode = PruneMode::Before(20);
-        let target = restore_history(&source, "--with-state-history-since=20", Some(mode)).await?;
-        assert_eq!(
-            history_checkpoints(&snapshot_db(&target)?.tx()?)?,
-            [Some(interrupted), Some(unstarted)]
-        );
-        Ok(())
+    #[test]
+    fn future_history_keeps_v1_checkpoint_progress() -> Result<()> {
+        Runtime::new().run(|| {
+            Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let source = tempdir()?;
+                let interrupted = PruneCheckpoint {
+                    block_number: Some(4),
+                    tx_number: None,
+                    prune_mode: PruneMode::Before(SNAPSHOT_TIP),
+                };
+                let unstarted = PruneCheckpoint { block_number: None, ..SOURCE_HISTORY };
+                snapshot_db(&source)?
+                    .update(|tx| set_history_checkpoints(tx, interrupted, unstarted))?;
+                let mode = PruneMode::Before(20);
+                let target =
+                    restore_history(&source, "--with-state-history-since=20", Some(mode)).await?;
+                assert_eq!(
+                    history_checkpoints(&snapshot_db(&target)?.tx()?)?,
+                    [Some(interrupted), Some(unstarted)]
+                );
+                Ok(())
+            })
+        })
     }
 
     #[tokio::test]
@@ -2078,45 +2097,52 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn restore_v2_without_history_or_indices() -> Result<()> {
-        let source = tempdir()?;
-        let indexed = StageCheckpoint::new(SNAPSHOT_TIP);
-        let tip = PruneCheckpoint::pruned_through(SNAPSHOT_TIP);
-        let source_prune = PruneCheckpoint { prune_mode: PruneMode::Full, ..tip };
-        {
-            let db = snapshot_db(&source)?;
-            let tx = db.tx_mut()?;
-            set_layout(&tx, StorageSettings::v2());
-            for stage in INDEX_STAGES.into_iter().chain([StageId::SenderRecovery]) {
-                tx.put::<tables::StageCheckpoints>(stage.to_string(), indexed)?;
-            }
-            for segment in [PruneSegment::TransactionLookup, PruneSegment::SenderRecovery] {
-                tx.put::<tables::PruneCheckpoints>(segment, source_prune)?;
-            }
-            tx.commit()?;
-        }
-        let target = restore_history(&source, "--with-state-history", None).await?;
-        let db = snapshot_db(&target)?;
-        let tx = db.tx()?;
-        assert_eq!(history_checkpoints(&tx)?, [Some(tip); 2]);
-        for stage in INDEX_STAGES {
-            assert_eq!(
-                tx.get::<tables::StageCheckpoints>(stage.to_string())?,
-                Some(StageCheckpoint::default()),
-                "{stage}"
-            );
-        }
-        assert_eq!(tx.get::<tables::PruneCheckpoints>(PruneSegment::TransactionLookup)?, None);
-        assert_eq!(
-            tx.get::<tables::StageCheckpoints>(StageId::SenderRecovery.to_string())?,
-            Some(indexed)
-        );
-        assert_eq!(
-            tx.get::<tables::PruneCheckpoints>(PruneSegment::SenderRecovery)?,
-            Some(source_prune)
-        );
-        Ok(())
+    #[test]
+    fn restore_v2_without_history_or_indices() -> Result<()> {
+        Runtime::new().run(|| {
+            Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let source = tempdir()?;
+                let indexed = StageCheckpoint::new(SNAPSHOT_TIP);
+                let tip = PruneCheckpoint::pruned_through(SNAPSHOT_TIP);
+                let source_prune = PruneCheckpoint { prune_mode: PruneMode::Full, ..tip };
+                {
+                    let db = snapshot_db(&source)?;
+                    let tx = db.tx_mut()?;
+                    set_layout(&tx, StorageSettings::v2());
+                    for stage in INDEX_STAGES.into_iter().chain([StageId::SenderRecovery]) {
+                        tx.put::<tables::StageCheckpoints>(stage.to_string(), indexed)?;
+                    }
+                    for segment in [PruneSegment::TransactionLookup, PruneSegment::SenderRecovery] {
+                        tx.put::<tables::PruneCheckpoints>(segment, source_prune)?;
+                    }
+                    tx.commit()?;
+                }
+                let target = restore_history(&source, "--with-state-history", None).await?;
+                let db = snapshot_db(&target)?;
+                let tx = db.tx()?;
+                assert_eq!(history_checkpoints(&tx)?, [Some(tip); 2]);
+                for stage in INDEX_STAGES {
+                    assert_eq!(
+                        tx.get::<tables::StageCheckpoints>(stage.to_string())?,
+                        Some(StageCheckpoint::default()),
+                        "{stage}"
+                    );
+                }
+                assert_eq!(
+                    tx.get::<tables::PruneCheckpoints>(PruneSegment::TransactionLookup)?,
+                    None
+                );
+                assert_eq!(
+                    tx.get::<tables::StageCheckpoints>(StageId::SenderRecovery.to_string())?,
+                    Some(indexed)
+                );
+                assert_eq!(
+                    tx.get::<tables::PruneCheckpoints>(PruneSegment::SenderRecovery)?,
+                    Some(source_prune)
+                );
+                Ok(())
+            })
+        })
     }
 
     pub(super) fn snapshot_source(bodies: Option<RangeInclusive<u64>>) -> Result<TempDir> {
