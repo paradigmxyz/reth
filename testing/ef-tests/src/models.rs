@@ -265,8 +265,9 @@ pub struct Block {
     /// `expect_exception` is `Some`.
     /// Its contents detail the reason for the failure.
     pub expect_exception: Option<String>,
-    /// Transactions
-    pub transactions: Option<Vec<Transaction>>,
+    /// Descriptive transaction fields, including frame transactions without an outer signature.
+    /// The runner decodes and executes the canonical transactions from `rlp`.
+    pub transactions: Option<Vec<serde_json::Value>>,
     /// Uncle/ommer headers
     pub uncle_headers: Option<Vec<Header>>,
     /// Transaction Sequence
@@ -496,6 +497,12 @@ pub enum ForkSpec {
     AmsterdamToBPOIncreaseAtTime15k,
     /// Amsterdam to decreased blob parameters at timestamp 15,000.
     AmsterdamToBPODecreaseAtTime15k,
+    /// Bogota, also named Hegota in older fixtures.
+    #[serde(alias = "Hegota")]
+    Bogota,
+    /// Amsterdam to Bogota at timestamp 15,000.
+    #[serde(alias = "AmsterdamToHegotaAtTime15k")]
+    AmsterdamToBogotaAtTime15k,
 }
 
 impl ForkSpec {
@@ -527,7 +534,11 @@ impl ForkSpec {
 
         let scheduled = match self {
             Self::BPO1 => vec![(0, BlobParams::bpo1())],
-            Self::BPO2 | Self::Amsterdam | Self::BPO2ToAmsterdamAtTime15k => {
+            Self::BPO2 |
+            Self::Amsterdam |
+            Self::BPO2ToAmsterdamAtTime15k |
+            Self::Bogota |
+            Self::AmsterdamToBogotaAtTime15k => {
                 vec![(0, BlobParams::bpo2())]
             }
             Self::OsakaToBPO1AtTime15k => vec![(15_000, BlobParams::bpo1())],
@@ -638,6 +649,10 @@ impl ForkSpec {
                     .with_fork(EthereumHardfork::Bpo1, ForkCondition::Timestamp(0))
                     .with_fork(EthereumHardfork::Bpo2, ForkCondition::Timestamp(0))
                     .with_fork(EthereumHardfork::Bpo3, ForkCondition::Timestamp(timestamp))
+            }
+            Self::Bogota => spec_builder.bogota_activated(),
+            Self::AmsterdamToBogotaAtTime15k => {
+                spec_builder.amsterdam_activated().with_bogota_at(15_000)
             }
         }
     }
@@ -758,6 +773,7 @@ fn fixture_chain_spec(
         (ForkSpec::BPO1, EthereumHardfork::Bpo1, BlobParams::bpo1()),
         (ForkSpec::BPO2, EthereumHardfork::Bpo2, BlobParams::bpo2()),
         (ForkSpec::Amsterdam, EthereumHardfork::Amsterdam, BlobParams::bpo2()),
+        (ForkSpec::Bogota, EthereumHardfork::Bogota, BlobParams::bpo2()),
     ];
     let mut scheduled = BTreeMap::new();
     for (fork, hardfork, defaults) in
@@ -1115,5 +1131,94 @@ mod tests {
 
         let res = serde_json::from_str::<Vec<Transaction>>(test);
         assert!(res.is_ok(), "Failed to deserialize transaction with error: {res:?}");
+    }
+
+    #[test]
+    fn bogota_fixture_fork_names() {
+        for (name, expected) in [
+            ("Bogota", ForkSpec::Bogota),
+            ("Hegota", ForkSpec::Bogota),
+            ("AmsterdamToBogotaAtTime15k", ForkSpec::AmsterdamToBogotaAtTime15k),
+            ("AmsterdamToHegotaAtTime15k", ForkSpec::AmsterdamToBogotaAtTime15k),
+        ] {
+            assert_eq!(
+                serde_json::from_value::<ForkSpec>(serde_json::json!(name)).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn bogota_chain_specs_select_bogota_execution() {
+        let reference =
+            EthEvmConfig::new(Arc::new(ChainSpecBuilder::mainnet().bogota_activated().build()))
+                .evm_env(&RethHeader::default())
+                .unwrap();
+        for spec in [
+            ForkSpec::Bogota.to_chain_spec(),
+            Arc::new(ForkSpec::Bogota.chain_spec_on(Genesis::default())),
+        ] {
+            assert_eq!(spec.hardforks.fork(EthereumHardfork::Bogota), ForkCondition::Timestamp(0));
+            assert_eq!(spec.blob_params_at_timestamp(0), Some(BlobParams::bpo2()));
+            let env = EthEvmConfig::new(spec).evm_env(&RethHeader::default()).unwrap();
+            assert_eq!(env.spec, reference.spec);
+        }
+    }
+
+    #[test]
+    fn bogota_transition_applies_fixture_blob_parameters() {
+        let config = serde_json::from_value::<FixtureConfig>(serde_json::json!({
+            "chainid": "0x07",
+            "blobSchedule": {
+                "Amsterdam": {"target": "0x0e", "max": "0x15", "baseFeeUpdateFraction": "0xb24b3f"},
+                "Hegota": {"target": "0x15", "max": "0x20", "baseFeeUpdateFraction": "0x10b70de"}
+            }
+        }))
+        .unwrap();
+        for fork in [ForkSpec::Bogota, ForkSpec::AmsterdamToBogotaAtTime15k] {
+            let spec = Arc::new(
+                fixture_chain_spec(&Header::default(), &State::default(), fork, &config).unwrap(),
+            );
+            assert_eq!(spec.chain.id(), 7);
+            let params = spec.blob_params_at_timestamp(15_000).unwrap();
+            assert_eq!(params.target_blob_count, 21);
+            assert_eq!(params.max_blob_count, 32);
+            assert_eq!(params.update_fraction, 0x10b70de);
+            let evm_config = EthEvmConfig::new(spec.clone());
+            let before = evm_config
+                .evm_env(&RethHeader { timestamp: 14_999, ..Default::default() })
+                .unwrap();
+            let after = evm_config
+                .evm_env(&RethHeader { timestamp: 15_000, ..Default::default() })
+                .unwrap();
+            if fork == ForkSpec::Bogota {
+                assert_eq!(before.spec, after.spec);
+                assert_eq!(spec.blob_params_at_timestamp(0), Some(params));
+            } else {
+                assert_ne!(before.spec, after.spec);
+                assert_eq!(spec.blob_params_at_timestamp(14_999).unwrap().target_blob_count, 14);
+                assert_eq!(
+                    spec.hardforks.fork(EthereumHardfork::Bogota),
+                    ForkCondition::Timestamp(15_000)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frame_metadata_preserves_invalid_field_values() {
+        let transaction = serde_json::json!({
+            "type": "0x06",
+            "nonce": "0x00",
+            "sender": Address::with_last_byte(1),
+            "maxFee": "0x01",
+            "frames": [{"mode": "0xff", "executionGas": "0x01", "stateGas": "0x00"}]
+        });
+        let block = serde_json::from_value::<Block>(serde_json::json!({
+            "rlp": "0xc0",
+            "transactions": [transaction.clone()]
+        }))
+        .unwrap();
+        assert_eq!(block.transactions, Some(vec![transaction]));
     }
 }
