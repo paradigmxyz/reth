@@ -19,6 +19,7 @@ engine-auth: []
 
 # Baseline: tests@v21.0.3 at 2b94a4360.
 # These canonical-ancestor FCUs return VALID without moving latest in both execution modes.
+# Pending canonical-ancestor rewind fix: https://github.com/paradigmxyz/reth/pull/28859.
 ef-test-runner/reorgtest:
   - tests/reorg/test_depth_matrix.py::test_canonical_ancestor_reorg_depth_default[fork_Amsterdam-blockchain_test_engine_reorg-depth_128]
   - tests/reorg/test_depth_matrix.py::test_canonical_ancestor_reorg_depth_default[fork_Amsterdam-blockchain_test_engine_reorg-depth_1]
