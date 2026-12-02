@@ -84,10 +84,7 @@ use reth_primitives_traits::{InMemorySize, SignedTransaction};
 use reth_tokio_util::EventStream;
 use reth_transaction_pool::{
     blobstore::BlobCellAvailability,
-    error::{
-        Eip4844PoolTransactionError, InvalidPoolTransactionError, PoolError, PoolErrorKind,
-        PoolResult,
-    },
+    error::{PoolError, PoolErrorKind, PoolResult},
     AddedTransactionOutcome, GetPooledTransactionLimit, PoolTransaction, PropagateKind,
     PropagatedTransactions, TransactionPool, ValidPoolTransaction,
 };
@@ -390,8 +387,9 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     pending_pool_imports_info: PendingPoolImportsInfo,
     /// Bad imports.
     bad_imports: LruCache<TxHash, FbBuildHasher<32>>,
-    /// Blob transactions whose cells passed the check and whose import is in flight, with the peer
-    /// that sent each body, so one the pool turns away for a nonce gap can be retried.
+    /// Blob transactions whose cells passed the check and whose import is in flight while the
+    /// previous nonce of their sender wasn't pooled, with the peer that sent each body, so one the
+    /// pool turns away for a nonce gap can be retried.
     importing_blob_txs: B256Map<VerifiedBlobTx<Pool::Transaction>>,
     /// Blob transactions the pool turned away because the previous nonce of their sender was
     /// missing, by sender and nonce, imported again once that nonce is. Checks finish in any
@@ -1617,10 +1615,8 @@ where
                 Err(err) => {
                     let importing = self.importing_blob_txs.remove(&err.hash);
                     let nonce_gap = matches!(
-                        err.kind,
-                        PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Eip4844(
-                            Eip4844PoolTransactionError::Eip4844NonceGap
-                        ))
+                        &err.kind,
+                        PoolErrorKind::InvalidTransaction(err) if err.is_nonce_gap()
                     );
                     self.on_bad_import(err);
                     if nonce_gap && let Some((peer_id, tx)) = importing {
@@ -1672,7 +1668,13 @@ where
             // `import_transactions`, so each import keeps its own peer.
             if let Entry::Vacant(entry) = self.transactions_by_peers.entry(*tx.hash()) {
                 entry.insert(smallvec::smallvec![peer_id]);
-                self.importing_blob_txs.insert(*tx.hash(), (peer_id, Box::new(tx.clone())));
+                // Only a transaction whose previous nonce isn't pooled yet can hit a nonce gap.
+                let (sender, nonce) = (tx.sender(), tx.nonce());
+                if nonce > 0 &&
+                    self.pool.get_transaction_by_sender_and_nonce(sender, nonce - 1).is_none()
+                {
+                    self.importing_blob_txs.insert(*tx.hash(), (peer_id, Box::new(tx.clone())));
+                }
                 txs.push(tx);
             }
         }
@@ -3144,6 +3146,17 @@ mod tests {
         let results = tx_manager.pool_imports.next().await.unwrap();
         tx_manager.on_batch_import_result(results);
         assert!(tx_manager.pool.contains(second.hash()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blob_tx_after_a_pooled_nonce_is_not_kept_for_a_retry() {
+        let (mut tx_manager, _network) = new_tx_manager().await;
+        let first = MockTransaction::eip4844();
+        let second = first.next();
+        tx_manager.pool.add_external_transaction(first).await.unwrap();
+
+        tx_manager.import_verified_blob_transactions(vec![(PeerId::ZERO, second)]);
+        assert!(tx_manager.importing_blob_txs.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
