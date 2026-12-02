@@ -1,4 +1,7 @@
-use crate::Nibbles;
+use crate::{
+    sort::{nibbles_prefix, sort_unstable_by_prefix},
+    Nibbles,
+};
 use alloc::{sync::Arc, vec::Vec};
 use alloy_primitives::{
     map::{B256Map, B256Set},
@@ -194,8 +197,11 @@ impl PrefixSetMut {
     /// If not yet sorted, the elements will be sorted and deduplicated.
     pub fn freeze(mut self) -> PrefixSet {
         if !self.all {
-            self.keys.sort_unstable();
-            self.keys.dedup();
+            // Keys are often already sorted and unique, e.g. when built from sorted state.
+            if !self.keys.is_sorted_by(|a, b| a < b) {
+                sort_unstable_by_prefix(&mut self.keys, |key| nibbles_prefix(*key), Ord::cmp);
+                self.keys.dedup();
+            }
             // Shrink after deduplication to release unused capacity.
             self.keys.shrink_to_fit();
         }
