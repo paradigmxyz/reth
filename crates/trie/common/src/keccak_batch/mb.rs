@@ -1,6 +1,6 @@
 //! Lane-refill multi-buffer Keccak-256 for batches of independent messages.
 //!
-//! Based on the mbkeccak multi-buffer implementation: W interleaved Keccak-f[1600] states, one
+//! Based on the mbkeccak multi-buffer implementation: W interleaved `Keccak-f[1600]` states, one
 //! per SIMD lane, where a lane is refilled with the next message as soon as its current one
 //! finishes, so mixed-length batches keep every lane busy. Messages are fed longest-first so the
 //! final partially filled permutations are short.
@@ -12,7 +12,7 @@ use super::{RATE_BYTES, RATE_WORDS, RC};
 use alloy_primitives::B256;
 use core::arch::x86_64::*;
 
-/// One Keccak-f[1600] round (theta, rho, pi, chi; iota is done by the caller), with theta applied
+/// One `Keccak-f[1600]` round (theta, rho, pi, chi; iota is done by the caller), with theta applied
 /// and rho/chi computed one destination row at a time to keep register pressure low.
 macro_rules! keccak_round_rmd {
     ($a:ident, $xor3:ident, $xor:ident, $chi:ident, $rol:ident) => {{

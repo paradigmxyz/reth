@@ -140,13 +140,13 @@ pub(super) struct ArenaCursor {
     /// A path that every stack entry's path is a prefix of: the entry with `path_len` nibbles
     /// has the absolute path `path[..path_len]`.
     ///
-    /// It holds the last seeked target, or the path of the deepest node a [`Self::next`] walk
+    /// It holds the last seeked target, or the path of the deepest node a `next` walk
     /// descended to, and may therefore be longer than the head's own path. Popping never
     /// shortens it, which is what keeps the ancestor test in [`Self::seek`] to a single
     /// [`Nibbles::common_prefix_length`].
     path: Nibbles,
-    /// Whether the head entry should be popped at the start of the next [`Self::next`] call.
-    /// Set when `next` returns [`NextResult::NonBranch`] or [`NextResult::Branch`].
+    /// Whether the head entry should be popped at the start of the next `next` call.
+    /// Set when `next` returns `NextResult::NonBranch` or `NextResult::Branch`.
     needs_pop: bool,
     /// Bitmask of stack depths (`0..stack.len()`) whose node became dirty during this walk and
     /// still need to propagate dirty state to their parent when popped.

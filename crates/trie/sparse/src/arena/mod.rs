@@ -348,7 +348,7 @@ fn drain_and_sort_leaf_updates(
 /// Compact 16-byte sort key for ordering `ProofTrieNode` slices without swapping 136-byte nodes.
 #[derive(Debug, Clone, Copy)]
 struct ProofSortKey {
-    /// Top 16 nibbles of path (limbs[3] of U256, MSB-first, zero-padded past len).
+    /// Top 16 nibbles of path (`limbs[3]` of U256, MSB-first, zero-padded past len).
     prefix: u64,
     /// Index of the node inside the input `ProofTrieNode` slice.
     idx: u32,

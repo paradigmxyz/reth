@@ -147,8 +147,8 @@ fn from_bundle_state(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("unbatched", &id), |b| {
             b.iter(|| from_bundle_state_unbatched(black_box(&state).iter().map(|(a, b)| (a, b))))
         });
-        for backend in backends() {
-            KeccakBackend::set_override(Some(backend));
+        {
+            let backend = KeccakBackend::detect();
             let hashed = HashedPostState::from_bundle_state::<KeccakKeyHasher>(
                 state.iter().map(|(a, b)| (a, b)),
             );
@@ -161,7 +161,6 @@ fn from_bundle_state(c: &mut Criterion) {
                 })
             });
         }
-        KeccakBackend::set_override(None);
     }
     group.finish();
 }
@@ -291,12 +290,8 @@ fn state_keys_block(c: &mut Criterion) {
         (block, bundle)
     };
 
-    for (name, backend) in core::iter::once(("unbatched", None))
-        .chain(backends().map(|backend| (backend_name(backend), Some(backend))))
-    {
-        if let Some(backend) = backend {
-            KeccakBackend::set_override(Some(backend));
-        }
+    let detected = KeccakBackend::detect();
+    for (name, backend) in [("unbatched", None), (backend_name(detected), Some(detected))] {
         for phase in ["per_tx", "block_end", "both"] {
             group.bench_function(BenchmarkId::new(name, phase), |b| {
                 b.iter_custom(|iters| {
@@ -326,7 +321,6 @@ fn state_keys_block(c: &mut Criterion) {
             });
         }
     }
-    KeccakBackend::set_override(None);
     group.finish();
 }
 

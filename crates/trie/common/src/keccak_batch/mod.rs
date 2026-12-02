@@ -28,7 +28,7 @@ const RATE_WORDS: usize = RATE_BYTES / 8;
 /// Maximum SIMD batch width (AVX-512F processes 8 64-bit lanes simultaneously).
 const MAX_WIDTH: usize = 8;
 
-/// Keccak-f[1600] 24 round constants.
+/// `Keccak-f[1600]` 24 round constants.
 #[cfg(all(feature = "std", target_arch = "x86_64"))]
 const RC: [u64; 24] = [
     0x0000_0000_0000_0001,
@@ -71,11 +71,6 @@ pub enum KeccakBackend {
     Avx512,
 }
 
-/// Backend chosen by [`KeccakBackend::detect`]: `0` until first use, otherwise
-/// [`KeccakBackend::to_u8`].
-#[cfg(all(feature = "std", target_arch = "x86_64"))]
-static SELECTED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-
 impl KeccakBackend {
     /// Every backend, slowest first.
     pub const ALL: [Self; 3] = [Self::Scalar, Self::Avx2, Self::Avx512];
@@ -98,56 +93,19 @@ impl KeccakBackend {
         }
     }
 
-    /// Returns the fastest supported backend, or the one set with [`Self::set_override`].
+    /// Returns the fastest backend this CPU supports.
     ///
-    /// Detection runs once per process; later calls are a single relaxed atomic load.
+    /// Uses std's cached CPU feature detection, so after the first call this is a few loads.
     #[inline]
     pub fn detect() -> Self {
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         {
-            use core::sync::atomic::Ordering;
-            match Self::from_u8(SELECTED.load(Ordering::Relaxed)) {
-                Some(backend) => backend,
-                None => {
-                    let fastest = Self::fastest_supported();
-                    // Keep an override that raced with this first detection.
-                    match SELECTED.compare_exchange(
-                        0,
-                        fastest.to_u8(),
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => fastest,
-                        Err(current) => Self::from_u8(current).unwrap_or(fastest),
-                    }
-                }
-            }
+            Self::fastest_supported()
         }
         #[cfg(not(all(feature = "std", target_arch = "x86_64")))]
         {
             Self::Scalar
         }
-    }
-
-    /// Makes [`Self::detect`] return `backend` for the rest of the process, or the fastest
-    /// supported backend again with `None`.
-    ///
-    /// This changes every batch hasher in the process that has not been created yet, so it is
-    /// meant for benchmarks and tools comparing backends. Tests should pass a backend explicitly
-    /// instead, for example with [`KeccakBatcher::with_backend`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if `backend` is not supported on this CPU.
-    pub fn set_override(backend: Option<Self>) {
-        if let Some(backend) = backend {
-            assert!(backend.is_supported(), "keccak backend {backend:?} is not supported");
-        }
-        #[cfg(all(feature = "std", target_arch = "x86_64"))]
-        SELECTED.store(
-            backend.unwrap_or_else(Self::fastest_supported).to_u8(),
-            core::sync::atomic::Ordering::Relaxed,
-        );
     }
 
     /// Returns the number of inputs this backend hashes per permutation.
@@ -168,25 +126,6 @@ impl KeccakBackend {
             Self::Avx2
         } else {
             Self::Scalar
-        }
-    }
-
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    const fn to_u8(self) -> u8 {
-        match self {
-            Self::Scalar => 1,
-            Self::Avx2 => 2,
-            Self::Avx512 => 3,
-        }
-    }
-
-    #[cfg(all(feature = "std", target_arch = "x86_64"))]
-    const fn from_u8(value: u8) -> Option<Self> {
-        match value {
-            1 => Some(Self::Scalar),
-            2 => Some(Self::Avx2),
-            3 => Some(Self::Avx512),
-            _ => None,
         }
     }
 
@@ -757,7 +696,7 @@ mod avx512 {
     use alloy_primitives::B256;
     use core::arch::x86_64::*;
 
-    /// 8-way Keccak-f[1600] permutation using AVX-512F `vprolq` and `vpternlogq`.
+    /// 8-way `Keccak-f[1600]` permutation using AVX-512F `vprolq` and `vpternlogq`.
     #[target_feature(enable = "avx512f")]
     #[inline]
     fn keccak_f1600_x8(a: &mut [__m512i; 25]) {
@@ -961,7 +900,7 @@ mod avx2 {
     use alloy_primitives::B256;
     use core::arch::x86_64::*;
 
-    /// 4-way Keccak-f[1600] permutation using AVX2.
+    /// 4-way `Keccak-f[1600]` permutation using AVX2.
     #[target_feature(enable = "avx2")]
     #[inline]
     fn keccak_f1600_x4(a: &mut [__m256i; 25]) {
@@ -1263,15 +1202,12 @@ mod tests {
     }
 
     #[test]
-    fn detect_and_override() {
+    fn detect_picks_fastest_supported() {
         let detected = KeccakBackend::detect();
         assert!(detected.is_supported());
+        assert_eq!(KeccakBatcher::<u8>::new().backend(), detected);
         for backend in supported_backends() {
-            KeccakBackend::set_override(Some(backend));
-            assert_eq!(KeccakBackend::detect(), backend);
-            assert_eq!(KeccakBatcher::<u8>::new().backend(), backend);
+            assert!(backend.width() <= detected.width());
         }
-        KeccakBackend::set_override(None);
-        assert_eq!(KeccakBackend::detect(), detected);
     }
 }
