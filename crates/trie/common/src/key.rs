@@ -68,9 +68,11 @@ mod tests {
         for count in 0..40u8 {
             let items: Vec<_> = (0..count).map(|i| (Address::repeat_byte(i), i)).collect();
             let mut hashed = Vec::new();
-            KeccakKeyHasher::hash_keys(&items, |(key, _)| *key, |item, hash| {
-                hashed.push((*item, hash))
-            });
+            KeccakKeyHasher::hash_keys(
+                &items,
+                |(key, _)| *key,
+                |item, hash| hashed.push((*item, hash)),
+            );
             let expected: Vec<_> =
                 items.iter().map(|item| (*item, KeccakKeyHasher::hash_key(item.0))).collect();
             assert_eq!(hashed, expected);

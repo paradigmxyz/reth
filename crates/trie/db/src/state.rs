@@ -8,9 +8,9 @@ use reth_execution_errors::StateRootError;
 use reth_storage_api::{ChangeSetReader, DBProvider, StorageChangeSetReader, StorageSettingsCache};
 use reth_storage_errors::provider::ProviderError;
 use reth_trie::{
-    hashed_cursor::HashedPostStateCursorFactory, trie_cursor::InMemoryTrieCursorFactory,
-    keccak256_batch_with, updates::TrieUpdates, HashedPostStateSorted, HashedStorageSorted,
-    StateRoot, StateRootProgress, TrieInputSorted,
+    hashed_cursor::HashedPostStateCursorFactory, keccak256_batch_with,
+    trie_cursor::InMemoryTrieCursorFactory, updates::TrieUpdates, HashedPostStateSorted,
+    HashedStorageSorted, StateRoot, StateRootProgress, TrieInputSorted,
 };
 use std::{collections::HashSet, ops::RangeInclusive};
 use tracing::{debug, instrument};
@@ -295,7 +295,9 @@ impl DatabaseHashedPostState for HashedPostStateSorted {
             keccak256_batch_with(
                 first_changes,
                 |change| change.address,
-                |AccountBeforeTx { info, .. }, hashed_address| accounts.push((hashed_address, info)),
+                |AccountBeforeTx { info, .. }, hashed_address| {
+                    accounts.push((hashed_address, info))
+                },
             );
 
             let first_changes = provider.storage_changeset(block)?.into_iter().filter(

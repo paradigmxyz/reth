@@ -494,7 +494,8 @@ unsafe fn prep<T: AsRef<[u8]>>(
     b: &mut Blocks,
 ) {
     // SAFETY: the masked loads only touch bytes inside each message (`c` bytes from `p`, where
-    // `p..p + rem` is the unread part of the message); the CPU features are guaranteed by the caller.
+    // `p..p + rem` is the unread part of the message); the CPU features are guaranteed by the
+    // caller.
     unsafe {
         let ones = _mm512_set1_epi8(1);
         let mut fresh: u8 = 0;

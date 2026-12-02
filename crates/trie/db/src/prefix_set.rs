@@ -38,9 +38,11 @@ where
 
     // Sorted hashed addresses make the `HashedAccounts` cursor seek forward only.
     let mut hashed_addresses = Vec::with_capacity(account_addresses.len());
-    keccak256_batch_with(account_addresses, |address| *address, |_, hashed_address| {
-        hashed_addresses.push(hashed_address)
-    });
+    keccak256_batch_with(
+        account_addresses,
+        |address| *address,
+        |_, hashed_address| hashed_addresses.push(hashed_address),
+    );
     hashed_addresses.sort_unstable();
     let mut account_hashed_state_cursor =
         provider.tx_ref().cursor_read::<tables::HashedAccounts>()?;
@@ -65,9 +67,11 @@ where
         |(_, slots), hashed_address| {
             prefix_sets.account_prefix_set.insert(Nibbles::unpack(hashed_address));
             let mut storage_prefix_set = PrefixSetMut::with_capacity(slots.len());
-            keccak256_batch_with(slots, |slot| *slot, |_, hashed_slot| {
-                storage_prefix_set.insert(Nibbles::unpack(hashed_slot))
-            });
+            keccak256_batch_with(
+                slots,
+                |slot| *slot,
+                |_, hashed_slot| storage_prefix_set.insert(Nibbles::unpack(hashed_slot)),
+            );
             prefix_sets.storage_prefix_sets.insert(hashed_address, storage_prefix_set);
         },
     );

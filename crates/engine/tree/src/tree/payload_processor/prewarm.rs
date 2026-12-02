@@ -968,9 +968,13 @@ where
 /// only account-level entries with empty storage sets.
 fn multiproof_targets_from_withdrawals(withdrawals: &[Withdrawal]) -> MultiProofTargetsV2 {
     let mut account_targets = Vec::with_capacity(withdrawals.len());
-    keccak256_batch_with(withdrawals, |w| w.address, |_, hashed_address| {
-        account_targets.push(hashed_address.into());
-    });
+    keccak256_batch_with(
+        withdrawals,
+        |w| w.address,
+        |_, hashed_address| {
+            account_targets.push(hashed_address.into());
+        },
+    );
     MultiProofTargetsV2 { account_targets, ..Default::default() }
 }
 

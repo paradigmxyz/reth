@@ -9,8 +9,8 @@
 //! - [`keccak256_batch`] and [`keccak256_batch_into`] hash a slice of inputs of any length.
 //! - [`keccak256_batch_with`] hashes a stream of items by a key derived from each item and hands
 //!   every item back with its hash, in input order, without collecting the items first.
-//! - [`KeccakBatcher`] is the low-level streaming hasher the others are built on: it buckets
-//!   tagged inputs by block count and reports hashes as batches fill up, in no particular order.
+//! - [`KeccakBatcher`] is the low-level streaming hasher the others are built on: it buckets tagged
+//!   inputs by block count and reports hashes as batches fill up, in no particular order.
 //! - [`KeccakBackend`] selects the implementation; tests and benchmarks can force one.
 
 use alloc::vec::Vec;
@@ -492,38 +492,41 @@ impl<T: Copy, const WORDS: usize> Bucket<T, WORDS> {
         }
         #[cfg(all(feature = "std", target_arch = "x86_64"))]
         {
-        let width = backend.width();
-        debug_assert_eq!(WORDS, BLOCKS * RATE_WORDS);
-        debug_assert_eq!(self.len, width);
-        let mut out = [B256::ZERO; MAX_WIDTH];
-        match backend {
-            KeccakBackend::Avx512 => {
-                // SAFETY: the backend is only used once `avx512f` support was checked, and all
-                // 8 slots were initialized by `push_padded` (or `KeccakBatcher::push_with`).
-                unsafe {
-                    if BLOCKS == 1 && self.max_raw_len < 64 {
-                        avx512::keccak_1block_short_x8(self.blocks.as_ptr().cast(), &mut out);
-                    } else {
-                        avx512::keccak_uniform_x8::<BLOCKS, WORDS>(
+            let width = backend.width();
+            debug_assert_eq!(WORDS, BLOCKS * RATE_WORDS);
+            debug_assert_eq!(self.len, width);
+            let mut out = [B256::ZERO; MAX_WIDTH];
+            match backend {
+                KeccakBackend::Avx512 => {
+                    // SAFETY: the backend is only used once `avx512f` support was checked, and all
+                    // 8 slots were initialized by `push_padded` (or `KeccakBatcher::push_with`).
+                    unsafe {
+                        if BLOCKS == 1 && self.max_raw_len < 64 {
+                            avx512::keccak_1block_short_x8(self.blocks.as_ptr().cast(), &mut out);
+                        } else {
+                            avx512::keccak_uniform_x8::<BLOCKS, WORDS>(
+                                self.blocks.as_ptr().cast(),
+                                &mut out,
+                            );
+                        }
+                    }
+                }
+                KeccakBackend::Avx2 => {
+                    // SAFETY: the backend is only used once `avx2` support was checked, and the
+                    // first 4 slots were initialized.
+                    unsafe {
+                        avx2::keccak_uniform_x4::<BLOCKS, WORDS>(
                             self.blocks.as_ptr().cast(),
                             &mut out,
                         );
                     }
                 }
+                KeccakBackend::Scalar => unreachable!("scalar backend never fills a bucket"),
             }
-            KeccakBackend::Avx2 => {
-                // SAFETY: the backend is only used once `avx2` support was checked, and the first
-                // 4 slots were initialized.
-                unsafe {
-                    avx2::keccak_uniform_x4::<BLOCKS, WORDS>(self.blocks.as_ptr().cast(), &mut out);
-                }
+            for (i, hash) in out.into_iter().take(width).enumerate() {
+                on_hash(self.tag(i), hash);
             }
-            KeccakBackend::Scalar => unreachable!("scalar backend never fills a bucket"),
-        }
-        for (i, hash) in out.into_iter().take(width).enumerate() {
-            on_hash(self.tag(i), hash);
-        }
-        self.clear();
+            self.clear();
         }
     }
 }
@@ -532,8 +535,8 @@ impl<T: Copy, const WORDS: usize> Bucket<T, WORDS> {
 ///
 /// Inputs are bucketed by Keccak block count (1..=4 blocks, up to 543 bytes) and hashed as soon
 /// as a bucket holds one SIMD batch; [`Self::flush`] hashes whatever is left, refilling each
-/// SIMD lane with the next message as soon as its current one is done. Longer inputs, and every input with the
-/// scalar backend, are hashed immediately with [`keccak256`].
+/// SIMD lane with the next message as soon as its current one is done. Longer inputs, and every
+/// input with the scalar backend, are hashed immediately with [`keccak256`].
 ///
 /// Hashes are reported through the `on_hash` callback together with the input's tag, in no
 /// particular order. Every pushed input is reported exactly once, at the latest by the next
@@ -1062,7 +1065,6 @@ mod avx2 {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1165,8 +1167,7 @@ mod tests {
     fn batch_with_hashes_state_keys_in_order() {
         for backend in supported_backends() {
             for count in 0..=33usize {
-                let addresses: Vec<[u8; 20]> =
-                    (0..count).map(|i| [i as u8 ^ 0x5a; 20]).collect();
+                let addresses: Vec<[u8; 20]> = (0..count).map(|i| [i as u8 ^ 0x5a; 20]).collect();
                 let slots: Vec<B256> = (0..count).map(|i| B256::with_last_byte(i as u8)).collect();
 
                 let mut hashed = Vec::new();

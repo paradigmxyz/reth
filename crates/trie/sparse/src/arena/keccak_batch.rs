@@ -287,7 +287,8 @@ mod tests {
             };
             let mut embedded = Vec::new();
             for (i, (key, value)) in leaves.iter().enumerate() {
-                if let Some(node) = batcher.push_leaf_direct(key, value, i, &mut spill, &mut on_hash)
+                if let Some(node) =
+                    batcher.push_leaf_direct(key, value, i, &mut spill, &mut on_hash)
                 {
                     embedded.push((i, node));
                 }

@@ -77,9 +77,13 @@ fn small_batches(c: &mut Criterion) {
         for backend in backends() {
             group.bench_function(BenchmarkId::new(backend_name(backend), count), |b| {
                 b.iter(|| {
-                    backend.keccak256_batch_with(black_box(&keys), |key| **key, |_, hash| {
-                        black_box(hash);
-                    });
+                    backend.keccak256_batch_with(
+                        black_box(&keys),
+                        |key| **key,
+                        |_, hash| {
+                            black_box(hash);
+                        },
+                    );
                 })
             });
         }
@@ -99,7 +103,8 @@ fn bundle(accounts: usize, slots: usize) -> Vec<(Address, BundleAccount)> {
                     StorageSlot { present_value: U256::from(j + 1), ..Default::default() },
                 );
             }
-            let info = AccountInfo { balance: U256::from(i), nonce: i as u64, ..Default::default() };
+            let info =
+                AccountInfo { balance: U256::from(i), nonce: i as u64, ..Default::default() };
             let account = BundleAccount {
                 status: AccountStatus::Changed,
                 info: Some(info),
@@ -226,14 +231,19 @@ fn per_tx_batched(block: &[Tx]) -> usize {
     let mut n = 0;
     for tx in block {
         let mut state = HashedPostState::with_capacity(tx.accounts.len());
-        keccak256_batch_with(&tx.accounts, |(address, _)| *address, |(_, slots), hashed_address| {
-            state.accounts.insert(hashed_address, None);
-            if !slots.is_empty() {
-                let storage =
-                    HashedStorage::from_plain_storage(slots.iter().map(|slot| (slot, &U256::ONE)));
-                state.storages.insert(hashed_address, storage);
-            }
-        });
+        keccak256_batch_with(
+            &tx.accounts,
+            |(address, _)| *address,
+            |(_, slots), hashed_address| {
+                state.accounts.insert(hashed_address, None);
+                if !slots.is_empty() {
+                    let storage = HashedStorage::from_plain_storage(
+                        slots.iter().map(|slot| (slot, &U256::ONE)),
+                    );
+                    state.storages.insert(hashed_address, storage);
+                }
+            },
+        );
         n += state.accounts.len();
     }
     n
@@ -247,7 +257,8 @@ fn block_bundle(block: &[Tx]) -> Vec<(Address, BundleAccount)> {
         for (address, slots) in &tx.accounts {
             let storage = accounts.entry(*address).or_default();
             for slot in slots {
-                storage.insert(*slot, StorageSlot { present_value: U256::ONE, ..Default::default() });
+                storage
+                    .insert(*slot, StorageSlot { present_value: U256::ONE, ..Default::default() });
             }
         }
     }
