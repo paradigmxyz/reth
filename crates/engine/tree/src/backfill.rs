@@ -155,12 +155,8 @@ impl<N: ProviderNodeTypes> PipelineSync<N> {
                     let result = pipeline.run_as_fut(Some(target)).await;
                     let _ = tx.send(result);
                 };
-                if reth_concurrency::sync::IS_SIMULATED {
-                    // Keep selected database locks on the simulation's owning thread.
-                    self.pipeline_task_spawner.spawn_critical_task("pipeline task", task);
-                } else {
-                    self.pipeline_task_spawner.spawn_critical_blocking_task("pipeline task", task);
-                }
+                self.pipeline_task_spawner
+                    .spawn_critical_blocking_task_detached("pipeline task", task);
                 self.pipeline_state = PipelineState::Running(rx);
 
                 Some(BackfillEvent::Started(target))
