@@ -1823,7 +1823,7 @@ where
         // We don't expect this buffer to be large, since only pending transactions are
         // emitted here.
         let mut new_txs = Vec::new();
-        let maybe_more_pending_txns = match this.pending_transactions.poll_recv_many(
+        let mut maybe_more_pending_txns = match this.pending_transactions.poll_recv_many(
             cx,
             &mut new_txs,
             SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE,
@@ -1846,6 +1846,13 @@ where
             Poll::Pending => false,
         };
         if !new_txs.is_empty() {
+            // A previous nonce added outside this manager, e.g. over RPC, lets a blob transaction
+            // waiting for it through too. Its import needs another poll to register its waker.
+            let imports = this.pool_imports.len();
+            for hash in &new_txs {
+                this.import_next_nonce_gapped(*hash, None);
+            }
+            maybe_more_pending_txns |= this.pool_imports.len() > imports;
             this.on_new_pending_transactions(new_txs);
         }
 
@@ -3127,6 +3134,26 @@ mod tests {
         assert!(tx_manager.pool.contains(second.hash()));
         assert!(tx_manager.nonce_gapped_blob_txs.is_empty());
         assert!(tx_manager.importing_blob_txs.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blob_tx_turned_away_for_a_nonce_gap_follows_a_previous_nonce_added_elsewhere() {
+        let (mut tx_manager, _network) = new_tx_manager().await;
+        let first = MockTransaction::eip4844();
+        let second = first.next();
+        import_verified(&mut tx_manager, second.clone()).await;
+        assert!(!tx_manager.nonce_gapped_blob_txs.is_empty());
+
+        // The previous nonce arrives over RPC, not through the manager's imports.
+        let pool = tx_manager.pool.clone();
+        let mut pending = pool.pending_transactions_listener();
+        tokio::spawn(tx_manager);
+        pool.add_external_transaction(first).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pending.recv().await.unwrap() != *second.hash() {}
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
