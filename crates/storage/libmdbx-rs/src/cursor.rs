@@ -11,7 +11,8 @@ use ffi::{
     MDBX_NEXT_MULTIPLE, MDBX_NEXT_NODUP, MDBX_PREV, MDBX_PREV_DUP, MDBX_PREV_MULTIPLE,
     MDBX_PREV_NODUP, MDBX_SET, MDBX_SET_KEY, MDBX_SET_LOWERBOUND, MDBX_SET_RANGE,
 };
-use std::{borrow::Cow, ffi::c_void, fmt, marker::PhantomData, mem, ptr};
+use parking_lot::MutexGuard;
+use std::{borrow::Cow, ffi::c_void, fmt, marker::PhantomData, mem, ptr, slice};
 
 /// A cursor for navigating the items within a database.
 pub struct Cursor<K>
@@ -430,7 +431,142 @@ where
     }
 }
 
+/// A locked handle to an RW [`Cursor`] that holds the transaction mutex across multiple raw
+/// cursor operations, eliminating per-entry mutex lock/unlock overhead in tight batch loops.
+///
+/// Any raw value slice returned by read methods borrows `&mut self`, so Rust's borrow checker
+/// guarantees the slice cannot be accessed across a subsequent mutating cursor operation (which
+/// may invalidate dirty-page pointers in MDBX).
+pub struct LockedCursor<'a> {
+    _guard: MutexGuard<'a, ()>,
+    cursor: *mut ffi::MDBX_cursor,
+    _marker: PhantomData<&'a mut Cursor<RW>>,
+}
+
+impl fmt::Debug for LockedCursor<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LockedCursor").finish_non_exhaustive()
+    }
+}
+
+impl LockedCursor<'_> {
+    #[inline]
+    const unsafe fn val_to_slice<'a>(val: ffi::MDBX_val) -> &'a [u8] {
+        if val.iov_len == 0 {
+            &[]
+        } else {
+            // SAFETY: MDBX returned MDBX_SUCCESS with a valid pointer/length in the active txn,
+            // and the lifetime is tied to `&mut self` so no mutation can occur while borrowed.
+            unsafe { slice::from_raw_parts(val.iov_base as *const u8, val.iov_len) }
+        }
+    }
+
+    /// Positions the cursor at `key` and returns whether it exists without reading/decoding data.
+    #[inline]
+    pub fn set_exists(&mut self, key: &[u8]) -> Result<bool> {
+        let mut key_val =
+            ffi::MDBX_val { iov_len: key.len(), iov_base: key.as_ptr() as *mut c_void };
+        let mut data_val = ffi::MDBX_val { iov_len: 0, iov_base: ptr::null_mut() };
+        // SAFETY: `_guard` holds the exclusive transaction mutex and `self.cursor` is valid.
+        match unsafe { ffi::mdbx_cursor_get(self.cursor, &mut key_val, &mut data_val, MDBX_SET) } {
+            ffi::MDBX_SUCCESS => Ok(true),
+            ffi::MDBX_NOTFOUND => Ok(false),
+            err => Err(Error::from_err_code(err)),
+        }
+    }
+
+    /// Positions the cursor at `key` and returns the raw value slice if found.
+    #[inline]
+    pub fn get_raw_exact(&mut self, key: &[u8]) -> Result<Option<&[u8]>> {
+        let mut key_val =
+            ffi::MDBX_val { iov_len: key.len(), iov_base: key.as_ptr() as *mut c_void };
+        let mut data_val = ffi::MDBX_val { iov_len: 0, iov_base: ptr::null_mut() };
+        // SAFETY: `_guard` holds the exclusive transaction mutex and `self.cursor` is valid.
+        match unsafe { ffi::mdbx_cursor_get(self.cursor, &mut key_val, &mut data_val, MDBX_SET) } {
+            ffi::MDBX_SUCCESS => Ok(Some(unsafe { Self::val_to_slice(data_val) })),
+            ffi::MDBX_NOTFOUND => Ok(None),
+            err => Err(Error::from_err_code(err)),
+        }
+    }
+
+    /// Returns the raw value slice at the current cursor position.
+    #[inline]
+    pub fn get_current_raw(&mut self) -> Result<Option<&[u8]>> {
+        let mut key_val = ffi::MDBX_val { iov_len: 0, iov_base: ptr::null_mut() };
+        let mut data_val = ffi::MDBX_val { iov_len: 0, iov_base: ptr::null_mut() };
+        // SAFETY: `_guard` holds the exclusive transaction mutex and `self.cursor` is valid.
+        match unsafe {
+            ffi::mdbx_cursor_get(self.cursor, &mut key_val, &mut data_val, MDBX_GET_CURRENT)
+        } {
+            ffi::MDBX_SUCCESS => Ok(Some(unsafe { Self::val_to_slice(data_val) })),
+            ffi::MDBX_NOTFOUND | ffi::MDBX_ENODATA => Ok(None),
+            err => Err(Error::from_err_code(err)),
+        }
+    }
+
+    /// `DUP_SORT`-only: positions at `key` and the first duplicate value `>= data`, returning the
+    /// raw value slice.
+    #[inline]
+    pub fn get_both_range_raw(&mut self, key: &[u8], data: &[u8]) -> Result<Option<&[u8]>> {
+        let mut key_val =
+            ffi::MDBX_val { iov_len: key.len(), iov_base: key.as_ptr() as *mut c_void };
+        let mut data_val =
+            ffi::MDBX_val { iov_len: data.len(), iov_base: data.as_ptr() as *mut c_void };
+        // SAFETY: `_guard` holds the exclusive transaction mutex and `self.cursor` is valid.
+        match unsafe {
+            ffi::mdbx_cursor_get(self.cursor, &mut key_val, &mut data_val, MDBX_GET_BOTH_RANGE)
+        } {
+            ffi::MDBX_SUCCESS => Ok(Some(unsafe { Self::val_to_slice(data_val) })),
+            ffi::MDBX_NOTFOUND => Ok(None),
+            err => Err(Error::from_err_code(err)),
+        }
+    }
+
+    /// `DUP_SORT`-only: advances to the next duplicate value of the current key, returning the raw
+    /// value slice.
+    #[inline]
+    pub fn next_dup_raw(&mut self) -> Result<Option<&[u8]>> {
+        let mut key_val = ffi::MDBX_val { iov_len: 0, iov_base: ptr::null_mut() };
+        let mut data_val = ffi::MDBX_val { iov_len: 0, iov_base: ptr::null_mut() };
+        // SAFETY: `_guard` holds the exclusive transaction mutex and `self.cursor` is valid.
+        match unsafe {
+            ffi::mdbx_cursor_get(self.cursor, &mut key_val, &mut data_val, MDBX_NEXT_DUP)
+        } {
+            ffi::MDBX_SUCCESS => Ok(Some(unsafe { Self::val_to_slice(data_val) })),
+            ffi::MDBX_NOTFOUND | ffi::MDBX_ENODATA => Ok(None),
+            err => Err(Error::from_err_code(err)),
+        }
+    }
+
+    /// Puts a key/data pair into the database using this locked cursor.
+    #[inline]
+    pub fn put(&mut self, key: &[u8], data: &[u8], flags: WriteFlags) -> Result<()> {
+        let key_val = ffi::MDBX_val { iov_len: key.len(), iov_base: key.as_ptr() as *mut c_void };
+        let mut data_val =
+            ffi::MDBX_val { iov_len: data.len(), iov_base: data.as_ptr() as *mut c_void };
+        // SAFETY: `_guard` holds the exclusive transaction mutex and `self.cursor` is valid.
+        mdbx_result(unsafe {
+            ffi::mdbx_cursor_put(self.cursor, &key_val, &mut data_val, flags.bits())
+        })?;
+        Ok(())
+    }
+
+    /// Deletes the current entry (or all duplicates with `WriteFlags::NO_DUP_DATA`).
+    #[inline]
+    pub fn del(&mut self, flags: WriteFlags) -> Result<()> {
+        // SAFETY: `_guard` holds the exclusive transaction mutex and `self.cursor` is valid.
+        mdbx_result(unsafe { ffi::mdbx_cursor_del(self.cursor, flags.bits()) })?;
+        Ok(())
+    }
+}
+
 impl Cursor<RW> {
+    /// Locks the underlying RW transaction mutex for a batch of raw cursor operations.
+    #[inline]
+    pub fn lock(&mut self) -> LockedCursor<'_> {
+        LockedCursor { _guard: self.txn.lock_txn(), cursor: self.cursor, _marker: PhantomData }
+    }
+
     /// Puts a key/data pair into the database. The cursor will be positioned at
     /// the new data item, or on failure usually near it.
     pub fn put(&mut self, key: &[u8], data: &[u8], flags: WriteFlags) -> Result<()> {

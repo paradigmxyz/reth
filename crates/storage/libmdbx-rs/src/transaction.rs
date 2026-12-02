@@ -320,7 +320,11 @@ where
     where
         F: FnOnce(*mut ffi::MDBX_txn) -> T,
     {
-        self.txn.txn_execute_fail_on_timeout(f)
+        if K::IS_READ_ONLY {
+            self.txn.txn_execute_fail_on_timeout(f)
+        } else {
+            Ok(self.txn.txn_execute_rw(f))
+        }
     }
 
     #[inline]
@@ -369,6 +373,12 @@ where
 }
 
 impl Transaction<RW> {
+    /// Acquires the inner transaction mutex guard for exclusive access across multiple operations.
+    #[inline]
+    pub(crate) fn lock_txn(&self) -> MutexGuard<'_, ()> {
+        self.inner.txn.lock()
+    }
+
     fn open_db_with_flags(&self, name: Option<&str>, flags: DatabaseFlags) -> Result<Database> {
         Database::new(self, name, flags.bits())
     }
@@ -585,17 +595,39 @@ impl TransactionPtr {
 
     /// Acquires the inner transaction lock to guarantee exclusive access to the transaction
     /// pointer.
-    fn lock(&self) -> MutexGuard<'_, ()> {
-        self.lock.try_lock().unwrap_or_else(|| {
-            tracing::trace!(
-                target: "libmdbx",
-                txn = %self.txn as usize,
-                backtrace = %std::backtrace::Backtrace::capture(),
-                "Transaction lock is already acquired, blocking...
-                To display the full backtrace, run with `RUST_BACKTRACE=full` env variable."
-            );
-            self.lock.lock()
-        })
+    #[inline]
+    pub(crate) fn lock(&self) -> MutexGuard<'_, ()> {
+        if let Some(guard) = self.lock.try_lock() {
+            guard
+        } else {
+            self.lock_slow()
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_slow(&self) -> MutexGuard<'_, ()> {
+        tracing::trace!(
+            target: "libmdbx",
+            txn = %self.txn as usize,
+            backtrace = %std::backtrace::Backtrace::capture(),
+            "Transaction lock is already acquired, blocking...
+            To display the full backtrace, run with `RUST_BACKTRACE=full` env variable."
+        );
+        self.lock.lock()
+    }
+
+    /// Executes the given closure on a read-write transaction once the lock is acquired.
+    ///
+    /// Read-write transactions are never registered for read-transaction timeouts, so skipping the
+    /// timeout flag check is sound.
+    #[inline]
+    pub(crate) fn txn_execute_rw<F, T>(&self, f: F) -> T
+    where
+        F: FnOnce(*mut ffi::MDBX_txn) -> T,
+    {
+        let _lck = self.lock();
+        (f)(self.txn)
     }
 
     /// Executes the given closure once the lock on the transaction is acquired.

@@ -11,6 +11,9 @@ use std::{
 /// Size of one offset in bytes.
 pub(crate) const OFFSET_SIZE_BYTES: u8 = 8;
 
+/// Buffer capacity for data and offsets file writers (64 KiB).
+pub(crate) const WRITER_BUF_CAPACITY: usize = 64 * 1024;
+
 /// Writer of [`NippyJar`]. Handles table data and offsets only.
 ///
 /// Table data is written directly to disk, while offsets and configuration need to be flushed by
@@ -41,6 +44,10 @@ pub struct NippyJarWriter<H: NippyJarHeader = ()> {
     offsets: Vec<u64>,
     /// Column where writer is going to write next.
     column: usize,
+    /// Current byte position in `data_file`.
+    data_pos: u64,
+    /// Last offset value already written to `offsets_file` on disk.
+    last_flushed_offset: Option<u64>,
     /// Whether the writer has changed data that needs to be committed.
     dirty: bool,
     pending_truncation: Option<PendingTruncation>,
@@ -61,11 +68,17 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
         let (data_file, offsets_file, is_created) =
             Self::create_or_open_files(jar.data_path(), &jar.offsets_path(), &jar.config_path())?;
 
-        let (jar, data_file, offsets_file) = if is_created {
+        let (jar, data_file, offsets_file, data_pos, last_flushed_offset) = if is_created {
             // Makes sure we don't have dangling data and offset files when we just created the file
             jar.freeze_config()?;
 
-            (jar, BufWriter::new(data_file), BufWriter::new(offsets_file))
+            (
+                jar,
+                BufWriter::with_capacity(WRITER_BUF_CAPACITY, data_file),
+                BufWriter::with_capacity(WRITER_BUF_CAPACITY, offsets_file),
+                0u64,
+                Some(0u64),
+            )
         } else {
             // If we are opening a previously created jar, we need to check its consistency, and
             // make changes if necessary.
@@ -75,17 +88,22 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
             let NippyJarChecker { jar, data_file, offsets_file } = checker;
 
             // Calling ensure_consistency, will fill data_file and offsets_file
-            (jar, data_file.expect("qed"), offsets_file.expect("qed"))
+            let mut data_file = data_file.expect("qed");
+            let offsets_file = offsets_file.expect("qed");
+            let data_pos = data_file.stream_position()?;
+            (jar, data_file, offsets_file, data_pos, Some(data_pos))
         };
 
         let mut writer = Self {
             jar,
             data_file,
             offsets_file,
-            tmp_buf: Vec::with_capacity(1_000_000),
+            tmp_buf: Vec::with_capacity(4096),
             uncompressed_row_size: 0,
-            offsets: Vec::with_capacity(1_000_000),
+            offsets: Vec::with_capacity(4096),
             column: 0,
+            data_pos,
+            last_flushed_offset,
             dirty: false,
             pending_truncation: None,
         };
@@ -227,14 +245,15 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
             Some(Ok(value)) => {
                 if self.offsets.is_empty() {
                     // Represents the offset of the soon to be appended data column
-                    self.offsets.push(self.data_file.stream_position()?);
+                    self.offsets.push(self.data_pos);
                 }
 
                 let written = self.write_column(value.as_ref())?;
+                self.data_pos += written as u64;
 
                 // Last offset represents the size of the data file if no more data is to be
                 // appended. Otherwise, represents the offset of the next data item.
-                self.offsets.push(self.offsets.last().expect("qed") + written as u64);
+                self.offsets.push(self.data_pos);
             }
             None => {
                 return Err(NippyJarError::UnexpectedMissingValue(
@@ -301,6 +320,7 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
 
             // Truncate the data file to the new length
             self.data_file.get_mut().set_len(new_len)?;
+            self.data_pos = new_len;
         }
 
         // Prune from on-disk offset list if there are still rows left to prune
@@ -397,6 +417,8 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
 
         self.offsets_file.seek(SeekFrom::End(0))?;
         self.data_file.seek(SeekFrom::End(0))?;
+        self.data_pos = data_len;
+        self.last_flushed_offset = (offsets_len > 1).then_some(data_len);
         self.pending_truncation = None;
 
         Ok(true)
@@ -478,28 +500,39 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
     /// CAUTION: Does not call `sync_all` on the offsets file and requires a manual call to
     /// `self.offsets_file.get_ref().sync_all()`.
     fn commit_offsets_inner(&mut self) -> Result<(), NippyJarError> {
-        // The last offset on disk can be the first offset of `self.offsets` given how
-        // `append_column()` works alongside commit. So we need to skip it.
-        let mut last_offset_ondisk = if self.offsets_file.get_ref().metadata()?.len() > 1 {
-            self.offsets_file.seek(SeekFrom::End(-(OFFSET_SIZE_BYTES as i64)))?;
-            let mut buf = [0u8; OFFSET_SIZE_BYTES as usize];
-            self.offsets_file.get_ref().read_exact(&mut buf)?;
-            Some(u64::from_le_bytes(buf))
-        } else {
-            None
-        };
-
-        self.offsets_file.seek(SeekFrom::End(0))?;
-
-        // Appends new offsets to disk
-        for offset in self.offsets.drain(..) {
-            if let Some(last_offset_ondisk) = last_offset_ondisk.take() &&
-                last_offset_ondisk == offset
-            {
-                continue
-            }
-            self.offsets_file.write_all(&offset.to_le_bytes())?;
+        if self.offsets.is_empty() {
+            return Ok(());
         }
+
+        // The last offset on disk can be the first offset of self.offsets given how
+        // append_column() works alongside commit. So we need to skip it.
+        let start = usize::from(
+            self.last_flushed_offset.is_some_and(|last_ondisk| last_ondisk == self.offsets[0]),
+        );
+
+        if start < self.offsets.len() {
+            let slice = &self.offsets[start..];
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: slice is a valid slice of u64, and on little-endian targets its
+                // in-memory representation is identical to u64::to_le_bytes() for each element.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        slice.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(slice),
+                    )
+                };
+                self.offsets_file.write_all(bytes)?;
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for &offset in slice {
+                    self.offsets_file.write_all(&offset.to_le_bytes())?;
+                }
+            }
+            self.last_flushed_offset = slice.last().copied();
+        }
+        self.offsets.clear();
         self.offsets_file.flush()?;
 
         Ok(())
