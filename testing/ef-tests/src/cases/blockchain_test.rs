@@ -801,8 +801,8 @@ mod tests {
         assert_eq!(frame.nonce, U256::from(7));
         assert_eq!(frame.nonce_keys.as_deref(), Some([U256::from(1)].as_slice()));
         assert_eq!(frame.frames.len(), 1);
-        assert_eq!(frame.frames[0].mode, U256::from(FrameMode::Sender as u8));
-        assert_eq!(frame.frames[0].gas_limit, U256::from(100_000));
+        assert_eq!(frame.frames[0].mode, FrameMode::Sender);
+        assert_eq!(frame.frames[0].limits.execution, 100_000);
         assert_eq!(decoded.body().transactions, vec![tx]);
         assert_eq!(decoded.senders(), &[sender]);
     }

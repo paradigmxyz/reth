@@ -17,6 +17,8 @@ use std::{
     sync::{Arc, OnceLock, RwLock},
 };
 
+pub use alloy_eips::eip8141::{Frame, FrameSignature};
+
 /// The definition of a blockchain test.
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -271,6 +273,8 @@ pub struct Block {
     pub expect_exception: Option<String>,
     /// Descriptive transaction fields, including frame transactions without an outer signature.
     /// The runner decodes and executes the canonical transactions from `rlp`.
+    /// `None` also means frame metadata could not fit the shared protocol types.
+    #[serde(default, deserialize_with = "deserialize_fixture_transactions")]
     pub transactions: Option<Vec<FixtureTransaction>>,
     /// Uncle/ommer headers
     pub uncle_headers: Option<Vec<Header>>,
@@ -759,8 +763,7 @@ impl<'de> Deserialize<'de> for FixtureTransaction {
 
 /// EIP-8141 transaction metadata, without an outer signature or top-level gas limit.
 ///
-/// Quantities retain the fixture's full width. Validation belongs to the encoded transaction in
-/// the block, so invalid fixtures are not rejected while loading their descriptive fields.
+/// Root quantities retain the fixture's full width; frames and signatures use the shared EIP types.
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FrameTransaction {
@@ -777,10 +780,11 @@ pub struct FrameTransaction {
     #[serde(alias = "from")]
     pub sender: Address,
     /// Ordered frames.
-    pub frames: Vec<TransactionFrame>,
+    #[serde(deserialize_with = "deserialize_fixture_frames")]
+    pub frames: Vec<Frame>,
     /// Signature entries available to the frames.
-    #[serde(default)]
-    pub signatures: Vec<TransactionFrameSignature>,
+    #[serde(default, deserialize_with = "deserialize_fixture_signatures")]
+    pub signatures: Vec<FrameSignature>,
     /// Total fee budget.
     pub max_fee: Option<U256>,
     /// Priority fee cap.
@@ -791,44 +795,72 @@ pub struct FrameTransaction {
     pub hash: Option<B256>,
 }
 
-/// A frame's descriptive fields, including out-of-range quantities in invalid fixtures.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TransactionFrame {
-    /// Execution mode, retained as a quantity so unknown modes reach block validation.
-    pub mode: U256,
-    /// Approval and atomic-batch flags.
-    #[serde(default)]
-    pub flags: U256,
-    /// Unvalidated target bytes. An absent or empty target resolves to the sender.
-    pub target: Option<Bytes>,
-    /// Execution gas budget.
-    #[serde(alias = "executionGas")]
-    pub gas_limit: U256,
-    /// State gas budget.
-    #[serde(alias = "stateGas")]
-    pub state_gas_limit: U256,
-    /// Value transferred by the frame.
-    #[serde(default)]
-    pub value: U256,
-    /// Calldata.
-    #[serde(default)]
-    pub data: Bytes,
+fn deserialize_fixture_transactions<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<FixtureTransaction>>, D::Error> {
+    let Some(values) = Option::<Vec<serde_json::Value>>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let mut transactions = Vec::new();
+    for value in values {
+        let is_frame = value.get("frames").is_some();
+        match serde_json::from_value(value) {
+            Ok(transaction) => transactions.push(transaction),
+            // Negative fixtures may describe modes or quantities outside the protocol types. The
+            // encoded transaction still reaches the runner's normal RLP and execution checks.
+            Err(error) if is_frame && error.is_data() => return Ok(None),
+            Err(error) => return Err(serde::de::Error::custom(error)),
+        }
+    }
+    Ok(Some(transactions))
 }
 
-/// Signature metadata carried by a frame transaction.
-#[derive(Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TransactionFrameSignature {
-    /// Signature scheme, including unknown values in invalid fixtures.
-    pub scheme: U256,
-    /// Unvalidated signer bytes; an absent or empty signer resolves to the sender.
-    pub signer: Option<Bytes>,
-    /// Explicit message bytes, or the transaction signing hash when absent or empty.
-    pub msg: Option<Bytes>,
-    /// Signature bytes, including unsigned placeholders.
-    #[serde(default)]
-    pub signature: Bytes,
+fn deserialize_fixture_frames<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Frame>, D::Error> {
+    Vec::<serde_json::Value>::deserialize(deserializer)?
+        .into_iter()
+        .map(|mut value| {
+            if let Some(frame) = value.as_object_mut() {
+                if !frame.contains_key("limits") {
+                    let execution = frame
+                        .remove("gasLimit")
+                        .or_else(|| frame.remove("executionGas"))
+                        .ok_or_else(|| serde::de::Error::custom("missing frame execution gas"))?;
+                    let state = frame
+                        .remove("stateGasLimit")
+                        .or_else(|| frame.remove("stateGas"))
+                        .ok_or_else(|| serde::de::Error::custom("missing frame state gas"))?;
+                    frame.insert(
+                        "limits".to_owned(),
+                        serde_json::json!({"execution": execution, "state": state}),
+                    );
+                }
+                for (field, default) in
+                    [("flags", "0x0"), ("target", "0x"), ("value", "0x0"), ("data", "0x")]
+                {
+                    frame.entry(field).or_insert_with(|| serde_json::json!(default));
+                }
+            }
+            serde_json::from_value(value).map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
+
+fn deserialize_fixture_signatures<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<FrameSignature>, D::Error> {
+    Vec::<serde_json::Value>::deserialize(deserializer)?
+        .into_iter()
+        .map(|mut value| {
+            if let Some(signature) = value.as_object_mut() {
+                for field in ["signer", "msg", "signature"] {
+                    signature.entry(field).or_insert_with(|| serde_json::json!("0x"));
+                }
+            }
+            serde_json::from_value(value).map_err(serde::de::Error::custom)
+        })
+        .collect()
 }
 
 /// Access list item
@@ -953,7 +985,10 @@ fn fixture_blob_params(
 mod tests {
     use super::*;
     use alloy_consensus::{SignableTransaction, TxEip4844};
-    use alloy_eips::eip4844::VERSIONED_HASH_VERSION_KZG;
+    use alloy_eips::{
+        eip4844::VERSIONED_HASH_VERSION_KZG,
+        eip8141::{FrameAddress, FrameLimits, FrameMode, SignatureScheme},
+    };
     use alloy_primitives::Signature;
     use reth_chainspec::EthChainSpec;
     use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
@@ -1347,7 +1382,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_metadata_preserves_invalid_field_values() {
+    fn invalid_frame_metadata_does_not_preempt_block_loading() {
         let transaction = serde_json::json!({
             "type": "0x06",
             "nonce": "0x00",
@@ -1360,14 +1395,8 @@ mod tests {
             "transactions": [transaction]
         }))
         .unwrap();
-        let transactions = block.transactions.unwrap();
-        assert_eq!(transactions.len(), 1);
-        let FixtureTransaction::Frame(transaction) = &transactions[0] else {
-            panic!("frame transaction was parsed as a normal transaction");
-        };
-        assert_eq!(transaction.transaction_type, Some(U256::from(6)));
-        assert_eq!(transaction.frames[0].mode, U256::from(0xff));
-        assert_eq!(transaction.frames[0].gas_limit, U256::from(1));
+        assert_eq!(block.transactions, None);
+        assert_eq!(block.rlp.as_ref(), &[0xc0]);
     }
 
     #[test]
@@ -1405,10 +1434,10 @@ mod tests {
                 "sender": Address::with_last_byte(1), "maxFee": U256::MAX,
                 "maxPriorityFeePerGas": "0x02", "blobVersionedHashes": [],
                 "frames": [{
-                    "mode": "0x02", "flags": "0x04", "target": "0x", "gasLimit": U256::MAX,
+                    "mode": "0x02", "flags": "0x00", "target": "0x", "gasLimit": "0x0186a0",
                     "stateGasLimit": "0x03", "value": "0x01", "data": "0x1122"
                 }],
-                "signatures": [{"scheme": "0xff", "signer": "0x", "msg": "0x", "signature": "0xaabb"}],
+                "signatures": [{"scheme": "0x00", "signer": "0x", "msg": "0x", "signature": "0xaabb"}],
                 // Even when a fixture includes ordinary transaction fields, its frames must survive.
                 "data": "0x", "gasLimit": "0x5208", "r": "0x01", "s": "0x02", "v": "0x1b", "value": "0x00"
             }
@@ -1423,10 +1452,10 @@ mod tests {
         };
         assert_eq!(frame.max_fee, Some(U256::MAX));
         assert_eq!(frame.nonce_keys.as_deref(), Some([U256::from(1)].as_slice()));
-        assert_eq!(frame.frames[0].gas_limit, U256::MAX);
-        assert_eq!(frame.frames[0].state_gas_limit, U256::from(3));
+        assert_eq!(frame.frames[0].mode, FrameMode::Sender);
+        assert_eq!(frame.frames[0].limits, FrameLimits { execution: 100_000, state: 3 });
         assert_eq!(frame.frames[0].data.as_ref(), &[0x11, 0x22]);
-        assert_eq!(frame.signatures[0].scheme, U256::from(0xff));
+        assert_eq!(frame.signatures[0].scheme, SignatureScheme::Arbitrary);
         assert_eq!(frame.signatures[0].signature.as_ref(), &[0xaa, 0xbb]);
     }
 
@@ -1467,7 +1496,7 @@ mod tests {
             "data": "0x", "gasLimit": "0x5208", "r": "0x01", "s": "0x02", "v": "0x1b", "value": "0x00"
         }))
         .unwrap_err();
-        assert_eq!(error.to_string(), "missing field `gasLimit`");
+        assert_eq!(error.to_string(), "missing frame execution gas");
     }
 
     #[test]
@@ -1488,8 +1517,75 @@ mod tests {
                 panic!("frame transaction was parsed as a normal transaction");
             };
             assert_eq!(frame.sender, sender);
-            assert_eq!(frame.frames[0].gas_limit, U256::from(100_000));
-            assert_eq!(frame.frames[0].state_gas_limit, U256::ZERO);
+            assert_eq!(frame.frames[0].mode, FrameMode::Sender);
+            assert_eq!(frame.frames[0].limits, FrameLimits { execution: 100_000, state: 0 });
         }
+    }
+
+    #[test]
+    fn shared_eip_frames_and_signatures_deserialize() {
+        let frames = vec![Frame::new(
+            FrameMode::Sender,
+            0,
+            FrameAddress::Empty,
+            FrameLimits { execution: 100_000, state: 0 },
+            U256::ZERO,
+            Bytes::new(),
+        )];
+        let signatures = vec![FrameSignature::default()];
+        let metadata = serde_json::from_value::<FrameTransaction>(serde_json::json!({
+            "nonce": "0x00", "sender": Address::with_last_byte(1),
+            "frames": frames, "signatures": signatures
+        }))
+        .unwrap();
+        assert_eq!(metadata.frames, frames);
+        assert_eq!(metadata.signatures, signatures);
+    }
+
+    #[test]
+    fn unrepresentable_frame_fields_leave_rlp_available() {
+        for transaction in [
+            serde_json::json!({
+                "nonce": "0x00", "sender": Address::with_last_byte(1),
+                "frames": [{"mode": "0x02", "gasLimit": U256::MAX, "stateGasLimit": "0x00"}]
+            }),
+            serde_json::json!({
+                "nonce": "0x00", "sender": Address::with_last_byte(1), "frames": [],
+                "signatures": [{"scheme": "0xff", "signature": "0x"}]
+            }),
+            serde_json::json!({
+                "nonce": "0x00", "sender": Address::with_last_byte(1),
+                "frames": [{"mode": "0x02", "gasLimit": "0x01"}]
+            }),
+            serde_json::json!({
+                "nonce": "0x00", "sender": Address::with_last_byte(1), "frames": [0]
+            }),
+            serde_json::json!({
+                "nonce": "0x00", "sender": Address::with_last_byte(1),
+                "frames": [], "signatures": [0]
+            }),
+        ] {
+            let block = serde_json::from_value::<Block>(serde_json::json!({
+                "rlp": "0xc0", "transactions": [transaction]
+            }))
+            .unwrap();
+            assert_eq!(block.transactions, None);
+            assert_eq!(block.rlp.as_ref(), &[0xc0]);
+        }
+        let absent = serde_json::from_value::<Block>(serde_json::json!({
+            "rlp": "0xc0", "transactions": null
+        }))
+        .unwrap();
+        assert_eq!(absent.transactions, None);
+        let empty = serde_json::from_value::<Block>(serde_json::json!({
+            "rlp": "0xc0", "transactions": []
+        }))
+        .unwrap();
+        assert_eq!(empty.transactions, Some(Vec::new()));
+        let error = serde_json::from_value::<Block>(serde_json::json!({
+            "rlp": "0xc0", "transactions": [{"nonce": "0x00"}]
+        }))
+        .unwrap_err();
+        assert_eq!(error.to_string(), "missing field `data`");
     }
 }
