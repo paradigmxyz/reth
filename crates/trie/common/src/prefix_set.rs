@@ -7,6 +7,7 @@ use alloy_primitives::{
     map::{B256Map, B256Set},
     B256,
 };
+use alloy_trie::TrieMask;
 use core::ops::Range;
 
 /// Collection of mutable prefix sets.
@@ -283,30 +284,104 @@ impl PrefixSet {
     /// This optimization was inspired by Silkworm's implementation and significantly improves
     /// incremental state root calculation performance
     /// ([see PR #2417](https://github.com/paradigmxyz/reth/pull/2417)).
+    /// Finds the first index in `keys` whose element is `>= target`, updating `self.index`.
+    /// Uses a short sequential probe around `self.index` before binary searching.
+    #[inline]
+    fn seek_ge(index: &mut usize, keys: &[Nibbles], target: &Nibbles) -> usize {
+        let len = keys.len();
+        debug_assert!(len > 0);
+        let idx = (*index).min(len - 1);
+        if &keys[idx] < target {
+            let next1 = idx + 1;
+            if next1 >= len {
+                *index = len - 1;
+                return len;
+            }
+            if &keys[next1] >= target {
+                *index = next1;
+                return next1;
+            }
+            let next2 = next1 + 1;
+            if next2 < len && &keys[next2] >= target {
+                *index = next2;
+                return next2;
+            }
+            let pos = next2 + keys[next2..].partition_point(|k| k < target);
+            *index = pos.min(len - 1);
+            pos
+        } else {
+            if idx == 0 || &keys[idx - 1] < target {
+                *index = idx;
+                return idx;
+            }
+            if idx >= 2 && &keys[idx - 2] < target {
+                *index = idx - 1;
+                return idx - 1;
+            }
+            let pos = keys[..idx].partition_point(|k| k < target);
+            *index = pos;
+            pos
+        }
+    }
+
+    /// Returns `true` if any key in the set has the given prefix.
     #[inline]
     pub fn contains(&mut self, prefix: &Nibbles) -> bool {
         if self.all {
             return true
         }
 
-        let keys = self.keys.as_deref().map(Vec::as_slice).unwrap_or_default();
-        while self.index > 0 && &keys[self.index] > prefix {
-            self.index -= 1;
+        let Some(keys) = self.keys.as_deref() else { return false };
+        let pos = Self::seek_ge(&mut self.index, keys, prefix);
+        pos < keys.len() && keys[pos].starts_with(prefix)
+    }
+
+    /// Returns `(has_prefix, child_mask)`: whether any key starts with `prefix`, and the bitmask
+    /// of child nibbles `n` for which any key starts with `prefix || n`.
+    #[inline]
+    pub fn dirty_children_mask(&mut self, prefix: &Nibbles) -> (bool, TrieMask) {
+        if self.all {
+            return (true, TrieMask::new(0xffff));
         }
 
-        for (idx, key) in keys[self.index..].iter().enumerate() {
-            if key.starts_with(prefix) {
-                self.index += idx;
-                return true
-            }
+        let Some(keys) = self.keys.as_deref() else {
+            return (false, TrieMask::default());
+        };
+        let mut pos = Self::seek_ge(&mut self.index, keys, prefix);
+        let len = keys.len();
+        if pos >= len || !keys[pos].starts_with(prefix) {
+            return (false, TrieMask::default());
+        }
 
-            if key > prefix {
-                self.index += idx;
-                return false
+        let saved_idx = pos;
+        let prefix_len = prefix.len();
+        if keys[pos].len() == prefix_len {
+            pos += 1;
+        }
+
+        let mut mask = TrieMask::default();
+        if prefix_len < 64 {
+            while pos < len && keys[pos].starts_with(prefix) {
+                let nibble = keys[pos].get_unchecked(prefix_len);
+                mask.set_bit(nibble);
+                if nibble == 15 {
+                    break;
+                }
+                let mut next_prefix = *prefix;
+                next_prefix.push_unchecked(nibble + 1);
+                pos += 1;
+                if pos < len && keys[pos] < next_prefix {
+                    if pos + 1 < len && keys[pos + 1] >= next_prefix {
+                        pos += 1;
+                    } else {
+                        pos += 1 + keys[pos + 1..].partition_point(|k| k < &next_prefix);
+                    }
+                }
             }
         }
 
-        false
+        self.index = saved_idx;
+        (true, mask)
     }
 
     /// Returns `true` if any key in the set falls within the given half-open range
@@ -319,25 +394,13 @@ impl PrefixSet {
         if self.all {
             return true
         }
-
-        let keys = self.keys.as_deref().map(Vec::as_slice).unwrap_or_default();
-        while self.index > 0 && &keys[self.index] >= range.end {
-            self.index -= 1;
+        if range.start >= range.end {
+            return false
         }
 
-        for (idx, key) in keys[self.index..].iter().enumerate() {
-            if key >= range.start && key < range.end {
-                self.index += idx;
-                return true
-            }
-
-            if key >= range.end {
-                self.index += idx;
-                return false
-            }
-        }
-
-        false
+        let Some(keys) = self.keys.as_deref() else { return false };
+        let pos = Self::seek_ge(&mut self.index, keys, range.start);
+        pos < keys.len() && &keys[pos] < range.end
     }
 
     /// Returns `true` if any key in the set is at or after `start`.
@@ -347,19 +410,8 @@ impl PrefixSet {
             return true
         }
 
-        let keys = self.keys.as_deref().map(Vec::as_slice).unwrap_or_default();
-        while self.index > 0 && &keys[self.index] > start {
-            self.index -= 1;
-        }
-
-        for (idx, key) in keys[self.index..].iter().enumerate() {
-            if key >= start {
-                self.index += idx;
-                return true
-            }
-        }
-
-        false
+        let Some(keys) = self.keys.as_deref() else { return false };
+        keys.last().is_some_and(|last| last >= start)
     }
 
     /// Returns an iterator over reference to _all_ nibbles regardless of cursor position.

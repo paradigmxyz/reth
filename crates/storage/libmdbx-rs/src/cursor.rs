@@ -73,8 +73,180 @@ where
         IntoIter::new(self, MDBX_NEXT, MDBX_NEXT)
     }
 
+    /// Returns `true` if `key` exists in the database and positions the cursor on it
+    /// (at the first duplicate for `DUP_SORT` tables), without decoding key or value.
+    #[inline]
+    pub fn exists(&mut self, key: &[u8]) -> Result<bool> {
+        // SAFETY: `key_val` borrows `key` for the synchronous `mdbx_cursor_get` call,
+        // and `txn_execute` holds the exclusive transaction lock.
+        unsafe {
+            let mut key_val = slice_to_val(Some(key));
+            let mut data_val = ffi::MDBX_val { iov_len: 0, iov_base: ptr::null_mut() };
+            self.txn.txn_execute(|_| {
+                match ffi::mdbx_cursor_get(self.cursor, &mut key_val, &mut data_val, MDBX_SET) {
+                    ffi::MDBX_SUCCESS => Ok(true),
+                    ffi::MDBX_NOTFOUND | ffi::MDBX_ENODATA => Ok(false),
+                    err => Err(Error::from_err_code(err)),
+                }
+            })?
+        }
+    }
+
+    /// Executes a cursor get operation and passes the raw borrowed `(key, data)` slices
+    /// directly from MDBX's memory map to `f` while holding the transaction lock.
+    #[inline]
+    pub fn get_raw_with<R>(
+        &mut self,
+        key: Option<&[u8]>,
+        data: Option<&[u8]>,
+        op: MDBX_cursor_op,
+        f: impl FnOnce(&[u8], &[u8]) -> R,
+    ) -> Result<Option<R>> {
+        // SAFETY: `key_val` and `data_val` borrow input slices only for `mdbx_cursor_get`.
+        // On `MDBX_SUCCESS`, MDBX populates them with pointers valid while holding the
+        // transaction lock and before the next cursor operation; `f` receives short-lived
+        // `&[u8]` borrows that cannot escape the closure.
+        unsafe {
+            let mut key_val = slice_to_val(key);
+            let mut data_val = slice_to_val(data);
+            self.txn.txn_execute(|_| {
+                match ffi::mdbx_cursor_get(self.cursor, &mut key_val, &mut data_val, op) {
+                    ffi::MDBX_SUCCESS => {
+                        Ok(Some(f(raw_val_slice(key_val), raw_val_slice(data_val))))
+                    }
+                    ffi::MDBX_NOTFOUND | ffi::MDBX_ENODATA => Ok(None),
+                    err => Err(Error::from_err_code(err)),
+                }
+            })?
+        }
+    }
+
+    /// Positions the cursor at the first key `>= target_key` and passes the raw `(key, data)`
+    /// slices directly from MDBX's memory map to `f` under a single transaction lock.
+    ///
+    /// When `probe_steps > 0`, the caller guarantees the cursor is currently positioned at a
+    /// key strictly less than `target_key`; up to `probe_steps` `MDBX_NEXT` steps are tried
+    /// before falling back to `MDBX_SET_RANGE`.
+    #[inline]
+    pub fn seek_range_or_probe_next_with<R>(
+        &mut self,
+        target_key: &[u8],
+        probe_steps: usize,
+        f: impl FnOnce(&[u8], &[u8]) -> R,
+    ) -> Result<Option<R>> {
+        // SAFETY: All `mdbx_cursor_get` calls run under the exclusive transaction lock, and
+        // returned slices only borrow the MDBX mapping for the synchronous call to `f`.
+        unsafe {
+            self.txn.txn_execute(|_| {
+                for _ in 0..probe_steps {
+                    let mut key_val = ffi::MDBX_val { iov_len: 0, iov_base: ptr::null_mut() };
+                    let mut data_val = ffi::MDBX_val { iov_len: 0, iov_base: ptr::null_mut() };
+                    match ffi::mdbx_cursor_get(self.cursor, &mut key_val, &mut data_val, MDBX_NEXT)
+                    {
+                        ffi::MDBX_SUCCESS => {
+                            let k = raw_val_slice(key_val);
+                            if k >= target_key {
+                                return Ok(Some(f(k, raw_val_slice(data_val))))
+                            }
+                        }
+                        ffi::MDBX_NOTFOUND | ffi::MDBX_ENODATA => return Ok(None),
+                        err => return Err(Error::from_err_code(err)),
+                    }
+                }
+
+                let mut key_val = slice_to_val(Some(target_key));
+                let mut data_val = ffi::MDBX_val { iov_len: 0, iov_base: ptr::null_mut() };
+                match ffi::mdbx_cursor_get(self.cursor, &mut key_val, &mut data_val, MDBX_SET_RANGE)
+                {
+                    ffi::MDBX_SUCCESS => {
+                        Ok(Some(f(raw_val_slice(key_val), raw_val_slice(data_val))))
+                    }
+                    ffi::MDBX_NOTFOUND | ffi::MDBX_ENODATA => Ok(None),
+                    err => Err(Error::from_err_code(err)),
+                }
+            })?
+        }
+    }
+
+    /// `DUP_SORT`-only: positions the cursor at `(key, first_dup >= target_subkey)` and passes
+    /// the raw duplicate value slice directly to `f` under a single transaction lock.
+    ///
+    /// When `check_current_first` is true, the caller guarantees the cursor is currently at
+    /// the first duplicate of `key`. When `probe_steps > 0`, the caller guarantees the cursor
+    /// is positioned on `key` at a duplicate strictly less than `target_subkey` (or at the
+    /// first duplicate when `check_current_first` is also true).
+    #[inline]
+    pub fn seek_dup_range_or_probe_next_with<R>(
+        &mut self,
+        key: &[u8],
+        target_subkey: &[u8],
+        probe_steps: usize,
+        check_current_first: bool,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<Option<R>> {
+        // SAFETY: All `mdbx_cursor_get` calls run under the exclusive transaction lock, and
+        // returned slices only borrow the MDBX mapping for the synchronous call to `f`.
+        unsafe {
+            self.txn.txn_execute(|_| {
+                if check_current_first {
+                    let mut key_val = ffi::MDBX_val { iov_len: 0, iov_base: ptr::null_mut() };
+                    let mut data_val = ffi::MDBX_val { iov_len: 0, iov_base: ptr::null_mut() };
+                    match ffi::mdbx_cursor_get(
+                        self.cursor,
+                        &mut key_val,
+                        &mut data_val,
+                        MDBX_GET_CURRENT,
+                    ) {
+                        ffi::MDBX_SUCCESS => {
+                            let d = raw_val_slice(data_val);
+                            if d >= target_subkey {
+                                return Ok(Some(f(d)))
+                            }
+                        }
+                        ffi::MDBX_NOTFOUND | ffi::MDBX_ENODATA => {}
+                        err => return Err(Error::from_err_code(err)),
+                    }
+                }
+
+                for _ in 0..probe_steps {
+                    let mut key_val = ffi::MDBX_val { iov_len: 0, iov_base: ptr::null_mut() };
+                    let mut data_val = ffi::MDBX_val { iov_len: 0, iov_base: ptr::null_mut() };
+                    match ffi::mdbx_cursor_get(
+                        self.cursor,
+                        &mut key_val,
+                        &mut data_val,
+                        MDBX_NEXT_DUP,
+                    ) {
+                        ffi::MDBX_SUCCESS => {
+                            let d = raw_val_slice(data_val);
+                            if d >= target_subkey {
+                                return Ok(Some(f(d)))
+                            }
+                        }
+                        ffi::MDBX_NOTFOUND | ffi::MDBX_ENODATA => return Ok(None),
+                        err => return Err(Error::from_err_code(err)),
+                    }
+                }
+
+                let mut key_val = slice_to_val(Some(key));
+                let mut data_val = slice_to_val(Some(target_subkey));
+                match ffi::mdbx_cursor_get(
+                    self.cursor,
+                    &mut key_val,
+                    &mut data_val,
+                    MDBX_GET_BOTH_RANGE,
+                ) {
+                    ffi::MDBX_SUCCESS => Ok(Some(f(raw_val_slice(data_val)))),
+                    ffi::MDBX_NOTFOUND | ffi::MDBX_ENODATA => Ok(None),
+                    err => Err(Error::from_err_code(err)),
+                }
+            })?
+        }
+    }
+
     /// Retrieves a key/data pair from the cursor. Depending on the cursor op,
     /// the current key may be returned.
+    #[inline]
     fn get<Key, Value>(
         &self,
         key: Option<&[u8]>,
@@ -112,6 +284,7 @@ where
         }
     }
 
+    #[inline]
     fn get_value<Value>(
         &mut self,
         key: Option<&[u8]>,
@@ -126,6 +299,7 @@ where
         Ok(Some(v))
     }
 
+    #[inline]
     fn get_full<Key, Value>(
         &mut self,
         key: Option<&[u8]>,
@@ -493,12 +667,24 @@ where
     }
 }
 
+#[inline]
 const unsafe fn slice_to_val(slice: Option<&[u8]>) -> ffi::MDBX_val {
     match slice {
         Some(slice) => {
             ffi::MDBX_val { iov_len: slice.len(), iov_base: slice.as_ptr() as *mut c_void }
         }
         None => ffi::MDBX_val { iov_len: 0, iov_base: ptr::null_mut() },
+    }
+}
+
+#[inline]
+const unsafe fn raw_val_slice<'a>(val: ffi::MDBX_val) -> &'a [u8] {
+    if val.iov_len == 0 {
+        &[]
+    } else {
+        // SAFETY: caller guarantees `val` came from a successful `mdbx_cursor_get` while
+        // holding the transaction lock and before the next cursor operation.
+        unsafe { std::slice::from_raw_parts(val.iov_base as *const u8, val.iov_len) }
     }
 }
 

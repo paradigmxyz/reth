@@ -52,8 +52,8 @@ pub use key::{KeccakKeyHasher, KeyHasher};
 
 mod nibbles;
 pub use nibbles::{
-    depth_first_cmp, Nibbles, PackedStoredNibbles, PackedStoredNibblesSubKey, StoredNibbles,
-    StoredNibblesSubKey,
+    decode_packed_nibbles, depth_first_cmp, encode_packed_nibbles, Nibbles, PackedStoredNibbles,
+    PackedStoredNibblesSubKey, StoredNibbles, StoredNibblesSubKey,
 };
 
 mod storage;
@@ -63,7 +63,10 @@ mod subnode;
 pub use subnode::StoredSubNode;
 
 mod trie;
-pub use trie::{BranchNodeMasks, BranchNodeMasksMap, ProofTrieNode};
+pub use trie::{
+    decode_branch_node_compact_into, BranchNodeHeader, BranchNodeMasks, BranchNodeMasksMap,
+    ProofTrieNode,
+};
 
 /// Merkle Patricia trie range-proof verification.
 pub mod range_proof;

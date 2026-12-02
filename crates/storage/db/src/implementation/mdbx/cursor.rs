@@ -130,6 +130,7 @@ macro_rules! read_value {
 }
 
 impl<K: TransactionKind, T: Table> DbCursorRO<T> for Cursor<K, T> {
+    const IS_READ_ONLY: bool = K::IS_READ_ONLY;
     fn first(&mut self) -> PairResult<T> {
         decode::<T>(read_pair!(self, first()))
     }
@@ -194,6 +195,64 @@ impl<K: TransactionKind, T: Table> DbCursorRO<T> for Cursor<K, T> {
         Ok(ReverseWalker::new(self, start))
     }
 
+    #[inline]
+    fn exists(&mut self, key: <T as Table>::Key) -> Result<bool, DatabaseError> {
+        self.inner.exists(key.encode().as_ref()).map_err(|e| DatabaseError::Read(e.into()))
+    }
+
+    #[inline]
+    fn try_seek_raw_with<R>(
+        &mut self,
+        encoded_key: &[u8],
+        probe_next_steps: usize,
+        f: impl FnOnce(&[u8], &[u8]) -> Result<R, DatabaseError>,
+    ) -> Option<Result<Option<R>, DatabaseError>> {
+        #[cfg(target_os = "linux")]
+        if self.prefetch {
+            return None;
+        }
+        Some(
+            self.inner
+                .seek_range_or_probe_next_with(encoded_key, probe_next_steps, f)
+                .map_err(|e| DatabaseError::Read(e.into()))
+                .and_then(|opt| opt.transpose()),
+        )
+    }
+
+    #[inline]
+    fn try_next_raw_with<R>(
+        &mut self,
+        f: impl FnOnce(&[u8], &[u8]) -> Result<R, DatabaseError>,
+    ) -> Option<Result<Option<R>, DatabaseError>> {
+        #[cfg(target_os = "linux")]
+        if self.prefetch {
+            return None;
+        }
+        Some(
+            self.inner
+                .get_raw_with(None, None, reth_libmdbx::ffi::MDBX_NEXT, f)
+                .map_err(|e| DatabaseError::Read(e.into()))
+                .and_then(|opt| opt.transpose()),
+        )
+    }
+
+    #[inline]
+    fn try_current_raw_with<R>(
+        &mut self,
+        f: impl FnOnce(&[u8], &[u8]) -> Result<R, DatabaseError>,
+    ) -> Option<Result<Option<R>, DatabaseError>> {
+        #[cfg(target_os = "linux")]
+        if self.prefetch {
+            return None;
+        }
+        Some(
+            self.inner
+                .get_raw_with(None, None, reth_libmdbx::ffi::MDBX_GET_CURRENT, f)
+                .map_err(|e| DatabaseError::Read(e.into()))
+                .and_then(|opt| opt.transpose()),
+        )
+    }
+
     #[cfg(target_os = "linux")]
     fn prefetch(&mut self, enabled: bool) -> &mut Self {
         self.prefetch = enabled;
@@ -226,11 +285,22 @@ impl<K: TransactionKind, T: DupSort> DbDupCursorRO<T> for Cursor<K, T> {
     }
 
     /// Returns the next `value` of a duplicate `key`.
+    #[inline]
     fn next_dup_val(&mut self) -> ValueOnlyResult<T> {
-        read_pair!(self, next_dup())
+        #[cfg(target_os = "linux")]
+        if self.prefetch {
+            return read_pair!(self, next_dup())
+                .map_err(|e| DatabaseError::Read(e.into()))?
+                .map(decode_value::<T>)
+                .transpose();
+        }
+        Ok(self
+            .inner
+            .get_raw_with(None, None, reth_libmdbx::ffi::MDBX_NEXT_DUP, |_, v| {
+                Decompress::decompress(v)
+            })
             .map_err(|e| DatabaseError::Read(e.into()))?
-            .map(decode_value::<T>)
-            .transpose()
+            .transpose()?)
     }
 
     fn seek_by_key_subkey(
@@ -284,6 +354,67 @@ impl<K: TransactionKind, T: DupSort> DbDupCursorRO<T> for Cursor<K, T> {
         };
 
         Ok(DupWalker::<'_, T, Self> { cursor: self, start })
+    }
+
+    #[inline]
+    fn try_seek_dup_raw_with<R>(
+        &mut self,
+        encoded_key: &[u8],
+        encoded_subkey: &[u8],
+        probe_next_steps: usize,
+        check_current_first: bool,
+        f: impl FnOnce(&[u8]) -> Result<R, DatabaseError>,
+    ) -> Option<Result<Option<R>, DatabaseError>> {
+        #[cfg(target_os = "linux")]
+        if self.prefetch {
+            return None;
+        }
+        Some(
+            self.inner
+                .seek_dup_range_or_probe_next_with(
+                    encoded_key,
+                    encoded_subkey,
+                    probe_next_steps,
+                    check_current_first,
+                    f,
+                )
+                .map_err(|e| DatabaseError::Read(e.into()))
+                .and_then(|opt| opt.transpose()),
+        )
+    }
+
+    #[inline]
+    fn try_next_dup_raw_with<R>(
+        &mut self,
+        f: impl FnOnce(&[u8]) -> Result<R, DatabaseError>,
+    ) -> Option<Result<Option<R>, DatabaseError>> {
+        #[cfg(target_os = "linux")]
+        if self.prefetch {
+            return None;
+        }
+        Some(
+            self.inner
+                .get_raw_with(None, None, reth_libmdbx::ffi::MDBX_NEXT_DUP, |_, v| f(v))
+                .map_err(|e| DatabaseError::Read(e.into()))
+                .and_then(|opt| opt.transpose()),
+        )
+    }
+
+    #[inline]
+    fn try_current_dup_raw_with<R>(
+        &mut self,
+        f: impl FnOnce(&[u8]) -> Result<R, DatabaseError>,
+    ) -> Option<Result<Option<R>, DatabaseError>> {
+        #[cfg(target_os = "linux")]
+        if self.prefetch {
+            return None;
+        }
+        Some(
+            self.inner
+                .get_raw_with(None, None, reth_libmdbx::ffi::MDBX_GET_CURRENT, |_, v| f(v))
+                .map_err(|e| DatabaseError::Read(e.into()))
+                .and_then(|opt| opt.transpose()),
+        )
     }
 }
 

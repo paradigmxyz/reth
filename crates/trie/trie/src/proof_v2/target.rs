@@ -38,25 +38,53 @@ pub(crate) struct SubTrieTargets<'a> {
 /// grouped by the direct child of their already-revealed parent. Targets without a known parent
 /// remain grouped together to calculate the root. A group never traverses another child of a
 /// revealed parent.
+#[inline(always)]
+fn cmp_full_key(a: &Nibbles, b: &Nibbles) -> core::cmp::Ordering {
+    debug_assert_eq!(a.len(), 64);
+    debug_assert_eq!(b.len(), 64);
+    let mut a_copy = *a;
+    let mut b_copy = *b;
+    (*a_copy.as_mut_uint_unchecked()).cmp(&*b_copy.as_mut_uint_unchecked())
+}
+
 pub(crate) fn iter_sub_trie_targets(
     targets: &mut [ProofV2Target],
 ) -> impl Iterator<Item = SubTrieTargets<'_>> {
-    // Sort by parent context first so equal parents are contiguous, then by target key so targets
-    // below the same direct child are contiguous. `None` and a known root parent remain distinct.
-    targets.sort_unstable_by(|a, b| {
-        known_parent_prefix(a)
-            .cmp(&known_parent_prefix(b))
-            .then_with(|| a.key_nibbles.cmp(&b.key_nibbles))
-    });
+    let any_known_parent = targets.iter().any(|t| t.parent.is_known());
+    if any_known_parent {
+        // Sort by parent context first so equal parents are contiguous, then by target key so
+        // targets below the same direct child are contiguous. `None` and a known root parent
+        // remain distinct.
+        targets.sort_unstable_by(|a, b| {
+            known_parent_prefix(a)
+                .cmp(&known_parent_prefix(b))
+                .then_with(|| cmp_full_key(&a.key_nibbles, &b.key_nibbles))
+        });
+    } else if targets.len() > 1 &&
+        !targets.windows(2).all(|w| cmp_full_key(&w[0].key_nibbles, &w[1].key_nibbles).is_le())
+    {
+        targets.sort_unstable_by(|a, b| cmp_full_key(&a.key_nibbles, &b.key_nibbles));
+    }
 
     // A revealed sibling can contain updates that are not present in the database view.
     targets
-        .chunk_by_mut(|current, next| target_child_prefix(current) == target_child_prefix(next))
-        .map(|targets| {
-            let parent_prefix = known_parent_prefix(&targets[0]);
-            let lower_bound = target_child_prefix(&targets[0]);
-            let upper_bound = lower_bound.next_without_prefix();
-            SubTrieTargets { lower_bound, upper_bound, parent_prefix, targets }
+        .chunk_by_mut(move |current, next| {
+            !any_known_parent || target_child_prefix(current) == target_child_prefix(next)
+        })
+        .map(move |targets| {
+            if any_known_parent {
+                let parent_prefix = known_parent_prefix(&targets[0]);
+                let lower_bound = target_child_prefix(&targets[0]);
+                let upper_bound = lower_bound.next_without_prefix();
+                SubTrieTargets { lower_bound, upper_bound, parent_prefix, targets }
+            } else {
+                SubTrieTargets {
+                    lower_bound: Nibbles::new(),
+                    upper_bound: None,
+                    parent_prefix: None,
+                    targets,
+                }
+            }
         })
 }
 

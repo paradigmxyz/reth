@@ -1,7 +1,8 @@
 //! Types related to sparse trie nodes and masks.
 
 use crate::Nibbles;
-use alloy_primitives::map::HashMap;
+use alloc::vec::Vec;
+use alloy_primitives::{map::HashMap, B256};
 use alloy_trie::{nodes::TrieNode, TrieMask};
 
 /// Branch node masks containing `hash_mask` and `tree_mask`.
@@ -70,4 +71,57 @@ impl ProofTrieNode {
     pub fn empty() -> Self {
         Self { path: Nibbles::default(), node: TrieNode::EmptyRoot, masks: None }
     }
+}
+
+/// Decoded masks and optional root hash of a [`alloy_trie::BranchNodeCompact`], without owning
+/// its heap-allocated hash list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BranchNodeHeader {
+    /// Bitmask indicating which child nibbles exist in the trie.
+    pub state_mask: TrieMask,
+    /// Bitmask indicating which child nibbles have persisted subtrie nodes.
+    pub tree_mask: TrieMask,
+    /// Bitmask indicating which child nibbles have cached hashes.
+    pub hash_mask: TrieMask,
+    /// Cached root hash when stored at the root path.
+    pub root_hash: Option<B256>,
+}
+
+/// Decodes a compact-encoded `BranchNodeCompact` directly into a [`BranchNodeHeader`] and a
+/// caller-owned `hashes_out` buffer (cleared first), avoiding per-node `Vec` and `Arc`
+/// allocations.
+#[inline]
+pub fn decode_branch_node_compact_into(buf: &[u8], hashes_out: &mut Vec<B256>) -> BranchNodeHeader {
+    const HASH_LEN: usize = B256::len_bytes();
+
+    assert_eq!(buf.len() % HASH_LEN, 6);
+
+    let state_mask = TrieMask::new(u16::from_be_bytes([buf[0], buf[1]]));
+    let tree_mask = TrieMask::new(u16::from_be_bytes([buf[2], buf[3]]));
+    let hash_mask = TrieMask::new(u16::from_be_bytes([buf[4], buf[5]]));
+
+    let mut rest = &buf[6..];
+    let mut num_hashes = rest.len() / HASH_LEN;
+    let root_hash = (hash_mask.count_ones() as usize + 1 == num_hashes).then(|| {
+        let hash = B256::from_slice(&rest[..HASH_LEN]);
+        rest = &rest[HASH_LEN..];
+        num_hashes -= 1;
+        hash
+    });
+
+    hashes_out.clear();
+    hashes_out.reserve(num_hashes);
+    let hashes_bytes = HASH_LEN * num_hashes;
+    // SAFETY: `hashes_out` was cleared and reserved for at least `num_hashes` elements,
+    // `rest.len() == hashes_bytes`, and `B256` is `#[repr(transparent)]` over `[u8; 32]`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            rest.as_ptr(),
+            hashes_out.as_mut_ptr().cast::<u8>(),
+            hashes_bytes,
+        );
+        hashes_out.set_len(num_hashes);
+    }
+
+    BranchNodeHeader { state_mask, tree_mask, hash_mask, root_hash }
 }
