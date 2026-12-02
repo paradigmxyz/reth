@@ -3,7 +3,7 @@
 use crate::blobstore::{
     cells::{merge_cells, missing_hashes},
     without_blobs, BlobStore, BlobStoreCleanupStat, BlobStoreError, BlobStoreSize,
-    BlobTransactionCellSidecar, PooledBlobSidecar, RebuiltSidecars,
+    BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
 };
 use alloy_eips::{
     eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1, Bytes48},
@@ -299,6 +299,7 @@ impl BlobStore for DiskFileBlobStore {
             for tx in &txs_to_delete {
                 cell_sidecars.remove(tx);
                 self.inner.rebuilt.remove(tx);
+                self.inner.computed.remove(tx);
             }
         }
         for tx in txs_to_delete {
@@ -536,10 +537,7 @@ impl BlobStore for DiskFileBlobStore {
             return Ok(None);
         };
 
-        sidecar
-            .compute_matching_cells(cell_mask)
-            .map(Some)
-            .map_err(|err| BlobStoreError::Other(Box::new(err)))
+        self.inner.computed.matching_cells(tx, sidecar, cell_mask)
     }
 
     fn data_size_hint(&self) -> Option<usize> {
@@ -567,6 +565,8 @@ struct DiskFileBlobStoreInner {
     cell_sidecars: RwLock<B256Map<CellSidecarFile>>,
     // Sidecars rebuilt from cell sidecars.
     rebuilt: RebuiltSidecars,
+    // Cells computed from full sidecars.
+    computed: ComputedCells,
 }
 
 impl DiskFileBlobStoreInner {
@@ -584,6 +584,7 @@ impl DiskFileBlobStoreInner {
             )),
             cell_sidecars: Default::default(),
             rebuilt: Default::default(),
+            computed: Default::default(),
         }
     }
 

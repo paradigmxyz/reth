@@ -1,7 +1,7 @@
 use crate::blobstore::{
     cells::{merge_cells, missing_hashes},
     without_blobs, BlobStore, BlobStoreCleanupStat, BlobStoreError, BlobStoreSize,
-    BlobTransactionCellSidecar, PooledBlobSidecar, RebuiltSidecars,
+    BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
 };
 use alloy_eips::{
     eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
@@ -116,6 +116,8 @@ struct InMemoryBlobStoreInner {
     cells: RwLock<B256Map<Arc<BlobTransactionCellSidecar>>>,
     // Sidecars rebuilt from `cells`.
     rebuilt: RebuiltSidecars,
+    // Cells computed from the sidecars in `store`.
+    computed: ComputedCells,
     size_tracker: BlobStoreSize,
 }
 
@@ -209,6 +211,7 @@ impl BlobStore for InMemoryBlobStore {
         let mut store = self.inner.store.write();
         let mut cells = self.inner.cells.write();
         let sub = remove_size(&mut store, &tx) + self.inner.remove_cells(&mut cells, &tx);
+        self.inner.computed.remove(&tx);
         self.inner.size_tracker.sub_size(sub);
         self.inner.size_tracker.update_len(store.len() + cells.len());
         Ok(())
@@ -223,6 +226,7 @@ impl BlobStore for InMemoryBlobStore {
         let mut total_sub = 0;
         for tx in txs {
             total_sub += remove_size(&mut store, &tx) + self.inner.remove_cells(&mut cells, &tx);
+            self.inner.computed.remove(&tx);
         }
         self.inner.size_tracker.sub_size(total_sub);
         self.inner.size_tracker.update_len(store.len() + cells.len());
@@ -372,10 +376,7 @@ impl BlobStore for InMemoryBlobStore {
             return Ok(None);
         };
 
-        sidecar
-            .compute_matching_cells(cell_mask)
-            .map(Some)
-            .map_err(|err| BlobStoreError::Other(Box::new(err)))
+        self.inner.computed.matching_cells(tx, sidecar, cell_mask)
     }
 
     fn data_size_hint(&self) -> Option<usize> {

@@ -30,6 +30,12 @@ mod mem;
 mod noop;
 mod tracker;
 
+/// Most bytes of sidecars rebuilt from cells to keep in memory.
+const MAX_REBUILT_SIDECARS_SIZE: usize = 64 * 1024 * 1024;
+
+/// Most bytes of cells computed from full sidecars to keep in memory.
+const MAX_COMPUTED_CELLS_SIZE: usize = 64 * 1024 * 1024;
+
 /// Blob cell availability stored for a transaction.
 ///
 /// Bit `i` corresponds to cell index `i`. The two words are stored least-significant first: index
@@ -400,9 +406,6 @@ fn without_blobs(sidecar: &BlobTransactionSidecarEip7594) -> BlobTransactionSide
     )
 }
 
-/// Most bytes of sidecars rebuilt from cells to keep in memory.
-const MAX_REBUILT_SIDECARS_SIZE: usize = 64 * 1024 * 1024;
-
 /// Sidecars rebuilt from stored cells, so reads don't rebuild them on every call.
 ///
 /// Evicts the least recently used sidecars past [`MAX_REBUILT_SIDECARS_SIZE`].
@@ -474,6 +477,80 @@ impl Default for RebuiltSidecars {
 #[derive(Debug)]
 struct RebuiltCache {
     sidecars: LruMap<TxHash, Arc<BlobTransactionSidecarVariant>, FbBuildHasher<32>>,
+    size: usize,
+}
+
+/// Every cell of the full sidecars whose cells were requested, so serving them to several peers
+/// computes them once.
+///
+/// Evicts the least recently used cells past [`MAX_COMPUTED_CELLS_SIZE`]. A transaction hash
+/// commits to its blobs, so cached cells never go stale.
+#[derive(Debug)]
+pub(crate) struct ComputedCells {
+    cache: Mutex<ComputedCache>,
+    // Most bytes to keep, [`MAX_COMPUTED_CELLS_SIZE`] outside tests.
+    max_size: usize,
+}
+
+impl ComputedCells {
+    /// Returns the cells of `sidecar` at the columns in `cell_mask`, computing every cell of `tx`
+    /// outside the lock unless they are cached.
+    pub(crate) fn matching_cells(
+        &self,
+        tx: TxHash,
+        sidecar: &BlobTransactionSidecarEip7594,
+        cell_mask: BlobCellMask,
+    ) -> Result<Option<Vec<Cell>>, BlobStoreError> {
+        let cached = self.cache.lock().cells.get(&tx).cloned();
+        let cells = match cached {
+            Some(cells) => cells,
+            None => {
+                let cells: Arc<[Cell]> = sidecar
+                    .compute_cells()
+                    .map_err(|err| BlobStoreError::Other(Box::new(err)))?
+                    .into();
+                let cache = &mut *self.cache.lock();
+                // A concurrent request may have computed them first.
+                if !cache.cells.contains(&tx) {
+                    cache.size += size_of_val(&*cells);
+                    cache.cells.insert(tx, Arc::clone(&cells));
+                    while cache.size > self.max_size &&
+                        let Some((_, evicted)) = cache.cells.pop_oldest()
+                    {
+                        cache.size -= size_of_val(&*evicted);
+                    }
+                }
+                cells
+            }
+        };
+        Ok(cell_mask.matching_cells_from_computed_cells(&cells))
+    }
+
+    /// Drops the computed cells of `tx`, if any.
+    pub(crate) fn remove(&self, tx: &TxHash) {
+        let cache = &mut *self.cache.lock();
+        if let Some(evicted) = cache.cells.remove(tx) {
+            cache.size -= size_of_val(&*evicted);
+        }
+    }
+}
+
+impl Default for ComputedCells {
+    fn default() -> Self {
+        Self {
+            cache: Mutex::new(ComputedCache {
+                cells: LruMap::with_hasher(u32::MAX, Default::default()),
+                size: 0,
+            }),
+            max_size: MAX_COMPUTED_CELLS_SIZE,
+        }
+    }
+}
+
+// The computed cells, least recently used first out, and their total size.
+#[derive(Debug)]
+struct ComputedCache {
+    cells: LruMap<TxHash, Arc<[Cell]>, FbBuildHasher<32>>,
     size: usize,
 }
 
@@ -567,6 +644,30 @@ mod tests {
         rebuilt.remove(&second);
         let cache = rebuilt.cache.lock();
         assert!(cache.sidecars.is_empty());
+        assert_eq!(cache.size, 0);
+    }
+
+    #[test]
+    fn computed_cells_are_cached_within_their_size() {
+        let (full, all) = fixture();
+        let mask = BlobCellMask::from_bits(0b101);
+        let expected = all.matching_cells(mask);
+        // No blobs to compute cells from, so only cached cells can be returned for it.
+        let empty = BlobTransactionSidecarEip7594::default();
+        let (first, second) = (B256::random(), B256::random());
+
+        let computed = ComputedCells { max_size: size_of_val(all.cells()), ..Default::default() };
+        assert_eq!(computed.matching_cells(first, full, mask).unwrap(), expected);
+        assert_eq!(computed.matching_cells(first, &empty, mask).unwrap(), expected);
+
+        // Caching a second one goes over the size, so the first is evicted.
+        assert_eq!(computed.matching_cells(second, full, mask).unwrap(), expected);
+        assert_eq!(computed.matching_cells(first, &empty, mask).unwrap(), Some(Vec::new()));
+        assert_eq!(computed.matching_cells(second, &empty, mask).unwrap(), expected);
+        computed.remove(&first);
+        computed.remove(&second);
+        let cache = computed.cache.lock();
+        assert!(cache.cells.is_empty());
         assert_eq!(cache.size, 0);
     }
 
