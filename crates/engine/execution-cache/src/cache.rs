@@ -13,11 +13,8 @@
 //!   16-bit SIMD-matched tags with lock-free miss check, bucket spinlock for `Arc` cloning.
 
 use alloy_primitives::{Address, StorageKey, StorageValue, B256, U256};
-use core::{
-    cell::UnsafeCell,
-    mem::MaybeUninit,
-    sync::atomic::{fence, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering},
-};
+use core::{cell::UnsafeCell, mem::MaybeUninit};
+use reth_concurrency::sync::atomic::{fence, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use reth_primitives_traits::{Account, Bytecode};
 
 /// Per-cache random hash keys.
@@ -131,22 +128,53 @@ const fn hash_b256_words(k: &HashKeys, s0: u64, s1: u64, s2: u64, s3: u64) -> u6
     folded_mul(h0 ^ k[4], h1 ^ k[5])
 }
 
-/// Allocates a zero-initialized boxed slice of `T`.
+/// A bucket type with an empty, unlocked state at epoch zero.
 ///
 /// # Safety
-/// All-zero bytes must be a valid bit pattern for `T`, and `size_of::<T>() > 0`.
-unsafe fn alloc_zeroed_slice<T>(len: usize) -> Box<[T]> {
+///
+/// With native atomics, the all-zero bit pattern must be that empty state.
+unsafe trait EmptyBucket: Sized {
+    /// Returns an empty bucket. Only deterministic simulation needs to construct one; native
+    /// builds allocate zeroed memory instead.
+    #[cfg(all(feature = "fuzz", dst))]
+    fn empty() -> Self;
+}
+
+/// Allocates `len` empty buckets.
+///
+/// Natively this is one zeroed allocation: all-zero bytes are an empty bucket (atomics read zero,
+/// `MaybeUninit` slots need no initialization), and the kernel maps the pages lazily, so a large
+/// cache costs nothing until it is written. Under deterministic simulation the atomics are
+/// scheduler-tracked objects that are not valid when zeroed, so each bucket is constructed.
+fn new_buckets<T: EmptyBucket>(len: usize) -> Box<[T]> {
     assert!(len > 0 && size_of::<T>() > 0);
-    let layout = std::alloc::Layout::array::<T>(len).expect("valid allocation layout");
-    // SAFETY: `layout.size() > 0` by the assertion above.
-    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-    if ptr.is_null() {
-        std::alloc::handle_alloc_error(layout);
+    #[cfg(all(feature = "fuzz", dst))]
+    {
+        (0..len).map(|_| T::empty()).collect()
     }
-    let slice_ptr = core::ptr::slice_from_raw_parts_mut(ptr.cast::<T>(), len);
-    // SAFETY: `ptr` was allocated with the global allocator using `Layout::array::<T>(len)`
-    // and caller guarantees all-zero bytes are valid for `T`.
-    unsafe { Box::from_raw(slice_ptr) }
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    {
+        let layout = std::alloc::Layout::array::<T>(len).expect("valid allocation layout");
+        // SAFETY: `layout.size() > 0` by the assertion above.
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        let slice_ptr = core::ptr::slice_from_raw_parts_mut(ptr.cast::<T>(), len);
+        // SAFETY: `ptr` was allocated with the global allocator using `Layout::array::<T>(len)`,
+        // and `EmptyBucket` guarantees all-zero bytes are a valid empty `T`.
+        unsafe { Box::from_raw(slice_ptr) }
+    }
+}
+
+/// Backs off inside a spin-wait loop. Under deterministic simulation this yields to the scheduler,
+/// which would otherwise never run the thread holding the lock.
+#[inline(always)]
+fn spin_wait() {
+    #[cfg(all(feature = "fuzz", dst))]
+    reth_concurrency::sync::thread::yield_now();
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    core::hint::spin_loop();
 }
 
 /// Hints the CPU to pull the cache line holding `ptr` into L1. Never faults, on any address.
@@ -343,7 +371,7 @@ fn lock_seq_epoch(seq_epoch: &AtomicU64) -> u64 {
     let mut s = seq_epoch.load(Ordering::Relaxed);
     loop {
         if (s & 1) != 0 {
-            core::hint::spin_loop();
+            spin_wait();
             s = seq_epoch.load(Ordering::Relaxed);
             continue;
         }
@@ -391,7 +419,23 @@ struct StorageBucket {
     slots: [[AtomicU64; 10]; STORAGE_WAYS],
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 const _: () = assert!(size_of::<StorageBucket>() == STORAGE_BUCKET_BYTES);
+
+// SAFETY: it holds only atomics and padding, all zero when empty.
+unsafe impl EmptyBucket for StorageBucket {
+    #[cfg(all(feature = "fuzz", dst))]
+    fn empty() -> Self {
+        Self {
+            seq_epoch: AtomicU64::new(0),
+            evict_hand: AtomicU8::new(0),
+            _pad: [0; 7],
+            tags: core::array::from_fn(|_| AtomicU64::new(0)),
+            a2: core::array::from_fn(|_| AtomicU32::new(0)),
+            slots: core::array::from_fn(|_| core::array::from_fn(|_| AtomicU64::new(0))),
+        }
+    }
+}
 
 impl StorageBucket {
     #[inline(always)]
@@ -484,8 +528,7 @@ impl core::fmt::Debug for StorageCache {
 impl StorageCache {
     pub(crate) fn new_for_bytes(storage_bytes: usize) -> Self {
         let num_buckets = (storage_bytes / STORAGE_BUCKET_BYTES).max(1);
-        // SAFETY: `StorageBucket` consists solely of atomics and padding bytes; zeroed is valid.
-        let buckets = unsafe { alloc_zeroed_slice::<StorageBucket>(num_buckets) };
+        let buckets = new_buckets::<StorageBucket>(num_buckets);
         Self { buckets, keys: HashKeys::random(), epoch: AtomicU64::new(EPOCH_STEP) }
     }
 
@@ -643,7 +686,7 @@ impl StorageCache {
             // Single check for both lock bit (bit 0) and matching 31-bit epoch.
             if ((se1 ^ cur_epoch) & (EPOCH_MASK | 1)) != 0 {
                 if (se1 & 1) != 0 {
-                    core::hint::spin_loop();
+                    spin_wait();
                     continue;
                 }
                 return None;
@@ -827,7 +870,24 @@ struct AccountBucket {
     slots: [[AtomicU64; 6]; ACCOUNT_SLOTS],
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 const _: () = assert!(size_of::<AccountBucket>() == ACCOUNT_BUCKET_BYTES);
+
+// SAFETY: it holds only atomics and padding, all zero when empty.
+unsafe impl EmptyBucket for AccountBucket {
+    #[cfg(all(feature = "fuzz", dst))]
+    fn empty() -> Self {
+        Self {
+            seq_epoch: AtomicU64::new(0),
+            kinds_and_hand: AtomicU32::new(0),
+            _pad0: [0; 4],
+            tags_lo: AtomicU64::new(0),
+            tags_hi: AtomicU16::new(0),
+            _pad1: [0; 6],
+            slots: core::array::from_fn(|_| core::array::from_fn(|_| AtomicU64::new(0))),
+        }
+    }
+}
 
 impl AccountBucket {
     #[inline(always)]
@@ -951,8 +1011,7 @@ impl core::fmt::Debug for AccountCache {
 impl AccountCache {
     pub(crate) fn new(num_buckets: usize) -> Self {
         let num_buckets = num_buckets.max(1);
-        // SAFETY: `AccountBucket` consists solely of atomics and padding bytes; zeroed is valid.
-        let buckets = unsafe { alloc_zeroed_slice::<AccountBucket>(num_buckets) };
+        let buckets = new_buckets::<AccountBucket>(num_buckets);
         Self { buckets, keys: HashKeys::random(), epoch: AtomicU64::new(EPOCH_STEP) }
     }
 
@@ -1092,7 +1151,7 @@ impl AccountCache {
             let se1 = bucket.seq_epoch.load(Ordering::Acquire);
             if ((se1 ^ cur_epoch) & (EPOCH_MASK | 1)) != 0 {
                 if (se1 & 1) != 0 {
-                    core::hint::spin_loop();
+                    spin_wait();
                     continue;
                 }
                 return None;
@@ -1302,6 +1361,7 @@ struct CodeBucket {
     slots: [CodeSlot; CODE_WAYS],
 }
 
+#[cfg(not(all(feature = "fuzz", dst)))]
 const _: () = assert!(size_of::<CodeBucket>() == CODE_BUCKET_BYTES);
 
 // SAFETY: All accesses to `CodeSlot` `UnsafeCell`s are serialized by `CodeBucket::lock`
@@ -1326,12 +1386,32 @@ impl Drop for CodeBucket {
     }
 }
 
+// SAFETY: its header atomics are zero when unlocked and empty, and its `MaybeUninit` slots are
+// valid uninitialized.
+unsafe impl EmptyBucket for CodeBucket {
+    #[cfg(all(feature = "fuzz", dst))]
+    fn empty() -> Self {
+        Self {
+            lock: AtomicU8::new(0),
+            evict_hand: AtomicU8::new(0),
+            valid_mask: AtomicU8::new(0),
+            is_some_mask: AtomicU8::new(0),
+            _pad: [0; 12],
+            tags: core::array::from_fn(|_| AtomicU64::new(0)),
+            slots: core::array::from_fn(|_| CodeSlot {
+                key: UnsafeCell::new(MaybeUninit::uninit()),
+                val: UnsafeCell::new(MaybeUninit::uninit()),
+            }),
+        }
+    }
+}
+
 impl CodeBucket {
     #[inline(always)]
     fn lock(&self) {
         while self.lock.compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed).is_err() {
             while self.lock.load(Ordering::Relaxed) != 0 {
-                core::hint::spin_loop();
+                spin_wait();
             }
         }
     }
@@ -1389,9 +1469,7 @@ impl core::fmt::Debug for CodeCache {
 impl CodeCache {
     pub(crate) fn new(num_buckets: usize) -> Self {
         let num_buckets = num_buckets.max(1);
-        // SAFETY: `CodeBucket` has atomic headers (zeroed = unlocked, empty tags, valid_mask = 0)
-        // and `MaybeUninit` slots (zeroed is valid for `MaybeUninit`).
-        let buckets = unsafe { alloc_zeroed_slice::<CodeBucket>(num_buckets) };
+        let buckets = new_buckets::<CodeBucket>(num_buckets);
         Self { buckets, keys: HashKeys::random() }
     }
 
