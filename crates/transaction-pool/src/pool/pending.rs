@@ -14,7 +14,7 @@ use std::{
     cmp::Ordering,
     collections::{btree_set, hash_map::Entry, BTreeSet},
     iter::Peekable,
-    ops::Bound::Unbounded,
+    ops::Bound::{Excluded, Included, Unbounded},
     sync::Arc,
 };
 use tokio::sync::broadcast;
@@ -46,7 +46,7 @@ pub struct PendingPool<T: TransactionOrdering> {
     ///
     /// This is the order in which [`Self::remove_to_limit`] removes transactions. `None` means
     /// that it is not built. [`Self::remove_to_limit`] builds it and every later change of
-    /// `highest_nonces` updates it. A fee update that rebuilds the pool drops it, and so does
+    /// `highest_nonces` updates it. A fee update that changes the pool drops it, and so does
     /// [`Self::clear_highest_nonces_by_priority`]. A pool that stays within its limit never
     /// builds it.
     highest_nonces_by_priority: Option<HighestNoncesByPriority<T>>,
@@ -83,20 +83,6 @@ impl<T: TransactionOrdering> PendingPool<T> {
             size_of: Default::default(),
             new_transaction_notifier,
         }
-    }
-
-    /// Clear all transactions from the pool without resetting other values.
-    /// Used for atomic reordering during basefee update.
-    ///
-    /// # Returns
-    ///
-    /// Returns all transactions by id.
-    fn clear_transactions(&mut self) -> OrdMap<TransactionId, PendingTransaction<T>> {
-        self.independent_transactions.clear();
-        self.highest_nonces.clear();
-        self.highest_nonces_by_priority = None;
-        self.size_of.reset();
-        std::mem::take(&mut self.by_id)
     }
 
     /// Returns an iterator over all transactions that are _currently_ ready.
@@ -189,42 +175,8 @@ impl<T: TransactionOrdering> PendingPool<T> {
         &mut self,
         blob_fee: u128,
     ) -> Vec<Arc<ValidPoolTransaction<T::Transaction>>> {
-        // Create a collection for removed transactions.
-        let mut removed = Vec::new();
-
-        // Drain and iterate over all transactions.
-        let mut transactions_iter = self.clear_transactions().into_iter().peekable();
-        let mut highest: Option<TransactionId> = None;
-        while let Some((id, tx)) = transactions_iter.next() {
-            self.flush_highest_nonce(&mut highest, Some(id.sender));
-            if tx.transaction.is_eip4844() && tx.transaction.max_fee_per_blob_gas() < Some(blob_fee)
-            {
-                // Add this tx to the removed collection since it no longer satisfies the blob fee
-                // condition. Decrease the total pool size.
-                removed.push(Arc::clone(&tx.transaction));
-
-                // Remove all dependent transactions. Draining the rest of the sender here is what
-                // keeps the tracked `highest` correct, see `flush_highest_nonce`.
-                'this: while let Some((next_id, next_tx)) = transactions_iter.peek() {
-                    if next_id.sender != id.sender {
-                        break 'this
-                    }
-                    removed.push(Arc::clone(&next_tx.transaction));
-                    transactions_iter.next();
-                }
-            } else {
-                self.size_of += tx.transaction.size();
-                if highest.is_none() {
-                    // first kept transaction of this sender, hence the independent one
-                    self.independent_transactions.insert(id.sender, tx.clone());
-                }
-                highest = Some(id);
-                self.by_id.insert(id, tx);
-            }
-        }
-        self.flush_highest_nonce(&mut highest, None);
-
-        removed
+        // The blob fee does not order the pool, so priorities stay as they are.
+        self.update_fees(|tx| tx.is_eip4844() && tx.max_fee_per_blob_gas() < Some(blob_fee), None)
     }
 
     /// Updates the pool with the new base fee. Reorders transactions by new priorities. Removes
@@ -240,64 +192,78 @@ impl<T: TransactionOrdering> PendingPool<T> {
         &mut self,
         base_fee: u64,
     ) -> Vec<Arc<ValidPoolTransaction<T::Transaction>>> {
-        // Create a collection for removed transactions.
-        let mut removed = Vec::new();
-
-        // Drain and iterate over all transactions.
-        let mut transactions_iter = self.clear_transactions().into_iter().peekable();
-        let mut highest: Option<TransactionId> = None;
-        while let Some((id, mut tx)) = transactions_iter.next() {
-            self.flush_highest_nonce(&mut highest, Some(id.sender));
-            if tx.transaction.max_fee_per_gas() < base_fee as u128 {
-                // Add this tx to the removed collection since it no longer satisfies the base fee
-                // condition. Decrease the total pool size.
-                removed.push(Arc::clone(&tx.transaction));
-
-                // Remove all dependent transactions. Draining the rest of the sender here is what
-                // keeps the tracked `highest` correct, see `flush_highest_nonce`.
-                'this: while let Some((next_id, next_tx)) = transactions_iter.peek() {
-                    if next_id.sender != id.sender {
-                        break 'this
-                    }
-                    removed.push(Arc::clone(&next_tx.transaction));
-                    transactions_iter.next();
-                }
-            } else {
-                // Re-insert the transaction with new priority.
-                tx.priority = self.ordering.priority(&tx.transaction.transaction, base_fee);
-
-                self.size_of += tx.transaction.size();
-                if highest.is_none() {
-                    // first kept transaction of this sender, hence the independent one
-                    self.independent_transactions.insert(id.sender, tx.clone());
-                }
-                highest = Some(id);
-                self.by_id.insert(id, tx);
-            }
-        }
-        self.flush_highest_nonce(&mut highest, None);
-
-        removed
+        self.update_fees(|tx| tx.max_fee_per_gas() < base_fee as u128, Some(base_fee))
     }
 
-    /// Writes the transaction tracked by a rebuild loop (`update_base_fee`, `update_blob_fee`) to
-    /// `highest_nonces` if the loop has moved on to `next_sender`.
+    /// Removes every transaction that is `priced_out` together with the higher nonce
+    /// transactions of its sender, and reprices the kept transactions if a `base_fee` is given.
     ///
-    /// The pool is drained in ascending `(sender, nonce)` order, so the highest kept nonce of a
-    /// sender is only known once the drain reaches the next sender or the end of the pool. This
-    /// relies on the loops removing all remaining transactions of a sender once one of them no
-    /// longer satisfies the fee, otherwise the tracked transaction would not be the highest kept
-    /// one.
-    fn flush_highest_nonce(
+    /// Only the entries that change are touched, so an update that changes few transactions does
+    /// not rebuild the pool.
+    ///
+    /// Returns the removed transactions in `(sender, nonce)` order.
+    fn update_fees(
         &mut self,
-        tracked: &mut Option<TransactionId>,
-        next_sender: Option<SenderId>,
-    ) {
-        if let Some(id) = tracked.take_if(|id| Some(id.sender) != next_sender) &&
-            let Some(tx) = self.by_id.get(&id).cloned()
-        {
-            self.highest_nonces.insert(id.sender, tx);
+        priced_out: impl Fn(&ValidPoolTransaction<T::Transaction>) -> bool,
+        base_fee: Option<u64>,
+    ) -> Vec<Arc<ValidPoolTransaction<T::Transaction>>> {
+        let mut removed = Vec::new();
+        let mut repriced = Vec::new();
+        // Each sender that lost transactions, with its highest kept transaction if any.
+        let mut truncated = Vec::new();
+
+        let mut kept: Option<TransactionId> = None;
+        let mut txs = self.by_id.iter().peekable();
+        while let Some((id, tx)) = txs.next() {
+            if priced_out(&tx.transaction) {
+                // The descendants of a removed transaction can no longer be executed.
+                truncated.push((id.sender, kept.filter(|kept| kept.sender == id.sender)));
+                removed.push(Arc::clone(&tx.transaction));
+                while let Some((_, tx)) = txs.next_if(|(next, _)| next.sender == id.sender) {
+                    removed.push(Arc::clone(&tx.transaction));
+                }
+                continue
+            }
+            if let Some(base_fee) = base_fee {
+                let new_priority = self.ordering.priority(&tx.transaction.transaction, base_fee);
+                if new_priority != tx.priority {
+                    repriced.push((*id, new_priority));
+                }
+            }
+            kept = Some(*id);
         }
+
+        if removed.is_empty() && repriced.is_empty() {
+            return removed
+        }
+        self.highest_nonces_by_priority = None;
+
+        for tx in &removed {
+            self.by_id.remove(tx.id());
+            self.size_of -= tx.size();
+        }
+        for (id, new_priority) in repriced {
+            let tracked = [
+                self.independent_transactions.get_mut(&id.sender),
+                self.highest_nonces.get_mut(&id.sender),
+            ];
+            for tx in tracked.into_iter().flatten().filter(|tx| *tx.transaction.id() == id) {
+                tx.priority = new_priority.clone();
+            }
+            if let Some(tx) = self.by_id.get_mut(&id) {
+                tx.priority = new_priority;
+            }
+        }
+        for (sender, highest) in truncated {
+            if let Some(highest) = highest.and_then(|id| self.by_id.get(&id)) {
+                self.highest_nonces.insert(sender, highest.clone());
+            } else {
+                self.independent_transactions.remove(&sender);
+                self.highest_nonces.remove(&sender);
+            }
+        }
+
+        removed
     }
 
     /// Updates the independent transaction and highest nonces set, assuming the given transaction
@@ -369,8 +335,8 @@ impl<T: TransactionOrdering> PendingPool<T> {
 
     /// Removes the transaction from the pool.
     ///
-    /// Note: If the transaction has a descendant transaction
-    /// it will advance it to the best queue.
+    /// Note: If the sender has a transaction with a higher nonce, the lowest of them advances to
+    /// the best queue.
     pub(crate) fn remove_transaction(
         &mut self,
         id: &TransactionId,
@@ -379,9 +345,17 @@ impl<T: TransactionOrdering> PendingPool<T> {
             lowest.transaction.nonce() == id.nonce
         {
             self.independent_transactions.remove(&id.sender);
-            // mark the next as independent if it exists
-            if let Some(unlocked) = self.get(&id.descendant()) {
-                self.independent_transactions.insert(id.sender, unlocked.clone());
+            // Mark the sender's next transaction as independent. It is usually the descendant, but
+            // need not be: a canonical update can prune a mined nonce before it discards the stale
+            // lower one.
+            let next = self.by_id.get(&id.descendant()).cloned().or_else(|| {
+                self.by_id
+                    .range((Excluded(*id), Included(TransactionId::new(id.sender, u64::MAX))))
+                    .next()
+                    .map(|(_, tx)| tx.clone())
+            });
+            if let Some(unlocked) = next {
+                self.independent_transactions.insert(id.sender, unlocked);
             }
         }
 
@@ -400,7 +374,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
                         .by_id
                         .range((
                             id.sender.start_bound(),
-                            std::ops::Bound::Included(TransactionId::new(id.sender, u64::MAX)),
+                            Included(TransactionId::new(id.sender, u64::MAX)),
                         ))
                         .next_back()
                     {
@@ -1423,6 +1397,32 @@ mod tests {
     }
 
     #[test]
+    fn update_base_fee_reprices_tracked_transactions() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = PendingPool::new(MockOrdering::default());
+
+        // only the tip of `a1` exceeds the fee cap left over by the new base fee
+        let a = MockTransaction::eip1559().with_max_fee(100).with_priority_fee(10);
+        let a0 = f.validated_arc(a.clone());
+        let a1 = f.validated_arc(a.inc_nonce().rng_hash().with_priority_fee(50));
+        // `b0` is both the independent and the highest nonce transaction of its sender
+        let b0 =
+            f.validated_arc(MockTransaction::eip1559().with_max_fee(100).with_priority_fee(50));
+        for tx in [&a0, &a1, &b0] {
+            pool.add_transaction(tx.clone(), 0);
+        }
+
+        assert!(pool.update_base_fee(80).is_empty());
+        pool.assert_invariants();
+        let priority = |tx: &Arc<ValidPoolTransaction<MockTransaction>>| {
+            pool.by_id.get(tx.id()).unwrap().priority.clone()
+        };
+        assert_eq!(priority(&a0), Priority::Value(10));
+        assert_eq!(priority(&a1), Priority::Value(20));
+        assert_eq!(priority(&b0), Priority::Value(20));
+    }
+
+    #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "transaction already included")]
     fn test_handle_duplicates() {
@@ -1458,6 +1458,43 @@ mod tests {
         // Verify that only tx2 remains in the pool
         assert!(pool.contains(tx2.id()));
         assert!(!pool.contains(tx1.id()));
+    }
+
+    #[test]
+    fn removing_the_lowest_nonce_past_a_gap_keeps_the_next_one_independent() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = PendingPool::new(MockOrdering::default());
+
+        let t0 = MockTransaction::eip1559();
+        let t1 = t0.next();
+        let t2 = t1.next();
+        let [v0, v1, v2] = [t0, t1, t2].map(|tx| f.validated_arc(tx));
+        for tx in [&v0, &v1, &v2] {
+            pool.add_transaction(tx.clone(), 0);
+        }
+
+        // A canonical update prunes the mined nonce 1 before it discards the stale nonce 0.
+        pool.remove_transaction(v1.id());
+        pool.remove_transaction(v0.id());
+        pool.assert_invariants();
+        assert_eq!(pool.best().next().map(|tx| *tx.id()), Some(*v2.id()));
+    }
+
+    #[test]
+    fn update_blob_fee_keeps_transactions_that_satisfy_the_fee() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = PendingPool::new(MockOrdering::default());
+
+        let blob = f.validated_arc(MockTransaction::eip4844().with_blob_fee(150));
+        // a transaction without blobs has no blob fee to compare
+        let plain = f.validated_arc(MockTransaction::eip1559());
+        for tx in [&blob, &plain] {
+            pool.add_transaction(tx.clone(), 0);
+        }
+
+        assert!(pool.update_blob_fee(100).is_empty());
+        assert_eq!(pool.len(), 2);
+        pool.assert_invariants();
     }
 
     #[test]
