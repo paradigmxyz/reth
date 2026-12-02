@@ -8,16 +8,18 @@ use std::{
 
 use super::{StateRootComputeOutcome, StateRootMessage};
 use alloy_primitives::{
+    keccak256,
     map::{hash_map::Entry, B256Map},
-    B256,
+    B256, U256,
 };
 use alloy_rlp::{Decodable, Encodable};
 use metrics::{Gauge, Histogram};
 use reth_concurrency::sync::{
     channel::{self, mpsc, select_biased, Receiver, Sender},
-    rayon,
+    rayon::{self, prelude::*},
     time::FastInstant as Instant,
 };
+use reth_execution_types::StateUpdate;
 use reth_metrics::Metrics;
 use reth_primitives_traits::Account;
 use reth_tasks::Runtime;
@@ -30,102 +32,24 @@ use reth_trie_parallel::{
     error::StateRootTaskError,
     proof_task::{ProofWorkerHandle, ProofWorkerResult},
 };
+#[cfg(test)]
+use reth_trie_sparse::errors::SparseStateTrieResult;
 use reth_trie_sparse::{
-    errors::{
-        SparseStateTrieErrorKind, SparseStateTrieResult, SparseTrieErrorKind, SparseTrieResult,
-    },
+    errors::{SparseStateTrieErrorKind, SparseTrieErrorKind, SparseTrieResult},
     ArenaParallelSparseTrie, DeferredDrops, LeafUpdate, RevealableSparseTrie, SparseStateTrie,
     SparseTrie, TrieNodeEpoch,
 };
-use tracing::{debug, debug_span, error, instrument, trace_span};
+use tracing::{debug, error, instrument, trace_span};
 
 /// Computes a block's state root by applying streamed updates to an in-memory [`SparseStateTrie`].
 /// Updates that reach a blinded node stay pending while the task fetches the missing proof. The
 /// account trie stays on this task's thread; storage tries can be moved into independent rayon
 /// jobs.
-///
-/// # Message flow
-///
-/// The task coordinates three incoming streams:
-///
-/// 1. **Execution and prewarming:** [`Self::run_hashing_task`] receives [`StateRootMessage`]s,
-///    hashes raw state updates, and forwards [`SparseTrieTaskMessage`]s to [`Self::updates`] in
-///    receive order. `HashedState` supplies changed values; `PrefetchProofs` supplies
-///    [`LeafUpdate::Touched`] hints that must not overwrite changed values. The task buffers these
-///    leaf updates before applying them in batches.
-/// 2. **Proof workers:** blinded paths become [`MultiProofTargetsV2`] chunks, which
-///    [`ProofWorkerHandle::dispatch`] splits into independent account and per-address storage jobs.
-///    The task coalesces the [`ProofWorkerResult`]s returned through
-///    [`ProofWorkerHandle::results`], reveals account proofs locally, and queues storage proofs on
-///    the corresponding address' [`StorageTrieState`].
-/// 3. **Storage jobs:** [`Self::spawn_storage_jobs`] moves each [`StorageTrieWork`] into a rayon
-///    closure. A pass reveals queued proofs, applies unblocked leaves, and hashes the storage trie
-///    once its pending leaves are drained. It sends [`StorageJobMessage::Done`] via
-///    [`Self::storage_done_tx`] to [`Self::storage_done_rx`], returning ownership of the payload
-///    along with newly discovered proof targets, cache counters, and any error. Small or
-///    target-only passes run inline and apply the same output directly.
-///
-/// [`Self::run`] selects between these streams and cancellation. After handling a message,
-/// [`Self::make_progress`] collects queued job returns, applies buffered updates, dispatches proof
-/// requests and storage jobs, and promotes account updates whose storage roots are available.
-/// Proof workers fetch nodes; storage jobs reveal and modify the owned storage trie. Neither
-/// mutates the account trie.
-///
-/// # Storage ownership
-///
-/// On first use, an address' storage trie moves out of [`SparseStateTrie`] into an idle entry.
-/// There is at most one job per address, and no shared mutable access to its trie:
-///
-/// ```text
-///                    dispatch: move StorageTrieWork to rayon
-///   Idle --------------------------------------------------------> InFlight
-///   (task owns trie)                                               (job owns trie)
-///        ^                                                              |
-///        +--------------------------------------------------------------+
-///                    Done: restore payload and merge buffered arrivals
-/// ```
-///
-/// In `Idle`, new proofs and leaf updates make the payload ready for another pass. An inline pass
-/// keeps it in `Idle`. In `InFlight`, the task holds only [`InFlightStorage`] buffers for new
-/// arrivals; the job owns the trie, earlier pending leaves, proofs, and fetched-target cache.
-/// When `Done` arrives, newer changed values and deletions override older pending values, while
-/// touch hints preserve them. Buffered work can then trigger another pass.
-///
-/// `Idle` describes ownership, not completion: a payload can still have leaves blocked on a proof.
-/// Blocked leaves alone do not trigger another pass; new updates or that address' own proof nodes
-/// make it ready again. Account updates wait while their storage trie is in flight or still has
-/// pending leaves, so they cannot use an incomplete storage root.
-///
-/// # Task lifecycle
-///
-/// ```text
-///   Streaming -- FinishedStateUpdates --> Draining -- no pending trie work --> Finalize
-///       |                                    |
-///       +------------- cancellation ---------+--> Canceled
-/// ```
-///
-/// The finish marker publishes the accumulated [`HashedPostState`] through
-/// [`Self::final_hashed_state_tx`] and ends consumption of the update stream. Draining continues
-/// to receive proof results and storage-job returns; late prefetch hints are ignored. Closing
-/// the update channel before the marker is an error, while closing it afterward is harmless.
-///
-/// Finalization waits for all leaf updates, account promotions, and checked-out storage tries.
-/// It restores the storage tries to [`SparseStateTrie`], computes the final root and trie updates,
-/// and returns [`StateRootComputeOutcome`]. The caller publishes that result before consuming
-/// the task with [`Self::into_trie_for_reuse`], which also releases the retained job buffers.
-///
-/// Dropping the consumer's cancel guard makes [`Self::run`] return
-/// [`StateRootTaskError::Canceled`]. Teardown through [`Self::into_cleared_trie`] disconnects the
-/// storage return channel, so late jobs drop their payloads when sending fails. Proof and trie
-/// errors fail the calculation; [`StorageJobMessage::Panicked`] resumes the worker's panic on
-/// this task's thread. During draining, pending updates with no remaining source of progress
-/// produce [`StateRootTaskError::Stalled`].
 pub(super) struct SparseTrieCacheTask<A = ArenaParallelSparseTrie, S = ArenaParallelSparseTrie> {
-    /// Receives updates from execution and prewarming.
-    updates: Receiver<SparseTrieTaskMessage>,
+    /// Receives updates from execution and prewarming directly without a hashing-thread hop.
+    updates: Receiver<StateRootMessage>,
     /// Fires (by disconnecting) when the consumer drops its cancel guard, meaning nobody is
-    /// waiting for the result anymore. This is the teardown path for a task whose pending
-    /// work never drains, since the updates channel closing is a normal end of stream.
+    /// waiting for the result anymore.
     cancel_rx: Receiver<()>,
     /// Sender half for the channel to send final hashed state to.
     final_hashed_state_tx: Option<mpsc::Sender<Arc<HashedPostState>>>,
@@ -139,42 +63,39 @@ pub(super) struct SparseTrieCacheTask<A = ArenaParallelSparseTrie, S = ArenaPara
     proof_worker_handle: ProofWorkerHandle,
 
     /// The size of proof targets chunk to spawn in one calculation.
-    /// If None, chunking is disabled and all targets are processed in a single proof.
     chunk_size: usize,
-    /// If this number is exceeded and chunking is enabled, then this will override whether or not
-    /// there are any active workers and force chunking across workers. This is to prevent tasks
-    /// which are very long from hitting a single worker.
-    max_targets_for_chunking: usize,
 
-    /// Account trie updates.
-    account_updates: B256Map<LeafUpdate>,
+    /// Account trie updates, partitioned by first nibble of hashed address.
+    account_updates: [B256Map<LeafUpdate>; 16],
+    /// Total entries across `account_updates`.
+    account_updates_len: usize,
+    /// Reusable buffer for newly promoted account updates, applied without re-scanning blocked
+    /// entries in `account_updates`.
+    promoted_account_updates: B256Map<LeafUpdate>,
 
     /// Account updates that are buffered but were not yet applied to the trie.
     new_account_updates: B256Map<LeafUpdate>,
     /// Storage updates that are buffered but were not yet applied to the trie.
     new_storage_updates: B256Map<B256Map<LeafUpdate>>,
-    /// Account updates that are blocked by storage root calculation or account reveal.
-    ///
-    /// Those are being moved into `account_updates` once storage roots
-    /// are revealed and/or calculated.
-    ///
-    /// Invariant: for each entry in `pending_account_updates` account must either be already
-    /// revealed in the trie or have an entry in `account_updates`.
-    ///
-    /// Values can be either of:
-    ///   - None: account had a storage update and is awaiting storage root calculation and/or
-    ///     account node reveal to complete.
-    ///   - Some(_): account was changed/destroyed and is awaiting storage root calculation/reveal
-    ///     to complete.
-    pending_account_updates: B256Map<Option<Option<Account>>>,
+    /// Account updates blocked by storage root calculation or account reveal, partitioned by
+    /// first nibble of hashed address.
+    pending_account_updates: [B256Map<Option<Option<Account>>>; 16],
+    /// Total entries across `pending_account_updates`.
+    pending_account_updates_len: usize,
     /// Cache of account proof targets that were already fetched/requested from the proof workers.
-    /// Account to the broadest requested parent context (an unknown parent sorts before every
-    /// known parent).
     fetched_account_targets: B256Map<ProofV2TargetParent>,
     /// Reusable buffer for RLP encoding of accounts.
     account_rlp_buf: Vec<u8>,
     /// Whether the last state update has been received.
     finished_state_updates: bool,
+    /// Bitmask of first-nibble buckets where account proof nodes were revealed since those buckets
+    /// were last retried against the trie.
+    revealed_account_nibbles: u16,
+    /// Bitmask of first-nibble buckets where new state, revealed accounts, or finished storage
+    /// roots may allow pending account updates to be promoted.
+    promotion_nibbles: u16,
+    /// Approximate number of account leaf changes promoted since `calculate_subtries` last ran.
+    dirty_account_leaves: usize,
     /// Accumulated account leaf update cache hits.
     account_cache_hits: u64,
     /// Accumulated account leaf update cache misses.
@@ -187,16 +108,14 @@ pub(super) struct SparseTrieCacheTask<A = ArenaParallelSparseTrie, S = ArenaPara
     pending_targets: PendingTargets,
     /// Proof jobs queued on the workers whose results have not been received yet.
     in_flight_proof_jobs: usize,
-    /// Everything the task knows about a storage trie touched by this block: the trie itself, its
-    /// queued leaf updates, the proof nodes waiting to be revealed into it and its proof target
-    /// cache. See [`StorageTrieState`].
-    ///
-    /// Invariant: an address is either listed here or has its trie in the state trie's storage
-    /// trie map, never both. Everything that reads a storage trie goes through this map until
-    /// [`Self::return_storage_tries`] hands them all back.
+    /// Checked-out storage trie state per touched contract address.
     storage: B256Map<StorageTrieState<S>>,
     /// Storage job buffers kept alive after returning their tries, until the result is sent.
     storage_to_drop: B256Map<StorageTrieState<S>>,
+    /// Addresses whose idle storage tries are marked dirty and ready to run.
+    ready_storage: Vec<B256>,
+    /// Reusable scratch buffer drained by `run_ready_storage_work`.
+    ready_storage_scratch: Vec<B256>,
     /// Number of storage tries currently owned by a job running off this thread.
     storage_in_flight: usize,
     /// Sender handed to storage jobs. Kept alive by the task so the receiver never disconnects.
@@ -209,14 +128,45 @@ pub(super) struct SparseTrieCacheTask<A = ArenaParallelSparseTrie, S = ArenaPara
     /// Whether the first buffered leaf batch has been applied.
     initial_updates_applied: bool,
     /// Combined final hashed state.
-    ///
-    /// Sparse trie task observes and hashes all state updates, allowing it to cheaply construct a
-    /// final [`HashedPostState`] and share it with main engine thread without requiring any extra
-    /// hashing work.
     final_hashed_state: HashedPostState,
 
     /// Metrics for the sparse trie.
     metrics: SparseTrieTaskMetrics,
+}
+
+#[inline]
+const fn nibble_bucket(key: &B256) -> usize {
+    (key.0[0] >> 4) as usize
+}
+
+/// Flat hashed delta produced by parallel rayon hashing of a burst of `StateUpdate`s.
+struct HashedUpdateDelta {
+    accounts: Vec<(B256, Option<Account>)>,
+    storages: Vec<(B256, Vec<(B256, U256)>)>,
+}
+
+fn hash_state_update_to_delta(update: &StateUpdate) -> HashedUpdateDelta {
+    let mut accounts = Vec::with_capacity(update.accounts.len());
+    let mut storages = Vec::new();
+    for account in &update.accounts {
+        let hashed_address = keccak256(account.address);
+        let destroyed = account.current.is_none();
+        let info = account.current.clone().unwrap_or_default();
+        let unchanged = account.original.as_ref() == Some(&info);
+        if destroyed {
+            accounts.push((hashed_address, None));
+        } else if !unchanged {
+            accounts.push((hashed_address, Some(Account::from(&info))));
+        }
+        if !destroyed && !account.storage.is_empty() {
+            let mut slots = Vec::with_capacity(account.storage.len());
+            for (key, slot) in &account.storage {
+                slots.push((keccak256(B256::from(*key)), slot.present_value));
+            }
+            storages.push((hashed_address, slots));
+        }
+    }
+    HashedUpdateDelta { accounts, storages }
 }
 
 impl<A, S> SparseTrieCacheTask<A, S>
@@ -227,7 +177,7 @@ where
     /// Creates a new sparse trie, pre-populating with an existing [`SparseStateTrie`].
     #[expect(clippy::too_many_arguments)]
     pub(super) fn new_with_trie(
-        executor: &Runtime,
+        _executor: &Runtime,
         updates: Receiver<StateRootMessage>,
         cancel_rx: Receiver<()>,
         final_hashed_state_tx: mpsc::Sender<Arc<HashedPostState>>,
@@ -238,18 +188,10 @@ where
         new_epoch: TrieNodeEpoch,
         chunk_size: usize,
     ) -> Self {
-        let (hashed_state_tx, hashed_state_rx) = channel::unbounded();
         let (storage_done_tx, storage_done_rx) = channel::unbounded();
 
-        let parent_span = tracing::Span::current();
-        let hashing_metrics = metrics.clone();
-        executor.spawn_blocking_named("trie-hashing", move || {
-            let _span = trace_span!(parent: &parent_span, "run_hashing_task").entered();
-            Self::run_hashing_task(updates, hashed_state_tx, hashing_metrics)
-        });
-
         Self {
-            updates: hashed_state_rx,
+            updates,
             cancel_rx,
             proof_worker_handle,
             final_hashed_state_tx: Some(final_hashed_state_tx),
@@ -257,14 +199,19 @@ where
             parent_state_root,
             new_epoch,
             chunk_size,
-            max_targets_for_chunking: DEFAULT_MAX_TARGETS_FOR_CHUNKING,
             account_updates: Default::default(),
+            account_updates_len: 0,
+            promoted_account_updates: Default::default(),
             new_account_updates: Default::default(),
             new_storage_updates: Default::default(),
             pending_account_updates: Default::default(),
+            pending_account_updates_len: 0,
             fetched_account_targets: Default::default(),
             account_rlp_buf: Vec::with_capacity(TRIE_ACCOUNT_RLP_MAX_SIZE),
-            finished_state_updates: Default::default(),
+            finished_state_updates: false,
+            revealed_account_nibbles: 0,
+            promotion_nibbles: 0,
+            dirty_account_leaves: 0,
             account_cache_hits: 0,
             account_cache_misses: 0,
             storage_cache_hits: 0,
@@ -273,62 +220,19 @@ where
             in_flight_proof_jobs: 0,
             storage: Default::default(),
             storage_to_drop: Default::default(),
+            ready_storage: Vec::new(),
+            ready_storage_scratch: Vec::new(),
             storage_in_flight: 0,
             storage_done_tx,
             storage_done_rx,
-            pending_updates: Default::default(),
+            pending_updates: 0,
             initial_updates_applied: false,
             final_hashed_state: Default::default(),
             metrics,
         }
     }
 
-    /// Runs the hashing task that drains updates from the channel and converts them to
-    /// `HashedPostState` in parallel, until it forwards the finish marker or the channel closes.
-    fn run_hashing_task(
-        updates: Receiver<StateRootMessage>,
-        hashed_state_tx: Sender<SparseTrieTaskMessage>,
-        metrics: SparseTrieTaskMetrics,
-    ) {
-        let mut total_idle_time = std::time::Duration::ZERO;
-        let mut idle_start = Instant::now();
-
-        while let Ok(message) = updates.recv() {
-            total_idle_time += idle_start.elapsed();
-
-            let finished = matches!(message, StateRootMessage::FinishedStateUpdates);
-            let msg = match message {
-                StateRootMessage::PrefetchProofs(targets) => {
-                    SparseTrieTaskMessage::PrefetchProofs(targets)
-                }
-                StateRootMessage::StateUpdate(state) => {
-                    let _span = trace_span!(target: "engine::tree::payload_processor::sparse_trie", "hashing_state_update").entered();
-                    let hashed = reth_execution_types::state_update_to_hashed_post_state(&state);
-                    SparseTrieTaskMessage::HashedState(hashed)
-                }
-                StateRootMessage::FinishedStateUpdates => {
-                    SparseTrieTaskMessage::FinishedStateUpdates
-                }
-                StateRootMessage::HashedStateUpdate(state) => {
-                    SparseTrieTaskMessage::HashedState(state)
-                }
-            };
-            // Only hints can follow the finish marker, and the task ignores them. Returning here
-            // frees the shared hashing thread for the next block's task while a hint sender, such
-            // as a prewarm task queued behind earlier blocks, is still alive.
-            if hashed_state_tx.send(msg).is_err() || finished {
-                break;
-            }
-
-            idle_start = Instant::now();
-        }
-
-        metrics.hashing_task_idle_time_seconds.record(total_idle_time.as_secs_f64());
-    }
-
     /// Returns the trie for reuse in the next payload built on top of this one.
-    ///
-    /// Should be called after the state root result has been sent.
     pub(super) fn into_trie_for_reuse(self) -> (SparseStateTrie<A, S>, DeferredDrops) {
         debug_assert!(
             self.storage.is_empty(),
@@ -340,12 +244,8 @@ where
     }
 
     /// Clears the trie, discarding all state.
-    ///
-    /// Use this when the payload was invalid or cancelled - we don't want to preserve
-    /// potentially invalid trie state, but we keep the allocations for reuse.
     pub(super) fn into_cleared_trie(self) -> (SparseStateTrie<A, S>, DeferredDrops) {
         let Self { mut trie, storage_done_rx, storage, .. } = self;
-        // Disconnect first so tries still out with a job are dropped by that job instead of here.
         drop(storage_done_rx);
         for (address, state) in storage {
             if let StorageTrieState::Idle(work) = state {
@@ -358,13 +258,6 @@ where
     }
 
     /// Runs the sparse trie task to completion.
-    ///
-    /// This waits for new incoming [`SparseTrieTaskMessage`]s, applies updates
-    /// to the trie and schedules proof fetching when needed.
-    ///
-    /// After the finish marker, drains the remaining proof and storage work until all trie updates
-    /// are applied and all checked-out storage tries have returned. See the [task
-    /// lifecycle](Self#task-lifecycle).
     #[instrument(
         name = "SparseTrieCacheTask::run",
         level = "debug",
@@ -378,10 +271,8 @@ where
         let mut idle_start = Instant::now();
         let mut done = false;
         let mut finalized_hashed_state = None;
+        let mut raw_batch: Vec<StateUpdate> = Vec::new();
 
-        // Streaming phase: updates are still arriving. Ends when the finish marker is
-        // processed. Only producers hold update senders, so the channel closing before the
-        // marker means they died without finishing the stream.
         while !self.finished_state_updates {
             let mut t = Instant::now();
             select_biased! {
@@ -392,13 +283,12 @@ where
                         .sparse_trie_channel_wait_duration_histogram
                         .record(wake.duration_since(t));
 
-                    let update = message.map_err(|_| StateRootTaskError::Other(
+                    let first = message.map_err(|_| StateRootTaskError::Other(
                         "updates channel disconnected before state root calculation".into(),
                     ))?;
-                    if let Some(hashed_state) = self.on_message(update) {
+                    if let Some(hashed_state) = self.drain_update_messages(first, &mut raw_batch) {
                         finalized_hashed_state = Some(hashed_state);
                     }
-                    self.pending_updates += 1;
                 },
                 recv(self.proof_worker_handle.results()) -> message => {
                     let wake = Instant::now();
@@ -432,10 +322,6 @@ where
             idle_start = Instant::now();
         }
 
-        // Draining phase: the marker is the last message read from the updates channel, so
-        // after it only proof results, storage-job returns, and cancellation can occur. The
-        // update channel closing when producers drop their senders is not observed here, and late
-        // hints are ignored: with all updates known, prefetching has nothing left to help.
         while !done {
             let mut t = Instant::now();
             select_biased! {
@@ -489,9 +375,6 @@ where
                     SparseStateTrieErrorKind::Sparse(SparseTrieErrorKind::Blind)
                 ) =>
             {
-                // A still-blind account trie means this block never changed state, so preserve
-                // the cached parent root instead of fetching and revealing
-                // the unchanged root node.
                 (self.parent_state_root, TrieUpdates::default())
             }
             Err(err) => return Err(StateRootTaskError::Other(err.into())),
@@ -518,6 +401,181 @@ where
         })
     }
 
+    /// Drains `first` and any already-queued update messages, hashing bursts of raw
+    /// [`StateUpdate`]s in parallel on rayon while avoiding per-message `select_biased!` hops.
+    fn drain_update_messages(
+        &mut self,
+        first: StateRootMessage,
+        raw_batch: &mut Vec<StateUpdate>,
+    ) -> Option<Arc<HashedPostState>> {
+        raw_batch.clear();
+        let mut drained = 0usize;
+        let initial_cap = if self.initial_updates_applied {
+            usize::MAX
+        } else {
+            INITIAL_UPDATE_BATCH_SIZE.saturating_sub(self.pending_updates)
+        };
+
+        let handle_msg = |this: &mut Self,
+                          msg: StateRootMessage,
+                          raw_batch: &mut Vec<StateUpdate>|
+         -> Option<Arc<HashedPostState>> {
+            match msg {
+                StateRootMessage::StateUpdate(state) => {
+                    raw_batch.push(state);
+                    this.pending_updates += 1;
+                    None
+                }
+                other => {
+                    this.flush_raw_state_updates(raw_batch);
+                    let res = this.on_message(other);
+                    this.pending_updates += 1;
+                    res
+                }
+            }
+        };
+
+        let mut finished = handle_msg(self, first, raw_batch);
+        drained += 1;
+
+        while finished.is_none() && drained < initial_cap {
+            let Ok(next) = self.updates.try_recv() else {
+                break;
+            };
+            finished = handle_msg(self, next, raw_batch);
+            drained += 1;
+        }
+
+        self.flush_raw_state_updates(raw_batch);
+        finished
+    }
+
+    /// Hashes buffered raw [`StateUpdate`]s inline (for small batches) or in parallel on rayon
+    /// (for bursts) and applies them directly to the task maps without intermediate
+    /// `HashedPostState` `HashMaps`.
+    fn flush_raw_state_updates(&mut self, raw_batch: &mut Vec<StateUpdate>) {
+        if raw_batch.is_empty() {
+            return;
+        }
+        if raw_batch.len() >= PARALLEL_HASH_BATCH_THRESHOLD {
+            let deltas: Vec<HashedUpdateDelta> =
+                raw_batch.par_iter().map(hash_state_update_to_delta).collect();
+            raw_batch.clear();
+            for delta in deltas {
+                self.apply_hashed_delta(delta);
+            }
+        } else {
+            for update in raw_batch.drain(..) {
+                self.on_state_update(update);
+            }
+        }
+    }
+
+    #[inline]
+    fn insert_pending_account_update(&mut self, address: B256, account: Option<Option<Account>>) {
+        let bucket = nibble_bucket(&address);
+        if self.pending_account_updates[bucket].insert(address, account).is_none() {
+            self.pending_account_updates_len += 1;
+        }
+        self.promotion_nibbles |= 1u16 << bucket;
+    }
+
+    #[inline]
+    fn ensure_pending_account_update(&mut self, address: B256) {
+        let bucket = nibble_bucket(&address);
+        if let Entry::Vacant(entry) = self.pending_account_updates[bucket].entry(address) {
+            entry.insert(None);
+            self.pending_account_updates_len += 1;
+            self.promotion_nibbles |= 1u16 << bucket;
+        }
+    }
+
+    #[inline]
+    fn insert_account_update_bucketed(&mut self, address: B256, update: LeafUpdate) {
+        let bucket = nibble_bucket(&address);
+        match self.account_updates[bucket].entry(address) {
+            Entry::Occupied(mut entry) => {
+                if update.is_changed() {
+                    entry.insert(update);
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(update);
+                self.account_updates_len += 1;
+            }
+        }
+    }
+
+    fn apply_hashed_delta(&mut self, delta: HashedUpdateDelta) {
+        for (address, slots) in delta.storages {
+            if !slots.is_empty() {
+                let hashed_storage = self.final_hashed_state.storages.entry(address).or_default();
+                let new_updates = self.new_storage_updates.entry(address).or_default();
+                for (slot, value) in slots {
+                    hashed_storage.storage.insert(slot, value);
+                    let encoded = if value.is_zero() {
+                        Vec::new()
+                    } else {
+                        alloy_rlp::encode_fixed_size(&value).to_vec()
+                    };
+                    new_updates.insert(slot, LeafUpdate::Changed(encoded));
+                }
+            }
+            self.new_account_updates.entry(address).or_insert(LeafUpdate::Touched);
+            self.ensure_pending_account_update(address);
+        }
+
+        for (address, account) in delta.accounts {
+            self.final_hashed_state.accounts.insert(address, account);
+            self.new_account_updates.insert(address, LeafUpdate::Touched);
+            self.insert_pending_account_update(address, Some(account));
+        }
+    }
+
+    fn on_state_update(&mut self, update: StateUpdate) {
+        let _span = trace_span!(
+            target: "engine::tree::payload_processor::sparse_trie",
+            "hashing_state_update"
+        )
+        .entered();
+        for account in &update.accounts {
+            let hashed_address = keccak256(account.address);
+            let destroyed = account.current.is_none();
+            let info = account.current.clone().unwrap_or_default();
+            let unchanged = account.original.as_ref() == Some(&info);
+
+            if !destroyed && !account.storage.is_empty() {
+                let hashed_storage =
+                    self.final_hashed_state.storages.entry(hashed_address).or_default();
+                let new_updates = self.new_storage_updates.entry(hashed_address).or_default();
+                for (key, slot) in &account.storage {
+                    let hashed_slot = keccak256(B256::from(*key));
+                    let value = slot.present_value;
+                    hashed_storage.storage.insert(hashed_slot, value);
+                    let encoded = if value.is_zero() {
+                        Vec::new()
+                    } else {
+                        alloy_rlp::encode_fixed_size(&value).to_vec()
+                    };
+                    new_updates.insert(hashed_slot, LeafUpdate::Changed(encoded));
+                }
+                self.new_account_updates.entry(hashed_address).or_insert(LeafUpdate::Touched);
+                self.ensure_pending_account_update(hashed_address);
+            }
+
+            if destroyed {
+                self.final_hashed_state.accounts.insert(hashed_address, None);
+                self.new_account_updates.insert(hashed_address, LeafUpdate::Touched);
+                self.insert_pending_account_update(hashed_address, Some(None));
+            } else if !unchanged {
+                let acc = Account::from(&info);
+                self.final_hashed_state.accounts.insert(hashed_address, Some(acc));
+                self.new_account_updates.insert(hashed_address, LeafUpdate::Touched);
+                self.insert_pending_account_update(hashed_address, Some(Some(acc)));
+            }
+        }
+    }
+
     /// Handles a received proof worker result: coalesces everything already queued, reveals the
     /// proof in the trie, and records timing metrics.
     fn on_proof_worker_result(
@@ -525,9 +583,27 @@ where
         result: ProofWorkerResult,
         t: &mut Instant,
     ) -> Result<(), StateRootTaskError> {
-        let mut proofs = self.complete_proof_job(result)?;
+        let mut account_batches: Vec<Vec<ProofTrieNode>> = Vec::new();
+        let mut total_account_nodes = 0usize;
+
+        let first = self.complete_proof_job(result)?;
+        if !first.storage_proofs.is_empty() {
+            self.queue_storage_proofs(first.storage_proofs);
+        }
+        if !first.account_proofs.is_empty() {
+            total_account_nodes += first.account_proofs.len();
+            account_batches.push(first.account_proofs);
+        }
+
         while let Ok(next) = self.proof_worker_handle.results().try_recv() {
-            proofs.extend(self.complete_proof_job(next)?);
+            let next = self.complete_proof_job(next)?;
+            if !next.storage_proofs.is_empty() {
+                self.queue_storage_proofs(next.storage_proofs);
+            }
+            if !next.account_proofs.is_empty() {
+                total_account_nodes += next.account_proofs.len();
+                account_batches.push(next.account_proofs);
+            }
         }
 
         let phase_end = Instant::now();
@@ -536,25 +612,33 @@ where
             .record(phase_end.duration_since(*t));
         *t = phase_end;
 
-        self.on_proofs(proofs)?;
+        // Get storage workers going before spending this thread on the account trie.
+        self.run_ready_storage_work().map_err(|e| StateRootTaskError::Other(e.into()))?;
+
+        if !account_batches.is_empty() {
+            let account_proofs = if account_batches.len() == 1 {
+                account_batches.pop().expect("non-empty")
+            } else {
+                merge_sorted_proof_batches(account_batches, total_account_nodes)
+            };
+            let revealed_mask = proof_nodes_nibble_mask(&account_proofs);
+            self.trie
+                .reveal_account_proof_nodes(account_proofs)
+                .map_err(|e| StateRootTaskError::Other(e.into()))?;
+            self.revealed_account_nibbles |= revealed_mask;
+            self.promotion_nibbles |= revealed_mask;
+        }
         self.metrics.sparse_trie_reveal_multiproof_duration_histogram.record(t.elapsed());
         Ok(())
     }
 
     /// Applies buffered updates to the trie and dispatches proof targets.
-    ///
-    /// Messages queued after the finish marker are best-effort hints and are not actionable.
-    /// Returns `true` once the finish marker was received and all pending trie work is done.
     fn make_progress(&mut self) -> Result<bool, StateRootTaskError> {
-        // Absorb a whole burst of returns before the scans below, so one batch of storage jobs
-        // costs one promotion pass rather than one per trie.
         self.drain_returned_storage_tries()?;
 
         let updates_queued = !self.finished_state_updates && !self.updates.is_empty();
 
         if !updates_queued && self.proof_worker_handle.results().is_empty() {
-            // If we don't have any pending messages, we can spend some time on computing
-            // storage roots and promoting account updates.
             self.dispatch_pending_targets()?;
             let t = Instant::now();
             self.process_new_updates()?;
@@ -568,44 +652,45 @@ where
             self.dispatch_pending_targets()?;
             self.ensure_not_stalled(updates_queued)?;
 
-            // If there's still no pending updates spend some time pre-computing the account
-            // trie upper hashes
-            if self.proof_worker_handle.results().is_empty() {
+            // Spend idle time pre-computing account trie upper hashes when leaves changed and all
+            // queues are empty, so finalization after FinishedStateUpdates stays minimal.
+            if self.dirty_account_leaves > 0 &&
+                (self.finished_state_updates || self.updates.is_empty()) &&
+                self.proof_worker_handle.results().is_empty() &&
+                self.storage_done_rx.is_empty()
+            {
                 self.trie.calculate_subtries(self.new_epoch);
+                self.dirty_account_leaves = 0;
             }
-        } else if !updates_queued {
-            // If we don't have any pending updates, apply them to the trie,
-            let t = Instant::now();
-            self.process_new_updates()?;
-            self.metrics.sparse_trie_process_updates_duration_histogram.record(t.elapsed());
-            self.dispatch_pending_targets()?;
-        } else if !self.initial_updates_applied && self.pending_updates >= INITIAL_UPDATE_BATCH_SIZE
+        } else if !updates_queued ||
+            (!self.initial_updates_applied && self.pending_updates >= INITIAL_UPDATE_BATCH_SIZE)
         {
-            // Start proof fetching before a continuously arriving state stream drains. Later
-            // batches retain the usual coalescing policy to avoid repeatedly sorting small maps.
             let t = Instant::now();
             self.process_new_updates()?;
             self.metrics.sparse_trie_process_updates_duration_histogram.record(t.elapsed());
             self.dispatch_pending_targets()?;
         } else if self.pending_targets.len() > self.chunk_size {
-            // Make sure to dispatch targets if we've accumulated a lot of them.
             self.dispatch_pending_targets()?;
         }
         Ok(false)
     }
 
-    /// Processes a [`SparseTrieTaskMessage`] from the hashing task.
-    fn on_message(&mut self, message: SparseTrieTaskMessage) -> Option<Arc<HashedPostState>> {
+    /// Processes a [`StateRootMessage`].
+    fn on_message(&mut self, message: StateRootMessage) -> Option<Arc<HashedPostState>> {
         match message {
-            SparseTrieTaskMessage::PrefetchProofs(targets) => {
+            StateRootMessage::PrefetchProofs(targets) => {
                 self.on_prewarm_targets(targets);
                 None
             }
-            SparseTrieTaskMessage::HashedState(hashed_state) => {
+            StateRootMessage::StateUpdate(state) => {
+                self.on_state_update(state);
+                None
+            }
+            StateRootMessage::HashedStateUpdate(hashed_state) => {
                 self.on_hashed_state_update(hashed_state);
                 None
             }
-            SparseTrieTaskMessage::FinishedStateUpdates => {
+            StateRootMessage::FinishedStateUpdates => {
                 let hashed_state = Arc::new(core::mem::take(&mut self.final_hashed_state));
                 let _ = self.final_hashed_state_tx.take().unwrap().send(Arc::clone(&hashed_state));
                 self.finished_state_updates = true;
@@ -621,22 +706,16 @@ where
     )]
     fn on_prewarm_targets(&mut self, targets: MultiProofTargetsV2) {
         for target in targets.account_targets {
-            // Only touch accounts that are not yet present in the updates set.
             self.new_account_updates.entry(target.key()).or_insert(LeafUpdate::Touched);
         }
 
         for (address, slots) in targets.storage_targets {
             if !slots.is_empty() {
-                // Look up outer map once per address instead of once per slot.
                 let new_updates = self.new_storage_updates.entry(address).or_default();
                 for slot in slots {
-                    // Only touch storages that are not yet present in the updates set.
                     new_updates.entry(slot.key()).or_insert(LeafUpdate::Touched);
                 }
             }
-
-            // Touch corresponding account leaf to make sure its revealed in accounts trie for
-            // storage root update.
             self.new_account_updates.entry(address).or_insert(LeafUpdate::Touched);
         }
     }
@@ -651,7 +730,6 @@ where
     fn on_hashed_state_update(&mut self, hashed_state_update: HashedPostState) {
         for (&address, storage) in &hashed_state_update.storages {
             if !storage.storage.is_empty() {
-                // Look up the outer map once per address instead of once per slot.
                 let new_updates = self.new_storage_updates.entry(address).or_default();
 
                 for (&slot, &value) in &storage.storage {
@@ -664,46 +742,39 @@ where
                 }
             }
 
-            // Make sure account is tracked in `account_updates` so that it is revealed in accounts
-            // trie for storage root update.
             self.new_account_updates.entry(address).or_insert(LeafUpdate::Touched);
-
-            // Make sure account is tracked in `pending_account_updates` so that once storage root
-            // is computed, it will be updated in the accounts trie.
-            self.pending_account_updates.entry(address).or_insert(None);
+            self.ensure_pending_account_update(address);
         }
 
         for (&address, account) in &hashed_state_update.accounts {
-            // Track account as touched.
-            //
-            // This might overwrite an existing update, which is fine, because storage root from it
-            // is already tracked in the trie and can be easily fetched again.
             self.new_account_updates.insert(address, LeafUpdate::Touched);
-
-            // Track account in `pending_account_updates` so that once storage root is computed,
-            // it will be updated in the accounts trie.
-            self.pending_account_updates.insert(address, Some(account.clone()));
+            self.insert_pending_account_update(address, Some(account.clone()));
         }
 
-        self.final_hashed_state.extend(hashed_state_update);
+        if self.final_hashed_state.is_empty() {
+            self.final_hashed_state = hashed_state_update;
+        } else {
+            self.final_hashed_state.extend(hashed_state_update);
+        }
     }
 
+    #[cfg(test)]
     fn on_proofs(&mut self, proofs: DecodedMultiProofV2) -> Result<(), StateRootTaskError> {
         self.reveal_proof_result(proofs).map_err(|e| StateRootTaskError::Other(e.into()))
     }
 
-    /// Reveals a proof batch.
-    ///
-    /// The account trie is revealed here because it can never be checked out. Storage proof nodes
-    /// are queued on their address' entry and revealed by the job that runs for it next.
+    #[cfg(test)]
     fn reveal_proof_result(&mut self, proofs: DecodedMultiProofV2) -> SparseStateTrieResult<()> {
         let DecodedMultiProofV2 { account_proofs, storage_proofs } = proofs;
 
         self.queue_storage_proofs(storage_proofs);
-        // Get the workers going before spending this thread on the account trie.
         self.run_ready_storage_work()?;
 
-        self.trie.reveal_account_proof_nodes(account_proofs)
+        let revealed_mask = proof_nodes_nibble_mask(&account_proofs);
+        self.trie.reveal_account_proof_nodes(account_proofs)?;
+        self.revealed_account_nibbles |= revealed_mask;
+        self.promotion_nibbles |= revealed_mask;
+        Ok(())
     }
 
     /// Queues storage proof nodes on the entry for the address they belong to.
@@ -715,16 +786,24 @@ where
             }
             revealed_nodes += nodes.len();
 
-            match self.storage_trie_state_mut(address) {
+            let became_ready = match self.storage_trie_state_mut(address) {
                 StorageTrieState::Idle(work) => work.queue_proofs(&mut nodes),
-                StorageTrieState::InFlight(in_flight) => in_flight.proofs.append(&mut nodes),
+                StorageTrieState::InFlight(in_flight) => {
+                    if in_flight.proofs.is_empty() {
+                        core::mem::swap(&mut in_flight.proofs, &mut nodes);
+                    } else {
+                        in_flight.proofs.append(&mut nodes);
+                    }
+                    false
+                }
+            };
+            if became_ready {
+                self.ready_storage.push(address);
             }
         }
         self.trie.record_revealed_storage_nodes(revealed_nodes);
     }
 
-    /// Returns the storage trie state for `address`, checking its storage trie out of the state
-    /// trie the first time the address is touched by this block.
     fn storage_trie_state_mut(&mut self, address: B256) -> &mut StorageTrieState<S> {
         let Self { storage, trie, .. } = self;
         storage.entry(address).or_insert_with(|| {
@@ -734,7 +813,6 @@ where
         })
     }
 
-    /// Accounts for a received proof job result and returns its proofs.
     fn complete_proof_job(
         &mut self,
         result: ProofWorkerResult,
@@ -744,30 +822,25 @@ where
             self.in_flight_proof_jobs > 0,
             "received proof result without an in-flight proof job"
         );
-        // Saturates so that a broken invariant in release builds still lets the stall check fire.
         self.in_flight_proof_jobs = self.in_flight_proof_jobs.saturating_sub(1);
         Ok(proofs)
     }
 
-    /// Applies buffered input and runs ready storage work, including work buffered while a job
-    /// was in flight even if no new input messages were received.
     fn process_new_updates(&mut self) -> SparseTrieResult<()> {
         self.apply_new_updates()?;
         self.run_ready_storage_work()
     }
 
-    /// Applies new account updates and queues new storage updates on their address' entry.
     fn apply_new_updates(&mut self) -> SparseTrieResult<()> {
         if self.pending_updates == 0 {
             return Ok(());
         }
 
-        let _span = debug_span!("process_new_updates").entered();
+        let _span = trace_span!("process_new_updates").entered();
         self.pending_updates = 0;
         self.initial_updates_applied = true;
 
-        // Queue the new storage updates on their entries; the jobs apply them to the tries.
-        let Self { storage, trie, new_storage_updates, .. } = self;
+        let Self { storage, trie, new_storage_updates, ready_storage, .. } = self;
         for (address, new) in new_storage_updates.drain() {
             if new.is_empty() {
                 continue;
@@ -779,7 +852,11 @@ where
                 )))
             });
             match state {
-                StorageTrieState::Idle(work) => work.queue_updates(new),
+                StorageTrieState::Idle(work) => {
+                    if work.queue_updates(new) {
+                        ready_storage.push(address);
+                    }
+                }
                 StorageTrieState::InFlight(in_flight) => {
                     merge_leaf_updates(&mut in_flight.updates, new)
                 }
@@ -787,50 +864,53 @@ where
         }
 
         // Apply the new account updates to the accounts trie, which is never checked out.
-        self.process_account_leaf_updates(true)?;
-
-        for (address, new) in self.new_account_updates.drain() {
-            match self.account_updates.entry(address) {
-                Entry::Occupied(mut entry) => {
-                    if new.is_changed() {
-                        entry.insert(new);
-                    }
+        if !self.new_account_updates.is_empty() {
+            let drained = self.process_new_account_leaf_updates()?;
+            if drained {
+                // Any newly applied account leaves may unblock pending_account_updates; those
+                // buckets were already marked in promotion_nibbles when inserted, and marking
+                // remaining unblocked entries is safe.
+                for address in self.new_account_updates.keys() {
+                    self.promotion_nibbles |= 1u16 << nibble_bucket(address);
                 }
-                Entry::Vacant(entry) => {
-                    entry.insert(new);
-                }
+            }
+            let remaining = core::mem::take(&mut self.new_account_updates);
+            for (address, new) in remaining {
+                self.insert_account_update_bucketed(address, new);
             }
         }
 
         Ok(())
     }
 
-    /// Runs a pass over every idle storage trie that has something to do: proof nodes to reveal,
-    /// leaf updates that were not tried against the current state of the trie yet.
-    ///
-    /// Each pass owns its address' payload for its whole duration, so the passes are independent
-    /// of each other and of this thread. Most of them are handed to the rayon pool; the ones that
-    /// would cost more in handoff than in work stay here, see [`StorageTrieWork::is_target_only`]
-    /// and [`INLINE_STORAGE_WORK_UNITS`].
     #[instrument(
         level = "trace",
         target = "engine::tree::payload_processor::sparse_trie",
         skip_all
     )]
     fn run_ready_storage_work(&mut self) -> SparseTrieResult<()> {
-        let mut ready = Vec::new();
+        if self.ready_storage.is_empty() {
+            return Ok(())
+        }
+
+        let mut ready = core::mem::take(&mut self.ready_storage_scratch);
+        ready.clear();
         let mut job_units = 0;
-        for (address, state) in &self.storage {
-            let StorageTrieState::Idle(work) = state else { continue };
+        for address in self.ready_storage.drain(..) {
+            let Some(StorageTrieState::Idle(work)) = self.storage.get_mut(&address) else {
+                continue;
+            };
+            work.queued_ready = false;
             if !work.has_work() {
                 continue;
             }
             if !work.is_target_only() {
                 job_units += work.proofs.len() + work.pending.len();
             }
-            ready.push(*address);
+            ready.push(address);
         }
         if ready.is_empty() {
+            self.ready_storage_scratch = ready;
             return Ok(())
         }
 
@@ -839,7 +919,10 @@ where
         let retain_updates = self.trie.retains_updates();
         let started = Instant::now();
         let mut jobs = Vec::new();
-        for address in ready {
+        let mut first_err = None;
+        // `ready` is a reusable scratch buffer restored below, so it must be drained, not consumed.
+        #[allow(clippy::iter_with_drain)]
+        for address in ready.drain(..) {
             let state = self.storage.get_mut(&address).expect("entry was just seen");
             let StorageTrieState::Idle(work) = state else {
                 unreachable!("an idle trie is only checked out from here")
@@ -847,7 +930,14 @@ where
 
             if inline_round || work.is_target_only() {
                 let output = work.run(new_epoch, retain_updates);
-                self.apply_storage_output(address, output)?;
+                let pending_empty = work.pending.is_empty();
+                if pending_empty {
+                    self.promotion_nibbles |= 1u16 << nibble_bucket(&address);
+                }
+                if let Err(err) = self.apply_storage_output(address, output) {
+                    first_err = Some(err);
+                    break;
+                }
                 continue;
             }
 
@@ -860,14 +950,17 @@ where
             self.storage_in_flight += 1;
             jobs.push(StorageTrieJob { address, work });
         }
+        self.ready_storage_scratch = ready;
+        if let Some(err) = first_err {
+            self.spawn_storage_jobs(jobs);
+            return Err(err);
+        }
 
         self.spawn_storage_jobs(jobs);
 
         Ok(())
     }
 
-    /// Records what a storage pass produced: the proof targets it discovered and its cache
-    /// counters. Returns the error the pass stopped at, if any.
     fn apply_storage_output(
         &mut self,
         address: B256,
@@ -884,54 +977,156 @@ where
         result
     }
 
-    /// Invokes `update_leaves` for the accounts trie and collects any new targets.
-    ///
-    /// Returns whether any updates were drained (applied to the trie).
-    #[instrument(
-        level = "trace",
-        target = "engine::tree::payload_processor::sparse_trie",
-        skip_all
-    )]
-    fn process_account_leaf_updates(&mut self, new: bool) -> SparseTrieResult<bool> {
-        let account_updates =
-            if new { &mut self.new_account_updates } else { &mut self.account_updates };
+    fn process_new_account_leaf_updates(&mut self) -> SparseTrieResult<bool> {
+        let updates_len_before = self.new_account_updates.len();
+        let Self {
+            trie,
+            new_account_updates,
+            fetched_account_targets,
+            pending_targets,
+            account_cache_hits,
+            account_cache_misses,
+            ..
+        } = self;
 
-        let updates_len_before = account_updates.len();
-
-        self.trie.trie_mut().update_leaves(account_updates, |target, parent| {
-            match self.fetched_account_targets.entry(target) {
+        trie.trie_mut().update_leaves(new_account_updates, |target, parent| {
+            match fetched_account_targets.entry(target) {
                 Entry::Occupied(mut entry) => {
                     if parent < *entry.get() {
                         entry.insert(parent);
-                        self.pending_targets
+                        pending_targets
                             .push_account_target(ProofV2Target::new(target).with_parent(parent));
                     }
                 }
                 Entry::Vacant(entry) => {
                     entry.insert(parent);
-                    self.pending_targets
+                    pending_targets
                         .push_account_target(ProofV2Target::new(target).with_parent(parent));
                 }
             }
         })?;
 
-        let updates_len_after = account_updates.len();
-        self.account_cache_hits += (updates_len_before - updates_len_after) as u64;
-        self.account_cache_misses += updates_len_after as u64;
+        let updates_len_after = new_account_updates.len();
+        *account_cache_hits += (updates_len_before - updates_len_after) as u64;
+        *account_cache_misses += updates_len_after as u64;
 
         Ok(updates_len_after < updates_len_before)
     }
 
-    /// Hands checked out storage tries to the rayon pool in chunks.
-    ///
-    /// Chunking amortizes the spawn cost over a batch, while each trie is still sent back on its
-    /// own so promotion does not wait for the rest of the chunk.
+    /// Retries blocked `account_updates` only for nibble buckets that received new account proof
+    /// nodes since the last retry.
+    fn process_revealed_account_buckets(&mut self) -> SparseTrieResult<bool> {
+        let mut mask = self.revealed_account_nibbles;
+        if mask == 0 || self.account_updates_len == 0 {
+            self.revealed_account_nibbles = 0;
+            return Ok(false);
+        }
+        self.revealed_account_nibbles = 0;
+
+        let mut any_drained = false;
+        let Self {
+            trie,
+            account_updates,
+            account_updates_len,
+            fetched_account_targets,
+            pending_targets,
+            account_cache_hits,
+            account_cache_misses,
+            promotion_nibbles,
+            ..
+        } = self;
+
+        while mask != 0 {
+            let bucket = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let updates = &mut account_updates[bucket];
+            if updates.is_empty() {
+                continue;
+            }
+            let before = updates.len();
+            trie.trie_mut().update_leaves(
+                updates,
+                |target, parent| match fetched_account_targets.entry(target) {
+                    Entry::Occupied(mut entry) => {
+                        if parent < *entry.get() {
+                            entry.insert(parent);
+                            pending_targets.push_account_target(
+                                ProofV2Target::new(target).with_parent(parent),
+                            );
+                        }
+                    }
+                    Entry::Vacant(entry) => {
+                        entry.insert(parent);
+                        pending_targets
+                            .push_account_target(ProofV2Target::new(target).with_parent(parent));
+                    }
+                },
+            )?;
+            let after = updates.len();
+            let drained = before - after;
+            *account_updates_len -= drained;
+            *account_cache_hits += drained as u64;
+            *account_cache_misses += after as u64;
+            if drained > 0 {
+                any_drained = true;
+                *promotion_nibbles |= 1u16 << bucket;
+            }
+        }
+
+        Ok(any_drained)
+    }
+
+    /// Applies newly promoted `LeafUpdate::Changed` entries directly to the account trie without
+    /// re-scanning blocked entries in `account_updates`. Any entry that still hits a blinded node
+    /// is moved into its `account_updates` nibble bucket.
+    fn process_promoted_account_updates(&mut self) -> SparseTrieResult<bool> {
+        if self.promoted_account_updates.is_empty() {
+            return Ok(false);
+        }
+        let before = self.promoted_account_updates.len();
+        let Self {
+            trie, promoted_account_updates, fetched_account_targets, pending_targets, ..
+        } = self;
+
+        trie.trie_mut().update_leaves(promoted_account_updates, |target, parent| {
+            match fetched_account_targets.entry(target) {
+                Entry::Occupied(mut entry) => {
+                    if parent < *entry.get() {
+                        entry.insert(parent);
+                        pending_targets
+                            .push_account_target(ProofV2Target::new(target).with_parent(parent));
+                    }
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(parent);
+                    pending_targets
+                        .push_account_target(ProofV2Target::new(target).with_parent(parent));
+                }
+            }
+        })?;
+
+        let after = self.promoted_account_updates.len();
+        let drained = before - after;
+        self.account_cache_hits += drained as u64;
+        self.account_cache_misses += after as u64;
+        self.dirty_account_leaves += drained;
+
+        if after > 0 {
+            let leftover = core::mem::take(&mut self.promoted_account_updates);
+            for (addr, upd) in leftover {
+                self.insert_account_update_bucketed(addr, upd);
+            }
+        }
+
+        Ok(drained > 0)
+    }
+
     fn spawn_storage_jobs(&self, mut jobs: Vec<StorageTrieJob<S>>) {
         if jobs.is_empty() {
             return;
         }
 
-        let parent_span = debug_span!("spawn_storage_jobs", n = jobs.len());
+        let parent_span = trace_span!("spawn_storage_jobs", n = jobs.len());
         let chunk_len = storage_job_chunk_len(jobs.len());
         let new_epoch = self.new_epoch;
         let retain_updates = self.trie.retains_updates();
@@ -940,7 +1135,7 @@ where
             let storage_done_tx = self.storage_done_tx.clone();
             let parent_span = parent_span.clone();
             rayon::spawn(move || {
-                let _enter = debug_span!(
+                let _enter = trace_span!(
                     target: "engine::tree::payload_processor::sparse_trie",
                     parent: &parent_span,
                     "storage_jobs",
@@ -956,7 +1151,6 @@ where
                         Err(payload) => StorageJobMessage::Panicked { address, payload },
                     };
                     if storage_done_tx.send(message).is_err() {
-                        // Nobody is waiting for the result anymore, drop the rest here.
                         return;
                     }
                 }
@@ -964,8 +1158,6 @@ where
         }
     }
 
-    /// Handles a message from a storage job: takes a finished payload back, or resumes a panic
-    /// that happened on the job thread here, where it fails this task like an inline panic would.
     fn on_storage_job_message(&mut self, message: StorageJobMessage<S>) -> SparseTrieResult<()> {
         match message {
             StorageJobMessage::Done(done) => self.on_storage_trie_returned(done),
@@ -978,8 +1170,6 @@ where
         }
     }
 
-    /// Puts a payload back into its entry once its job finished, folding in everything that
-    /// arrived for the address while it was gone.
     fn on_storage_trie_returned(&mut self, done: StorageTrieJobDone<S>) -> SparseTrieResult<()> {
         let StorageTrieJobDone { address, work, output } = done;
 
@@ -992,14 +1182,19 @@ where
         };
         let started = in_flight.started;
         let StorageTrieState::Idle(work) = entry.into_mut() else { unreachable!("just inserted") };
-        work.take_buffered(*in_flight);
+        work.queued_ready = false;
+        if work.take_buffered(*in_flight) {
+            self.ready_storage.push(address);
+        }
+        if work.pending.is_empty() {
+            self.promotion_nibbles |= 1u16 << nibble_bucket(&address);
+        }
         self.storage_in_flight -= 1;
         self.metrics.sparse_trie_storage_job_duration_histogram.record(started.elapsed());
 
         self.apply_storage_output(address, output)
     }
 
-    /// Takes back every payload whose job has already finished, without blocking.
     fn drain_returned_storage_tries(&mut self) -> SparseTrieResult<()> {
         while let Ok(message) = self.storage_done_rx.try_recv() {
             self.on_storage_job_message(message)?;
@@ -1008,10 +1203,6 @@ where
         Ok(())
     }
 
-    /// Puts every storage trie back into the sparse state trie.
-    ///
-    /// The final root and everything after it - trie updates, preservation, pruning - reads the
-    /// storage tries through [`SparseStateTrie`], so no trie may remain in the task's storage map.
     fn return_storage_tries(&mut self) {
         let mut storage = core::mem::take(&mut self.storage);
         for (address, state) in &mut storage {
@@ -1020,100 +1211,132 @@ where
             };
             self.trie.insert_storage_trie(*address, core::mem::take(&mut work.trie));
         }
-        // Keep the maps and proof buffers until the result has been published.
         self.storage_to_drop = storage;
     }
 
-    /// Promotes the pending account updates whose storage root is already available into proper
-    /// leaf updates for the accounts trie.
-    ///
-    /// Accounts whose trie is still checked out stay pending and are promoted by a later call,
-    /// once the payload has come back.
+    /// Promotes pending account updates whose storage root and account leaf are available,
+    /// scanning only nibble buckets that had relevant reveals or storage completions.
     #[instrument(
         level = "trace",
         target = "engine::tree::payload_processor::sparse_trie",
         skip_all
     )]
     fn promote_pending_account_updates(&mut self) -> SparseTrieResult<()> {
-        self.process_account_leaf_updates(false)?;
+        self.process_revealed_account_buckets()?;
 
-        if self.pending_account_updates.is_empty() {
+        if self.pending_account_updates_len == 0 || self.promotion_nibbles == 0 {
+            self.promotion_nibbles = 0;
             return Ok(());
         }
 
         let new_epoch = self.new_epoch;
         loop {
-            let span = trace_span!("promote_updates", promoted = tracing::field::Empty).entered();
-            // Now handle pending account updates that can be upgraded to a proper update.
-            let account_rlp_buf = &mut self.account_rlp_buf;
-            let mut num_promoted = 0;
-            self.pending_account_updates.retain(|addr, account| {
-                let updated_storage = match self.storage.get_mut(addr) {
-                    // The payload is out with a job, so the root is not readable yet.
-                    Some(StorageTrieState::InFlight(_)) => return true,
-                    Some(StorageTrieState::Idle(work)) if work.updated => Some(work),
-                    _ => None,
-                };
+            let mut mask = self.promotion_nibbles;
+            if mask == 0 || self.pending_account_updates_len == 0 {
+                self.promotion_nibbles = 0;
+                break;
+            }
+            self.promotion_nibbles = 0;
 
-                if let Some(work) = updated_storage {
-                    if !work.pending.is_empty() {
-                        // If account has pending storage updates, it is still pending.
-                        return true;
-                    } else if let Some(account) = account.take() {
-                        let storage_root = work.trie.root(new_epoch).expect("updates are drained, storage trie should be revealed by now");
-                        let encoded = encode_account_leaf_value(account, storage_root, account_rlp_buf);
-                        self.account_updates.insert(*addr, LeafUpdate::Changed(encoded));
-                        num_promoted += 1;
-                        return false;
-                    }
+            let span = trace_span!("promote_updates", promoted = tracing::field::Empty).entered();
+            let mut num_promoted = 0usize;
+
+            while mask != 0 {
+                let bucket = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if self.pending_account_updates[bucket].is_empty() {
+                    continue;
                 }
 
-                // Get the current account state either from the trie or from latest account update.
-                let trie_account = match self.account_updates.get(addr) {
-                    Some(LeafUpdate::Changed(encoded)) => {
-                        Some(encoded).filter(|encoded| !encoded.is_empty())
-                    }
-                    // Needs to be revealed first
-                    Some(LeafUpdate::Touched) => return true,
-                    None => self.trie.get_account_value(addr),
-                };
+                let Self {
+                    storage,
+                    trie,
+                    account_updates,
+                    account_updates_len,
+                    promoted_account_updates,
+                    pending_account_updates,
+                    pending_account_updates_len,
+                    account_rlp_buf,
+                    ..
+                } = self;
 
-                let trie_account = trie_account.map(|value| TrieAccount::decode(&mut &value[..]).expect("invalid account RLP"));
+                let bucket_accounts = &mut account_updates[bucket];
+                let bucket_pending = &mut pending_account_updates[bucket];
 
-                let (account, storage_root) = if let Some(account) = account.take() {
-                    // If account is Some(_) here it means it didn't have any storage updates
-                    // and we can fetch the storage root directly from the account trie.
-                    //
-                    // If it did have storage updates, we would've had processed it above when iterating over storage tries.
-                    let storage_root = trie_account.map(|account| account.storage_root).unwrap_or(EMPTY_ROOT_HASH);
-
-                    (account, storage_root)
-                } else {
-                    // An address with no entry was not touched by this block, so its trie, if any,
-                    // is still in the state trie with the root it was preserved with.
-                    let storage_root = match self.storage.get_mut(addr) {
-                        Some(StorageTrieState::Idle(work)) => work.trie.root(new_epoch),
-                        Some(StorageTrieState::InFlight(_)) => unreachable!("returned above"),
-                        None => self.trie.storage_root(addr, new_epoch),
+                bucket_pending.retain(|addr, account| {
+                    let updated_storage = match storage.get_mut(addr) {
+                        Some(StorageTrieState::InFlight(_)) => return true,
+                        Some(StorageTrieState::Idle(work)) if work.updated => Some(work),
+                        _ => None,
                     };
-                    (trie_account.map(Into::into), storage_root.expect("account had storage updates that were applied to its trie, storage root must be revealed by now"))
-                };
 
-                let encoded = encode_account_leaf_value(account, storage_root, account_rlp_buf);
-                self.account_updates.insert(*addr, LeafUpdate::Changed(encoded));
-                num_promoted += 1;
+                    if let Some(work) = updated_storage {
+                        if !work.pending.is_empty() {
+                            return true;
+                        } else if let Some(account) = account.take() {
+                            let storage_root = work.trie.root(new_epoch).expect(
+                                "updates are drained, storage trie should be revealed by now",
+                            );
+                            let encoded =
+                                encode_account_leaf_value(account, storage_root, account_rlp_buf);
+                            if bucket_accounts.remove(addr).is_some() {
+                                *account_updates_len -= 1;
+                            }
+                            promoted_account_updates.insert(*addr, LeafUpdate::Changed(encoded));
+                            *pending_account_updates_len -= 1;
+                            num_promoted += 1;
+                            return false;
+                        }
+                    }
 
-                false
-            });
+                    let trie_account = match bucket_accounts.get(addr) {
+                        Some(LeafUpdate::Changed(encoded)) => {
+                            Some(encoded).filter(|encoded| !encoded.is_empty())
+                        }
+                        Some(LeafUpdate::Touched) => return true,
+                        None => trie.get_account_value(addr),
+                    };
+
+                    let trie_account = trie_account.map(|value| {
+                        TrieAccount::decode(&mut &value[..]).expect("invalid account RLP")
+                    });
+
+                    let (account, storage_root) = if let Some(account) = account.take() {
+                        let storage_root = trie_account
+                            .map(|account| account.storage_root)
+                            .unwrap_or(EMPTY_ROOT_HASH);
+                        (account, storage_root)
+                    } else {
+                        let storage_root = match storage.get_mut(addr) {
+                            Some(StorageTrieState::Idle(work)) => work.trie.root(new_epoch),
+                            Some(StorageTrieState::InFlight(_)) => unreachable!("returned above"),
+                            None => trie.storage_root(addr, new_epoch),
+                        };
+                        (
+                            trie_account.map(Into::into),
+                            storage_root.expect(
+                                "account had storage updates that were applied to its trie, storage root must be revealed by now",
+                            ),
+                        )
+                    };
+
+                    let encoded =
+                        encode_account_leaf_value(account, storage_root, account_rlp_buf);
+                    if bucket_accounts.remove(addr).is_some() {
+                        *account_updates_len -= 1;
+                    }
+                    promoted_account_updates.insert(*addr, LeafUpdate::Changed(encoded));
+                    *pending_account_updates_len -= 1;
+                    num_promoted += 1;
+                    false
+                });
+            }
+
             span.record("promoted", num_promoted);
             drop(span);
 
-            // Only exit when no new updates are processed.
-            //
-            // We need to keep iterating if any updates are being drained because that might
-            // indicate that more pending account updates can be promoted.
-            if num_promoted == 0 || !self.process_account_leaf_updates(false)? {
-                break
+            if num_promoted == 0 || !self.process_promoted_account_updates()? {
+                break;
             }
         }
 
@@ -1126,48 +1349,238 @@ where
         }
 
         let _span = trace_span!("dispatch_pending_targets").entered();
-        let (targets, chunking_length) = self.pending_targets.take();
-        let mut dispatch_error = None;
-        dispatch_with_chunking(
-            targets,
-            chunking_length,
-            self.chunk_size,
-            self.max_targets_for_chunking,
-            self.proof_worker_handle.has_multiple_idle_account_workers(),
-            self.proof_worker_handle.has_multiple_idle_storage_workers(),
-            MultiProofTargetsV2::chunks,
-            |proof_targets| {
-                if dispatch_error.is_some() {
-                    return;
-                }
+        let (MultiProofTargetsV2 { mut account_targets, storage_targets }, _) =
+            self.pending_targets.take();
+        let handle = &self.proof_worker_handle;
+        let max_cpu = rayon::current_num_threads().max(1);
+        let account_us = handle.account_us_per_target();
+        let storage_us = handle.storage_us_per_target();
+        let account_io_bound = account_us >= IO_BOUND_US_PER_TARGET ||
+            (account_us == 0 && storage_us >= IO_BOUND_US_PER_TARGET);
+        let storage_io_bound = storage_us >= IO_BOUND_US_PER_TARGET ||
+            (storage_us == 0 && account_us >= IO_BOUND_US_PER_TARGET);
+        let draining = self.finished_state_updates;
 
-                // A chunk becomes several jobs, and an address whose slots span chunks gets one
-                // storage job per chunk. Every job returns its own result.
-                match self.proof_worker_handle.dispatch(proof_targets) {
-                    Ok(jobs) => self.in_flight_proof_jobs += jobs,
-                    Err(e) => {
-                        error!("failed to dispatch proofs: {e}");
-                        dispatch_error = Some(StateRootTaskError::Other(Box::new(e)));
+        let mut jobs_dispatched = 0usize;
+
+        // Dispatch account targets independently, sorted by key so each worker scans a disjoint
+        // contiguous range of the account trie with minimal duplicate upper-branch nodes and
+        // maximal MDBX B-tree locality.
+        if !account_targets.is_empty() {
+            let n = account_targets.len();
+            if n > 1 {
+                account_targets.sort_unstable_by_key(|target| target.key());
+            }
+
+            let target_jobs = if account_io_bound {
+                // I/O-bound (cold cache): scale across both worker pools (via cross-pool stealing)
+                // with small sorted chunks to saturate disk queue depth and avoid serial seek
+                // chains.
+                let max_parallel =
+                    handle.total_account_workers().saturating_add(handle.total_storage_workers());
+                let available = handle.available_account_workers();
+                if handle.total_account_workers() <= 1 || n <= 1 {
+                    1
+                } else if draining {
+                    n.min(max_parallel)
+                } else if n <= 2 && available >= n {
+                    n
+                } else {
+                    (n / COLD_ACCOUNT_MIN_CHUNK).clamp(1, max_parallel)
+                }
+            } else {
+                // CPU-bound (warm cache): cap parallelism at CPU threads to avoid oversubscription
+                // and amortize upper-branch duplication on bursts, while splitting small/tail
+                // batches.
+                let max_parallel = handle.total_account_workers().min(max_cpu);
+                let available = handle.available_account_workers().min(max_parallel);
+                if max_parallel <= 1 || n <= 1 {
+                    1
+                } else if n >= 64 {
+                    let min_chunk = MIN_BURST_ACCOUNT_TARGETS_PER_JOB.max(self.chunk_size);
+                    (n / min_chunk).clamp(1, max_parallel)
+                } else if draining {
+                    let min_chunk = self.chunk_size.clamp(1, 4);
+                    if n > min_chunk {
+                        n.div_ceil(min_chunk).min(max_parallel)
+                    } else if n >= 2 && available >= 2 {
+                        n.min(available)
+                    } else {
+                        1
+                    }
+                } else {
+                    let min_chunk = self.chunk_size.max(1);
+                    if available >= 2 && n > min_chunk {
+                        n.div_ceil(min_chunk).min(available)
+                    } else if n >= min_chunk.saturating_mul(2) {
+                        (n / min_chunk.saturating_mul(2)).clamp(1, max_parallel)
+                    } else {
+                        1
                     }
                 }
-            },
-        );
+            };
 
-        if let Some(error) = dispatch_error {
-            return Err(error)
+            if target_jobs <= 1 {
+                jobs_dispatched +=
+                    handle.dispatch_account_targets(account_targets).map_err(|e| {
+                        error!("failed to dispatch account proofs: {e}");
+                        StateRootTaskError::Other(Box::new(e))
+                    })?;
+            } else {
+                let chunk_len = n.div_ceil(target_jobs);
+                while account_targets.len() > chunk_len {
+                    let split_at = account_targets.len() - chunk_len;
+                    let chunk = account_targets.split_off(split_at);
+                    jobs_dispatched += handle.dispatch_account_targets(chunk).map_err(|e| {
+                        error!("failed to dispatch account proofs: {e}");
+                        StateRootTaskError::Other(Box::new(e))
+                    })?;
+                }
+                jobs_dispatched +=
+                    handle.dispatch_account_targets(account_targets).map_err(|e| {
+                        error!("failed to dispatch account proofs: {e}");
+                        StateRootTaskError::Other(Box::new(e))
+                    })?;
+            }
         }
 
+        // Dispatch storage targets independently.
+        if !storage_targets.is_empty() {
+            let max_parallel = if storage_io_bound {
+                if handle.total_storage_workers() <= 1 {
+                    1
+                } else {
+                    handle.total_storage_workers().saturating_add(handle.total_account_workers())
+                }
+            } else {
+                handle.total_storage_workers().min(max_cpu)
+            };
+            let total_contracts = storage_targets.len();
+            let split_threshold = if storage_io_bound {
+                if draining {
+                    2
+                } else {
+                    COLD_STORAGE_SPLIT_THRESHOLD
+                }
+            } else if total_contracts < max_parallel / 2 {
+                WARM_STORAGE_SPARE_SPLIT_THRESHOLD.max(self.chunk_size)
+            } else {
+                STORAGE_SPLIT_THRESHOLD.max(self.chunk_size)
+            };
+            let mut small_contracts: Vec<(B256, Vec<ProofV2Target>)> = Vec::new();
+            let mut total_small_slots = 0usize;
+
+            for (address, mut slots) in storage_targets {
+                if slots.len() > 1 {
+                    slots.sort_unstable_by_key(|target| target.key());
+                }
+                let spare_workers =
+                    max_parallel.saturating_sub(total_contracts.saturating_sub(1)).max(1);
+                let max_chunks = if storage_io_bound || slots.len() > split_threshold * 2 {
+                    max_parallel
+                } else {
+                    spare_workers
+                };
+                if slots.len() > split_threshold && max_chunks > 1 {
+                    let target_jobs = (slots.len() / split_threshold).min(max_chunks).max(1);
+                    let chunk_len = slots.len().div_ceil(target_jobs);
+                    while slots.len() > chunk_len {
+                        let split_at = slots.len() - chunk_len;
+                        let chunk = slots.split_off(split_at);
+                        let mut batch = B256Map::with_capacity_and_hasher(1, Default::default());
+                        batch.insert(address, chunk);
+                        jobs_dispatched += handle.dispatch_storage_batch(batch).map_err(|e| {
+                            error!("failed to dispatch storage proofs: {e}");
+                            StateRootTaskError::Other(Box::new(e))
+                        })?;
+                    }
+                    let mut batch = B256Map::with_capacity_and_hasher(1, Default::default());
+                    batch.insert(address, slots);
+                    jobs_dispatched += handle.dispatch_storage_batch(batch).map_err(|e| {
+                        error!("failed to dispatch storage proofs: {e}");
+                        StateRootTaskError::Other(Box::new(e))
+                    })?;
+                } else {
+                    total_small_slots += slots.len().max(1);
+                    small_contracts.push((address, slots));
+                }
+            }
+
+            if !small_contracts.is_empty() {
+                if max_parallel <= 1 {
+                    small_contracts.sort_unstable_by_key(|(addr, _)| *addr);
+                    let batch: B256Map<Vec<ProofV2Target>> = small_contracts.into_iter().collect();
+                    jobs_dispatched += handle.dispatch_storage_batch(batch).map_err(|e| {
+                        error!("failed to dispatch storage proofs: {e}");
+                        StateRootTaskError::Other(Box::new(e))
+                    })?;
+                } else if small_contracts.len() <= max_parallel ||
+                    (storage_io_bound && small_contracts.len() <= max_parallel.saturating_mul(2))
+                {
+                    if small_contracts.len() > 2 {
+                        small_contracts.sort_unstable_by_key(|a| std::cmp::Reverse(a.1.len()));
+                    }
+                    for (address, slots) in small_contracts {
+                        let mut batch = B256Map::with_capacity_and_hasher(1, Default::default());
+                        batch.insert(address, slots);
+                        jobs_dispatched += handle.dispatch_storage_batch(batch).map_err(|e| {
+                            error!("failed to dispatch storage proofs: {e}");
+                            StateRootTaskError::Other(Box::new(e))
+                        })?;
+                    }
+                } else {
+                    small_contracts.sort_unstable_by_key(|(addr, _)| *addr);
+                    let target_batches = if storage_io_bound {
+                        max_parallel.saturating_mul(2)
+                    } else {
+                        max_parallel
+                    };
+                    let min_per_job =
+                        if storage_io_bound { 2 } else { MIN_STORAGE_TARGETS_PER_JOB };
+                    let max_contracts =
+                        if storage_io_bound { 3 } else { MAX_CONTRACTS_PER_STORAGE_JOB };
+                    let batch_slot_budget =
+                        total_small_slots.div_ceil(target_batches).max(min_per_job);
+
+                    let mut batch: B256Map<Vec<ProofV2Target>> = B256Map::default();
+                    let mut batch_slots = 0usize;
+                    for (address, slots) in small_contracts {
+                        let weight = slots.len().max(1);
+                        if !batch.is_empty() &&
+                            (batch_slots + weight > batch_slot_budget ||
+                                batch.len() >= max_contracts)
+                        {
+                            let to_send = core::mem::take(&mut batch);
+                            jobs_dispatched +=
+                                handle.dispatch_storage_batch(to_send).map_err(|e| {
+                                    error!("failed to dispatch storage proofs: {e}");
+                                    StateRootTaskError::Other(Box::new(e))
+                                })?;
+                            batch_slots = 0;
+                        }
+                        batch_slots += weight;
+                        batch.insert(address, slots);
+                    }
+                    if !batch.is_empty() {
+                        jobs_dispatched += handle.dispatch_storage_batch(batch).map_err(|e| {
+                            error!("failed to dispatch storage proofs: {e}");
+                            StateRootTaskError::Other(Box::new(e))
+                        })?;
+                    }
+                }
+            }
+        }
+
+        self.in_flight_proof_jobs += jobs_dispatched;
         Ok(())
     }
 
     fn has_pending_sparse_trie_updates(&self) -> bool {
-        !self.account_updates.is_empty() ||
-            !self.pending_account_updates.is_empty() ||
+        self.account_updates_len > 0 ||
+            self.pending_account_updates_len > 0 ||
             self.storage.values().any(|state| state.is_pending())
     }
 
-    /// Returns whether any idle storage trie has a pass to run, which is progress that has not been
-    /// made yet rather than a stall.
     fn has_ready_storage_work(&self) -> bool {
         self.storage.values().any(|state| match state {
             StorageTrieState::Idle(work) => work.has_work(),
@@ -1175,13 +1588,6 @@ where
         })
     }
 
-    /// Errors when pending trie updates remain but nothing can deliver them: no update
-    /// messages are queued, no proof targets are queued or in flight, no proof results
-    /// are waiting, and no storage pass is running or waiting to run.
-    ///
-    /// `updates_queued` is passed in instead of reading `self.updates` directly, because in
-    /// the draining phase the updates channel is not read anymore and may hold ignored late
-    /// hints that must not mask a stall.
     fn ensure_not_stalled(&self, updates_queued: bool) -> Result<(), StateRootTaskError> {
         if self.finished_state_updates &&
             !updates_queued &&
@@ -1197,7 +1603,8 @@ where
 
             let mut account_targets = self
                 .account_updates
-                .keys()
+                .iter()
+                .flat_map(|bucket| bucket.keys())
                 .map(|target| (*target, self.fetched_account_targets.get(target).copied()))
                 .collect::<Vec<_>>();
             account_targets.sort_unstable();
@@ -1238,17 +1645,30 @@ where
     }
 }
 
+/// Returns the bitmask of first-nibble buckets touched by `nodes`, or `u16::MAX` if the root node
+/// is present (since revealing the root can unblock every nibble bucket).
+fn proof_nodes_nibble_mask(nodes: &[ProofTrieNode]) -> u16 {
+    let mut mask = 0u16;
+    for node in nodes {
+        if node.path.is_empty() {
+            return u16::MAX;
+        }
+        // SAFETY: checked non-empty above.
+        mask |= 1u16 << (node.path.get_unchecked(0) as usize);
+        if mask == u16::MAX {
+            break;
+        }
+    }
+    mask
+}
+
 /// State of one address' storage trie in the sparse trie task.
 enum StorageTrieState<S> {
-    /// Nothing is running for this address, so its payload can be read and handed to a job.
     Idle(Box<StorageTrieWork<S>>),
-    /// A job owns the payload. Everything arriving for the address meanwhile is buffered here
-    /// and folded back in when the job returns.
     InFlight(Box<InFlightStorage>),
 }
 
 impl<S: SparseTrie + Default> StorageTrieState<S> {
-    /// Returns whether the address still owes the state root some work.
     fn is_pending(&self) -> bool {
         match self {
             Self::InFlight(_) => true,
@@ -1257,28 +1677,13 @@ impl<S: SparseTrie + Default> StorageTrieState<S> {
     }
 }
 
-/// Everything the sparse trie task knows about one storage trie, moved into a job as a whole and
-/// handed back by it.
 struct StorageTrieWork<S> {
-    /// The storage trie, checked out of the [`SparseStateTrie`] for the whole run.
     trie: RevealableSparseTrie<S>,
-    /// Leaf updates that are not applied to `trie` yet, either because they are new or because
-    /// they are blocked on a blinded node.
     pending: B256Map<LeafUpdate>,
-    /// Proof nodes to reveal into `trie` before the next leaf pass.
     proofs: Vec<ProofTrieNode>,
-    /// Slots whose proof was already requested, mapped to the broadest requested parent context
-    /// (an unknown parent sorts before every known parent).
     fetched: B256Map<ProofV2TargetParent>,
-    /// Whether a pass could act on something: proof nodes to reveal, or leaf updates that were
-    /// not tried against the current state of the trie yet.
-    ///
-    /// Blocked updates alone are not enough. Retrying them without a reveal in between cannot
-    /// apply anything and would only resort the whole set again, and only this trie's own proof
-    /// nodes can unblock them.
     dirty: bool,
-    /// Whether this address ever had storage leaf updates queued, which is what makes promotion
-    /// of its account wait for a recomputed storage root.
+    queued_ready: bool,
     updated: bool,
 }
 
@@ -1290,12 +1695,11 @@ impl<S: SparseTrie + Default> StorageTrieWork<S> {
             proofs: Vec::new(),
             fetched: Default::default(),
             dirty: false,
+            queued_ready: false,
             updated: false,
         }
     }
 
-    /// Reveals the queued proof nodes, applies the leaf updates that are not blocked by a blinded
-    /// node, and recomputes the root once nothing is left to apply.
     fn run(&mut self, new_epoch: TrieNodeEpoch, retain_updates: bool) -> StorageWorkOutput {
         let Self { trie, pending, proofs, fetched, dirty, .. } = self;
         *dirty = false;
@@ -1338,44 +1742,47 @@ impl<S: SparseTrie + Default> StorageTrieWork<S> {
         output
     }
 
-    /// Queues leaf updates, letting a newly known value win over one that is still queued.
-    fn queue_updates(&mut self, updates: B256Map<LeafUpdate>) {
+    fn queue_updates(&mut self, updates: B256Map<LeafUpdate>) -> bool {
         if updates.is_empty() {
-            return
+            return false
         }
 
         self.updated = true;
         self.dirty = true;
         merge_leaf_updates(&mut self.pending, updates);
+        let push = !self.queued_ready;
+        self.queued_ready = true;
+        push
     }
 
-    /// Queues proof nodes, draining them out of the batch they arrived in.
-    fn queue_proofs(&mut self, nodes: &mut Vec<ProofTrieNode>) {
+    fn queue_proofs(&mut self, nodes: &mut Vec<ProofTrieNode>) -> bool {
         if nodes.is_empty() {
-            return
+            return false
         }
 
         self.dirty = true;
-        self.proofs.append(nodes);
+        if self.proofs.is_empty() {
+            core::mem::swap(&mut self.proofs, nodes);
+        } else {
+            self.proofs.append(nodes);
+        }
+        let push = !self.queued_ready;
+        self.queued_ready = true;
+        push
     }
 
-    /// Folds what arrived while a job owned this payload back into it.
-    fn take_buffered(&mut self, buffered: InFlightStorage) {
+    fn take_buffered(&mut self, buffered: InFlightStorage) -> bool {
         let InFlightStorage { mut proofs, updates, .. } = buffered;
-        self.queue_proofs(&mut proofs);
-        self.queue_updates(updates);
+        let a = self.queue_proofs(&mut proofs);
+        let b = self.queue_updates(updates);
+        a || b
     }
 
-    /// Returns whether a pass would do anything.
     fn has_work(&self) -> bool {
         debug_assert!(self.dirty || !self.needs_root(), "a drained pass must hash its trie");
         self.dirty
     }
 
-    /// Returns whether the trie was modified since its root was last computed.
-    ///
-    /// Only a trie this block changed is hashed here: for the others the root the account leaf
-    /// already carries is still correct.
     fn needs_root(&self) -> bool {
         self.updated &&
             self.pending.is_empty() &&
@@ -1383,22 +1790,14 @@ impl<S: SparseTrie + Default> StorageTrieWork<S> {
             !self.trie.is_root_cached()
     }
 
-    /// Returns whether a pass would only turn pending updates into proof targets.
-    ///
-    /// A blind trie has nothing to reveal into and nothing to apply, so running the pass on the
-    /// task itself keeps the proof request from waiting for a job round trip.
     const fn is_target_only(&self) -> bool {
         self.proofs.is_empty() && self.trie.is_blind()
     }
 }
 
-/// Buffers for one address while a job owns its payload.
 struct InFlightStorage {
-    /// When the payload was handed off, for the round trip histogram.
     started: Instant,
-    /// Proof nodes that arrived for this address while the payload was gone.
     proofs: Vec<ProofTrieNode>,
-    /// Leaf updates that were queued for this address while the payload was gone.
     updates: B256Map<LeafUpdate>,
 }
 
@@ -1408,11 +1807,8 @@ impl InFlightStorage {
     }
 }
 
-/// A storage payload checked out of its entry and handed to a job.
 struct StorageTrieJob<S> {
-    /// Hashed address the payload belongs to.
     address: B256,
-    /// The checked out payload.
     work: Box<StorageTrieWork<S>>,
 }
 
@@ -1423,40 +1819,21 @@ impl<S: SparseTrie + Default> StorageTrieJob<S> {
     }
 }
 
-/// What a spawned storage job sends back to the sparse trie task.
 enum StorageJobMessage<S> {
-    /// The job finished and hands its payload back.
     Done(StorageTrieJobDone<S>),
-    /// The job panicked and its trie is lost. The global rayon pool has no panic handler, so a
-    /// panic escaping a spawned job would abort the process; it is caught and resumed on the task
-    /// thread instead, where it fails the state root calculation like an inline panic.
-    Panicked {
-        /// Hashed address of the payload the job owned.
-        address: B256,
-        /// The panic payload, resumed on the task thread.
-        payload: Box<dyn Any + Send>,
-    },
+    Panicked { address: B256, payload: Box<dyn Any + Send> },
 }
 
-/// A storage payload coming back to the sparse trie task after its job finished.
 struct StorageTrieJobDone<S> {
-    /// Hashed address the payload belongs to.
     address: B256,
-    /// The payload itself, to be put back into its entry.
     work: Box<StorageTrieWork<S>>,
-    /// What the pass produced.
     output: StorageWorkOutput,
 }
 
-/// What one storage pass produced for the sparse trie task.
 struct StorageWorkOutput {
-    /// Proof targets discovered while applying the leaf updates.
     targets: Vec<ProofV2Target>,
-    /// Leaf updates applied without needing a new proof.
     cache_hits: u64,
-    /// Leaf updates that stayed blocked on a blinded node.
     cache_misses: u64,
-    /// The error the pass stopped at, if any.
     result: SparseTrieResult<()>,
 }
 
@@ -1466,10 +1843,8 @@ impl Default for StorageWorkOutput {
     }
 }
 
-/// Merges leaf updates into a queue, letting a newly known value win over a queued one.
 fn merge_leaf_updates(queued: &mut B256Map<LeafUpdate>, updates: B256Map<LeafUpdate>) {
     if queued.is_empty() {
-        // Take the whole map at once, no per-slot loop.
         *queued = updates;
         return
     }
@@ -1488,16 +1863,8 @@ fn merge_leaf_updates(queued: &mut B256Map<LeafUpdate>, updates: B256Map<LeafUpd
     }
 }
 
-/// Number of storage tries handed to a single spawned job.
-///
-/// Chunking keeps a block with thousands of tiny tries from paying a rayon spawn per trie, while
-/// staying small enough that one slow trie only delays the few behind it in its own chunk. Tries
-/// are still handed back one at a time, so a chunk does not delay promotion of the ones it
-/// already finished.
 fn storage_job_chunk_len(tries: usize) -> usize {
-    /// Upper bound on how many tries a single slow one can hold up.
     const MAX_CHUNK_LEN: usize = 32;
-
     tries.div_ceil(rayon::current_num_threads().max(1) * 4).clamp(1, MAX_CHUNK_LEN)
 }
 
@@ -1525,13 +1892,10 @@ pub(super) struct SparseTrieTaskMetrics {
     pub(super) sparse_trie_prune_duration_histogram: Histogram,
     /// Time spent waiting for preserved sparse trie cache to become available.
     pub(super) sparse_trie_cache_wait_duration_histogram: Histogram,
-    /// Histogram for sparse trie task idle time in seconds (waiting for updates or proof
-    /// results). Excludes the final wait after the channel is closed.
+    /// Histogram for sparse trie task idle time in seconds.
     pub(super) sparse_trie_idle_time_seconds: Histogram,
-    /// Histogram for hashing task idle time in seconds (waiting for messages from execution).
-    /// Excludes the final wait after the channel is closed.
+    /// Histogram for hashing task idle time in seconds.
     pub(super) hashing_task_idle_time_seconds: Histogram,
-
     /// Number of account leaf updates applied without needing a new proof (cache hits).
     pub(super) sparse_trie_account_cache_hits: Histogram,
     /// Number of account leaf updates that required a new proof (cache misses).
@@ -1540,59 +1904,109 @@ pub(super) struct SparseTrieTaskMetrics {
     pub(super) sparse_trie_storage_cache_hits: Histogram,
     /// Number of storage leaf updates that required a new proof (cache misses).
     pub(super) sparse_trie_storage_cache_misses: Histogram,
-
     /// Number of storage tries retained in the preserved sparse trie cache.
     pub(super) sparse_trie_retained_storage_tries: Gauge,
 }
 
-/// The default max targets, for limiting the number of account and storage proof targets to be
-/// fetched by a single worker. If exceeded, chunking is forced regardless of worker availability.
-const DEFAULT_MAX_TARGETS_FOR_CHUNKING: usize = 300;
-
 /// Start proof fetching while the first state-update batch is still arriving.
 const INITIAL_UPDATE_BATCH_SIZE: usize = 64;
 
-/// A round of storage passes that would do at most this much work - proof nodes to reveal plus
-/// leaf updates to apply - runs on the sparse trie task itself, because handing the tries to
-/// another thread and waiting for them to come back costs more than the work.
+/// Raw `StateUpdate` burst size above which hashing runs in parallel on rayon.
+const PARALLEL_HASH_BATCH_THRESHOLD: usize = 16;
+
+/// Minimum account targets per proof worker job when splitting a warm burst of sorted targets.
+const MIN_BURST_ACCOUNT_TARGETS_PER_JOB: usize = 10;
+
+/// Minimum storage slot targets per batched storage proof job for small contracts.
+const MIN_STORAGE_TARGETS_PER_JOB: usize = 16;
+
+/// Storage slot count above which a single contract's sorted targets are split across workers
+/// when many contracts are being fetched concurrently.
+const STORAGE_SPLIT_THRESHOLD: usize = 24;
+
+/// Storage slot count above which a single contract splits when spare warm workers are available.
+const WARM_STORAGE_SPARE_SPLIT_THRESHOLD: usize = 16;
+
+/// EWMA proof latency (microseconds per target) above which workers are treated as I/O-bound.
+const IO_BOUND_US_PER_TARGET: u64 = 60;
+
+/// Minimum account targets per job in I/O-bound (cold) streaming mode.
+const COLD_ACCOUNT_MIN_CHUNK: usize = 2;
+
+/// Storage slot count above which a contract splits across workers in I/O-bound (cold) mode.
+const COLD_STORAGE_SPLIT_THRESHOLD: usize = 4;
+
+/// Cap on how many small contracts are packed into a single storage proof job.
+const MAX_CONTRACTS_PER_STORAGE_JOB: usize = 16;
+
+/// A round of storage passes that would do at most this much work runs inline.
 const INLINE_STORAGE_WORK_UNITS: usize = 16;
 
-/// Dispatches work items as a single unit or in chunks based on target size and worker
-/// availability.
-#[expect(clippy::too_many_arguments)]
-fn dispatch_with_chunking<T, I>(
-    items: T,
-    chunking_len: usize,
-    chunk_size: usize,
-    max_targets_for_chunking: usize,
-    has_multiple_idle_account_workers: bool,
-    has_multiple_idle_storage_workers: bool,
-    chunker: impl FnOnce(T, usize) -> I,
-    mut dispatch: impl FnMut(T),
-) where
-    I: IntoIterator<Item = T>,
-{
-    let has_full_chunks = chunking_len >= chunk_size.saturating_mul(2);
-    let should_chunk = chunking_len > max_targets_for_chunking ||
-        (has_full_chunks &&
-            (has_multiple_idle_account_workers || has_multiple_idle_storage_workers));
+/// Pairwise merges two path-sorted proof node vectors into a single strictly sorted, deduplicated
+/// vector, folding branch masks for identical paths.
+fn merge_two_sorted_batches(a: Vec<ProofTrieNode>, b: Vec<ProofTrieNode>) -> Vec<ProofTrieNode> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let mut ia = a.into_iter().peekable();
+    let mut ib = b.into_iter().peekable();
 
-    if should_chunk && chunking_len > chunk_size {
-        for chunk in chunker(items, chunk_size) {
-            dispatch(chunk);
+    let push_dedup = |out: &mut Vec<ProofTrieNode>, node: ProofTrieNode| {
+        if let Some(prev) = out.last_mut() &&
+            prev.path == node.path
+        {
+            prev.masks = node.masks.or(prev.masks);
+        } else {
+            out.push(node);
         }
-        return;
-    }
+    };
 
-    dispatch(items);
+    loop {
+        match (ia.peek(), ib.peek()) {
+            (Some(na), Some(nb)) => {
+                if na.path <= nb.path {
+                    push_dedup(&mut out, ia.next().unwrap());
+                } else {
+                    push_dedup(&mut out, ib.next().unwrap());
+                }
+            }
+            (Some(_), None) => {
+                for node in ia {
+                    push_dedup(&mut out, node);
+                }
+                break;
+            }
+            (None, Some(_)) => {
+                for node in ib {
+                    push_dedup(&mut out, node);
+                }
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    out
 }
 
-/// RLP-encodes the account as a [`TrieAccount`] leaf value, or returns empty for deletions.
-///
-/// `Some(Account::default())` with an empty storage root is encoded as a deletion. This is valid
-/// for post-Merge state because EIP-7523 (<https://eips.ethereum.org/EIPS/eip-7523>) prohibits
-/// empty accounts. Do not use this encoding rule when replaying historical pre-Merge state, where
-/// an empty account and a missing account can have different trie representations.
+/// Merges multiple worker-sorted proof node batches into a single strictly sorted, deduplicated
+/// vector via balanced pairwise merging.
+fn merge_sorted_proof_batches(
+    mut batches: Vec<Vec<ProofTrieNode>>,
+    _total_nodes: usize,
+) -> Vec<ProofTrieNode> {
+    while batches.len() > 1 {
+        let mut next = Vec::with_capacity(batches.len().div_ceil(2));
+        let mut iter = batches.into_iter();
+        while let Some(a) = iter.next() {
+            if let Some(b) = iter.next() {
+                next.push(merge_two_sorted_batches(a, b));
+            } else {
+                next.push(a);
+            }
+        }
+        batches = next;
+    }
+    batches.pop().unwrap_or_default()
+}
+
 fn encode_account_leaf_value(
     account: Option<Account>,
     storage_root: B256,
@@ -1608,52 +2022,34 @@ fn encode_account_leaf_value(
     account_rlp_buf.clone()
 }
 
-/// Pending proof targets queued for dispatch to proof workers, along with their count.
 #[derive(Default)]
 struct PendingTargets {
-    /// The proof targets.
     targets: MultiProofTargetsV2,
-    /// Number of account + storage proof targets currently queued.
     len: usize,
 }
 
 impl PendingTargets {
-    /// Returns the number of pending targets.
     const fn len(&self) -> usize {
         self.len
     }
 
-    /// Returns `true` if there are no pending targets.
     const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    /// Takes the pending targets, replacing with empty defaults.
     fn take(&mut self) -> (MultiProofTargetsV2, usize) {
         (std::mem::take(&mut self.targets), std::mem::take(&mut self.len))
     }
 
-    /// Adds a target to the account targets.
     fn push_account_target(&mut self, target: ProofV2Target) {
         self.targets.account_targets.push(target);
         self.len += 1;
     }
 
-    /// Extends storage targets for the given address.
     fn extend_storage_targets(&mut self, address: &B256, targets: Vec<ProofV2Target>) {
         self.len += targets.len();
         self.targets.storage_targets.entry(*address).or_default().extend(targets);
     }
-}
-
-/// Message type for the sparse trie task.
-enum SparseTrieTaskMessage {
-    /// A hashed state update ready to be processed.
-    HashedState(HashedPostState),
-    /// Prefetch proof targets (passed through directly).
-    PrefetchProofs(MultiProofTargetsV2),
-    /// Signals that all state updates have been received.
-    FinishedStateUpdates,
 }
 
 #[cfg(test)]
@@ -1825,7 +2221,7 @@ mod tests {
         next_task_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("hashing thread is still held by the finished task");
-        assert!(matches!(task.updates.try_recv(), Ok(SparseTrieTaskMessage::FinishedStateUpdates)));
+        assert!(matches!(task.updates.try_recv(), Ok(StateRootMessage::FinishedStateUpdates)));
 
         drop(task);
         drain_sparse_trie_tasks(&runtime);
@@ -2059,7 +2455,9 @@ mod tests {
         let StorageTrieState::Idle(work) = task.storage_trie_state_mut(address) else {
             unreachable!()
         };
-        work.queue_updates(B256Map::from_iter([(slot, LeafUpdate::Changed(vec![1]))]));
+        if work.queue_updates(B256Map::from_iter([(slot, LeafUpdate::Changed(vec![1]))])) {
+            task.ready_storage.push(address);
+        }
         task.run_ready_storage_work().unwrap();
         assert_eq!(task.storage_cache_misses, 1);
 
@@ -2456,8 +2854,8 @@ mod tests {
         let storage_target = B256::repeat_byte(0x44);
 
         task.finished_state_updates = true;
-        task.account_updates.insert(account, LeafUpdate::Touched);
-        task.pending_account_updates.insert(account, None);
+        task.insert_account_update_bucketed(account, LeafUpdate::Touched);
+        task.ensure_pending_account_update(account);
         task.fetched_account_targets.insert(account_target, ProofV2TargetParent::NONE);
 
         // A storage leaf that stayed blocked after its pass ran, so no pass is ready to run.

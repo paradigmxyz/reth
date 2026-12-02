@@ -3,9 +3,11 @@
 //!
 //! # Architecture
 //!
-//! - **Worker Pools**: Pre-spawned workers with dedicated database transactions
-//!   - Storage pool: Handles storage proofs, one account's storage trie per job
+//! - **Worker Pools**: On-demand workers with dedicated database transactions
+//!   - Storage pool: Handles storage proofs, one or more accounts' storage tries per job
 //!   - Account pool: Handles account proofs, calculating storage roots inline
+//!   - Under I/O-bound (cold cache) conditions, idle workers in one pool steal queued jobs from the
+//!     peer pool so both pools combine their I/O queue depth.
 //! - **Automatic Shutdown**: Workers terminate when the handle is dropped, discarding queued jobs
 //!
 //! # Message Flow
@@ -27,10 +29,11 @@
 pub mod metrics;
 
 use crate::error::StateRootTaskError;
-use alloy_primitives::B256;
+use alloy_primitives::{map::B256Map, B256};
 use reth_concurrency::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-    channel::{unbounded, Receiver, Sender},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    channel::{select_biased, unbounded, Receiver, Sender},
+    parking_lot::{Condvar, Mutex},
     time::FastInstant as Instant,
 };
 use reth_provider::{DatabaseProviderROFactory, ProviderError, ProviderResult, StateProofProvider};
@@ -41,10 +44,14 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tracing::{debug, debug_span, error, instrument, trace};
+use tracing::{debug, debug_span, error, instrument, trace, trace_span};
 
 #[cfg(feature = "metrics")]
 use self::metrics::ProofWorkerIdleMetrics;
+
+/// EWMA proof latency (microseconds per target) above which workers are considered I/O-bound
+/// (waiting on disk page faults) and cross-pool work stealing is enabled.
+const IO_BOUND_STEAL_US_PER_TARGET: u64 = 60;
 
 /// Tracks worker availability counts.
 ///
@@ -64,23 +71,6 @@ impl AvailabilitySheet {
         Self { flags }
     }
 
-    /// Returns `true` if more than one worker is currently idle.
-    ///
-    /// Note, that this is somewhat racy since a flag that was just saying `idle` and we counted it
-    /// as such might turn into `busy` right away.
-    fn has_multiple_idle(&self) -> bool {
-        let mut idle = 0u32;
-        for flag in &self.flags {
-            if flag.load(Ordering::Relaxed) {
-                idle += 1;
-                if idle > 1 {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     /// Marks the given worker as idle.
     fn mark_idle(&self, worker_id: usize) {
         self.flags[worker_id].store(true, Ordering::Relaxed);
@@ -89,6 +79,668 @@ impl AvailabilitySheet {
     /// Marks the given worker as busy.
     fn mark_busy(&self, worker_id: usize) {
         self.flags[worker_id].store(false, Ordering::Relaxed);
+    }
+}
+
+/// Coordinates on-demand worker spawning and clean shutdown for one proof worker pool.
+struct PoolGateState {
+    /// Set once the named coordinator task runs (guaranteeing the previous block's workers
+    /// exited).
+    gate_open: bool,
+    /// Set when the owning [`ProofWorkerHandle`] is dropped.
+    dropped: bool,
+    /// Total number of workers spawned for this handle (never exceeds `max_workers`).
+    spawned_workers: usize,
+    /// Number of workers currently executing on the underlying pool.
+    active_workers: usize,
+    /// High-water mark of workers requested before `gate_open` became true.
+    desired_workers: usize,
+}
+
+/// Per-pool state for either the storage or account proof worker pool.
+struct PoolSlot<J> {
+    work_rx: Receiver<J>,
+    availability: AvailabilitySheet,
+    max_workers: usize,
+    gate_open_fast: AtomicBool,
+    spawned_fast: AtomicUsize,
+    idle_workers: AtomicUsize,
+    starting_workers: AtomicUsize,
+    us_per_target: AtomicU64,
+    state: Mutex<PoolGateState>,
+    done_cv: Condvar,
+}
+
+impl<J> PoolSlot<J> {
+    fn new(work_rx: Receiver<J>, max_workers: usize) -> Self {
+        Self {
+            work_rx,
+            availability: AvailabilitySheet::new(max_workers),
+            max_workers,
+            gate_open_fast: AtomicBool::new(false),
+            spawned_fast: AtomicUsize::new(0),
+            idle_workers: AtomicUsize::new(0),
+            starting_workers: AtomicUsize::new(0),
+            us_per_target: AtomicU64::new(0),
+            state: Mutex::new(PoolGateState {
+                gate_open: false,
+                dropped: false,
+                spawned_workers: 0,
+                active_workers: 0,
+                desired_workers: 0,
+            }),
+            done_cv: Condvar::new(),
+        }
+    }
+
+    fn available_workers(&self) -> usize {
+        let spawned = self.spawned_fast.load(Ordering::Relaxed).min(self.max_workers);
+        let unspawned = self.max_workers - spawned;
+        let idle = self.idle_workers.load(Ordering::Relaxed);
+        (idle + unspawned).min(self.max_workers)
+    }
+
+    fn us_per_target(&self) -> u64 {
+        self.us_per_target.load(Ordering::Relaxed)
+    }
+
+    fn is_io_bound(&self) -> bool {
+        self.us_per_target.load(Ordering::Relaxed) >= IO_BOUND_STEAL_US_PER_TARGET
+    }
+
+    fn record_proof_latency(&self, elapsed: Duration, target_count: usize) {
+        let sample = (elapsed.as_micros() as u64) / (target_count.max(1) as u64);
+        let prev = self.us_per_target.load(Ordering::Relaxed);
+        let next = if prev == 0 {
+            sample.max(1)
+        } else {
+            ((prev.saturating_mul(3).saturating_add(sample)) / 4).max(1)
+        };
+        self.us_per_target.store(next, Ordering::Relaxed);
+    }
+
+    fn mark_dropped(&self) {
+        let mut state = self.state.lock();
+        state.dropped = true;
+        self.done_cv.notify_all();
+    }
+}
+
+/// Type-erased handle to [`SharedProofPools`] so [`ProofWorkerHandle`] stays non-generic.
+trait SharedPoolsControl: Send + Sync + std::fmt::Debug {
+    fn ensure_storage_workers(&self);
+    fn ensure_account_workers(&self);
+    fn mark_dropped(&self);
+    fn available_storage_workers(&self) -> usize;
+    fn available_account_workers(&self) -> usize;
+    fn storage_us_per_target(&self) -> u64;
+    fn account_us_per_target(&self) -> u64;
+}
+
+/// Shared state owning both storage and account worker slots, avoiding any `Arc` cycle while
+/// enabling I/O-bound cross-pool work stealing.
+struct SharedProofPools<Factory> {
+    runtime: Runtime,
+    task_ctx: ProofTaskCtx<Factory>,
+    result_tx: Sender<ProofWorkerResult>,
+    handle_dropped: Arc<AtomicBool>,
+    parent_span: tracing::Span,
+    storage: PoolSlot<StorageProofJob>,
+    account: PoolSlot<AccountProofJob>,
+    #[cfg(feature = "metrics")]
+    metrics: ProofWorkerIdleMetrics,
+}
+
+impl<Factory> std::fmt::Debug for SharedProofPools<Factory> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedProofPools")
+            .field("storage_max", &self.storage.max_workers)
+            .field("storage_spawned", &self.storage.spawned_fast.load(Ordering::Relaxed))
+            .field("account_max", &self.account.max_workers)
+            .field("account_spawned", &self.account.spawned_fast.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+/// Drop guard keeping `starting_workers`, `idle_workers`, and `active_workers` balanced on
+/// normal exit, provider error, or panic unwind.
+struct WorkerLifecycleGuard<'a, J> {
+    slot: &'a PoolSlot<J>,
+    worker_id: usize,
+    started: bool,
+    is_idle: bool,
+}
+
+impl<'a, J> WorkerLifecycleGuard<'a, J> {
+    const fn new(slot: &'a PoolSlot<J>, worker_id: usize) -> Self {
+        Self { slot, worker_id, started: false, is_idle: false }
+    }
+
+    fn mark_started_idle(&mut self) {
+        debug_assert!(!self.started && !self.is_idle);
+        // Increment idle before decrementing starting so `idle + starting` never transiently dips.
+        self.slot.idle_workers.fetch_add(1, Ordering::AcqRel);
+        self.slot.starting_workers.fetch_sub(1, Ordering::AcqRel);
+        self.slot.availability.mark_idle(self.worker_id);
+        self.started = true;
+        self.is_idle = true;
+    }
+
+    fn mark_busy(&mut self) {
+        if self.is_idle {
+            self.is_idle = false;
+            self.slot.idle_workers.fetch_sub(1, Ordering::AcqRel);
+            self.slot.availability.mark_busy(self.worker_id);
+        }
+    }
+
+    fn mark_idle(&mut self) {
+        if !self.is_idle {
+            self.is_idle = true;
+            self.slot.availability.mark_idle(self.worker_id);
+            self.slot.idle_workers.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl<J> Drop for WorkerLifecycleGuard<'_, J> {
+    fn drop(&mut self) {
+        if !self.started {
+            self.slot.starting_workers.fetch_sub(1, Ordering::AcqRel);
+        }
+        if self.is_idle {
+            self.slot.idle_workers.fetch_sub(1, Ordering::AcqRel);
+            self.slot.availability.mark_busy(self.worker_id);
+        }
+        let mut state = self.slot.state.lock();
+        state.active_workers -= 1;
+        if state.dropped && state.active_workers == 0 {
+            self.slot.done_cv.notify_all();
+        }
+    }
+}
+
+enum ProofJob {
+    Storage(StorageProofJob),
+    Account(AccountProofJob),
+}
+
+impl<Factory> SharedProofPools<Factory>
+where
+    Factory:
+        DatabaseProviderROFactory<Provider: StateProofProvider> + Clone + Send + Sync + 'static,
+{
+    fn start_coordinators(self: &Arc<Self>) {
+        // Storage pool coordinator
+        {
+            let pools = Arc::clone(self);
+            self.runtime.spawn_blocking_named(ProofWorkerKind::Storage.task_name(), move || {
+                let mut state = pools.storage.state.lock();
+                if state.dropped {
+                    return;
+                }
+                state.gate_open = true;
+                pools.storage.gate_open_fast.store(true, Ordering::Release);
+
+                let queued = pools.storage.work_rx.len();
+                let want = state.desired_workers.max(queued).min(pools.storage.max_workers);
+                let to_spawn = want.saturating_sub(state.spawned_workers);
+                for _ in 0..to_spawn {
+                    let worker_id = state.spawned_workers;
+                    state.spawned_workers += 1;
+                    state.active_workers += 1;
+                    pools.storage.spawned_fast.store(state.spawned_workers, Ordering::Release);
+                    pools.storage.starting_workers.fetch_add(1, Ordering::AcqRel);
+                    pools.spawn_storage_worker(worker_id);
+                }
+
+                while !state.dropped || state.active_workers > 0 {
+                    pools.storage.done_cv.wait(&mut state);
+                }
+            });
+        }
+
+        // Account pool coordinator
+        {
+            let pools = Arc::clone(self);
+            self.runtime.spawn_blocking_named(ProofWorkerKind::Account.task_name(), move || {
+                let mut state = pools.account.state.lock();
+                if state.dropped {
+                    return;
+                }
+                state.gate_open = true;
+                pools.account.gate_open_fast.store(true, Ordering::Release);
+
+                let queued = pools.account.work_rx.len();
+                let want = state.desired_workers.max(queued).min(pools.account.max_workers);
+                let to_spawn = want.saturating_sub(state.spawned_workers);
+                for _ in 0..to_spawn {
+                    let worker_id = state.spawned_workers;
+                    state.spawned_workers += 1;
+                    state.active_workers += 1;
+                    pools.account.spawned_fast.store(state.spawned_workers, Ordering::Release);
+                    pools.account.starting_workers.fetch_add(1, Ordering::AcqRel);
+                    pools.spawn_account_worker(worker_id);
+                }
+
+                while !state.dropped || state.active_workers > 0 {
+                    pools.account.done_cv.wait(&mut state);
+                }
+            });
+        }
+    }
+
+    fn spawn_storage_worker(self: &Arc<Self>, worker_id: usize) {
+        let pools = Arc::clone(self);
+        ProofWorkerKind::Storage.pool(&self.runtime).spawn(move || {
+            let mut guard = WorkerLifecycleGuard::new(&pools.storage, worker_id);
+            if pools.handle_dropped.load(Ordering::Acquire) {
+                return;
+            }
+            let _span = ProofWorkerKind::Storage.span(&pools.parent_span, worker_id).entered();
+            if let Err(error) = pools.run_storage_worker(worker_id, &mut guard) {
+                pools.report_worker_error(ProofWorkerKind::Storage, worker_id, error);
+            }
+        });
+    }
+
+    fn spawn_account_worker(self: &Arc<Self>, worker_id: usize) {
+        let pools = Arc::clone(self);
+        ProofWorkerKind::Account.pool(&self.runtime).spawn(move || {
+            let mut guard = WorkerLifecycleGuard::new(&pools.account, worker_id);
+            if pools.handle_dropped.load(Ordering::Acquire) {
+                return;
+            }
+            let _span = ProofWorkerKind::Account.span(&pools.parent_span, worker_id).entered();
+            if let Err(error) = pools.run_account_worker(worker_id, &mut guard) {
+                pools.report_worker_error(ProofWorkerKind::Account, worker_id, error);
+            }
+        });
+    }
+
+    fn report_worker_error(&self, kind: ProofWorkerKind, worker_id: usize, error: ProviderError) {
+        error!(
+            target: "trie::proof_task",
+            kind = kind.name(),
+            worker_id,
+            ?error,
+            "Proof worker failed"
+        );
+        let error = StateRootTaskError::Other(Box::new(ProofWorkerError {
+            kind,
+            worker_id,
+            source: error,
+        }));
+        let _ = self.result_tx.send(Err(error));
+    }
+
+    fn ensure_slot_workers<J>(
+        self: &Arc<Self>,
+        slot: &PoolSlot<J>,
+        demand: usize,
+        spawn: impl Fn(&Arc<Self>, usize),
+    ) -> usize {
+        if demand == 0 || slot.spawned_fast.load(Ordering::Acquire) >= slot.max_workers {
+            return demand;
+        }
+        let capacity = slot.idle_workers.load(Ordering::Acquire) +
+            slot.starting_workers.load(Ordering::Acquire);
+        if slot.gate_open_fast.load(Ordering::Acquire) && demand <= capacity {
+            return 0;
+        }
+
+        let mut state = slot.state.lock();
+        if state.dropped {
+            return 0;
+        }
+        let capacity = slot.idle_workers.load(Ordering::Acquire) +
+            slot.starting_workers.load(Ordering::Acquire);
+        if demand <= capacity {
+            return 0;
+        }
+        let needed = demand - capacity;
+        if !state.gate_open {
+            state.desired_workers =
+                state.desired_workers.max(state.spawned_workers + needed).min(slot.max_workers);
+            return needed.saturating_sub(slot.max_workers.saturating_sub(state.spawned_workers));
+        }
+        let to_spawn = needed.min(slot.max_workers.saturating_sub(state.spawned_workers));
+        for _ in 0..to_spawn {
+            let worker_id = state.spawned_workers;
+            state.spawned_workers += 1;
+            state.active_workers += 1;
+            slot.spawned_fast.store(state.spawned_workers, Ordering::Release);
+            slot.starting_workers.fetch_add(1, Ordering::AcqRel);
+            spawn(self, worker_id);
+        }
+        needed - to_spawn
+    }
+
+    fn ensure_storage_workers_arc(self: &Arc<Self>) {
+        let queued = self.storage.work_rx.len();
+        if queued == 0 {
+            return;
+        }
+        let overflow = self.ensure_slot_workers(&self.storage, queued, Self::spawn_storage_worker);
+        if overflow > 0 && self.storage.is_io_bound() {
+            // Storage pool is saturated on cold I/O: recruit idle/unspawned account workers to
+            // steal queued storage jobs and double NVMe queue depth.
+            let account_demand = self.account.work_rx.len() + overflow;
+            let _ =
+                self.ensure_slot_workers(&self.account, account_demand, Self::spawn_account_worker);
+        }
+    }
+
+    fn ensure_account_workers_arc(self: &Arc<Self>) {
+        let queued = self.account.work_rx.len();
+        if queued == 0 {
+            return;
+        }
+        let overflow = self.ensure_slot_workers(&self.account, queued, Self::spawn_account_worker);
+        if overflow > 0 && self.account.is_io_bound() {
+            // Account pool is saturated on cold I/O: recruit idle/unspawned storage workers to
+            // steal queued account jobs and double NVMe queue depth.
+            let storage_demand = self.storage.work_rx.len() + overflow;
+            let _ =
+                self.ensure_slot_workers(&self.storage, storage_demand, Self::spawn_storage_worker);
+        }
+    }
+
+    fn send_result(&self, worker_id: usize, result: ProofWorkerResult) {
+        if self.result_tx.send(result).is_err() {
+            trace!(
+                target: "trie::proof_task",
+                worker_id,
+                "Proof result receiver dropped, discarding result"
+            );
+        }
+    }
+
+    fn execute_storage_job(
+        &self,
+        worker_id: usize,
+        provider: &Factory::Provider,
+        job: StorageProofJob,
+    ) -> ProofWorkerResult {
+        let StorageProofJob { targets, dispatched_at } = job;
+        let first_address = targets.keys().next().copied().unwrap_or_default();
+        let target_count: usize = targets.values().map(|v| v.len().max(1)).sum::<usize>().max(1);
+        let _span = trace_span!(
+            target: "trie::proof_task",
+            "Storage proof calculation",
+            accounts = targets.len(),
+            targets = target_count,
+        )
+        .entered();
+        let proof_start = Instant::now();
+
+        let proof = provider.multiproof_v2(
+            MultiProofTargetsV2 { account_targets: Vec::new(), storage_targets: targets },
+            true,
+        );
+        let proof_elapsed = proof_start.elapsed();
+        self.storage.record_proof_latency(proof_elapsed, target_count);
+
+        trace!(
+            target: "trie::proof_task",
+            worker_id,
+            ?first_address,
+            proof_time_us = proof_elapsed.as_micros(),
+            dispatch_to_completion_us = dispatched_at.elapsed().as_micros(),
+            "Storage proof completed"
+        );
+
+        proof
+            .map(|mut proof| {
+                for nodes in proof.storage_proofs.values_mut() {
+                    if nodes.len() > 1 {
+                        nodes.sort_unstable_by_key(|node| node.path);
+                    }
+                }
+                proof
+            })
+            .map_err(|source| {
+                ProofJobError::Storage { hashed_address: first_address, source }.into()
+            })
+    }
+
+    fn execute_account_job(
+        &self,
+        worker_id: usize,
+        provider: &Factory::Provider,
+        job: AccountProofJob,
+    ) -> ProofWorkerResult {
+        let AccountProofJob { targets, dispatched_at } = job;
+        let target_count = targets.len().max(1);
+        let _span = trace_span!(
+            target: "trie::proof_task",
+            "Account proof calculation",
+            targets = target_count,
+        )
+        .entered();
+        let proof_start = Instant::now();
+
+        let proof = provider.multiproof_v2(
+            MultiProofTargetsV2 { account_targets: targets, storage_targets: Default::default() },
+            true,
+        );
+        let proof_elapsed = proof_start.elapsed();
+        self.account.record_proof_latency(proof_elapsed, target_count);
+
+        trace!(
+            target: "trie::proof_task",
+            worker_id,
+            proof_time_us = proof_elapsed.as_micros(),
+            dispatch_to_completion_us = dispatched_at.elapsed().as_micros(),
+            "Account proof completed"
+        );
+
+        proof
+            .map(|mut proof| {
+                if proof.account_proofs.len() > 1 {
+                    proof.account_proofs.sort_unstable_by_key(|node| node.path);
+                }
+                proof
+            })
+            .map_err(|source| ProofJobError::Account { source }.into())
+    }
+
+    fn run_job_with_unwind(
+        &self,
+        worker_id: usize,
+        provider: &mut Factory::Provider,
+        job: ProofJob,
+    ) -> ProviderResult<()> {
+        #[cfg(feature = "trie-debug")]
+        if let Some(max_jitter) = self.task_ctx.proof_jitter {
+            let jitter = Duration::from_nanos(rand::random_range(0..=max_jitter.as_nanos() as u64));
+            trace!(
+                target: "trie::proof_task",
+                worker_id,
+                jitter_us = jitter.as_micros(),
+                "Proof worker applying proof jitter"
+            );
+            reth_concurrency::sync::thread::sleep(jitter);
+        }
+
+        let res = catch_unwind(AssertUnwindSafe(|| match job {
+            ProofJob::Storage(job) => self.execute_storage_job(worker_id, provider, job),
+            ProofJob::Account(job) => self.execute_account_job(worker_id, provider, job),
+        }));
+        match res {
+            Ok(result) => self.send_result(worker_id, result),
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic")
+                    .to_string();
+                error!(target: "trie::proof_task", worker_id, %message, "Proof job panicked");
+                self.send_result(worker_id, Err(ProofJobError::Panicked { message }.into()));
+                *provider = self.task_ctx.factory.database_provider_ro()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn recv_for_storage(&self) -> Option<ProofJob> {
+        if let Ok(job) = self.storage.work_rx.try_recv() {
+            return Some(ProofJob::Storage(job));
+        }
+        if self.account.is_io_bound() {
+            if let Ok(job) = self.account.work_rx.try_recv() {
+                return Some(ProofJob::Account(job));
+            }
+            select_biased! {
+                recv(self.storage.work_rx) -> msg => msg.ok().map(ProofJob::Storage),
+                recv(self.account.work_rx) -> msg => msg.ok().map(ProofJob::Account),
+            }
+        } else {
+            self.storage.work_rx.recv().ok().map(ProofJob::Storage)
+        }
+    }
+
+    fn recv_for_account(&self) -> Option<ProofJob> {
+        if let Ok(job) = self.account.work_rx.try_recv() {
+            return Some(ProofJob::Account(job));
+        }
+        if self.storage.is_io_bound() {
+            if let Ok(job) = self.storage.work_rx.try_recv() {
+                return Some(ProofJob::Storage(job));
+            }
+            select_biased! {
+                recv(self.account.work_rx) -> msg => msg.ok().map(ProofJob::Account),
+                recv(self.storage.work_rx) -> msg => msg.ok().map(ProofJob::Storage),
+            }
+        } else {
+            self.account.work_rx.recv().ok().map(ProofJob::Account)
+        }
+    }
+
+    fn run_storage_worker(
+        self: &Arc<Self>,
+        worker_id: usize,
+        guard: &mut WorkerLifecycleGuard<'_, StorageProofJob>,
+    ) -> ProviderResult<()> {
+        let mut provider = self.task_ctx.factory.database_provider_ro()?;
+        trace!(target: "trie::proof_task", worker_id, "Storage worker started");
+
+        guard.mark_started_idle();
+        let mut total_idle_time = Duration::ZERO;
+        let mut idle_start = Instant::now();
+        let mut jobs_processed = 0u64;
+
+        while let Some(job) = self.recv_for_storage() {
+            if self.handle_dropped.load(Ordering::Relaxed) {
+                break;
+            }
+            total_idle_time += idle_start.elapsed();
+            guard.mark_busy();
+            if !self.storage.work_rx.is_empty() &&
+                self.storage.spawned_fast.load(Ordering::Relaxed) < self.storage.max_workers
+            {
+                self.ensure_storage_workers_arc();
+            }
+
+            self.run_job_with_unwind(worker_id, &mut provider, job)?;
+            jobs_processed += 1;
+
+            guard.mark_idle();
+            idle_start = Instant::now();
+        }
+
+        trace!(
+            target: "trie::proof_task",
+            worker_id,
+            storage_proofs_processed = jobs_processed,
+            total_idle_time_us = total_idle_time.as_micros(),
+            "Storage worker shutting down"
+        );
+
+        #[cfg(feature = "metrics")]
+        self.metrics.record_storage_worker_idle_time(total_idle_time);
+        Ok(())
+    }
+
+    fn run_account_worker(
+        self: &Arc<Self>,
+        worker_id: usize,
+        guard: &mut WorkerLifecycleGuard<'_, AccountProofJob>,
+    ) -> ProviderResult<()> {
+        let mut provider = self.task_ctx.factory.database_provider_ro()?;
+        trace!(target: "trie::proof_task", worker_id, "Account worker started");
+
+        guard.mark_started_idle();
+        let mut total_idle_time = Duration::ZERO;
+        let mut idle_start = Instant::now();
+        let mut jobs_processed = 0u64;
+
+        while let Some(job) = self.recv_for_account() {
+            if self.handle_dropped.load(Ordering::Relaxed) {
+                break;
+            }
+            total_idle_time += idle_start.elapsed();
+            guard.mark_busy();
+            if !self.account.work_rx.is_empty() &&
+                self.account.spawned_fast.load(Ordering::Relaxed) < self.account.max_workers
+            {
+                self.ensure_account_workers_arc();
+            }
+
+            self.run_job_with_unwind(worker_id, &mut provider, job)?;
+            jobs_processed += 1;
+
+            guard.mark_idle();
+            idle_start = Instant::now();
+        }
+
+        trace!(
+            target: "trie::proof_task",
+            worker_id,
+            account_proofs_processed = jobs_processed,
+            total_idle_time_us = total_idle_time.as_micros(),
+            "Account worker shutting down"
+        );
+
+        #[cfg(feature = "metrics")]
+        self.metrics.record_account_worker_idle_time(total_idle_time);
+        Ok(())
+    }
+}
+
+impl<Factory> SharedPoolsControl for Arc<SharedProofPools<Factory>>
+where
+    Factory:
+        DatabaseProviderROFactory<Provider: StateProofProvider> + Clone + Send + Sync + 'static,
+{
+    fn ensure_storage_workers(&self) {
+        self.ensure_storage_workers_arc();
+    }
+
+    fn ensure_account_workers(&self) {
+        self.ensure_account_workers_arc();
+    }
+
+    fn mark_dropped(&self) {
+        self.storage.mark_dropped();
+        self.account.mark_dropped();
+    }
+
+    fn available_storage_workers(&self) -> usize {
+        self.storage.available_workers()
+    }
+
+    fn available_account_workers(&self) -> usize {
+        self.account.available_workers()
+    }
+
+    fn storage_us_per_target(&self) -> u64 {
+        self.storage.us_per_target()
+    }
+
+    fn account_us_per_target(&self) -> u64 {
+        self.account.us_per_target()
     }
 }
 
@@ -106,37 +758,23 @@ pub struct ProofWorkerHandle {
     _result_tx: Sender<ProofWorkerResult>,
     /// Results sent by both worker pools.
     result_rx: Receiver<ProofWorkerResult>,
-    /// Direct sender to storage worker pool
-    storage_work_tx: Sender<StorageProofJob>,
-    /// Direct sender to account worker pool
-    account_work_tx: Sender<AccountProofJob>,
-    /// Per-worker availability flags for storage workers. Used to determine whether to chunk
-    /// multiproofs.
-    storage_availability: Arc<AvailabilitySheet>,
-    /// Per-worker availability flags for account workers. Used to determine whether to chunk
-    /// multiproofs.
-    account_availability: Arc<AvailabilitySheet>,
-    /// Total number of storage workers spawned
+    /// Direct sender to storage worker pool (dropped early in `Drop` to wake idle workers).
+    storage_work_tx: Option<Sender<StorageProofJob>>,
+    /// Direct sender to account worker pool (dropped early in `Drop` to wake idle workers).
+    account_work_tx: Option<Sender<AccountProofJob>>,
+    /// Type-erased handle to shared storage + account pools.
+    pools: Box<dyn SharedPoolsControl>,
+    /// Total number of storage workers permitted for this handle.
     storage_worker_count: usize,
-    /// Total number of account workers spawned
+    /// Total number of account workers permitted for this handle.
     account_worker_count: usize,
     /// Set when the handle is dropped, telling the workers to discard the jobs still queued.
     handle_dropped: Arc<AtomicBool>,
 }
 
 impl ProofWorkerHandle {
-    /// Spawns storage and account worker pools with dedicated database transactions.
-    ///
-    /// Returns a handle for submitting proof tasks to the worker pools.
-    /// Workers run until the handle is dropped.
-    ///
-    /// # Parameters
-    /// - `runtime`: The centralized runtime used to spawn blocking worker tasks
-    /// - `task_ctx`: Shared context with the factory of providers that serve the proofs. Workers
-    ///   request proofs with exact masks, as needed to produce trie updates from them.
-    /// - `worker_counts`: How many workers of each pool to spawn for this block, with a minimum of
-    ///   one worker of each kind
-    /// - `metrics`: Idle-time metric handles shared across blocks (with the metrics feature).
+    /// Prepares storage and account worker pools whose workers start on demand with dedicated
+    /// database transactions.
     #[instrument(
         name = "ProofWorkerHandle::new",
         level = "debug",
@@ -161,10 +799,8 @@ impl ProofWorkerHandle {
             worker_counts.storage.max(1).min(runtime.proof_storage_worker_pool().num_threads());
         let account_worker_count =
             worker_counts.account.max(1).min(runtime.proof_account_worker_pool().num_threads());
-
-        let storage_availability = Arc::new(AvailabilitySheet::new(storage_worker_count));
-        let account_availability = Arc::new(AvailabilitySheet::new(account_worker_count));
         let handle_dropped = Arc::new(AtomicBool::new(false));
+        let parent_span = tracing::Span::current();
 
         debug!(
             target: "trie::proof_task",
@@ -173,120 +809,156 @@ impl ProofWorkerHandle {
             "Spawning proof worker pools"
         );
 
-        spawn_workers(
-            runtime,
-            ProofWorkerKind::Storage,
-            storage_worker_count,
-            ProofWorker {
-                task_ctx: task_ctx.clone(),
-                work_rx: storage_work_rx,
-                result_tx: result_tx.clone(),
-                availability: storage_availability.clone(),
-                handle_dropped: handle_dropped.clone(),
-                #[cfg(feature = "metrics")]
-                metrics: metrics.clone(),
-            },
-            ProofWorker::<_, StorageProofJob>::run,
-        );
-
-        spawn_workers(
-            runtime,
-            ProofWorkerKind::Account,
-            account_worker_count,
-            ProofWorker {
-                task_ctx,
-                work_rx: account_work_rx,
-                result_tx: result_tx.clone(),
-                availability: account_availability.clone(),
-                handle_dropped: handle_dropped.clone(),
-                #[cfg(feature = "metrics")]
-                metrics,
-            },
-            ProofWorker::<_, AccountProofJob>::run,
-        );
+        let pools = Arc::new(SharedProofPools {
+            runtime: runtime.clone(),
+            task_ctx,
+            result_tx: result_tx.clone(),
+            handle_dropped: handle_dropped.clone(),
+            parent_span,
+            storage: PoolSlot::new(storage_work_rx, storage_worker_count),
+            account: PoolSlot::new(account_work_rx, account_worker_count),
+            #[cfg(feature = "metrics")]
+            metrics,
+        });
+        pools.start_coordinators();
 
         Self {
             _result_tx: result_tx,
             result_rx,
-            storage_work_tx,
-            account_work_tx,
-            storage_availability,
-            account_availability,
+            storage_work_tx: Some(storage_work_tx),
+            account_work_tx: Some(account_work_tx),
+            pools: Box::new(pools),
             storage_worker_count,
             account_worker_count,
             handle_dropped,
         }
     }
 
-    /// Returns `true` if more than one storage worker is currently idle.
+    /// Returns `true` if more than one storage worker is currently available (idle or unspawned).
     pub fn has_multiple_idle_storage_workers(&self) -> bool {
-        self.storage_availability.has_multiple_idle()
+        self.pools.available_storage_workers() > 1
     }
 
-    /// Returns `true` if more than one account worker is currently idle.
+    /// Returns `true` if more than one account worker is currently available (idle or unspawned).
     pub fn has_multiple_idle_account_workers(&self) -> bool {
-        self.account_availability.has_multiple_idle()
+        self.pools.available_account_workers() > 1
     }
 
-    /// Returns the total number of storage workers in the pool.
+    /// Returns the number of storage workers currently available (idle spawned plus unspawned).
+    pub fn available_storage_workers(&self) -> usize {
+        self.pools.available_storage_workers()
+    }
+
+    /// Returns the number of account workers currently available (idle spawned plus unspawned).
+    pub fn available_account_workers(&self) -> usize {
+        self.pools.available_account_workers()
+    }
+
+    /// Returns the EWMA storage proof latency in microseconds per target, or 0 before any job
+    /// finishes.
+    pub fn storage_us_per_target(&self) -> u64 {
+        self.pools.storage_us_per_target()
+    }
+
+    /// Returns the EWMA account proof latency in microseconds per target, or 0 before any job
+    /// finishes.
+    pub fn account_us_per_target(&self) -> u64 {
+        self.pools.account_us_per_target()
+    }
+
+    /// Returns the total number of storage workers permitted for this handle.
     pub const fn total_storage_workers(&self) -> usize {
         self.storage_worker_count
     }
 
-    /// Returns the total number of account workers in the pool.
+    /// Returns the total number of account workers permitted for this handle.
     pub const fn total_account_workers(&self) -> usize {
         self.account_worker_count
     }
 
     /// Returns the receiver of job results.
-    ///
-    /// Results arrive in completion order. The receiver never disconnects while the handle is
-    /// alive.
     pub const fn results(&self) -> &Receiver<ProofWorkerResult> {
         &self.result_rx
     }
 
     /// Queues the proofs for `targets` and returns the number of jobs queued.
-    ///
-    /// The storage targets of each account become one storage job, and all account targets
-    /// together become one account job. Each job sends exactly one [`ProofWorkerResult`] to
-    /// [`Self::results`]. A storage job without slot targets proves only the account's storage
-    /// root node.
-    ///
-    /// Fails once a worker pool has shut down, which only happens after its workers reported start
-    /// failures on [`Self::results`].
     pub fn dispatch(&self, targets: MultiProofTargetsV2) -> Result<usize, ProofWorkersUnavailable> {
         let MultiProofTargetsV2 { account_targets, storage_targets } = targets;
         let dispatched_at = Instant::now();
-        let mut jobs = 0;
+        let mut storage_jobs = 0usize;
 
-        for (hashed_address, targets) in storage_targets {
-            let job = StorageProofJob { hashed_address, targets, dispatched_at };
-            self.storage_work_tx.send(job).map_err(|_| ProofWorkersUnavailable)?;
-            jobs += 1;
+        if !storage_targets.is_empty() {
+            let tx = self.storage_work_tx.as_ref().ok_or(ProofWorkersUnavailable)?;
+            for (hashed_address, targets) in storage_targets {
+                let job = StorageProofJob {
+                    targets: std::iter::once((hashed_address, targets)).collect(),
+                    dispatched_at,
+                };
+                tx.send(job).map_err(|_| ProofWorkersUnavailable)?;
+                storage_jobs += 1;
+            }
+            if storage_jobs > 0 {
+                self.pools.ensure_storage_workers();
+            }
         }
 
+        let mut account_jobs = 0usize;
         if !account_targets.is_empty() {
+            let tx = self.account_work_tx.as_ref().ok_or(ProofWorkersUnavailable)?;
             let job = AccountProofJob { targets: account_targets, dispatched_at };
-            self.account_work_tx.send(job).map_err(|_| ProofWorkersUnavailable)?;
-            jobs += 1;
+            tx.send(job).map_err(|_| ProofWorkersUnavailable)?;
+            account_jobs = 1;
+            self.pools.ensure_account_workers();
         }
 
-        Ok(jobs)
+        Ok(storage_jobs + account_jobs)
+    }
+
+    /// Queues a single account proof job for `targets`, returning the number of jobs queued (0 or
+    /// 1).
+    pub fn dispatch_account_targets(
+        &self,
+        targets: Vec<ProofV2Target>,
+    ) -> Result<usize, ProofWorkersUnavailable> {
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.account_work_tx.as_ref().ok_or(ProofWorkersUnavailable)?;
+        let job = AccountProofJob { targets, dispatched_at: Instant::now() };
+        tx.send(job).map_err(|_| ProofWorkersUnavailable)?;
+        self.pools.ensure_account_workers();
+        Ok(1)
+    }
+
+    /// Queues a single storage proof job covering one or more accounts, returning the number of
+    /// jobs queued (0 or 1).
+    pub fn dispatch_storage_batch(
+        &self,
+        targets: B256Map<Vec<ProofV2Target>>,
+    ) -> Result<usize, ProofWorkersUnavailable> {
+        if targets.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.storage_work_tx.as_ref().ok_or(ProofWorkersUnavailable)?;
+        let job = StorageProofJob { targets, dispatched_at: Instant::now() };
+        tx.send(job).map_err(|_| ProofWorkersUnavailable)?;
+        self.pools.ensure_storage_workers();
+        Ok(1)
     }
 }
 
 impl Drop for ProofWorkerHandle {
     fn drop(&mut self) {
-        self.handle_dropped.store(true, Ordering::Relaxed);
+        self.handle_dropped.store(true, Ordering::Release);
+        // Disconnect work channels before notifying coordinators so idle workers wake and exit.
+        self.storage_work_tx.take();
+        self.account_work_tx.take();
+        self.pools.mark_dropped();
     }
 }
 
 /// A message received from [`ProofWorkerHandle::results`]: the outcome of one queued job, or a
 /// worker's failure to start.
-///
-/// A storage job yields the storage proof of a single account and no account proofs. An account
-/// job yields account proofs and no storage proofs. A failed job does not stop its worker.
 pub type ProofWorkerResult = Result<DecodedMultiProofV2, StateRootTaskError>;
 
 /// Error returned by [`ProofWorkerHandle::dispatch`] when a worker pool has shut down.
@@ -294,16 +966,12 @@ pub type ProofWorkerResult = Result<DecodedMultiProofV2, StateRootTaskError>;
 #[error("proof workers unavailable")]
 pub struct ProofWorkersUnavailable;
 
-/// How many workers [`ProofWorkerHandle::new`] spawns for a block.
-///
-/// Worker instances are recreated for each block on persistent thread pools. Each worker opens a
-/// database transaction and trie cursors, so the caller sizes the counts per block. Counts are
-/// clamped to at least one worker of each kind and capped by that kind's pool capacity.
+/// How many workers [`ProofWorkerHandle::new`] allows for a block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProofWorkerCounts {
-    /// Number of storage proof workers to spawn.
+    /// Maximum number of storage proof workers to spawn.
     pub storage: usize,
-    /// Number of account proof workers to spawn.
+    /// Maximum number of account proof workers to spawn.
     pub account: usize,
 }
 
@@ -374,7 +1042,7 @@ impl ProofWorkerKind {
         }
     }
 
-    /// Returns the name of the blocking task that hosts the pool's workers.
+    /// Returns the name of the blocking task that hosts the pool's coordinator.
     const fn task_name(self) -> &'static str {
         match self {
             Self::Storage => "storage-workers",
@@ -395,269 +1063,10 @@ impl ProofWorkerKind {
     }
 }
 
-/// Runs `run` as `worker_count` workers of the given kind on a blocking task.
-///
-/// A worker that fails to open its provider, at start or after a panicking job, sends a
-/// [`ProofWorkerError`] to the result channel and stops.
-fn spawn_workers<Factory, J>(
-    runtime: &Runtime,
-    kind: ProofWorkerKind,
-    worker_count: usize,
-    worker: ProofWorker<Factory, J>,
-    run: fn(&ProofWorker<Factory, J>, usize) -> ProviderResult<()>,
-) where
-    Factory: Send + Sync + 'static,
-    J: Send + 'static,
-{
-    let rt = runtime.clone();
-    let parent_span = tracing::Span::current();
-    runtime.spawn_blocking_named(kind.task_name(), move || {
-        let next_worker_id = AtomicUsize::new(0);
-        kind.pool(&rt).broadcast(worker_count, |_| {
-            let worker_id = next_worker_id.fetch_add(1, Ordering::Relaxed);
-            let _guard = kind.span(&parent_span, worker_id).entered();
-
-            if let Err(error) = run(&worker, worker_id) {
-                error!(
-                    target: "trie::proof_task",
-                    kind = kind.name(),
-                    worker_id,
-                    ?error,
-                    "Proof worker failed"
-                );
-                let error = StateRootTaskError::Other(Box::new(ProofWorkerError {
-                    kind,
-                    worker_id,
-                    source: error,
-                }));
-                // The send fails only once the handle is dropped, when nobody waits for results.
-                let _ = worker.result_tx.send(Err(error));
-            }
-        });
-    });
-}
-
-/// State shared by the workers of one pool, each holding its own database transaction.
-struct ProofWorker<Factory, J> {
-    /// Shared task context with database factory and prefix sets
-    task_ctx: ProofTaskCtx<Factory>,
-    /// Channel for receiving jobs
-    work_rx: Receiver<J>,
-    /// Sender for job results and worker failures
-    result_tx: Sender<ProofWorkerResult>,
-    /// Per-worker availability flags
-    availability: Arc<AvailabilitySheet>,
-    /// Set when the handle is dropped, after which nobody reads the results of queued jobs.
-    handle_dropped: Arc<AtomicBool>,
-    /// Metrics shared by all workers of the handle.
-    #[cfg(feature = "metrics")]
-    metrics: ProofWorkerIdleMetrics,
-}
-
-impl<Factory: DatabaseProviderROFactory, J> ProofWorker<Factory, J> {
-    /// Runs `process` with `provider` for every job until the handle is dropped and sends each
-    /// job's result, advertising the worker as busy while a job runs. Returns the total time spent
-    /// waiting for jobs.
-    ///
-    /// Jobs received after the handle is dropped are discarded without running, so a cancelled
-    /// block's backlog does not delay the workers of the next block on the same pools.
-    ///
-    /// A job that panics sends [`ProofJobError::Panicked`] instead of its result, so the job's
-    /// receiver fails instead of waiting for a result that never arrives. The worker then replaces
-    /// its provider, whose cached proof state must not be reused after a panic, and moves on to the
-    /// next job. Fails if the new provider cannot be opened.
-    fn process_jobs(
-        &self,
-        worker_id: usize,
-        mut provider: Factory::Provider,
-        mut process: impl FnMut(&Factory::Provider, J) -> ProofWorkerResult,
-    ) -> ProviderResult<Duration> {
-        // Count this worker as available only after successful initialization.
-        self.availability.mark_idle(worker_id);
-
-        let mut total_idle_time = Duration::ZERO;
-        let mut idle_start = Instant::now();
-
-        while let Ok(job) = self.work_rx.recv() {
-            if self.handle_dropped.load(Ordering::Relaxed) {
-                trace!(
-                    target: "trie::proof_task",
-                    worker_id,
-                    queued_jobs = self.work_rx.len() + 1,
-                    "Proof worker handle dropped, discarding queued jobs"
-                );
-                break
-            }
-            total_idle_time += idle_start.elapsed();
-            self.availability.mark_busy(worker_id);
-
-            #[cfg(feature = "trie-debug")]
-            if let Some(max_jitter) = self.task_ctx.proof_jitter {
-                let jitter =
-                    Duration::from_nanos(rand::random_range(0..=max_jitter.as_nanos() as u64));
-                trace!(
-                    target: "trie::proof_task",
-                    worker_id,
-                    jitter_us = jitter.as_micros(),
-                    "Proof worker applying proof jitter"
-                );
-                reth_concurrency::sync::thread::sleep(jitter);
-            }
-
-            match catch_unwind(AssertUnwindSafe(|| process(&provider, job))) {
-                Ok(result) => self.send_result(worker_id, result),
-                Err(panic) => {
-                    let message = panic
-                        .downcast_ref::<&str>()
-                        .copied()
-                        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                        .unwrap_or("unknown panic")
-                        .to_string();
-                    error!(target: "trie::proof_task", worker_id, %message, "Proof job panicked");
-                    self.send_result(worker_id, Err(ProofJobError::Panicked { message }.into()));
-                    provider = self.task_ctx.factory.database_provider_ro()?;
-                }
-            }
-
-            self.availability.mark_idle(worker_id);
-            idle_start = Instant::now();
-        }
-
-        Ok(total_idle_time)
-    }
-
-    /// Sends a job result. The send fails only once the handle is dropped, when the result is no
-    /// longer needed.
-    fn send_result(&self, worker_id: usize, result: ProofWorkerResult) {
-        if self.result_tx.send(result).is_err() {
-            trace!(
-                target: "trie::proof_task",
-                worker_id,
-                "Proof result receiver dropped, discarding result"
-            );
-        }
-    }
-}
-
-impl<Factory> ProofWorker<Factory, StorageProofJob>
-where
-    Factory: DatabaseProviderROFactory<Provider: StateProofProvider>,
-{
-    /// Opens a database transaction and serves storage proof jobs until the handle is dropped.
-    fn run(&self, worker_id: usize) -> ProviderResult<()> {
-        let provider = self.task_ctx.factory.database_provider_ro()?;
-
-        trace!(target: "trie::proof_task", worker_id, "Storage worker started");
-
-        let mut storage_proofs_processed = 0u64;
-        let total_idle_time = self.process_jobs(worker_id, provider, |provider, job| {
-            let StorageProofJob { hashed_address, targets, dispatched_at } = job;
-            let _span = debug_span!(
-                target: "trie::proof_task",
-                "Storage proof calculation",
-                ?hashed_address,
-                targets = targets.len(),
-            )
-            .entered();
-            let proof_start = Instant::now();
-
-            let proof = provider.multiproof_v2(
-                MultiProofTargetsV2 {
-                    account_targets: Vec::new(),
-                    storage_targets: std::iter::once((hashed_address, targets)).collect(),
-                },
-                true,
-            );
-
-            trace!(
-                target: "trie::proof_task",
-                worker_id,
-                ?hashed_address,
-                proof_time_us = proof_start.elapsed().as_micros(),
-                dispatch_to_completion_us = dispatched_at.elapsed().as_micros(),
-                "Storage proof completed"
-            );
-
-            storage_proofs_processed += 1;
-            proof.map_err(|source| ProofJobError::Storage { hashed_address, source }.into())
-        })?;
-
-        trace!(
-            target: "trie::proof_task",
-            worker_id,
-            storage_proofs_processed,
-            total_idle_time_us = total_idle_time.as_micros(),
-            "Storage worker shutting down"
-        );
-
-        #[cfg(feature = "metrics")]
-        self.metrics.record_storage_worker_idle_time(total_idle_time);
-
-        Ok(())
-    }
-}
-
-impl<Factory> ProofWorker<Factory, AccountProofJob>
-where
-    Factory: DatabaseProviderROFactory<Provider: StateProofProvider>,
-{
-    /// Opens a database transaction and serves account proof jobs until the handle is dropped.
-    fn run(&self, worker_id: usize) -> ProviderResult<()> {
-        let provider = self.task_ctx.factory.database_provider_ro()?;
-
-        trace!(target: "trie::proof_task", worker_id, "Account worker started");
-
-        let mut account_proofs_processed = 0u64;
-        let total_idle_time = self.process_jobs(worker_id, provider, |provider, job| {
-            let AccountProofJob { targets, dispatched_at } = job;
-            let _span = debug_span!(
-                target: "trie::proof_task",
-                "Account proof calculation",
-                targets = targets.len(),
-            )
-            .entered();
-            let proof_start = Instant::now();
-
-            let proof = provider.multiproof_v2(
-                MultiProofTargetsV2 {
-                    account_targets: targets,
-                    storage_targets: Default::default(),
-                },
-                true,
-            );
-
-            trace!(
-                target: "trie::proof_task",
-                worker_id,
-                proof_time_us = proof_start.elapsed().as_micros(),
-                dispatch_to_completion_us = dispatched_at.elapsed().as_micros(),
-                "Account proof completed"
-            );
-
-            account_proofs_processed += 1;
-            proof.map_err(|source| ProofJobError::Account { source }.into())
-        })?;
-
-        trace!(
-            target: "trie::proof_task",
-            worker_id,
-            account_proofs_processed,
-            total_idle_time_us = total_idle_time.as_micros(),
-            "Account worker shutting down"
-        );
-
-        #[cfg(feature = "metrics")]
-        self.metrics.record_account_worker_idle_time(total_idle_time);
-
-        Ok(())
-    }
-}
-
-/// A queued storage proof of one account.
+/// A queued storage proof of one or more accounts.
 #[derive(Debug)]
 struct StorageProofJob {
-    hashed_address: B256,
-    targets: Vec<ProofV2Target>,
+    targets: B256Map<Vec<ProofV2Target>>,
     dispatched_at: Instant,
 }
 
