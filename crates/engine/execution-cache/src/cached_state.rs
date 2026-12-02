@@ -1,10 +1,13 @@
 //! Execution cache implementation for block processing.
-use crate::TxPoolPrewarmCacheSnapshot;
-use alloy_primitives::{
-    map::{DefaultHashBuilder, FbBuildHasher},
-    Address, StorageKey, StorageValue, B256,
+use crate::{
+    cache::{
+        extract_addr_words, AccountCache, CodeCache, InsertDelta, InsertPipeline, StorageCache,
+        ACCOUNT_BUCKET_BYTES, CODE_BUCKET_BYTES, CODE_WAYS,
+    },
+    TxPoolPrewarmCacheSnapshot,
 };
-use fixed_cache::{AnyRef, CacheConfig, Stats, StatsHandler};
+use alloy_primitives::{Address, StorageKey, StorageValue, B256};
+use fixed_cache::{AnyRef, StatsHandler};
 use metrics::{Counter, Gauge, Histogram};
 use reth_concurrency::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -15,7 +18,12 @@ use reth_metrics::Metrics;
 use reth_primitives_traits::{Account, Bytecode};
 use reth_storage_api::EvmStateProvider;
 use reth_trie_common::bundle_state::BundleState;
-use std::{cell::Cell, fmt, sync::Arc, time::Duration};
+use std::{
+    cell::Cell,
+    fmt,
+    sync::{atomic::AtomicIsize, Arc},
+    time::Duration,
+};
 use tracing::{debug_span, instrument, trace, warn};
 
 /// Alignment in bytes for entries in the fixed-cache.
@@ -64,15 +72,6 @@ const STORAGE_CACHE_ENTRY_SIZE: usize =
 /// Size in bytes of a single account cache entry.
 const ACCOUNT_CACHE_ENTRY_SIZE: usize = fixed_cache_entry_size::<Address, Option<Account>>();
 
-/// Cache configuration with epoch tracking enabled for O(1) cache invalidation.
-struct EpochCacheConfig;
-impl CacheConfig for EpochCacheConfig {
-    const EPOCHS: bool = true;
-}
-
-/// Type alias for the fixed-cache used for accounts and storage.
-type FixedCache<K, V, H = DefaultHashBuilder> = fixed_cache::Cache<K, V, H, EpochCacheConfig>;
-
 /// A wrapper of a state provider and a shared cache.
 ///
 /// [`CacheFillMode`] controls whether misses populate the shared cache. This is used by background
@@ -110,6 +109,9 @@ pub struct CachedStateProvider<S> {
     /// Optional cache statistics for detailed block logging. Only tracked when slow block
     /// threshold is configured.
     cache_stats: Option<Arc<CacheStats>>,
+
+    /// True when either `metrics` or `cache_stats` is enabled.
+    has_tracking: bool,
 }
 
 impl<S> CachedStateProvider<S> {
@@ -143,6 +145,7 @@ impl<S> CachedStateProvider<S> {
             state_provider,
             caches,
             txpool_snapshot: None,
+            has_tracking: metrics.is_some() || cache_stats.is_some(),
             metrics,
             execution_metric_counts: CacheMetricCounts::new(),
             txpool_metric_counts: CacheMetricCounts::new(),
@@ -157,48 +160,73 @@ impl<S> CachedStateProvider<S> {
         self
     }
 
+    #[inline]
     fn record_account_hit(&self) {
+        if !self.has_tracking {
+            return;
+        }
         self.record_metric(CacheMetricKind::AccountHit);
         if let Some(stats) = &self.cache_stats {
             stats.record_account_hit();
         }
     }
 
+    #[inline]
     fn record_account_miss(&self) {
+        if !self.has_tracking {
+            return;
+        }
         self.record_metric(CacheMetricKind::AccountMiss);
         if let Some(stats) = &self.cache_stats {
             stats.record_account_miss();
         }
     }
 
+    #[inline]
     fn record_storage_hit(&self) {
+        if !self.has_tracking {
+            return;
+        }
         self.record_metric(CacheMetricKind::StorageHit);
         if let Some(stats) = &self.cache_stats {
             stats.record_storage_hit();
         }
     }
 
+    #[inline]
     fn record_storage_miss(&self) {
+        if !self.has_tracking {
+            return;
+        }
         self.record_metric(CacheMetricKind::StorageMiss);
         if let Some(stats) = &self.cache_stats {
             stats.record_storage_miss();
         }
     }
 
+    #[inline]
     fn record_code_hit(&self) {
+        if !self.has_tracking {
+            return;
+        }
         self.record_metric(CacheMetricKind::CodeHit);
         if let Some(stats) = &self.cache_stats {
             stats.record_code_hit();
         }
     }
 
+    #[inline]
     fn record_code_miss(&self) {
+        if !self.has_tracking {
+            return;
+        }
         self.record_metric(CacheMetricKind::CodeMiss);
         if let Some(stats) = &self.cache_stats {
             stats.record_code_miss();
         }
     }
 
+    #[inline]
     fn record_txpool_account_hit(&self) {
         self.record_txpool_metric(CacheMetricKind::AccountHit);
         if let Some(stats) = &self.cache_stats {
@@ -206,6 +234,7 @@ impl<S> CachedStateProvider<S> {
         }
     }
 
+    #[inline]
     fn record_txpool_account_miss(&self) {
         self.record_txpool_metric(CacheMetricKind::AccountMiss);
         if let Some(stats) = &self.cache_stats {
@@ -213,6 +242,7 @@ impl<S> CachedStateProvider<S> {
         }
     }
 
+    #[inline]
     fn record_txpool_storage_hit(&self) {
         self.record_txpool_metric(CacheMetricKind::StorageHit);
         if let Some(stats) = &self.cache_stats {
@@ -220,6 +250,7 @@ impl<S> CachedStateProvider<S> {
         }
     }
 
+    #[inline]
     fn record_txpool_storage_miss(&self) {
         self.record_txpool_metric(CacheMetricKind::StorageMiss);
         if let Some(stats) = &self.cache_stats {
@@ -227,6 +258,7 @@ impl<S> CachedStateProvider<S> {
         }
     }
 
+    #[inline]
     fn record_txpool_code_hit(&self) {
         self.record_txpool_metric(CacheMetricKind::CodeHit);
         if let Some(stats) = &self.cache_stats {
@@ -234,6 +266,7 @@ impl<S> CachedStateProvider<S> {
         }
     }
 
+    #[inline]
     fn record_txpool_code_miss(&self) {
         self.record_txpool_metric(CacheMetricKind::CodeMiss);
         if let Some(stats) = &self.cache_stats {
@@ -743,6 +776,21 @@ impl CacheStats {
     }
 }
 
+const STATS_SHARDS: usize = 8;
+
+#[repr(align(64))]
+#[derive(Debug)]
+struct StatsShard {
+    collisions: AtomicU64,
+    size: AtomicIsize,
+}
+
+impl StatsShard {
+    const fn new() -> Self {
+        Self { collisions: AtomicU64::new(0), size: AtomicIsize::new(0) }
+    }
+}
+
 /// A stats handler for fixed-cache that tracks collisions and size.
 ///
 /// Note: Hits and misses are tracked directly by the [`CachedStateProvider`] via
@@ -759,25 +807,32 @@ impl CacheStats {
 /// Collisions (evicting a different key) don't change size since they replace an existing entry.
 #[derive(Debug)]
 pub struct CacheStatsHandler {
-    collisions: AtomicU64,
-    size: AtomicUsize,
+    shards: [StatsShard; STATS_SHARDS],
     capacity: usize,
 }
 
 impl CacheStatsHandler {
     /// Creates a new stats handler with all counters initialized to zero.
     pub const fn new(capacity: usize) -> Self {
-        Self { collisions: AtomicU64::new(0), size: AtomicUsize::new(0), capacity }
+        Self { shards: [const { StatsShard::new() }; STATS_SHARDS], capacity }
     }
 
     /// Returns the number of cache collisions.
     pub fn collisions(&self) -> u64 {
-        self.collisions.load(Ordering::Relaxed)
+        let mut total = 0u64;
+        for shard in &self.shards {
+            total = total.wrapping_add(shard.collisions.load(Ordering::Relaxed));
+        }
+        total
     }
 
     /// Returns the current size (number of entries).
     pub fn size(&self) -> usize {
-        self.size.load(Ordering::Relaxed)
+        let mut total = 0isize;
+        for shard in &self.shards {
+            total = total.wrapping_add(shard.size.load(Ordering::Relaxed));
+        }
+        total.max(0) as usize
     }
 
     /// Returns the capacity (maximum number of entries).
@@ -787,22 +842,52 @@ impl CacheStatsHandler {
 
     /// Increments the size counter. Called on cache insert.
     pub fn increment_size(&self) {
-        let _ = self.size.fetch_add(1, Ordering::Relaxed);
+        let _ = self.shards[0].size.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Decrements the size counter. Called on cache remove.
     pub fn decrement_size(&self) {
-        let _ = self.size.fetch_sub(1, Ordering::Relaxed);
+        let _ = self.shards[0].size.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Resets size to zero. Called on cache clear.
     pub fn reset_size(&self) {
-        self.size.store(0, Ordering::Relaxed);
+        for shard in &self.shards {
+            shard.size.store(0, Ordering::Relaxed);
+        }
     }
 
     /// Resets collision counter to zero (but not size).
     pub fn reset_stats(&self) {
-        self.collisions.store(0, Ordering::Relaxed);
+        for shard in &self.shards {
+            shard.collisions.store(0, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn record_delta(&self, bucket_idx: usize, delta: InsertDelta) {
+        let shard = &self.shards[bucket_idx & (STATS_SHARDS - 1)];
+        if delta.size_delta != 0 {
+            shard.size.fetch_add(delta.size_delta, Ordering::Relaxed);
+        }
+        if delta.collisions != 0 {
+            shard.collisions.fetch_add(delta.collisions, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn decrement_shard(&self, bucket_idx: usize) {
+        self.shards[bucket_idx & (STATS_SHARDS - 1)].size.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_batch(&self, size_delta: isize, collisions: u64) {
+        if size_delta != 0 {
+            self.shards[0].size.fetch_add(size_delta, Ordering::Relaxed);
+        }
+        if collisions != 0 {
+            self.shards[0].collisions.fetch_add(collisions, Ordering::Relaxed);
+        }
     }
 }
 
@@ -819,7 +904,7 @@ impl<K: PartialEq, V> StatsHandler<K, V> for CacheStatsHandler {
             }
             Some((evicted_key, _)) if evicted_key != key => {
                 // Collision: evicting a different key
-                self.collisions.fetch_add(1, Ordering::Relaxed);
+                self.shards[0].collisions.fetch_add(1, Ordering::Relaxed);
             }
             Some(_) => {
                 // Updating the same key, size unchanged
@@ -895,7 +980,7 @@ impl<S: EvmStateProvider> EvmStateProvider for CachedStateProvider<S> {
                     Ok(nonzero_storage_value(value))
                 }
             }
-        } else if let Some(value) = self.caches.0.storage_cache.get(&(account, storage_key)) {
+        } else if let Some(value) = self.caches.0.storage_cache.get(&account, &storage_key) {
             self.record_storage_hit();
             Ok(nonzero_storage_value(value))
         } else {
@@ -957,22 +1042,22 @@ pub struct ExecutionCache(Arc<ExecutionCacheInner>);
 #[derive(Debug)]
 struct ExecutionCacheInner {
     /// Cache for contract bytecode, keyed by code hash.
-    code_cache: FixedCache<B256, Option<Bytecode>, FbBuildHasher<32>>,
+    code_cache: CodeCache,
 
     /// Flat storage cache: maps `(Address, StorageKey)` to storage value.
-    storage_cache: FixedCache<(Address, StorageKey), StorageValue>,
+    storage_cache: StorageCache,
 
     /// Cache for basic account information (nonce, balance, code hash).
-    account_cache: FixedCache<Address, Option<Account>, FbBuildHasher<20>>,
+    account_cache: AccountCache,
 
-    /// Stats handler for the code cache (shared with the cache via [`Stats`]).
-    code_stats: Arc<CacheStatsHandler>,
+    /// Stats handler for the code cache.
+    code_stats: CacheStatsHandler,
 
-    /// Stats handler for the storage cache (shared with the cache via [`Stats`]).
-    storage_stats: Arc<CacheStatsHandler>,
+    /// Stats handler for the storage cache.
+    storage_stats: CacheStatsHandler,
 
-    /// Stats handler for the account cache (shared with the cache via [`Stats`]).
-    account_stats: Arc<CacheStatsHandler>,
+    /// Stats handler for the account cache.
+    account_stats: CacheStatsHandler,
 
     /// One-time notification when SELFDESTRUCT is encountered
     selfdestruct_encountered: Once,
@@ -1005,21 +1090,39 @@ impl ExecutionCache {
         let storage_cache_size = (total_cache_size * 8888) / 10000; // 88.88% of total
         let account_cache_size = (total_cache_size * 556) / 10000; // 5.56% of total
 
-        let code_capacity = Self::bytes_to_entries(code_cache_size, CODE_CACHE_ENTRY_SIZE);
-        let storage_capacity = Self::bytes_to_entries(storage_cache_size, STORAGE_CACHE_ENTRY_SIZE);
-        let account_capacity = Self::bytes_to_entries(account_cache_size, ACCOUNT_CACHE_ENTRY_SIZE);
+        let base_code_cap = Self::bytes_to_entries(code_cache_size, CODE_CACHE_ENTRY_SIZE);
+        let base_storage_cap = Self::bytes_to_entries(storage_cache_size, STORAGE_CACHE_ENTRY_SIZE);
+        let base_account_cap = Self::bytes_to_entries(account_cache_size, ACCOUNT_CACHE_ENTRY_SIZE);
 
-        let code_stats = Arc::new(CacheStatsHandler::new(code_capacity));
-        let storage_stats = Arc::new(CacheStatsHandler::new(storage_capacity));
-        let account_stats = Arc::new(CacheStatsHandler::new(account_capacity));
+        let base_code_bytes = base_code_cap * FIXED_CACHE_ALIGNMENT;
+        let base_storage_bytes = base_storage_cap * FIXED_CACHE_ALIGNMENT;
+        let base_account_bytes = base_account_cap * FIXED_CACHE_ALIGNMENT;
+        let base_total_bytes = base_code_bytes + base_storage_bytes + base_account_bytes;
+
+        let code_buckets = (base_code_cap / CODE_WAYS).max(1);
+        let code_bytes = code_buckets * CODE_BUCKET_BYTES;
+
+        // Stay strictly within baseline's total allocation for any budget.
+        let rem_bytes = base_total_bytes.saturating_sub(code_bytes + 4096);
+        let base_acct_stor = base_account_bytes + base_storage_bytes;
+        let account_bytes =
+            ((rem_bytes as u128 * base_account_bytes as u128) / base_acct_stor as u128) as usize;
+        let storage_bytes = rem_bytes.saturating_sub(account_bytes);
+
+        let account_buckets = (account_bytes / ACCOUNT_BUCKET_BYTES).max(1);
+
+        let code_cache = CodeCache::new(code_buckets);
+        let storage_cache = StorageCache::new_for_bytes(storage_bytes);
+        let account_cache = AccountCache::new(account_buckets);
+
+        let code_stats = CacheStatsHandler::new(code_cache.capacity());
+        let storage_stats = CacheStatsHandler::new(storage_cache.capacity());
+        let account_stats = CacheStatsHandler::new(account_cache.capacity());
 
         Self(Arc::new(ExecutionCacheInner {
-            code_cache: FixedCache::new(code_capacity, FbBuildHasher::<32>::default())
-                .with_stats(Some(Stats::new(code_stats.clone()))),
-            storage_cache: FixedCache::new(storage_capacity, DefaultHashBuilder::default())
-                .with_stats(Some(Stats::new(storage_stats.clone()))),
-            account_cache: FixedCache::new(account_capacity, FbBuildHasher::<20>::default())
-                .with_stats(Some(Stats::new(account_stats.clone()))),
+            code_cache,
+            storage_cache,
+            account_cache,
             code_stats,
             storage_stats,
             account_stats,
@@ -1038,16 +1141,14 @@ impl ExecutionCache {
         hash: B256,
         f: impl FnOnce() -> Result<Option<Bytecode>, E>,
     ) -> Result<CachedStatus<Option<Bytecode>>, E> {
-        let mut miss = false;
-        let result = self.0.code_cache.get_or_try_insert_with(hash, |_| {
-            miss = true;
-            f()
-        })?;
-
-        if miss {
-            Ok(CachedStatus::NotCached(result))
-        } else {
+        let (hit, bucket_idx, delta, result) = self.0.code_cache.get_or_try_insert_with(hash, f)?;
+        if let Some(delta) = delta {
+            self.0.code_stats.record_delta(bucket_idx, delta);
+        }
+        if hit {
             Ok(CachedStatus::Cached(result))
+        } else {
+            Ok(CachedStatus::NotCached(result))
         }
     }
 
@@ -1058,16 +1159,15 @@ impl ExecutionCache {
         key: StorageKey,
         f: impl FnOnce() -> Result<StorageValue, E>,
     ) -> Result<CachedStatus<StorageValue>, E> {
-        let mut miss = false;
-        let result = self.0.storage_cache.get_or_try_insert_with((address, key), |_| {
-            miss = true;
-            f()
-        })?;
-
-        if miss {
-            Ok(CachedStatus::NotCached(result))
-        } else {
+        let (hit, bucket_idx, delta, result) =
+            self.0.storage_cache.get_or_try_insert_with(&address, &key, f)?;
+        if let Some(delta) = delta {
+            self.0.storage_stats.record_delta(bucket_idx, delta);
+        }
+        if hit {
             Ok(CachedStatus::Cached(result))
+        } else {
+            Ok(CachedStatus::NotCached(result))
         }
     }
 
@@ -1077,32 +1177,35 @@ impl ExecutionCache {
         address: Address,
         f: impl FnOnce() -> Result<Option<Account>, E>,
     ) -> Result<CachedStatus<Option<Account>>, E> {
-        let mut miss = false;
-        let result = self.0.account_cache.get_or_try_insert_with(address, |_| {
-            miss = true;
-            f()
-        })?;
-
-        if miss {
-            Ok(CachedStatus::NotCached(result))
-        } else {
+        let (hit, bucket_idx, delta, result) =
+            self.0.account_cache.get_or_try_insert_with(&address, f)?;
+        if let Some(delta) = delta {
+            self.0.account_stats.record_delta(bucket_idx, delta);
+        }
+        if hit {
             Ok(CachedStatus::Cached(result))
+        } else {
+            Ok(CachedStatus::NotCached(result))
         }
     }
 
     /// Insert storage value into cache.
     pub fn insert_storage(&self, address: Address, key: StorageKey, value: Option<StorageValue>) {
-        self.0.storage_cache.insert((address, key), value.unwrap_or_default());
+        let (bucket_idx, delta) =
+            self.0.storage_cache.insert(&address, &key, value.unwrap_or_default());
+        self.0.storage_stats.record_delta(bucket_idx, delta);
     }
 
     /// Insert code into cache.
     pub fn insert_code(&self, hash: B256, code: Option<Bytecode>) {
-        self.0.code_cache.insert(hash, code);
+        let (bucket_idx, delta) = self.0.code_cache.insert(hash, code);
+        self.0.code_stats.record_delta(bucket_idx, delta);
     }
 
     /// Insert account into cache.
     pub fn insert_account(&self, address: Address, account: Option<Account>) {
-        self.0.account_cache.insert(address, account);
+        let (bucket_idx, delta) = self.0.account_cache.insert(&address, account);
+        self.0.account_stats.record_delta(bucket_idx, delta);
     }
 
     /// Inserts the post-execution state changes into the cache.
@@ -1130,9 +1233,14 @@ impl ExecutionCache {
             debug_span!(target: "engine::tree", "contracts", len = state_updates.contracts.len())
                 .entered();
         // Insert bytecodes
+        let mut code_size_delta = 0isize;
+        let mut code_collisions = 0u64;
         for (code_hash, bytecode) in &state_updates.contracts {
-            self.insert_code(*code_hash, Some(Bytecode(bytecode.clone())));
+            let (_, delta) = self.0.code_cache.insert(*code_hash, Some(Bytecode(bytecode.clone())));
+            code_size_delta += delta.size_delta;
+            code_collisions += delta.collisions;
         }
+        self.0.code_stats.record_batch(code_size_delta, code_collisions);
         drop(_enter);
 
         let _enter = debug_span!(
@@ -1143,6 +1251,11 @@ impl ExecutionCache {
                 state_updates.state.values().map(|account| account.storage.len()).sum::<usize>()
         )
         .entered();
+        // Writes go through software pipelines that prefetch each target bucket well ahead
+        // of the insert, so the random-access cache misses of a large post-state overlap instead
+        // of serializing. Inserts still happen in order, one key at a time.
+        let mut storage_pipe = InsertPipeline::new(&self.0.storage_cache);
+        let mut account_pipe = InsertPipeline::new(&self.0.account_cache);
         for (addr, account) in &state_updates.state {
             // If the account was not modified, as in not changed and not destroyed, then we have
             // nothing to do w.r.t. this particular account and can move on
@@ -1175,7 +1288,11 @@ impl ExecutionCache {
                 }
 
                 if account.info.is_none() {
-                    self.0.account_cache.remove(addr);
+                    account_pipe.flush();
+                    let (bucket_idx, removed) = self.0.account_cache.remove(addr);
+                    if removed {
+                        self.0.account_stats.decrement_shard(bucket_idx);
+                    }
                     continue;
                 }
             }
@@ -1184,19 +1301,39 @@ impl ExecutionCache {
             // error has occurred because this state should be unrepresentable. An account with
             // `None` current info, should be destroyed.
             let Some(ref account_info) = account.info else {
+                storage_pipe.flush();
+                account_pipe.flush();
+                self.0.storage_stats.record_batch(storage_pipe.size_delta, storage_pipe.collisions);
+                self.0.account_stats.record_batch(account_pipe.size_delta, account_pipe.collisions);
                 trace!(target: "engine::caching", ?account, "Account with None account info found in state updates");
                 return Err(())
             };
 
             // Now we iterate over all storage and make updates to the cached storage values
+            let (a0, a1, a2) = extract_addr_words(addr);
             for (key, slot) in &account.storage {
-                self.insert_storage(*addr, (*key).into(), Some(slot.present_value));
+                storage_pipe.push(self.0.storage_cache.prepare_with_addr_words(
+                    a0,
+                    a1,
+                    a2,
+                    key,
+                    &slot.present_value,
+                ));
             }
 
             // Insert will update if present, so we just use the new account info as the new value
             // for the account cache
-            self.insert_account(*addr, Some(Account::from(account_info)));
+            account_pipe.push(self.0.account_cache.prepare_with_words(
+                a0,
+                a1,
+                a2,
+                Some(Account::from(account_info)),
+            ));
         }
+        storage_pipe.flush();
+        account_pipe.flush();
+        self.0.storage_stats.record_batch(storage_pipe.size_delta, storage_pipe.collisions);
+        self.0.account_stats.record_batch(account_pipe.size_delta, account_pipe.collisions);
 
         Ok(())
     }
@@ -1432,7 +1569,7 @@ mod tests {
         // Verify caches are populated
         assert!(caches.0.account_cache.get(&addr1).is_some());
         assert!(caches.0.account_cache.get(&addr2).is_some());
-        assert!(caches.0.storage_cache.get(&(addr1, storage_key)).is_some());
+        assert!(caches.0.storage_cache.get(&addr1, &storage_key).is_some());
 
         let bundle = BundleState {
             // BundleState with a destroyed contract (had code)
@@ -1463,7 +1600,7 @@ mod tests {
         // Verify all caches were cleared
         assert!(caches.0.account_cache.get(&addr1).is_none());
         assert!(caches.0.account_cache.get(&addr2).is_none());
-        assert!(caches.0.storage_cache.get(&(addr1, storage_key)).is_none());
+        assert!(caches.0.storage_cache.get(&addr1, &storage_key).is_none());
     }
 
     #[test]
@@ -1507,7 +1644,7 @@ mod tests {
         // Verify only addr1 was removed, other data is still present
         assert!(caches.0.account_cache.get(&addr1).is_none());
         assert!(caches.0.account_cache.get(&addr2).is_some());
-        assert!(caches.0.storage_cache.get(&(addr1, storage_key)).is_some());
+        assert!(caches.0.storage_cache.get(&addr1, &storage_key).is_some());
     }
 
     #[test]
@@ -1522,7 +1659,7 @@ mod tests {
         let state_provider =
             CachedStateProvider::new_prewarm(provider.into_evm_state_provider(), caches.clone());
         assert_eq!(state_provider.storage(addr, key).unwrap(), None);
-        assert_eq!(caches.0.storage_cache.get(&(addr, key)), Some(U256::ZERO));
+        assert_eq!(caches.0.storage_cache.get(&addr, &key), Some(U256::ZERO));
         drop(state_provider);
         caches.insert_storage(other_addr, other_key, Some(U256::from(42)));
 
@@ -1549,10 +1686,10 @@ mod tests {
         };
 
         assert!(caches.insert_state(&bundle).is_ok());
-        assert_eq!(caches.0.storage_cache.get(&(addr, key)), Some(U256::from(7)));
+        assert_eq!(caches.0.storage_cache.get(&addr, &key), Some(U256::from(7)));
         let cached_account = caches.0.account_cache.get(&addr).flatten().unwrap();
         assert_eq!(cached_account.bytecode_hash, Some(current_info.code_hash));
-        assert_eq!(caches.0.storage_cache.get(&(other_addr, other_key)), Some(U256::from(42)));
+        assert_eq!(caches.0.storage_cache.get(&other_addr, &other_key), Some(U256::from(42)));
     }
 
     #[test]

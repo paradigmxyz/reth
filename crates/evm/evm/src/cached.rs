@@ -63,9 +63,39 @@ impl CachedReads {
     ///
     /// Note: It is expected that both instances are based on the exact same state.
     pub fn extend(&mut self, other: Self) {
-        self.accounts.extend(other.accounts);
-        self.contracts.extend(other.contracts);
-        self.block_hashes.extend(other.block_hashes);
+        if self.accounts.is_empty() {
+            self.accounts = other.accounts;
+        } else if other.accounts.len() > self.accounts.len() {
+            let mut merged = other.accounts;
+            for (k, v) in self.accounts.drain() {
+                merged.entry(k).or_insert(v);
+            }
+            self.accounts = merged;
+        } else {
+            self.accounts.extend(other.accounts);
+        }
+        if self.contracts.is_empty() {
+            self.contracts = other.contracts;
+        } else if other.contracts.len() > self.contracts.len() {
+            let mut merged = other.contracts;
+            for (k, v) in self.contracts.drain() {
+                merged.entry(k).or_insert(v);
+            }
+            self.contracts = merged;
+        } else {
+            self.contracts.extend(other.contracts);
+        }
+        if self.block_hashes.is_empty() {
+            self.block_hashes = other.block_hashes;
+        } else if other.block_hashes.len() > self.block_hashes.len() {
+            let mut merged = other.block_hashes;
+            for (k, v) in self.block_hashes.drain() {
+                merged.entry(k).or_insert(v);
+            }
+            self.block_hashes = merged;
+        } else {
+            self.block_hashes.extend(other.block_hashes);
+        }
     }
 }
 
