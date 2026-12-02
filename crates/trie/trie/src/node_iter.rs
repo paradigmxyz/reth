@@ -1,9 +1,13 @@
 use crate::{
-    hashed_cursor::HashedCursor, trie_cursor::TrieCursor, walker::TrieWalker, Nibbles, TrieType,
+    hashed_cursor::HashedCursor,
+    trie_cursor::TrieCursor,
+    walker::{pack_nibbles_right_padded, TrieWalker},
+    Nibbles, TrieType,
 };
 use alloy_primitives::B256;
 use alloy_trie::proof::AddedRemovedKeys;
 use reth_storage_errors::db::DatabaseError;
+use std::ops::Bound;
 use tracing::{instrument, trace};
 
 /// Represents a branch node in the trie.
@@ -33,15 +37,15 @@ pub enum TrieElement<Value> {
     Leaf(B256, Value),
 }
 
-/// Result of calling [`HashedCursor::seek`].
+/// Buffered hashed cursor lookahead paired with the lower bound of the empty gap before it.
+///
+/// Any seek for `key` within `[lower_bound, entry.key]` (or `[lower_bound, +inf)` when `entry` is
+/// `None`) is guaranteed to return `entry` with the underlying cursor already positioned there.
 #[derive(Debug)]
-struct SeekedHashedEntry<V> {
-    /// The key that was seeked.
-    seeked_key: B256,
-    /// The result of the seek.
-
-    /// If no entry was found for the provided key, this will be [`None`].
-    result: Option<(B256, V)>,
+struct BufferedHashed<V> {
+    lower_bound: Bound<B256>,
+    entry: Option<(B256, V)>,
+    active: bool,
 }
 
 /// Iterates over trie nodes for hash building.
@@ -60,22 +64,13 @@ pub struct TrieNodeIter<C, H: HashedCursor, K> {
     /// used to resume iterating from the last returned leaf node.
     previous_hashed_key: Option<B256>,
 
-    /// Current hashed  entry.
-    current_hashed_entry: Option<(B256, H::Value)>,
+    /// Buffered hashed entry and its covered empty-gap lower bound.
+    buffered_hashed: Option<BufferedHashed<H::Value>>,
     /// Flag indicating whether we should check the current walker key.
     should_check_walker_key: bool,
 
-    /// The last seeked hashed entry.
-    ///
-    /// We use it to not seek the same hashed entry twice, and instead reuse it.
-    last_seeked_hashed_entry: Option<SeekedHashedEntry<H::Value>>,
-
     #[cfg(feature = "metrics")]
     metrics: crate::metrics::TrieNodeIterMetrics,
-    /// Stores the result of the last successful [`Self::next_hashed_entry`], used to avoid a
-    /// redundant [`Self::seek_hashed_entry`] call if the walker points to the same key that
-    /// was just returned by `next()`.
-    last_next_result: Option<(B256, H::Value)>,
 }
 
 impl<C, H: HashedCursor, K> TrieNodeIter<C, H, K>
@@ -101,12 +96,10 @@ where
             hashed_cursor,
             trie_type,
             previous_hashed_key: None,
-            current_hashed_entry: None,
+            buffered_hashed: None,
             should_check_walker_key: false,
-            last_seeked_hashed_entry: None,
             #[cfg(feature = "metrics")]
             metrics: crate::metrics::TrieNodeIterMetrics::new(trie_type),
-            last_next_result: None,
         }
     }
 
@@ -119,59 +112,59 @@ where
         self
     }
 
-    /// Seeks the hashed cursor to the given key.
-    ///
-    /// If the key is the same as the last seeked key, the result of the last seek is returned.
-    ///
-    /// If `metrics` feature is enabled, it also updates the metrics.
-    fn seek_hashed_entry(&mut self, key: B256) -> Result<Option<(B256, H::Value)>, DatabaseError> {
-        if let Some((last_key, _)) = self.last_next_result.as_ref() &&
-            *last_key == key
-        {
-            trace!(target: "trie::node_iter", seek_key = ?key, "reusing result from last next() call instead of seeking");
-            let result = self.last_next_result.take();
-            self.last_seeked_hashed_entry =
-                Some(SeekedHashedEntry { seeked_key: key, result: result.clone() });
-
-            return Ok(result);
-        }
-
-        if let Some(entry) = self
-            .last_seeked_hashed_entry
-            .as_ref()
-            .filter(|entry| entry.seeked_key == key)
-            .map(|entry| entry.result.clone())
-        {
-            #[cfg(feature = "metrics")]
-            self.metrics.inc_leaf_nodes_same_seeked();
-            return Ok(entry);
+    /// Positions the buffered hashed entry at the first entry `>= key`, reusing the buffered
+    /// lookahead whenever `key` falls inside its proven gap `[lower_bound, entry.key]`.
+    #[inline]
+    fn seek_hashed_entry(&mut self, key: B256) -> Result<(), DatabaseError> {
+        if let Some(buf) = self.buffered_hashed.as_mut() {
+            let covers_lower = match buf.lower_bound {
+                Bound::Included(lb) => key >= lb,
+                Bound::Excluded(lb) => key > lb,
+                Bound::Unbounded => false,
+            };
+            let covers_upper = match &buf.entry {
+                Some((ek, _)) => key <= *ek,
+                None => true,
+            };
+            if covers_lower && covers_upper {
+                #[cfg(feature = "metrics")]
+                if buf.lower_bound == Bound::Included(key) {
+                    self.metrics.inc_leaf_nodes_same_seeked();
+                }
+                buf.active = buf.entry.is_some();
+                return Ok(())
+            }
         }
 
         trace!(target: "trie::node_iter", ?key, "performing hashed cursor seek");
-        let result = self.hashed_cursor.seek(key)?;
-        self.last_seeked_hashed_entry =
-            Some(SeekedHashedEntry { seeked_key: key, result: result.clone() });
-
+        let entry = self.hashed_cursor.seek(key)?;
         #[cfg(feature = "metrics")]
-        {
-            self.metrics.inc_leaf_nodes_seeked();
-        }
-        Ok(result)
+        self.metrics.inc_leaf_nodes_seeked();
+
+        let active = entry.is_some();
+        self.buffered_hashed =
+            Some(BufferedHashed { lower_bound: Bound::Included(key), entry, active });
+        Ok(())
     }
 
-    /// Advances the hashed cursor to the next entry.
+    /// Takes the active buffered entry and advances the hashed cursor to the entry after it.
     ///
-    /// If `metrics` feature is enabled, it also updates the metrics.
-    fn next_hashed_entry(&mut self) -> Result<Option<(B256, H::Value)>, DatabaseError> {
+    /// The new buffered entry is the cursor's next entry, so the gap `(taken_key, next_key]`
+    /// holds no other entry and seeks into it can reuse the buffer.
+    #[inline]
+    fn take_buffered_and_advance(&mut self) -> Result<Option<(B256, H::Value)>, DatabaseError> {
+        let Some(buf) = self.buffered_hashed.as_mut().filter(|buf| buf.active) else {
+            return Ok(None)
+        };
+        let (hashed_key, value) = buf.entry.take().expect("active implies Some");
         let next = self.hashed_cursor.next()?;
-
-        self.last_next_result = next.clone();
-
         #[cfg(feature = "metrics")]
-        {
-            self.metrics.inc_leaf_nodes_advanced();
-        }
-        Ok(next)
+        self.metrics.inc_leaf_nodes_advanced();
+
+        buf.lower_bound = Bound::Excluded(hashed_key);
+        buf.active = next.is_some();
+        buf.entry = next;
+        Ok(Some((hashed_key, value)))
     }
 }
 
@@ -203,39 +196,60 @@ where
     pub fn try_next(
         &mut self,
     ) -> Result<Option<TrieElement<<H as HashedCursor>::Value>>, DatabaseError> {
+        // Fast path when the trie walker is exhausted (e.g. empty trie tables on full rebuild):
+        // stream remaining hashed entries directly without walker checks.
+        if self.walker.stack.is_empty() && self.previous_hashed_key.is_none() {
+            // With an empty walker stack, `walker.key()` is `None` and there is no next unprocessed
+            // prefix, so the main loop below would only return the remaining hashed entries.
+            return Ok(self.take_buffered_and_advance()?.map(|(hashed_key, value)| {
+                #[cfg(feature = "metrics")]
+                self.metrics.inc_leaf_nodes_returned();
+                TrieElement::Leaf(hashed_key, value)
+            }))
+        }
+
         loop {
             // If the walker has a key...
-            if let Some(key) = self.walker.key() {
-                // Ensure that the current walker key shouldn't be checked and there's no previous
-                // hashed key
-                if !self.should_check_walker_key && self.previous_hashed_key.is_none() {
-                    // Make sure we check the next walker key, because we only know we can skip the
-                    // current one.
-                    self.should_check_walker_key = true;
-                    // If it's possible to skip the current node in the walker, return a branch node
-                    if self.walker.can_skip_current_node {
-                        #[cfg(feature = "metrics")]
-                        self.metrics.inc_branch_nodes_returned();
-                        return Ok(Some(TrieElement::Branch(TrieBranchNode::new(
-                            *key,
-                            self.walker.hash().unwrap(),
-                            self.walker.children_are_in_trie(),
-                        ))))
-                    }
+            if !self.should_check_walker_key &&
+                self.previous_hashed_key.is_none() &&
+                let Some(key) = self.walker.key()
+            {
+                // Make sure we check the next walker key, because we only know we can skip the
+                // current one.
+                self.should_check_walker_key = true;
+                // If it's possible to skip the current node in the walker, return a branch node
+                if self.walker.can_skip_current_node {
+                    #[cfg(feature = "metrics")]
+                    self.metrics.inc_branch_nodes_returned();
+                    return Ok(Some(TrieElement::Branch(TrieBranchNode::new(
+                        *key,
+                        self.walker.hash().unwrap(),
+                        self.walker.children_are_in_trie(),
+                    ))))
                 }
             }
 
-            // If there's a hashed entry...
-            if let Some((hashed_key, value)) = self.current_hashed_entry.take() {
-                // Check if the walker's key is less than the key of the current hashed entry
-                if self.walker.key().is_some_and(|key| key < &Nibbles::unpack(hashed_key)) {
+            // If there's an active buffered hashed entry...
+            if let Some(buf) = self.buffered_hashed.as_mut() &&
+                buf.active
+            {
+                let hashed_key = buf.entry.as_ref().expect("active implies Some").0;
+                // Check if the walker's key is less than the key of the current hashed entry.
+                // Keep the buffered entry intact so subsequent seeks within its range hit cache.
+                if self
+                    .walker
+                    .key()
+                    .is_some_and(|key| key < &Nibbles::unpack_array(hashed_key.as_ref()))
+                {
+                    buf.active = false;
                     self.should_check_walker_key = false;
                     continue
                 }
 
-                // Set the next hashed entry as a leaf node and return
+                // Consume the leaf and advance the hashed cursor to the next entry.
                 trace!(target: "trie::node_iter", ?hashed_key, "next hashed entry");
-                self.current_hashed_entry = self.next_hashed_entry()?;
+                let (hashed_key, value) =
+                    self.take_buffered_and_advance()?.expect("buffered entry is active");
 
                 #[cfg(feature = "metrics")]
                 self.metrics.inc_leaf_nodes_returned();
@@ -247,20 +261,31 @@ where
                 Some(hashed_key) => {
                     trace!(target: "trie::node_iter", ?hashed_key, "seeking to the previous hashed entry");
                     // Seek to the previous hashed key and get the next hashed entry
-                    self.seek_hashed_entry(hashed_key)?;
-                    self.current_hashed_entry = self.next_hashed_entry()?;
+                    let seeked = self.hashed_cursor.seek(hashed_key)?;
+                    #[cfg(feature = "metrics")]
+                    self.metrics.inc_leaf_nodes_seeked();
+                    let next = self.hashed_cursor.next()?;
+                    #[cfg(feature = "metrics")]
+                    self.metrics.inc_leaf_nodes_advanced();
+                    let active = next.is_some();
+                    // `next` is the first entry after the one the seek landed on, so only the gap
+                    // after that entry is proven empty (it equals `hashed_key` when resuming
+                    // from a returned leaf).
+                    let lower_bound = seeked.map_or(hashed_key, |(key, _)| key);
+                    self.buffered_hashed = Some(BufferedHashed {
+                        lower_bound: Bound::Excluded(lower_bound),
+                        entry: next,
+                        active,
+                    });
                 }
                 None => {
-                    // Get the seek key and set the current hashed entry based on walker's next
-                    // unprocessed key
-                    let (seek_key, seek_prefix) = match self.walker.next_unprocessed_key() {
-                        Some(key) => key,
-                        None => break, // no more keys
+                    let Some(seek_prefix) = self.walker.next_unprocessed_prefix() else {
+                        break // no more keys
                     };
 
                     trace!(
                         target: "trie::node_iter",
-                        ?seek_key,
+                        ?seek_prefix,
                         can_skip_current_node = self.walker.can_skip_current_node,
                         last = ?self.walker.stack.last(),
                         "seeking to the next unprocessed hashed entry"
@@ -287,7 +312,7 @@ where
                     {
                         trace!(
                             target: "trie::node_iter",
-                            ?seek_key,
+                            ?seek_prefix,
                             walker_hash = ?self.walker.maybe_hash(),
                             "skipping hashed seek"
                         );
@@ -296,7 +321,8 @@ where
                         continue
                     }
 
-                    self.current_hashed_entry = self.seek_hashed_entry(seek_key)?;
+                    let seek_key = pack_nibbles_right_padded(&seek_prefix);
+                    self.seek_hashed_entry(seek_key)?;
                 }
             }
         }
@@ -384,6 +410,161 @@ mod tests {
         trie_updates.finalize(hash_builder, Default::default(), Default::default());
 
         trie_updates.account_nodes
+    }
+
+    /// Deterministic xorshift64 so the key generators below don't depend on `rand`'s API.
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    fn random_b256(state: &mut u64) -> B256 {
+        let mut out = [0u8; 32];
+        for chunk in out.chunks_mut(8) {
+            chunk.copy_from_slice(&xorshift(state).to_be_bytes());
+        }
+        B256::from(out)
+    }
+
+    /// Edge-case keys plus random ones.
+    fn test_keys(state: &mut u64, random: usize) -> Vec<B256> {
+        let mut keys = vec![
+            B256::ZERO,
+            B256::repeat_byte(0xff),
+            B256::repeat_byte(0x0f),
+            B256::repeat_byte(0xf0),
+            B256::with_last_byte(0x01),
+            B256::with_last_byte(0x10),
+            b256!("0x8000000000000000000000000000000000000000000000000000000000000000"),
+            b256!("0x0000000000000000000000000000000100000000000000000000000000000000"),
+            b256!("0xfffffffffffffffffffffffffffffffeffffffffffffffffffffffffffffffff"),
+        ];
+        keys.extend((0..random).map(|_| random_b256(state)));
+        keys
+    }
+
+    #[test]
+    fn pack_nibbles_right_padded_matches_pack() {
+        let mut state = 0x9e37_79b9_7f4a_7c15;
+        for key in test_keys(&mut state, 64) {
+            let full = Nibbles::unpack(key);
+            for len in 0..=64 {
+                let nibbles = full.slice(..len);
+                assert_eq!(
+                    pack_nibbles_right_padded(&nibbles),
+                    B256::right_padding_from(&nibbles.pack()),
+                    "{nibbles:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unpack_array_comparison_matches_unpack() {
+        let mut state = 0x2545_f491_4f6c_dd1d;
+        let keys = test_keys(&mut state, 32);
+        for hashed_key in &keys {
+            let unpacked = Nibbles::unpack(hashed_key);
+            let unpacked_array = Nibbles::unpack_array(hashed_key.as_ref());
+            assert_eq!(unpacked_array, unpacked);
+            for walker_source in &keys {
+                // Walker keys that are prefixes of the hashed key and unrelated walker keys.
+                for full in [unpacked, Nibbles::unpack(walker_source)] {
+                    for len in 0..=64 {
+                        let walker_key = full.slice(..len);
+                        assert_eq!(
+                            walker_key < unpacked_array,
+                            walker_key < unpacked,
+                            "{walker_key:?} vs {hashed_key}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Random seeks and leaf consumptions through the buffered lookahead must always match a
+    /// fresh seek of the same key, including seeks that reuse the buffered gap.
+    #[test]
+    fn buffered_hashed_matches_fresh_seek() {
+        let mut state = 0xdead_beef_cafe_f00d;
+        for _ in 0..64 {
+            // Cluster keys under a few prefixes so gaps and exact hits are common.
+            let prefixes = test_keys(&mut state, 4);
+            let entries: BTreeMap<B256, Account> = (0..(xorshift(&mut state) % 48))
+                .map(|i| {
+                    let mut key = random_b256(&mut state);
+                    let prefix = prefixes[xorshift(&mut state) as usize % prefixes.len()];
+                    let shared = (xorshift(&mut state) % 32) as usize;
+                    key.0[..shared].copy_from_slice(&prefix.0[..shared]);
+                    (key, Account { nonce: i, ..Default::default() })
+                })
+                .collect();
+            let keys = entries.keys().copied().collect::<Vec<_>>();
+            let factory = MockHashedCursorFactory::new(entries.clone(), B256Map::default());
+            let walker =
+                TrieWalker::<_>::state_trie(NoopAccountTrieCursor, Default::default()).unwrap();
+            let mut iter =
+                TrieNodeIter::state_trie(walker, factory.hashed_account_cursor().unwrap());
+
+            let expected_from = |key: B256| entries.range(key..).next().map(|(k, v)| (*k, *v));
+            for _ in 0..256 {
+                match xorshift(&mut state) % 4 {
+                    0 | 1 => {
+                        // Seek an existing key, a neighbour of one, a recent buffered key or a
+                        // random key.
+                        let key = match (xorshift(&mut state) % 4, keys.is_empty()) {
+                            (0, false) => keys[xorshift(&mut state) as usize % keys.len()],
+                            (1, false) => {
+                                let key = keys[xorshift(&mut state) as usize % keys.len()];
+                                let mut bytes = key.0;
+                                bytes[31] = bytes[31].wrapping_add(1);
+                                B256::from(bytes)
+                            }
+                            (2, _) => {
+                                match iter.buffered_hashed.as_ref().map(|buf| buf.lower_bound) {
+                                    Some(Bound::Excluded(k) | Bound::Included(k)) => k,
+                                    _ => random_b256(&mut state),
+                                }
+                            }
+                            _ => random_b256(&mut state),
+                        };
+                        iter.seek_hashed_entry(key).unwrap();
+                        let buf = iter.buffered_hashed.as_ref().unwrap();
+                        let expected = expected_from(key);
+                        assert_eq!(buf.entry, expected, "seek {key}");
+                        assert_eq!(buf.active, expected.is_some());
+                    }
+                    2 => {
+                        let before = iter
+                            .buffered_hashed
+                            .as_ref()
+                            .filter(|buf| buf.active)
+                            .and_then(|buf| buf.entry);
+                        let taken = iter.take_buffered_and_advance().unwrap();
+                        assert_eq!(taken, before);
+                        if let Some((key, _)) = taken {
+                            // The cursor must have been positioned on the taken entry.
+                            let buf = iter.buffered_hashed.as_ref().unwrap();
+                            let successor = entries
+                                .range((Bound::Excluded(key), Bound::Unbounded))
+                                .next()
+                                .map(|(k, v)| (*k, *v));
+                            assert_eq!(buf.entry, successor);
+                            assert_eq!(buf.active, successor.is_some());
+                        }
+                    }
+                    _ => {
+                        // The walker key sorted before the buffered entry.
+                        if let Some(buf) = iter.buffered_hashed.as_mut() {
+                            buf.active = false;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[reth_concurrency::test]
