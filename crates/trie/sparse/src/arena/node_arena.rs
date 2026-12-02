@@ -119,6 +119,35 @@ impl NodeArena {
         &self.blinded
     }
 
+    /// Hints the CPU to start loading the node slot at `idx` into cache.
+    ///
+    /// Has no effect on non-x86_64 targets.
+    #[inline(always)]
+    pub(super) fn prefetch_node(&self, idx: Index) {
+        prefetch_range(
+            self.nodes.as_ptr().wrapping_add(idx.get()).cast::<u8>(),
+            size_of::<ArenaSparseNode>(),
+        );
+    }
+
+    /// Hints the CPU to start loading the node slot or blinded RLP referenced by `child` into
+    /// cache.
+    ///
+    /// Has no effect on non-x86_64 targets.
+    #[inline(always)]
+    pub(super) fn prefetch_child(&self, child: BranchChild) {
+        match child.revealed_index() {
+            Some(idx) => self.prefetch_node(idx),
+            None => prefetch_range(
+                self.blinded
+                    .as_ptr()
+                    .wrapping_add((child.0 & !BranchChild::BLINDED) as usize)
+                    .cast::<u8>(),
+                size_of::<RlpNode>(),
+            ),
+        }
+    }
+
     /// Pre-reserves capacity before revealing a batch of proof nodes into a small/fresh arena.
     #[inline]
     pub(super) fn reserve_for_reveal(&mut self, num_nodes: usize) {
@@ -477,6 +506,30 @@ impl fmt::Debug for BranchChild {
             None => write!(f, "Revealed({})", self.0),
         }
     }
+}
+
+/// Hints the CPU to start loading the `len` bytes at `ptr` into all cache levels.
+///
+/// The address is only a hint: it is never dereferenced, and may be dangling or out of bounds.
+#[inline(always)]
+fn prefetch_range(ptr: *const u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        let ptr = ptr.cast::<i8>();
+        // SAFETY: a prefetch has no architectural side effects and never faults, whatever the
+        // address, so any pointer value is sound here.
+        #[allow(unused_unsafe)]
+        unsafe {
+            _mm_prefetch::<_MM_HINT_T0>(ptr);
+            if len > 128 {
+                _mm_prefetch::<_MM_HINT_T0>(ptr.wrapping_add(64));
+            }
+            _mm_prefetch::<_MM_HINT_T0>(ptr.wrapping_add(len - 1));
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (ptr, len);
 }
 
 /// Reclaims capacity after a large contraction while leaving room for subsequent growth.

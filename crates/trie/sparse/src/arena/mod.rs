@@ -121,6 +121,38 @@ fn node_state_ref(arena: &NodeArena, idx: Index) -> Option<&ArenaSparseNodeState
     }
 }
 
+/// Distance, in branches, at which the per-level encoding loop prefetches a pending branch's
+/// children while encoding an earlier branch of the same level.
+const PREFETCH_CHILDREN_AHEAD: usize = 2;
+
+/// Distance, in branches, at which the per-level encoding loop prefetches a pending branch's own
+/// node slot, so that reading its children for [`PREFETCH_CHILDREN_AHEAD`] does not stall.
+const PREFETCH_BRANCH_AHEAD: usize = 4;
+
+/// Distance, in leaves, at which leaf hashing prefetches a pending leaf's node slot.
+const PREFETCH_LEAF_AHEAD: usize = 4;
+
+/// Hints the CPU to start loading the revealed children of branch `b` in `arena`.
+#[inline(always)]
+fn prefetch_revealed_children(arena: &NodeArena, b: &ArenaSparseNodeBranch) {
+    for child in &b.children {
+        if let Some(idx) = child.revealed_index() {
+            arena.prefetch_node(idx);
+        }
+    }
+}
+
+/// Hints the CPU to start loading every child (revealed node slot or blinded RLP) of the branch
+/// at `branch_idx` in `arena`.
+#[inline(always)]
+fn prefetch_branch_children(arena: &NodeArena, branch_idx: Index) {
+    if let ArenaSparseNode::Branch(b) = &arena.nodes_slice()[branch_idx.get()] {
+        for &child in &b.children {
+            arena.prefetch_child(child);
+        }
+    }
+}
+
 /// Returns whether a node should contribute a bit in its parent's tree mask.
 fn node_tree_mask_bit(arena: &NodeArena, idx: Index) -> bool {
     match &arena[idx] {
@@ -1764,6 +1796,9 @@ impl ArenaParallelSparseTrie {
                     logical_path_len: root_logical_len,
                 });
                 let nodes = arena.nodes_slice();
+                if let ArenaSparseNode::Branch(b) = &nodes[root_branch_idx.get()] {
+                    prefetch_revealed_children(arena, b);
+                }
 
                 while let Some(frame) = dfs_stack.last_mut() {
                     let b = match &nodes[frame.branch_idx.get()] {
@@ -1810,6 +1845,7 @@ impl ArenaParallelSparseTrie {
                                     let parent_len = frame.logical_path_len;
                                     let child_len = parent_len + 1;
                                     let child_mask = cb.state_mask.get();
+                                    prefetch_revealed_children(arena, cb);
                                     if record_updates {
                                         cur_path.truncate(parent_len as usize);
                                         cur_path.push_unchecked(nibble);
@@ -1838,6 +1874,7 @@ impl ArenaParallelSparseTrie {
                                     let child_len = parent_len + 1 + key.len() as u8;
                                     let child_mask = cb.state_mask.get();
                                     let ext_branch = *ext_branch_idx;
+                                    prefetch_revealed_children(arena, cb);
                                     if record_updates {
                                         cur_path.truncate(parent_len as usize);
                                         cur_path.push_unchecked(nibble);
@@ -1919,7 +1956,10 @@ impl ArenaParallelSparseTrie {
         if !pending_leaves.is_empty() {
             let mut spill_buf = Vec::new();
             let mut done_batch = [MaybeUninit::<(HashTag, B256)>::uninit(); 8];
-            for &leaf in &pending_leaves {
+            for (i, &leaf) in pending_leaves.iter().enumerate() {
+                if let Some(ahead) = pending_leaves.get(i + PREFETCH_LEAF_AHEAD) {
+                    targets[ahead.target_idx as usize].arena.prefetch_node(ahead.node_idx);
+                }
                 let mut n_done = 0usize;
                 let embedded = {
                     let target = &targets[leaf.target_idx as usize];
@@ -2015,7 +2055,27 @@ impl ArenaParallelSparseTrie {
                 continue;
             }
 
-            for pb in level {
+            for ahead in level.iter().take(PREFETCH_BRANCH_AHEAD) {
+                let arena = &*targets[ahead.target_idx as usize].arena;
+                arena.prefetch_node(ahead.branch_idx);
+            }
+            for ahead in level.iter().take(PREFETCH_CHILDREN_AHEAD) {
+                prefetch_branch_children(
+                    targets[ahead.target_idx as usize].arena,
+                    ahead.branch_idx,
+                );
+            }
+
+            for (i, pb) in level.iter().enumerate() {
+                if let Some(ahead) = level.get(i + PREFETCH_BRANCH_AHEAD) {
+                    targets[ahead.target_idx as usize].arena.prefetch_node(ahead.branch_idx);
+                }
+                if let Some(ahead) = level.get(i + PREFETCH_CHILDREN_AHEAD) {
+                    prefetch_branch_children(
+                        targets[ahead.target_idx as usize].arena,
+                        ahead.branch_idx,
+                    );
+                }
                 let (branch_rlp_start, branch_rlp_end, node_epoch) = {
                     let target = &mut targets[pb.target_idx as usize];
                     let nodes = target.arena.nodes_slice();
