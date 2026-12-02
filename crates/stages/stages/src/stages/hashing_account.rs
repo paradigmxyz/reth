@@ -3,9 +3,10 @@ use reth_concurrency::sync::rayon::{self, prelude::*};
 use reth_config::config::{EtlConfig, HashingConfig};
 use reth_db_api::{
     cursor::{DbCursorRO, DbCursorRW},
+    table::Table,
     tables,
     transaction::{DbTx, DbTxMut},
-    RawKey, RawTable, RawValue,
+    RawValue, Tables,
 };
 use reth_etl::Collector;
 use reth_primitives_traits::Account;
@@ -17,6 +18,7 @@ use reth_stages_api::{
 use reth_storage_errors::provider::ProviderResult;
 use std::{
     fmt::Debug,
+    marker::PhantomData,
     ops::{Range, RangeInclusive},
 };
 use tracing::*;
@@ -29,6 +31,21 @@ const CLEAN_BATCH_SIZE: usize = 16 * 1024;
 
 /// Number of addresses hashed per rayon task.
 const HASH_CHUNK_SIZE: usize = 1024;
+
+/// A view of the non-`DUPSORT` table `T` whose values are read and written compressed, so that the
+/// clean path copies accounts from `PlainAccountState` to `HashedAccounts` without decompressing
+/// and compressing them.
+#[derive(Debug)]
+struct CompressedValues<T>(PhantomData<T>);
+
+impl<T: Table> Table for CompressedValues<T> {
+    const NAME: &'static str = T::NAME;
+    const DUPSORT: bool = false;
+    const TABLE: Option<Tables> = T::TABLE;
+
+    type Key = T::Key;
+    type Value = RawValue<T::Value>;
+}
 
 /// Account hashing stage hashes plain account.
 /// This is preparation before generating intermediate hashes and calculating Merkle tree root.
@@ -178,18 +195,22 @@ where
             // clear table, load all accounts and hash them
             tx.clear::<tables::HashedAccounts>()?;
 
-            let mut accounts_cursor = tx.cursor_read::<RawTable<tables::PlainAccountState>>()?;
+            let mut accounts_cursor =
+                tx.cursor_read::<CompressedValues<tables::PlainAccountState>>()?;
             let mut collector =
                 Collector::new(self.etl_config.file_size, self.etl_config.dir.clone());
             collect_hashed_accounts(&mut accounts_cursor, &mut collector)?;
             info!(target: "sync::stages::hashing_account", "Hashed {} entries", collector.len());
 
             let mut hashed_account_cursor =
-                tx.cursor_write::<RawTable<tables::HashedAccounts>>()?;
+                tx.cursor_write::<CompressedValues<tables::HashedAccounts>>()?;
 
             let total_hashes = collector.len();
             let interval = (total_hashes / 10).max(1);
-            for (index, item) in collector.iter()?.enumerate() {
+            let mut index = 0usize;
+            // Reused for every account, so that appending doesn't allocate.
+            let mut value = Vec::new();
+            collector.for_each_sorted(|hashed_address, account| -> Result<(), StageError> {
                 if index > 0 && index.is_multiple_of(interval) {
                     info!(
                         target: "sync::stages::hashing_account",
@@ -197,11 +218,15 @@ where
                         "Inserting hashes"
                     );
                 }
+                index += 1;
 
-                let (key, value) = item?;
-                hashed_account_cursor
-                    .append(RawKey::<B256>::from_vec(key), &RawValue::<Account>::from_vec(value))?;
-            }
+                value.clear();
+                value.extend_from_slice(account);
+                let account = RawValue::from_vec(std::mem::take(&mut value));
+                hashed_account_cursor.append(B256::from_slice(hashed_address), &account)?;
+                value = account.into_value();
+                Ok(())
+            })?;
 
             let checkpoint = StageCheckpoint::new(input.target())
                 .with_account_hashing_stage_checkpoint(AccountHashingCheckpoint {
@@ -335,11 +360,11 @@ fn hash_changed_accounts<TX: DbTx + DbTxMut>(
     Ok(())
 }
 
-/// A batch of raw plain accounts and the hashes of their addresses.
+/// A batch of plain accounts and the hashes of their addresses.
 #[derive(Default)]
 struct AccountBatch {
-    /// Raw `PlainAccountState` entries, in table order.
-    accounts: Vec<(RawKey<Address>, RawValue<Account>)>,
+    /// `PlainAccountState` entries with compressed accounts, in table order.
+    accounts: Vec<(Address, RawValue<Account>)>,
     /// `keccak256` of each address in `accounts`, filled by [`Self::hash`].
     hashes: Vec<B256>,
 }
@@ -348,7 +373,7 @@ impl AccountBatch {
     /// Replaces the batch with the next [`CLEAN_BATCH_SIZE`] entries of `walker`.
     fn read<I, E>(&mut self, walker: &mut I) -> Result<(), StageError>
     where
-        I: Iterator<Item = Result<(RawKey<Address>, RawValue<Account>), E>>,
+        I: Iterator<Item = Result<(Address, RawValue<Account>), E>>,
         StageError: From<E>,
     {
         self.accounts.clear();
@@ -366,7 +391,7 @@ impl AccountBatch {
             .zip(self.hashes.par_chunks_mut(HASH_CHUNK_SIZE))
             .for_each(|(accounts, hashes)| {
                 for ((address, _), hash) in accounts.iter().zip(hashes) {
-                    *hash = keccak256(address.raw_key());
+                    *hash = keccak256(address);
                 }
             });
     }
@@ -383,8 +408,8 @@ impl AccountBatch {
     }
 }
 
-/// Hashes every address in `PlainAccountState` and inserts it into `collector` with its raw
-/// account value.
+/// Hashes every address in `PlainAccountState` and inserts it into `collector` with its compressed
+/// account.
 ///
 /// Accounts are read in batches of [`CLEAN_BATCH_SIZE`]. While the rayon pool hashes one batch,
 /// this thread inserts the previous batch into `collector` and reads the next one, so reading,
@@ -394,7 +419,7 @@ fn collect_hashed_accounts<C>(
     collector: &mut Collector<B256, RawValue<Account>>,
 ) -> Result<(), StageError>
 where
-    C: DbCursorRO<RawTable<tables::PlainAccountState>>,
+    C: DbCursorRO<CompressedValues<tables::PlainAccountState>>,
 {
     let mut walker = cursor.walk(None)?.fuse();
     let [mut hashed, mut current, mut next] = std::array::from_fn(|_| AccountBatch::default());
@@ -448,6 +473,7 @@ mod tests {
     };
     use alloy_primitives::U256;
     use assert_matches::assert_matches;
+    use reth_db_api::RawTable;
     use reth_primitives_traits::Account;
     use reth_provider::providers::StaticFileWriter;
     use reth_stages_api::StageUnitCheckpoint;

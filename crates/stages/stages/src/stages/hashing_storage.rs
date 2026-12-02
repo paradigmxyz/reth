@@ -112,8 +112,9 @@ where
 
             let total_hashes = collector.len();
             let interval = (total_hashes / 10).max(1);
+            let mut index = 0usize;
             let mut cursor = tx.cursor_dup_write::<tables::HashedStorages>()?;
-            for (index, item) in collector.iter()?.enumerate() {
+            collector.for_each_sorted(|addr_key, value| -> Result<(), StageError> {
                 if index > 0 && index.is_multiple_of(interval) {
                     info!(
                         target: "sync::stages::hashing_storage",
@@ -121,16 +122,17 @@ where
                         "Inserting hashes"
                     );
                 }
+                index += 1;
 
-                let (addr_key, value) = item?;
                 cursor.append_dup(
                     B256::from_slice(&addr_key[..32]),
                     StorageEntry {
                         key: B256::from_slice(&addr_key[32..]),
-                        value: CompactU256::decompress_owned(value)?.into(),
+                        value: CompactU256::decompress(value)?.into(),
                     },
                 )?;
-            }
+                Ok(())
+            })?;
 
             let checkpoint = StageCheckpoint::new(input.target())
                 .with_storage_hashing_stage_checkpoint(StorageHashingCheckpoint {
@@ -263,7 +265,7 @@ impl StorageBatch {
         collector: &mut Collector<Vec<u8>, CompactU256>,
     ) -> Result<(), StageError> {
         for (key, (_, entry)) in self.keys.iter().zip(self.entries.drain(..)) {
-            collector.insert(key.to_vec(), CompactU256::from(entry.value))?;
+            collector.insert_encoded(key, CompactU256::from(entry.value))?;
         }
         Ok(())
     }

@@ -124,8 +124,14 @@ where
 
     /// Insert an entry into the collector.
     pub fn insert(&mut self, key: K, value: V) -> io::Result<()> {
-        let key = key.encode();
-        let key = key.as_ref();
+        self.insert_encoded(key.encode().as_ref(), value)
+    }
+
+    /// Insert an entry whose key is already encoded, such as a key concatenated from several
+    /// hashes, without allocating it.
+    ///
+    /// `key` must be what [`Encode::encode`] returns for a key of type `K`.
+    pub fn insert_encoded(&mut self, key: &[u8], value: V) -> io::Result<()> {
         let offset = self.arena.len();
         self.arena.extend_from_slice(key);
         let value_len = if let Some(value) = value.uncompressable_ref() {
@@ -190,6 +196,58 @@ where
     /// The keys and values have been pre-encoded, meaning they *SHOULD NOT* be encoded or
     /// compressed again.
     pub fn iter(&mut self) -> std::io::Result<EtlIter<'_>> {
+        let mut runs = self.sorted_runs()?;
+        let heap = merge_heap(&mut runs)?;
+        Ok(EtlIter { heap, runs })
+    }
+
+    /// Calls `f` with the key and value of every entry, in the order of [`Self::iter`], and
+    /// returns the first error.
+    ///
+    /// Unlike [`Self::iter`], it doesn't allocate for every entry: the keys and values are
+    /// borrowed from the in-memory buffer, or from buffers that are reused for every entry read
+    /// from a file. Each call iterates over all items from the start.
+    ///
+    /// # Note
+    ///
+    /// The keys and values have been pre-encoded, meaning they *SHOULD NOT* be encoded or
+    /// compressed again.
+    pub fn for_each_sorted<E: From<io::Error>>(
+        &mut self,
+        mut f: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if self.files.is_empty() {
+            // Nothing was flushed, so the in-memory buffer is the only sorted run.
+            sort_entries(&self.arena, &mut self.entries, 0);
+            for (index, entry) in self.entries.iter().enumerate() {
+                if let Some(ahead) = self.entries.get(index + PREFETCH_DISTANCE) {
+                    prefetch(&self.arena, ahead);
+                }
+                let (key, value) = entry.key_value(&self.arena).split_at(entry.key_len);
+                f(key, value)?;
+            }
+            return Ok(())
+        }
+
+        let mut runs = self.sorted_runs()?;
+        let mut heap = merge_heap(&mut runs)?;
+        while let Some(mut top) = heap.peek_mut() {
+            f(&top.entry.0, &top.entry.1)?;
+            // Read the next entry of the same run into the buffers of the entry that was just
+            // returned, which sifts it down once.
+            let run = top.run;
+            if runs[run].read_next_into(&mut top.entry)? {
+                top.key_prefix = key_prefix(&top.entry.0);
+            } else {
+                PeekMut::pop(top);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sorts the in-memory buffer and returns the sorted runs to merge: the files in the order
+    /// they were flushed, then the in-memory buffer.
+    fn sorted_runs(&mut self) -> io::Result<Vec<SortedRun<'_>>> {
         sort_entries(&self.arena, &mut self.entries, 0);
 
         let (min_capacity, max_capacity) = READ_BUFFER_CAPACITY_RANGE;
@@ -207,16 +265,19 @@ where
             });
         }
         runs.push(SortedRun::Memory { arena: &self.arena, entries: self.entries.iter() });
-
-        let mut heap = BinaryHeap::with_capacity(runs.len());
-        for (run, sorted_run) in runs.iter_mut().enumerate() {
-            if let Some(entry) = sorted_run.read_next()? {
-                heap.push(HeapEntry::new(entry, run));
-            }
-        }
-
-        Ok(EtlIter { heap, runs })
+        Ok(runs)
     }
+}
+
+/// Returns a merge heap holding the first entry of each of `runs`.
+fn merge_heap(runs: &mut [SortedRun<'_>]) -> io::Result<BinaryHeap<HeapEntry>> {
+    let mut heap = BinaryHeap::with_capacity(runs.len());
+    for (run, sorted_run) in runs.iter_mut().enumerate() {
+        if let Some(entry) = sorted_run.read_next()? {
+            heap.push(HeapEntry::new(entry, run));
+        }
+    }
+    Ok(heap)
 }
 
 /// `EtlIter` is an iterator for traversing through sorted key-value pairs in a collection of ETL
@@ -413,32 +474,40 @@ enum SortedRun<'a> {
 impl SortedRun<'_> {
     /// Reads the next entry of the run.
     fn read_next(&mut self) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+        let mut entry = Default::default();
+        Ok(self.read_next_into(&mut entry)?.then_some(entry))
+    }
+
+    /// Reads the next entry of the run into `entry`, reusing its buffers, and returns whether
+    /// there was one.
+    fn read_next_into(&mut self, (key, value): &mut (Vec<u8>, Vec<u8>)) -> io::Result<bool> {
         match self {
             Self::File { reader, remaining } => {
                 if *remaining == 0 {
-                    return Ok(None)
+                    return Ok(false)
                 }
 
-                let mut key = vec![0; read_len(reader)?];
-                let mut value = vec![0; read_len(reader)?];
+                key.resize(read_len(reader)?, 0);
+                value.resize(read_len(reader)?, 0);
 
-                reader.read_exact(&mut key)?;
-                reader.read_exact(&mut value)?;
+                reader.read_exact(key)?;
+                reader.read_exact(value)?;
 
                 *remaining -= 1;
-
-                Ok(Some((key, value)))
             }
             Self::Memory { arena, entries } => {
                 if let Some(ahead) = entries.as_slice().get(PREFETCH_DISTANCE) {
                     prefetch(arena, ahead);
                 }
-                Ok(entries.next().map(|entry| {
-                    let (key, value) = entry.key_value(arena).split_at(entry.key_len);
-                    (key.to_vec(), value.to_vec())
-                }))
+                let Some(entry) = entries.next() else { return Ok(false) };
+                let (next_key, next_value) = entry.key_value(arena).split_at(entry.key_len);
+                key.clear();
+                key.extend_from_slice(next_key);
+                value.clear();
+                value.extend_from_slice(next_value);
             }
         }
+        Ok(true)
     }
 }
 
@@ -556,6 +625,23 @@ mod tests {
             assert!(iter.next().is_none());
             assert_eq!(entries, expected);
         }
+
+        // `for_each_sorted` returns the same entries, also when called again or after `iter`.
+        for _ in 0..2 {
+            assert_eq!(for_each_sorted(&mut collector), expected);
+        }
+    }
+
+    /// Returns the entries of `collector` in the order `for_each_sorted` passes them.
+    fn for_each_sorted(collector: &mut Collector<Vec<u8>, Vec<u8>>) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut entries = Vec::new();
+        collector
+            .for_each_sorted(|key, value| {
+                entries.push((key.to_vec(), value.to_vec()));
+                io::Result::Ok(())
+            })
+            .unwrap();
+        entries
     }
 
     #[test]
@@ -616,7 +702,56 @@ mod tests {
         let mut iter = collector.iter().unwrap();
         assert!(iter.peek().is_none());
         assert!(iter.next().is_none());
+        assert!(for_each_sorted(&mut collector).is_empty());
         assert!(collector.dir.is_none());
+    }
+
+    #[test]
+    fn etl_insert_encoded() {
+        let entries: Vec<_> = (0..2_000).map(|id| (TxHash::random(), id as TxNumber)).collect();
+        // Without spilling, and merging files with the in-memory buffer.
+        for buffer_capacity_bytes in [usize::MAX, 1024] {
+            let mut encoded = Collector::<TxHash, TxNumber>::new(buffer_capacity_bytes, None);
+            let mut typed = Collector::<TxHash, TxNumber>::new(buffer_capacity_bytes, None);
+            for (key, value) in entries.iter().copied() {
+                encoded.insert_encoded(key.as_slice(), value).unwrap();
+                typed.insert(key, value).unwrap();
+            }
+            assert_eq!(encoded.len(), entries.len());
+            assert_eq!(
+                encoded.iter().unwrap().collect::<io::Result<Vec<_>>>().unwrap(),
+                typed.iter().unwrap().collect::<io::Result<Vec<_>>>().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn etl_for_each_sorted_stops_at_error() {
+        let entries = random_entries(1_000);
+        let expected = sorted(entries.clone());
+        // Without spilling, and merging files with the in-memory buffer.
+        for buffer_capacity_bytes in [usize::MAX, 1024] {
+            let mut collector = Collector::<Vec<u8>, Vec<u8>>::new(buffer_capacity_bytes, None);
+            for (key, value) in entries.clone() {
+                collector.insert(key, value).unwrap();
+            }
+
+            let mut visited = Vec::new();
+            let err = collector
+                .for_each_sorted(|key, value| {
+                    if visited.len() == 500 {
+                        return Err(io::Error::other("stop"))
+                    }
+                    visited.push((key.to_vec(), value.to_vec()));
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(err.to_string(), "stop");
+            assert_eq!(visited, expected[..500]);
+
+            // The collector is left intact.
+            assert_eq!(for_each_sorted(&mut collector), expected);
+        }
     }
 
     #[test]

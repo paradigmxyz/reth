@@ -3470,6 +3470,59 @@ fn hash_and_sort_accounts(accounts: AddressMap<Option<Account>>) -> Vec<(B256, O
     }
 }
 
+/// Keeps the earliest of the storage changeset entries `changes` of every slot, which holds the
+/// value to revert to, then hashes their addresses and slots and sorts them by hashed address and
+/// hashed slot.
+///
+/// `changes` must be in changeset order. Duplicate slots are removed before hashing, so that every
+/// slot and address is hashed once.
+fn hash_and_sort_storage_unwind(
+    mut changes: Vec<(Address, StorageEntry)>,
+) -> Vec<(B256, StorageEntry)> {
+    use reth_concurrency::sync::rayon::prelude::*;
+
+    let parallel = changes.len() >= PARALLEL_HASHING_THRESHOLD;
+    // The sort is stable, so the earliest entry of a slot comes first and is kept.
+    let slot = |(address, entry): &(Address, StorageEntry)| (*address, entry.key);
+    if parallel {
+        changes.par_sort_by_key(slot);
+    } else {
+        changes.sort_by_key(slot);
+    }
+    changes.dedup_by_key(|change| slot(change));
+
+    // Changes are grouped by address, so each chunk hashes an address once for all of its slots.
+    let hash_chunk = |changes: &[(Address, StorageEntry)]| {
+        let mut last: Option<(Address, B256)> = None;
+        changes
+            .iter()
+            .map(|(address, entry)| {
+                let hashed_address = match last {
+                    Some((last_address, hashed_address)) if last_address == *address => {
+                        hashed_address
+                    }
+                    _ => last.insert((*address, keccak256(address))).1,
+                };
+                (hashed_address, StorageEntry { key: keccak256(entry.key), value: entry.value })
+            })
+            .collect::<Vec<_>>()
+    };
+    // Slots are unique, so an unstable sort is deterministic.
+    let sort_key = |(hashed_address, entry): &(B256, StorageEntry)| (*hashed_address, entry.key);
+    if parallel {
+        let mut hashed = changes
+            .par_chunks(PARALLEL_HASHING_THRESHOLD)
+            .flat_map_iter(hash_chunk)
+            .collect::<Vec<_>>();
+        hashed.par_sort_unstable_by_key(sort_key);
+        hashed
+    } else {
+        let mut hashed = hash_chunk(&changes);
+        hashed.sort_unstable_by_key(sort_key);
+        hashed
+    }
+}
+
 /// Hashes the slot of every `(hashed address, slot)` storage change in place and sorts the
 /// changes by hashed address and hashed slot.
 ///
@@ -3573,8 +3626,13 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> HashingWriter for DatabaseProvi
         &self,
         range: impl RangeBounds<BlockNumber>,
     ) -> ProviderResult<BTreeMap<B256, Option<Account>>> {
-        let changesets = self.account_changesets_range(range)?;
-        self.unwind_account_hashing(changesets.iter())
+        // Stream the changesets instead of collecting them first. The earliest changeset entry of
+        // an account holds the state to revert to.
+        let mut accounts = AddressMap::default();
+        self.for_each_account_changeset(range, |_, entry| {
+            accounts.entry(entry.address).or_insert(entry.info);
+        })?;
+        self.write_hashed_accounts(hash_and_sort_accounts(accounts))
     }
 
     fn insert_account_for_hashing(
@@ -3590,27 +3648,20 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> HashingWriter for DatabaseProvi
         &self,
         changesets: impl Iterator<Item = (BlockNumberAddress, StorageEntry)>,
     ) -> ProviderResult<B256Map<BTreeSet<B256>>> {
-        // Changesets repeat the same few addresses across blocks, so hash each address once.
-        let mut hashed_addresses = AddressMap::<B256>::default();
-        let mut hashed_storages = changesets
-            .map(|(BlockNumberAddress((_, address)), entry)| {
-                let hashed_address =
-                    *hashed_addresses.entry(address).or_insert_with(|| keccak256(address));
-                (hashed_address, entry)
-            })
-            .collect::<Vec<_>>();
-        hash_and_sort_storage_slots(&mut hashed_storages);
-        // The earliest changeset entry of a slot holds the value to revert to.
-        hashed_storages.dedup_by_key(|(hashed_address, entry)| (*hashed_address, entry.key));
-        self.write_hashed_storages(&hashed_storages)
+        let changes =
+            changesets.map(|(BlockNumberAddress((_, address)), entry)| (address, entry)).collect();
+        self.write_hashed_storages(&hash_and_sort_storage_unwind(changes))
     }
 
     fn unwind_storage_hashing_range(
         &self,
         range: impl RangeBounds<BlockNumber>,
     ) -> ProviderResult<B256Map<BTreeSet<B256>>> {
-        let changesets = self.storage_changesets_range(range)?;
-        self.unwind_storage_hashing(changesets.into_iter())
+        let mut changes = Vec::new();
+        self.for_each_storage_changeset(range, |BlockNumberAddress((_, address)), entry| {
+            changes.push((address, entry))
+        })?;
+        self.write_hashed_storages(&hash_and_sort_storage_unwind(changes))
     }
 
     fn insert_storage_for_hashing(
