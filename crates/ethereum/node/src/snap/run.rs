@@ -323,7 +323,7 @@ where
     // Resolves once the refresh interval has passed and forkchoice has moved, or once the
     // backfill is gone.
     async fn refresh_due(&self, targets: &mut watch::Receiver<B256>) {
-        tokio::time::sleep(self.header_refresh).await;
+        sleep(self.header_refresh).await;
         let _ = targets.changed().await;
     }
 
