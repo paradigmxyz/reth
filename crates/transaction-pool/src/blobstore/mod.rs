@@ -527,7 +527,8 @@ impl ComputedCells {
                 let cache = &mut *self.cache.lock();
                 // A concurrent request may have computed them first. A concurrent delete leaves
                 // them cached until evicted, which is harmless since stores look up `tx` first.
-                if !cache.cells.contains(&tx) {
+                // Empty cells add no size, so caching them would escape the eviction.
+                if !cells.is_empty() && !cache.cells.contains(&tx) {
                     cache.size += size_of_val(&*cells);
                     cache.cells.insert(tx, Arc::clone(&cells));
                     while cache.size > self.max_size &&
@@ -703,6 +704,10 @@ mod tests {
         assert_eq!(computed.matching_cells(second, full, mask).unwrap(), expected);
         assert_eq!(computed.matching_cells(first, &empty, mask).unwrap(), Some(Vec::new()));
         assert_eq!(computed.matching_cells(second, &empty, mask).unwrap(), expected);
+        // Empty cells are not cached.
+        let third = B256::random();
+        assert_eq!(computed.matching_cells(third, &empty, mask).unwrap(), Some(Vec::new()));
+        assert!(!computed.cache.lock().cells.contains(&third));
         computed.remove(&first);
         computed.remove(&second);
         let cache = computed.cache.lock();
