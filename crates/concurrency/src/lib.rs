@@ -25,7 +25,7 @@ pub use reth_concurrency_macros::test;
 
 /// Async primitives selected for Tokio or deterministic execution.
 #[cfg(feature = "async")]
-pub mod r#async;
+pub mod _async;
 
 #[cfg(feature = "std")]
 pub use sync::Runtime;

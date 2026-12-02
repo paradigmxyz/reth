@@ -2,8 +2,7 @@
 //!
 //! Enable `async` and enter [`crate::Runtime::run_async`] before using these primitives.
 //! Native builds re-export Tokio; `fuzz` plus `--cfg dst` selects Shuttle tasks and
-//! synchronization with the same virtual clock as [`crate::sync::time`]. Rust requires
-//! the raw identifier in imports: `use reth_concurrency::r#async`.
+//! synchronization with the same virtual clock as [`crate::sync::time`].
 //!
 //! This is a migration surface, not a replacement for the whole Tokio crate. Native
 //! sockets, files, processes and third-party tasks are not made deterministic by

@@ -1,7 +1,7 @@
 //! A producer and consumer using the same API in native and deterministic execution.
 
 use reth_concurrency::{
-    r#async::{
+    _async::{
         spawn,
         sync::mpsc,
         time::{interval, sleep, timeout, Duration},
