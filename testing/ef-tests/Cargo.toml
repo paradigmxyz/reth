@@ -34,6 +34,7 @@ reth-consensus.workspace = true
 reth-db = { workspace = true, features = ["mdbx", "test-utils", "disable-lock"] }
 reth-db-api.workspace = true
 reth-db-common.workspace = true
+reth-e2e-test-utils.workspace = true
 reth-engine-primitives.workspace = true
 reth-engine-tree.workspace = true
 reth-eth-wire-types.workspace = true
@@ -66,7 +67,9 @@ alloy-eips.workspace = true
 alloy-genesis.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
+alloy-rpc-client.workspace = true
 alloy-rpc-types-engine.workspace = true
+alloy-transport.workspace = true
 
 futures.workspace = true
 jsonrpsee = { workspace = true, features = ["server-core"] }

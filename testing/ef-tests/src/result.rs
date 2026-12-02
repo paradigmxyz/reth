@@ -141,7 +141,7 @@ pub struct FixtureResult {
     /// The hash of the client's head block once the fixture ran.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_block_hash: Option<B256>,
-    /// The status of the last `engine_newPayload` call, for engine tests.
+    /// The status of the last `engine_newPayload` call, for Engine API fixtures.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_payload_status: Option<String>,
     /// Why the fixture failed, empty if it passed.
@@ -155,7 +155,8 @@ pub struct FixtureResult {
 /// check the reason against the fixture's expected exception.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Rejection {
-    /// The block's position in the fixture's `blocks`, or the payload's in `engineNewPayloads`.
+    /// The block's position in `blocks`, the payload's in `engineNewPayloads`, or the executed
+    /// reorg script step number (starting at one, including selected branches).
     pub index: usize,
     /// The rejected block's hash, when the client computed one.
     #[serde(skip_serializing_if = "Option::is_none")]

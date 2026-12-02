@@ -710,7 +710,7 @@ fn deserialize_blob_update_fraction<'de, D: serde::Deserializer<'de>>(
     Ok(fraction)
 }
 
-fn fixture_chain_spec(
+pub(crate) fn fixture_chain_spec(
     header: &Header,
     pre: &State,
     network: ForkSpec,

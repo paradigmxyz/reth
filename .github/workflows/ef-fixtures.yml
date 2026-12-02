@@ -77,8 +77,9 @@ jobs:
           digest=$(jq -er '.digest | capture("^sha256:(?<hash>[0-9a-f]{64})$").hash' <<< "$asset")
           echo "$digest  fixtures.tar.gz" | sha256sum --check
           tar -xzf fixtures.tar.gz --wildcards --wildcards-match-slash \
-            'fixtures/blockchain_tests/*.json' 'fixtures/blockchain_tests_engine/*.json' 'fixtures/.meta/index.json'
-          for format in blockchain_tests blockchain_tests_engine; do
+            'fixtures/blockchain_tests/*.json' 'fixtures/blockchain_tests_engine/*.json' \
+            'fixtures/blockchain_tests_engine_reorg/*.json' 'fixtures/.meta/index.json'
+          for format in blockchain_tests blockchain_tests_engine blockchain_tests_engine_reorg; do
             jq -c --arg prefix "$format/" '
               reduce (.test_cases[] | select(.json_path | startswith($prefix))) as $case
                 ({}; .[$case.id] = ($case.json_path | ltrimstr($prefix)))
@@ -88,6 +89,7 @@ jobs:
       - name: Split Engine fixtures across four jobs per mode
         run: |
           tar -I 'zstd -1 -T2' -cf blocktest.tar.zst -C fixtures/blockchain_tests .
+          tar -I 'zstd -1 -T2' -cf reorg.tar.zst -C fixtures/blockchain_tests_engine_reorg .
           cd fixtures/blockchain_tests_engine
           find . -type f -name '*.json' -printf '%s\t%p\0' | LC_ALL=C sort -znr | cut -z -f2- |
             split -t '\0' -n r/4 -d -a 1 - "$RUNNER_TEMP/engine-"
@@ -98,6 +100,8 @@ jobs:
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: {path: blocktest.tar.zst, archive: false, retention-days: 1}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {path: reorg.tar.zst, archive: false, retention-days: 1}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: {path: engine-0.tar.zst, archive: false, retention-days: 1}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -123,6 +127,10 @@ jobs:
         include:
           - mode: blocktest
             fixtures: blocktest
+          - mode: reorgtest
+            fixtures: reorg
+          - mode: reorgtest-sequential
+            fixtures: reorg
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
@@ -143,7 +151,8 @@ jobs:
           tar --zstd -xf "$FIXTURES.tar.zst" -C fixtures
           chmod +x ef-test-runner
           args=("${MODE%-sequential}" --progress)
-          if [[ "$MODE" == enginetest-sequential ]]; then args+=(--bal-sequential); fi
+          if [[ "$MODE" == *-sequential ]]; then args+=(--bal-sequential); fi
+          if [[ "$MODE" == reorgtest* ]]; then args+=(--workers 4); fi
           status=0
           RUST_LOG='' ./ef-test-runner "${args[@]}" fixtures > results.json 2> >(awk '
             /^PASS / { if (++passed % 5000 == 0) { printf "\033[32mPASS\033[0m %d fixtures\n", passed; fflush() }; next }

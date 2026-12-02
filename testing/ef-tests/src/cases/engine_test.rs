@@ -75,7 +75,7 @@ const BAL_PREWARM_THREADS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
 /// The engine tree's persistence threshold (`--engine.persistence-threshold`): more blocks than a
 /// fixture has, so the tree persists them only when it terminates.
-const PERSISTENCE_THRESHOLD: u64 = 1_000_000;
+pub(super) const PERSISTENCE_THRESHOLD: u64 = 1_000_000;
 
 /// How long a fixture's engine tree gets to persist its blocks and stop.
 const ENGINE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
