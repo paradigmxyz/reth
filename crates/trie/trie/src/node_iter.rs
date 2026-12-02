@@ -487,84 +487,90 @@ mod tests {
 
     /// Random seeks and leaf consumptions through the buffered lookahead must always match a
     /// fresh seek of the same key, including seeks that reuse the buffered gap.
+    // Account is Copy only without the account-ext feature.
+    #[allow(clippy::clone_on_copy)]
     #[test]
     fn buffered_hashed_matches_fresh_seek() {
-        let mut state = 0xdead_beef_cafe_f00d;
-        for _ in 0..64 {
-            // Cluster keys under a few prefixes so gaps and exact hits are common.
-            let prefixes = test_keys(&mut state, 4);
-            let entries: BTreeMap<B256, Account> = (0..(xorshift(&mut state) % 48))
-                .map(|i| {
-                    let mut key = random_b256(&mut state);
-                    let prefix = prefixes[xorshift(&mut state) as usize % prefixes.len()];
-                    let shared = (xorshift(&mut state) % 32) as usize;
-                    key.0[..shared].copy_from_slice(&prefix.0[..shared]);
-                    (key, Account { nonce: i, ..Default::default() })
-                })
-                .collect();
-            let keys = entries.keys().copied().collect::<Vec<_>>();
-            let factory = MockHashedCursorFactory::new(entries.clone(), B256Map::default());
-            let walker =
-                TrieWalker::<_>::state_trie(NoopAccountTrieCursor, Default::default()).unwrap();
-            let mut iter =
-                TrieNodeIter::state_trie(walker, factory.hashed_account_cursor().unwrap());
+        // Mock cursors use the crate's sync primitives, which must run inside a runtime.
+        reth_concurrency::sync::Runtime::new().run(|| {
+            let mut state = 0xdead_beef_cafe_f00d;
+            for _ in 0..64 {
+                // Cluster keys under a few prefixes so gaps and exact hits are common.
+                let prefixes = test_keys(&mut state, 4);
+                let entries: BTreeMap<B256, Account> = (0..(xorshift(&mut state) % 48))
+                    .map(|i| {
+                        let mut key = random_b256(&mut state);
+                        let prefix = prefixes[xorshift(&mut state) as usize % prefixes.len()];
+                        let shared = (xorshift(&mut state) % 32) as usize;
+                        key.0[..shared].copy_from_slice(&prefix.0[..shared]);
+                        (key, Account { nonce: i, ..Default::default() })
+                    })
+                    .collect();
+                let keys = entries.keys().copied().collect::<Vec<_>>();
+                let factory = MockHashedCursorFactory::new(entries.clone(), B256Map::default());
+                let walker =
+                    TrieWalker::<_>::state_trie(NoopAccountTrieCursor, Default::default()).unwrap();
+                let mut iter =
+                    TrieNodeIter::state_trie(walker, factory.hashed_account_cursor().unwrap());
 
-            let expected_from = |key: B256| entries.range(key..).next().map(|(k, v)| (*k, *v));
-            for _ in 0..256 {
-                match xorshift(&mut state) % 4 {
-                    0 | 1 => {
-                        // Seek an existing key, a neighbour of one, a recent buffered key or a
-                        // random key.
-                        let key = match (xorshift(&mut state) % 4, keys.is_empty()) {
-                            (0, false) => keys[xorshift(&mut state) as usize % keys.len()],
-                            (1, false) => {
-                                let key = keys[xorshift(&mut state) as usize % keys.len()];
-                                let mut bytes = key.0;
-                                bytes[31] = bytes[31].wrapping_add(1);
-                                B256::from(bytes)
-                            }
-                            (2, _) => {
-                                match iter.buffered_hashed.as_ref().map(|buf| buf.lower_bound) {
-                                    Some(Bound::Excluded(k) | Bound::Included(k)) => k,
-                                    _ => random_b256(&mut state),
+                let expected_from =
+                    |key: B256| entries.range(key..).next().map(|(k, v)| (*k, v.clone()));
+                for _ in 0..256 {
+                    match xorshift(&mut state) % 4 {
+                        0 | 1 => {
+                            // Seek an existing key, a neighbour of one, a recent buffered key or a
+                            // random key.
+                            let key = match (xorshift(&mut state) % 4, keys.is_empty()) {
+                                (0, false) => keys[xorshift(&mut state) as usize % keys.len()],
+                                (1, false) => {
+                                    let key = keys[xorshift(&mut state) as usize % keys.len()];
+                                    let mut bytes = key.0;
+                                    bytes[31] = bytes[31].wrapping_add(1);
+                                    B256::from(bytes)
                                 }
-                            }
-                            _ => random_b256(&mut state),
-                        };
-                        iter.seek_hashed_entry(key).unwrap();
-                        let buf = iter.buffered_hashed.as_ref().unwrap();
-                        let expected = expected_from(key);
-                        assert_eq!(buf.entry, expected, "seek {key}");
-                        assert_eq!(buf.active, expected.is_some());
-                    }
-                    2 => {
-                        let before = iter
-                            .buffered_hashed
-                            .as_ref()
-                            .filter(|buf| buf.active)
-                            .and_then(|buf| buf.entry);
-                        let taken = iter.take_buffered_and_advance().unwrap();
-                        assert_eq!(taken, before);
-                        if let Some((key, _)) = taken {
-                            // The cursor must have been positioned on the taken entry.
+                                (2, _) => {
+                                    match iter.buffered_hashed.as_ref().map(|buf| buf.lower_bound) {
+                                        Some(Bound::Excluded(k) | Bound::Included(k)) => k,
+                                        _ => random_b256(&mut state),
+                                    }
+                                }
+                                _ => random_b256(&mut state),
+                            };
+                            iter.seek_hashed_entry(key).unwrap();
                             let buf = iter.buffered_hashed.as_ref().unwrap();
-                            let successor = entries
-                                .range((Bound::Excluded(key), Bound::Unbounded))
-                                .next()
-                                .map(|(k, v)| (*k, *v));
-                            assert_eq!(buf.entry, successor);
-                            assert_eq!(buf.active, successor.is_some());
+                            let expected = expected_from(key);
+                            assert_eq!(buf.entry, expected, "seek {key}");
+                            assert_eq!(buf.active, expected.is_some());
                         }
-                    }
-                    _ => {
-                        // The walker key sorted before the buffered entry.
-                        if let Some(buf) = iter.buffered_hashed.as_mut() {
-                            buf.active = false;
+                        2 => {
+                            let before = iter
+                                .buffered_hashed
+                                .as_ref()
+                                .filter(|buf| buf.active)
+                                .and_then(|buf| buf.entry.clone());
+                            let taken = iter.take_buffered_and_advance().unwrap();
+                            assert_eq!(taken, before);
+                            if let Some((key, _)) = taken {
+                                // The cursor must have been positioned on the taken entry.
+                                let buf = iter.buffered_hashed.as_ref().unwrap();
+                                let successor = entries
+                                    .range((Bound::Excluded(key), Bound::Unbounded))
+                                    .next()
+                                    .map(|(k, v)| (*k, v.clone()));
+                                assert_eq!(buf.entry, successor);
+                                assert_eq!(buf.active, successor.is_some());
+                            }
+                        }
+                        _ => {
+                            // The walker key sorted before the buffered entry.
+                            if let Some(buf) = iter.buffered_hashed.as_mut() {
+                                buf.active = false;
+                            }
                         }
                     }
                 }
             }
-        }
+        });
     }
 
     #[reth_concurrency::test]
