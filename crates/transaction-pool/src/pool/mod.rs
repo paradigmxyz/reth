@@ -76,7 +76,7 @@ use crate::{
             TransactionListener,
         },
         state::SubPool,
-        txpool::{SenderInfo, TxPool},
+        txpool::{BatchAddedTx, ChangedSenders, SenderInfo, TxPool, ValidOutcomeSlot},
         update::UpdateOutcome,
     },
     traits::{
@@ -103,8 +103,10 @@ use alloy_eips::{
 };
 use reth_primitives_traits::Recovered;
 use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
 use std::{
     fmt,
+    mem::ManuallyDrop,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -139,6 +141,14 @@ pub const PENDING_TX_LISTENER_BUFFER_SIZE: usize = 2048;
 pub const NEW_TX_LISTENER_BUFFER_SIZE: usize = 1024;
 
 const BLOB_SIDECAR_LISTENER_BUFFER_SIZE: usize = 512;
+
+/// Result of adding one validated transaction: the add outcome, the added transaction to process
+/// once the pool lock is released, and a blob sidecar to store.
+type AddTransactionOutput<T> = (
+    PoolResult<AddedTransactionOutcome>,
+    Option<AddedTransaction<T>>,
+    Option<(TxHash, PooledBlobSidecar)>,
+);
 
 /// Transaction pool internals.
 pub struct PoolInner<V, T, S>
@@ -249,18 +259,48 @@ where
 
     /// Converts the changed accounts to a map of sender ids to sender info (internal identifier
     /// used for __tracked__ accounts)
-    fn changed_senders(
-        &self,
-        accs: impl Iterator<Item = ChangedAccount>,
-    ) -> FxHashMap<SenderId, SenderInfo> {
+    fn changed_senders(&self, accs: impl Iterator<Item = ChangedAccount>) -> ChangedSenders {
+        let (lower, upper) = accs.size_hint();
+        if upper == Some(0) {
+            return ChangedSenders::Empty
+        }
         let identifiers = self.identifiers.read();
-        accs.into_iter()
-            .filter_map(|acc| {
-                let ChangedAccount { address, nonce, balance } = acc;
-                let sender_id = identifiers.sender_id(&address)?;
-                Some((sender_id, SenderInfo { state_nonce: nonce, balance }))
-            })
-            .collect()
+        if lower > 8 {
+            let mut out = FxHashMap::with_capacity_and_hasher(lower.min(1024), Default::default());
+            for ChangedAccount { address, nonce, balance } in accs {
+                if let Some(sender_id) = identifiers.sender_id(&address) {
+                    out.insert(sender_id, SenderInfo { state_nonce: nonce, balance });
+                }
+            }
+            return if out.is_empty() { ChangedSenders::Empty } else { ChangedSenders::Map(out) }
+        }
+        let mut small = SmallVec::<[(SenderId, SenderInfo); 4]>::new();
+        let mut overflow: Option<FxHashMap<SenderId, SenderInfo>> = None;
+        for ChangedAccount { address, nonce, balance } in accs {
+            let Some(sender_id) = identifiers.sender_id(&address) else { continue };
+            let info = SenderInfo { state_nonce: nonce, balance };
+            if let Some(map) = &mut overflow {
+                map.insert(sender_id, info);
+            } else if let Some((_, existing)) = small.iter_mut().find(|(s, _)| *s == sender_id) {
+                *existing = info;
+            } else if small.len() < 8 {
+                small.push((sender_id, info));
+            } else {
+                let mut map = FxHashMap::with_capacity_and_hasher(16, Default::default());
+                for (s, i) in small.drain(..) {
+                    map.insert(s, i);
+                }
+                map.insert(sender_id, info);
+                overflow = Some(map);
+            }
+        }
+        if let Some(map) = overflow {
+            ChangedSenders::Map(map)
+        } else if small.is_empty() {
+            ChangedSenders::Empty
+        } else {
+            ChangedSenders::Small(small)
+        }
     }
 
     /// Get the config the pool was configured with.
@@ -402,9 +442,7 @@ where
         }
 
         let pool = self.get_pool_data();
-        let mut out = Vec::with_capacity(max.min(pool.all().len()));
-        out.extend(pool.all().transactions_iter().filter(|tx| tx.propagate).take(max).cloned());
-        out
+        pool.all().pooled_transactions_max(max)
     }
 
     /// Extends the given vector with all transactions in the pool that can be propagated.
@@ -412,9 +450,10 @@ where
         &self,
         out: &mut Vec<Arc<ValidPoolTransaction<T::Transaction>>>,
     ) {
-        out.extend(
-            self.get_pool_data().all().transactions_iter().filter(|tx| tx.propagate).cloned(),
-        );
+        let pool = self.get_pool_data();
+        let all = pool.all();
+        out.reserve(all.propagatable_len());
+        out.extend(all.transactions_iter().filter(|tx| tx.propagate).cloned());
     }
 
     /// Extends the given vector with pooled transactions for the given hashes that are allowed to
@@ -451,13 +490,8 @@ where
     /// Extends the given vector with the hashes of all transactions in the pool that can be
     /// propagated.
     pub fn append_pooled_transactions_hashes(&self, out: &mut Vec<TxHash>) {
-        out.extend(
-            self.get_pool_data()
-                .all()
-                .transactions_iter()
-                .filter(|tx| tx.propagate)
-                .map(|tx| *tx.hash()),
-        );
+        let pool = self.get_pool_data();
+        pool.all().append_propagatable_hashes(out);
     }
 
     /// Extends the given vector with only the first `max` transactions in the pool that can be
@@ -484,11 +518,7 @@ where
         }
 
         let pool = self.get_pool_data();
-        let mut out = Vec::with_capacity(max.min(pool.all().len()));
-        out.extend(
-            pool.all().transactions_iter().filter(|tx| tx.propagate).take(max).map(|tx| *tx.hash()),
-        );
-        out
+        pool.all().propagatable_hashes_max(max)
     }
 
     /// Converts the internally tracked transaction to the pooled format.
@@ -604,13 +634,15 @@ where
     ///
     /// Note: this is only used internally by [`Self::add_transactions()`], all new transaction(s)
     /// come in through that function, either as a batch or `std::iter::once`.
-    fn add_transaction(
-        &self,
+    fn add_transaction<'a>(
+        &'a self,
         pool: &mut RwLockWriteGuard<'_, TxPool<T>>,
+        identifiers: &mut Option<RwLockWriteGuard<'a, SenderIdentifiers>>,
         origin: TransactionOrigin,
         tx: TransactionValidationOutcome<T::Transaction>,
         timestamp: Instant,
-    ) -> (PoolResult<AddedTransactionOutcome>, Option<AddedTransactionMeta<T::Transaction>>) {
+        has_pending_receivers: bool,
+    ) -> AddTransactionOutput<T::Transaction> {
         match tx {
             TransactionValidationOutcome::Valid {
                 balance,
@@ -620,7 +652,8 @@ where
                 bytecode_hash,
                 authorities,
             } => {
-                let sender_id = self.get_sender_id(transaction.sender());
+                let ids = identifiers.get_or_insert_with(|| self.identifiers.write());
+                let sender_id = ids.sender_id_or_create(transaction.sender());
                 let transaction_id = TransactionId::new(sender_id, transaction.nonce());
 
                 // split the valid transaction and the blob sidecar if it has any
@@ -641,27 +674,33 @@ where
                     propagate,
                     timestamp,
                     origin,
-                    authority_ids: authorities.map(|auths| self.get_sender_ids(auths)),
+                    authority_ids: authorities.map(|auths| ids.sender_ids_or_create(auths)),
                 };
 
-                let added = match pool.add_transaction(tx, balance, state_nonce, bytecode_hash) {
+                let added = match pool.add_transaction_with_notifier(
+                    tx,
+                    balance,
+                    state_nonce,
+                    bytecode_hash,
+                    has_pending_receivers,
+                ) {
                     Ok(added) => added,
-                    Err(err) => return (Err(err), None),
+                    Err(err) => return (Err(err), None, None),
                 };
                 let hash = *added.hash();
                 let state = added.transaction_state();
 
-                let meta = AddedTransactionMeta { added, blob_sidecar };
+                let sidecar = blob_sidecar.map(|s| (hash, s));
 
-                (Ok(AddedTransactionOutcome { hash, state }), Some(meta))
+                (Ok(AddedTransactionOutcome { hash, state }), Some(added), sidecar)
             }
             TransactionValidationOutcome::Invalid(tx, err) => {
                 self.with_event_listener(|listener| listener.invalid(tx.hash()));
-                (Err(PoolError::new(*tx.hash(), err)), None)
+                (Err(PoolError::new(*tx.hash(), err)), None, None)
             }
             TransactionValidationOutcome::Error(tx_hash, err) => {
                 self.with_event_listener(|listener| listener.discarded(&tx_hash));
-                (Err(PoolError::other(tx_hash, err)), None)
+                (Err(PoolError::other(tx_hash, err)), None, None)
             }
         }
     }
@@ -704,42 +743,79 @@ where
         >,
     ) -> Vec<PoolResult<AddedTransactionOutcome>> {
         let transactions = transactions.into_iter();
-        let mut added_metas = Vec::with_capacity(transactions.size_hint().0);
+        let (lower_bound, upper_bound) = transactions.size_hint();
+        if !self.has_event_listeners() {
+            if lower_bound == 1 && upper_bound == Some(1) {
+                let mut transactions = transactions;
+                if let Some((origin, tx)) = transactions.next() {
+                    return vec![self.add_single_transaction_fast(origin, tx)]
+                }
+                return Vec::new()
+            }
+            return self.add_transactions_with_origins_fast(transactions, lower_bound)
+        }
+        let mut added_txs: SmallVec<[AddedTransaction<T::Transaction>; 1]> =
+            if lower_bound > 1 { SmallVec::with_capacity(lower_bound) } else { SmallVec::new() };
+        let mut blob_sidecars: Vec<(TxHash, PooledBlobSidecar)> = Vec::new();
 
         // Collect results and metadata while holding the pool write lock
-        let (mut results, added_metas, discarded) = {
+        let mut has_blob_or_discard = false;
+        let (mut results, added_txs, blob_sidecars, discarded) = {
             let mut pool = self.pool.write();
+            if lower_bound >= 16 {
+                pool.reserve_for_batch(lower_bound);
+            }
+            let has_pending_receivers = pool.has_pending_receivers();
             let timestamp = Instant::now();
+            let mut identifiers = None;
 
             let results = transactions
                 .map(|(origin, tx)| {
-                    let (result, meta) = self.add_transaction(&mut pool, origin, tx, timestamp);
+                    let (result, added, sidecar) = self.add_transaction(
+                        &mut pool,
+                        &mut identifiers,
+                        origin,
+                        tx,
+                        timestamp,
+                        has_pending_receivers,
+                    );
 
                     // Only collect metadata for successful insertions
                     if result.is_ok() &&
-                        let Some(meta) = meta
+                        let Some(added) = added
                     {
-                        added_metas.push(meta);
+                        if let Some(sidecar) = sidecar {
+                            blob_sidecars.push(sidecar);
+                        }
+                        if added.replaced_blob_transaction().is_some() ||
+                            added.discarded_transactions().is_some_and(|d| !d.is_empty())
+                        {
+                            has_blob_or_discard = true;
+                        }
+                        added_txs.push(added);
                     }
 
                     result
                 })
                 .collect::<Vec<_>>();
 
+            // Release the identifiers lock before eviction and metrics updates.
+            drop(identifiers);
+
             // Enforce the pool size limits if at least one transaction was added successfully
-            let discarded = if results.iter().any(Result::is_ok) {
+            let discarded = if added_txs.is_empty() {
+                Default::default()
+            } else {
                 let discarded = pool.discard_worst();
                 pool.update_size_metrics();
                 discarded
-            } else {
-                Default::default()
             };
 
-            (results, added_metas, discarded)
+            (results, added_txs, blob_sidecars, discarded)
         };
 
-        for meta in added_metas {
-            self.on_added_transaction(meta);
+        if !added_txs.is_empty() {
+            self.on_added_transactions(added_txs, blob_sidecars, has_blob_or_discard);
         }
 
         if !discarded.is_empty() {
@@ -770,46 +846,795 @@ where
         results
     }
 
-    /// Process a transaction that was added to the pool.
+    /// Tight fast path for adding a single transaction (e.g. RPC submission) when no per-tx event
+    /// listeners are installed, avoiding batch scratch containers and iterator collection.
+    fn add_single_transaction_fast(
+        &self,
+        origin: TransactionOrigin,
+        tx: TransactionValidationOutcome<T::Transaction>,
+    ) -> PoolResult<AddedTransactionOutcome> {
+        let mut outcome = ManuallyDrop::new(tx);
+        let (balance, state_nonce, propagate, bytecode_hash, addr, nonce, authorities) =
+            match &mut *outcome {
+                TransactionValidationOutcome::Valid {
+                    balance,
+                    state_nonce,
+                    transaction,
+                    propagate,
+                    bytecode_hash,
+                    authorities,
+                } => {
+                    let balance = *balance;
+                    let state_nonce = *state_nonce;
+                    let propagate = *propagate;
+                    let bytecode_hash = *bytecode_hash;
+                    let authorities = authorities.take();
+                    let addr = transaction.sender();
+                    let nonce = transaction.nonce();
+                    (balance, state_nonce, propagate, bytecode_hash, addr, nonce, authorities)
+                }
+                TransactionValidationOutcome::Invalid(_, _) |
+                TransactionValidationOutcome::Error(_, _) => {
+                    return match ManuallyDrop::into_inner(outcome) {
+                        TransactionValidationOutcome::Invalid(tx, err) => {
+                            Err(PoolError::new(*tx.hash(), err))
+                        }
+                        TransactionValidationOutcome::Error(tx_hash, err) => {
+                            Err(PoolError::other(tx_hash, err))
+                        }
+                        TransactionValidationOutcome::Valid { .. } => unreachable!(),
+                    }
+                }
+            };
+        let mut batch_outcome = UpdateOutcome::default();
+        let mut replaced_blobs = Vec::new();
+        let mut blob_sidecar = None;
+        let mut pending_tx;
+        let (mut result, meta, discarded) = {
+            let mut pool = self.pool.write();
+            // Whether the sender is new must be decided under the pool lock: a concurrent insert
+            // may record state for this sender between assigning its id and taking the lock.
+            let (sender_id, is_new_sender, authority_ids) = {
+                let mut ids = self.identifiers.write();
+                let (sid, is_new) = ids.sender_id_or_create_checked(addr);
+                let auth_ids = authorities.map(|auths| ids.sender_ids_or_create(auths));
+                (sid, is_new, auth_ids)
+            };
+            pending_tx = ValidOutcomeSlot::new(
+                &mut outcome,
+                TransactionId::new(sender_id, nonce),
+                propagate,
+                Instant::now(),
+                origin,
+                authority_ids,
+            );
+            let has_pending_receivers = pool.has_pending_receivers();
+            match pool.add_transaction_into_batch_slot(
+                &mut pending_tx,
+                balance,
+                state_nonce,
+                bytecode_hash,
+                is_new_sender,
+                has_pending_receivers,
+                &mut batch_outcome,
+                &mut replaced_blobs,
+                &mut blob_sidecar,
+            ) {
+                Ok((outcome, meta)) => {
+                    let discarded = pool.discard_worst();
+                    pool.update_size_metrics();
+                    (Ok(outcome), Some(meta), discarded)
+                }
+                Err(err) => (Err(err), None, Vec::new()),
+            }
+        };
+        drop(pending_tx);
+
+        if let Some(meta) = meta {
+            if let Some(sidecar) = blob_sidecar {
+                let hash = *meta.transaction.hash();
+                self.on_new_blob_sidecar(&hash, &sidecar);
+                self.insert_blob(hash, sidecar);
+            }
+            for replaced in replaced_blobs {
+                debug!(target: "txpool", "[{:?}] delete replaced blob sidecar", replaced);
+                self.delete_blob(replaced);
+            }
+            if !batch_outcome.discarded.is_empty() {
+                self.delete_discarded_blobs(batch_outcome.discarded.iter());
+            }
+            let promoted = &batch_outcome.promoted;
+            let mut needs_pending_cleanup = false;
+            let mut needs_tx_cleanup = false;
+            {
+                let pending_listeners = self.pending_transaction_listener.read();
+                let tx_listeners = self.transaction_listener.read();
+                if !pending_listeners.is_empty() {
+                    if meta.subpool.is_pending() {
+                        if promoted.is_empty() {
+                            let hash = *meta.transaction.hash();
+                            let prop = meta.transaction.propagate;
+                            for listener in pending_listeners.iter() {
+                                if listener.kind.is_propagate_only() && !prop {
+                                    if listener.sender.is_closed() {
+                                        needs_pending_cleanup = true;
+                                    }
+                                    continue
+                                }
+                                if !listener.send_all(std::iter::once(hash)) {
+                                    needs_pending_cleanup = true;
+                                }
+                            }
+                        } else {
+                            for listener in pending_listeners.iter() {
+                                let iter = std::iter::once(&meta.transaction)
+                                    .chain(promoted.iter())
+                                    .filter_map(|tx| {
+                                        if listener.kind.is_propagate_only() && !tx.propagate {
+                                            None
+                                        } else {
+                                            Some(*tx.hash())
+                                        }
+                                    });
+                                if !listener.send_all(iter) {
+                                    needs_pending_cleanup = true;
+                                }
+                            }
+                        }
+                    } else if !promoted.is_empty() {
+                        for listener in pending_listeners.iter() {
+                            let iter = promoted.iter().filter_map(|tx| {
+                                if listener.kind.is_propagate_only() && !tx.propagate {
+                                    None
+                                } else {
+                                    Some(*tx.hash())
+                                }
+                            });
+                            if !listener.send_all(iter) {
+                                needs_pending_cleanup = true;
+                            }
+                        }
+                    }
+                }
+                if let Some((last_listener, init_listeners)) = tx_listeners.split_last() {
+                    if !meta.subpool.is_pending() && !promoted.is_empty() {
+                        for listener in tx_listeners.iter() {
+                            let promoted_txs = promoted.iter().filter_map(|tx| {
+                                if listener.kind.is_propagate_only() && !tx.propagate {
+                                    None
+                                } else {
+                                    Some(NewTransactionEvent::pending(Arc::clone(tx)))
+                                }
+                            });
+                            if !listener.send_all(promoted_txs) {
+                                needs_tx_cleanup = true;
+                            }
+                        }
+                    }
+                    let event = NewTransactionEvent {
+                        transaction: meta.transaction,
+                        subpool: meta.subpool,
+                    };
+                    for listener in init_listeners {
+                        if listener.kind.is_propagate_only() && !event.transaction.propagate {
+                            if listener.sender.is_closed() {
+                                needs_tx_cleanup = true;
+                            }
+                            continue
+                        }
+                        if !listener.send(event.clone()) {
+                            needs_tx_cleanup = true;
+                        }
+                    }
+                    if last_listener.kind.is_propagate_only() && !event.transaction.propagate {
+                        if last_listener.sender.is_closed() {
+                            needs_tx_cleanup = true;
+                        }
+                    } else if !last_listener.send(event) {
+                        needs_tx_cleanup = true;
+                    }
+                }
+            }
+            if needs_pending_cleanup {
+                self.pending_transaction_listener
+                    .write()
+                    .retain(|listener| !listener.sender.is_closed());
+            }
+            if needs_tx_cleanup {
+                self.transaction_listener.write().retain(|listener| !listener.sender.is_closed());
+            }
+        }
+
+        if !discarded.is_empty() {
+            self.delete_discarded_blobs(discarded.iter());
+            if let Ok(AddedTransactionOutcome { hash, .. }) = &result &&
+                discarded.iter().any(|tx| tx.hash() == hash)
+            {
+                result = Err(PoolError::new(*hash, PoolErrorKind::DiscardedOnInsert));
+            }
+        }
+
+        result
+    }
+
+    /// Fast path for [`Self::add_transactions_with_origins`] when no per-transaction event
+    /// listeners are installed: avoids per-tx `AddedTransaction` / `promoted: Vec` allocations.
+    fn add_transactions_with_origins_fast(
+        &self,
+        transactions: impl Iterator<
+            Item = (TransactionOrigin, TransactionValidationOutcome<T::Transaction>),
+        >,
+        lower_bound: usize,
+    ) -> Vec<PoolResult<AddedTransactionOutcome>> {
+        let mut added_txs: SmallVec<[BatchAddedTx<T::Transaction>; 1]> =
+            if lower_bound > 1 { SmallVec::with_capacity(lower_bound) } else { SmallVec::new() };
+        let mut batch_outcome = UpdateOutcome::default();
+        let mut replaced_blobs: Vec<B256> = Vec::new();
+        let mut blob_sidecars: Vec<(TxHash, PooledBlobSidecar)> = Vec::new();
+
+        let (mut results, discarded) = {
+            use alloy_consensus::Transaction as _;
+            let mut pool = self.pool.write();
+            if lower_bound >= 16 {
+                pool.reserve_for_batch(lower_bound);
+            }
+            let has_pending_receivers = pool.has_pending_receivers();
+            let timestamp = Instant::now();
+            let mut identifiers = None;
+            let mut last_sender: Option<(Address, SenderId)> = None;
+
+            let results = transactions
+                .map(|(origin, tx)| {
+                    let mut outcome = ManuallyDrop::new(tx);
+                    let (
+                        balance,
+                        state_nonce,
+                        propagate,
+                        bytecode_hash,
+                        sender_id,
+                        is_new_sender,
+                        nonce,
+                        authority_ids,
+                    ) = match &mut *outcome {
+                        TransactionValidationOutcome::Valid {
+                            balance,
+                            state_nonce,
+                            transaction,
+                            propagate,
+                            bytecode_hash,
+                            authorities,
+                        } => {
+                            let balance = *balance;
+                            let state_nonce = *state_nonce;
+                            let propagate = *propagate;
+                            let bytecode_hash = *bytecode_hash;
+                            let tx_ref = transaction.transaction();
+                            let addr = tx_ref.sender();
+                            let nonce = tx_ref.nonce();
+                            let (sender_id, is_new_sender) = match last_sender {
+                                Some((prev_addr, prev_id)) if prev_addr == addr => (prev_id, false),
+                                _ => {
+                                    let ids =
+                                        identifiers.get_or_insert_with(|| self.identifiers.write());
+                                    let (id, is_new) = ids.sender_id_or_create_checked(addr);
+                                    last_sender = Some((addr, id));
+                                    (id, is_new)
+                                }
+                            };
+                            let authority_ids = authorities.take().map(|auths| {
+                                let ids =
+                                    identifiers.get_or_insert_with(|| self.identifiers.write());
+                                ids.sender_ids_or_create(auths)
+                            });
+                            (
+                                balance,
+                                state_nonce,
+                                propagate,
+                                bytecode_hash,
+                                sender_id,
+                                is_new_sender,
+                                nonce,
+                                authority_ids,
+                            )
+                        }
+                        TransactionValidationOutcome::Invalid(_, _) |
+                        TransactionValidationOutcome::Error(_, _) => {
+                            return match ManuallyDrop::into_inner(outcome) {
+                                TransactionValidationOutcome::Invalid(tx, err) => {
+                                    Err(PoolError::new(*tx.hash(), err))
+                                }
+                                TransactionValidationOutcome::Error(tx_hash, err) => {
+                                    Err(PoolError::other(tx_hash, err))
+                                }
+                                TransactionValidationOutcome::Valid { .. } => unreachable!(),
+                            }
+                        }
+                    };
+                    let transaction_id = TransactionId::new(sender_id, nonce);
+                    let mut pending_tx = ValidOutcomeSlot::new(
+                        &mut outcome,
+                        transaction_id,
+                        propagate,
+                        timestamp,
+                        origin,
+                        authority_ids,
+                    );
+                    let mut sidecar = None;
+                    match pool.add_transaction_into_batch_slot(
+                        &mut pending_tx,
+                        balance,
+                        state_nonce,
+                        bytecode_hash,
+                        is_new_sender,
+                        has_pending_receivers,
+                        &mut batch_outcome,
+                        &mut replaced_blobs,
+                        &mut sidecar,
+                    ) {
+                        Ok((outcome_res, meta)) => {
+                            if let Some(sidecar) = sidecar {
+                                blob_sidecars.push((outcome_res.hash, sidecar));
+                            }
+                            added_txs.push(meta);
+                            Ok(outcome_res)
+                        }
+                        Err(err) => Err(err),
+                    }
+                })
+                .collect::<Vec<_>>();
+
+            drop(identifiers);
+
+            let discarded = if added_txs.is_empty() {
+                Default::default()
+            } else {
+                let discarded = pool.discard_worst();
+                pool.update_size_metrics();
+                discarded
+            };
+
+            (results, discarded)
+        };
+
+        if !added_txs.is_empty() {
+            for (hash, sidecar) in blob_sidecars {
+                self.on_new_blob_sidecar(&hash, &sidecar);
+                self.insert_blob(hash, sidecar);
+            }
+            for replaced in replaced_blobs {
+                debug!(target: "txpool", "[{:?}] delete replaced blob sidecar", replaced);
+                self.delete_blob(replaced);
+            }
+            if !batch_outcome.discarded.is_empty() {
+                self.delete_discarded_blobs(batch_outcome.discarded.iter());
+            }
+
+            let promoted_buf = batch_outcome.promoted;
+            let mut needs_pending_cleanup = false;
+            let mut needs_tx_cleanup = false;
+            {
+                let pending_listeners = self.pending_transaction_listener.read();
+                let tx_listeners = self.transaction_listener.read();
+                let has_pending = !pending_listeners.is_empty();
+                let tx_split = tx_listeners.split_last();
+                if has_pending || tx_split.is_some() {
+                    for meta in added_txs {
+                        let start = meta.promoted_start as usize;
+                        let end = start + meta.promoted_len as usize;
+                        let promoted = &promoted_buf[start..end];
+                        if has_pending {
+                            if meta.subpool.is_pending() {
+                                if promoted.is_empty() {
+                                    let hash = *meta.transaction.hash();
+                                    let propagate = meta.transaction.propagate;
+                                    for listener in pending_listeners.iter() {
+                                        if listener.kind.is_propagate_only() && !propagate {
+                                            if listener.sender.is_closed() {
+                                                needs_pending_cleanup = true;
+                                            }
+                                            continue
+                                        }
+                                        if !listener.send_all(std::iter::once(hash)) {
+                                            needs_pending_cleanup = true;
+                                        }
+                                    }
+                                } else {
+                                    for listener in pending_listeners.iter() {
+                                        let iter = std::iter::once(&meta.transaction)
+                                            .chain(promoted.iter())
+                                            .filter_map(|tx| {
+                                                if listener.kind.is_propagate_only() &&
+                                                    !tx.propagate
+                                                {
+                                                    None
+                                                } else {
+                                                    Some(*tx.hash())
+                                                }
+                                            });
+                                        if !listener.send_all(iter) {
+                                            needs_pending_cleanup = true;
+                                        }
+                                    }
+                                }
+                            } else if !promoted.is_empty() {
+                                for listener in pending_listeners.iter() {
+                                    let iter = promoted.iter().filter_map(|tx| {
+                                        if listener.kind.is_propagate_only() && !tx.propagate {
+                                            None
+                                        } else {
+                                            Some(*tx.hash())
+                                        }
+                                    });
+                                    if !listener.send_all(iter) {
+                                        needs_pending_cleanup = true;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((last_listener, init_listeners)) = tx_split {
+                            if !meta.subpool.is_pending() && !promoted.is_empty() {
+                                for listener in tx_listeners.iter() {
+                                    let promoted_txs = promoted.iter().filter_map(|tx| {
+                                        if listener.kind.is_propagate_only() && !tx.propagate {
+                                            None
+                                        } else {
+                                            Some(NewTransactionEvent::pending(Arc::clone(tx)))
+                                        }
+                                    });
+                                    if !listener.send_all(promoted_txs) {
+                                        needs_tx_cleanup = true;
+                                    }
+                                }
+                            }
+                            let event = NewTransactionEvent {
+                                transaction: meta.transaction,
+                                subpool: meta.subpool,
+                            };
+                            for listener in init_listeners {
+                                if listener.kind.is_propagate_only() && !event.transaction.propagate
+                                {
+                                    if listener.sender.is_closed() {
+                                        needs_tx_cleanup = true;
+                                    }
+                                    continue
+                                }
+                                if !listener.send(event.clone()) {
+                                    needs_tx_cleanup = true;
+                                }
+                            }
+                            if last_listener.kind.is_propagate_only() &&
+                                !event.transaction.propagate
+                            {
+                                if last_listener.sender.is_closed() {
+                                    needs_tx_cleanup = true;
+                                }
+                            } else if !last_listener.send(event) {
+                                needs_tx_cleanup = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if needs_pending_cleanup {
+                self.pending_transaction_listener
+                    .write()
+                    .retain(|listener| !listener.sender.is_closed());
+            }
+            if needs_tx_cleanup {
+                self.transaction_listener.write().retain(|listener| !listener.sender.is_closed());
+            }
+        }
+
+        if !discarded.is_empty() {
+            self.delete_discarded_blobs(discarded.iter());
+            const MAX_LINEAR_SEARCH_DISCARDS: usize = 4;
+            let discarded_hashes = (discarded.len() > MAX_LINEAR_SEARCH_DISCARDS)
+                .then(|| discarded.iter().map(|tx| *tx.hash()).collect::<B256Set>());
+            let is_discarded = |hash: &TxHash| match &discarded_hashes {
+                Some(hashes) => hashes.contains(hash),
+                None => discarded.iter().any(|tx| tx.hash() == hash),
+            };
+            for res in &mut results {
+                if let Ok(AddedTransactionOutcome { hash, .. }) = res &&
+                    is_discarded(hash)
+                {
+                    *res = Err(PoolError::new(*hash, PoolErrorKind::DiscardedOnInsert))
+                }
+            }
+        }
+
+        results
+    }
+
+    /// Process a batch of transactions that were added to the pool.
     ///
     /// Performs blob storage operations and sends all notifications. This should be called
     /// after the pool write lock has been released to avoid blocking pool operations.
-    fn on_added_transaction(&self, mut meta: AddedTransactionMeta<T::Transaction>) {
-        // Handle blob sidecar storage and notifications for EIP-4844 transactions
-        if let Some(sidecar) = meta.blob_sidecar {
-            let hash = *meta.added.hash();
+    fn on_added_transactions(
+        &self,
+        metas: SmallVec<[AddedTransaction<T::Transaction>; 1]>,
+        blob_sidecars: Vec<(TxHash, PooledBlobSidecar)>,
+        has_blob_or_discard: bool,
+    ) {
+        // 1. Handle blob sidecar storage, sidecar listeners, and blob deletions.
+        for (hash, sidecar) in blob_sidecars {
             self.on_new_blob_sidecar(&hash, &sidecar);
             self.insert_blob(hash, sidecar);
         }
+        if has_blob_or_discard {
+            for added in &metas {
+                if let Some(replaced) = added.replaced_blob_transaction() {
+                    debug!(target: "txpool", "[{:?}] delete replaced blob sidecar", replaced);
+                    self.delete_blob(replaced);
+                }
 
-        // Delete replaced blob sidecar if any
-        if let Some(replaced) = meta.added.replaced_blob_transaction() {
-            debug!(target: "txpool", "[{:?}] delete replaced blob sidecar", replaced);
-            self.delete_blob(replaced);
+                if let Some(discarded) = added.discarded_transactions() &&
+                    !discarded.is_empty()
+                {
+                    self.delete_discarded_blobs(discarded.iter());
+                }
+            }
         }
 
-        // Delete discarded blob sidecars if any, this doesnt do any IO.
-        if let Some(discarded) = meta.added.discarded_transactions() {
-            self.delete_discarded_blobs(discarded.iter());
+        // Fast single-pass notification when no per-tx event listeners are installed (the common
+        // case): avoids scanning `metas` twice across L1/L2 cache.
+        if !self.has_event_listeners() {
+            let mut needs_pending_cleanup = false;
+            let mut needs_tx_cleanup = false;
+            {
+                let pending_listeners = self.pending_transaction_listener.read();
+                let tx_listeners = self.transaction_listener.read();
+                let has_pending = !pending_listeners.is_empty();
+                let tx_split = tx_listeners.split_last();
+                if has_pending || tx_split.is_some() {
+                    for mut added in metas {
+                        if has_pending {
+                            match &added {
+                                AddedTransaction::Pending(pending) => {
+                                    if pending.promoted.is_empty() {
+                                        let hash = *pending.transaction.hash();
+                                        let propagate = pending.transaction.propagate;
+                                        for listener in pending_listeners.iter() {
+                                            if listener.kind.is_propagate_only() && !propagate {
+                                                if listener.sender.is_closed() {
+                                                    needs_pending_cleanup = true;
+                                                }
+                                                continue
+                                            }
+                                            if !listener.send_all(std::iter::once(hash)) {
+                                                needs_pending_cleanup = true;
+                                            }
+                                        }
+                                    } else {
+                                        for listener in pending_listeners.iter() {
+                                            if !listener.send_all(
+                                                pending.pending_transactions(listener.kind),
+                                            ) {
+                                                needs_pending_cleanup = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                AddedTransaction::Parked { promoted, .. }
+                                    if !promoted.is_empty() =>
+                                {
+                                    for listener in pending_listeners.iter() {
+                                        let promoted_hashes = promoted.iter().filter_map(|tx| {
+                                            if listener.kind.is_propagate_only() && !tx.propagate {
+                                                None
+                                            } else {
+                                                Some(*tx.hash())
+                                            }
+                                        });
+                                        if !listener.send_all(promoted_hashes) {
+                                            needs_pending_cleanup = true;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if let Some((last_listener, init_listeners)) = tx_split {
+                            let promoted = added.take_parked_promoted();
+                            if !promoted.is_empty() {
+                                for listener in tx_listeners.iter() {
+                                    let promoted_txs = promoted.iter().filter_map(|tx| {
+                                        if listener.kind.is_propagate_only() && !tx.propagate {
+                                            None
+                                        } else {
+                                            Some(NewTransactionEvent::pending(tx.clone()))
+                                        }
+                                    });
+                                    if !listener.send_all(promoted_txs) {
+                                        needs_tx_cleanup = true;
+                                    }
+                                }
+                            }
+                            let event = added.into_new_transaction_event();
+                            for listener in init_listeners {
+                                if listener.kind.is_propagate_only() && !event.transaction.propagate
+                                {
+                                    if listener.sender.is_closed() {
+                                        needs_tx_cleanup = true;
+                                    }
+                                    continue
+                                }
+                                if !listener.send(event.clone()) {
+                                    needs_tx_cleanup = true;
+                                }
+                            }
+                            if last_listener.kind.is_propagate_only() &&
+                                !event.transaction.propagate
+                            {
+                                if last_listener.sender.is_closed() {
+                                    needs_tx_cleanup = true;
+                                }
+                            } else if !last_listener.send(event) {
+                                needs_tx_cleanup = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if needs_pending_cleanup {
+                self.pending_transaction_listener
+                    .write()
+                    .retain(|listener| !listener.sender.is_closed());
+            }
+            if needs_tx_cleanup {
+                self.transaction_listener.write().retain(|listener| !listener.sender.is_closed());
+            }
+            return
         }
 
-        // Notify pending transaction listeners
-        if let Some(pending) = meta.added.as_pending() {
-            self.on_new_pending_transaction(pending);
+        // 2. Notify pending transaction listeners once for the whole batch.
+        {
+            let mut needs_cleanup = false;
+            {
+                let listeners = self.pending_transaction_listener.read();
+                if !listeners.is_empty() {
+                    for added in &metas {
+                        match added {
+                            AddedTransaction::Pending(pending) => {
+                                if pending.promoted.is_empty() {
+                                    let hash = *pending.transaction.hash();
+                                    let propagate = pending.transaction.propagate;
+                                    for listener in listeners.iter() {
+                                        if listener.kind.is_propagate_only() && !propagate {
+                                            if listener.sender.is_closed() {
+                                                needs_cleanup = true;
+                                            }
+                                            continue
+                                        }
+                                        if !listener.send_all(std::iter::once(hash)) {
+                                            needs_cleanup = true;
+                                        }
+                                    }
+                                } else {
+                                    for listener in listeners.iter() {
+                                        if !listener
+                                            .send_all(pending.pending_transactions(listener.kind))
+                                        {
+                                            needs_cleanup = true;
+                                        }
+                                    }
+                                }
+                            }
+                            AddedTransaction::Parked { promoted, .. } if !promoted.is_empty() => {
+                                for listener in listeners.iter() {
+                                    let promoted_hashes = promoted.iter().filter_map(|tx| {
+                                        if listener.kind.is_propagate_only() && !tx.propagate {
+                                            None
+                                        } else {
+                                            Some(*tx.hash())
+                                        }
+                                    });
+                                    if !listener.send_all(promoted_hashes) {
+                                        needs_cleanup = true;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if needs_cleanup {
+                self.pending_transaction_listener
+                    .write()
+                    .retain(|listener| !listener.sender.is_closed());
+            }
         }
 
-        // A parked insertion can promote older transactions when validation observes newer
-        // account state. Notify those promotions independently of the inserted transaction.
-        let promoted = meta.added.take_parked_promoted();
-        if !promoted.is_empty() {
-            self.notify_on_transaction_updates(promoted, Vec::new());
+        // 3. Notify event listeners once for the whole batch if any are installed.
+        if self.has_event_listeners() {
+            self.with_event_listener(|listener| {
+                for added in &metas {
+                    match added {
+                        AddedTransaction::Pending(tx) => {
+                            let AddedPendingTransaction {
+                                transaction,
+                                promoted,
+                                discarded,
+                                replaced,
+                            } = tx;
+                            listener.pending(transaction.hash(), replaced.clone());
+                            for tx in promoted {
+                                listener.pending(tx.hash(), None);
+                            }
+                            for tx in discarded {
+                                listener.discarded(tx.hash());
+                            }
+                        }
+                        AddedTransaction::Parked {
+                            transaction,
+                            replaced,
+                            queued_reason,
+                            promoted,
+                            ..
+                        } => {
+                            for tx in promoted {
+                                listener.pending(tx.hash(), None);
+                            }
+                            listener.queued(transaction.hash(), queued_reason.clone());
+                            if let Some(replaced) = replaced {
+                                listener.replaced(replaced.clone(), *transaction.hash());
+                            }
+                        }
+                    }
+                }
+            });
         }
 
-        // Notify event listeners
-        self.notify_event_listeners(&meta.added);
+        // 4. Notify new transaction listeners once for the whole batch.
+        {
+            let mut needs_cleanup = false;
+            {
+                let listeners = self.transaction_listener.read();
+                if let Some((last_listener, init_listeners)) = listeners.split_last() {
+                    for mut added in metas {
+                        let promoted = added.take_parked_promoted();
+                        if !promoted.is_empty() {
+                            for listener in listeners.iter() {
+                                let promoted_txs = promoted.iter().filter_map(|tx| {
+                                    if listener.kind.is_propagate_only() && !tx.propagate {
+                                        None
+                                    } else {
+                                        Some(NewTransactionEvent::pending(tx.clone()))
+                                    }
+                                });
+                                if !listener.send_all(promoted_txs) {
+                                    needs_cleanup = true;
+                                }
+                            }
+                        }
 
-        // Notify new transaction listeners
-        self.on_new_transaction(meta.added.into_new_transaction_event());
+                        let event = added.into_new_transaction_event();
+                        for listener in init_listeners {
+                            if listener.kind.is_propagate_only() && !event.transaction.propagate {
+                                if listener.sender.is_closed() {
+                                    needs_cleanup = true;
+                                }
+                                continue
+                            }
+                            if !listener.send(event.clone()) {
+                                needs_cleanup = true;
+                            }
+                        }
+                        if last_listener.kind.is_propagate_only() && !event.transaction.propagate {
+                            if last_listener.sender.is_closed() {
+                                needs_cleanup = true;
+                            }
+                        } else if !last_listener.send(event) {
+                            needs_cleanup = true;
+                        }
+                    }
+                }
+            }
+            if needs_cleanup {
+                self.transaction_listener.write().retain(|listener| !listener.sender.is_closed());
+            }
+        }
     }
 
     /// Notify all listeners about a new pending transaction.
@@ -853,16 +1678,24 @@ where
 
         {
             let listeners = self.transaction_listener.read();
-            for listener in listeners.iter() {
-                if listener.kind.is_propagate_only() && !event.transaction.propagate {
-                    if listener.sender.is_closed() {
+            if let Some((last_listener, init_listeners)) = listeners.split_last() {
+                for listener in init_listeners {
+                    if listener.kind.is_propagate_only() && !event.transaction.propagate {
+                        if listener.sender.is_closed() {
+                            needs_cleanup = true;
+                        }
+                        // Skip non-propagate transactions for propagate-only listeners
+                        continue
+                    }
+                    if !listener.send(event.clone()) {
                         needs_cleanup = true;
                     }
-                    // Skip non-propagate transactions for propagate-only listeners
-                    continue
                 }
-
-                if !listener.send(event.clone()) {
+                if last_listener.kind.is_propagate_only() && !event.transaction.propagate {
+                    if last_listener.sender.is_closed() {
+                        needs_cleanup = true;
+                    }
+                } else if !last_listener.send(event) {
                     needs_cleanup = true;
                 }
             }
@@ -905,32 +1738,62 @@ where
     fn notify_on_new_state(&self, outcome: OnNewCanonicalStateOutcome<T::Transaction>) {
         trace!(target: "txpool", promoted=outcome.promoted.len(), discarded= outcome.discarded.len() ,"notifying listeners on state change");
 
-        // notify about promoted pending transactions - emit hashes
-        let mut needs_pending_cleanup = false;
-        {
-            let listeners = self.pending_transaction_listener.read();
-            for listener in listeners.iter() {
-                if !listener.send_all(outcome.pending_transactions(listener.kind)) {
-                    needs_pending_cleanup = true;
+        let has_event_listeners = self.has_event_listeners();
+        if !outcome.promoted.is_empty() {
+            // notify about promoted pending transactions - emit hashes
+            let mut needs_pending_cleanup = false;
+            {
+                let listeners = self.pending_transaction_listener.read();
+                for listener in listeners.iter() {
+                    if !listener.send_all(outcome.pending_transactions(listener.kind)) {
+                        needs_pending_cleanup = true;
+                    }
                 }
             }
-        }
-        if needs_pending_cleanup {
-            self.pending_transaction_listener.write().retain(|l| !l.sender.is_closed());
+            if needs_pending_cleanup {
+                self.pending_transaction_listener.write().retain(|l| !l.sender.is_closed());
+            }
+
+            // emit full transactions
+            let mut needs_tx_cleanup = false;
+            {
+                let listeners = self.transaction_listener.read();
+                if !has_event_listeners && let Some((last, init)) = listeners.split_last() {
+                    for listener in init {
+                        if !listener.send_all(outcome.full_pending_transactions(listener.kind)) {
+                            needs_tx_cleanup = true;
+                        }
+                    }
+                    let kind = last.kind;
+                    let moved_txs = outcome.promoted.into_iter().filter_map(|tx| {
+                        if kind.is_propagate_only() && !tx.propagate {
+                            None
+                        } else {
+                            Some(NewTransactionEvent::pending(tx))
+                        }
+                    });
+                    if !last.send_all(moved_txs) {
+                        needs_tx_cleanup = true;
+                    }
+                    drop(listeners);
+                    if needs_tx_cleanup {
+                        self.transaction_listener.write().retain(|l| !l.sender.is_closed());
+                    }
+                    return
+                }
+                for listener in listeners.iter() {
+                    if !listener.send_all(outcome.full_pending_transactions(listener.kind)) {
+                        needs_tx_cleanup = true;
+                    }
+                }
+            }
+            if needs_tx_cleanup {
+                self.transaction_listener.write().retain(|l| !l.sender.is_closed());
+            }
         }
 
-        // emit full transactions
-        let mut needs_tx_cleanup = false;
-        {
-            let listeners = self.transaction_listener.read();
-            for listener in listeners.iter() {
-                if !listener.send_all(outcome.full_pending_transactions(listener.kind)) {
-                    needs_tx_cleanup = true;
-                }
-            }
-        }
-        if needs_tx_cleanup {
-            self.transaction_listener.write().retain(|l| !l.sender.is_closed());
+        if !has_event_listeners {
+            return
         }
 
         let OnNewCanonicalStateOutcome { mined, promoted, discarded, block_hash } = outcome;
@@ -963,6 +1826,7 @@ where
         discarded: Vec<Arc<ValidPoolTransaction<T::Transaction>>>,
     ) {
         // Notify about promoted pending transactions (similar to notify_on_new_state)
+        let has_event_listeners = self.has_event_listeners();
         if !promoted.is_empty() {
             let mut needs_pending_cleanup = false;
             {
@@ -988,6 +1852,39 @@ where
             let mut needs_tx_cleanup = false;
             {
                 let listeners = self.transaction_listener.read();
+                if !has_event_listeners && let Some((last, init)) = listeners.split_last() {
+                    for listener in init {
+                        let promoted_txs = promoted.iter().filter_map(|tx| {
+                            if listener.kind.is_propagate_only() && !tx.propagate {
+                                None
+                            } else {
+                                Some(NewTransactionEvent::pending(tx.clone()))
+                            }
+                        });
+                        if !listener.send_all(promoted_txs) {
+                            needs_tx_cleanup = true;
+                        }
+                    }
+                    let kind = last.kind;
+                    let moved_txs = promoted.into_iter().filter_map(|tx| {
+                        if kind.is_propagate_only() && !tx.propagate {
+                            None
+                        } else {
+                            Some(NewTransactionEvent::pending(tx))
+                        }
+                    });
+                    if !last.send_all(moved_txs) {
+                        needs_tx_cleanup = true;
+                    }
+                    drop(listeners);
+                    if needs_tx_cleanup {
+                        self.transaction_listener.write().retain(|l| !l.sender.is_closed());
+                    }
+                    if !discarded.is_empty() {
+                        self.delete_discarded_blobs(discarded.iter());
+                    }
+                    return
+                }
                 for listener in listeners.iter() {
                     let promoted_txs = promoted.iter().filter_map(|tx| {
                         if listener.kind.is_propagate_only() && !tx.propagate {
@@ -1072,7 +1969,7 @@ where
         &self,
         max: usize,
     ) -> Vec<Arc<ValidPoolTransaction<T::Transaction>>> {
-        self.get_pool_data().pending_transactions_iter().take(max).collect()
+        self.get_pool_data().pending_transactions_max(max)
     }
 
     /// Returns all transactions from the pending sub-pool
@@ -1335,7 +2232,14 @@ where
         if txs.is_empty() {
             return Vec::new()
         }
-        self.get_pool_data().get_all(txs).collect()
+        let pool = self.get_pool_data();
+        let mut out = Vec::with_capacity(txs.len().min(pool.all().len()));
+        for hash in &txs {
+            if let Some(tx) = pool.get(hash) {
+                out.push(tx);
+            }
+        }
+        out
     }
 
     /// Returns all the transactions belonging to the hashes that are propagatable.
@@ -1416,12 +2320,14 @@ where
         &'a self,
         transactions: impl IntoIterator<Item = &'a Arc<ValidPoolTransaction<T::Transaction>>>,
     ) {
-        let blob_txs = transactions
+        let blob_txs: Vec<_> = transactions
             .into_iter()
             .filter(|tx| tx.transaction.is_eip4844())
             .map(|tx| *tx.hash())
             .collect();
-        self.delete_blobs(blob_txs);
+        if !blob_txs.is_empty() {
+            self.delete_blobs(blob_txs);
+        }
     }
 }
 
@@ -1429,18 +2335,6 @@ impl<V, T: TransactionOrdering, S> fmt::Debug for PoolInner<V, T, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PoolInner").field("config", &self.config).finish_non_exhaustive()
     }
-}
-
-/// Metadata for a transaction that was added to the pool.
-///
-/// This holds all the data needed to complete post-insertion operations (notifications,
-/// blob storage).
-#[derive(Debug)]
-struct AddedTransactionMeta<T: PoolTransaction> {
-    /// The transaction that was added to the pool
-    added: AddedTransaction<T>,
-    /// Optional blob sidecar for EIP-4844 transactions
-    blob_sidecar: Option<PooledBlobSidecar>,
 }
 
 /// Tracks an added transaction and all graph changes caused by adding it.

@@ -284,6 +284,7 @@ impl PendingTransactionHashListener {
     /// Attempts to send all hashes to the listener.
     ///
     /// Returns false if the channel is closed (receiver dropped)
+    #[inline]
     pub fn send_all(&self, hashes: impl IntoIterator<Item = TxHash>) -> bool {
         for tx_hash in hashes {
             match self.sender.try_send(tx_hash) {
@@ -319,6 +320,7 @@ impl<T: PoolTransaction> TransactionListener<T> {
     /// Attempts to send the event to the listener.
     ///
     /// Returns false if the channel is closed (receiver dropped)
+    #[inline]
     pub fn send(&self, event: NewTransactionEvent<T>) -> bool {
         self.send_all(std::iter::once(event))
     }
@@ -326,6 +328,7 @@ impl<T: PoolTransaction> TransactionListener<T> {
     /// Attempts to send all events to the listener.
     ///
     /// Returns false if the channel is closed (receiver dropped)
+    #[inline]
     pub fn send_all(&self, events: impl IntoIterator<Item = NewTransactionEvent<T>>) -> bool {
         for event in events {
             match self.sender.try_send(event) {

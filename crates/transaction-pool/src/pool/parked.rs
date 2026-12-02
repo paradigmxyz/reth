@@ -1,16 +1,320 @@
 use crate::{
-    identifier::{SenderId, TransactionId},
+    identifier::{SenderId, SenderMap, SenderMapEntry, SenderMapSortedValues, TransactionId},
     pool::size::SizeTracker,
     PoolTransaction, SubPoolLimit, ValidPoolTransaction, TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER,
 };
-use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::{
     cmp::Ordering,
-    collections::{hash_map::Entry, BTreeMap, BTreeSet},
-    ops::{Bound::Unbounded, Deref},
+    collections::{btree_map, BTreeMap, BTreeSet},
+    ops::Deref,
     sync::Arc,
 };
+
+/// Threshold above which a sender's parked transactions spill from inline `SmallVec` storage to a
+/// `BTreeMap` so insertion and removal remain `O(log n)` for accounts with many transactions.
+const PARKED_SENDER_TREE_THRESHOLD: usize = 64;
+/// Maximum number of per-sender `Vec` buffers retained in `ParkedPool::vec_pool` for reuse.
+const MAX_RECYCLED_PARKED_VECS: usize = 2048;
+
+/// Transactions for a single sender inside a [`ParkedPool`], sorted by ascending nonce.
+#[derive(Debug, Clone)]
+enum ParkedSenderTxs<T: ParkedOrd> {
+    Single(ParkedPoolTransaction<T>),
+    Multi(Vec<ParkedPoolTransaction<T>>),
+    Tree(BTreeMap<u64, ParkedPoolTransaction<T>>),
+}
+
+impl<T: ParkedOrd> Default for ParkedSenderTxs<T> {
+    fn default() -> Self {
+        Self::Multi(Vec::new())
+    }
+}
+
+#[inline]
+fn take_parked_vec<T: ParkedOrd>(
+    pool: &mut Vec<Vec<ParkedPoolTransaction<T>>>,
+    min_cap: usize,
+) -> Vec<ParkedPoolTransaction<T>> {
+    if let Some(mut v) = pool.pop() {
+        v.clear();
+        if v.capacity() < min_cap {
+            v.reserve(min_cap - v.len());
+        }
+        v
+    } else {
+        Vec::with_capacity(min_cap)
+    }
+}
+
+#[inline]
+fn recycle_parked_vec<T: ParkedOrd>(
+    pool: &mut Vec<Vec<ParkedPoolTransaction<T>>>,
+    mut v: Vec<ParkedPoolTransaction<T>>,
+) {
+    let cap = v.capacity();
+    if cap > 0 && cap <= PARKED_SENDER_TREE_THRESHOLD && pool.len() < MAX_RECYCLED_PARKED_VECS {
+        v.clear();
+        pool.push(v);
+    }
+}
+
+impl<T: ParkedOrd> ParkedSenderTxs<T> {
+    #[inline]
+    const fn single(tx: ParkedPoolTransaction<T>) -> Self {
+        Self::Single(tx)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Multi(txs) => txs.len(),
+            Self::Tree(map) => map.len(),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Single(_) => false,
+            Self::Multi(txs) => txs.is_empty(),
+            Self::Tree(map) => map.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn last_nonce(&self) -> Option<u64> {
+        match self {
+            Self::Single(e) => Some(e.nonce),
+            Self::Multi(txs) => txs.last().map(|e| e.nonce),
+            Self::Tree(map) => map.keys().next_back().copied(),
+        }
+    }
+
+    #[inline]
+    fn push_back(
+        &mut self,
+        tx: ParkedPoolTransaction<T>,
+        vec_pool: &mut Vec<Vec<ParkedPoolTransaction<T>>>,
+    ) {
+        match self {
+            Self::Single(_) => {
+                let mut v = take_parked_vec(vec_pool, 8);
+                if let Self::Single(first) = std::mem::replace(self, Self::Multi(Vec::new())) {
+                    v.push(first);
+                }
+                v.push(tx);
+                *self = Self::Multi(v);
+            }
+            Self::Multi(txs) => {
+                txs.push(tx);
+                if txs.len() > PARKED_SENDER_TREE_THRESHOLD {
+                    let map = txs.drain(..).map(|item| (item.nonce, item)).collect();
+                    recycle_parked_vec(vec_pool, std::mem::take(txs));
+                    *self = Self::Tree(map);
+                }
+            }
+            Self::Tree(map) => {
+                map.insert(tx.nonce, tx);
+            }
+        }
+    }
+
+    #[inline]
+    fn find_inline(txs: &[ParkedPoolTransaction<T>], nonce: u64) -> Result<usize, usize> {
+        let len = txs.len();
+        if len == 0 {
+            return Err(0)
+        }
+        match nonce.cmp(&txs[len - 1].nonce) {
+            Ordering::Greater => return Err(len),
+            Ordering::Equal => return Ok(len - 1),
+            Ordering::Less => {}
+        }
+        match nonce.cmp(&txs[0].nonce) {
+            Ordering::Less => return Err(0),
+            Ordering::Equal => return Ok(0),
+            Ordering::Greater => {}
+        }
+        txs.binary_search_by_key(&nonce, |tx| tx.nonce)
+    }
+
+    #[inline]
+    fn contains_nonce(&self, nonce: u64) -> bool {
+        match self {
+            Self::Single(e) => e.nonce == nonce,
+            Self::Multi(txs) => Self::find_inline(txs, nonce).is_ok(),
+            Self::Tree(map) => map.contains_key(&nonce),
+        }
+    }
+
+    #[inline]
+    fn get(&self, nonce: u64) -> Option<&ParkedPoolTransaction<T>> {
+        match self {
+            Self::Single(e) => (e.nonce == nonce).then_some(e),
+            Self::Multi(txs) => Self::find_inline(txs, nonce).ok().map(|i| &txs[i]),
+            Self::Tree(map) => map.get(&nonce),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, nonce: u64) -> Option<&mut ParkedPoolTransaction<T>> {
+        match self {
+            Self::Single(e) => (e.nonce == nonce).then_some(e),
+            Self::Multi(txs) => Self::find_inline(txs, nonce).ok().map(|i| &mut txs[i]),
+            Self::Tree(map) => map.get_mut(&nonce),
+        }
+    }
+
+    fn insert(
+        &mut self,
+        tx: ParkedPoolTransaction<T>,
+        vec_pool: &mut Vec<Vec<ParkedPoolTransaction<T>>>,
+    ) {
+        let nonce = tx.nonce;
+        match self {
+            Self::Single(e) => match nonce.cmp(&e.nonce) {
+                Ordering::Equal => *e = tx,
+                Ordering::Greater => {
+                    let mut v = take_parked_vec(vec_pool, 8);
+                    if let Self::Single(first) = std::mem::replace(self, Self::Multi(Vec::new())) {
+                        v.push(first);
+                    }
+                    v.push(tx);
+                    *self = Self::Multi(v);
+                }
+                Ordering::Less => {
+                    let mut v = take_parked_vec(vec_pool, 8);
+                    v.push(tx);
+                    if let Self::Single(second) = std::mem::replace(self, Self::Multi(Vec::new())) {
+                        v.push(second);
+                    }
+                    *self = Self::Multi(v);
+                }
+            },
+            Self::Multi(txs) => match Self::find_inline(txs, nonce) {
+                Ok(idx) => {
+                    txs[idx] = tx;
+                }
+                Err(idx) => {
+                    txs.insert(idx, tx);
+                    if txs.len() > PARKED_SENDER_TREE_THRESHOLD {
+                        let map = txs.drain(..).map(|item| (item.nonce, item)).collect();
+                        recycle_parked_vec(vec_pool, std::mem::take(txs));
+                        *self = Self::Tree(map);
+                    }
+                }
+            },
+            Self::Tree(map) => {
+                map.insert(nonce, tx);
+            }
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, nonce: u64) -> Option<ParkedPoolTransaction<T>> {
+        match self {
+            Self::Single(e) => {
+                if e.nonce == nonce &&
+                    let Self::Single(e) = std::mem::replace(self, Self::Multi(Vec::new()))
+                {
+                    return Some(e)
+                }
+                None
+            }
+            Self::Multi(txs) => Self::find_inline(txs, nonce).ok().map(|i| txs.remove(i)),
+            Self::Tree(map) => map.remove(&nonce),
+        }
+    }
+
+    #[inline]
+    fn pop_last(&mut self) -> Option<ParkedPoolTransaction<T>> {
+        match self {
+            Self::Single(_) => {
+                if let Self::Single(e) = std::mem::replace(self, Self::Multi(Vec::new())) {
+                    return Some(e)
+                }
+                None
+            }
+            Self::Multi(txs) => txs.pop(),
+            Self::Tree(map) => map.pop_last().map(|(_, tx)| tx),
+        }
+    }
+
+    fn iter(&self) -> ParkedSenderTxsIter<'_, T> {
+        match self {
+            Self::Single(e) => ParkedSenderTxsIter::Inline(std::slice::from_ref(e).iter()),
+            Self::Multi(txs) => ParkedSenderTxsIter::Inline(txs.iter()),
+            Self::Tree(map) => ParkedSenderTxsIter::Tree(map.values()),
+        }
+    }
+}
+
+enum ParkedSenderTxsIter<'a, T: ParkedOrd> {
+    Empty,
+    Inline(std::slice::Iter<'a, ParkedPoolTransaction<T>>),
+    Tree(btree_map::Values<'a, u64, ParkedPoolTransaction<T>>),
+}
+
+impl<'a, T: ParkedOrd> Iterator for ParkedSenderTxsIter<'a, T> {
+    type Item = &'a ParkedPoolTransaction<T>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::Inline(iter) => iter.next(),
+            Self::Tree(iter) => iter.next(),
+        }
+    }
+}
+
+/// Exact-size iterator over all transactions in a [`ParkedPool`].
+struct ParkedAllIter<'a, T: ParkedOrd> {
+    senders: SenderMapSortedValues<'a, ParkedSender<T>>,
+    current: ParkedSenderTxsIter<'a, T>,
+    remaining: usize,
+}
+
+impl<'a, T: ParkedOrd> Iterator for ParkedAllIter<'a, T> {
+    type Item = Arc<ValidPoolTransaction<T::Transaction>>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(tx) = self.current.next() {
+                self.remaining -= 1;
+                return Some(tx.transaction.clone().into())
+            }
+            let next_sender = self.senders.next()?;
+            self.current = next_sender.txs.iter();
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<T: ParkedOrd> ExactSizeIterator for ParkedAllIter<'_, T> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.remaining
+    }
+}
+
+/// Per-sender state in a [`ParkedPool`].
+#[derive(Debug, Clone)]
+struct ParkedSender<T: ParkedOrd> {
+    /// Number of transactions tracked for this sender.
+    count: u64,
+    /// Latest submission id assigned to a transaction from this sender.
+    last_submission_id: u64,
+    /// All parked transactions of this sender, sorted by ascending nonce.
+    txs: ParkedSenderTxs<T>,
+}
 
 /// A pool of transactions that are currently parked and are waiting for external changes (e.g.
 /// basefee, ancestor transactions, balance) that eventually move the transaction into the pending
@@ -24,20 +328,24 @@ pub struct ParkedPool<T: ParkedOrd> {
     ///
     /// This way we can determine when transactions were submitted to the pool.
     submission_id: u64,
-    /// _All_ Transactions that are currently inside the pool grouped by their identifier.
-    by_id: BTreeMap<TransactionId, ParkedPoolTransaction<T>>,
-    /// Keeps track of last submission id for each sender.
+    /// _All_ transactions currently inside the pool grouped by sender, alongside each sender's
+    /// count and latest submission id.
+    by_sender: SenderMap<ParkedSender<T>>,
+    /// Total number of transactions currently inside the pool.
+    len: usize,
+    /// Lazily-built index of each sender's last submission id, built only when truncation is
+    /// needed.
     ///
-    /// This are sorted in reverse order, so the last (highest) submission id is first, and the
+    /// Sorted in reverse order, so the last (highest) submission id is first, and the
     /// lowest (oldest) is the last.
-    last_sender_submission: BTreeSet<SubmissionSenderId>,
-    /// Keeps track of the number of transactions in the pool by the sender and the last submission
-    /// id.
-    sender_transaction_count: FxHashMap<SenderId, SenderTransactionCount>,
+    last_sender_submission: Option<BTreeSet<SubmissionSenderId>>,
     /// Keeps track of the size of this pool.
     ///
     /// See also [`reth_primitives_traits::InMemorySize::size`].
     size_of: SizeTracker,
+    /// Bounded freelist of recycled per-sender `Vec` buffers to avoid malloc/free churn on mass
+    /// promotions and demotions.
+    vec_pool: Vec<Vec<ParkedPoolTransaction<T>>>,
 }
 
 // === impl ParkedPool ===
@@ -51,49 +359,113 @@ impl<T: ParkedOrd> ParkedPool<T> {
             "transaction already included {:?}",
             self.get(&id).unwrap().transaction.transaction
         );
+        let sender = id.sender;
+        let nonce = id.nonce;
         let submission_id = self.next_id();
 
         // keep track of size
         self.size_of += tx.size();
+        self.len += 1;
 
-        // update or create sender entry
-        self.add_sender_count(tx.sender_id(), submission_id);
-        let transaction = ParkedPoolTransaction { submission_id, transaction: tx.into() };
+        let max_fee_per_gas_sat = tx.max_fee_per_gas().min(u64::MAX as u128) as u64;
+        let transaction = ParkedPoolTransaction {
+            submission_id,
+            nonce,
+            max_fee_per_gas_sat,
+            transaction: tx.into(),
+        };
+        match self.by_sender.entry(sender) {
+            SenderMapEntry::Occupied(mut entry) => {
+                let s = entry.get_mut();
+                if let Some(set) = &mut self.last_sender_submission {
+                    set.remove(&SubmissionSenderId::new(sender, s.last_submission_id));
+                    set.insert(SubmissionSenderId::new(sender, submission_id));
+                }
+                s.count += 1;
+                s.last_submission_id = submission_id;
+                s.txs.insert(transaction, &mut self.vec_pool);
+            }
+            SenderMapEntry::Vacant(entry) => {
+                if let Some(set) = &mut self.last_sender_submission {
+                    set.insert(SubmissionSenderId::new(sender, submission_id));
+                }
+                entry.insert(ParkedSender {
+                    count: 1,
+                    last_submission_id: submission_id,
+                    txs: ParkedSenderTxs::single(transaction),
+                });
+            }
+        }
+    }
 
-        self.by_id.insert(id, transaction);
+    /// Replaces an existing transaction at the same [`TransactionId`] in a single `by_sender`
+    /// lookup without removing/re-inserting the sender entry.
+    pub(crate) fn replace_transaction(&mut self, tx: Arc<ValidPoolTransaction<T::Transaction>>) {
+        let id = *tx.id();
+        let sender = id.sender;
+        let nonce = id.nonce;
+        let new_size = tx.size();
+        let max_fee_per_gas_sat = tx.max_fee_per_gas().min(u64::MAX as u128) as u64;
+        if let Some(s) = self.by_sender.get_mut(&sender) &&
+            let Some(slot) = s.txs.get_mut(nonce)
+        {
+            let submission_id = self.submission_id;
+            self.submission_id = self.submission_id.wrapping_add(1);
+            let old_size = slot.transaction.size();
+            if new_size >= old_size {
+                self.size_of += new_size - old_size;
+            } else {
+                self.size_of -= old_size - new_size;
+            }
+            *slot = ParkedPoolTransaction {
+                submission_id,
+                nonce,
+                max_fee_per_gas_sat,
+                transaction: tx.into(),
+            };
+            if let Some(set) = &mut self.last_sender_submission {
+                set.remove(&SubmissionSenderId::new(sender, s.last_submission_id));
+                set.insert(SubmissionSenderId::new(sender, submission_id));
+            }
+            s.last_submission_id = submission_id;
+            return
+        }
+        self.add_transaction(tx);
     }
 
     /// Increments the count of transactions for the given sender and updates the tracked submission
     /// id.
+    #[cfg(test)]
     fn add_sender_count(&mut self, sender: SenderId, submission_id: u64) {
-        match self.sender_transaction_count.entry(sender) {
-            Entry::Occupied(mut entry) => {
+        match self.by_sender.entry(sender) {
+            SenderMapEntry::Occupied(mut entry) => {
                 let value = entry.get_mut();
-                // remove the __currently__ tracked submission id
-                self.last_sender_submission
-                    .remove(&SubmissionSenderId::new(sender, value.last_submission_id));
-
+                if let Some(set) = &mut self.last_sender_submission {
+                    set.remove(&SubmissionSenderId::new(sender, value.last_submission_id));
+                }
                 value.count += 1;
                 value.last_submission_id = submission_id;
             }
-            Entry::Vacant(entry) => {
-                entry
-                    .insert(SenderTransactionCount { count: 1, last_submission_id: submission_id });
+            SenderMapEntry::Vacant(entry) => {
+                entry.insert(ParkedSender {
+                    count: 1,
+                    last_submission_id: submission_id,
+                    txs: ParkedSenderTxs::default(),
+                });
             }
         }
-        // insert a new entry
-        self.last_sender_submission.insert(SubmissionSenderId::new(sender, submission_id));
+        if let Some(set) = &mut self.last_sender_submission {
+            set.insert(SubmissionSenderId::new(sender, submission_id));
+        }
     }
 
     /// Decrements the count of transactions for the given sender.
     ///
     /// If the count reaches zero, the sender is removed from the map.
-    ///
-    /// Note: this does not update the tracked submission id for the sender, because we're only
-    /// interested in the __last__ submission id when truncating the pool.
+    #[cfg(test)]
     fn remove_sender_count(&mut self, sender_id: SenderId) {
-        let removed_sender = match self.sender_transaction_count.entry(sender_id) {
-            Entry::Occupied(mut entry) => {
+        let removed_sender = match self.by_sender.entry(sender_id) {
+            SenderMapEntry::Occupied(mut entry) => {
                 let value = entry.get_mut();
                 value.count -= 1;
                 if value.count == 0 {
@@ -102,25 +474,34 @@ impl<T: ParkedOrd> ParkedPool<T> {
                     return
                 }
             }
-            Entry::Vacant(_) => {
-                // This should never happen because the bisection between the two maps
+            SenderMapEntry::Vacant(_) => {
                 unreachable!("sender count not found {:?}", sender_id);
             }
         };
 
-        // all transactions for this sender have been removed
-        assert!(
-            self.last_sender_submission
-                .remove(&SubmissionSenderId::new(sender_id, removed_sender.last_submission_id)),
-            "last sender transaction not found {sender_id:?}"
-        );
+        if let Some(set) = &mut self.last_sender_submission {
+            assert!(
+                set.remove(&SubmissionSenderId::new(sender_id, removed_sender.last_submission_id)),
+                "last sender transaction not found {sender_id:?}"
+            );
+        }
     }
 
-    /// Returns an iterator over all transactions in the pool
+    /// Drops the lazily-built sender submission index so bulk updates (such as canonical state
+    /// changes) don't pay to maintain it unless eviction is needed.
+    pub(crate) fn clear_ordered(&mut self) {
+        self.last_sender_submission = None;
+    }
+
+    /// Returns an iterator over all transactions in the pool in ascending `TransactionId` order.
     pub(crate) fn all(
         &self,
     ) -> impl ExactSizeIterator<Item = Arc<ValidPoolTransaction<T::Transaction>>> + '_ {
-        self.by_id.values().map(|tx| tx.transaction.clone().into())
+        ParkedAllIter {
+            senders: self.by_sender.sorted_values(),
+            current: ParkedSenderTxsIter::Empty,
+            remaining: self.len,
+        }
     }
 
     /// Removes the transaction from the pool
@@ -128,14 +509,306 @@ impl<T: ParkedOrd> ParkedPool<T> {
         &mut self,
         id: &TransactionId,
     ) -> Option<Arc<ValidPoolTransaction<T::Transaction>>> {
-        // remove from queues
-        let tx = self.by_id.remove(id)?;
-        self.remove_sender_count(tx.transaction.sender_id());
-
-        // keep track of size
+        let SenderMapEntry::Occupied(mut entry) = self.by_sender.entry(id.sender) else {
+            return None
+        };
+        if matches!(&entry.get().txs, ParkedSenderTxs::Single(e) if e.nonce == id.nonce) {
+            let removed_sender = entry.remove();
+            let ParkedSenderTxs::Single(tx) = removed_sender.txs else { unreachable!() };
+            self.len -= 1;
+            self.size_of -= tx.transaction.size();
+            if let Some(set) = &mut self.last_sender_submission {
+                assert!(
+                    set.remove(&SubmissionSenderId::new(
+                        id.sender,
+                        removed_sender.last_submission_id
+                    )),
+                    "last sender transaction not found {:?}",
+                    id.sender
+                );
+            }
+            return Some(tx.transaction.into())
+        }
+        let tx = entry.get_mut().txs.remove(id.nonce)?;
+        self.len -= 1;
         self.size_of -= tx.transaction.size();
 
+        let s = entry.get_mut();
+        s.count -= 1;
+        if s.count == 0 {
+            let removed_sender = entry.remove();
+            if let ParkedSenderTxs::Multi(v) = removed_sender.txs {
+                recycle_parked_vec(&mut self.vec_pool, v);
+            }
+            if let Some(set) = &mut self.last_sender_submission {
+                assert!(
+                    set.remove(&SubmissionSenderId::new(
+                        id.sender,
+                        removed_sender.last_submission_id
+                    )),
+                    "last sender transaction not found {:?}",
+                    id.sender
+                );
+            }
+        }
         Some(tx.transaction.into())
+    }
+
+    /// Removes all transactions belonging to `sender` in a single `by_sender` lookup.
+    pub(crate) fn remove_sender(&mut self, sender: SenderId) {
+        let Some(removed_sender) = self.by_sender.remove(&sender) else { return };
+        self.len -= removed_sender.count as usize;
+        for tx in removed_sender.txs.iter() {
+            self.size_of -= tx.transaction.size();
+        }
+        if let ParkedSenderTxs::Multi(v) = removed_sender.txs {
+            recycle_parked_vec(&mut self.vec_pool, v);
+        }
+        if let Some(set) = &mut self.last_sender_submission {
+            assert!(
+                set.remove(&SubmissionSenderId::new(sender, removed_sender.last_submission_id)),
+                "last sender transaction not found {:?}",
+                sender
+            );
+        }
+    }
+
+    /// Removes a sorted slice of nonces belonging to `sender` in a single `by_sender` lookup,
+    /// appending the removed transactions to `out` in ascending nonce order.
+    pub(crate) fn remove_sender_nonces(
+        &mut self,
+        sender: SenderId,
+        nonces: &[u64],
+        out: &mut SmallVec<[Arc<ValidPoolTransaction<T::Transaction>>; 8]>,
+    ) {
+        if nonces.is_empty() {
+            return
+        }
+        let SenderMapEntry::Occupied(mut entry) = self.by_sender.entry(sender) else { return };
+        let whole_match = match &entry.get().txs {
+            ParkedSenderTxs::Single(e) => {
+                (nonces.len() == 1 && e.nonce == nonces[0]) ||
+                    nonces.binary_search(&e.nonce).is_ok()
+            }
+            ParkedSenderTxs::Multi(txs) => {
+                txs.len() == nonces.len() && txs.iter().zip(nonces).all(|(e, &n)| e.nonce == n)
+            }
+            ParkedSenderTxs::Tree(map) => {
+                map.len() == nonces.len() && map.keys().zip(nonces).all(|(&k, &n)| k == n)
+            }
+        };
+        if whole_match {
+            let removed_sender = entry.remove();
+            self.len -= removed_sender.count as usize;
+            if let Some(set) = &mut self.last_sender_submission {
+                assert!(
+                    set.remove(&SubmissionSenderId::new(sender, removed_sender.last_submission_id)),
+                    "last sender transaction not found {:?}",
+                    sender
+                );
+            }
+            match removed_sender.txs {
+                ParkedSenderTxs::Single(tx) => {
+                    self.size_of -= tx.transaction.size();
+                    out.push(tx.transaction.into());
+                }
+                ParkedSenderTxs::Multi(txs) => {
+                    for tx in &txs {
+                        self.size_of -= tx.transaction.size();
+                        out.push(Arc::clone(&tx.transaction));
+                    }
+                    recycle_parked_vec(&mut self.vec_pool, txs);
+                }
+                ParkedSenderTxs::Tree(map) => {
+                    for tx in map.into_values() {
+                        self.size_of -= tx.transaction.size();
+                        out.push(tx.transaction.into());
+                    }
+                }
+            }
+            return
+        }
+
+        let s = entry.get_mut();
+        let mut removed_count = 0usize;
+        match &mut s.txs {
+            ParkedSenderTxs::Single(_) => return,
+            ParkedSenderTxs::Multi(txs) => {
+                let tlen = txs.len();
+                let nlen = nonces.len();
+                let is_suffix = nlen <= tlen &&
+                    txs[tlen - nlen..].iter().zip(nonces).all(|(e, &n)| e.nonce == n);
+                if is_suffix {
+                    for e in txs.drain(tlen - nlen..) {
+                        self.size_of -= e.transaction.size();
+                        removed_count += 1;
+                        out.push(e.transaction.into());
+                    }
+                } else if nlen <= tlen && txs[..nlen].iter().zip(nonces).all(|(e, &n)| e.nonce == n)
+                {
+                    for e in txs.drain(..nlen) {
+                        self.size_of -= e.transaction.size();
+                        removed_count += 1;
+                        out.push(e.transaction.into());
+                    }
+                } else {
+                    let mut ni = 0usize;
+                    let mut kept = take_parked_vec(&mut self.vec_pool, tlen.saturating_sub(nlen));
+                    for e in txs.drain(..) {
+                        while ni < nlen && nonces[ni] < e.nonce {
+                            ni += 1;
+                        }
+                        if ni < nlen && nonces[ni] == e.nonce {
+                            ni += 1;
+                            self.size_of -= e.transaction.size();
+                            removed_count += 1;
+                            out.push(e.transaction.into());
+                        } else {
+                            kept.push(e);
+                        }
+                    }
+                    let old = std::mem::replace(txs, kept);
+                    recycle_parked_vec(&mut self.vec_pool, old);
+                }
+            }
+            ParkedSenderTxs::Tree(map) => {
+                for &nonce in nonces {
+                    if let Some(tx) = map.remove(&nonce) {
+                        self.size_of -= tx.transaction.size();
+                        removed_count += 1;
+                        out.push(tx.transaction.into());
+                    }
+                }
+            }
+        }
+        self.len -= removed_count;
+        s.count -= removed_count as u64;
+        if s.count == 0 {
+            let removed_sender = entry.remove();
+            if let ParkedSenderTxs::Multi(v) = removed_sender.txs {
+                recycle_parked_vec(&mut self.vec_pool, v);
+            }
+            if let Some(set) = &mut self.last_sender_submission {
+                assert!(
+                    set.remove(&SubmissionSenderId::new(sender, removed_sender.last_submission_id)),
+                    "last sender transaction not found {:?}",
+                    sender
+                );
+            }
+        }
+    }
+
+    /// Adds a sorted batch of transactions belonging to `sender` in a single `by_sender` lookup.
+    pub(crate) fn add_sender_transactions(
+        &mut self,
+        sender: SenderId,
+        txs: &mut SmallVec<[Arc<ValidPoolTransaction<T::Transaction>>; 8]>,
+    ) {
+        if txs.is_empty() {
+            return
+        }
+        let count = txs.len();
+        self.len += count;
+        let vec_pool = &mut self.vec_pool;
+        match self.by_sender.entry(sender) {
+            SenderMapEntry::Vacant(entry) => {
+                let mut last_sub = 0u64;
+                let sender_txs = if count == 1 {
+                    let tx = txs.pop().unwrap();
+                    let nonce = tx.nonce();
+                    self.size_of += tx.size();
+                    let submission_id = self.submission_id;
+                    self.submission_id = self.submission_id.wrapping_add(1);
+                    last_sub = submission_id;
+                    let max_fee_per_gas_sat = tx.max_fee_per_gas().min(u64::MAX as u128) as u64;
+                    ParkedSenderTxs::Single(ParkedPoolTransaction {
+                        submission_id,
+                        nonce,
+                        max_fee_per_gas_sat,
+                        transaction: tx.into(),
+                    })
+                } else if count > PARKED_SENDER_TREE_THRESHOLD {
+                    let mut map = BTreeMap::new();
+                    for tx in txs.drain(..) {
+                        let nonce = tx.nonce();
+                        self.size_of += tx.size();
+                        let submission_id = self.submission_id;
+                        self.submission_id = self.submission_id.wrapping_add(1);
+                        last_sub = submission_id;
+                        let max_fee_per_gas_sat = tx.max_fee_per_gas().min(u64::MAX as u128) as u64;
+                        map.insert(
+                            nonce,
+                            ParkedPoolTransaction {
+                                submission_id,
+                                nonce,
+                                max_fee_per_gas_sat,
+                                transaction: tx.into(),
+                            },
+                        );
+                    }
+                    ParkedSenderTxs::Tree(map)
+                } else {
+                    let mut vec = take_parked_vec(vec_pool, count.max(8));
+                    for tx in txs.drain(..) {
+                        let nonce = tx.nonce();
+                        self.size_of += tx.size();
+                        let submission_id = self.submission_id;
+                        self.submission_id = self.submission_id.wrapping_add(1);
+                        last_sub = submission_id;
+                        let max_fee_per_gas_sat = tx.max_fee_per_gas().min(u64::MAX as u128) as u64;
+                        vec.push(ParkedPoolTransaction {
+                            submission_id,
+                            nonce,
+                            max_fee_per_gas_sat,
+                            transaction: tx.into(),
+                        });
+                    }
+                    ParkedSenderTxs::Multi(vec)
+                };
+                if let Some(set) = &mut self.last_sender_submission {
+                    set.insert(SubmissionSenderId::new(sender, last_sub));
+                }
+                entry.insert(ParkedSender {
+                    count: count as u64,
+                    last_submission_id: last_sub,
+                    txs: sender_txs,
+                });
+            }
+            SenderMapEntry::Occupied(mut entry) => {
+                let s = entry.get_mut();
+                let old_sub = s.last_submission_id;
+                let mut last_sub = old_sub;
+                let append_only = s.txs.last_nonce().is_none_or(|last| txs[0].nonce() > last);
+                if let ParkedSenderTxs::Multi(vec) = &mut s.txs {
+                    vec.reserve(count);
+                }
+                for tx in txs.drain(..) {
+                    let nonce = tx.nonce();
+                    self.size_of += tx.size();
+                    let submission_id = self.submission_id;
+                    self.submission_id = self.submission_id.wrapping_add(1);
+                    last_sub = submission_id;
+                    let max_fee_per_gas_sat = tx.max_fee_per_gas().min(u64::MAX as u128) as u64;
+                    let pt = ParkedPoolTransaction {
+                        submission_id,
+                        nonce,
+                        max_fee_per_gas_sat,
+                        transaction: tx.into(),
+                    };
+                    if append_only {
+                        s.txs.push_back(pt, vec_pool);
+                    } else {
+                        s.txs.insert(pt, vec_pool);
+                    }
+                }
+                s.count += count as u64;
+                s.last_submission_id = last_sub;
+                if let Some(set) = &mut self.last_sender_submission {
+                    set.remove(&SubmissionSenderId::new(sender, old_sub));
+                    set.insert(SubmissionSenderId::new(sender, last_sub));
+                }
+            }
+        }
     }
 
     /// Retrieves transactions by sender, using `SmallVec` to efficiently handle up to
@@ -144,30 +817,33 @@ impl<T: ParkedOrd> ParkedPool<T> {
         &self,
         sender: SenderId,
     ) -> SmallVec<[TransactionId; TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER]> {
-        self.by_id
-            .range((sender.start_bound(), Unbounded))
-            .take_while(move |(other, _)| sender == other.sender)
-            .map(|(tx_id, _)| *tx_id)
-            .collect()
+        let Some(entry) = self.by_sender.get(&sender) else { return SmallVec::new() };
+        entry.txs.iter().map(|tx| TransactionId::new(sender, tx.nonce)).collect()
     }
 
-    /// Returns an iterator over all transactions for the given sender, using a `BTree` range
-    /// query.
+    /// Returns an iterator over all transactions for the given sender.
     pub(crate) fn txs_by_sender(
         &self,
         sender: SenderId,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<T::Transaction>>> + '_ {
-        self.by_id
-            .range((sender.start_bound(), Unbounded))
-            .take_while(move |(other, _)| sender == other.sender)
-            .map(|(_, tx)| Arc::clone(&tx.transaction))
+        let iter = match self.by_sender.get(&sender) {
+            Some(entry) => entry.txs.iter(),
+            None => ParkedSenderTxsIter::Empty,
+        };
+        iter.map(|tx| Arc::clone(&tx.transaction))
     }
 
     #[cfg(test)]
-    pub(crate) fn get_senders_by_submission_id(
-        &self,
-    ) -> impl Iterator<Item = SubmissionSenderId> + '_ {
-        self.last_sender_submission.iter().copied()
+    pub(crate) fn get_senders_by_submission_id(&self) -> impl Iterator<Item = SubmissionSenderId> {
+        let set: BTreeSet<SubmissionSenderId> = match &self.last_sender_submission {
+            Some(set) => set.clone(),
+            None => self
+                .by_sender
+                .iter()
+                .map(|(&sender_id, s)| SubmissionSenderId::new(sender_id, s.last_submission_id))
+                .collect(),
+        };
+        set.into_iter()
     }
 
     /// Truncates the pool by removing transactions, until the given [`SubPoolLimit`] has been met.
@@ -194,21 +870,39 @@ impl<T: ParkedOrd> ParkedPool<T> {
 
         let mut removed = Vec::with_capacity(limit.tx_excess(self.len()).unwrap_or(1));
 
-        while !self.last_sender_submission.is_empty() && limit.is_exceeded(self.len(), self.size())
-        {
-            // NOTE: This will not panic due to `!last_sender_transaction.is_empty()`
-            let sender_id = self.last_sender_submission.last().unwrap().sender_id;
+        if self.last_sender_submission.is_none() {
+            self.last_sender_submission = Some(
+                self.by_sender
+                    .iter()
+                    .map(|(&sender_id, s)| SubmissionSenderId::new(sender_id, s.last_submission_id))
+                    .collect(),
+            );
+        }
+
+        while limit.is_exceeded(self.len(), self.size()) {
+            let Some(oldest) = self.last_sender_submission.as_ref().and_then(|s| s.last()).copied()
+            else {
+                break
+            };
+            let SenderMapEntry::Occupied(mut entry) = self.by_sender.entry(oldest.sender_id) else {
+                unreachable!("sender in last_sender_submission must exist in by_sender");
+            };
 
             // Drop transactions from this sender until the pool is under limits
-            while let Some((tx_id, _)) = self.by_id.range(sender_id.range()).next_back() {
-                let tx_id = *tx_id;
-                if let Some(tx) = self.remove_transaction(&tx_id) {
-                    removed.push(tx);
-                }
-
-                if !self.exceeds(&limit) {
+            while let Some(tx) = entry.get_mut().txs.pop_last() {
+                self.len -= 1;
+                self.size_of -= tx.transaction.size();
+                entry.get_mut().count -= 1;
+                removed.push(tx.transaction.into());
+                if !limit.is_exceeded(self.len, self.size_of.into()) {
                     break
                 }
+            }
+            if entry.get().count == 0 {
+                if let ParkedSenderTxs::Multi(v) = entry.remove().txs {
+                    recycle_parked_vec(&mut self.vec_pool, v);
+                }
+                self.last_sender_submission.as_mut().unwrap().pop_last();
             }
         }
 
@@ -227,8 +921,8 @@ impl<T: ParkedOrd> ParkedPool<T> {
     }
 
     /// Number of transactions in the entire pool
-    pub(crate) fn len(&self) -> usize {
-        self.by_id.len()
+    pub(crate) const fn len(&self) -> usize {
+        self.len
     }
 
     /// Returns true if the pool exceeds the given limit
@@ -239,28 +933,60 @@ impl<T: ParkedOrd> ParkedPool<T> {
 
     /// Returns whether the pool is empty
     #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.by_id.is_empty()
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     /// Returns `true` if the transaction with the given id is already included in this pool.
     pub(crate) fn contains(&self, id: &TransactionId) -> bool {
-        self.by_id.contains_key(id)
+        self.by_sender.get(&id.sender).is_some_and(|s| s.txs.contains_nonce(id.nonce))
     }
 
     /// Retrieves a transaction with the given ID from the pool, if it exists.
     fn get(&self, id: &TransactionId) -> Option<&ParkedPoolTransaction<T>> {
-        self.by_id.get(id)
+        self.by_sender.get(&id.sender)?.txs.get(id.nonce)
     }
 
     /// Asserts that all subpool invariants
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn assert_invariants(&self) {
-        assert_eq!(
-            self.last_sender_submission.len(),
-            self.sender_transaction_count.len(),
-            "last_sender_submission.len() != sender_transaction_count.len()"
-        );
+        let mut total_len = 0usize;
+        let mut total_size = 0usize;
+        for (&sender, entry) in &self.by_sender {
+            assert!(!entry.txs.is_empty(), "empty sender entry in ParkedPool for {sender:?}");
+            assert_eq!(entry.count as usize, entry.txs.len(), "sender count mismatch");
+            if let ParkedSenderTxs::Tree(map) = &entry.txs {
+                for (&key_nonce, tx) in map {
+                    assert_eq!(key_nonce, tx.nonce, "ParkedPool tree key mismatch");
+                }
+            }
+            let mut prev_nonce: Option<u64> = None;
+            for tx in entry.txs.iter() {
+                assert_eq!(tx.transaction.sender_id(), sender, "ParkedPool sender mismatch");
+                assert_eq!(tx.nonce, tx.transaction.nonce(), "ParkedPool nonce mismatch");
+                if let Some(prev) = prev_nonce {
+                    assert!(tx.nonce > prev, "non-ascending nonces in ParkedPool");
+                }
+                prev_nonce = Some(tx.nonce);
+                total_len += 1;
+                total_size += tx.transaction.size();
+            }
+            if let Some(set) = &self.last_sender_submission {
+                assert!(
+                    set.contains(&SubmissionSenderId::new(sender, entry.last_submission_id)),
+                    "ParkedPool sender missing from last_sender_submission for {sender:?}"
+                );
+            }
+        }
+        assert_eq!(total_len, self.len, "ParkedPool len mismatch");
+        assert_eq!(total_size, self.size(), "ParkedPool size mismatch");
+        if let Some(set) = &self.last_sender_submission {
+            assert_eq!(
+                set.len(),
+                self.by_sender.len(),
+                "last_sender_submission.len() != by_sender.len()"
+            );
+        }
     }
 }
 
@@ -273,32 +999,18 @@ impl<T: PoolTransaction> ParkedPool<BasefeeOrd<T>> {
         basefee: u64,
     ) -> Vec<Arc<ValidPoolTransaction<T>>> {
         let mut txs = Vec::new();
-        self.satisfy_base_fee_ids(basefee as u128, |tx| {
-            txs.push(tx.clone());
-        });
-        txs
-    }
-
-    /// Returns all transactions that satisfy the given basefee.
-    fn satisfy_base_fee_ids<F>(&self, basefee: u128, mut tx_handler: F)
-    where
-        F: FnMut(&Arc<ValidPoolTransaction<T>>),
-    {
-        let mut iter = self.by_id.iter().peekable();
-
-        while let Some((id, tx)) = iter.next() {
-            if tx.transaction.max_fee_per_gas() < basefee {
-                // still parked -> skip descendant transactions
-                'this: while let Some((peek, _)) = iter.peek() {
-                    if peek.sender != id.sender {
-                        break 'this
-                    }
-                    iter.next();
+        let sorted = self.by_sender.for_each_sorted(|_, sender| {
+            for tx in sender.txs.iter() {
+                if tx.max_fee_per_gas_sat < basefee {
+                    break
                 }
-            } else {
-                tx_handler(&tx.transaction);
+                txs.push(Arc::clone(&tx.transaction));
             }
+        });
+        if !sorted && txs.len() > 1 {
+            txs.sort_unstable_by_key(|tx| *tx.id());
         }
+        txs
     }
 
     /// Removes all transactions from this subpool that can afford the given basefee,
@@ -316,15 +1028,77 @@ impl<T: PoolTransaction> ParkedPool<BasefeeOrd<T>> {
     where
         F: FnMut(Arc<ValidPoolTransaction<T>>),
     {
-        let mut to_remove = Vec::new();
-        self.satisfy_base_fee_ids(basefee as u128, |tx| {
-            to_remove.push(*tx.id());
+        let mut promoted: Vec<Arc<ValidPoolTransaction<T>>> = Vec::new();
+        let len = &mut self.len;
+        let size_of = &mut self.size_of;
+        let last_sender_submission = &mut self.last_sender_submission;
+        let vec_pool = &mut self.vec_pool;
+
+        self.by_sender.retain(|&sender_id, sender| {
+            let mut take_count = 0usize;
+            for tx in sender.txs.iter() {
+                if tx.max_fee_per_gas_sat < basefee {
+                    break
+                }
+                take_count += 1;
+            }
+            if take_count == 0 {
+                return true
+            }
+            match &mut sender.txs {
+                ParkedSenderTxs::Single(_) => {
+                    if let ParkedSenderTxs::Single(tx) =
+                        std::mem::replace(&mut sender.txs, ParkedSenderTxs::Multi(Vec::new()))
+                    {
+                        *len -= 1;
+                        *size_of -= tx.transaction.size();
+                        sender.count -= 1;
+                        promoted.push(tx.transaction.into());
+                    }
+                }
+                ParkedSenderTxs::Multi(txs) => {
+                    for tx in txs.drain(..take_count) {
+                        *len -= 1;
+                        *size_of -= tx.transaction.size();
+                        sender.count -= 1;
+                        promoted.push(tx.transaction.into());
+                    }
+                }
+                ParkedSenderTxs::Tree(map) => {
+                    for _ in 0..take_count {
+                        if let Some((_, tx)) = map.pop_first() {
+                            *len -= 1;
+                            *size_of -= tx.transaction.size();
+                            sender.count -= 1;
+                            promoted.push(tx.transaction.into());
+                        }
+                    }
+                }
+            }
+            if sender.count == 0 {
+                if let ParkedSenderTxs::Multi(v) =
+                    std::mem::replace(&mut sender.txs, ParkedSenderTxs::Multi(Vec::new()))
+                {
+                    recycle_parked_vec(vec_pool, v);
+                }
+                if let Some(set) = last_sender_submission {
+                    assert!(
+                        set.remove(&SubmissionSenderId::new(sender_id, sender.last_submission_id)),
+                        "last sender transaction not found {:?}",
+                        sender_id
+                    );
+                }
+                false
+            } else {
+                true
+            }
         });
 
-        for id in to_remove {
-            if let Some(tx) = self.remove_transaction(&id) {
-                tx_handler(tx);
-            }
+        if promoted.len() > 1 {
+            promoted.sort_unstable_by_key(|tx| *tx.id());
+        }
+        for tx in promoted {
+            tx_handler(tx);
         }
     }
 
@@ -349,19 +1123,13 @@ impl<T: ParkedOrd> Default for ParkedPool<T> {
     fn default() -> Self {
         Self {
             submission_id: 0,
-            by_id: Default::default(),
-            last_sender_submission: Default::default(),
-            sender_transaction_count: Default::default(),
+            by_sender: Default::default(),
+            len: 0,
+            last_sender_submission: None,
             size_of: Default::default(),
+            vec_pool: Vec::new(),
         }
     }
-}
-
-/// Keeps track of the number of transactions and the latest submission id for each sender.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct SenderTransactionCount {
-    count: u64,
-    last_submission_id: u64,
 }
 
 /// Represents a transaction in this pool.
@@ -369,13 +1137,22 @@ struct SenderTransactionCount {
 struct ParkedPoolTransaction<T: ParkedOrd> {
     /// Identifier that tags when transaction was submitted in the pool.
     submission_id: u64,
+    /// Cached nonce for inline binary search without dereferencing the transaction `Arc`.
+    nonce: u64,
+    /// Saturated `max_fee_per_gas` (`min(max_fee_per_gas, u64::MAX)`) for inline fee checks.
+    max_fee_per_gas_sat: u64,
     /// Actual transaction.
     transaction: T,
 }
 
 impl<T: ParkedOrd> Clone for ParkedPoolTransaction<T> {
     fn clone(&self) -> Self {
-        Self { submission_id: self.submission_id, transaction: self.transaction.clone() }
+        Self {
+            submission_id: self.submission_id,
+            nonce: self.nonce,
+            max_fee_per_gas_sat: self.max_fee_per_gas_sat,
+            transaction: self.transaction.clone(),
+        }
     }
 }
 
@@ -774,173 +1551,140 @@ mod tests {
 
     #[test]
     fn test_add_sender_count_new_sender() {
-        // Initialize a mock transaction factory
         let mut f = MockTransactionFactory::default();
-        // Create an empty transaction pool
-        let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
-        // Generate a validated transaction and add it to the pool
+        let mut pool = ParkedPool::<BasefeeOrd<_>> {
+            last_sender_submission: Some(BTreeSet::new()),
+            ..Default::default()
+        };
         let tx = f.validated_arc(MockTransaction::eip1559().inc_price());
         pool.add_transaction(tx);
 
-        // Define a new sender ID and submission ID
         let sender: SenderId = 11.into();
         let submission_id = 1;
 
-        // Add the sender count to the pool
         pool.add_sender_count(sender, submission_id);
 
-        // Assert that the sender transaction count is updated correctly
-        assert_eq!(pool.sender_transaction_count.len(), 2);
-        let sender_info = pool.sender_transaction_count.get(&sender).unwrap();
+        assert_eq!(pool.by_sender.len(), 2);
+        let sender_info = pool.by_sender.get(&sender).unwrap();
         assert_eq!(sender_info.count, 1);
         assert_eq!(sender_info.last_submission_id, submission_id);
 
-        // Assert that the last sender submission is updated correctly
-        assert_eq!(pool.last_sender_submission.len(), 2);
-        let submission_info = pool.last_sender_submission.iter().next().unwrap();
+        let set = pool.last_sender_submission.as_ref().unwrap();
+        assert_eq!(set.len(), 2);
+        let submission_info = set.iter().next().unwrap();
         assert_eq!(submission_info.sender_id, sender);
         assert_eq!(submission_info.submission_id, submission_id);
     }
 
     #[test]
     fn test_add_sender_count_existing_sender() {
-        // Initialize a mock transaction factory
         let mut f = MockTransactionFactory::default();
-        // Create an empty transaction pool
-        let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
-        // Generate a validated transaction and add it to the pool
+        let mut pool = ParkedPool::<BasefeeOrd<_>> {
+            last_sender_submission: Some(BTreeSet::new()),
+            ..Default::default()
+        };
         let tx = f.validated_arc(MockTransaction::eip1559().inc_price());
         pool.add_transaction(tx);
 
-        // Define a sender ID and initial submission ID
         let sender: SenderId = 11.into();
         let initial_submission_id = 1;
 
-        // Add the sender count to the pool with the initial submission ID
         pool.add_sender_count(sender, initial_submission_id);
 
-        // Define a new submission ID
         let new_submission_id = 2;
-        // Add the sender count to the pool with the new submission ID
         pool.add_sender_count(sender, new_submission_id);
 
-        // Assert that the sender transaction count is updated correctly
-        assert_eq!(pool.sender_transaction_count.len(), 2);
-        let sender_info = pool.sender_transaction_count.get(&sender).unwrap();
+        assert_eq!(pool.by_sender.len(), 2);
+        let sender_info = pool.by_sender.get(&sender).unwrap();
         assert_eq!(sender_info.count, 2);
         assert_eq!(sender_info.last_submission_id, new_submission_id);
 
-        // Assert that the last sender submission is updated correctly
-        assert_eq!(pool.last_sender_submission.len(), 2);
-        let submission_info = pool.last_sender_submission.iter().next().unwrap();
+        let set = pool.last_sender_submission.as_ref().unwrap();
+        assert_eq!(set.len(), 2);
+        let submission_info = set.iter().next().unwrap();
         assert_eq!(submission_info.sender_id, sender);
         assert_eq!(submission_info.submission_id, new_submission_id);
     }
 
     #[test]
     fn test_add_sender_count_multiple_senders() {
-        // Initialize a mock transaction factory
         let mut f = MockTransactionFactory::default();
-        // Create an empty transaction pool
-        let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
-        // Generate two validated transactions and add them to the pool
+        let mut pool = ParkedPool::<BasefeeOrd<_>> {
+            last_sender_submission: Some(BTreeSet::new()),
+            ..Default::default()
+        };
         let tx1 = f.validated_arc(MockTransaction::eip1559().inc_price());
         let tx2 = f.validated_arc(MockTransaction::eip1559().inc_price());
         pool.add_transaction(tx1);
         pool.add_transaction(tx2);
 
-        // Define two different sender IDs and their corresponding submission IDs
         let sender1: SenderId = 11.into();
         let sender2: SenderId = 22.into();
 
-        // Add the sender counts to the pool
         pool.add_sender_count(sender1, 1);
         pool.add_sender_count(sender2, 2);
 
-        // Assert that the sender transaction counts are updated correctly
-        assert_eq!(pool.sender_transaction_count.len(), 4);
+        assert_eq!(pool.by_sender.len(), 4);
 
-        let sender1_info = pool.sender_transaction_count.get(&sender1).unwrap();
+        let sender1_info = pool.by_sender.get(&sender1).unwrap();
         assert_eq!(sender1_info.count, 1);
         assert_eq!(sender1_info.last_submission_id, 1);
 
-        let sender2_info = pool.sender_transaction_count.get(&sender2).unwrap();
+        let sender2_info = pool.by_sender.get(&sender2).unwrap();
         assert_eq!(sender2_info.count, 1);
         assert_eq!(sender2_info.last_submission_id, 2);
 
-        // Assert that the last sender submission is updated correctly
-        assert_eq!(pool.last_sender_submission.len(), 3);
+        let set = pool.last_sender_submission.as_ref().unwrap();
+        assert_eq!(set.len(), 3);
 
-        // Verify that sender 1 is not in the last sender submission
-        let submission_info1 =
-            pool.last_sender_submission.iter().find(|info| info.sender_id == sender1);
+        let submission_info1 = set.iter().find(|info| info.sender_id == sender1);
         assert!(submission_info1.is_none());
 
-        // Verify that sender 2 is in the last sender submission
-        let submission_info2 =
-            pool.last_sender_submission.iter().find(|info| info.sender_id == sender2).unwrap();
+        let submission_info2 = set.iter().find(|info| info.sender_id == sender2).unwrap();
         assert_eq!(submission_info2.sender_id, sender2);
         assert_eq!(submission_info2.submission_id, 2);
     }
 
     #[test]
     fn test_remove_sender_count() {
-        // Initialize a mock transaction factory
         let mut f = MockTransactionFactory::default();
-        // Create an empty transaction pool
-        let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
-        // Generate two validated transactions and add them to the pool
+        let mut pool = ParkedPool::<BasefeeOrd<_>> {
+            last_sender_submission: Some(BTreeSet::new()),
+            ..Default::default()
+        };
         let tx1 = f.validated_arc(MockTransaction::eip1559().inc_price());
         let tx2 = f.validated_arc(MockTransaction::eip1559().inc_price());
         pool.add_transaction(tx1);
         pool.add_transaction(tx2);
 
-        // Define two different sender IDs and their corresponding submission IDs
         let sender1: SenderId = 11.into();
         let sender2: SenderId = 22.into();
 
-        // Add the sender counts to the pool
         pool.add_sender_count(sender1, 1);
-
-        // We add sender 2 multiple times to test the removal of sender counts
         pool.add_sender_count(sender2, 2);
         pool.add_sender_count(sender2, 3);
 
-        // Before removing the sender count we should have 4 sender transaction counts
-        assert_eq!(pool.sender_transaction_count.len(), 4);
-        assert!(pool.sender_transaction_count.contains_key(&sender1));
+        assert_eq!(pool.by_sender.len(), 4);
+        assert!(pool.by_sender.contains_key(&sender1));
+        assert_eq!(pool.by_sender.get(&sender1).unwrap().count, 1);
 
-        // We should have 1 sender transaction count for sender 1 before removing the sender count
-        assert_eq!(pool.sender_transaction_count.get(&sender1).unwrap().count, 1);
-
-        // Remove the sender count for sender 1
         pool.remove_sender_count(sender1);
 
-        // After removing the sender count we should have 3 sender transaction counts remaining
-        assert_eq!(pool.sender_transaction_count.len(), 3);
-        assert!(!pool.sender_transaction_count.contains_key(&sender1));
+        assert_eq!(pool.by_sender.len(), 3);
+        assert!(!pool.by_sender.contains_key(&sender1));
 
-        // Check the sender transaction count for sender 2 before removing the sender count
-        assert_eq!(
-            *pool.sender_transaction_count.get(&sender2).unwrap(),
-            SenderTransactionCount { count: 2, last_submission_id: 3 }
-        );
+        let sender2_info = pool.by_sender.get(&sender2).unwrap();
+        assert_eq!(sender2_info.count, 2);
+        assert_eq!(sender2_info.last_submission_id, 3);
 
-        // Remove the sender count for sender 2
         pool.remove_sender_count(sender2);
 
-        // After removing the sender count for sender 2, we still have 3 sender transaction counts
-        // remaining.
-        //
-        // This is because we added sender 2 multiple times and we only removed the last submission.
-        assert_eq!(pool.sender_transaction_count.len(), 3);
-        assert!(pool.sender_transaction_count.contains_key(&sender2));
+        assert_eq!(pool.by_sender.len(), 3);
+        assert!(pool.by_sender.contains_key(&sender2));
 
-        // Sender transaction count for sender 2 should be updated correctly
-        assert_eq!(
-            *pool.sender_transaction_count.get(&sender2).unwrap(),
-            SenderTransactionCount { count: 1, last_submission_id: 3 }
-        );
+        let sender2_info = pool.by_sender.get(&sender2).unwrap();
+        assert_eq!(sender2_info.count, 1);
+        assert_eq!(sender2_info.last_submission_id, 3);
     }
 
     #[test]

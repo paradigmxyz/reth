@@ -13,18 +13,21 @@ pub enum Priority<T: Ord + Clone> {
 }
 
 impl<T: Ord + Clone> From<Option<T>> for Priority<T> {
+    #[inline]
     fn from(value: Option<T>) -> Self {
         value.map_or(Self::None, Priority::Value)
     }
 }
 
 impl<T: Ord + Clone> PartialOrd for Priority<T> {
+    #[inline]
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl<T: Ord + Clone> Ord for Priority<T> {
+    #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (Self::Value(a), Self::Value(b)) => a.cmp(b),
@@ -76,6 +79,7 @@ where
     /// Source: <https://github.com/ethereum/go-ethereum/blob/7f756dc1185d7f1eeeacb1d12341606b7135f9ea/core/txpool/legacypool/list.go#L469-L482>.
     ///
     /// NOTE: The implementation is incomplete for missing base fee.
+    #[inline]
     fn priority(
         &self,
         transaction: &Self::Transaction,

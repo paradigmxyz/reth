@@ -438,16 +438,6 @@ impl<T: PoolTransaction> ValidPoolTransaction<T> {
         self.transaction.authorization_count()
     }
 
-    /// EIP-4844 blob transactions and normal transactions are treated as mutually exclusive per
-    /// account.
-    ///
-    /// Returns true if the transaction is an EIP-4844 blob transaction and the other is not, or
-    /// vice versa.
-    #[inline]
-    pub(crate) fn tx_type_conflicts_with(&self, other: &Self) -> bool {
-        self.is_eip4844() != other.is_eip4844()
-    }
-
     /// Converts to this type into the consensus transaction of the pooled transaction.
     ///
     /// Note: this takes `&self` since indented usage is via `Arc<Self>`.
