@@ -77,7 +77,7 @@ impl Drop for GracefulShutdownGuard {
 ///
 /// Every task spawned on the runtime polls it before the task itself, so a poll by the task that
 /// is already waiting with the same waker only reads the semaphore's closed flag and takes no
-/// lock.
+/// lock, except in `tokio_unstable` builds.
 pub struct Shutdown {
     /// Closed when the signal fires. It never holds a permit, so a waiter only wakes on close.
     ///
@@ -102,7 +102,11 @@ impl Future for Shutdown {
         if this.semaphore.is_closed() {
             return Poll::Ready(())
         }
-        if this.waiting.as_ref().is_some_and(|(_, waker)| waker.will_wake(cx.waker())) {
+        // A pending acquire has queued this waker. Under `tokio_unstable`, Tokio's taskdump can
+        // return `Pending` from the acquire without queueing it, so the acquire is polled again.
+        if !cfg!(tokio_unstable) &&
+            this.waiting.as_ref().is_some_and(|(_, waker)| waker.will_wake(cx.waker()))
+        {
             return Poll::Pending
         }
 
