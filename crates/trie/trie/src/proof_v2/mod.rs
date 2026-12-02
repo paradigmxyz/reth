@@ -1,6 +1,7 @@
 //! Proof calculation version 2 using leaf data and cached branch hashes.
 
 mod calculator;
+mod keccak;
 pub use calculator::*;
 
 mod metrics;

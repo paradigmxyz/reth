@@ -9,7 +9,6 @@ use crate::{
 };
 use alloy_primitives::{map::B256Map, B256, U256};
 use alloy_rlp::Encodable;
-use reth_concurrency::sync::parking_lot::Mutex;
 use reth_execution_errors::StateProofError;
 use reth_primitives_traits::Account;
 use std::{fmt, marker::PhantomPinned, pin::Pin, sync::Arc};
@@ -23,10 +22,10 @@ use std::{fmt, marker::PhantomPinned, pin::Pin, sync::Arc};
 ///
 /// `'a` is the lifetime of the cursors opened from the owned factories. It is not tied to a
 /// caller-supplied borrow; it only needs to be satisfied by `T` and `H`.
-pub struct MultiProofCalculator<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> {
+pub struct MultiProofCalculator<'a, T: TrieCursorFactory, H: HashedCursorFactory> {
     account_calculator: Option<AccountCalculatorOf<'a, T, H>>,
-    storage_calculator: Option<Arc<Mutex<StorageCalculatorOf<'a, T, H>>>>,
-    prefix_sets: TriePrefixSets,
+    storage_slot: StorageCalculatorSlot<'a, T, H>,
+    account_prefix_set: PrefixSet,
     known_storage_roots: Arc<B256Map<B256>>,
     // Cursors borrow these pinned factories. `Drop` releases them first.
     factories: Pin<Box<MultiProofCalculatorFactories<T, H>>>,
@@ -49,8 +48,11 @@ impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> MultiProofCalcu
     ) -> Self {
         Self {
             account_calculator: None,
-            storage_calculator: None,
-            prefix_sets,
+            storage_slot: StorageCalculatorSlot {
+                calculator: None,
+                prefix_sets: prefix_sets.storage_prefix_sets,
+            },
+            account_prefix_set: prefix_sets.account_prefix_set,
             known_storage_roots,
             factories: Box::pin(MultiProofCalculatorFactories {
                 trie_cursor_factory,
@@ -75,53 +77,39 @@ impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> MultiProofCalcu
         let MultiProofTargetsV2 { mut account_targets, storage_targets } = targets;
         let mut proof = DecodedMultiProofV2::default();
 
-        // Open the storage calculator, which account proofs also use for storage roots.
-        let storage_calculator = match &mut self.storage_calculator {
-            Some(storage_calculator) => storage_calculator,
-            slot @ None => {
-                // SAFETY: Cursors are private to this calculator and released before factories.
-                let factories = unsafe { Self::borrow_factories(self.factories.as_ref()) };
-                // Storage cursors are retargeted to each requested account before use.
-                let trie_cursor = factories.trie_cursor_factory.storage_trie_cursor(B256::ZERO)?;
-                let hashed_cursor =
-                    factories.hashed_cursor_factory.hashed_storage_cursor(B256::ZERO)?;
-                // Prefixes are taken only after the fallible cursor opens, so a failed
-                // initialization can be retried.
-                let prefix_sets = std::mem::take(&mut self.prefix_sets.storage_prefix_sets);
-                slot.insert(Arc::new(Mutex::new(PrefixSetStorageCalculator {
-                    calculator: StorageProofCalculator::new_storage(trie_cursor, hashed_cursor),
-                    prefix_sets,
-                    hashed_address: None,
-                })))
-            }
-        };
-
         // Calculate account proofs, reusing known storage roots or computing missing roots inline.
         if !account_targets.is_empty() {
             let account_calculator = match &mut self.account_calculator {
                 Some(account_calculator) => account_calculator,
                 slot @ None => {
-                    // SAFETY: As above, cursors are released before factories.
+                    // SAFETY: Cursors are private to this calculator and released before factories.
                     let factories = unsafe { Self::borrow_factories(self.factories.as_ref()) };
                     let trie_cursor = factories.trie_cursor_factory.account_trie_cursor()?;
                     let hashed_cursor = factories.hashed_cursor_factory.hashed_account_cursor()?;
-                    let prefix_set = std::mem::take(&mut self.prefix_sets.account_prefix_set);
+                    let prefix_set = std::mem::take(&mut self.account_prefix_set);
                     slot.insert(
                         ProofCalculator::new(trie_cursor, hashed_cursor)
                             .with_prefix_set(prefix_set),
                     )
                 }
             };
+            let storage_handle = StorageCalcHandle {
+                slot: &raw mut self.storage_slot,
+                factories: self.factories.as_ref().get_ref() as *const _,
+            };
             let mut encoder = AccountValueEncoder {
-                storage_calculator: storage_calculator.clone(),
-                known_storage_roots: self.known_storage_roots.clone(),
+                storage_handle,
+                known_storage_roots: &raw const *self.known_storage_roots,
             };
             proof.account_proofs = account_calculator.proof(&mut encoder, &mut account_targets)?;
         }
 
         // Calculate storage proofs, or root nodes for accounts without slot targets.
         if !storage_targets.is_empty() {
-            let mut storage_calculator = storage_calculator.lock();
+            // SAFETY: Cursors are private to this calculator and released before factories.
+            let factories = unsafe { Self::borrow_factories(self.factories.as_ref()) };
+            let storage_calculator = self.storage_slot.get_or_init(factories)?;
+            proof.storage_proofs.reserve(storage_targets.len());
             for (hashed_address, mut targets) in storage_targets {
                 let calculator = storage_calculator.calculator_for(hashed_address);
                 let nodes = if targets.is_empty() {
@@ -156,7 +144,7 @@ impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> Drop
     fn drop(&mut self) {
         // Cursors borrow `factories`, so release them before the fields drop.
         self.account_calculator = None;
-        self.storage_calculator = None;
+        self.storage_slot.calculator = None;
     }
 }
 
@@ -164,7 +152,7 @@ impl<T: TrieCursorFactory, H: HashedCursorFactory> fmt::Debug for MultiProofCalc
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MultiProofCalculator")
             .field("account_initialized", &self.account_calculator.is_some())
-            .field("storage_initialized", &self.storage_calculator.is_some())
+            .field("storage_initialized", &self.storage_slot.calculator.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -173,10 +161,7 @@ impl<T: TrieCursorFactory, H: HashedCursorFactory> fmt::Debug for MultiProofCalc
 type AccountCalculatorOf<'a, T, H> = ProofCalculator<
     <T as TrieCursorFactory>::AccountTrieCursor<'a>,
     <H as HashedCursorFactory>::AccountCursor<'a>,
-    AccountValueEncoder<
-        <T as TrieCursorFactory>::StorageTrieCursor<'a>,
-        <H as HashedCursorFactory>::StorageCursor<'a>,
-    >,
+    AccountValueEncoder<'a, T, H>,
 >;
 
 /// Storage calculator opened from the cursor factories of a [`MultiProofCalculator`].
@@ -192,6 +177,70 @@ struct MultiProofCalculatorFactories<T, H> {
     _pin: PhantomPinned,
 }
 
+/// Lazily initialized storage calculator plus its per-account prefix sets.
+struct StorageCalculatorSlot<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> {
+    calculator: Option<StorageCalculatorOf<'a, T, H>>,
+    prefix_sets: B256Map<PrefixSet>,
+}
+
+impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> StorageCalculatorSlot<'a, T, H> {
+    #[inline]
+    fn get_or_init(
+        &mut self,
+        factories: &'a MultiProofCalculatorFactories<T, H>,
+    ) -> Result<&mut StorageCalculatorOf<'a, T, H>, StateProofError> {
+        match &mut self.calculator {
+            Some(calc) => Ok(calc),
+            slot @ None => {
+                let trie_cursor = factories.trie_cursor_factory.storage_trie_cursor(B256::ZERO)?;
+                let hashed_cursor =
+                    factories.hashed_cursor_factory.hashed_storage_cursor(B256::ZERO)?;
+                let prefix_sets = std::mem::take(&mut self.prefix_sets);
+                Ok(slot.insert(PrefixSetStorageCalculator {
+                    calculator: StorageProofCalculator::new_storage(trie_cursor, hashed_cursor),
+                    prefix_sets,
+                    hashed_address: None,
+                    has_non_empty_prefix_set: false,
+                }))
+            }
+        }
+    }
+}
+
+/// Non-locking handle used strictly within a single synchronous
+/// [`MultiProofCalculator::multiproof`] call to access the owned [`StorageCalculatorSlot`] without
+/// `Arc`/`Mutex` overhead.
+struct StorageCalcHandle<'a, T: TrieCursorFactory, H: HashedCursorFactory> {
+    slot: *mut StorageCalculatorSlot<'a, T, H>,
+    factories: *const MultiProofCalculatorFactories<T, H>,
+}
+
+impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> Copy
+    for StorageCalcHandle<'a, T, H>
+{
+}
+
+impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> Clone
+    for StorageCalcHandle<'a, T, H>
+{
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+// SAFETY: `StorageCalcHandle` is only ever live inside `ProofCalculator::child_stack` during a
+// synchronous `&mut self` call to `MultiProofCalculator::multiproof`. `child_stack` is emptied
+// before `proof()` returns, so no handle can be observed across threads when `MultiProofCalculator`
+// is moved.
+unsafe impl<'a, T, H> Send for StorageCalcHandle<'a, T, H>
+where
+    T: TrieCursorFactory + Send + 'a,
+    H: HashedCursorFactory + Send + 'a,
+    T::StorageTrieCursor<'a>: Send,
+    H::StorageCursor<'a>: Send,
+{
+}
+
 /// Storage proof calculator that applies each account's changed-slot prefixes.
 ///
 /// All storage calculations go through this type so the prefixes always match the account being
@@ -202,15 +251,25 @@ struct PrefixSetStorageCalculator<TC, HC> {
     prefix_sets: B256Map<PrefixSet>,
     /// Account whose prefixes are currently applied to `calculator`.
     hashed_address: Option<B256>,
+    /// Whether `calculator` currently holds a non-empty prefix set.
+    has_non_empty_prefix_set: bool,
 }
 
 impl<TC: TrieStorageCursor, HC: HashedStorageCursor<Value = U256>>
     PrefixSetStorageCalculator<TC, HC>
 {
+    #[inline]
     fn calculator_for(&mut self, hashed_address: B256) -> &mut StorageProofCalculator<TC, HC> {
         if self.hashed_address != Some(hashed_address) {
-            self.calculator
-                .set_prefix_set(self.prefix_sets.get(&hashed_address).cloned().unwrap_or_default());
+            if !self.prefix_sets.is_empty() {
+                if let Some(ps) = self.prefix_sets.get(&hashed_address) {
+                    self.calculator.set_prefix_set(ps.clone());
+                    self.has_non_empty_prefix_set = true;
+                } else if self.has_non_empty_prefix_set {
+                    self.calculator.set_prefix_set(PrefixSet::default());
+                    self.has_non_empty_prefix_set = false;
+                }
+            }
             self.hashed_address = Some(hashed_address);
         }
         &mut self.calculator
@@ -218,29 +277,33 @@ impl<TC: TrieStorageCursor, HC: HashedStorageCursor<Value = U256>>
 }
 
 /// Account value encoder that reuses known storage roots or computes them on demand.
-struct AccountValueEncoder<TC, HC> {
-    // Arc<Mutex<_>> keeps the calculator Send whenever its cursors are. The mutex never poisons,
-    // which is why the calculator must not be reused after a panic.
-    storage_calculator: Arc<Mutex<PrefixSetStorageCalculator<TC, HC>>>,
-    known_storage_roots: Arc<B256Map<B256>>,
+struct AccountValueEncoder<'a, T: TrieCursorFactory, H: HashedCursorFactory> {
+    storage_handle: StorageCalcHandle<'a, T, H>,
+    known_storage_roots: *const B256Map<B256>,
 }
 
-impl<TC: TrieStorageCursor, HC: HashedStorageCursor<Value = U256>> LeafValueEncoder
-    for AccountValueEncoder<TC, HC>
+impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> LeafValueEncoder
+    for AccountValueEncoder<'a, T, H>
 {
     type Value = Account;
-    type DeferredEncoder = AccountDeferredValueEncoder<TC, HC>;
+    type DeferredEncoder = AccountDeferredValueEncoder<'a, T, H>;
 
+    #[inline]
     fn deferred_encoder(
         &mut self,
         hashed_address: B256,
         account: Account,
     ) -> Self::DeferredEncoder {
-        if let Some(root) = self.known_storage_roots.get(&hashed_address) {
+        // SAFETY: `known_storage_roots` points to `self.known_storage_roots` for the duration of
+        // this synchronous `multiproof()` call.
+        let known = unsafe { &*self.known_storage_roots };
+        if !known.is_empty() &&
+            let Some(root) = known.get(&hashed_address)
+        {
             AccountDeferredValueEncoder::Known { storage_root: *root, account }
         } else {
             AccountDeferredValueEncoder::Calculate {
-                storage_calculator: self.storage_calculator.clone(),
+                storage_handle: self.storage_handle,
                 hashed_address,
                 account,
             }
@@ -249,27 +312,34 @@ impl<TC: TrieStorageCursor, HC: HashedStorageCursor<Value = U256>> LeafValueEnco
 }
 
 /// Deferred account encoder using a known storage root or synchronous root calculation.
-enum AccountDeferredValueEncoder<TC, HC> {
+enum AccountDeferredValueEncoder<'a, T: TrieCursorFactory, H: HashedCursorFactory> {
     Known {
         storage_root: B256,
         account: Account,
     },
     Calculate {
-        storage_calculator: Arc<Mutex<PrefixSetStorageCalculator<TC, HC>>>,
+        storage_handle: StorageCalcHandle<'a, T, H>,
         hashed_address: B256,
         account: Account,
     },
 }
 
-impl<TC: TrieStorageCursor, HC: HashedStorageCursor<Value = U256>> DeferredValueEncoder
-    for AccountDeferredValueEncoder<TC, HC>
+impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> DeferredValueEncoder
+    for AccountDeferredValueEncoder<'a, T, H>
 {
+    #[inline]
     fn encode(self, buf: &mut Vec<u8>) -> Result<(), StateProofError> {
         let (account, root) = match self {
             Self::Known { storage_root, account } => (account, storage_root),
-            Self::Calculate { storage_calculator, hashed_address, account } => {
-                let root = storage_calculator
-                    .lock()
+            Self::Calculate { storage_handle, hashed_address, account } => {
+                // SAFETY: `MultiProofCalculator::multiproof` has exclusive `&mut self` access,
+                // `encode` runs synchronously and non-reentrantly during
+                // `account_calculator.proof`, and `factories` is pinned and lives longer than the
+                // cursors.
+                let slot = unsafe { &mut *storage_handle.slot };
+                let factories = unsafe { &*storage_handle.factories };
+                let root = slot
+                    .get_or_init(factories)?
                     .calculator_for(hashed_address)
                     .storage_root(hashed_address)?;
                 (account, root)

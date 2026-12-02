@@ -1,7 +1,6 @@
 //! Generic value encoder types for proof calculation with lazy evaluation.
 
 use alloy_primitives::{B256, U256};
-use alloy_rlp::Encodable;
 use reth_execution_errors::trie::StateProofError;
 
 /// A trait for deferred RLP-encoding of leaf values.
@@ -53,8 +52,44 @@ pub struct StorageValueEncoder;
 pub struct StorageDeferredValueEncoder(U256);
 
 impl DeferredValueEncoder for StorageDeferredValueEncoder {
+    #[inline]
     fn encode(self, buf: &mut Vec<u8>) -> Result<(), StateProofError> {
-        self.0.encode(buf);
+        let v = self.0;
+        let limbs = v.as_limbs();
+        if (limbs[1] | limbs[2] | limbs[3]) == 0 {
+            let x = limbs[0];
+            if x == 0 {
+                buf.push(alloy_rlp::EMPTY_STRING_CODE);
+            } else if x < 0x80 {
+                buf.push(x as u8);
+            } else {
+                let be = x.to_be_bytes();
+                let lz = (x.leading_zeros() >> 3) as usize;
+                let n = 8 - lz;
+                let base = buf.len();
+                buf.reserve(1 + n);
+                // SAFETY: reserved `1 + n` bytes past `base`; `n <= 8`.
+                unsafe {
+                    let dst = buf.as_mut_ptr().add(base);
+                    *dst = 0x80 + n as u8;
+                    core::ptr::copy_nonoverlapping(be.as_ptr().add(lz), dst.add(1), n);
+                    buf.set_len(base + 1 + n);
+                }
+            }
+            return Ok(());
+        }
+        let be = v.to_be_bytes::<32>();
+        let lz = v.leading_zeros() >> 3;
+        let n = 32 - lz;
+        let base = buf.len();
+        buf.reserve(1 + n);
+        // SAFETY: reserved `1 + n` bytes past `base`; `n <= 32`.
+        unsafe {
+            let dst = buf.as_mut_ptr().add(base);
+            *dst = 0x80 + n as u8;
+            core::ptr::copy_nonoverlapping(be.as_ptr().add(lz), dst.add(1), n);
+            buf.set_len(base + 1 + n);
+        }
         Ok(())
     }
 }

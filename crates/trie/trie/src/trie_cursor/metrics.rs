@@ -1,5 +1,5 @@
 use super::{TrieCursor, TrieCursorFactory, TrieStorageCursor};
-use crate::{BranchNodeCompact, Nibbles, TrieType};
+use crate::{BranchNodeCompact, BranchNodeHeader, Nibbles, TrieType};
 use alloy_primitives::B256;
 use reth_concurrency::sync::time::FastInstant as Instant;
 use reth_metrics::metrics::{self, Histogram};
@@ -109,6 +109,19 @@ impl<C: TrieCursor> TrieCursor for InstrumentedTrieCursor<C> {
         result
     }
 
+    fn seek_into(
+        &mut self,
+        key: Nibbles,
+        probe_next: bool,
+        hashes_out: &mut Vec<B256>,
+    ) -> Result<Option<(Nibbles, BranchNodeHeader)>, DatabaseError> {
+        let start = Instant::now();
+        self.seek_count += 1;
+        let result = self.cursor.seek_into(key, probe_next, hashes_out);
+        self.total_duration += start.elapsed();
+        result
+    }
+
     fn next(&mut self) -> Result<Option<(Nibbles, BranchNodeCompact)>, DatabaseError> {
         let start = Instant::now();
         self.next_count += 1;
@@ -119,6 +132,11 @@ impl<C: TrieCursor> TrieCursor for InstrumentedTrieCursor<C> {
 
     fn current(&mut self) -> Result<Option<Nibbles>, DatabaseError> {
         self.cursor.current()
+    }
+
+    #[inline]
+    fn has_authoritative_tree_mask(&self) -> bool {
+        self.cursor.has_authoritative_tree_mask()
     }
 
     fn reset(&mut self) {

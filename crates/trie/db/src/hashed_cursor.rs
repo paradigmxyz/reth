@@ -1,12 +1,67 @@
 use alloy_primitives::{B256, U256};
 use reth_db_api::{
     cursor::{DbCursorRO, DbDupCursorRO},
+    table::Decompress,
     tables,
     transaction::DbTx,
     DatabaseError,
 };
 use reth_primitives_traits::Account;
+
+/// Decodes a raw `HashedStorages` `DupSort` value (32-byte key followed by 0..=32 big-endian
+/// compact U256 bytes) directly without intermediate zeroing for common small values.
+#[inline]
+fn decode_storage_entry_raw(v: &[u8]) -> Result<(B256, U256), DatabaseError> {
+    if v.len() < 32 || v.len() > 64 {
+        return Err(DatabaseError::Decode);
+    }
+    let key = B256::from_slice(&v[..32]);
+    let val_bytes = &v[32..];
+    let n = val_bytes.len();
+    let value = if n == 0 {
+        U256::ZERO
+    } else if n <= 8 {
+        let mut buf = [0u8; 8];
+        // SAFETY: `n <= 8` and `val_bytes.len() == n`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(val_bytes.as_ptr(), buf.as_mut_ptr().add(8 - n), n);
+        }
+        U256::from(u64::from_be_bytes(buf))
+    } else {
+        let mut buf = [0u8; 32];
+        // SAFETY: `n <= 32` and `val_bytes.len() == n`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(val_bytes.as_ptr(), buf.as_mut_ptr().add(32 - n), n);
+        }
+        U256::from_be_bytes(buf)
+    };
+    Ok((key, value))
+}
+
 use reth_trie::hashed_cursor::{HashedCursor, HashedCursorFactory, HashedStorageCursor};
+
+/// Number of sequential `NEXT` / `NEXT_DUP` steps to probe on the current MDBX leaf page
+/// before falling back to a full B-tree seek.
+const ACCOUNT_NEXT_PROBE_STEPS: usize = 0;
+const STORAGE_NEXT_PROBE_STEPS: usize = 4;
+
+/// Tracks the known position of a hashed account cursor for forward probing.
+#[derive(Debug, Clone, Copy)]
+enum HashedAccountPos {
+    Unpositioned,
+    At(B256),
+    Exhausted(B256),
+}
+
+/// Tracks the known position of a hashed storage cursor for forward probing.
+#[derive(Debug, Clone, Copy)]
+enum HashedStoragePos {
+    Unpositioned,
+    /// Cursor is positioned at the first duplicate of `hashed_address` (from `exists`).
+    AtFirstDup,
+    At(B256),
+    Exhausted(B256),
+}
 
 /// A struct wrapping database transaction that implements [`HashedCursorFactory`].
 #[derive(Debug, Clone)]
@@ -30,7 +85,7 @@ impl<TX: DbTx> HashedCursorFactory for DatabaseHashedCursorFactory<&TX> {
         Self: 'a;
 
     fn hashed_account_cursor(&self) -> Result<Self::AccountCursor<'_>, DatabaseError> {
-        Ok(DatabaseHashedAccountCursor(self.0.cursor_read::<tables::HashedAccounts>()?))
+        Ok(DatabaseHashedAccountCursor::new(self.0.cursor_read::<tables::HashedAccounts>()?))
     }
 
     fn hashed_storage_cursor(
@@ -47,12 +102,12 @@ impl<TX: DbTx> HashedCursorFactory for DatabaseHashedCursorFactory<&TX> {
 /// A struct wrapping database cursor over hashed accounts implementing [`HashedCursor`] for
 /// iterating over accounts.
 #[derive(Debug)]
-pub struct DatabaseHashedAccountCursor<C>(C);
+pub struct DatabaseHashedAccountCursor<C>(C, HashedAccountPos);
 
 impl<C> DatabaseHashedAccountCursor<C> {
     /// Create new database hashed account cursor.
     pub const fn new(cursor: C) -> Self {
-        Self(cursor)
+        Self(cursor, HashedAccountPos::Unpositioned)
     }
 }
 
@@ -62,16 +117,53 @@ where
 {
     type Value = Account;
 
+    #[inline]
     fn seek(&mut self, key: B256) -> Result<Option<(B256, Self::Value)>, DatabaseError> {
-        self.0.seek(key)
+        if let HashedAccountPos::Exhausted(exhausted_at) = self.1 &&
+            key >= exhausted_at
+        {
+            return Ok(None);
+        }
+        let probe_steps = if let HashedAccountPos::At(last) = self.1 &&
+            key > last
+        {
+            ACCOUNT_NEXT_PROBE_STEPS
+        } else {
+            0
+        };
+        let res = if let Some(raw) =
+            self.0.try_seek_raw_with(key.as_slice(), probe_steps, |k, v| {
+                Ok((B256::from_slice(k), Account::decompress(v)?))
+            }) {
+            raw?
+        } else {
+            self.0.seek(key)?
+        };
+        self.1 = match &res {
+            Some((k, _)) => HashedAccountPos::At(*k),
+            None => HashedAccountPos::Exhausted(key),
+        };
+        Ok(res)
     }
 
+    #[inline]
     fn next(&mut self) -> Result<Option<(B256, Self::Value)>, DatabaseError> {
-        self.0.next()
+        let res = if let Some(raw) =
+            self.0.try_next_raw_with(|k, v| Ok((B256::from_slice(k), Account::decompress(v)?)))
+        {
+            raw?
+        } else {
+            self.0.next()?
+        };
+        self.1 = match &res {
+            Some((k, _)) => HashedAccountPos::At(*k),
+            None => HashedAccountPos::Unpositioned,
+        };
+        Ok(res)
     }
 
     fn reset(&mut self) {
-        // Database cursors are stateless, no reset needed
+        self.1 = HashedAccountPos::Unpositioned;
     }
 }
 
@@ -84,12 +176,16 @@ pub struct DatabaseHashedStorageCursor<C> {
     cursor: C,
     /// Target hashed address of the account that the storage belongs to.
     hashed_address: B256,
+    /// Last known cursor position for `hashed_address`.
+    pos: HashedStoragePos,
+    /// Cached `is_storage_empty` result for `hashed_address` when cursor is read-only.
+    cached_empty: Option<(B256, bool)>,
 }
 
 impl<C> DatabaseHashedStorageCursor<C> {
     /// Create new [`DatabaseHashedStorageCursor`].
     pub const fn new(cursor: C, hashed_address: B256) -> Self {
-        Self { cursor, hashed_address }
+        Self { cursor, hashed_address, pos: HashedStoragePos::Unpositioned, cached_empty: None }
     }
 }
 
@@ -99,16 +195,52 @@ where
 {
     type Value = U256;
 
+    #[inline]
     fn seek(&mut self, subkey: B256) -> Result<Option<(B256, Self::Value)>, DatabaseError> {
-        Ok(self.cursor.seek_by_key_subkey(self.hashed_address, subkey)?.map(|e| (e.key, e.value)))
+        if let HashedStoragePos::Exhausted(exhausted_at) = self.pos &&
+            subkey >= exhausted_at
+        {
+            return Ok(None);
+        }
+        let (check_current, probe_steps) = match self.pos {
+            HashedStoragePos::AtFirstDup => (true, STORAGE_NEXT_PROBE_STEPS),
+            HashedStoragePos::At(last) if subkey > last => (false, STORAGE_NEXT_PROBE_STEPS),
+            _ => (false, 0),
+        };
+        let res = if let Some(raw) = self.cursor.try_seek_dup_raw_with(
+            self.hashed_address.as_slice(),
+            subkey.as_slice(),
+            probe_steps,
+            check_current,
+            decode_storage_entry_raw,
+        ) {
+            raw?
+        } else {
+            self.cursor.seek_by_key_subkey(self.hashed_address, subkey)?.map(|e| (e.key, e.value))
+        };
+        self.pos = match &res {
+            Some((k, _)) => HashedStoragePos::At(*k),
+            None => HashedStoragePos::Exhausted(subkey),
+        };
+        Ok(res)
     }
 
+    #[inline]
     fn next(&mut self) -> Result<Option<(B256, Self::Value)>, DatabaseError> {
-        Ok(self.cursor.next_dup_val()?.map(|e| (e.key, e.value)))
+        let res = if let Some(raw) = self.cursor.try_next_dup_raw_with(decode_storage_entry_raw) {
+            raw?
+        } else {
+            self.cursor.next_dup_val()?.map(|e| (e.key, e.value))
+        };
+        self.pos = match &res {
+            Some((k, _)) => HashedStoragePos::At(*k),
+            None => HashedStoragePos::Unpositioned,
+        };
+        Ok(res)
     }
 
     fn reset(&mut self) {
-        // Database cursors are stateless, no reset needed
+        self.pos = HashedStoragePos::Unpositioned;
     }
 }
 
@@ -116,11 +248,35 @@ impl<C> HashedStorageCursor for DatabaseHashedStorageCursor<C>
 where
     C: DbCursorRO<tables::HashedStorages> + DbDupCursorRO<tables::HashedStorages>,
 {
+    #[inline]
     fn is_storage_empty(&mut self) -> Result<bool, DatabaseError> {
-        Ok(self.cursor.seek_exact(self.hashed_address)?.is_none())
+        if C::IS_READ_ONLY &&
+            let Some((addr, empty)) = self.cached_empty &&
+            addr == self.hashed_address
+        {
+            return Ok(empty);
+        }
+        if self.cursor.exists(self.hashed_address)? {
+            self.pos = HashedStoragePos::AtFirstDup;
+            if C::IS_READ_ONLY {
+                self.cached_empty = Some((self.hashed_address, false));
+            }
+            Ok(false)
+        } else {
+            self.pos = HashedStoragePos::Exhausted(B256::ZERO);
+            if C::IS_READ_ONLY {
+                self.cached_empty = Some((self.hashed_address, true));
+            }
+            Ok(true)
+        }
     }
 
+    #[inline]
     fn set_hashed_address(&mut self, hashed_address: B256) {
+        if C::IS_READ_ONLY && self.hashed_address == hashed_address {
+            return;
+        }
         self.hashed_address = hashed_address;
+        self.pos = HashedStoragePos::Unpositioned;
     }
 }
