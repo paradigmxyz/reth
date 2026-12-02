@@ -120,4 +120,5 @@ account-ext = [
     "evm2/account-ext",
     "reth-execution-types/account-ext",
     "reth-trie-common/account-ext",
+    "alloy-rpc-types-trace/account-ext",
 ]

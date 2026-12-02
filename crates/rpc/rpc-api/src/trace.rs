@@ -7,7 +7,7 @@ use alloy_rpc_types_trace::{
     parity::*,
 };
 use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-use reth_rpc_eth_api::CallManyRequest;
+use reth_rpc_eth_api::BoundedCallMany;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
 /// Ethereum trace API
@@ -33,7 +33,7 @@ pub trait TraceApi<TxReq> {
     #[method(name = "callMany")]
     async fn trace_call_many(
         &self,
-        calls: CallManyRequest<Vec<(TxReq, HashSet<TraceType>)>>,
+        calls: BoundedCallMany<Vec<(TxReq, HashSet<TraceType>)>>,
         block_id: Option<BlockId>,
         state_overrides: Option<StateOverride>,
         block_overrides: Option<Box<BlockOverrides>>,

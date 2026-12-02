@@ -277,6 +277,7 @@ not (
     test(=eth::bundle::tests::call_bundle_times_out) or
     test(=eth::bundle::tests::call_bundle_uses_next_block_base_fee) or
     test(=eth::bundle::tests::call_bundle_uses_separate_gas_pools_after_amsterdam) or
+    test(=eth::core::tests::block_access_list_replay_stops_when_cancelled) or
     test(=eth::core::tests::call_allowance_respects_rpc_gas_cap) or
     test(=eth::core::tests::call_converts_request_once_as_sent) or
     test(=eth::core::tests::call_many_methods_limit_calls_and_share_gas_cap) or
@@ -447,6 +448,7 @@ not (
     test(=download::custom_static_files_selection_reuse_and_repair) or
     test(=download::future_transaction_cutoff_restores_a_bootable_node) or
     test(=download::manifest_selection_reuse_and_repair) or
+    test(=init_applies_static_file_sizes) or
     test(=migrate_v2_and_reopen_at_nonzero_genesis)
   ))
 )

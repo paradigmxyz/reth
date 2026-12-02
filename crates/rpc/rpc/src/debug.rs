@@ -34,7 +34,7 @@ use reth_rpc_api::DebugApiServer;
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
     helpers::{EthTransactions, TraceExt},
-    AsEthApiError, CallManyRequest, FromEthApiError, FromEvmError, RpcConvert, RpcNodeCore,
+    AsEthApiError, BoundedCallMany, FromEthApiError, FromEvmError, RpcConvert, RpcNodeCore,
 };
 use reth_rpc_eth_types::{utils::CallManyBudget, EthApiError, StateCacheDb};
 use reth_rpc_server_types::{result::internal_rpc_err, ToRpcResult};
@@ -448,6 +448,13 @@ where
             block_overrides,
             tx_index,
         } = opts;
+        // Withdrawals are processed after the transactions and cannot be applied to a trace call.
+        if block_overrides.as_ref().is_some_and(|overrides| overrides.withdrawals.is_some()) {
+            return Err(EthApiError::InvalidParams(
+                "block override \"withdrawals\" is not supported for this RPC method".into(),
+            )
+            .into())
+        }
         let overrides = EvmOverrides::new(state_overrides, block_overrides.map(Box::new));
 
         // Check if we need to replay transactions for a specific tx_index
@@ -1313,15 +1320,12 @@ where
 
     async fn debug_trace_call_many(
         &self,
-        bundles: CallManyRequest<Vec<Bundle<RpcTxReq<Eth::NetworkTypes>>>>,
+        bundles: BoundedCallMany<Vec<Bundle<RpcTxReq<Eth::NetworkTypes>>>>,
         state_context: Option<StateContext>,
         opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<Vec<Vec<DebugTrace>>> {
-        // Decoding is bounded by the call limit, so malformed input is rejected without waiting
-        // for a tracing permit.
-        let bundles = bundles.into_inner()?;
         let _permit = self.acquire_trace_permit().await;
-        Self::debug_trace_call_many(self, bundles, state_context, opts).await.map_err(Into::into)
+        Self::debug_trace_call_many(self, bundles.0, state_context, opts).await.map_err(Into::into)
     }
 
     /// Handler for `debug_executionWitness`
