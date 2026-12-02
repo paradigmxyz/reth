@@ -194,6 +194,24 @@ impl<H: NippyJarHeader> NippyJar<H> {
         self.compressor.as_ref()
     }
 
+    /// Returns the bytes of `column` in `row` straight from the mmap of `reader`, without a
+    /// cursor.
+    ///
+    /// Returns `None` if the row or column is out of bounds, or if the jar is compressed, since the
+    /// stored bytes are then not the value.
+    #[inline]
+    pub fn uncompressed_value<'a>(
+        &self,
+        reader: &'a DataReader,
+        row: usize,
+        column: usize,
+    ) -> Result<Option<&'a [u8]>, NippyJarError> {
+        if self.compressor.is_some() || row >= self.rows || column >= self.columns {
+            return Ok(None)
+        }
+        Ok(Some(reader.data(reader.value_range(row * self.columns + column)?)))
+    }
+
     /// Gets a mutable reference to the compressor.
     pub const fn compressor_mut(&mut self) -> Option<&mut Compressors> {
         self.compressor.as_mut()
@@ -369,8 +387,9 @@ impl DataReader {
         // SAFETY: File is read-only and its descriptor is kept alive as long as the mmap handle.
         let offset_mmap = unsafe { Mmap::map(&offset_file)? };
 
-        // First byte is the size of one offset in bytes
-        let offset_size = offset_mmap[0];
+        // First byte is the size of one offset in bytes. Read it with a positioned read instead of
+        // touching the fresh mapping, which would take a page fault on every open.
+        let offset_size = read_offset_size(&offset_file)?;
 
         // Ensure that the size of an offset is at most 8 bytes.
         if offset_size > 8 {
@@ -423,6 +442,27 @@ impl DataReader {
         Ok(u64::from_le_bytes(buffer))
     }
 
+    /// Returns the range in the data file of the value at `index`, i.e. `row * columns + column`.
+    ///
+    /// Same checks as [`NippyJarCursor`] reads.
+    #[inline]
+    pub fn value_range(&self, index: usize) -> Result<Range<usize>, NippyJarError> {
+        let value_offset = self.offset(index)? as usize;
+
+        // A value ends where the next one starts. After the last value, the final offset marks the
+        // end of the committed data, which is not the end of the data file while a writer appends
+        // rows it has not committed yet.
+        let next_value_offset = self.offset(index + 1)? as usize;
+
+        // Offsets read through a stale mmap while a writer truncates the files, e.g. a concurrent
+        // prune, can be out of order or past the mapped data. Slicing with them would panic.
+        if next_value_offset < value_offset || next_value_offset > self.size() {
+            return Err(NippyJarError::InconsistentState)
+        }
+
+        Ok(value_offset..next_value_offset)
+    }
+
     /// Returns number of bytes that represent one offset.
     pub const fn offset_size(&self) -> u8 {
         self.offset_size
@@ -442,6 +482,27 @@ impl DataReader {
     pub fn offsets_size(&self) -> usize {
         self.offset_mmap.len()
     }
+}
+
+/// Reads the first byte of the offsets file, which holds the size of one offset in bytes.
+#[cfg(unix)]
+fn read_offset_size(file: &File) -> io::Result<u8> {
+    use std::os::unix::fs::FileExt;
+
+    let mut byte = [0u8; 1];
+    file.read_exact_at(&mut byte, 0)?;
+    Ok(byte[0])
+}
+
+/// Reads the first byte of the offsets file, which holds the size of one offset in bytes.
+#[cfg(not(unix))]
+fn read_offset_size(mut file: &File) -> io::Result<u8> {
+    use std::io::{Seek, SeekFrom};
+
+    let mut byte = [0u8; 1];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut byte)?;
+    Ok(byte[0])
 }
 
 #[cfg(test)]
@@ -616,6 +677,44 @@ mod tests {
         } else {
             panic!("Expected Lz4 compressor")
         }
+    }
+
+    #[test]
+    fn test_uncompressed_value() {
+        let (col1, col2) = test_data(None);
+        let num_rows = col1.len() as u64;
+        let num_columns = 2;
+
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+        NippyJar::new_without_header(num_columns, file_path.path())
+            .freeze(vec![clone_with_result(&col1), clone_with_result(&col2)], num_rows)
+            .unwrap();
+        let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
+        let reader = nippy.open_data_reader().unwrap();
+
+        // Reads the same values as a cursor.
+        let mut cursor = NippyJarCursor::new(&nippy).unwrap();
+        for row in 0..num_rows as usize {
+            let expected = cursor.row_by_number(row).unwrap().unwrap();
+            for column in 0..num_columns {
+                assert_eq!(
+                    nippy.uncompressed_value(&reader, row, column).unwrap(),
+                    Some(expected[column])
+                );
+            }
+        }
+        assert_eq!(nippy.uncompressed_value(&reader, num_rows as usize, 0).unwrap(), None);
+        assert_eq!(nippy.uncompressed_value(&reader, 0, num_columns).unwrap(), None);
+
+        // Compressed values are not returned raw.
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+        NippyJar::new_without_header(num_columns, file_path.path())
+            .with_lz4()
+            .freeze(vec![clone_with_result(&col1), clone_with_result(&col2)], num_rows)
+            .unwrap();
+        let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
+        let reader = nippy.open_data_reader().unwrap();
+        assert_eq!(nippy.uncompressed_value(&reader, 0, 0).unwrap(), None);
     }
 
     #[test]
@@ -891,6 +990,11 @@ mod tests {
             let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
             let mut cursor = NippyJarCursor::new(&nippy).unwrap();
             assert!(matches!(cursor.row_by_number(1), Err(NippyJarError::InconsistentState)));
+            let reader = nippy.open_data_reader().unwrap();
+            assert!(matches!(
+                nippy.uncompressed_value(&reader, 1, 1),
+                Err(NippyJarError::InconsistentState)
+            ));
         };
 
         // Before the start of the last value.
@@ -1366,5 +1470,79 @@ mod tests {
         assert_eq!(jar.rows(), 1);
         NippyJarChecker::new(jar).check_consistency().unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"row");
+    }
+
+    #[test]
+    fn test_data_reader_offset_size_header() {
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+        let path = file_path.path();
+        let offsets_path = path.with_extension(OFFSETS_FILE_EXTENSION);
+        std::fs::write(path, b"abcdef").unwrap();
+
+        // Valid header followed by two 2-byte offsets.
+        std::fs::write(&offsets_path, [2u8, 0, 0, 6, 0]).unwrap();
+        let reader = DataReader::new(path).unwrap();
+        assert_eq!(reader.offset_size(), 2);
+        assert_eq!(reader.offsets_count().unwrap(), 2);
+        assert_eq!(reader.offset(1).unwrap(), 6);
+
+        std::fs::write(&offsets_path, [9u8]).unwrap();
+        assert!(matches!(
+            DataReader::new(path),
+            Err(NippyJarError::OffsetSizeTooBig { offset_size: 9 })
+        ));
+
+        std::fs::write(&offsets_path, [0u8]).unwrap();
+        assert!(matches!(
+            DataReader::new(path),
+            Err(NippyJarError::OffsetSizeTooSmall { offset_size: 0 })
+        ));
+
+        // A missing header is an error rather than a panic.
+        std::fs::write(&offsets_path, b"").unwrap();
+        assert!(matches!(
+            DataReader::new(path),
+            Err(NippyJarError::Disconnect(err)) if err.kind() == io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
+    fn test_writer_write_pending_before_sync() {
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+        let path = file_path.path();
+        let offsets_path = path.with_extension(OFFSETS_FILE_EXTENSION);
+
+        let mut writer = NippyJarWriter::new(NippyJar::new_without_header(1, path)).unwrap();
+        writer.append_column(Some(Ok(&b"row0"[..]))).unwrap();
+        writer.commit().unwrap();
+        let committed_offsets = std::fs::read(&offsets_path).unwrap();
+
+        // Writing the pending row reaches both files without committing the config, and doing it
+        // again (as `sync_all` does) appends nothing more.
+        writer.append_column(Some(Ok(&b"row1"[..]))).unwrap();
+        writer.write_pending().unwrap();
+        writer.write_pending().unwrap();
+        writer.sync_all().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"row0row1");
+        let pending_offsets = std::fs::read(&offsets_path).unwrap();
+        assert_eq!(pending_offsets.len(), committed_offsets.len() + 8);
+        assert_eq!(NippyJar::load_without_header(path).unwrap().rows(), 1);
+
+        // Offsets and data written past the committed config are healed on open.
+        drop(writer);
+        let mut writer = NippyJarWriter::new(NippyJar::load_without_header(path).unwrap()).unwrap();
+        assert_eq!(writer.rows(), 1);
+        assert_eq!(std::fs::read(path).unwrap(), b"row0");
+        assert_eq!(std::fs::read(&offsets_path).unwrap(), committed_offsets);
+
+        // A commit after writing the pending row persists it like a plain commit.
+        writer.append_column(Some(Ok(&b"row1"[..]))).unwrap();
+        writer.write_pending().unwrap();
+        writer.commit().unwrap();
+        drop(writer);
+        assert_eq!(std::fs::read(&offsets_path).unwrap(), pending_offsets);
+        let jar = NippyJar::load_without_header(path).unwrap();
+        assert_eq!(jar.rows(), 2);
+        NippyJarChecker::new(jar).check_consistency().unwrap();
     }
 }
