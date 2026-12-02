@@ -1006,6 +1006,9 @@ where
     async fn raw_header(&self, block_id: BlockId) -> RpcResult<Bytes> {
         let header = match block_id {
             BlockId::Hash(hash) => self.provider().header(hash.into()).to_rpc_result()?,
+            BlockId::Number(BlockNumberOrTag::Latest) => {
+                self.provider().latest_header().to_rpc_result()?.map(|header| header.unseal())
+            }
             BlockId::Number(number_or_tag) => {
                 let number = self
                     .provider()
@@ -1792,6 +1795,7 @@ mod tests {
         ExtendedAccount, MockEthProvider, NoopProvider,
     };
     use reth_rpc_eth_api::EthApiServer;
+    use reth_storage_api::BlockNumReader;
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
     use reth_transaction_pool::test_utils::testing_pool;
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
@@ -2151,5 +2155,35 @@ mod tests {
 
         assert_eq!(storage.storage[&hashed_old_slot], U256::ZERO);
         assert_eq!(storage.storage[&hashed_new_slot], new_value);
+    }
+
+    #[tokio::test]
+    async fn raw_header_latest_uses_the_current_header_after_a_shorter_reorg() {
+        let provider = MockEthProvider::default();
+        let header = Header { number: 1, ..Default::default() };
+        provider.add_header(header.hash_slow(), header.clone());
+        // The height read can still refer to the removed head while header reads see the rewind.
+        provider.set_best_block_number_override(Some(2));
+        assert_eq!(provider.best_block_number().unwrap(), 2);
+        assert!(provider.header_by_number(2).unwrap().is_none());
+        let eth_api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::mainnet(),
+        )
+        .build();
+        let debug_api = DebugApi::new(
+            eth_api,
+            BlockingTaskGuard::new(1),
+            &Runtime::test(),
+            futures::stream::empty(),
+        );
+        let expected = Bytes::from(alloy_rlp::encode(&header));
+        for id in [BlockId::latest(), BlockId::number(1), BlockId::from(header.hash_slow())] {
+            assert_eq!(debug_api.raw_header(id).await.unwrap(), expected);
+        }
+        provider.set_best_block_number_override(None);
+        assert_eq!(provider.best_block_number().unwrap(), 1);
     }
 }

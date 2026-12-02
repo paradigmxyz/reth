@@ -78,6 +78,8 @@ pub struct MockEthProvider<T: NodePrimitives = EthPrimitives, ChainSpec = reth_c
     stage_checkpoints: Arc<Mutex<HashMap<StageId, StageCheckpoint>>>,
     /// Override for the next chain head lookup.
     next_chain_info: Arc<Mutex<Option<ChainInfo>>>,
+    /// Overrides height-only head reads to simulate a reorg between head and header lookups.
+    best_block_number_override: Arc<Mutex<Option<BlockNumber>>>,
     /// The engine's pending block, if any
     pending_block_num_hash: Arc<Mutex<Option<BlockNumHash>>>,
     /// Local BAL store handle
@@ -138,6 +140,7 @@ where
             block_body_indices: self.block_body_indices.clone(),
             stage_checkpoints: self.stage_checkpoints.clone(),
             next_chain_info: self.next_chain_info.clone(),
+            best_block_number_override: self.best_block_number_override.clone(),
             pending_block_num_hash: self.pending_block_num_hash.clone(),
             bal_store: self.bal_store.clone(),
             database_provider_available: self.database_provider_available.clone(),
@@ -170,6 +173,7 @@ impl<T: NodePrimitives> MockEthProvider<T, reth_chainspec::ChainSpec> {
             block_body_indices: Default::default(),
             stage_checkpoints: Default::default(),
             next_chain_info: Default::default(),
+            best_block_number_override: Default::default(),
             pending_block_num_hash: Default::default(),
             bal_store: Default::default(),
             database_provider_available: Default::default(),
@@ -347,6 +351,14 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
         self.earliest_block_number.store(number, Ordering::Relaxed);
     }
 
+    /// Overrides height-only head reads without changing the stored headers.
+    ///
+    /// This simulates a height resolved before a reorg whose header is read after it. `None`
+    /// restores height reads from the stored headers. Latest-header reads remain coherent.
+    pub fn set_best_block_number_override(&self, number: Option<BlockNumber>) {
+        *self.best_block_number_override.lock() = number;
+    }
+
     /// Set chain spec.
     pub fn with_chain_spec<C>(self, chain_spec: C) -> MockEthProvider<T, C> {
         MockEthProvider {
@@ -359,6 +371,7 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
             block_body_indices: self.block_body_indices,
             stage_checkpoints: self.stage_checkpoints,
             next_chain_info: self.next_chain_info,
+            best_block_number_override: self.best_block_number_override,
             pending_block_num_hash: self.pending_block_num_hash,
             bal_store: self.bal_store,
             database_provider_available: self.database_provider_available,
@@ -911,6 +924,9 @@ impl<T: NodePrimitives, ChainSpec: Send + Sync + 'static> BlockNumReader
     }
 
     fn best_block_number(&self) -> ProviderResult<BlockNumber> {
+        if let Some(number) = *self.best_block_number_override.lock() {
+            return Ok(number)
+        }
         let lock = self.headers.lock();
         lock.iter()
             .max_by_key(|h| h.1.number())
@@ -1037,6 +1053,16 @@ where
     ChainSpec: EthChainSpec + 'static,
     T: NodePrimitives,
 {
+    fn latest_header(&self) -> ProviderResult<Option<SealedHeader<Self::Header>>> {
+        Ok(self
+            .headers
+            .lock()
+            .values()
+            .max_by_key(|header| header.number())
+            .cloned()
+            .map(SealedHeader::seal_slow))
+    }
+
     fn block_by_id(&self, id: BlockId) -> ProviderResult<Option<T::Block>> {
         match id {
             BlockId::Number(num) => self.block_by_number_or_tag(num),
