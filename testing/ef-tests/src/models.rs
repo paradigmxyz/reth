@@ -773,7 +773,8 @@ pub struct FrameTransaction {
     pub nonce: U256,
     /// Keyed nonce domains; `None` retains the legacy nonce encoding.
     pub nonce_keys: Option<Vec<U256>>,
-    /// The transaction sender.
+    /// The transaction sender: `sender` in fixtures and `from` in RPC JSON.
+    #[serde(alias = "from")]
     pub sender: Address,
     /// Ordered frames.
     pub frames: Vec<TransactionFrame>,
@@ -1467,5 +1468,28 @@ mod tests {
         }))
         .unwrap_err();
         assert_eq!(error.to_string(), "missing field `gasLimit`");
+    }
+
+    #[test]
+    fn frame_metadata_accepts_fixture_and_rpc_names() {
+        let sender = Address::with_last_byte(0x41);
+        for (sender_field, gas_field, state_gas_field) in
+            [("sender", "gasLimit", "stateGasLimit"), ("from", "executionGas", "stateGas")]
+        {
+            let mut metadata = serde_json::json!({
+                "type": "0x06", "nonce": "0x00", "frames": [{"mode": "0x02"}]
+            });
+            metadata[sender_field] = serde_json::json!(sender);
+            metadata["frames"][0][gas_field] = serde_json::json!("0x0186a0");
+            metadata["frames"][0][state_gas_field] = serde_json::json!("0x00");
+            let FixtureTransaction::Frame(frame) =
+                serde_json::from_value::<FixtureTransaction>(metadata).unwrap()
+            else {
+                panic!("frame transaction was parsed as a normal transaction");
+            };
+            assert_eq!(frame.sender, sender);
+            assert_eq!(frame.frames[0].gas_limit, U256::from(100_000));
+            assert_eq!(frame.frames[0].state_gas_limit, U256::ZERO);
+        }
     }
 }
