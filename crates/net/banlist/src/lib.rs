@@ -309,8 +309,12 @@ impl IpFilter {
             return true
         }
 
+        // IPv4 peers reach a dual-stack listener as IPv4-mapped IPv6 addresses, so also match
+        // their canonical IPv4 form.
+        let canonical = ip.to_canonical();
+
         // Check if the IP is within any of the allowed networks
-        self.allowed_networks.iter().any(|net| net.contains(ip))
+        self.allowed_networks.iter().any(|net| net.contains(ip) || net.contains(&canonical))
     }
 
     /// Returns `true` if this filter has restrictions (i.e., not allowing all IPs).
@@ -406,6 +410,16 @@ mod ip_filter_tests {
         assert!(filter.is_allowed(&IpAddr::from([192, 168, 1, 1])));
         assert!(filter.is_allowed(&IpAddr::from([10, 0, 0, 1])));
         assert!(!filter.is_allowed(&IpAddr::from([172, 16, 0, 1])));
+    }
+
+    #[test]
+    fn test_ipv4_mapped_ipv6() {
+        let filter = IpFilter::from_cidr_string("192.168.0.0/16").unwrap();
+        let mapped_in_range: IpAddr = "::ffff:192.168.1.1".parse().unwrap();
+        let mapped_out_range: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
+
+        assert!(filter.is_allowed(&mapped_in_range));
+        assert!(!filter.is_allowed(&mapped_out_range));
     }
 
     #[test]
