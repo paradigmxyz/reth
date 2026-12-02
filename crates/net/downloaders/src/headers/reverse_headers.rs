@@ -7,7 +7,7 @@ use alloy_eips::BlockHashOrNumber;
 use alloy_primitives::{BlockNumber, Sealable, B256};
 use futures::{stream::Stream, FutureExt};
 use futures_util::{stream::FuturesUnordered, StreamExt};
-use rayon::prelude::*;
+use reth_concurrency::sync::rayon::prelude::*;
 use reth_config::config::HeadersConfig;
 use reth_consensus::HeaderValidator;
 use reth_network_p2p::{
@@ -582,6 +582,13 @@ where
     }
 
     fn penalize_peer(&self, peer_id: Option<PeerId>, error: &DownloadError) {
+        // An empty response is how a peer says it doesn't have the requested headers, not a bad
+        // message. If no peer can serve the range yet, penalizing it would ban every honest peer
+        // and the download could never finish. The request is retried either way.
+        if matches!(error, DownloadError::EmptyResponse) {
+            return
+        }
+
         // Penalize the peer for bad response
         if let Some(peer_id) = peer_id {
             trace!(target: "downloaders::headers", ?peer_id, %error, "Penalizing peer");
@@ -1905,5 +1912,42 @@ mod tests {
                 if matches!(err.error, DownloadError::HeadersResponseTooLong(_))
         );
         assert!(client.numeric_requests().is_empty());
+    }
+
+    #[test]
+    fn retries_empty_headers_response_without_penalty() {
+        let client = CappedHeadersClient::new(Vec::new(), 0);
+        let mut downloader = ReverseHeadersDownloaderBuilder::default()
+            .build(client.clone(), Arc::new(TestConsensus::default()));
+
+        // a peer that doesn't have the requested range answers with no headers
+        let request = HeadersRequest::falling(10u64.into(), 5);
+        let outcome = downloader.on_headers_outcome(HeadersRequestOutcome {
+            request,
+            outcome: Ok(WithPeerId::new(PeerId::default(), Vec::new())),
+        });
+        let err = match outcome {
+            Err(ReverseHeadersDownloaderError::Response(err)) => err,
+            other => panic!("expected a response error, got {other:?}"),
+        };
+        assert_matches!(err.error, DownloadError::EmptyResponse);
+
+        downloader.on_headers_error(err);
+        assert_eq!(client.numeric_requests(), vec![(10, 5)]);
+        assert_eq!(client.bad_message_count(), 0);
+    }
+
+    #[test]
+    fn penalizes_malformed_headers_response() {
+        let client = CappedHeadersClient::new(Vec::new(), 0);
+        let downloader = ReverseHeadersDownloaderBuilder::default()
+            .build(client.clone(), Arc::new(TestConsensus::default()));
+
+        downloader.on_headers_error(Box::new(HeadersResponseError {
+            request: HeadersRequest::falling(5u64.into(), 1),
+            peer_id: Some(PeerId::default()),
+            error: DownloadError::HeadersResponseTooLong(GotExpected { got: 2, expected: 1 }),
+        }));
+        assert_eq!(client.bad_message_count(), 1);
     }
 }

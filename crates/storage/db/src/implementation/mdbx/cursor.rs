@@ -430,6 +430,18 @@ mod tests {
         db
     }
 
+    /// Only write cursors record operation metrics, so read-only cursors do not hold the table's
+    /// shared metrics handle.
+    #[test]
+    fn only_write_cursors_hold_operation_metrics() {
+        let db = create_test_db().with_metrics();
+        let tx = db.tx().unwrap();
+        assert!(tx.cursor_read::<StorageChangeSets>().unwrap().metrics.is_none());
+        drop(tx);
+        let tx = db.tx_mut().unwrap();
+        assert!(tx.cursor_write::<StorageChangeSets>().unwrap().metrics.is_some());
+    }
+
     #[test]
     fn test_import_table_with_range_works_on_dupsort() {
         let addr1 = Address::with_last_byte(1);

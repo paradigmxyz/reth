@@ -115,13 +115,18 @@ where
         transport.set_backpressure_boundary(DEFAULT_BACKPRESSURE_BOUNDARY);
         let msg = transport.try_next().await?;
 
+        // `Framed` returns `None` if the underlying stream is no longer readable, and the codec is
+        // unable to decode another message from the (partially filled) buffer. This usually happens
+        // if the remote drops the TcpStream.
+        let msg = msg.ok_or(ECIESErrorImpl::UnreadableStream)?;
+
         trace!("receiving ecies auth");
         let remote_id = match &msg {
-            Some(IngressECIESValue::AuthReceive(remote_id)) => *remote_id,
+            IngressECIESValue::AuthReceive(remote_id) => *remote_id,
             _ => {
                 return Err(ECIESErrorImpl::InvalidHandshake {
                     expected: IngressECIESValue::AuthReceive(Default::default()),
-                    msg,
+                    msg: Some(msg),
                 }
                 .into())
             }
@@ -159,7 +164,8 @@ where
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match ready!(self.project().stream.poll_next(cx)) {
             Some(Ok(IngressECIESValue::Message(body))) => Poll::Ready(Some(Ok(body))),
-            Some(other) => Poll::Ready(Some(Err(io::Error::other(format!(
+            Some(Err(err)) => Poll::Ready(Some(Err(io::Error::other(err)))),
+            Some(Ok(other)) => Poll::Ready(Some(Err(io::Error::other(format!(
                 "ECIES stream protocol error: expected message, received {other:?}"
             ))))),
             None => Poll::Ready(None),
@@ -281,7 +287,7 @@ mod tests {
         let outgoing = TcpStream::connect(addr).await.unwrap();
         let mut client_stream =
             ECIESStream::connect(outgoing, client_key, server_id).await.unwrap();
-        let _server_stream = handle.await.unwrap();
+        let mut server_stream = handle.await.unwrap();
 
         let err = client_stream.send(Bytes::from(vec![0; MAX_FRAME_SIZE + 1])).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
@@ -290,5 +296,29 @@ mod tests {
             ECIESErrorImpl::FrameTooLarge { size: MAX_FRAME_SIZE + 1, max_size: MAX_FRAME_SIZE }
                 .to_string()
         );
+
+        // A frame header whose MAC does not match keeps the codec error as the read error source.
+        client_stream.stream.write_buffer_mut().extend_from_slice(&[0; 32]);
+        client_stream.flush().await.unwrap();
+        let err = server_stream.try_next().await.unwrap_err();
+        let source = err.get_ref().and_then(|source| source.downcast_ref::<ECIESError>());
+        assert!(
+            matches!(source.map(ECIESError::inner), Some(ECIESErrorImpl::TagCheckHeaderFailed)),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn incoming_eof_before_auth_is_unreadable_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_key = SecretKey::new(&mut rand::rng());
+
+        // Close the connection without sending any auth data.
+        drop(TcpStream::connect(addr).await.unwrap());
+        let (incoming, _) = listener.accept().await.unwrap();
+
+        let err = ECIESStream::incoming(incoming, server_key).await.unwrap_err();
+        assert!(matches!(err.inner(), ECIESErrorImpl::UnreadableStream), "{err:?}");
     }
 }
