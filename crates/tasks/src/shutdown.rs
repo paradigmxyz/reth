@@ -100,6 +100,7 @@ impl Future for Shutdown {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         if this.semaphore.is_closed() {
+            this.waiting = None;
             return Poll::Ready(())
         }
         // A pending acquire has queued this waker. Under `tokio_unstable`, Tokio's taskdump can
@@ -232,6 +233,8 @@ mod tests {
 
         assert_eq!((first.0.load(Ordering::SeqCst), second.0.load(Ordering::SeqCst)), (0, 1));
         assert!(shutdown.poll_unpin(&mut Context::from_waker(&second_waker)).is_ready());
+        // The resolved handle no longer holds the waker.
+        assert_eq!(Arc::strong_count(&second), 2);
     }
 
     /// A handle first polled after its task spent its coop budget still queues its waker, so the
