@@ -709,6 +709,7 @@ mod tests {
     use async_compression::tokio::write::GzipEncoder;
     use futures_util::stream::StreamExt;
     use rand::Rng;
+    use reth_concurrency::sync::Runtime;
     use reth_consensus::{noop::NoopConsensus, test_utils::TestConsensus, ConsensusError};
     use reth_ethereum_primitives::Block;
     use reth_network_p2p::{
@@ -720,36 +721,42 @@ mod tests {
     use tokio::{
         fs::File,
         io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
+        runtime::Builder,
     };
 
-    #[tokio::test]
-    async fn streams_bodies_from_buffer() {
-        // Generate some random blocks
-        let factory = create_test_provider_factory();
-        let (headers, mut bodies) = generate_bodies(0..=19);
+    #[test]
+    fn streams_bodies_from_buffer() {
+        // Keep native file I/O driven while database guards stay inside the selected runtime.
+        Runtime::new().run(|| {
+            Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                // Generate some random blocks
+                let factory = create_test_provider_factory();
+                let (headers, mut bodies) = generate_bodies(0..=19);
 
-        insert_headers(&factory, &headers);
+                insert_headers(&factory, &headers);
 
-        // create an empty file
-        let file = tempfile::tempfile().unwrap();
+                // create an empty file
+                let file = tempfile::tempfile().unwrap();
 
-        let client: Arc<FileClient<Block>> = Arc::new(
-            FileClient::from_file(file.into(), NoopConsensus::arc())
-                .await
-                .unwrap()
-                .with_bodies(bodies.clone().into_iter().collect()),
-        );
-        let mut downloader = BodiesDownloaderBuilder::default().build::<Block, _, _>(
-            client.clone(),
-            Arc::new(TestConsensus::default()),
-            factory,
-        );
-        downloader.set_download_range(0..=19).expect("failed to set download range");
+                let client: Arc<FileClient<Block>> = Arc::new(
+                    FileClient::from_file(file.into(), NoopConsensus::arc())
+                        .await
+                        .unwrap()
+                        .with_bodies(bodies.clone().into_iter().collect()),
+                );
+                let mut downloader = BodiesDownloaderBuilder::default().build::<Block, _, _>(
+                    client.clone(),
+                    Arc::new(TestConsensus::default()),
+                    factory,
+                );
+                downloader.set_download_range(0..=19).expect("failed to set download range");
 
-        assert_matches!(
-            downloader.next().await,
-            Some(Ok(res)) => assert_eq!(res, zip_blocks(headers.iter(), &mut bodies))
-        );
+                assert_matches!(
+                    downloader.next().await,
+                    Some(Ok(res)) => assert_eq!(res, zip_blocks(headers.iter(), &mut bodies))
+                );
+            });
+        });
     }
 
     #[tokio::test]
@@ -812,30 +819,35 @@ mod tests {
         assert_eq!(downloaded_headers, headers[1..]);
     }
 
-    #[tokio::test]
-    async fn test_download_bodies_from_file() {
-        // Generate some random blocks
-        let factory = create_test_provider_factory();
-        let (file, headers, mut bodies) = generate_bodies_file(0..=19).await;
+    #[test]
+    fn test_download_bodies_from_file() {
+        // Keep native file I/O driven while database guards stay inside the selected runtime.
+        Runtime::new().run(|| {
+            Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                // Generate some random blocks
+                let factory = create_test_provider_factory();
+                let (file, headers, mut bodies) = generate_bodies_file(0..=19).await;
 
-        // now try to read them back
-        let client: Arc<FileClient<Block>> =
-            Arc::new(FileClient::from_file(file, NoopConsensus::arc()).await.unwrap());
+                // now try to read them back
+                let client: Arc<FileClient<Block>> =
+                    Arc::new(FileClient::from_file(file, NoopConsensus::arc()).await.unwrap());
 
-        // insert headers in db for the bodies downloader
-        insert_headers(&factory, &headers);
+                // insert headers in db for the bodies downloader
+                insert_headers(&factory, &headers);
 
-        let mut downloader = BodiesDownloaderBuilder::default().build::<Block, _, _>(
-            client.clone(),
-            Arc::new(TestConsensus::default()),
-            factory,
-        );
-        downloader.set_download_range(0..=19).expect("failed to set download range");
+                let mut downloader = BodiesDownloaderBuilder::default().build::<Block, _, _>(
+                    client.clone(),
+                    Arc::new(TestConsensus::default()),
+                    factory,
+                );
+                downloader.set_download_range(0..=19).expect("failed to set download range");
 
-        assert_matches!(
-            downloader.next().await,
-            Some(Ok(res)) => assert_eq!(res, zip_blocks(headers.iter(), &mut bodies))
-        );
+                assert_matches!(
+                    downloader.next().await,
+                    Some(Ok(res)) => assert_eq!(res, zip_blocks(headers.iter(), &mut bodies))
+                );
+            });
+        });
     }
 
     #[tokio::test]
