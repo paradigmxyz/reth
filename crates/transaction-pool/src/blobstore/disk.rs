@@ -1278,6 +1278,21 @@ mod tests {
     }
 
     #[test]
+    fn disk_cleanup_drops_computed_cells() {
+        let (store, _dir) = tmp_store();
+        let (sidecar, _, _) = eip7594_single_blob_sidecar();
+        let tx = B256::random();
+        store.insert(tx, sidecar.into()).unwrap();
+
+        // A parity column, so the cells are computed and cached.
+        store.get_cells(tx, BlobCellMask::from_bits(1 << 100)).unwrap().unwrap();
+        assert!(store.inner.computed.cache.lock().cells.contains(&tx));
+        store.delete(tx).unwrap();
+        store.cleanup();
+        assert!(store.inner.computed.cache.lock().cells.is_empty());
+    }
+
+    #[test]
     fn disk_insert_all_and_delete_all() {
         let (store, _dir) = tmp_store();
 
