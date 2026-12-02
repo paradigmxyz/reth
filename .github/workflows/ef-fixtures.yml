@@ -4,6 +4,24 @@ on:
   pull_request:
   merge_group:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      fixtures_name:
+        description: Fixture suite label.
+        type: string
+        default: mainnet
+      fixtures_tag:
+        description: Pinned execution-specs fixture release.
+        type: string
+        default: tests@v21.0.3
+      fixtures_asset:
+        description: Fixture archive in the pinned release.
+        type: string
+        default: fixtures.tar.gz
+      fixtures_fork:
+        description: Only run fixtures whose fork name contains this value; empty runs all forks.
+        type: string
+        default: ''
 
 defaults:
   run:
@@ -55,7 +73,7 @@ jobs:
           retention-days: 1
 
   prepare:
-    name: Prepare mainnet fixtures
+    name: Prepare ${{ inputs.fixtures_name || 'mainnet' }} fixtures
     runs-on: ${{ github.repository == 'paradigmxyz/reth' && 'depot-ubuntu-latest-4' || 'ubuntu-latest' }}
     timeout-minutes: 20
     permissions:
@@ -64,26 +82,36 @@ jobs:
     steps:
       - name: Secure runner
         uses: tempoxyz/gh-actions/actions/secure-runner@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
-      - name: Download pinned mainnet fixtures
+      - name: Download pinned ${{ inputs.fixtures_name || 'mainnet' }} fixtures
         env:
           GH_TOKEN: ${{ github.token }}
           # Pinned so that an upstream release cannot change what this workflow runs, and so that
           # the expected failures below stay in step with the fixtures. Bump deliberately.
-          FIXTURES_TAG: tests@v21.0.3
+          FIXTURES_TAG: ${{ inputs.fixtures_tag || 'tests@v21.0.3' }}
+          FIXTURES_ASSET: ${{ inputs.fixtures_asset || 'fixtures.tar.gz' }}
+          FIXTURES_FORK: ${{ inputs.fixtures_fork }}
         run: |
           gh api "repos/ethereum/execution-specs/releases/tags/$FIXTURES_TAG" > release.json
-          asset=$(jq -ce '.assets[] | select(.name == "fixtures.tar.gz")' release.json)
+          asset=$(jq -ce --arg name "$FIXTURES_ASSET" '.assets[] | select(.name == $name)' release.json)
           curl -fsSL --retry 3 "$(jq -er .browser_download_url <<< "$asset")" -o fixtures.tar.gz
           digest=$(jq -er '.digest | capture("^sha256:(?<hash>[0-9a-f]{64})$").hash' <<< "$asset")
           echo "$digest  fixtures.tar.gz" | sha256sum --check
-          tar -xzf fixtures.tar.gz --wildcards --wildcards-match-slash \
-            'fixtures/blockchain_tests/*.json' 'fixtures/blockchain_tests_engine/*.json' 'fixtures/.meta/index.json'
+          tar -xzf fixtures.tar.gz --occurrence=1 fixtures/.meta/index.json
+          : > "$RUNNER_TEMP/fixture-files"
           for format in blockchain_tests blockchain_tests_engine; do
-            jq -c --arg prefix "$format/" '
-              reduce (.test_cases[] | select(.json_path | startswith($prefix))) as $case
+            mkdir -p "fixtures/$format"
+            jq -c --arg prefix "$format/" --arg fork "$FIXTURES_FORK" '
+              reduce (.test_cases[] |
+                select(.json_path | startswith($prefix)) |
+                select($fork == "" or (.fork | contains($fork)))) as $case
                 ({}; .[$case.id] = ($case.json_path | ltrimstr($prefix)))
             ' fixtures/.meta/index.json > "fixtures/$format/fixture-paths"
+            jq -e 'length > 0' "fixtures/$format/fixture-paths" > /dev/null
+            jq -j --arg prefix "fixtures/$format/" '.[] | $prefix + . + "\u0000"' \
+              "fixtures/$format/fixture-paths" >> "$RUNNER_TEMP/fixture-files"
           done
+          LC_ALL=C sort -zu "$RUNNER_TEMP/fixture-files" > "$RUNNER_TEMP/fixture-paths"
+          tar -xzf fixtures.tar.gz --occurrence=1 --null -T "$RUNNER_TEMP/fixture-paths"
 
       - name: Split Engine fixtures across four jobs per mode
         run: |
