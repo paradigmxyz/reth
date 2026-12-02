@@ -2324,7 +2324,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn restore_rejects_a_requested_range_past_the_transaction_files() -> Result<()> {
         let source = snapshot_source(Some(0..=19))?;
         let target = tempdir()?;
@@ -2378,7 +2378,7 @@ mod tests {
         check_anchor(26)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn restore_rejects_incomplete_transaction_jar() -> Result<()> {
         for extension in ["", CONFIG_FILE_EXTENSION, OFFSETS_FILE_EXTENSION] {
             let source = snapshot_source(Some(0..=24))?;
