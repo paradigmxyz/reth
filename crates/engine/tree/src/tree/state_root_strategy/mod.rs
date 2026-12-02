@@ -492,6 +492,7 @@ impl DefaultStateRootStrategy {
     /// Explicit counts take precedence. Otherwise, small transaction counts use a quarter of
     /// the capacity, large gas usage uses all of it, and unknown or regular blocks use half.
     /// The transaction threshold is checked first, regardless of gas usage.
+    #[cfg_attr(not(test), allow(dead_code))]
     const fn proof_worker_count(
         pool_threads: usize,
         configured_threads: Option<usize>,
@@ -548,27 +549,24 @@ impl DefaultStateRootStrategy {
         let StateRootTaskOptions {
             parent_header,
             preserved_sparse_trie,
-            transaction_count,
-            gas_used,
+            transaction_count: _,
+            gas_used: _,
             config,
             pending_sparse_trie_prune_blocks,
         } = options;
         let (updates_tx, from_multi_proof) = channel::unbounded();
         let (cancel_guard, cancel_rx) = StateRootTaskCancelGuard::channel();
 
+        // Proof workers spawn lazily on demand on parked pools (capped at CPU threads while
+        // CPU-bound, scaling to the pool limit only when I/O-bound), so pass the full pool
+        // capacity unless explicitly overridden.
         let worker_counts = ProofWorkerCounts::new(
-            Self::proof_worker_count(
-                executor.proof_storage_worker_pool().num_threads(),
-                executor.proof_storage_worker_threads_override(),
-                transaction_count,
-                gas_used,
-            ),
-            Self::proof_worker_count(
-                executor.proof_account_worker_pool().num_threads(),
-                executor.proof_account_worker_threads_override(),
-                transaction_count,
-                gas_used,
-            ),
+            executor
+                .proof_storage_worker_threads_override()
+                .unwrap_or_else(|| executor.proof_storage_worker_pool().num_threads()),
+            executor
+                .proof_account_worker_threads_override()
+                .unwrap_or_else(|| executor.proof_account_worker_pool().num_threads()),
         );
         let (state_root_tx, state_root_rx) = mpsc::channel();
         let (pending_trie_tx, pending_trie_rx) = mpsc::channel();
