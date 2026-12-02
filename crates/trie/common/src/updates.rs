@@ -140,15 +140,25 @@ impl TrieUpdates {
     pub fn finalize(
         &mut self,
         hash_builder: HashBuilder,
-        removed_keys: HashSet<Nibbles>,
+        mut removed_keys: HashSet<Nibbles>,
         destroyed_storage_trie_nodes: B256Map<Vec<Nibbles>>,
     ) {
         // Retrieve updated nodes from hash builder.
-        let (_, updated_nodes) = hash_builder.split();
-        self.account_nodes.extend(exclude_empty_from_pair(updated_nodes));
+        let (_, mut updated_nodes) = hash_builder.split();
+        if self.account_nodes.is_empty() {
+            updated_nodes.remove(&Nibbles::default());
+            self.account_nodes = updated_nodes;
+        } else {
+            self.account_nodes.extend(exclude_empty_from_pair(updated_nodes));
+        }
 
         // Add deleted node paths.
-        self.removed_nodes.extend(exclude_empty(removed_keys));
+        if self.removed_nodes.is_empty() {
+            removed_keys.remove(&Nibbles::default());
+            self.removed_nodes = removed_keys;
+        } else {
+            self.removed_nodes.extend(exclude_empty(removed_keys));
+        }
 
         // Add removed storage trie nodes for destroyed accounts.
         for (hashed_address, removed_nodes) in destroyed_storage_trie_nodes {
@@ -316,13 +326,23 @@ impl StorageTrieUpdates {
     }
 
     /// Finalize storage trie updates for by taking updates from walker and hash builder.
-    pub fn finalize(&mut self, hash_builder: HashBuilder, removed_keys: HashSet<Nibbles>) {
+    pub fn finalize(&mut self, hash_builder: HashBuilder, mut removed_keys: HashSet<Nibbles>) {
         // Retrieve updated nodes from hash builder.
-        let (_, updated_nodes) = hash_builder.split();
-        self.storage_nodes.extend(exclude_empty_from_pair(updated_nodes));
+        let (_, mut updated_nodes) = hash_builder.split();
+        if self.storage_nodes.is_empty() {
+            updated_nodes.remove(&Nibbles::default());
+            self.storage_nodes = updated_nodes;
+        } else {
+            self.storage_nodes.extend(exclude_empty_from_pair(updated_nodes));
+        }
 
         // Add deleted node paths.
-        self.removed_nodes.extend(exclude_empty(removed_keys));
+        if self.removed_nodes.is_empty() {
+            removed_keys.remove(&Nibbles::default());
+            self.removed_nodes = removed_keys;
+        } else {
+            self.removed_nodes.extend(exclude_empty(removed_keys));
+        }
     }
 
     /// Convert storage trie updates into [`StorageTrieUpdatesSorted`].
