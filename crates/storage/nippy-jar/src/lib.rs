@@ -1367,4 +1367,44 @@ mod tests {
         NippyJarChecker::new(jar).check_consistency().unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"row");
     }
+
+    #[test]
+    fn test_writer_write_pending_before_sync() {
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+        let path = file_path.path();
+        let offsets_path = path.with_extension(OFFSETS_FILE_EXTENSION);
+
+        let mut writer = NippyJarWriter::new(NippyJar::new_without_header(1, path)).unwrap();
+        writer.append_column(Some(Ok(&b"row0"[..]))).unwrap();
+        writer.commit().unwrap();
+        let committed_offsets = std::fs::read(&offsets_path).unwrap();
+
+        // Writing the pending row reaches both files without committing the config, and doing it
+        // again (as `sync_all` does) appends nothing more.
+        writer.append_column(Some(Ok(&b"row1"[..]))).unwrap();
+        writer.write_pending().unwrap();
+        writer.write_pending().unwrap();
+        writer.sync_all().unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"row0row1");
+        let pending_offsets = std::fs::read(&offsets_path).unwrap();
+        assert_eq!(pending_offsets.len(), committed_offsets.len() + 8);
+        assert_eq!(NippyJar::load_without_header(path).unwrap().rows(), 1);
+
+        // Offsets and data written past the committed config are healed on open.
+        drop(writer);
+        let mut writer = NippyJarWriter::new(NippyJar::load_without_header(path).unwrap()).unwrap();
+        assert_eq!(writer.rows(), 1);
+        assert_eq!(std::fs::read(path).unwrap(), b"row0");
+        assert_eq!(std::fs::read(&offsets_path).unwrap(), committed_offsets);
+
+        // A commit after writing the pending row persists it like a plain commit.
+        writer.append_column(Some(Ok(&b"row1"[..]))).unwrap();
+        writer.write_pending().unwrap();
+        writer.commit().unwrap();
+        drop(writer);
+        assert_eq!(std::fs::read(&offsets_path).unwrap(), pending_offsets);
+        let jar = NippyJar::load_without_header(path).unwrap();
+        assert_eq!(jar.rows(), 2);
+        NippyJarChecker::new(jar).check_consistency().unwrap();
+    }
 }

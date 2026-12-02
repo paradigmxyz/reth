@@ -425,11 +425,24 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
     /// This does NOT commit the configuration. Call [`Self::finalize`] after to write the
     /// configuration and mark the writer as clean.
     pub fn sync_all(&mut self) -> Result<(), NippyJarError> {
-        self.data_file.flush()?;
+        // Write the buffered data and the pending offsets before the first sync, so the dirty
+        // pages of both files are queued together and the two syncs can share one filesystem
+        // journal commit. The syncs keep their order (data, then offsets, both before the config
+        // in `finalize`). Offsets that reach disk before their data lie past the rows of the
+        // committed config, so the consistency check truncates them like an interrupted append.
+        self.write_pending()?;
         self.data_file.get_ref().sync_all()?;
-
-        self.commit_offsets()?;
+        self.offsets_file.get_ref().sync_all()?;
         Ok(())
+    }
+
+    /// Writes the buffered data and the pending offsets to their files without syncing them.
+    ///
+    /// Callers that sync other files before [`Self::sync_all`] can call this first, so that all
+    /// writes of a commit are queued before its first sync.
+    pub fn write_pending(&mut self) -> Result<(), NippyJarError> {
+        self.data_file.flush()?;
+        self.commit_offsets_inner()
     }
 
     /// Commits configuration to disk and marks the writer as clean.
@@ -461,6 +474,7 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
     }
 
     /// Flushes offsets to disk.
+    #[cfg(test)]
     pub(crate) fn commit_offsets(&mut self) -> Result<(), NippyJarError> {
         self.commit_offsets_inner()?;
         self.offsets_file.get_ref().sync_all()?;
@@ -478,6 +492,11 @@ impl<H: NippyJarHeader> NippyJarWriter<H> {
     /// CAUTION: Does not call `sync_all` on the offsets file and requires a manual call to
     /// `self.offsets_file.get_ref().sync_all()`.
     fn commit_offsets_inner(&mut self) -> Result<(), NippyJarError> {
+        // Nothing to append, e.g. when `Self::write_pending` already wrote them.
+        if self.offsets.is_empty() {
+            return Ok(())
+        }
+
         // The last offset on disk can be the first offset of `self.offsets` given how
         // `append_column()` works alongside commit. So we need to skip it.
         let mut last_offset_ondisk = if self.offsets_file.get_ref().metadata()?.len() > 1 {
