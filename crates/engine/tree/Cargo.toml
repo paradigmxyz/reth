@@ -88,7 +88,7 @@ reth-testing-utils.workspace = true
 reth-tracing.workspace = true
 reth-node-ethereum.workspace = true
 reth-e2e-test-utils.workspace = true
-reth-concurrency = { workspace = true, features = ["std"] }
+reth-concurrency = { workspace = true, features = ["async-test"] }
 
 assert_matches.workspace = true
 eyre.workspace = true
