@@ -39,6 +39,7 @@ reth-engine-local.workspace = true
 reth-engine-primitives = { workspace = true, features = ["std"] }
 reth-payload-primitives.workspace = true
 reth-tasks.workspace = true
+reth-concurrency = { workspace = true, features = ["std"] }
 reth-trie-common.workspace = true
 reth-errors.workspace = true
 reth-snap-sync.workspace = true
