@@ -1219,7 +1219,7 @@ mod tests {
         assert!(client.block_requests().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn complete_state_is_handed_off_past_the_served_lists() {
         let accounts = accounts();
         let factory = hashed_factory();
@@ -1311,7 +1311,7 @@ mod tests {
         assert_eq!(client.storage_requests().len(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_new_branch_too_short_for_a_pivot_waits_before_fetching_lists() {
         let factory = hashed_factory();
         let (attempt, _, _) = reorged(&factory, [Vec::new(), Vec::new()]);
