@@ -824,7 +824,7 @@ pub(crate) mod tests {
         assert!(factory.provider().unwrap().active_snap_write().unwrap().is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_chain_before_block_access_lists_syncs_with_the_staged_pipeline() {
         let factory = hashed_factory();
         let stages = StageSetBuilder::default()
