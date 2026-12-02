@@ -141,7 +141,7 @@ async fn custom_backfill_recovers_then_builds() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn failed_backfill_recovery_stops_the_launch() {
     let (config, _datadir) = launch_config();
     let backfill = RecordingBackfill { fail_recovery: true, ..Default::default() };
