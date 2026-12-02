@@ -714,7 +714,7 @@ pub(crate) mod tests {
         assert!(matches!(result, Ok(ControlFlow::NoProgress { block_number: None })));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn the_pipeline_finishes_to_the_latest_target() {
         let (tip, _) = watch::channel(B256::ZERO);
         let pipeline_tip = tip.subscribe();
@@ -840,7 +840,7 @@ pub(crate) mod tests {
         assert_eq!(pass, Pass::Done);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_sibling_of_the_local_head_finishes_to_the_local_head() {
         let factory = hashed_factory();
         let stages = StageSetBuilder::default()
@@ -868,7 +868,7 @@ pub(crate) mod tests {
         assert_eq!(run.is_ahead(target()).await.unwrap(), None);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_new_target_replaces_an_unresolved_one_before_headers_start() {
         let (tip, pipeline_tip) = watch::channel(B256::ZERO);
         let (mut pipeline, factory) =
@@ -888,7 +888,7 @@ pub(crate) mod tests {
         assert_eq!(*pipeline_tip.borrow(), next_target());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_new_target_replaces_an_unresolved_one_before_finishing() {
         let factory = hashed_factory();
         let stages = StageSetBuilder::default()
@@ -911,7 +911,7 @@ pub(crate) mod tests {
         assert_eq!(*pipeline_tip.borrow(), next_target());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_new_target_interrupts_a_pending_header_lookup() {
         let (tip, pipeline_tip) = watch::channel(B256::ZERO);
         let (mut pipeline, factory) =
