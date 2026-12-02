@@ -112,7 +112,7 @@ where
     fn spawn_staged(&mut self, target: PipelineTarget) -> BackfillEvent {
         let pipeline = self.take_pipeline();
         let (result_tx, result) = oneshot::channel();
-        self.runtime.spawn_critical_blocking_task("pipeline task", async move {
+        self.runtime.spawn_critical_blocking_task_detached("pipeline task", async move {
             let _ = result_tx.send(pipeline.run_as_fut(Some(target)).await);
         });
         self.state = SnapBackfillState::Staged(result);
@@ -133,7 +133,7 @@ where
         );
         // Node shutdown drops this task as it does the pipeline's; every bootstrap step has either
         // committed or left nothing behind.
-        self.runtime.spawn_critical_blocking_task("snap backfill task", async move {
+        self.runtime.spawn_critical_blocking_task_detached("snap backfill task", async move {
             let _ = result_tx.send(run.run(*pipeline, target_rx).await);
         });
         self.state = SnapBackfillState::Running { _stop: stop.drop_guard(), targets, result };
@@ -334,7 +334,7 @@ mod tests {
         Header { number: 101, ..Default::default() }.hash_slow()
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn executed_state_backfills_with_the_staged_pipeline() {
         let headers = TestStage::new(StageId::Headers).add_exec(headers_done(5));
         let (pipeline, factory) = pipeline(headers);
@@ -404,7 +404,7 @@ mod tests {
         assert!(matches!(backfill.state, SnapBackfillState::Idle(Some(_))));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn an_active_bootstrap_holds_the_pipeline_and_coalesces_targets() {
         let (mut backfill, mut events) =
             backfill(TestStage::new(StageId::Headers).add_exec(headers_done(0)));
@@ -433,7 +433,7 @@ mod tests {
         assert!(poll_once(&mut backfill).is_pending());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_dropped_backfill_stops_its_run_and_releases_the_pipeline() {
         let (mut backfill, mut events) =
             backfill(TestStage::new(StageId::Headers).add_exec(headers_done(0)));
@@ -467,7 +467,7 @@ mod tests {
         assert_eq!(headers_checkpoint(&backfill.provider_factory), Some(0));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_failed_run_returns_the_pipeline() {
         let (mut backfill, _events) =
             backfill(TestStage::new(StageId::Headers).add_exec(Err(StageError::ChannelClosed)));
