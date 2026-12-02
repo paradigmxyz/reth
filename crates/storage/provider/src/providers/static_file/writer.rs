@@ -552,6 +552,11 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
         // Write the final block's offset and sync the sidecar for changeset segments
         self.flush_current_changeset_offset()?;
         if let Some(writer) = &mut self.changeset_offsets {
+            // Queue the jar's data and offsets writes before the sidecar's sync, so all three
+            // files' writes are pending before the first sync. The sync order is unchanged.
+            if self.writer.is_dirty() {
+                self.writer.write_pending().map_err(ProviderError::other)?;
+            }
             writer.sync().map_err(ProviderError::other)?;
             // Update the header with the actual number of offsets written
             self.writer.user_header_mut().set_changeset_offsets_len(writer.len());
@@ -634,6 +639,10 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
         // This ensures crash consistency: the sidecar is durable before the header references it.
         self.flush_current_changeset_offset()?;
         if let Some(writer) = &mut self.changeset_offsets {
+            // See `Self::sync_all`: queue the jar's writes before the sidecar's sync.
+            if self.writer.is_dirty() {
+                self.writer.write_pending().map_err(ProviderError::other)?;
+            }
             writer.sync().map_err(ProviderError::other)?;
             // Update the header with the actual number of offsets written
             self.writer.user_header_mut().set_changeset_offsets_len(writer.len());

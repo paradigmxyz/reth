@@ -2607,9 +2607,18 @@ impl<N: NodePrimitives> ChangeSetReader for StaticFileProvider<N> {
         };
 
         if let Some(offset) = provider.read_changeset_offset(block_number)? {
-            let mut cursor = provider.cursor()?;
             let mut changeset = Vec::with_capacity(offset.num_changes() as usize);
 
+            if let Some(rows) = RawChangesetRows::new(&provider) {
+                for i in offset.changeset_range() {
+                    if let Some(raw) = rows.get(i)? {
+                        changeset.push(reth_db::models::AccountBeforeTx::decompress(raw)?)
+                    }
+                }
+                return Ok(changeset)
+            }
+
+            let mut cursor = provider.cursor()?;
             for i in offset.changeset_range() {
                 if let Some(change) =
                     cursor.get_one::<reth_db::static_file::AccountChangesetMask>(i.into())?
@@ -2642,8 +2651,18 @@ impl<N: NodePrimitives> ChangeSetReader for StaticFileProvider<N> {
             return Ok(None);
         };
 
-        let mut cursor = provider.cursor()?;
         let range = offset.changeset_range();
+
+        if let Some(rows) = RawChangesetRows::new(&provider) &&
+            let Some(found) = rows.find(range.clone(), address.as_slice())?
+        {
+            return found
+                .map(reth_db::models::AccountBeforeTx::decompress)
+                .transpose()
+                .map_err(Into::into)
+        }
+
+        let mut cursor = provider.cursor()?;
         let mut low = range.start;
         let mut high = range.end;
 
@@ -2727,9 +2746,21 @@ impl<N: NodePrimitives> StorageChangeSetReader for StaticFileProvider<N> {
         };
 
         if let Some(offset) = provider.read_changeset_offset(block_number)? {
-            let mut cursor = provider.cursor()?;
             let mut changeset = Vec::with_capacity(offset.num_changes() as usize);
 
+            if let Some(rows) = RawChangesetRows::new(&provider) {
+                for i in offset.changeset_range() {
+                    if let Some(raw) = rows.get(i)? {
+                        let change = reth_db::models::StorageBeforeTx::decompress(raw)?;
+                        let block_address = BlockNumberAddress((block_number, change.address));
+                        let entry = StorageEntry { key: change.key, value: change.value };
+                        changeset.push((block_address, entry));
+                    }
+                }
+                return Ok(changeset)
+            }
+
+            let mut cursor = provider.cursor()?;
             for i in offset.changeset_range() {
                 if let Some(change) = cursor.get_one::<StorageChangesetMask>(i.into())? {
                     let block_address = BlockNumberAddress((block_number, change.address));
@@ -2763,8 +2794,23 @@ impl<N: NodePrimitives> StorageChangeSetReader for StaticFileProvider<N> {
             return Ok(None);
         };
 
-        let mut cursor = provider.cursor()?;
         let range = offset.changeset_range();
+
+        if let Some(rows) = RawChangesetRows::new(&provider) {
+            let mut key = [0u8; 52];
+            key[..20].copy_from_slice(address.as_slice());
+            key[20..].copy_from_slice(storage_key.as_slice());
+            if let Some(found) = rows.find(range.clone(), &key)? {
+                return found
+                    .map(|raw| {
+                        let change = reth_db::models::StorageBeforeTx::decompress(raw)?;
+                        Ok(StorageEntry { key: change.key, value: change.value })
+                    })
+                    .transpose()
+            }
+        }
+
+        let mut cursor = provider.cursor()?;
         let mut low = range.start;
         let mut high = range.end;
 
@@ -2825,6 +2871,90 @@ impl<N: NodePrimitives> StorageChangeSetReader for StaticFileProvider<N> {
             f(block_address, storage_entry);
         }
         Ok(())
+    }
+}
+
+/// Reads the rows of an uncompressed changeset static file straight from its mmap.
+///
+/// Changeset lookups read a single column per row, so slicing the mmap avoids setting up a
+/// [`StaticFileCursor`] and assembling a row for every read.
+struct RawChangesetRows<'a> {
+    jar: &'a NippyJar<SegmentHeader>,
+    reader: &'a reth_nippy_jar::DataReader,
+    /// First changeset number in the jar.
+    start: u64,
+}
+
+impl<'a> RawChangesetRows<'a> {
+    /// Returns `None` if the jar is compressed or empty, in which case rows must be read with a
+    /// cursor.
+    fn new(jar: &'a LoadedJar) -> Option<Self> {
+        if jar.compressor().is_some() {
+            return None
+        }
+        let start = jar.user_header().start()?;
+        Some(Self { jar, reader: jar.data_reader(), start })
+    }
+
+    /// Returns the raw value of changeset `number`, or `None` if it is not in the jar, like
+    /// [`StaticFileCursor::get`].
+    fn get(&self, number: u64) -> ProviderResult<Option<&'a [u8]>> {
+        if number < self.start {
+            return Ok(None)
+        }
+        self.jar
+            .uncompressed_value(self.reader, (number - self.start) as usize, 0)
+            .map_err(ProviderError::other)
+    }
+
+    /// Binary searches the sorted changesets in `range` for the one whose value starts with `key`
+    /// and returns its raw value, comparing raw bytes instead of decoding every visited row.
+    ///
+    /// The `Compact` encodings of `AccountBeforeTx` and `StorageBeforeTx` start with the 20 address
+    /// bytes, followed by the 32 storage key bytes for storage, as-is. `Address` and `B256` order
+    /// by their bytes, so comparing a row's leading bytes with `key` orders rows exactly like
+    /// comparing their decoded `address` or `(address, key)`.
+    ///
+    /// Returns `None` if a visited row is shorter than `key`, in which case the caller must decode
+    /// rows instead.
+    fn find(&self, range: Range<u64>, key: &[u8]) -> ProviderResult<Option<Option<&'a [u8]>>> {
+        let mut low = range.start;
+        let mut high = range.end;
+
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let Some(raw) = self.get(mid)? else {
+                // This is not expected but means we are out of the range / file somehow, and can't
+                // continue
+                debug!(
+                    target: "providers::static_file",
+                    ?low,
+                    ?mid,
+                    ?high,
+                    ?range,
+                    "Cannot continue binary search for changeset fetch"
+                );
+                return Ok(Some(None))
+            };
+            let Some(prefix) = raw.get(..key.len()) else { return Ok(None) };
+            if prefix < key {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+
+        if low < range.end &&
+            let Some(raw) = self.get(low)?
+        {
+            match raw.get(..key.len()) {
+                Some(prefix) if prefix == key => return Ok(Some(Some(raw))),
+                Some(_) => {}
+                None => return Ok(None),
+            }
+        }
+
+        Ok(Some(None))
     }
 }
 

@@ -61,6 +61,11 @@ impl LoadedJar {
         self.mmap_handle.clone()
     }
 
+    /// Returns the mmap handle of the data and offsets files.
+    fn data_reader(&self) -> &reth_nippy_jar::DataReader {
+        &self.mmap_handle
+    }
+
     const fn segment(&self) -> StaticFileSegment {
         self.jar.user_header().segment()
     }
@@ -1395,6 +1400,55 @@ mod tests {
                 assert_eq!(result.unwrap().key, keys[i]);
             }
         }
+    }
+
+    #[test]
+    fn test_storage_changeset_binary_search_many_addresses() {
+        let (static_dir, _) = create_test_static_files_dir();
+
+        let sf_rw = StaticFileProvider::<EthPrimitives>::read_write(&static_dir)
+            .expect("Failed to create static file provider");
+
+        // Addresses and keys that only differ in their first or last byte, so a lookup has to
+        // order rows by the full address before the key.
+        let mut changeset = Vec::new();
+        for a in [0x01u8, 0x80, 0xff] {
+            for b in [0x00u8, 0x7f, 0xfe] {
+                let mut address = Address::repeat_byte(0x11);
+                address.0[0] = a;
+                address.0[19] = b;
+                for k in [0x00u8, 0x42, 0xff] {
+                    let mut key = B256::repeat_byte(0x22);
+                    key.0[0] = k;
+                    let value = U256::from(changeset.len() as u64 + 1);
+                    changeset.push(StorageBeforeTx { address, key, value });
+                }
+            }
+        }
+        changeset.sort_by_key(|change| (change.address, change.key));
+        // Leave out one address and key so lookups for them miss between existing rows.
+        let missing = changeset.remove(changeset.len() / 2);
+
+        {
+            let mut writer = sf_rw.latest_writer(StaticFileSegment::StorageChangeSets).unwrap();
+            writer.append_storage_changeset(changeset.clone(), 0).unwrap();
+            writer.commit().unwrap();
+        }
+
+        let read = sf_rw.storage_changeset(0).unwrap();
+        assert_eq!(read.len(), changeset.len());
+        for ((block_address, entry), change) in read.iter().zip(&changeset) {
+            assert_eq!(block_address.address(), change.address);
+            assert_eq!((entry.key, entry.value), (change.key, change.value));
+        }
+
+        for change in &changeset {
+            let entry =
+                sf_rw.get_storage_before_block(0, change.address, change.key).unwrap().unwrap();
+            assert_eq!((entry.key, entry.value), (change.key, change.value));
+        }
+        assert_eq!(sf_rw.get_storage_before_block(0, missing.address, missing.key).unwrap(), None);
+        assert_eq!(sf_rw.get_storage_before_block(1, missing.address, missing.key).unwrap(), None);
     }
 
     #[test]
