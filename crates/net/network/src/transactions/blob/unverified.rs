@@ -1,7 +1,7 @@
 //! Collects the body and separately fetched cells of an eth/72 blob transaction until they can
 //! be verified.
 
-use super::{error::StoreError, fetcher::DATA_COLUMNS};
+use super::error::StoreError;
 use alloy_eips::{
     eip4844::env_settings::EnvKzgSettings,
     eip7594::{BlobCellMask, Cell, BYTES_PER_CELL, CELLS_PER_EXT_BLOB, MAX_BLOBS_PER_TX_FUSAKA},
@@ -9,7 +9,7 @@ use alloy_eips::{
 use alloy_rlp::Encodable;
 use reth_network_peers::PeerId;
 use reth_transaction_pool::{
-    blobstore::{BlobTransactionCellSidecar, PooledBlobSidecar},
+    blobstore::{BlobTransactionCellSidecar, PooledBlobSidecar, DATA_COLUMNS},
     validate::DEFAULT_MAX_TX_INPUT_BYTES,
     PoolTransaction,
 };
@@ -166,7 +166,6 @@ struct CellReply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transactions::blob::fetcher::DATA_COLUMNS;
     use alloy_eips::{
         eip4844::Blob,
         eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant},
