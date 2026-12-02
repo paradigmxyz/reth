@@ -62,7 +62,6 @@ tokio-util.workspace = true
 # misc
 eyre.workspace = true
 ethereum_ssz.workspace = true
-ethereum_ssz_derive.workspace = true
 futures.workspace = true
 http-body-util.workspace = true
 serde.workspace = true
@@ -114,6 +113,7 @@ reth-consensus.workspace = true
 [features]
 default = []
 gmp = ["evm2/gmp", "reth-evm/gmp", "reth-evm-ethereum/gmp"]
+bn254-mcl = ["evm2/bn254-mcl", "reth-evm/bn254-mcl", "reth-evm-ethereum/bn254-mcl"]
 account-ext = [
     "reth-provider/account-ext",
     "reth-evm/account-ext",
@@ -125,6 +125,7 @@ account-ext = [
     "reth-rpc-eth-api/account-ext",
     "evm2/account-ext",
     "reth-trie-common/account-ext",
+    "alloy-rpc-types-trace/account-ext",
 ]
 jit = ["reth-evm-ethereum/jit"]
 asm-keccak = [

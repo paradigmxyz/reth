@@ -42,7 +42,7 @@ use reth_provider::{
 use reth_prune_types::PruneModes;
 use reth_stages::{
     sets::{ExecutionStages, HashingStages, OnlineStages},
-    stages::FinishStage,
+    stages::{slot_preimages::SlotPreimages, FinishStage},
 };
 use reth_stages_api::{Pipeline, StageSet};
 use reth_static_file::StaticFileProducer;
@@ -59,6 +59,9 @@ type TestProviderFactory =
     reth_provider::ProviderFactory<reth_provider::test_utils::MockNodeTypesWithDB>;
 
 const TEST_SELFDESTRUCT_BENEFICIARY: Address = Address::repeat_byte(0x77);
+// Never read or written by the contract; SELFDESTRUCT still needs its original value.
+const GENESIS_SLOT: B256 = B256::with_last_byte(3);
+const GENESIS_VALUE: B256 = B256::with_last_byte(0x55);
 const TEST_CREATE2_SALT: B256 = B256::with_last_byte(0x42);
 
 /// Scenario coverage:
@@ -71,10 +74,10 @@ const TEST_CREATE2_SALT: B256 = B256::with_last_byte(0x42);
 ///
 /// Test flow:
 /// 1. Run block 1 (pre-Cancun) and assert the `preimage/` MDBX directory exists and contains
-///    `keccak(slot) -> slot` rows for the two written storage slots.
+///    `keccak(slot) -> slot` rows for the genesis slot and the two written slots.
 /// 2. Run block 2 (pre-Cancun selfdestruct) and assert the account's hashed storage is empty and
-///    its storage changesets contain exactly those two slots as **plain** keys with the expected
-///    prior values (`0x2a`, `0x99`).
+///    its storage changesets contain all three slots as plain keys with their values before the
+///    wipe.
 /// 3. Run block 3 (post-Cancun) and assert `preimage/` is removed, since this auxiliary DB is no
 ///    longer needed after Cancun semantics are active.
 #[tokio::test(flavor = "multi_thread")]
@@ -88,6 +91,10 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
 
     let (pipeline_provider_factory, pipeline_genesis) =
         init_v2_pipeline_provider_factory(scenario.chain_spec.clone())?;
+
+    // Existing stores from earlier versions only contain slots touched during execution.
+    let preimage_path = pipeline_provider_factory.provider()?.storage_path().join("preimage");
+    drop(SlotPreimages::open(&preimage_path)?);
 
     run_pipeline_range(
         pipeline_provider_factory.clone(),
@@ -113,6 +120,7 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
         &[
             (B256::with_last_byte(0x01), U256::from(0x2a)),
             (B256::with_last_byte(0x02), U256::from(0x99)),
+            (GENESIS_SLOT, GENESIS_VALUE.into()),
         ],
     )?;
 
@@ -206,7 +214,7 @@ async fn test_pipeline_v2_single_batch_write_then_selfdestruct_changesets_plain_
     let (pipeline_provider_factory, pipeline_genesis) =
         init_v2_pipeline_provider_factory(scenario.chain_spec.clone())?;
 
-    run_pipeline_range(
+    let mut pipeline = run_pipeline_range(
         pipeline_provider_factory.clone(),
         create_file_client_from_blocks(vec![
             scenario.blocks[0].clone(),
@@ -223,6 +231,17 @@ async fn test_pipeline_v2_single_batch_write_then_selfdestruct_changesets_plain_
     assert_preimage_rows_for_provider(&provider, &scenario.expected_slots)?;
     assert_destroyed_changeset_entries(&provider, scenario.selfdestruct_contract)?;
 
+    drop(provider);
+    pipeline.unwind(1, None)?;
+    assert_hashed_storage_entries(
+        &pipeline_provider_factory.provider()?,
+        scenario.selfdestruct_contract,
+        &[
+            (B256::with_last_byte(1), U256::from(0x2a)),
+            (B256::with_last_byte(2), U256::from(0x99)),
+            (GENESIS_SLOT, GENESIS_VALUE.into()),
+        ],
+    )?;
     Ok(())
 }
 
@@ -388,7 +407,7 @@ struct SelfdestructScenario {
     chain_spec: Arc<reth_chainspec::ChainSpec>,
     blocks: Vec<SealedBlock<Block>>,
     selfdestruct_contract: Address,
-    expected_slots: [B256; 2],
+    expected_slots: [B256; 3],
 }
 
 struct Create2SelfdestructScenario {
@@ -1170,6 +1189,7 @@ fn build_selfdestruct_chain_spec(
                         selfdestruct_contract,
                         GenesisAccount {
                             code: Some(WRITE_OR_SELFDESTRUCT_RUNTIME_CODE),
+                            storage: Some([(GENESIS_SLOT, GENESIS_VALUE)].into()),
                             ..Default::default()
                         },
                     ),
@@ -1197,8 +1217,8 @@ fn build_execution_header(parent_hash: B256, number: u64, timestamp: u64) -> Hea
     }
 }
 
-const fn expected_destroyed_slots() -> [B256; 2] {
-    [B256::with_last_byte(0x01), B256::with_last_byte(0x02)]
+const fn expected_destroyed_slots() -> [B256; 3] {
+    [B256::with_last_byte(0x01), B256::with_last_byte(0x02), GENESIS_SLOT]
 }
 
 fn assert_destroyed_changeset_entries<P>(
@@ -1211,6 +1231,7 @@ where
     let expected = [
         (B256::with_last_byte(0x01), U256::from(0x2a)),
         (B256::with_last_byte(0x02), U256::from(0x99)),
+        (GENESIS_SLOT, GENESIS_VALUE.into()),
     ];
     assert_destroyed_changeset_entries_in_block(provider, 2, selfdestruct_contract, &expected)
 }
@@ -1338,7 +1359,7 @@ async fn run_pipeline_range(
     local_head: reth_primitives_traits::SealedHeader<Header>,
     download_range: std::ops::RangeInclusive<u64>,
     max_block: u64,
-) -> eyre::Result<()> {
+) -> eyre::Result<Pipeline<reth_provider::test_utils::MockNodeTypesWithDB>> {
     // Run a narrow range intentionally so the test can assert per-phase behavior.
     let tip = file_client.tip().expect("tip");
     let consensus = NoopConsensus::arc();
@@ -1363,9 +1384,9 @@ async fn run_pipeline_range(
         max_block,
         tip,
     );
-    let (_pipeline, result) = pipeline.run_as_fut(None).await;
+    let (pipeline, result) = pipeline.run_as_fut(None).await;
     result?;
-    Ok(())
+    Ok(pipeline)
 }
 
 /// Builds tiny runtime bytecode that branches on calldata:

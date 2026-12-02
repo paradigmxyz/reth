@@ -20,6 +20,7 @@ use alloy_primitives::{b256, Address, BlockHash, BlockNumber, TxHash, TxNumber, 
 use parking_lot::RwLock;
 use reth_chain_state::ExecutedBlock;
 use reth_chainspec::{ChainInfo, ChainSpecProvider, EthChainSpec, NamedChain};
+use reth_concurrency::sync::{channel::mpsc, rayon};
 use reth_db::{
     lockfile::StorageLock,
     static_file::{
@@ -43,14 +44,14 @@ use reth_primitives_traits::{
     dashmap::DashMap, AlloyBlockHeader as _, BlockBody as _, RecoveredBlock, SealedHeader,
     SignedTransaction, StorageEntry,
 };
-use reth_prune_types::PruneSegment;
+use reth_prune_types::{PruneCheckpoint, PruneSegment};
 use reth_stages_types::PipelineTarget;
 use reth_static_file_types::{
     find_fixed_range, HighestStaticFiles, SegmentHeader, SegmentRangeInclusive, StaticFileMap,
     StaticFileSegment, DEFAULT_BLOCKS_PER_STATIC_FILE,
 };
 use reth_storage_api::{
-    BlockBodyIndicesProvider, ChangeSetReader, DBProvider, PruneCheckpointReader,
+    metadata::keys, BlockBodyIndicesProvider, ChangeSetReader, DBProvider, PruneCheckpointReader,
     StorageChangeSetReader, StorageSettingsCache,
 };
 use reth_storage_errors::provider::{ProviderError, ProviderResult, StaticFileWriterError};
@@ -61,7 +62,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Arc,
+        Arc,
     },
 };
 use tracing::{debug, info, info_span, instrument, trace, warn};
@@ -1412,7 +1413,11 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
             // Make sure the last transaction matches the last block from its indices, since a heal
             // from a pruning interruption might have decreased the number of transactions without
             // being able to update the last block of the static file segment.
-            let highest_tx = self.get_highest_static_file_tx(segment);
+            let highest_tx = if segment == StaticFileSegment::Transactions {
+                self.highest_transaction_for_consistency(provider.tx_ref(), highest_block)?
+            } else {
+                self.get_highest_static_file_tx(segment)
+            };
             span.record("highest_tx", highest_tx);
             debug!(target: "reth::providers::static_file", "Checking tx index segment");
 
@@ -2100,6 +2105,85 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
             .and_then(|index| index.last_key_value().map(|(last_tx, _)| *last_tx))
     }
 
+    /// Reconciles an older downloader's tip checkpoint with a continuous transaction-file suffix.
+    /// The caller supplies the first selected block and the tip those files cover. Verified
+    /// checkpoints, incomplete transaction coverage and ambiguous pruning progress are preserved.
+    pub fn snapshot_bodies_checkpoint(
+        &self,
+        tx: &impl DbTx,
+        mut checkpoint: PruneCheckpoint,
+        first: BlockNumber,
+        tip: BlockNumber,
+    ) -> ProviderResult<PruneCheckpoint> {
+        if let Some(block) = checkpoint.block_number &&
+            (first..=tip).contains(&block) &&
+            !checkpoint.prune_mode.should_prune(block, tip) &&
+            tx.get::<tables::Metadata>(keys::VERIFIED_SNAPSHOT_BODIES.to_owned())?.is_none() &&
+            let Some(last) = tx.get::<tables::BlockBodyIndices>(block)? &&
+            checkpoint.tx_number == Some(last.last_tx_num()) &&
+            let Some(indices) = tx.get::<tables::BlockBodyIndices>(first)?
+        {
+            // After the chain advances, require another checkpoint written at the old download
+            // tip. A retained jar can legitimately overlap a stricter source checkpoint.
+            if block != tip &&
+                !tx.get::<tables::PruneCheckpoints>(PruneSegment::SenderRecovery)?.is_some_and(
+                    |sender| {
+                        sender.block_number == Some(block) &&
+                            sender.tx_number == checkpoint.tx_number
+                    },
+                )
+            {
+                return Ok(checkpoint)
+            }
+            // A tip-only empty anchor cannot establish that the tip body was restored.
+            let mut next = indices.first_tx_num();
+            let end = last.next_tx_num();
+            if next > end || (first == block && next == end) {
+                return Ok(checkpoint)
+            }
+            while next < end {
+                let Some(file) =
+                    self.get_maybe_segment_provider(StaticFileSegment::Transactions, next)?
+                else {
+                    return Ok(checkpoint)
+                };
+                let header = file.user_header();
+                let Some(range) = header.tx_range() else { return Ok(checkpoint) };
+                if !range.contains(next) ||
+                    range.len() != file.rows() as u64 ||
+                    !header
+                        .block_range()
+                        .is_some_and(|blocks| blocks.end() >= first && blocks.start() <= block)
+                {
+                    return Ok(checkpoint)
+                }
+                next = range.end().saturating_add(1);
+            }
+            checkpoint.block_number = first.checked_sub(1);
+            checkpoint.tx_number = indices.first_tx_num().checked_sub(1);
+        }
+        Ok(checkpoint)
+    }
+
+    /// Returns the last transaction accounted for by the files or the verified snapshot prefix.
+    /// Used during startup and staged sync. An empty suffix may follow older, disconnected jars.
+    pub fn highest_transaction_for_consistency(
+        &self,
+        tx: &impl DbTx,
+        highest_block: Option<BlockNumber>,
+    ) -> ProviderResult<Option<TxNumber>> {
+        let stored = self.get_highest_static_file_tx(StaticFileSegment::Transactions);
+        if let Some(highest) = highest_block &&
+            let Some(pruned) = tx.get::<tables::PruneCheckpoints>(PruneSegment::Bodies)? &&
+            pruned.block_number.is_some_and(|block| block <= highest) &&
+            pruned.tx_number > stored &&
+            tx.get::<tables::Metadata>(keys::VERIFIED_SNAPSHOT_BODIES.to_owned())?.is_some()
+        {
+            return Ok(pruned.tx_number)
+        }
+        Ok(stored)
+    }
+
     /// Gets the highest static file block for all segments.
     pub fn get_highest_static_files(&self) -> HighestStaticFiles {
         HighestStaticFiles {
@@ -2562,8 +2646,24 @@ impl<N: NodePrimitives> ChangeSetReader for StaticFileProvider<N> {
         &self,
         range: impl core::ops::RangeBounds<BlockNumber>,
     ) -> ProviderResult<Vec<(BlockNumber, reth_db::models::AccountBeforeTx)>> {
+        let mut changesets = Vec::new();
+        self.for_each_account_changeset(range, |block_number, changeset| {
+            changesets.push((block_number, changeset))
+        })?;
+        Ok(changesets)
+    }
+
+    fn for_each_account_changeset(
+        &self,
+        range: impl RangeBounds<BlockNumber>,
+        mut f: impl FnMut(BlockNumber, AccountBeforeTx),
+    ) -> ProviderResult<()> {
         let range = self.bound_range(range, StaticFileSegment::AccountChangeSets);
-        self.walk_account_changeset_range(range).collect()
+        for entry in self.walk_account_changeset_range(range) {
+            let (block_number, changeset) = entry?;
+            f(block_number, changeset);
+        }
+        Ok(())
     }
 }
 
@@ -2663,8 +2763,24 @@ impl<N: NodePrimitives> StorageChangeSetReader for StaticFileProvider<N> {
         &self,
         range: impl RangeBounds<BlockNumber>,
     ) -> ProviderResult<Vec<(BlockNumberAddress, StorageEntry)>> {
+        let mut changesets = Vec::new();
+        self.for_each_storage_changeset(range, |block_address, entry| {
+            changesets.push((block_address, entry))
+        })?;
+        Ok(changesets)
+    }
+
+    fn for_each_storage_changeset(
+        &self,
+        range: impl RangeBounds<BlockNumber>,
+        mut f: impl FnMut(BlockNumberAddress, StorageEntry),
+    ) -> ProviderResult<()> {
         let range = self.bound_range(range, StaticFileSegment::StorageChangeSets);
-        self.walk_storage_changeset_range(range).collect()
+        for entry in self.walk_storage_changeset_range(range) {
+            let (block_address, storage_entry) = entry?;
+            f(block_address, storage_entry);
+        }
+        Ok(())
     }
 }
 
