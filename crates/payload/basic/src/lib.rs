@@ -1070,3 +1070,65 @@ fn duration_until(unix_timestamp_secs: u64) -> Duration {
     let timestamp = Duration::from_secs(unix_timestamp_secs);
     timestamp.saturating_sub(unix_now)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_consensus::Header;
+    use alloy_rpc_types_engine::PayloadAttributes as EthPayloadAttributes;
+    use reth_ethereum_engine_primitives::EthBuiltPayload;
+    use reth_provider::test_utils::MockEthProvider;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Counts build attempts and never produces a payload.
+    #[derive(Clone, Debug, Default)]
+    struct CountingBuilder(Arc<AtomicUsize>);
+
+    impl PayloadBuilder for CountingBuilder {
+        type Attributes = EthPayloadAttributes;
+        type BuiltPayload = EthBuiltPayload;
+
+        fn try_build(
+            &self,
+            args: BuildArguments<EthPayloadAttributes, EthBuiltPayload>,
+        ) -> Result<BuildOutcome<EthBuiltPayload>, PayloadBuilderError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(BuildOutcome::Aborted { fees: U256::ZERO, cached_reads: args.cached_reads })
+        }
+
+        fn build_empty_payload(
+            &self,
+            _config: PayloadConfig<EthPayloadAttributes, Header>,
+        ) -> Result<EthBuiltPayload, PayloadBuilderError> {
+            Err(PayloadBuilderError::MissingPayload)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn second_build_waits_one_interval() {
+        let client = MockEthProvider::default();
+        let parent = Header::default();
+        let parent_hash = parent.hash_slow();
+        client.add_header(parent_hash, parent);
+        let builder = CountingBuilder::default();
+        let config = BasicPayloadJobGeneratorConfig::default().interval(Duration::from_secs(3600));
+        let generator = BasicPayloadJobGenerator::with_builder(
+            client,
+            Runtime::test(),
+            config,
+            builder.clone(),
+        );
+
+        let input = BuildNewPayload {
+            attributes: EthPayloadAttributes::default(),
+            parent_hash,
+            resources: Default::default(),
+        };
+        let mut job = generator.new_payload_job(input, PayloadId::new([0; 8])).unwrap();
+
+        // The first build ends well within the timeout; the next one must wait for the interval.
+        assert!(tokio::time::timeout(Duration::from_millis(200), &mut job).await.is_err());
+        assert_eq!(builder.0.load(Ordering::SeqCst), 1);
+        assert!(job.pending_block.is_none());
+    }
+}
