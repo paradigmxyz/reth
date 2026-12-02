@@ -1190,6 +1190,11 @@ where
             return Err(EngineApiError::BlobRequestTooLarge { len: versioned_hashes.len() })
         }
 
+        // Spec requires returning `null` if syncing.
+        if (*self.inner.is_syncing)() {
+            return Ok(None)
+        }
+
         self.inner
             .tx_pool
             .get_blobs_for_versioned_hashes_v2(&versioned_hashes)
@@ -2526,6 +2531,39 @@ mod tests {
         fn is_initially_syncing(&self) -> bool {
             self.syncing
         }
+    }
+
+    #[tokio::test]
+    async fn get_blobs_v2_returns_null_when_syncing() {
+        let chain_spec: Arc<ChainSpec> =
+            Arc::new(ChainSpecBuilder::mainnet().osaka_activated().build());
+        let provider = Arc::new(MockEthProvider::default());
+        let payload_store = spawn_test_payload_service::<EthEngineTypes>();
+        let (to_engine, _engine_rx) = unbounded_channel::<BeaconEngineMessage<EthEngineTypes>>();
+
+        let api = EngineApi::new(
+            provider,
+            chain_spec.clone(),
+            ConsensusEngineHandle::new(to_engine),
+            payload_store.into(),
+            reth_transaction_pool::test_utils::testing_pool(),
+            Runtime::test(),
+            ClientVersionV1 {
+                code: ClientCode::RH,
+                name: "Reth".to_string(),
+                version: "v0.0.0-test".to_string(),
+                commit: "test".to_string(),
+            },
+            EngineCapabilities::default(),
+            EthereumEngineValidator::new(chain_spec),
+            false,
+            TestNetworkInfo { syncing: true },
+        );
+
+        // The pool answers an empty request with an empty list, so only the syncing check
+        // makes the answer `null`.
+        let res = api.get_blobs_v2_metered(vec![]);
+        assert_matches!(res, Ok(None));
     }
 
     #[tokio::test]
