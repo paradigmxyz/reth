@@ -17,6 +17,8 @@ use std::{
     sync::{Arc, OnceLock, RwLock},
 };
 
+pub use alloy_eips::eip8141::{Frame, FrameSignature};
+
 /// The definition of a blockchain test.
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -111,6 +113,10 @@ pub struct FixtureConfig {
     /// Per-fork blob parameters. Unlisted forks retain their protocol defaults.
     #[serde(default)]
     pub blob_schedule: BTreeMap<ForkSpec, FixtureBlobParams>,
+    /// Accounts whose nonce is set to one at the Bogota fork transition.
+    /// `None` retains the chain default; an empty list explicitly disables the migration.
+    #[serde(default, alias = "zeroNonceStorageAccounts")]
+    pub eip8253_accounts: Option<Vec<Address>>,
 }
 
 /// Quantity-encoded EIP-7840 parameters from the fixture format.
@@ -265,8 +271,11 @@ pub struct Block {
     /// `expect_exception` is `Some`.
     /// Its contents detail the reason for the failure.
     pub expect_exception: Option<String>,
-    /// Transactions
-    pub transactions: Option<Vec<Transaction>>,
+    /// Descriptive transaction fields, including frame transactions without an outer signature.
+    /// The runner decodes and executes the canonical transactions from `rlp`.
+    /// `None` also means frame metadata could not fit the shared protocol types.
+    #[serde(default, deserialize_with = "deserialize_fixture_transactions")]
+    pub transactions: Option<Vec<FixtureTransaction>>,
     /// Uncle/ommer headers
     pub uncle_headers: Option<Vec<Header>>,
     /// Transaction Sequence
@@ -496,6 +505,20 @@ pub enum ForkSpec {
     AmsterdamToBPOIncreaseAtTime15k,
     /// Amsterdam to decreased blob parameters at timestamp 15,000.
     AmsterdamToBPODecreaseAtTime15k,
+    /// Bogota, also named Hegota in older fixtures.
+    #[serde(alias = "Hegota")]
+    Bogota,
+    /// Amsterdam to Bogota at timestamp 15,000.
+    #[serde(alias = "AmsterdamToHegotaAtTime15k")]
+    AmsterdamToBogotaAtTime15k,
+    /// Bogota with the fixture's increased blob parameters.
+    BogotaBPOIncrease,
+    /// Bogota with the fixture's decreased blob parameters.
+    BogotaBPODecrease,
+    /// Bogota to increased blob parameters at timestamp 15,000.
+    BogotaToBPOIncreaseAtTime15k,
+    /// Bogota to decreased blob parameters at timestamp 15,000.
+    BogotaToBPODecreaseAtTime15k,
 }
 
 impl ForkSpec {
@@ -527,7 +550,11 @@ impl ForkSpec {
 
         let scheduled = match self {
             Self::BPO1 => vec![(0, BlobParams::bpo1())],
-            Self::BPO2 | Self::Amsterdam | Self::BPO2ToAmsterdamAtTime15k => {
+            Self::BPO2 |
+            Self::Amsterdam |
+            Self::BPO2ToAmsterdamAtTime15k |
+            Self::Bogota |
+            Self::AmsterdamToBogotaAtTime15k => {
                 vec![(0, BlobParams::bpo2())]
             }
             Self::OsakaToBPO1AtTime15k => vec![(15_000, BlobParams::bpo1())],
@@ -537,7 +564,11 @@ impl ForkSpec {
             Self::AmsterdamBPOIncrease |
             Self::AmsterdamBPODecrease |
             Self::AmsterdamToBPOIncreaseAtTime15k |
-            Self::AmsterdamToBPODecreaseAtTime15k => vec![(0, BlobParams::bpo2())],
+            Self::AmsterdamToBPODecreaseAtTime15k |
+            Self::BogotaBPOIncrease |
+            Self::BogotaBPODecrease |
+            Self::BogotaToBPOIncreaseAtTime15k |
+            Self::BogotaToBPODecreaseAtTime15k => vec![(0, BlobParams::bpo2())],
             _ => Vec::new(),
         };
         spec.blob_params = spec.blob_params.with_scheduled(scheduled);
@@ -626,18 +657,41 @@ impl ForkSpec {
             Self::AmsterdamBPOIncrease |
             Self::AmsterdamBPODecrease |
             Self::AmsterdamToBPOIncreaseAtTime15k |
-            Self::AmsterdamToBPODecreaseAtTime15k => {
-                let timestamp =
-                    if matches!(self, Self::AmsterdamBPOIncrease | Self::AmsterdamBPODecrease) {
-                        0
-                    } else {
-                        15_000
-                    };
-                spec_builder
-                    .amsterdam_activated()
+            Self::AmsterdamToBPODecreaseAtTime15k |
+            Self::BogotaBPOIncrease |
+            Self::BogotaBPODecrease |
+            Self::BogotaToBPOIncreaseAtTime15k |
+            Self::BogotaToBPODecreaseAtTime15k => {
+                let timestamp = if matches!(
+                    self,
+                    Self::AmsterdamBPOIncrease |
+                        Self::AmsterdamBPODecrease |
+                        Self::BogotaBPOIncrease |
+                        Self::BogotaBPODecrease
+                ) {
+                    0
+                } else {
+                    15_000
+                };
+                let builder = if matches!(
+                    self,
+                    Self::BogotaBPOIncrease |
+                        Self::BogotaBPODecrease |
+                        Self::BogotaToBPOIncreaseAtTime15k |
+                        Self::BogotaToBPODecreaseAtTime15k
+                ) {
+                    spec_builder.bogota_activated()
+                } else {
+                    spec_builder.amsterdam_activated()
+                };
+                builder
                     .with_fork(EthereumHardfork::Bpo1, ForkCondition::Timestamp(0))
                     .with_fork(EthereumHardfork::Bpo2, ForkCondition::Timestamp(0))
                     .with_fork(EthereumHardfork::Bpo3, ForkCondition::Timestamp(timestamp))
+            }
+            Self::Bogota => spec_builder.bogota_activated(),
+            Self::AmsterdamToBogotaAtTime15k => {
+                spec_builder.amsterdam_activated().with_bogota_at(15_000)
             }
         }
     }
@@ -686,6 +740,103 @@ pub struct Transaction {
     pub hash: Option<B256>,
 }
 
+/// Decoded transaction metadata in a blockchain fixture.
+/// A `frames` field selects the frame model, even when ordinary transaction fields are present.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FixtureTransaction {
+    /// A frame transaction, whose authorization and gas budgets belong to its frames.
+    Frame(FrameTransaction),
+    /// An ordinary transaction with an outer signature.
+    Normal(Transaction),
+}
+
+impl<'de> Deserialize<'de> for FixtureTransaction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if value.get("frames").is_some() {
+            serde_json::from_value(value).map(Self::Frame).map_err(serde::de::Error::custom)
+        } else {
+            serde_json::from_value(value).map(Self::Normal).map_err(serde::de::Error::custom)
+        }
+    }
+}
+
+/// EIP-8141 transaction metadata, without an outer signature or top-level gas limit.
+///
+/// Root quantities retain the fixture's full width; frames and signatures use the shared EIP types.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameTransaction {
+    /// Transaction type, normally EIP-8141's type 6.
+    #[serde(rename = "type")]
+    pub transaction_type: Option<U256>,
+    /// Chain ID.
+    pub chain_id: Option<U256>,
+    /// Sender nonce or shared keyed-nonce sequence.
+    pub nonce: U256,
+    /// Keyed nonce domains; `None` retains the legacy nonce encoding.
+    pub nonce_keys: Option<Vec<U256>>,
+    /// The transaction sender: `sender` in fixtures and `from` in RPC JSON.
+    #[serde(alias = "from")]
+    pub sender: Address,
+    /// Ordered frames.
+    #[serde(deserialize_with = "deserialize_fixture_frames")]
+    pub frames: Vec<Frame>,
+    /// Signature entries available to the frames.
+    #[serde(default)]
+    pub signatures: Vec<FrameSignature>,
+    /// Total fee budget.
+    pub max_fee: Option<U256>,
+    /// Priority fee cap.
+    pub max_priority_fee_per_gas: Option<U256>,
+    /// Blob versioned hashes.
+    pub blob_versioned_hashes: Option<Vec<B256>>,
+    /// Transaction hash.
+    pub hash: Option<B256>,
+}
+
+fn deserialize_fixture_transactions<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<FixtureTransaction>>, D::Error> {
+    let Some(values) = Option::<Vec<serde_json::Value>>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let mut transactions = Vec::new();
+    for value in values {
+        let is_frame = value.get("frames").is_some();
+        match serde_json::from_value(value) {
+            Ok(transaction) => transactions.push(transaction),
+            // Negative fixtures may describe modes or quantities outside the protocol types. The
+            // encoded transaction still reaches the runner's normal RLP and execution checks.
+            Err(error) if is_frame && error.is_data() => return Ok(None),
+            Err(error) => return Err(serde::de::Error::custom(error)),
+        }
+    }
+    Ok(Some(transactions))
+}
+
+fn deserialize_fixture_frames<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<Frame>, D::Error> {
+    Vec::<serde_json::Value>::deserialize(deserializer)?
+        .into_iter()
+        .map(|mut value| {
+            if let Some(frame) = value.as_object_mut() {
+                // Fixture JSON keeps the gas budgets flat; only its RLP nests the pair.
+                if !frame.contains_key("limits") {
+                    let limits = serde_json::json!({
+                        "execution": frame.remove("gasLimit").or_else(|| frame.remove("executionGas")),
+                        "state": frame.remove("stateGasLimit").or_else(|| frame.remove("stateGas")),
+                    });
+                    frame.insert("limits".to_owned(), limits);
+                }
+                frame.entry("target").or_insert(serde_json::Value::Null);
+            }
+            serde_json::from_value(value).map_err(serde::de::Error::custom)
+        })
+        .collect()
+}
+
 /// Access list item
 #[derive(Debug, PartialEq, Eq, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -720,7 +871,7 @@ fn fixture_chain_spec(
         return Err(FixtureConfigError::UnsupportedFork(network))
     }
     let header = SealedHeader::try_from(header.clone())?;
-    let genesis = Genesis::default()
+    let mut genesis = Genesis::default()
         .with_nonce(u64::from_be_bytes(header.nonce.0))
         .with_timestamp(header.timestamp)
         .with_extra_data(header.extra_data.clone())
@@ -733,6 +884,7 @@ fn fixture_chain_spec(
         .with_blob_gas_used(header.blob_gas_used)
         .with_slot_number(header.slot_number)
         .extend_accounts(pre.clone().into_genesis_state());
+    genesis.config.eip8253_accounts = config.eip8253_accounts.clone();
     let mut spec = network.chain_spec_on(genesis);
     if let Some(chain_id) = config.chain_id {
         spec.chain = Chain::from_id(chain_id.to());
@@ -750,6 +902,12 @@ fn fixture_chain_spec(
         ForkSpec::AmsterdamBPODecrease | ForkSpec::AmsterdamToBPODecreaseAtTime15k => {
             Some(ForkSpec::AmsterdamBPODecrease)
         }
+        ForkSpec::BogotaBPOIncrease | ForkSpec::BogotaToBPOIncreaseAtTime15k => {
+            Some(ForkSpec::BogotaBPOIncrease)
+        }
+        ForkSpec::BogotaBPODecrease | ForkSpec::BogotaToBPODecreaseAtTime15k => {
+            Some(ForkSpec::BogotaBPODecrease)
+        }
         _ => None,
     };
     // Apply forks in protocol order, including defaults. Later forks win when genesis activates
@@ -758,6 +916,7 @@ fn fixture_chain_spec(
         (ForkSpec::BPO1, EthereumHardfork::Bpo1, BlobParams::bpo1()),
         (ForkSpec::BPO2, EthereumHardfork::Bpo2, BlobParams::bpo2()),
         (ForkSpec::Amsterdam, EthereumHardfork::Amsterdam, BlobParams::bpo2()),
+        (ForkSpec::Bogota, EthereumHardfork::Bogota, BlobParams::bpo2()),
     ];
     let mut scheduled = BTreeMap::new();
     for (fork, hardfork, defaults) in
@@ -800,7 +959,10 @@ fn fixture_blob_params(
 mod tests {
     use super::*;
     use alloy_consensus::{SignableTransaction, TxEip4844};
-    use alloy_eips::eip4844::VERSIONED_HASH_VERSION_KZG;
+    use alloy_eips::{
+        eip4844::VERSIONED_HASH_VERSION_KZG,
+        eip8141::{FrameLimits, FrameMode, SignatureScheme},
+    };
     use alloy_primitives::Signature;
     use reth_chainspec::EthChainSpec;
     use reth_ethereum_primitives::{EthPrimitives, TransactionSigned};
@@ -1115,5 +1277,152 @@ mod tests {
 
         let res = serde_json::from_str::<Vec<Transaction>>(test);
         assert!(res.is_ok(), "Failed to deserialize transaction with error: {res:?}");
+    }
+
+    #[test]
+    fn bogota_transition_applies_fixture_blob_parameters() {
+        let config = serde_json::from_value::<FixtureConfig>(serde_json::json!({
+            "chainid": "0x07",
+            "blobSchedule": {
+                "Amsterdam": {"target": "0x0e", "max": "0x15", "baseFeeUpdateFraction": "0xb24b3f"},
+                "Hegota": {"target": "0x15", "max": "0x20", "baseFeeUpdateFraction": "0x10b70de"}
+            }
+        }))
+        .unwrap();
+        for fork in [ForkSpec::Bogota, ForkSpec::AmsterdamToBogotaAtTime15k] {
+            let spec = Arc::new(
+                fixture_chain_spec(&Header::default(), &State::default(), fork, &config).unwrap(),
+            );
+            assert_eq!(spec.chain.id(), 7);
+            let params = spec.blob_params_at_timestamp(15_000).unwrap();
+            assert_eq!(params.target_blob_count, 21);
+            assert_eq!(params.max_blob_count, 32);
+            assert_eq!(params.update_fraction, 0x10b70de);
+            let evm_config = EthEvmConfig::new(spec.clone());
+            let before = evm_config
+                .evm_env(&RethHeader { timestamp: 14_999, ..Default::default() })
+                .unwrap();
+            let after = evm_config
+                .evm_env(&RethHeader { timestamp: 15_000, ..Default::default() })
+                .unwrap();
+            if fork == ForkSpec::Bogota {
+                assert_eq!(before.spec, after.spec);
+                assert_eq!(spec.blob_params_at_timestamp(0), Some(params));
+            } else {
+                assert_ne!(before.spec, after.spec);
+                assert_eq!(spec.blob_params_at_timestamp(14_999).unwrap().target_blob_count, 14);
+                assert_eq!(
+                    spec.hardforks.fork(EthereumHardfork::Bogota),
+                    ForkCondition::Timestamp(15_000)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_frame_metadata_does_not_preempt_block_loading() {
+        let transaction = serde_json::json!({
+            "type": "0x06",
+            "nonce": "0x00",
+            "sender": Address::with_last_byte(1),
+            "maxFee": "0x01",
+            "frames": [{"mode": "0xff", "gasLimit": "0x01", "stateGasLimit": "0x00"}]
+        });
+        let block = serde_json::from_value::<Block>(serde_json::json!({
+            "rlp": "0xc0",
+            "transactions": [transaction]
+        }))
+        .unwrap();
+        assert_eq!(block.transactions, None);
+        assert_eq!(block.rlp.as_ref(), &[0xc0]);
+    }
+
+    #[test]
+    fn bogota_fixture_nonce_migration_accounts_are_preserved() {
+        let address = Address::with_last_byte(0x42);
+        for (value, expected) in [
+            (serde_json::json!({}), None),
+            (serde_json::json!({"zeroNonceStorageAccounts": []}), Some(vec![])),
+            (serde_json::json!({"zeroNonceStorageAccounts": [address]}), Some(vec![address])),
+            (serde_json::json!({"eip8253Accounts": [address]}), Some(vec![address])),
+        ] {
+            let config = serde_json::from_value::<FixtureConfig>(value).unwrap();
+            assert_eq!(config.eip8253_accounts, expected);
+            let spec = fixture_chain_spec(
+                &Header::default(),
+                &State::default(),
+                ForkSpec::AmsterdamToBogotaAtTime15k,
+                &config,
+            )
+            .unwrap();
+            assert_eq!(spec.genesis().config.eip8253_accounts, expected);
+            assert_eq!(spec.eip8253_accounts(), expected.as_deref().unwrap_or_default());
+        }
+    }
+
+    #[test]
+    fn normal_and_frame_fixture_transactions_are_distinct() {
+        let transactions = serde_json::from_value::<Vec<FixtureTransaction>>(serde_json::json!([
+            {
+                "data": "0x", "gasLimit": "0x5208", "nonce": "0x00",
+                "r": "0x01", "s": "0x02", "v": "0x1b", "value": "0x00"
+            },
+            {
+                "type": "0x06", "chainId": "0x01", "nonce": "0x00", "nonceKeys": ["0x01"],
+                "sender": Address::with_last_byte(1), "maxFee": U256::MAX,
+                "maxPriorityFeePerGas": "0x02", "blobVersionedHashes": [],
+                "frames": [{
+                    "mode": "0x02", "flags": "0x00", "target": "0x", "gasLimit": "0x0186a0",
+                    "stateGasLimit": "0x03", "value": "0x01", "data": "0x1122"
+                }],
+                "signatures": [{"scheme": "0x00", "signer": "0x", "msg": "0x", "signature": "0xaabb"}],
+                // Even when a fixture includes ordinary transaction fields, its frames must survive.
+                "data": "0x", "gasLimit": "0x5208", "r": "0x01", "s": "0x02", "v": "0x1b", "value": "0x00"
+            }
+        ]))
+        .unwrap();
+        let FixtureTransaction::Normal(normal) = &transactions[0] else {
+            panic!("normal transaction was parsed as a frame transaction");
+        };
+        assert_eq!(normal.gas_limit, U256::from(21_000));
+        let FixtureTransaction::Frame(frame) = &transactions[1] else {
+            panic!("frame transaction was parsed as a normal transaction");
+        };
+        assert_eq!(frame.max_fee, Some(U256::MAX));
+        assert_eq!(frame.nonce_keys.as_deref(), Some([U256::from(1)].as_slice()));
+        assert_eq!(frame.frames[0].mode, FrameMode::Sender);
+        assert_eq!(frame.frames[0].limits, FrameLimits { execution: 100_000, state: 3 });
+        assert_eq!(frame.frames[0].data.as_ref(), &[0x11, 0x22]);
+        assert_eq!(frame.signatures[0].scheme, SignatureScheme::Arbitrary);
+        assert_eq!(frame.signatures[0].signature.as_ref(), &[0xaa, 0xbb]);
+    }
+
+    #[test]
+    fn bogota_blob_parameter_forks_use_fixture_schedules() {
+        let config = serde_json::from_value::<FixtureConfig>(serde_json::json!({
+            "blobSchedule": {
+                "BogotaBPOIncrease": {"target": "0x15", "max": "0x20", "baseFeeUpdateFraction": "0x10b70de"},
+                "BogotaBPODecrease": {"target": "0x07", "max": "0x0a", "baseFeeUpdateFraction": "0x500000"}
+            }
+        }))
+        .unwrap();
+        for (fork, timestamp, target) in [
+            (ForkSpec::BogotaBPOIncrease, 0, 21),
+            (ForkSpec::BogotaBPODecrease, 0, 7),
+            (ForkSpec::BogotaToBPOIncreaseAtTime15k, 15_000, 21),
+            (ForkSpec::BogotaToBPODecreaseAtTime15k, 15_000, 7),
+        ] {
+            let spec =
+                fixture_chain_spec(&Header::default(), &State::default(), fork, &config).unwrap();
+            assert_eq!(spec.hardforks.fork(EthereumHardfork::Bogota), ForkCondition::Timestamp(0));
+            assert_eq!(
+                spec.hardforks.fork(EthereumHardfork::Bpo3),
+                ForkCondition::Timestamp(timestamp)
+            );
+            assert_eq!(spec.blob_params_at_timestamp(timestamp).unwrap().target_blob_count, target);
+            if timestamp > 0 {
+                assert_eq!(spec.blob_params_at_timestamp(timestamp - 1), Some(BlobParams::bpo2()));
+            }
+        }
     }
 }

@@ -316,7 +316,11 @@ fn run_case(
             let state_provider = provider.latest();
             let state_db = StateProviderDatabase((&state_provider).into_evm_state_provider());
             let mut executor = executor_provider
-                .executor_for_block(state_db, block.sealed_block())
+                .executor_for_block_with_parent_timestamp(
+                    state_db,
+                    block.sealed_block(),
+                    parent.timestamp,
+                )
                 .unwrap_or_else(|err| match err {});
             if block.block_access_list_hash.is_some() {
                 executor.enable_block_access_list_builder();
@@ -675,6 +679,11 @@ fn create_test_provider_factory(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::FixtureTransaction;
+    use alloy_consensus::{BlockBody, Header, TxEip8141};
+    use alloy_eips::eip8141::{Frame, FrameLimits, FrameMode};
+    use alloy_primitives::{Address, Bytes, Sealable, U256};
+    use reth_ethereum_primitives::TransactionSigned;
     use serde_json::json;
 
     /// A block with the given gas limit whose header commits to `access_list`.
@@ -751,5 +760,50 @@ mod tests {
         assert_eq!(execution_path_reason(true, false, default), "bad-access-list");
         assert_eq!(execution_path_reason(true, true, disabled), "disabled");
         assert_eq!(execution_path_reason(true, true, default), "block-import");
+    }
+
+    #[test]
+    fn frame_fixture_transactions_decode_and_recover_from_rlp() {
+        let sender = Address::with_last_byte(0x41);
+        let tx = TransactionSigned::Eip8141(
+            TxEip8141 {
+                chain_id: 1,
+                nonce: 7,
+                nonce_keys: Some(vec![U256::from(1)]),
+                sender,
+                frames: vec![Frame {
+                    mode: FrameMode::Sender,
+                    limits: FrameLimits { execution: 100_000, state: 0 },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+            .seal_slow(),
+        );
+        let metadata = serde_json::to_value(&tx).unwrap();
+        let block = Block {
+            header: Header::default(),
+            body: BlockBody { transactions: vec![tx.clone()], ..Default::default() },
+        };
+        let fixture = serde_json::from_value::<crate::models::Block>(json!({
+            "rlp": Bytes::from(alloy_rlp::encode(&block)),
+            "transactions": [metadata]
+        }))
+        .unwrap();
+        let decoded =
+            SealedBlock::<Block>::decode(&mut fixture.rlp.as_ref()).unwrap().try_recover().unwrap();
+        let transactions = fixture.transactions.unwrap();
+        assert_eq!(transactions.len(), 1);
+        let FixtureTransaction::Frame(frame) = &transactions[0] else {
+            panic!("frame transaction was parsed as a normal transaction");
+        };
+        assert_eq!(frame.sender, sender);
+        assert_eq!(frame.nonce, U256::from(7));
+        assert_eq!(frame.nonce_keys.as_deref(), Some([U256::from(1)].as_slice()));
+        assert_eq!(frame.frames.len(), 1);
+        assert_eq!(frame.frames[0].mode, FrameMode::Sender);
+        assert_eq!(frame.frames[0].limits.execution, 100_000);
+        assert_eq!(decoded.body().transactions, vec![tx]);
+        assert_eq!(decoded.senders(), &[sender]);
     }
 }
