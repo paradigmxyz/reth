@@ -300,7 +300,7 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
         reader: Weak<StaticFileProviderInner<N>>,
         metrics: Option<Arc<StaticFileProviderMetrics>>,
     ) -> ProviderResult<(NippyJarWriter<SegmentHeader>, PathBuf)> {
-        let start = Instant::now();
+        let start = metrics.as_ref().map(|_| Instant::now());
 
         let static_file_provider = Self::upgrade_provider_to_strong_reference(&reader);
 
@@ -334,7 +334,7 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
             metrics.record_segment_operation(
                 segment,
                 StaticFileProviderOperation::OpenWriter,
-                Some(start.elapsed()),
+                start.map(|s| s.elapsed()),
             );
         }
 
@@ -729,7 +729,11 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
 
     /// Updates the `self.reader` internal index.
     fn update_index(&self) -> ProviderResult<()> {
-        let segment = self.writer.user_header().segment();
+        let header = self.writer.user_header();
+        let segment = header.segment();
+        if header.block_range().is_some() {
+            return self.reader().update_index_with_header(segment, header);
+        }
 
         // We find the maximum block of the segment by checking this writer's last block.
         //
@@ -828,7 +832,7 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
 
         self.check_next_block_number(expected_block_number)?;
 
-        let start = Instant::now();
+        let start = self.metrics.as_ref().map(|_| Instant::now());
         if let Some(last_block) = self.writer.user_header().block_end() {
             // We have finished the previous static file and must freeze it
             if last_block == self.writer.user_header().expected_block_end() {
@@ -877,7 +881,7 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
             metrics.record_segment_operation(
                 segment,
                 StaticFileProviderOperation::IncrementBlock,
-                Some(start.elapsed()),
+                start.map(|s| s.elapsed()),
             );
         }
 
@@ -1198,6 +1202,239 @@ impl<N: NodePrimitives> StaticFileProviderRW<N> {
             offset.increment_num_changes();
         }
         self.append_column(change)?;
+        Ok(())
+    }
+
+    /// Appends all transactions of a block without per-tx pruning checks or metric timestamps.
+    pub(crate) fn append_transactions_slice(
+        &mut self,
+        first_tx: TxNumber,
+        txs: &[N::SignedTx],
+    ) -> ProviderResult<()>
+    where
+        N::SignedTx: Compact,
+    {
+        if txs.is_empty() {
+            return Ok(());
+        }
+        let start = self.metrics.as_ref().map(|_| Instant::now());
+        self.ensure_no_queued_prune()?;
+        debug_assert!(self.writer.user_header().segment() == StaticFileSegment::Transactions);
+
+        if let Some(range) = self.writer.user_header().tx_range() {
+            let next_tx = range.end() + 1;
+            if next_tx != first_tx {
+                return Err(ProviderError::UnexpectedStaticFileTxNumber(
+                    StaticFileSegment::Transactions,
+                    first_tx,
+                    next_tx,
+                ));
+            }
+        } else {
+            self.writer.user_header_mut().set_tx_range(first_tx, first_tx);
+            self.append_column(&txs[0])?;
+            for tx in &txs[1..] {
+                self.writer.user_header_mut().increment_tx();
+                self.append_column(tx)?;
+            }
+            if let Some(metrics) = &self.metrics {
+                metrics.record_segment_operations(
+                    StaticFileSegment::Transactions,
+                    StaticFileProviderOperation::Append,
+                    txs.len() as u64,
+                    start.map(|s| s.elapsed()),
+                );
+            }
+            return Ok(());
+        }
+
+        for tx in txs {
+            self.writer.user_header_mut().increment_tx();
+            self.append_column(tx)?;
+        }
+
+        if let Some(metrics) = &self.metrics {
+            metrics.record_segment_operations(
+                StaticFileSegment::Transactions,
+                StaticFileProviderOperation::Append,
+                txs.len() as u64,
+                start.map(|s| s.elapsed()),
+            );
+        }
+        Ok(())
+    }
+
+    /// Appends all transaction senders of a block without per-tx overhead.
+    pub(crate) fn append_transaction_senders_iter<'a>(
+        &mut self,
+        first_tx: TxNumber,
+        mut senders: impl Iterator<Item = &'a alloy_primitives::Address>,
+    ) -> ProviderResult<()> {
+        let Some(first_sender) = senders.next() else {
+            return Ok(());
+        };
+        let start = self.metrics.as_ref().map(|_| Instant::now());
+        self.ensure_no_queued_prune()?;
+        debug_assert!(self.writer.user_header().segment() == StaticFileSegment::TransactionSenders);
+
+        if let Some(range) = self.writer.user_header().tx_range() {
+            let next_tx = range.end() + 1;
+            if next_tx != first_tx {
+                return Err(ProviderError::UnexpectedStaticFileTxNumber(
+                    StaticFileSegment::TransactionSenders,
+                    first_tx,
+                    next_tx,
+                ));
+            }
+            self.writer.user_header_mut().increment_tx();
+        } else {
+            self.writer.user_header_mut().set_tx_range(first_tx, first_tx);
+        }
+
+        self.append_column(first_sender)?;
+        let mut count = 1u64;
+        for sender in senders {
+            self.writer.user_header_mut().increment_tx();
+            self.append_column(sender)?;
+            count += 1;
+        }
+
+        if let Some(metrics) = &self.metrics {
+            metrics.record_segment_operations(
+                StaticFileSegment::TransactionSenders,
+                StaticFileProviderOperation::Append,
+                count,
+                start.map(|s| s.elapsed()),
+            );
+        }
+        Ok(())
+    }
+
+    /// Appends all receipts of a block without per-receipt overhead.
+    pub(crate) fn append_receipts_slice(
+        &mut self,
+        first_tx: TxNumber,
+        receipts: &[N::Receipt],
+    ) -> ProviderResult<()>
+    where
+        N::Receipt: Compact,
+    {
+        if receipts.is_empty() {
+            return Ok(());
+        }
+        let start = self.metrics.as_ref().map(|_| Instant::now());
+        self.ensure_no_queued_prune()?;
+        debug_assert!(self.writer.user_header().segment() == StaticFileSegment::Receipts);
+
+        if let Some(range) = self.writer.user_header().tx_range() {
+            let next_tx = range.end() + 1;
+            if next_tx != first_tx {
+                return Err(ProviderError::UnexpectedStaticFileTxNumber(
+                    StaticFileSegment::Receipts,
+                    first_tx,
+                    next_tx,
+                ));
+            }
+        } else {
+            self.writer.user_header_mut().set_tx_range(first_tx, first_tx);
+            self.append_column(&receipts[0])?;
+            for receipt in &receipts[1..] {
+                self.writer.user_header_mut().increment_tx();
+                self.append_column(receipt)?;
+            }
+            if let Some(metrics) = &self.metrics {
+                metrics.record_segment_operations(
+                    StaticFileSegment::Receipts,
+                    StaticFileProviderOperation::Append,
+                    receipts.len() as u64,
+                    start.map(|s| s.elapsed()),
+                );
+            }
+            return Ok(());
+        }
+
+        for receipt in receipts {
+            self.writer.user_header_mut().increment_tx();
+            self.append_column(receipt)?;
+        }
+
+        if let Some(metrics) = &self.metrics {
+            metrics.record_segment_operations(
+                StaticFileSegment::Receipts,
+                StaticFileProviderOperation::Append,
+                receipts.len() as u64,
+                start.map(|s| s.elapsed()),
+            );
+        }
+        Ok(())
+    }
+
+    /// Appends a pre-sorted slice of account changesets for a block.
+    pub(crate) fn append_account_changeset_sorted(
+        &mut self,
+        changeset: &[AccountBeforeTx],
+        block_number: u64,
+    ) -> ProviderResult<()> {
+        debug_assert!(self.writer.user_header().segment() == StaticFileSegment::AccountChangeSets);
+        let start = self.metrics.as_ref().map(|_| Instant::now());
+
+        self.increment_block(block_number)?;
+        self.ensure_no_queued_prune()?;
+
+        for change in changeset {
+            self.append_change(change)?;
+        }
+
+        if let Some(metrics) = &self.metrics {
+            metrics.record_segment_operations(
+                StaticFileSegment::AccountChangeSets,
+                StaticFileProviderOperation::Append,
+                changeset.len() as u64,
+                start.map(|s| s.elapsed()),
+            );
+        }
+        Ok(())
+    }
+
+    /// Appends a pre-sorted slice of storage changesets for a block.
+    pub(crate) fn append_storage_changeset_sorted(
+        &mut self,
+        changeset: &[StorageBeforeTx],
+        block_number: u64,
+    ) -> ProviderResult<()> {
+        debug_assert!(self.writer.user_header().segment() == StaticFileSegment::StorageChangeSets);
+        let start = self.metrics.as_ref().map(|_| Instant::now());
+
+        self.increment_block(block_number)?;
+        self.ensure_no_queued_prune()?;
+
+        for change in changeset {
+            self.append_change(change)?;
+        }
+
+        if let Some(metrics) = &self.metrics {
+            metrics.record_segment_operations(
+                StaticFileSegment::StorageChangeSets,
+                StaticFileProviderOperation::Append,
+                changeset.len() as u64,
+                start.map(|s| s.elapsed()),
+            );
+        }
+        Ok(())
+    }
+
+    /// Appends sorted (key, value) slots for a single address into the current storage changeset.
+    pub(crate) fn append_storage_changeset_slots(
+        &mut self,
+        address: alloy_primitives::Address,
+        slots: &[(U256, U256)],
+    ) -> ProviderResult<()> {
+        debug_assert!(self.writer.user_header().segment() == StaticFileSegment::StorageChangeSets);
+        for &(slot, value) in slots {
+            let change =
+                StorageBeforeTx { address, key: alloy_primitives::B256::from(slot), value };
+            self.append_change(&change)?;
+        }
         Ok(())
     }
 

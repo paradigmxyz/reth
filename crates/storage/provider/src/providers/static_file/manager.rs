@@ -15,7 +15,8 @@ use alloy_consensus::{
     Header,
 };
 use alloy_eips::BlockHashOrNumber;
-use alloy_primitives::{b256, Address, BlockHash, BlockNumber, TxHash, TxNumber, B256};
+use alloy_primitives::{b256, Address, BlockHash, BlockNumber, TxHash, TxNumber, B256, U256};
+use evm2::block::bundle_state::AccountInfoRevert;
 
 use parking_lot::RwLock;
 use reth_chain_state::ExecutedBlock;
@@ -41,7 +42,7 @@ use reth_execution_types::RecoveredBlockAndExecutionOutput;
 use reth_nippy_jar::{NippyJar, NippyJarChecker};
 use reth_node_types::NodePrimitives;
 use reth_primitives_traits::{
-    dashmap::DashMap, AlloyBlockHeader as _, BlockBody as _, RecoveredBlock, SealedHeader,
+    dashmap::DashMap, Account, AlloyBlockHeader as _, BlockBody as _, RecoveredBlock, SealedHeader,
     SignedTransaction, StorageEntry,
 };
 use reth_prune_types::{PruneCheckpoint, PruneSegment};
@@ -508,9 +509,7 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
         for (block, &first_tx) in blocks.iter().zip(tx_nums) {
             let b = block.recovered_block();
             w.increment_block(b.number())?;
-            for (i, tx) in b.body().transactions().iter().enumerate() {
-                w.append_transaction(first_tx + i as u64, tx)?;
-            }
+            w.append_transactions_slice(first_tx, b.body().transactions())?;
         }
         Ok(())
     }
@@ -525,9 +524,7 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
         for (block, &first_tx) in blocks.iter().zip(tx_nums) {
             let b = block.recovered_block();
             w.increment_block(b.number())?;
-            for (i, sender) in b.senders_iter().enumerate() {
-                w.append_transaction_sender(first_tx + i as u64, sender)?;
-            }
+            w.append_transaction_senders_iter(first_tx, b.senders_iter())?;
         }
         Ok(())
     }
@@ -552,9 +549,7 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
                 continue
             }
 
-            for (i, receipt) in block.execution_outcome().receipts.iter().enumerate() {
-                w.append_receipt(first_tx + i as u64, receipt)?;
-            }
+            w.append_receipts_slice(first_tx, &block.execution_outcome().receipts)?;
         }
         Ok(())
     }
@@ -565,17 +560,34 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
         w: &mut StaticFileProviderRWRefMut<'_, N>,
         blocks: &[ExecutedBlock<N>],
     ) -> ProviderResult<()> {
+        let mut changeset: Vec<AccountBeforeTx> = Vec::new();
         for block in blocks {
             let block_number = block.recovered_block().number();
-            let reverts = block.execution_outcome().state.reverts.to_plain_state_reverts();
-
-            let changeset: Vec<_> = reverts
-                .accounts
-                .into_iter()
-                .flatten()
-                .map(|(address, info)| AccountBeforeTx { address, info: info.map(Into::into) })
-                .collect();
-            w.append_account_changeset(changeset, block_number)?;
+            let reverts = &block.execution_outcome().state.reverts;
+            changeset.clear();
+            for transition in reverts.iter() {
+                changeset.reserve(transition.len());
+                for (address, revert_account) in transition {
+                    match &revert_account.account {
+                        AccountInfoRevert::RevertTo(acc) => {
+                            changeset.push(AccountBeforeTx {
+                                address: *address,
+                                info: Some(Account::from(acc)),
+                            });
+                        }
+                        AccountInfoRevert::DeleteIt => {
+                            changeset.push(AccountBeforeTx { address: *address, info: None });
+                        }
+                        AccountInfoRevert::DoNothing => {}
+                    }
+                }
+            }
+            if reverts.len() <= 1 {
+                changeset.sort_unstable_by_key(|change| change.address);
+            } else {
+                changeset.sort_by_key(|change| change.address);
+            }
+            w.append_account_changeset_sorted(&changeset, block_number)?;
         }
         Ok(())
     }
@@ -586,25 +598,57 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
         w: &mut StaticFileProviderRWRefMut<'_, N>,
         blocks: &[ExecutedBlock<N>],
     ) -> ProviderResult<()> {
+        let mut contracts: Vec<(Address, usize)> = Vec::new();
+        let mut slots: Vec<(U256, U256)> = Vec::new();
+        let mut fallback: Vec<StorageBeforeTx> = Vec::new();
+
         for block in blocks {
             let block_number = block.recovered_block().number();
-            let reverts = block.execution_outcome().state.reverts.to_plain_state_reverts();
+            let reverts = &block.execution_outcome().state.reverts;
 
-            let changeset: Vec<_> = reverts
-                .storage
-                .into_iter()
-                .flatten()
-                .flat_map(|revert| {
-                    revert.storage_revert.into_iter().map(move |(key, revert_to_slot)| {
-                        StorageBeforeTx {
-                            address: revert.address,
+            if reverts.len() == 1 {
+                let transition = &reverts[0];
+                contracts.clear();
+                for (idx, (address, revert_account)) in transition.iter().enumerate() {
+                    if !revert_account.storage.is_empty() {
+                        contracts.push((*address, idx));
+                    }
+                }
+                contracts.sort_unstable_by_key(|(addr, _)| *addr);
+                if contracts.windows(2).all(|pair| pair[0].0 != pair[1].0) {
+                    w.begin_storage_changeset(block_number)?;
+                    for &(address, idx) in &contracts {
+                        let storage = &transition[idx].1.storage;
+                        slots.clear();
+                        slots.reserve(storage.len());
+                        for (&k, &v) in storage {
+                            slots.push((k, v.to_previous_value()));
+                        }
+                        slots.sort_unstable_by_key(|(k, _)| *k);
+                        w.append_storage_changeset_slots(address, &slots)?;
+                    }
+                    continue;
+                }
+            }
+
+            fallback.clear();
+            for transition in reverts.iter() {
+                for (address, revert_account) in transition {
+                    if revert_account.storage.is_empty() {
+                        continue;
+                    }
+                    fallback.reserve(revert_account.storage.len());
+                    for (&key, &revert_to_slot) in &revert_account.storage {
+                        fallback.push(StorageBeforeTx {
+                            address: *address,
                             key: key.into(),
                             value: revert_to_slot.to_previous_value(),
-                        }
-                    })
-                })
-                .collect();
-            w.append_storage_changeset(changeset, block_number)?;
+                        });
+                    }
+                }
+            }
+            fallback.sort_by_key(|change| (change.address, change.key));
+            w.append_storage_changeset_sorted(&fallback, block_number)?;
         }
         Ok(())
     }
@@ -1139,105 +1183,13 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
                     &self.path.join(segment.filename(&fixed_range)),
                 )
                 .map_err(ProviderError::other)?;
-
-                let index = indexes
-                    .entry(segment)
-                    .and_modify(|index| {
-                        // Update max block
-                        index.max_block = segment_max_block;
-
-                        // Update expected block range index
-
-                        // Remove all expected block ranges that are less than the new max block
-                        index
-                            .expected_block_ranges_by_max_block
-                            .retain(|_, block_range| block_range.start() < fixed_range.start());
-                        // Insert new expected block range
-                        index
-                            .expected_block_ranges_by_max_block
-                            .insert(fixed_range.end(), fixed_range);
-                    })
-                    .or_insert_with(|| StaticFileSegmentIndex {
-                        min_block_range: None,
-                        max_block: segment_max_block,
-                        expected_block_ranges_by_max_block: BTreeMap::from([(
-                            fixed_range.end(),
-                            fixed_range,
-                        )]),
-                        available_block_ranges_by_max_tx: None,
-                    });
-
-                // Update min_block to track the lowest block range of the segment.
-                // This is initially set by initialize_index() on node startup, but must be updated
-                // as the file grows to prevent stale values.
-                //
-                // Without this update, min_block can remain at genesis (e.g. Some([0..=0]) or None)
-                // even after syncing to higher blocks (e.g. [0..=100]). A stale
-                // min_block causes get_lowest_static_file_block() to return the
-                // wrong end value, which breaks pruning logic that relies on it for
-                // safety checks.
-                //
-                // Example progression:
-                // 1. Node starts, initialize_index() sets min_block = [0..=0]
-                // 2. Sync to block 100, this update sets min_block = [0..=100]
-                // 3. Pruner calls get_lowest_static_file_block() -> returns 100 (correct). Without
-                //    this update, it would incorrectly return 0 (stale)
-                if let Some(current_block_range) = jar.user_header().block_range() {
-                    if let Some(min_block_range) = index.min_block_range.as_mut() {
-                        // delete_jar WILL ALWAYS re-initialize all indexes, so we are always
-                        // sure that current_min is always the lowest.
-                        if current_block_range.start() == min_block_range.start() {
-                            *min_block_range = current_block_range;
-                        }
-                    } else {
-                        index.min_block_range = Some(current_block_range);
-                    }
-                }
-
-                // Updates the tx index by first removing all entries which have a higher
-                // block_start than our current static file.
-                if let Some(tx_range) = jar.user_header().tx_range() {
-                    // Current block range has the same block start as `fixed_range``, but block end
-                    // might be different if we are still filling this static file.
-                    if let Some(current_block_range) = jar.user_header().block_range() {
-                        let tx_end = tx_range.end();
-
-                        // Considering that `update_index` is called when we either append/truncate,
-                        // we are sure that we are handling the latest data
-                        // points.
-                        //
-                        // Here we remove every entry of the index that has a block start higher or
-                        // equal than our current one. This is important in the case
-                        // that we prune a lot of rows resulting in a file (and thus
-                        // a higher block range) deletion.
-                        if let Some(index) = index.available_block_ranges_by_max_tx.as_mut() {
-                            index
-                                .retain(|_, block_range| block_range.start() < fixed_range.start());
-                            index.insert(tx_end, current_block_range);
-                        } else {
-                            index.available_block_ranges_by_max_tx =
-                                Some(BTreeMap::from([(tx_end, current_block_range)]));
-                        }
-                    }
-                } else if segment.is_tx_based() {
-                    // The unwinded file has no more transactions/receipts. However, the highest
-                    // block is within this files' block range. We only retain
-                    // entries with block ranges before the current one.
-                    if let Some(index) = index.available_block_ranges_by_max_tx.as_mut() {
-                        index.retain(|_, block_range| block_range.start() < fixed_range.start());
-                    }
-
-                    // If the index is empty, just remove it.
-                    index.available_block_ranges_by_max_tx.take_if(|index| index.is_empty());
-                }
-
-                // Update the cached provider.
-                trace!(target: "providers::static_file", ?segment, "Inserting updated jar into cache");
-                self.map.insert((fixed_range.end(), segment), LoadedJar::new(jar)?);
-
-                // Delete any cached provider that no longer has an associated jar.
-                trace!(target: "providers::static_file", ?segment, "Cleaning up jar map");
-                self.map.retain(|(end, seg), _| !(*seg == segment && *end > fixed_range.end()));
+                self.apply_index_update_locked(
+                    &mut indexes,
+                    segment,
+                    segment_max_block,
+                    fixed_range,
+                    jar.user_header(),
+                );
             }
             None => {
                 debug!(target: "providers::static_file", ?segment, "Removing segment from index");
@@ -1247,6 +1199,98 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
 
         trace!(target: "providers::static_file", ?segment, "Updated provider index");
         Ok(())
+    }
+
+    /// Updates the index directly from an in-memory `SegmentHeader` without re-reading `.conf`
+    /// from disk or eagerly re-mmapping the jar files.
+    pub(crate) fn update_index_with_header(
+        &self,
+        segment: StaticFileSegment,
+        header: &SegmentHeader,
+    ) -> ProviderResult<()> {
+        let Some(block_range) = header.block_range() else {
+            return Ok(());
+        };
+        let segment_max_block = block_range.end();
+        let mut indexes = self.indexes.write();
+        let fixed_range = self.find_fixed_range_with_block_index(
+            segment,
+            indexes.get(segment).map(|index| &index.expected_block_ranges_by_max_block),
+            segment_max_block,
+        );
+        self.apply_index_update_locked(
+            &mut indexes,
+            segment,
+            segment_max_block,
+            fixed_range,
+            header,
+        );
+        trace!(target: "providers::static_file", ?segment, "Updated provider index from header");
+        Ok(())
+    }
+
+    fn apply_index_update_locked(
+        &self,
+        indexes: &mut StaticFileMap<StaticFileSegmentIndex>,
+        segment: StaticFileSegment,
+        segment_max_block: BlockNumber,
+        fixed_range: SegmentRangeInclusive,
+        header: &SegmentHeader,
+    ) {
+        let index = indexes
+            .entry(segment)
+            .and_modify(|index| {
+                index.max_block = segment_max_block;
+                index
+                    .expected_block_ranges_by_max_block
+                    .retain(|_, block_range| block_range.start() < fixed_range.start());
+                index.expected_block_ranges_by_max_block.insert(fixed_range.end(), fixed_range);
+            })
+            .or_insert_with(|| StaticFileSegmentIndex {
+                min_block_range: None,
+                max_block: segment_max_block,
+                expected_block_ranges_by_max_block: BTreeMap::from([(
+                    fixed_range.end(),
+                    fixed_range,
+                )]),
+                available_block_ranges_by_max_tx: None,
+            });
+
+        if let Some(current_block_range) = header.block_range() {
+            if let Some(min_block_range) = index.min_block_range.as_mut() {
+                if current_block_range.start() == min_block_range.start() {
+                    *min_block_range = current_block_range;
+                }
+            } else {
+                index.min_block_range = Some(current_block_range);
+            }
+        }
+
+        if let Some(tx_range) = header.tx_range() {
+            if let Some(current_block_range) = header.block_range() {
+                let tx_end = tx_range.end();
+                if let Some(index) = index.available_block_ranges_by_max_tx.as_mut() {
+                    index.retain(|_, block_range| block_range.start() < fixed_range.start());
+                    index.insert(tx_end, current_block_range);
+                } else {
+                    index.available_block_ranges_by_max_tx =
+                        Some(BTreeMap::from([(tx_end, current_block_range)]));
+                }
+            }
+        } else if segment.is_tx_based() {
+            if let Some(index) = index.available_block_ranges_by_max_tx.as_mut() {
+                index.retain(|_, block_range| block_range.start() < fixed_range.start());
+            }
+            index.available_block_ranges_by_max_tx.take_if(|index| index.is_empty());
+        }
+
+        // Invalidate the cached jar lazily so writers do not pay for opening and mmapping
+        // updated files on every commit when no reader is accessing them.
+        self.cache_generation.fetch_add(1, Ordering::AcqRel);
+        self.map.remove(&(fixed_range.end(), segment));
+        if !self.map.is_empty() {
+            self.map.retain(|(end, seg), _| !(*seg == segment && *end > fixed_range.end()));
+        }
     }
 
     /// Initializes the inner transaction and block index
