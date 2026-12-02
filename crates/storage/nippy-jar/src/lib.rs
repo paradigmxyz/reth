@@ -194,6 +194,24 @@ impl<H: NippyJarHeader> NippyJar<H> {
         self.compressor.as_ref()
     }
 
+    /// Returns the bytes of `column` in `row` straight from the mmap of `reader`, without a
+    /// cursor.
+    ///
+    /// Returns `None` if the row or column is out of bounds, or if the jar is compressed, since the
+    /// stored bytes are then not the value.
+    #[inline]
+    pub fn uncompressed_value<'a>(
+        &self,
+        reader: &'a DataReader,
+        row: usize,
+        column: usize,
+    ) -> Result<Option<&'a [u8]>, NippyJarError> {
+        if self.compressor.is_some() || row >= self.rows || column >= self.columns {
+            return Ok(None)
+        }
+        Ok(Some(reader.data(reader.value_range(row * self.columns + column)?)))
+    }
+
     /// Gets a mutable reference to the compressor.
     pub const fn compressor_mut(&mut self) -> Option<&mut Compressors> {
         self.compressor.as_mut()
@@ -423,6 +441,27 @@ impl DataReader {
         Ok(u64::from_le_bytes(buffer))
     }
 
+    /// Returns the range in the data file of the value at `index`, i.e. `row * columns + column`.
+    ///
+    /// Same checks as [`NippyJarCursor`] reads.
+    #[inline]
+    pub fn value_range(&self, index: usize) -> Result<Range<usize>, NippyJarError> {
+        let value_offset = self.offset(index)? as usize;
+
+        // A value ends where the next one starts. After the last value, the final offset marks the
+        // end of the committed data, which is not the end of the data file while a writer appends
+        // rows it has not committed yet.
+        let next_value_offset = self.offset(index + 1)? as usize;
+
+        // Offsets read through a stale mmap while a writer truncates the files, e.g. a concurrent
+        // prune, can be out of order or past the mapped data. Slicing with them would panic.
+        if next_value_offset < value_offset || next_value_offset > self.size() {
+            return Err(NippyJarError::InconsistentState)
+        }
+
+        Ok(value_offset..next_value_offset)
+    }
+
     /// Returns number of bytes that represent one offset.
     pub const fn offset_size(&self) -> u8 {
         self.offset_size
@@ -616,6 +655,44 @@ mod tests {
         } else {
             panic!("Expected Lz4 compressor")
         }
+    }
+
+    #[test]
+    fn test_uncompressed_value() {
+        let (col1, col2) = test_data(None);
+        let num_rows = col1.len() as u64;
+        let num_columns = 2;
+
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+        NippyJar::new_without_header(num_columns, file_path.path())
+            .freeze(vec![clone_with_result(&col1), clone_with_result(&col2)], num_rows)
+            .unwrap();
+        let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
+        let reader = nippy.open_data_reader().unwrap();
+
+        // Reads the same values as a cursor.
+        let mut cursor = NippyJarCursor::new(&nippy).unwrap();
+        for row in 0..num_rows as usize {
+            let expected = cursor.row_by_number(row).unwrap().unwrap();
+            for column in 0..num_columns {
+                assert_eq!(
+                    nippy.uncompressed_value(&reader, row, column).unwrap(),
+                    Some(expected[column])
+                );
+            }
+        }
+        assert_eq!(nippy.uncompressed_value(&reader, num_rows as usize, 0).unwrap(), None);
+        assert_eq!(nippy.uncompressed_value(&reader, 0, num_columns).unwrap(), None);
+
+        // Compressed values are not returned raw.
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+        NippyJar::new_without_header(num_columns, file_path.path())
+            .with_lz4()
+            .freeze(vec![clone_with_result(&col1), clone_with_result(&col2)], num_rows)
+            .unwrap();
+        let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
+        let reader = nippy.open_data_reader().unwrap();
+        assert_eq!(nippy.uncompressed_value(&reader, 0, 0).unwrap(), None);
     }
 
     #[test]
@@ -891,6 +968,11 @@ mod tests {
             let nippy = NippyJar::load_without_header(file_path.path()).unwrap();
             let mut cursor = NippyJarCursor::new(&nippy).unwrap();
             assert!(matches!(cursor.row_by_number(1), Err(NippyJarError::InconsistentState)));
+            let reader = nippy.open_data_reader().unwrap();
+            assert!(matches!(
+                nippy.uncompressed_value(&reader, 1, 1),
+                Err(NippyJarError::InconsistentState)
+            ));
         };
 
         // Before the start of the last value.
