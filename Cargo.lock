@@ -7957,6 +7957,7 @@ dependencies = [
  "reth-chainspec",
  "reth-cli-runner",
  "reth-cli-util",
+ "reth-concurrency",
  "reth-consensus",
  "reth-consensus-common",
  "reth-db",

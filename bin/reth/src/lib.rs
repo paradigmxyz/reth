@@ -53,6 +53,9 @@
 // Used in feature flags only (`asm-keccak`, `keccak-cache-global`)
 use alloy_primitives as _;
 
+// Used by the executable entry point.
+use reth_concurrency as _;
+
 pub mod cli;
 
 /// Re-exported utils.
