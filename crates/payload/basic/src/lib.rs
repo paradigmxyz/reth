@@ -193,8 +193,11 @@ where
             executor: self.executor.clone(),
             deadline,
             // The first build is spawned below, so the first tick is due one interval later.
+            // An interval too large to add to now ticks immediately, as `interval` did.
             interval: tokio::time::interval_at(
-                tokio::time::Instant::now() + self.config.interval,
+                tokio::time::Instant::now()
+                    .checked_add(self.config.interval)
+                    .unwrap_or_else(tokio::time::Instant::now),
                 self.config.interval,
             ),
             best_payload: PayloadState::Missing,
