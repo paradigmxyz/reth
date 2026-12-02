@@ -2,8 +2,8 @@ use crate::proof_v2::DeferredValueEncoder;
 use alloy_rlp::Encodable;
 use reth_execution_errors::trie::StateProofError;
 use reth_trie_common::{
-    BranchNode, BranchNodeMasks, ExtensionNode, ExtensionNodeRef, LeafNode, LeafNodeRef, Nibbles,
-    ProofTrieNode, RlpNode, TrieMask, TrieNode,
+    BranchNode, BranchNodeMasks, ExtensionNode, LeafNode, LeafNodeRef, Nibbles, ProofTrieNode,
+    RlpNode, TrieMask, TrieNode,
 };
 
 /// A trie node which is the child of a branch in the trie.
@@ -38,6 +38,16 @@ pub(crate) enum ProofTrieBranchChild<RF> {
         /// Whether this node contributes to its parent's tree mask.
         tree_mask_bit: bool,
     },
+    /// A node that has already been pushed to `ProofCalculator::retained_proofs` at `proof_idx`
+    /// and whose RLP/Keccak encoding is deferred to `pop_branch` for SIMD batching.
+    RetainedNode {
+        /// Index into `ProofCalculator::retained_proofs`.
+        proof_idx: usize,
+        /// Whether this node contributes to its parent's hash mask when it is a direct child.
+        hash_mask_bit: bool,
+        /// Whether this node contributes to its parent's tree mask.
+        tree_mask_bit: bool,
+    },
 }
 
 impl<RF: DeferredValueEncoder> ProofTrieBranchChild<RF> {
@@ -45,6 +55,7 @@ impl<RF: DeferredValueEncoder> ProofTrieBranchChild<RF> {
     ///
     /// This potentially also returns an `RlpNode` buffer which can be re-used for other
     /// [`ProofTrieBranchChild`]s.
+    #[cfg(test)]
     pub(crate) fn into_rlp(
         self,
         buf: &mut Vec<u8>,
@@ -73,13 +84,13 @@ impl<RF: DeferredValueEncoder> ProofTrieBranchChild<RF> {
                 Ok((RlpNode::from_rlp(&buf[value_enc_len..]), None))
             }
             Self::Branch { node, short_key, .. } => {
-                node.encode(buf);
+                encode_branch_node_into(&node.stack, node.state_mask, buf);
                 let branch_rlp = RlpNode::from_rlp(buf);
                 if short_key.is_empty() {
                     return Ok((branch_rlp, Some(node.stack)));
                 }
                 buf.clear();
-                ExtensionNodeRef::new(&short_key, branch_rlp.as_slice()).encode(buf);
+                encode_extension_node_into(short_key, branch_rlp.as_slice(), buf);
                 Ok((RlpNode::from_rlp(buf), Some(node.stack)))
             }
             Self::RlpNode { node, short_key, hash_mask_bit, .. } => {
@@ -90,9 +101,12 @@ impl<RF: DeferredValueEncoder> ProofTrieBranchChild<RF> {
                 // Only branch hashes sourced from a cached hash mask can have an external short
                 // key. Other committed nodes already encode their key internally.
                 debug_assert!(hash_mask_bit);
-                ExtensionNodeRef::new(&short_key, node.as_slice()).encode(buf);
+                encode_extension_node_into(short_key, node.as_slice(), buf);
                 Ok((RlpNode::from_rlp(buf), None))
             }
+            Self::RetainedNode { .. } => Err(StateProofError::TrieInconsistency(
+                "into_rlp called on deferred retained node".to_string(),
+            )),
         }
     }
 
@@ -125,7 +139,7 @@ impl<RF: DeferredValueEncoder> ProofTrieBranchChild<RF> {
                 if short_key.is_empty() {
                     (TrieNode::Branch(node), masks)
                 } else {
-                    node.encode(buf);
+                    encode_branch_node_into(&node.stack, node.state_mask, buf);
                     let child = RlpNode::from_rlp(buf);
                     let branch = ProofTrieNode {
                         path: path.join(&short_key),
@@ -143,7 +157,7 @@ impl<RF: DeferredValueEncoder> ProofTrieBranchChild<RF> {
             // Cached hashes cannot be retained as proof nodes: targeted children are recalculated,
             // while untargeted children are either combined into a branch or discarded. Reaching
             // this arm means inconsistent cached trie data left a blinded node as the local root.
-            Self::RlpNode { .. } => {
+            Self::RlpNode { .. } | Self::RetainedNode { .. } => {
                 return Err(StateProofError::TrieInconsistency(
                     "cannot convert RLP node to proof node".to_string(),
                 ))
@@ -155,10 +169,12 @@ impl<RF: DeferredValueEncoder> ProofTrieBranchChild<RF> {
 
     /// Returns the child's short key.
     pub(crate) const fn short_key(&self) -> &Nibbles {
+        static EMPTY: Nibbles = Nibbles::new();
         match self {
             Self::Leaf { short_key, .. } |
             Self::Branch { short_key, .. } |
             Self::RlpNode { short_key, .. } => short_key,
+            Self::RetainedNode { .. } => &EMPTY,
         }
     }
 
@@ -172,6 +188,9 @@ impl<RF: DeferredValueEncoder> ProofTrieBranchChild<RF> {
             ),
             Self::RlpNode { short_key, hash_mask_bit, tree_mask_bit, .. } => {
                 (*hash_mask_bit && short_key.is_empty(), *tree_mask_bit)
+            }
+            Self::RetainedNode { hash_mask_bit, tree_mask_bit, .. } => {
+                (*hash_mask_bit, *tree_mask_bit)
             }
         }
     }
@@ -188,7 +207,213 @@ impl<RF: DeferredValueEncoder> ProofTrieBranchChild<RF> {
             Self::RlpNode { short_key, .. } => {
                 *short_key = trim_nibbles_prefix(short_key, len);
             }
+            Self::RetainedNode { .. } => {
+                debug_assert_eq!(len, 0);
+            }
         }
+    }
+}
+
+/// Encodes a branch node directly into `out` with a single capacity reservation, avoiding
+/// per-slot dynamic dispatch and capacity checks.
+#[inline]
+pub(crate) fn encode_branch_node_into(stack: &[RlpNode], state_mask: TrieMask, out: &mut Vec<u8>) {
+    debug_assert_eq!(stack.len(), state_mask.count_ones() as usize);
+    let mut payload_len = (16 - stack.len()) + 1;
+    for node in stack {
+        payload_len += node.len();
+    }
+    let header_len = if payload_len < 56 {
+        1
+    } else if payload_len < 256 {
+        2
+    } else {
+        3
+    };
+    let total_len = header_len + payload_len;
+    let base = out.len();
+    out.reserve(total_len);
+
+    // SAFETY: `out` has reserved at least `total_len` additional bytes starting at `base`.
+    // Each write stays strictly within `[base, base + total_len)` and `dst` advances by exactly
+    // `total_len` bytes before `set_len`.
+    unsafe {
+        let mut dst = out.as_mut_ptr().add(base);
+        if payload_len < 56 {
+            *dst = 0xc0 + payload_len as u8;
+            dst = dst.add(1);
+        } else if payload_len < 256 {
+            *dst = 0xf8;
+            *dst.add(1) = payload_len as u8;
+            dst = dst.add(2);
+        } else {
+            *dst = 0xf9;
+            *dst.add(1) = (payload_len >> 8) as u8;
+            *dst.add(2) = payload_len as u8;
+            dst = dst.add(3);
+        }
+
+        let mask = state_mask.get();
+        let mut idx = 0usize;
+        for nibble in 0u8..16 {
+            if (mask & (1u16 << nibble)) != 0 {
+                let child = stack.get_unchecked(idx).as_slice();
+                core::ptr::copy_nonoverlapping(child.as_ptr(), dst, child.len());
+                dst = dst.add(child.len());
+                idx += 1;
+            } else {
+                *dst = alloy_rlp::EMPTY_STRING_CODE;
+                dst = dst.add(1);
+            }
+        }
+        *dst = alloy_rlp::EMPTY_STRING_CODE;
+        dst = dst.add(1);
+        debug_assert_eq!(dst.offset_from(out.as_ptr().add(base)) as usize, total_len);
+        out.set_len(base + total_len);
+    }
+}
+
+/// Hex-prefix encodes `key` directly from `Nibbles`' packed `U256` without a per-nibble loop.
+#[inline(always)]
+fn encode_hp_path(mut key: Nibbles, is_leaf: bool) -> ([u8; 33], usize) {
+    let len = key.len();
+    let out_len = (len >> 1) + 1;
+    let mut out = [0u8; 33];
+    let u = *key.as_mut_uint_unchecked();
+    if (len & 1) == 0 {
+        out[0] = if is_leaf { 0x20 } else { 0x00 };
+        if len > 0 {
+            let be = u.to_be_bytes::<32>();
+            // SAFETY: `len <= 64` so `len >> 1 <= 32` and `out_len <= 33`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(be.as_ptr(), out.as_mut_ptr().add(1), len >> 1);
+            }
+        }
+    } else {
+        let be = (u >> 4usize).to_be_bytes::<32>();
+        // SAFETY: `len <= 63` so `out_len <= 32`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(be.as_ptr(), out.as_mut_ptr(), out_len);
+        }
+        out[0] |= if is_leaf { 0x30 } else { 0x10 };
+    }
+    (out, out_len)
+}
+
+/// Encodes a leaf node directly into `out` with a single capacity reservation.
+#[inline]
+pub(crate) fn encode_leaf_node_into(key: Nibbles, value: &[u8], out: &mut Vec<u8>) {
+    let (hp, hp_len) = encode_hp_path(key, true);
+    let key_rlp_len = if hp_len == 1 { 1 } else { 1 + hp_len };
+    let val_len = value.len();
+    let val_hdr_len = if val_len == 1 && value[0] < 0x80 {
+        0
+    } else if val_len < 56 {
+        1
+    } else if val_len < 256 {
+        2
+    } else {
+        // Rare large value: fall back to standard encoder.
+        LeafNodeRef::new(&key, value).encode(out);
+        return;
+    };
+    let val_rlp_len = val_hdr_len + val_len;
+    let payload_len = key_rlp_len + val_rlp_len;
+    let list_hdr_len = if payload_len < 56 {
+        1
+    } else if payload_len < 256 {
+        2
+    } else {
+        3
+    };
+    let total_len = list_hdr_len + payload_len;
+    let base = out.len();
+    out.reserve(total_len);
+
+    // SAFETY: `out` reserved `total_len` bytes past `base`, and each write stays in-bounds.
+    unsafe {
+        let mut dst = out.as_mut_ptr().add(base);
+        if payload_len < 56 {
+            *dst = 0xc0 + payload_len as u8;
+            dst = dst.add(1);
+        } else if payload_len < 256 {
+            *dst = 0xf8;
+            *dst.add(1) = payload_len as u8;
+            dst = dst.add(2);
+        } else {
+            *dst = 0xf9;
+            *dst.add(1) = (payload_len >> 8) as u8;
+            *dst.add(2) = payload_len as u8;
+            dst = dst.add(3);
+        }
+
+        if hp_len == 1 {
+            *dst = hp[0];
+            dst = dst.add(1);
+        } else {
+            *dst = 0x80 + hp_len as u8;
+            core::ptr::copy_nonoverlapping(hp.as_ptr(), dst.add(1), hp_len);
+            dst = dst.add(1 + hp_len);
+        }
+
+        match val_hdr_len {
+            0 => {
+                *dst = value[0];
+                dst = dst.add(1);
+            }
+            1 => {
+                *dst = 0x80 + val_len as u8;
+                core::ptr::copy_nonoverlapping(value.as_ptr(), dst.add(1), val_len);
+                dst = dst.add(1 + val_len);
+            }
+            _ => {
+                *dst = 0xb8;
+                *dst.add(1) = val_len as u8;
+                core::ptr::copy_nonoverlapping(value.as_ptr(), dst.add(2), val_len);
+                dst = dst.add(2 + val_len);
+            }
+        }
+        debug_assert_eq!(dst.offset_from(out.as_ptr().add(base)) as usize, total_len);
+        out.set_len(base + total_len);
+    }
+}
+
+/// Encodes an extension node directly into `out` with a single capacity reservation.
+#[inline]
+pub(crate) fn encode_extension_node_into(key: Nibbles, child_rlp: &[u8], out: &mut Vec<u8>) {
+    let (hp, hp_len) = encode_hp_path(key, false);
+    let key_rlp_len = if hp_len == 1 { 1 } else { 1 + hp_len };
+    let payload_len = key_rlp_len + child_rlp.len();
+    let list_hdr_len = if payload_len < 56 { 1 } else { 2 };
+    let total_len = list_hdr_len + payload_len;
+    let base = out.len();
+    out.reserve(total_len);
+
+    // SAFETY: `out` reserved `total_len` bytes past `base`, and `payload_len <= 34 + 33 < 256`.
+    unsafe {
+        let mut dst = out.as_mut_ptr().add(base);
+        if payload_len < 56 {
+            *dst = 0xc0 + payload_len as u8;
+            dst = dst.add(1);
+        } else {
+            *dst = 0xf8;
+            *dst.add(1) = payload_len as u8;
+            dst = dst.add(2);
+        }
+
+        if hp_len == 1 {
+            *dst = hp[0];
+            dst = dst.add(1);
+        } else {
+            *dst = 0x80 + hp_len as u8;
+            core::ptr::copy_nonoverlapping(hp.as_ptr(), dst.add(1), hp_len);
+            dst = dst.add(1 + hp_len);
+        }
+
+        core::ptr::copy_nonoverlapping(child_rlp.as_ptr(), dst, child_rlp.len());
+        dst = dst.add(child_rlp.len());
+        debug_assert_eq!(dst.offset_from(out.as_ptr().add(base)) as usize, total_len);
+        out.set_len(base + total_len);
     }
 }
 

@@ -11,6 +11,8 @@ use crate::{
 
 /// A read-only cursor over table `T`.
 pub trait DbCursorRO<T: Table> {
+    /// Whether this cursor belongs to an immutable read-only transaction snapshot.
+    const IS_READ_ONLY: bool = false;
     /// Positions the cursor at the first entry in the table, returning it.
     fn first(&mut self) -> PairResult<T>;
 
@@ -58,6 +60,51 @@ pub trait DbCursorRO<T: Table> {
     ) -> Result<ReverseWalker<'_, T, Self>, DatabaseError>
     where
         Self: Sized;
+
+    /// Returns `true` if `key` exists in the table without decoding its value when supported.
+    fn exists(&mut self, key: T::Key) -> Result<bool, DatabaseError> {
+        Ok(self.seek_exact(key)?.is_some())
+    }
+
+    /// Optional zero-copy fast path for seeking by encoded key bytes, optionally probing up
+    /// to `probe_next_steps` forward entries first when the cursor is known to be before
+    /// `encoded_key`. Returns `None` if this cursor does not support raw slice access.
+    #[doc(hidden)]
+    fn try_seek_raw_with<R>(
+        &mut self,
+        _encoded_key: &[u8],
+        _probe_next_steps: usize,
+        _f: impl FnOnce(&[u8], &[u8]) -> Result<R, DatabaseError>,
+    ) -> Option<Result<Option<R>, DatabaseError>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Optional zero-copy fast path for advancing to the next raw `(key, value)` pair.
+    #[doc(hidden)]
+    fn try_next_raw_with<R>(
+        &mut self,
+        _f: impl FnOnce(&[u8], &[u8]) -> Result<R, DatabaseError>,
+    ) -> Option<Result<Option<R>, DatabaseError>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Optional zero-copy fast path for reading the current raw `(key, value)` pair.
+    #[doc(hidden)]
+    fn try_current_raw_with<R>(
+        &mut self,
+        _f: impl FnOnce(&[u8], &[u8]) -> Result<R, DatabaseError>,
+    ) -> Option<Result<Option<R>, DatabaseError>>
+    where
+        Self: Sized,
+    {
+        None
+    }
 
     /// Enables or disables best-effort read-ahead for subsequent value reads on this cursor.
     ///
@@ -116,6 +163,46 @@ pub trait DbDupCursorRO<T: DupSort> {
     ) -> Result<DupWalker<'_, T, Self>, DatabaseError>
     where
         Self: Sized;
+
+    /// Optional zero-copy fast path for seeking a duplicate by encoded `(key, subkey)` bytes.
+    #[doc(hidden)]
+    fn try_seek_dup_raw_with<R>(
+        &mut self,
+        _encoded_key: &[u8],
+        _encoded_subkey: &[u8],
+        _probe_next_steps: usize,
+        _check_current_first: bool,
+        _f: impl FnOnce(&[u8]) -> Result<R, DatabaseError>,
+    ) -> Option<Result<Option<R>, DatabaseError>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Optional zero-copy fast path for advancing to the next duplicate value's raw bytes.
+    #[doc(hidden)]
+    fn try_next_dup_raw_with<R>(
+        &mut self,
+        _f: impl FnOnce(&[u8]) -> Result<R, DatabaseError>,
+    ) -> Option<Result<Option<R>, DatabaseError>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+
+    /// Optional zero-copy fast path for reading the current duplicate value's raw bytes.
+    #[doc(hidden)]
+    fn try_current_dup_raw_with<R>(
+        &mut self,
+        _f: impl FnOnce(&[u8]) -> Result<R, DatabaseError>,
+    ) -> Option<Result<Option<R>, DatabaseError>>
+    where
+        Self: Sized,
+    {
+        None
+    }
 }
 
 /// Read write cursor over table.
