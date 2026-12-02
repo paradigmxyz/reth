@@ -533,6 +533,7 @@ shuttle = { git = "https://github.com/awslabs/shuttle", rev = "dd6df3cf67a79f2d0
 shuttle-sync = { git = "https://github.com/awslabs/shuttle", rev = "dd6df3cf67a79f2d0a278ef6f121cce5d508251c", default-features = false }
 shuttle-parking_lot = { git = "https://github.com/awslabs/shuttle", rev = "dd6df3cf67a79f2d0a278ef6f121cce5d508251c", default-features = false }
 shuttle-tokio = { git = "https://github.com/awslabs/shuttle", rev = "dd6df3cf67a79f2d0a278ef6f121cce5d508251c", default-features = false }
+shuttle-tokio-util = { git = "https://github.com/awslabs/shuttle", rev = "dd6df3cf67a79f2d0a278ef6f121cce5d508251c", default-features = false }
 thread-priority = "3.0.0"
 rustc-hash = { version = "2.0", default-features = false }
 serde = { version = "1.0", default-features = false }

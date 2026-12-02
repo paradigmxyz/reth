@@ -31,4 +31,4 @@ pub mod _async;
 pub use sync::Runtime;
 
 #[cfg(all(feature = "async", not(all(feature = "fuzz", dst))))]
-use shuttle_tokio as _;
+use {futures_util as _, shuttle_tokio as _, shuttle_tokio_util as _};

@@ -11,29 +11,29 @@
 //! its blocking tasks are logical tasks, not an operating-system blocking pool.
 
 pub mod time;
+pub mod util;
 
-/// Task spawning, cancellation and joining.
-///
-/// In DST, task panics fail the execution. Panic payload extraction and task IDs
-/// on `JoinError` are not supported by the upstream wrapper.
-pub mod task {
-    #[cfg(all(feature = "fuzz", dst))]
-    pub use shuttle_tokio::task::{
-        spawn, spawn_blocking, yield_now, AbortHandle, JoinError, JoinHandle,
-    };
+#[cfg(all(feature = "fuzz", dst))]
+mod broadcast;
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    pub use tokio::task::{spawn, spawn_blocking, yield_now, AbortHandle, JoinError, JoinHandle};
-}
+pub mod task;
 
 pub use task::{spawn, spawn_blocking};
 
 /// Async synchronization selected for the execution backend.
 ///
 /// The initial surface includes locks, semaphores, notifications and channels.
-/// Broadcast and `mpsc::Sender::closed` are deliberately not supported in DST by
-/// the upstream implementation; callers must not rely on them during migration.
+/// `mpsc::Sender::closed` remains unsupported in DST by the upstream implementation.
 pub mod sync {
+    /// Bounded broadcast channels with independent receiver cursors.
+    #[cfg(all(feature = "fuzz", dst))]
+    pub mod broadcast {
+        pub use super::super::broadcast::*;
+    }
+
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    pub use tokio::sync::broadcast;
+
     #[cfg(all(feature = "fuzz", dst))]
     pub use shuttle_tokio::sync::{
         mpsc, oneshot, watch, AcquireError, Mutex, MutexGuard, Notify, OnceCell, OwnedMutexGuard,

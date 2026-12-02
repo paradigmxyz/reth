@@ -8315,6 +8315,7 @@ version = "2.11.0"
 dependencies = [
  "crossbeam-channel",
  "either",
+ "futures-util",
  "parking_lot",
  "rayon",
  "reth-concurrency-macros",
@@ -8323,7 +8324,9 @@ dependencies = [
  "shuttle-parking_lot",
  "shuttle-sync",
  "shuttle-tokio",
+ "shuttle-tokio-util",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -12115,6 +12118,27 @@ dependencies = [
  "quote",
  "shuttle",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "shuttle-tokio-util"
+version = "0.7.0"
+source = "git+https://github.com/awslabs/shuttle?rev=dd6df3cf67a79f2d0a278ef6f121cce5d508251c#dd6df3cf67a79f2d0a278ef6f121cce5d508251c"
+dependencies = [
+ "cfg-if",
+ "shuttle-tokio-util-impl",
+ "tokio-util",
+]
+
+[[package]]
+name = "shuttle-tokio-util-impl"
+version = "0.1.0"
+source = "git+https://github.com/awslabs/shuttle?rev=dd6df3cf67a79f2d0a278ef6f121cce5d508251c#dd6df3cf67a79f2d0a278ef6f121cce5d508251c"
+dependencies = [
+ "pin-project-lite",
+ "shuttle",
+ "shuttle-tokio-impl",
+ "tokio-util",
 ]
 
 [[package]]
