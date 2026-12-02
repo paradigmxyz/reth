@@ -113,10 +113,13 @@ impl<K: TransactionKind> Tx<K> {
             .cursor_with_dbi(self.get_dbi::<T>()?)
             .map_err(|e| DatabaseError::InitCursor(e.into()))?;
 
+        // Only write cursors record operation metrics. A read-only cursor skips the table's shared
+        // metrics handle, whose reference count every reading thread would otherwise bump.
         Ok(Cursor::new_with_metrics(
             inner,
             self.metrics_handler
                 .as_ref()
+                .filter(|_| !K::IS_READ_ONLY)
                 .zip(T::TABLE)
                 .map(|(h, table)| h.env_metrics.table_operation_metrics(table)),
             #[cfg(target_os = "linux")]
