@@ -7,14 +7,15 @@
 //! versions the fixture names, so the handler's own parameter decoding and version checks run.
 //! No node, RPC server or network is started.
 
+use super::{BAL_PREWARM_THREADS, ENGINE_REQUEST_TIMEOUT, PERSISTENCE_THRESHOLD};
 use crate::{
     case::{load_json, run_workers},
     models::{EngineNewPayload, EngineTest},
-    result::{FixtureResult, Rejection},
+    result::FixtureResult,
     Error,
 };
-use alloy_primitives::B256;
-use alloy_rpc_types_engine::{ClientCode, ClientVersionV1};
+use alloy_primitives::{B256, U64};
+use alloy_rpc_types_engine::{ClientCode, ClientVersionV1, ForkchoiceState, ForkchoiceUpdated};
 use futures::StreamExt;
 use jsonrpsee::{
     types::{Response, ResponsePayload},
@@ -60,7 +61,6 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     fs,
-    num::NonZeroUsize,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -70,21 +70,11 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 /// The cross-block cache size of each fixture's engine, in MB (`--engine.cross-block-cache-size`).
 const CROSS_BLOCK_CACHE_SIZE_MB: usize = 1;
 
-/// BAL prewarm workers per fixture engine; production nodes use their normal pool size.
-const BAL_PREWARM_THREADS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
-
-/// The engine tree's persistence threshold (`--engine.persistence-threshold`): more blocks than a
-/// fixture has, so the tree persists them only when it terminates.
-pub(super) const PERSISTENCE_THRESHOLD: u64 = 1_000_000;
-
 /// How long a fixture's engine tree gets to persist its blocks and stop.
 const ENGINE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Maximum number of fixture runtimes waiting for background database handles per worker.
 const MAX_PENDING_ENGINES: usize = 8;
-
-/// Bound requests so a stopped or stuck engine cannot hang the whole fixture set.
-const ENGINE_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Runs every fixture in the JSON `files` on `workers` threads and passes one result per
 /// fixture to `on_result` as it completes. A file that fails to load is reported as an error,
@@ -149,14 +139,6 @@ fn tree_config(bal_sequential: bool) -> TreeConfig {
     engine_args.validate().expect("the runner's engine arguments are valid");
     // Fixtures have their own engine; avoid creating the production pool's 128 threads per case.
     engine_args.tree_config().with_bal_prewarm_threads(BAL_PREWARM_THREADS)
-}
-
-/// What the engine ended with, reported beside the verdict.
-#[derive(Debug, Default)]
-struct Outcome {
-    last_block_hash: Option<B256>,
-    last_payload_status: Option<String>,
-    rejections: Vec<Rejection>,
 }
 
 /// What a fixture leaves behind: its runtime, on which the engine's background tasks can run
@@ -270,7 +252,7 @@ fn run_fixture(
     datadir_root: &Path,
 ) -> (FixtureResult, Remains) {
     let fork = format!("{:?}", test.network);
-    let mut outcome = Outcome::default();
+    let mut outcome = FixtureResult::new(name, fork, Ok(()));
     let runtime = Runtime::test();
     let mut remains = Remains { runtime: runtime.clone(), databases: None, datadir: None };
     let result = runtime.handle().block_on(run_case(
@@ -284,10 +266,9 @@ fn run_fixture(
     ));
     // Join Tokio workers before the next fixture starts, even while `remains` retains a clone.
     runtime.shutdown_timeout(ENGINE_SHUTDOWN_TIMEOUT);
-    let mut result = FixtureResult::new(name, fork, result).with_rejections(outcome.rejections);
-    result.last_block_hash = outcome.last_block_hash;
-    result.last_payload_status = outcome.last_payload_status;
-    (result, remains)
+    outcome.pass = result.is_ok();
+    outcome.error = result.err().map(|err| err.to_string()).unwrap_or_default();
+    (outcome, remains)
 }
 
 type FixtureNode = NodeTypesWithDBAdapter<EthereumNode, Arc<DatabaseEnv>>;
@@ -298,7 +279,7 @@ async fn run_case(
     storage_settings: StorageSettings,
     datadir_root: &Path,
     runtime: &Runtime,
-    outcome: &mut Outcome,
+    outcome: &mut FixtureResult,
     remains: &mut Remains,
 ) -> Result<(), Error> {
     let chain_spec = Arc::new(test.chain_spec()?);
@@ -509,9 +490,13 @@ impl Engine {
 
 /// Sends the fixture's payloads in order, each valid one followed by a forkchoice update that
 /// makes it the head, as a consensus client would.
-async fn drive(rpc: &RpcModule<()>, test: &EngineTest, outcome: &mut Outcome) -> Result<(), Error> {
+async fn drive(
+    rpc: &RpcModule<()>,
+    test: &EngineTest,
+    outcome: &mut FixtureResult,
+) -> Result<(), Error> {
     let Some(first) = test.engine_new_payloads.first() else { return Ok(()) };
-    forkchoice_updated(rpc, &first.forkchoice_updated_version, test.genesis_block_header.hash)
+    forkchoice_updated(rpc, first.forkchoice_updated_version, test.genesis_block_header.hash)
         .await?;
 
     for (idx, payload) in test.engine_new_payloads.iter().enumerate() {
@@ -521,7 +506,7 @@ async fn drive(rpc: &RpcModule<()>, test: &EngineTest, outcome: &mut Outcome) ->
             let head = head.parse().map_err(|err| {
                 Error::Assertion(format!("payload {idx}: invalid blockHash {head:?}: {err}"))
             })?;
-            forkchoice_updated(rpc, &payload.forkchoice_updated_version, head).await?;
+            forkchoice_updated(rpc, payload.forkchoice_updated_version, head).await?;
         }
     }
     Ok(())
@@ -586,24 +571,15 @@ async fn new_payload(
     rpc: &RpcModule<()>,
     index: usize,
     payload: &EngineNewPayload,
-    outcome: &mut Outcome,
+    outcome: &mut FixtureResult,
 ) -> Result<(), Error> {
     let method = format!("engine_newPayloadV{}", payload.new_payload_version);
-    let expected_code = payload
-        .error_code
-        .as_deref()
-        .map(str::parse::<i64>)
-        .transpose()
-        .map_err(|err| Error::engine("invalid fixture errorCode", err))?;
+    let expected_code = payload.error_code;
 
     match call(rpc, &method, Value::from(payload.params.clone())).await? {
         Ok(response) => {
-            let status = response["status"].as_str().unwrap_or_default().to_string();
-            outcome.last_payload_status = Some(status.clone());
-            if matches!(status.as_str(), "INVALID" | "INVALID_BLOCK_HASH") {
-                let error = response["validationError"].as_str().unwrap_or_default().to_string();
-                outcome.rejections.push(Rejection { index, hash: None, error });
-            }
+            outcome.record_new_payload(index, &response);
+            let status = response["status"].as_str().unwrap_or_default();
             let expected = if payload.validation_error.is_some() { "INVALID" } else { "VALID" };
             if status != expected {
                 return Err(Error::Assertion(format!(
@@ -619,8 +595,7 @@ async fn new_payload(
         }
         Err(err) => {
             let code = err.code;
-            outcome.last_payload_status = Some(format!("error {code}"));
-            outcome.rejections.push(Rejection { index, hash: None, error: err.to_string() });
+            outcome.record_new_payload_error(index, code, &err);
             if expected_code == Some(code) {
                 Ok(())
             } else {
@@ -631,19 +606,18 @@ async fn new_payload(
 }
 
 /// Calls `engine_forkchoiceUpdatedV<n>` without payload attributes and requires a valid head.
-async fn forkchoice_updated(rpc: &RpcModule<()>, version: &str, head: B256) -> Result<(), Error> {
+async fn forkchoice_updated(rpc: &RpcModule<()>, version: U64, head: B256) -> Result<(), Error> {
     let method = format!("engine_forkchoiceUpdatedV{version}");
-    let state = json!({
-        "headBlockHash": head,
-        "safeBlockHash": B256::ZERO,
-        "finalizedBlockHash": B256::ZERO,
-    });
+    let state = ForkchoiceState { head_block_hash: head, ..Default::default() };
     let response = call(rpc, &method, json!([state, null]))
         .await?
         .map_err(|err| Error::engine(&method, err))?;
-    match response["payloadStatus"]["status"].as_str() {
-        Some("VALID") => Ok(()),
-        _ => Err(Error::Assertion(format!("{method} returned {response}, expected status VALID"))),
+    let update = serde_json::from_value::<ForkchoiceUpdated>(response.clone())
+        .map_err(|err| Error::engine(format!("decoding {method} response"), err))?;
+    if update.payload_status.is_valid() {
+        Ok(())
+    } else {
+        Err(Error::Assertion(format!("{method} returned {response}, expected status VALID")))
     }
 }
 
@@ -725,8 +699,8 @@ mod tests {
         };
         test.engine_new_payloads.push(EngineNewPayload {
             params: vec![serde_json::to_value(payload).unwrap()],
-            new_payload_version: "1".to_string(),
-            forkchoice_updated_version: "1".to_string(),
+            new_payload_version: U64::from(1),
+            forkchoice_updated_version: U64::from(1),
             validation_error: None,
             error_code: None,
         });
@@ -819,8 +793,8 @@ mod tests {
         // Paris has no `engine_newPayloadV3`, and V3 takes three parameters, not one.
         let (mut test, _) = empty_block_fixture(None);
         test.lastblockhash = test.genesis_block_header.hash;
-        test.engine_new_payloads[0].new_payload_version = "3".to_string();
-        test.engine_new_payloads[0].error_code = Some("-32602".to_string());
+        test.engine_new_payloads[0].new_payload_version = U64::from(3);
+        test.engine_new_payloads[0].error_code = Some(-32602);
 
         let result = run(&test);
         assert!(result.pass, "{}", result.error);
@@ -963,7 +937,7 @@ mod tests {
         })
         .unwrap();
         let (test, _) = empty_block_fixture(None);
-        let mut outcome = Outcome::default();
+        let mut outcome = FixtureResult::new("timeout".into(), "Paris".into(), Ok(()));
         let error =
             new_payload(&rpc, 0, &test.engine_new_payloads[0], &mut outcome).await.unwrap_err();
         assert_eq!(error.to_string(), "engine_newPayloadV1 timed out: deadline has elapsed");

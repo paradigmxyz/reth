@@ -4,20 +4,32 @@
 //! node's Ethereum RPC, including its real transaction pool and payload builder. Only the first
 //! matching legal outcome's branch runs; transport failures never count as client rejections.
 
-use self::models::{AccountExpectation, Expected, Outcome, PayloadRequest, ReorgTest, Step, TxRef};
+use super::{BAL_PREWARM_THREADS, ENGINE_REQUEST_TIMEOUT, PERSISTENCE_THRESHOLD};
 use crate::{
+    assert::assert_equal,
     case::{load_json, run_workers},
-    models::fixture_chain_spec,
-    result::{FixtureResult, Rejection},
+    models::{
+        reorg::{AccountExpectation, Expected, Outcome, PayloadRequest, Step, TxRef},
+        ReorgTest,
+    },
+    result::FixtureResult,
     Error,
 };
-use alloy_consensus::{Transaction, TxEnvelope};
-use alloy_eips::eip2718::{Decodable2718, Encodable2718};
+use alloy_consensus::TxEnvelope;
+use alloy_eips::BlockNumberOrTag;
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256, U64};
+use alloy_provider::{Provider, RootProvider};
 use alloy_rpc_client::RpcClient;
+use alloy_rpc_types_engine::{
+    ExecutionPayload, ForkchoiceState, ForkchoiceUpdated, PayloadAttributes,
+};
+use alloy_rpc_types_eth::Filter;
 use alloy_transport::TransportError;
 use reth_chainspec::{ChainSpec, EthChainSpec, EthereumHardforks};
-use reth_e2e_test_utils::E2ETestSetupExt;
+use reth_e2e_test_utils::{
+    wait::{poll_until_with, PollOpts},
+    E2ETestSetupExt,
+};
 use reth_node_ethereum::{EthEngineTypes, EthereumNode};
 use reth_payload_builder::{PayloadBuilderHandle, PayloadId};
 use reth_tasks::Runtime;
@@ -25,22 +37,18 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    num::NonZeroUsize,
+    future::IntoFuture,
     path::PathBuf,
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
-use tokio::time::{sleep, timeout, Instant};
-
-mod models;
+use tokio::time::timeout;
 
 #[cfg(test)]
 mod tests;
 
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-const OBSERVATION_TIMEOUT: Duration = Duration::from_secs(5);
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
-const BAL_PREWARM_THREADS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+const OBSERVATION_POLL: PollOpts =
+    PollOpts { timeout: Duration::from_secs(5), interval: Duration::from_millis(250) };
 
 /// Runs reorg fixtures on independent local nodes, with at most `workers` fixtures in flight.
 ///
@@ -95,12 +103,10 @@ async fn run_fixture(
     if let Err(err) = test.validate() {
         return (Err(err), Ok(()))
     }
-    let chain_spec =
-        match fixture_chain_spec(&test.genesis_block_header, &test.pre, test.network, &test.config)
-        {
-            Ok(spec) => Arc::new(spec),
-            Err(err) => return (Err(err.into()), Ok(())),
-        };
+    let chain_spec = match test.chain_spec() {
+        Ok(spec) => Arc::new(spec),
+        Err(err) => return (Err(err.into()), Ok(())),
+    };
     let genesis_hash = chain_spec.genesis_hash();
     if genesis_hash != test.genesis_block_header.hash {
         return (
@@ -120,7 +126,7 @@ async fn run_fixture(
             config.engine.bal_parallel_execution_disabled = bal_sequential;
             // Match enginetest's retention: fixture reorgs do not require peer backfill or a
             // disk unwind, and shutdown still exercises persistence and database cleanup.
-            config.engine.persistence_threshold = super::engine_test::PERSISTENCE_THRESHOLD;
+            config.engine.persistence_threshold = PERSISTENCE_THRESHOLD;
             config
         })
         .with_tree_config_modifier(|config| config.with_bal_prewarm_threads(BAL_PREWARM_THREADS))
@@ -137,7 +143,7 @@ async fn run_fixture(
         let mut runner = Runner {
             test,
             chain_spec: &chain_spec,
-            eth,
+            eth: RootProvider::new(eth),
             engine,
             payload_builder: Some(&node.inner.payload_builder_handle),
             bound: BTreeMap::new(),
@@ -148,7 +154,7 @@ async fn run_fixture(
         runner.initialize().await?;
         let verdict = runner.run(&test.steps).await;
         if verdict.is_err() {
-            match runner.head_hash("latest").await {
+            match runner.head_hash(BlockNumberOrTag::Latest).await {
                 Ok(hash) => runner.result.last_block_hash = Some(hash),
                 Err(err) => tracing::debug!(target: "ef_tests::reorg", %err, "cannot read head after failure"),
             }
@@ -168,7 +174,7 @@ async fn run_fixture(
 struct Runner<'a> {
     test: &'a ReorgTest,
     chain_spec: &'a ChainSpec,
-    eth: RpcClient,
+    eth: RootProvider,
     engine: RpcClient,
     /// Absent only in RPC transcript tests, which supply already-built payloads.
     payload_builder: Option<&'a PayloadBuilderHandle<EthEngineTypes>>,
@@ -179,8 +185,8 @@ struct Runner<'a> {
 }
 
 struct Build {
-    id: Value,
-    attributes: Value,
+    id: PayloadId,
+    attributes: PayloadAttributes,
 }
 
 impl Runner<'_> {
@@ -199,21 +205,15 @@ impl Runner<'_> {
             1
         };
         let hash = self.test.genesis_block_header.hash;
+        let method = format!("engine_forkchoiceUpdatedV{version}");
+        let state = ForkchoiceState { head_block_hash: hash, ..Default::default() };
         let response = request(
-            &self.engine,
-            &format!("engine_forkchoiceUpdatedV{version}"),
-            json!([{
-            "headBlockHash": hash, "safeBlockHash": B256::ZERO, "finalizedBlockHash": B256::ZERO,
-        }, null]),
+            &method,
+            self.engine.request::<_, ForkchoiceUpdated>(method.clone(), (state, None::<Value>)),
         )
         .await?;
-        check_eq(
-            &response["payloadStatus"]["status"],
-            &json!("VALID"),
-            "initial forkchoice status",
-        )?;
-        let genesis = request(&self.eth, "eth_getBlockByNumber", json!(["0x0", false])).await?;
-        check_eq(&decode::<B256>(&genesis["hash"])?, &hash, "genesis hash")?;
+        assert_equal(response.payload_status.is_valid(), true, "initial forkchoice status")?;
+        assert_equal(self.head_hash(BlockNumberOrTag::Number(0)).await?, hash, "genesis hash")?;
         self.result.last_block_hash = Some(hash);
         Ok(())
     }
@@ -236,7 +236,7 @@ impl Runner<'_> {
                 pending.push(branch.iter());
             }
         }
-        self.result.last_block_hash = Some(self.head_hash("latest").await?);
+        self.result.last_block_hash = Some(self.head_hash(BlockNumberOrTag::Latest).await?);
         Ok(())
     }
 
@@ -245,26 +245,19 @@ impl Runner<'_> {
             Step::NewPayload { block, outcomes } => {
                 let payload = self.payload(block)?;
                 let method = format!("engine_newPayloadV{}", payload.new_payload_version);
-                let response = call(&self.engine, &method, json!(payload.params)).await?;
-                if let Ok(value) = &response {
-                    self.result.last_payload_status = value["status"].as_str().map(str::to_string);
-                }
-                if let Err(err) = &response {
-                    self.result.last_payload_status =
-                        err.as_error_resp().map(|err| format!("error {}", err.code));
-                    self.result.rejections.push(Rejection {
-                        index: self.step,
-                        hash: None,
-                        error: err.to_string(),
-                    });
-                } else if let Ok(value) = &response &&
-                    matches!(value["status"].as_str(), Some("INVALID" | "INVALID_BLOCK_HASH"))
-                {
-                    self.result.rejections.push(Rejection {
-                        index: self.step,
-                        hash: None,
-                        error: value["validationError"].as_str().unwrap_or_default().to_string(),
-                    });
+                let response = call(
+                    &method,
+                    self.engine.request::<_, Value>(method.clone(), json!(payload.params)),
+                )
+                .await?;
+                match &response {
+                    Ok(value) => self.result.record_new_payload(self.step, value),
+                    Err(err) => {
+                        let rpc_error = err
+                            .as_error_resp()
+                            .ok_or_else(|| Error::engine(&method, err.to_string()))?;
+                        self.result.record_new_payload_error(self.step, rpc_error.code, err);
+                    }
                 }
                 return self.select(outcomes, &response, None, false)
             }
@@ -277,16 +270,24 @@ impl Runner<'_> {
                 outcomes,
             } => {
                 let target = self.resolve(head)?;
-                let response = call(&self.engine, &format!("engine_forkchoiceUpdatedV{version}"), json!([{
-                    "headBlockHash": target, "safeBlockHash": self.resolve(safe)?, "finalizedBlockHash": self.resolve(finalized)?,
-                }, payload_attributes])).await?;
+                let state = ForkchoiceState {
+                    head_block_hash: target,
+                    safe_block_hash: self.resolve(safe)?,
+                    finalized_block_hash: self.resolve(finalized)?,
+                };
+                let method = format!("engine_forkchoiceUpdatedV{version}");
+                let response = call(
+                    &method,
+                    self.engine.request::<_, Value>(method.clone(), (state, payload_attributes)),
+                )
+                .await?;
                 if let Ok(value) = &response {
                     self.build = match (
-                        value.get("payloadId").filter(|id| !id.is_null()),
+                        decode::<ForkchoiceUpdated>(value)?.payload_id,
                         payload_attributes,
                     ) {
                         (Some(id), Some(attributes)) => {
-                            Some(Build { id: id.clone(), attributes: attributes.clone() })
+                            Some(Build { id, attributes: decode(attributes)? })
                         }
                         _ => None,
                     };
@@ -294,7 +295,7 @@ impl Runner<'_> {
                 let moved = if response.is_ok() &&
                     outcomes.expect.iter().any(|outcome| outcome.head_moved.is_some())
                 {
-                    Some(self.head_hash("latest").await? == target)
+                    Some(self.head_hash(BlockNumberOrTag::Latest).await? == target)
                 } else {
                     None
                 };
@@ -317,59 +318,70 @@ impl Runner<'_> {
                 .await?;
             }
             Step::AssertHead { latest, safe, finalized } => {
-                for (tag, label) in [("latest", latest), ("safe", safe), ("finalized", finalized)] {
+                for (tag, label) in [
+                    (BlockNumberOrTag::Latest, latest),
+                    (BlockNumberOrTag::Safe, safe),
+                    (BlockNumberOrTag::Finalized, finalized),
+                ] {
                     if let Some(label) = label {
-                        check_eq(&self.head_hash(tag).await?, &self.resolve(label)?, tag)?;
+                        assert_equal(
+                            self.head_hash(tag).await?,
+                            self.resolve(label)?,
+                            &tag.to_string(),
+                        )?;
                     }
                 }
             }
             Step::AssertCanonical { blocks } => {
                 for (number, label) in blocks {
-                    self.canonical(&format!("{number:#x}"), label.as_deref()).await?;
+                    self.canonical(BlockNumberOrTag::Number(number.to()), label.as_deref()).await?;
                 }
             }
-            Step::AssertState { at, accounts } => self.assert_state(at, accounts).await?,
+            Step::AssertState { at, accounts } => {
+                self.assert_state(at.as_deref().unwrap_or("latest"), accounts).await?
+            }
             Step::AssertReceipt { tx, block, status } => {
                 let receipt = request(
-                    &self.eth,
                     "eth_getTransactionReceipt",
-                    json!([keccak256(self.tx(tx)?)]),
+                    self.eth.get_transaction_receipt(keccak256(self.tx(tx)?)),
                 )
                 .await?;
                 if let Some(block) = block {
-                    check_eq(
-                        &decode::<B256>(&receipt["blockHash"])?,
-                        &self.resolve(block)?,
-                        "receipt block",
-                    )?;
+                    let receipt = receipt
+                        .ok_or_else(|| Error::Assertion("missing transaction receipt".into()))?;
+                    assert_equal(receipt.block_hash, Some(self.resolve(block)?), "receipt block")?;
                     if let Some(status) = status {
-                        check_eq(&decode::<U64>(&receipt["status"])?, status, "receipt status")?;
+                        assert_equal(
+                            U64::from(u64::from(receipt.status())),
+                            *status,
+                            "receipt status",
+                        )?;
                     }
                 } else {
-                    check_eq(&receipt, &Value::Null, "absent receipt")?;
+                    assert_equal(receipt.is_none(), true, "absent receipt")?;
                 }
             }
             Step::AssertLogs { address, from_block, to_block, blocks } => {
-                let mut filter = json!({"fromBlock": from_block, "toBlock": to_block});
+                let mut filter = Filter::new()
+                    .from_block(from_block.unwrap_or(BlockNumberOrTag::Earliest))
+                    .to_block(to_block.unwrap_or(BlockNumberOrTag::Latest));
                 if let Some(address) = address {
-                    filter["address"] = json!(address);
+                    filter = filter.address(*address);
                 }
-                let logs = request(&self.eth, "eth_getLogs", json!([filter])).await?;
-                let mut got = decode::<Vec<Value>>(&logs)?
-                    .iter()
-                    .map(|log| decode::<B256>(&log["blockHash"]))
-                    .collect::<Result<Vec<_>, _>>()?;
+                let logs = request("eth_getLogs", self.eth.get_logs(&filter)).await?;
+                let mut got = logs.iter().map(|log| log.block_hash).collect::<Vec<_>>();
                 let mut want = blocks
                     .iter()
-                    .map(|label| self.resolve(label))
+                    .map(|label| self.resolve(label).map(Some))
                     .collect::<Result<Vec<_>, _>>()?;
                 got.sort_unstable();
                 want.sort_unstable();
-                check_eq(&got, &want, "log blocks")?;
+                assert_equal(got, want, "log blocks")?;
             }
             Step::SendRawTransaction { tx, expect } => {
+                let raw = self.tx(tx)?;
                 let response =
-                    call(&self.eth, "eth_sendRawTransaction", json!([self.tx(tx)?])).await?;
+                    call("eth_sendRawTransaction", self.eth.send_raw_transaction(&raw)).await?;
                 let status = if response.is_ok() { "accepted" } else { "rejected" };
                 if !expect.iter().any(|want| want == status) {
                     return Err(Error::Assertion(format!(
@@ -415,16 +427,18 @@ impl Runner<'_> {
         decode(raw)
     }
 
-    async fn head_hash(&self, tag: &str) -> Result<B256, Error> {
-        let block = request(&self.eth, "eth_getBlockByNumber", json!([tag, false])).await?;
-        decode(&block["hash"])
+    async fn head_hash(&self, tag: BlockNumberOrTag) -> Result<B256, Error> {
+        let block = request("eth_getBlockByNumber", self.eth.get_block_by_number(tag)).await?;
+        block
+            .map(|block| block.header.hash)
+            .ok_or_else(|| Error::Assertion(format!("missing {tag} block")))
     }
 
-    async fn canonical(&self, number: &str, label: Option<&str>) -> Result<(), Error> {
-        let block = request(&self.eth, "eth_getBlockByNumber", json!([number, false])).await?;
-        let got = if block.is_null() { None } else { Some(decode::<B256>(&block["hash"])?) };
+    async fn canonical(&self, number: BlockNumberOrTag, label: Option<&str>) -> Result<(), Error> {
+        let block = request("eth_getBlockByNumber", self.eth.get_block_by_number(number)).await?;
+        let got = block.map(|block| block.header.hash);
         let want = label.map(|label| self.resolve(label)).transpose()?;
-        check_eq(&got, &want, &format!("canonical block {number}"))
+        assert_equal(got, want, &format!("canonical block {number}"))
     }
 
     fn select<'a>(
@@ -464,6 +478,8 @@ impl Runner<'_> {
             return Ok(response.is_err())
         }
         let Ok(response) = response else { return Ok(false) };
+        // Presence constraints must observe the original fields, including validationError on
+        // non-INVALID responses, which a typed PayloadStatus would discard.
         let status = if forkchoice { &response["payloadStatus"] } else { response };
         if outcome.status.as_deref().is_some_and(|want| status["status"].as_str() != Some(want)) {
             return Ok(false)
@@ -527,66 +543,56 @@ impl Runner<'_> {
         // getPayload may terminate its build job and cache the result. Observe the unfinished
         // job without resolving it, so an early empty response cannot freeze the build forever.
         if let Some(builder) = self.payload_builder {
-            let id = decode::<PayloadId>(&build.id)?;
-            let deadline = Instant::now() + OBSERVATION_TIMEOUT;
-            loop {
-                let payload = timeout(REQUEST_TIMEOUT, builder.best_payload(id))
-                    .await
-                    .map_err(|err| Error::engine("waiting for built payload", err))?
-                    .ok_or_else(|| Error::Assertion(format!("no payload job {id}")))?
-                    .map_err(|err| Error::engine("reading best payload", err))?;
-                let hashes = payload
-                    .block()
-                    .body()
-                    .transactions
-                    .iter()
-                    .map(|tx| keccak256(tx.encoded_2718()))
-                    .collect::<Vec<_>>();
-                if transactions_match(&hashes, &include, &exclude) {
-                    break
-                }
-                if Instant::now() >= deadline {
-                    return Err(Error::Assertion("payload builder did not reach the transaction inclusion/exclusion conditions".into()))
-                }
-                sleep(POLL_INTERVAL).await;
-            }
+            poll_until_with(
+                OBSERVATION_POLL,
+                "payload transaction inclusion/exclusion conditions",
+                || async {
+                    let payload = builder
+                        .best_payload(build.id)
+                        .await
+                        .ok_or_else(|| Error::Assertion(format!("no payload job {}", build.id)))?
+                        .map_err(|err| Error::engine("reading best payload", err))?;
+                    let hashes = payload
+                        .block()
+                        .body()
+                        .transactions
+                        .iter()
+                        .map(|tx| *tx.tx_hash())
+                        .collect::<Vec<_>>();
+                    Ok(transactions_match(&hashes, &include, &exclude).then_some(()))
+                },
+            )
+            .await
+            .map_err(|err| Error::engine("waiting for built payload", err))?;
         }
+        let method = format!("engine_getPayloadV{version}");
         let response =
-            request(&self.engine, &format!("engine_getPayloadV{version}"), json!([build.id]))
-                .await?;
-        let payload =
-            if version == U64::from(1) { &response } else { &response["executionPayload"] };
-        let hashes = decode::<Vec<Bytes>>(&payload["transactions"])?
-            .iter()
-            .map(keccak256)
-            .collect::<Vec<_>>();
+            request(&method, self.engine.request::<_, Value>(method.clone(), (build.id,))).await?;
+        let payload = decode::<ExecutionPayload>(if version == U64::from(1) {
+            &response
+        } else {
+            &response["executionPayload"]
+        })?;
+        let hashes = payload.transactions().iter().map(keccak256).collect::<Vec<_>>();
         if !transactions_match(&hashes, &include, &exclude) {
             return Err(Error::Assertion(
                 "built payload transaction inclusion/exclusion mismatch".into(),
             ))
         }
-        check_eq(
-            &decode::<B256>(&payload["parentHash"])?,
-            &self.resolve(parent)?,
-            "built payload parent",
-        )?;
-        check_eq(
-            &decode::<U64>(&payload["timestamp"])?,
-            &decode::<U64>(&build.attributes["timestamp"])?,
-            "built payload timestamp",
-        )?;
-        check_eq(
-            &decode::<B256>(&payload["prevRandao"])?,
-            &decode::<B256>(&build.attributes["prevRandao"])?,
+        assert_equal(payload.parent_hash(), self.resolve(parent)?, "built payload parent")?;
+        assert_equal(payload.timestamp(), build.attributes.timestamp, "built payload timestamp")?;
+        assert_equal(
+            payload.prev_randao(),
+            build.attributes.prev_randao,
             "built payload prevRandao",
         )?;
-        let hash = decode::<B256>(&payload["blockHash"])?;
+        let hash = payload.block_hash();
         for previous in self.bound.keys() {
             if self.resolve(previous)? == hash {
                 return Err(Error::Assertion(format!("built payload already bound to {previous:?}")))
             }
         }
-        let timestamp = decode::<U64>(&payload["timestamp"])?.to::<u64>();
+        let timestamp = payload.timestamp();
         let new_payload_version = if self.chain_spec.is_amsterdam_active_at_timestamp(timestamp) {
             5u64
         } else if self.chain_spec.is_prague_active_at_timestamp(timestamp) {
@@ -598,18 +604,15 @@ impl Runner<'_> {
         } else {
             1
         };
-        let mut params = vec![payload.clone()];
+        // Bind the RPC result, which may have improved since the best_payload observation.
+        let mut params = vec![json!(payload)];
         if new_payload_version >= 3 {
-            let mut hashes = Vec::new();
-            for raw in decode::<Vec<Bytes>>(&payload["transactions"])? {
-                let tx = TxEnvelope::decode_2718(&mut raw.as_ref())
-                    .map_err(|err| Error::engine("decoding built transaction", err))?;
-                if let Some(tx_hashes) = tx.blob_versioned_hashes() {
-                    hashes.extend_from_slice(tx_hashes);
-                }
-            }
+            let block = payload
+                .try_into_block::<TxEnvelope>()
+                .map_err(|err| Error::engine("decoding built payload", err))?;
+            let hashes = block.body.blob_versioned_hashes_iter().copied().collect::<Vec<_>>();
             params.push(json!(hashes));
-            params.push(build.attributes["parentBeaconBlockRoot"].clone());
+            params.push(json!(build.attributes.parent_beacon_block_root));
         }
         if new_payload_version >= 4 {
             params.push(response["executionRequests"].clone());
@@ -627,40 +630,48 @@ impl Runner<'_> {
         accounts: &BTreeMap<Address, AccountExpectation>,
     ) -> Result<(), Error> {
         let at = if at == "latest" {
-            at.to_string()
+            BlockNumberOrTag::Latest
         } else {
             let number = if at == "genesis" {
                 self.test.genesis_block_header.number
             } else {
                 decode::<U256>(&self.execution_payload(at)?["blockNumber"])?
             };
-            let number = format!("{number:#x}");
-            self.canonical(&number, Some(at)).await?;
+            let number = BlockNumberOrTag::Number(
+                number.try_into().map_err(|err| Error::engine("state block number", err))?,
+            );
+            self.canonical(number, Some(at)).await?;
             number
         };
         for (address, expected) in accounts {
             if let Some(balance) = expected.balance {
-                let got = request(&self.eth, "eth_getBalance", json!([address, at])).await?;
-                check_eq(&decode::<U256>(&got)?, &balance, &format!("balance of {address}"))?;
+                let got =
+                    request("eth_getBalance", self.eth.get_balance(*address).block_id(at.into()))
+                        .await?;
+                assert_equal(got, balance, &format!("balance of {address}"))?;
             }
             if let Some(nonce) = expected.nonce {
-                let got =
-                    request(&self.eth, "eth_getTransactionCount", json!([address, at])).await?;
-                check_eq(&decode::<U64>(&got)?, &nonce, &format!("nonce of {address}"))?;
+                let got = request(
+                    "eth_getTransactionCount",
+                    self.eth.get_transaction_count(*address).block_id(at.into()),
+                )
+                .await?;
+                assert_equal(U256::from(got), nonce, &format!("nonce of {address}"))?;
             }
             if let Some(code) = &expected.code {
-                let got = request(&self.eth, "eth_getCode", json!([address, at])).await?;
-                check_eq(&decode::<Bytes>(&got)?, code, &format!("code of {address}"))?;
+                let got =
+                    request("eth_getCode", self.eth.get_code_at(*address).block_id(at.into()))
+                        .await?;
+                assert_equal(&got, code, &format!("code of {address}"))?;
             }
             if let Some(storage) = &expected.storage {
                 for (key, value) in storage {
-                    let got =
-                        request(&self.eth, "eth_getStorageAt", json!([address, key, at])).await?;
-                    check_eq(
-                        &decode::<B256>(&got)?,
-                        value,
-                        &format!("storage {key} of {address}"),
-                    )?;
+                    let got = request(
+                        "eth_getStorageAt",
+                        self.eth.get_storage_at(*address, *key).block_id(at.into()),
+                    )
+                    .await?;
+                    assert_equal(got, *value, &format!("storage {key} of {address}"))?;
                 }
             }
         }
@@ -676,37 +687,41 @@ impl Runner<'_> {
         let preferred = expect
             .first()
             .ok_or_else(|| Error::Assertion("assertTxStatus has no expected statuses".into()))?;
-        let deadline = Instant::now() + OBSERVATION_TIMEOUT;
-        loop {
-            let tx =
-                request(&self.eth, "eth_getTransactionByHash", json!([keccak256(self.tx(tx)?)]))
-                    .await?;
-            let status = if tx.is_null() {
-                "dropped"
-            } else if tx["blockHash"].is_null() {
-                "pending"
-            } else {
-                "included"
-            };
-            if status == preferred || Instant::now() >= deadline {
-                if !expect.iter().any(|want| want == status) {
-                    return Err(Error::Assertion(format!(
-                        "transaction is {status}, expected {expect:?}"
-                    )))
-                }
-                if status == "included" &&
-                    let Some(label) = included_in
+        let hash = keccak256(self.tx(tx)?);
+        let status = |tx: &Option<alloy_rpc_types_eth::Transaction>| match tx {
+            None => "dropped",
+            Some(tx) if tx.block_hash.is_none() => "pending",
+            Some(_) => "included",
+        };
+        // RPC failures are values here; only the polling timeout permits a fallback observation.
+        let preferred_tx = poll_until_with(OBSERVATION_POLL, preferred, || async {
+            Ok(
+                match request("eth_getTransactionByHash", self.eth.get_transaction_by_hash(hash))
+                    .await
                 {
-                    check_eq(
-                        &decode::<B256>(&tx["blockHash"])?,
-                        &self.resolve(label)?,
-                        "transaction inclusion block",
-                    )?;
-                }
-                return Ok(())
+                    Ok(tx) => (status(&tx) == preferred).then_some(Ok(tx)),
+                    Err(err) => Some(Err(err)),
+                },
+            )
+        })
+        .await;
+        let tx = match preferred_tx {
+            Ok(tx) => tx?,
+            Err(_) => {
+                request("eth_getTransactionByHash", self.eth.get_transaction_by_hash(hash)).await?
             }
-            sleep(POLL_INTERVAL).await;
+        };
+        let status = status(&tx);
+        if !expect.iter().any(|want| want == status) {
+            return Err(Error::Assertion(format!("transaction is {status}, expected {expect:?}")))
         }
+        if let Some(tx) = tx &&
+            let Some(label) = included_in &&
+            status == "included"
+        {
+            assert_equal(tx.block_hash, Some(self.resolve(label)?), "transaction inclusion block")?;
+        }
+        Ok(())
     }
 }
 
@@ -727,19 +742,11 @@ fn decode<T: DeserializeOwned>(value: &Value) -> Result<T, Error> {
         .map_err(|err| Error::engine(format!("decoding {value}"), err))
 }
 
-fn check_eq<T: std::fmt::Debug + PartialEq>(got: &T, want: &T, what: &str) -> Result<(), Error> {
-    if got != want {
-        return Err(Error::Assertion(format!("{what}: got {got:?}, expected {want:?}")))
-    }
-    Ok(())
-}
-
-async fn call(
-    client: &RpcClient,
+async fn call<T>(
     method: &str,
-    params: Value,
-) -> Result<Result<Value, TransportError>, Error> {
-    let response = timeout(REQUEST_TIMEOUT, client.request::<_, Value>(method.to_string(), params))
+    rpc: impl IntoFuture<Output = Result<T, TransportError>>,
+) -> Result<Result<T, TransportError>, Error> {
+    let response = timeout(ENGINE_REQUEST_TIMEOUT, rpc.into_future())
         .await
         .map_err(|err| Error::engine(format!("{method} timed out"), err))?;
     match response {
@@ -748,6 +755,9 @@ async fn call(
     }
 }
 
-async fn request(client: &RpcClient, method: &str, params: Value) -> Result<Value, Error> {
-    call(client, method, params).await?.map_err(|err| Error::engine(method, err))
+async fn request<T>(
+    method: &str,
+    rpc: impl IntoFuture<Output = Result<T, TransportError>>,
+) -> Result<T, Error> {
+    call(method, rpc).await?.map_err(|err| Error::engine(method, err))
 }

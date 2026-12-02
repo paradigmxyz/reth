@@ -1,28 +1,15 @@
 //! Models for the `blockchain_test_engine_reorg` fixture format.
 
-use crate::{
-    models::{FixtureConfig, ForkSpec, Header, State},
-    Error,
-};
-use alloy_primitives::{Address, Bytes, B256, U256, U64};
-use serde::{Deserialize, Deserializer};
+use super::ReorgTest;
+use crate::Error;
+use alloy_eips::BlockNumberOrTag;
+use alloy_primitives::{Address, Bytes, U256, U64};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct ReorgTest {
-    pub genesis_block_header: Header,
-    pub pre: State,
-    pub network: ForkSpec,
-    #[serde(default)]
-    pub config: FixtureConfig,
-    pub blocks: BTreeMap<String, ReorgBlock>,
-    pub steps: Vec<Step>,
-}
-
 impl ReorgTest {
-    pub(super) fn validate(&self) -> Result<(), Error> {
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         let mut pending = vec![self.steps.as_slice()];
         while let Some(steps) = pending.pop() {
             for step in steps {
@@ -77,20 +64,20 @@ impl ReorgTest {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct ReorgBlock {
+pub(crate) struct ReorgBlock {
     pub payload: PayloadRequest,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct PayloadRequest {
+pub(crate) struct PayloadRequest {
     pub params: Vec<Value>,
     pub new_payload_version: U64,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
-pub(super) enum Step {
+pub(crate) enum Step {
     NewPayload {
         block: String,
         #[serde(flatten)]
@@ -125,8 +112,7 @@ pub(super) enum Step {
         blocks: BTreeMap<U64, Option<String>>,
     },
     AssertState {
-        #[serde(default = "latest")]
-        at: String,
+        at: Option<String>,
         accounts: BTreeMap<Address, AccountExpectation>,
     },
     AssertReceipt {
@@ -136,10 +122,8 @@ pub(super) enum Step {
     },
     AssertLogs {
         address: Option<Address>,
-        #[serde(default = "earliest")]
-        from_block: String,
-        #[serde(default = "latest")]
-        to_block: String,
+        from_block: Option<BlockNumberOrTag>,
+        to_block: Option<BlockNumberOrTag>,
         blocks: Vec<String>,
     },
     SendRawTransaction {
@@ -155,14 +139,14 @@ pub(super) enum Step {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct Expected {
+pub(crate) struct Expected {
     pub expect: Vec<Outcome>,
     #[serde(default)]
     pub branches: BTreeMap<String, Vec<Step>>,
 }
 
 impl Expected {
-    pub(super) fn validate(&self, forkchoice: bool) -> Result<(), Error> {
+    pub(crate) fn validate(&self, forkchoice: bool) -> Result<(), Error> {
         if self.expect.is_empty() {
             return Err(Error::Assertion("step has no expected outcomes".into()))
         }
@@ -219,12 +203,12 @@ impl Expected {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(super) struct Outcome {
+pub(crate) struct Outcome {
     pub id: String,
     pub disputed: Option<String>,
     pub status: Option<String>,
     pub latest_valid_hash: Option<String>,
-    #[serde(default, deserialize_with = "error_code")]
+    #[serde(default, deserialize_with = "super::deserialize_error_code")]
     pub error_code: Option<i64>,
     pub any_error: Option<bool>,
     pub head_moved: Option<bool>,
@@ -233,17 +217,17 @@ pub(super) struct Outcome {
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct TxRef {
+pub(crate) struct TxRef {
     pub block: String,
     #[serde(default)]
     pub index: U64,
 }
 
 #[derive(Debug, Deserialize)]
-pub(super) struct AccountExpectation {
+pub(crate) struct AccountExpectation {
     pub balance: Option<U256>,
-    pub nonce: Option<U64>,
-    pub storage: Option<BTreeMap<B256, B256>>,
+    pub nonce: Option<U256>,
+    pub storage: Option<BTreeMap<U256, U256>>,
     pub code: Option<Bytes>,
 }
 
@@ -251,26 +235,6 @@ fn zero() -> String {
     "zero".to_string()
 }
 
-fn latest() -> String {
-    "latest".to_string()
-}
-
-fn earliest() -> String {
-    "earliest".to_string()
-}
-
 fn accepted() -> Vec<String> {
     vec!["accepted".to_string()]
-}
-
-fn error_code<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<i64>, D::Error> {
-    Option::<Value>::deserialize(deserializer)?
-        .map(|value| match value {
-            Value::String(value) => value.parse().map_err(serde::de::Error::custom),
-            Value::Number(value) => value
-                .as_i64()
-                .ok_or_else(|| serde::de::Error::custom("errorCode must be a signed integer")),
-            _ => Err(serde::de::Error::custom("errorCode must be a signed integer")),
-        })
-        .transpose()
 }

@@ -192,6 +192,29 @@ impl FixtureResult {
         self.rejections = rejections;
         self
     }
+
+    /// Records a newPayload response, including rejected payloads the fixture expected.
+    pub(crate) fn record_new_payload(&mut self, index: usize, response: &serde_json::Value) {
+        self.last_payload_status = response["status"].as_str().map(str::to_owned);
+        if matches!(self.last_payload_status.as_deref(), Some("INVALID" | "INVALID_BLOCK_HASH")) {
+            self.rejections.push(Rejection {
+                index,
+                hash: None,
+                error: response["validationError"].as_str().unwrap_or_default().to_owned(),
+            });
+        }
+    }
+
+    /// Records a client JSON-RPC rejection, after dispatch and transport failures were excluded.
+    pub(crate) fn record_new_payload_error(
+        &mut self,
+        index: usize,
+        code: i64,
+        error: impl std::fmt::Display,
+    ) {
+        self.last_payload_status = Some(format!("error {code}"));
+        self.rejections.push(Rejection { index, hash: None, error: error.to_string() });
+    }
 }
 
 /// Assert that all the given tests passed and print the results to stdout.

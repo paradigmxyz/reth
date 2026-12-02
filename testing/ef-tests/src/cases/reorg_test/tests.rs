@@ -1,8 +1,52 @@
 //! Regression tests for fixture scripts and the local-node lifecycle.
 
 use super::*;
-use crate::models::{ForkSpec, Header};
+use crate::models::{reorg::ReorgBlock, ForkSpec, Header};
+use alloy_consensus::{SignableTransaction, TxEip4844, TxLegacy};
+use alloy_eips::{eip2718::Encodable2718, eip4844::DATA_GAS_PER_BLOB};
+use alloy_primitives::{b256, Bloom, Signature};
+use alloy_rpc_types_engine::ExecutionPayloadV1;
 use alloy_transport::mock::Asserter;
+use tokio::time::Instant;
+
+fn block_response(hash: B256) -> Value {
+    json!(alloy_rpc_types_eth::Block::<alloy_rpc_types_eth::Transaction> {
+        header: alloy_rpc_types_eth::Header { hash, ..Default::default() },
+        ..Default::default()
+    })
+}
+
+fn transaction_response(block_hash: Option<B256>) -> Value {
+    json!(alloy_rpc_types_eth::Transaction {
+        inner: alloy_consensus::transaction::Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy::default().into_signed(Signature::new(
+                U256::ONE,
+                U256::ONE,
+                false
+            ))),
+            Address::ZERO,
+        ),
+        block_hash,
+        block_number: block_hash.map(|_| 1),
+        transaction_index: block_hash.map(|_| 0),
+        effective_gas_price: Some(0),
+        block_timestamp: None,
+    })
+}
+
+fn built_payload(parent_hash: B256) -> ExecutionPayloadV1 {
+    ExecutionPayloadV1::from_block_unchecked(
+        B256::repeat_byte(3),
+        &alloy_consensus::Block {
+            header: alloy_consensus::Header { parent_hash, ..Default::default() },
+            body: alloy_consensus::BlockBody {
+                transactions: Vec::<TxEnvelope>::new(),
+                ommers: Vec::new(),
+                withdrawals: None,
+            },
+        },
+    )
+}
 
 fn fixture() -> ReorgTest {
     let mut test = ReorgTest {
@@ -17,12 +61,9 @@ fn fixture() -> ReorgTest {
         blocks: BTreeMap::new(),
         steps: Vec::new(),
     };
-    test.genesis_block_header.hash =
-        fixture_chain_spec(&test.genesis_block_header, &test.pre, test.network, &test.config)
-            .unwrap()
-            .genesis_hash();
+    test.genesis_block_header.hash = test.chain_spec().unwrap().genesis_hash();
     for (label, byte) in [("a", 1), ("b", 2)] {
-        test.blocks.insert(label.into(), models::ReorgBlock { payload: PayloadRequest {
+        test.blocks.insert(label.into(), ReorgBlock { payload: PayloadRequest {
             new_payload_version: U64::from(1),
             params: vec![json!({"blockHash": B256::repeat_byte(byte), "blockNumber": "0x1", "transactions": ["0x0102"]})],
         } });
@@ -40,7 +81,7 @@ fn runner<'a>(
     Runner {
         test,
         chain_spec: spec,
-        eth: RpcClient::mocked(eth.clone()),
+        eth: RootProvider::new(RpcClient::mocked(eth.clone())),
         engine: RpcClient::mocked(engine.clone()),
         payload_builder: None,
         bound: BTreeMap::new(),
@@ -65,7 +106,7 @@ async fn first_matching_outcome_runs_its_branch_before_continuing() {
     .unwrap();
     let eth = Asserter::new();
     for byte in [2, 1, 2] {
-        eth.push_success(&json!({"hash": B256::repeat_byte(byte)}));
+        eth.push_success(&block_response(B256::repeat_byte(byte)));
     }
     let engine = Asserter::new();
     engine.push_success(&json!({"payloadStatus": {"status": "VALID"}, "payloadId": null}));
@@ -116,12 +157,20 @@ fn outcomes_check_hash_error_presence_payload_id_and_actual_head_movement() {
 async fn only_json_rpc_errors_can_match_rejections() {
     let asserter = Asserter::new();
     let client = RpcClient::mocked(asserter.clone());
-    let err = call(&client, "engine_newPayloadV1", json!([])).await.unwrap_err();
+    let err =
+        call("engine_newPayloadV1", client.request::<_, Value>("engine_newPayloadV1", json!([])))
+            .await
+            .unwrap_err();
     assert!(matches!(err, Error::Engine { .. }));
     asserter.push_failure(
         decode(&json!({"code": -38002, "message": "Invalid forkchoice state"})).unwrap(),
     );
-    let response = call(&client, "engine_forkchoiceUpdatedV1", json!([])).await.unwrap();
+    let response = call(
+        "engine_forkchoiceUpdatedV1",
+        client.request::<_, Value>("engine_forkchoiceUpdatedV1", json!([])),
+    )
+    .await
+    .unwrap();
     let test = fixture();
     let spec = ForkSpec::Merge.chain_spec_on(Default::default());
     let mut result = FixtureResult::new("test".into(), "Paris".into(), Ok(()));
@@ -144,7 +193,7 @@ async fn new_payload_rpc_errors_are_reported_and_run_their_selected_branch() {
     engine.push_failure(decode(&json!({"code": -32602, "message": "Invalid params"})).unwrap());
     let eth = Asserter::new();
     for _ in 0..2 {
-        eth.push_success(&json!({"hash": test.genesis_block_header.hash}));
+        eth.push_success(&block_response(test.genesis_block_header.hash));
     }
     let spec = ForkSpec::Merge.chain_spec_on(Default::default());
     let mut result = FixtureResult::new("test".into(), "Paris".into(), Ok(()));
@@ -205,28 +254,49 @@ async fn built_payloads_keep_fork_specific_parameters_when_resubmitted() {
         let test = fixture();
         let spec = fork.chain_spec_on(Default::default());
         let engine = Asserter::new();
-        let payload = json!({"blockHash": B256::repeat_byte(3), "parentHash": test.genesis_block_header.hash, "timestamp": "0x0", "prevRandao": B256::ZERO, "transactions": [], "blockAccessList": "0xc0"});
+        let mut payload = json!(built_payload(test.genesis_block_header.hash));
+        let blob_hashes = vec![
+            b256!("0100000000000000000000000000000000000000000000000000000000000000"),
+            B256::repeat_byte(1),
+        ];
+        if get_version >= 2 {
+            payload["withdrawals"] = json!([]);
+        }
+        if get_version >= 3 {
+            let tx = TxEip4844 { blob_versioned_hashes: blob_hashes.clone(), ..Default::default() }
+                .into_signed(Signature::new(U256::ONE, U256::ONE, false));
+            payload["transactions"] = json!([Bytes::from(TxEnvelope::from(tx).encoded_2718())]);
+            payload["blobGasUsed"] = json!(U64::from(2 * DATA_GAS_PER_BLOB));
+            payload["excessBlobGas"] = json!("0x0");
+        }
+        if get_version >= 6 {
+            payload["blockAccessList"] = json!("0xc0");
+            payload["slotNumber"] = json!("0x0");
+        }
         engine.push_success(&if get_version == 1 {
             payload.clone()
         } else {
-            json!({"executionPayload": payload, "executionRequests": []})
+            json!({"executionPayload": payload, "executionRequests": ["0x0001", "0x0102"]})
         });
         let mut result = FixtureResult::new("test".into(), "test".into(), Ok(()));
         let mut runner = runner(&test, &spec, &mut result, &Asserter::new(), &engine);
         runner.build = Some(Build {
-            id: json!("0x0000000000000001"),
-            attributes: json!({"timestamp": "0x0", "prevRandao": B256::ZERO, "parentBeaconBlockRoot": B256::ZERO}),
+            id: "0x0000000000000001".parse().unwrap(),
+            attributes: PayloadAttributes {
+                parent_beacon_block_root: Some(B256::ZERO),
+                ..Default::default()
+            },
         });
         runner.get_payload("built", U64::from(get_version), "genesis", &[], &[]).await.unwrap();
         let bound = runner.payload("built").unwrap();
         assert_eq!(bound.new_payload_version, U64::from(new_version));
         assert_eq!(bound.params[0], payload);
         if new_version >= 3 {
-            assert_eq!(bound.params[1], json!([]));
+            assert_eq!(bound.params[1], json!(blob_hashes));
             assert_eq!(bound.params[2], json!(B256::ZERO));
         }
         if new_version >= 4 {
-            assert_eq!(bound.params[3], json!([]));
+            assert_eq!(bound.params[3], json!(["0x0001", "0x0102"]));
         }
         assert_eq!(
             bound.params.len(),
@@ -246,10 +316,13 @@ async fn a_payload_missing_a_required_transaction_fails_without_resolving_it_aga
     let test = fixture();
     let spec = ForkSpec::Merge.chain_spec_on(Default::default());
     let engine = Asserter::new();
-    engine.push_success(&json!({"transactions": []}));
+    engine.push_success(&built_payload(test.genesis_block_header.hash));
     let mut result = FixtureResult::new("test".into(), "Paris".into(), Ok(()));
     let mut runner = runner(&test, &spec, &mut result, &Asserter::new(), &engine);
-    runner.build = Some(Build { id: json!("0x0000000000000001"), attributes: json!({}) });
+    runner.build = Some(Build {
+        id: "0x0000000000000001".parse().unwrap(),
+        attributes: PayloadAttributes::default(),
+    });
     let err = runner
         .get_payload(
             "built",
@@ -283,17 +356,23 @@ async fn observations_use_canonical_state_receipts_logs_and_pool_status() {
     let eth = Asserter::new();
     for value in [
         Value::Null,
-        json!({"hash": B256::repeat_byte(1)}),
+        block_response(B256::repeat_byte(1)),
         json!("0x0"),
         json!("0x0"),
         json!("0x"),
         json!(B256::ZERO),
-        json!({"blockHash": B256::repeat_byte(2), "status": "0x1"}),
+        json!({"blockHash": B256::repeat_byte(2), "status": "0x1", "type": "0x0", "transactionHash": keccak256([1, 2]), "gasUsed": "0x0", "from": address, "cumulativeGasUsed": "0x0", "logs": [], "logsBloom": Bloom::ZERO}),
         Value::Null,
-        json!([{"blockHash": B256::repeat_byte(2)}, {"blockHash": B256::repeat_byte(2)}]),
+        json!(vec![
+            alloy_rpc_types_eth::Log::<alloy_primitives::LogData> {
+                block_hash: Some(B256::repeat_byte(2)),
+                ..Default::default()
+            };
+            2
+        ]),
         json!(keccak256([1, 2])),
-        json!({"blockHash": B256::repeat_byte(2)}),
-        json!({"hash": B256::repeat_byte(2)}),
+        transaction_response(Some(B256::repeat_byte(2))),
+        block_response(B256::repeat_byte(2)),
     ] {
         eth.push_success(&value);
     }
@@ -309,17 +388,18 @@ async fn transaction_status_waits_for_the_preferred_outcome_then_accepts_a_fallb
     let spec = ForkSpec::Merge.chain_spec_on(Default::default());
     let eth = Asserter::new();
     eth.push_success(&Value::Null);
-    eth.push_success(&json!({"blockHash": null}));
+    eth.push_success(&transaction_response(None));
     let mut result = FixtureResult::new("test".into(), "Paris".into(), Ok(()));
     let runner = runner(&test, &spec, &mut result, &eth, &Asserter::new());
     let tx = TxRef { block: "a".into(), index: U64::ZERO };
     runner.assert_tx_status(&tx, &["pending".into(), "dropped".into()], None).await.unwrap();
     assert!(eth.read_q().is_empty());
-    for _ in 0..=20 {
+    for _ in 0..OBSERVATION_POLL.timeout.as_nanos() / OBSERVATION_POLL.interval.as_nanos() + 2 {
         eth.push_success(&Value::Null);
     }
+    let started = Instant::now();
     runner.assert_tx_status(&tx, &["pending".into(), "dropped".into()], None).await.unwrap();
-    assert!(eth.read_q().is_empty());
+    assert!(started.elapsed() >= OBSERVATION_POLL.timeout);
 }
 
 #[test]
@@ -367,4 +447,27 @@ fn reorg_script_builds_siblings_switches_head_and_stops_its_node() {
     shutdown.unwrap();
     verdict.unwrap();
     assert!(result.last_block_hash.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn transaction_status_rpc_errors_cannot_be_accepted_as_fallback_statuses() {
+    let test = fixture();
+    let spec = ForkSpec::Merge.chain_spec_on(Default::default());
+    let eth = Asserter::new();
+    eth.push_failure(decode(&json!({"code": -32603, "message": "Internal error"})).unwrap());
+    eth.push_success(&Value::Null);
+    let mut result = FixtureResult::new("test".into(), "Paris".into(), Ok(()));
+    let runner = runner(&test, &spec, &mut result, &eth, &Asserter::new());
+    let tx = TxRef { block: "a".into(), index: U64::ZERO };
+    let error = runner
+        .assert_tx_status(&tx, &["included".into(), "dropped".into()], None)
+        .await
+        .unwrap_err();
+    let Error::Engine { context, error } = error else { panic!("{error:?}") };
+    assert_eq!(context, "eth_getTransactionByHash");
+    assert_eq!(
+        error.downcast_ref::<TransportError>().unwrap().as_error_resp().unwrap().code,
+        -32603
+    );
+    assert_eq!(eth.read_q().len(), 1);
 }
