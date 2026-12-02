@@ -392,7 +392,7 @@ additional "satellite" protocols (e.g. `snap`) using negotiated `SharedCapabilit
 
 ## Message variants and versions
 
-- `NewPooledTransactionHashes` differs between ETH66 (`NewPooledTransactionHashes66`) and ETH68 (`NewPooledTransactionHashes68`).
+- `NewPooledTransactionHashes` differs between ETH66 (`NewPooledTransactionHashes66`), ETH68 (`NewPooledTransactionHashes68`) and ETH72 (`NewPooledTransactionHashes72`).
 - Starting with ETH67, `GetNodeData` and `NodeData` are removed (decoding them for >=67 yields an error).
 - Starting with ETH69:
   - `BlockRangeUpdate (0x11)` announces the historical block range served.
@@ -400,3 +400,9 @@ additional "satellite" protocols (e.g. `snap`) using negotiated `SharedCapabilit
 - Starting with ETH70 (EIP-7975):
   - Status reuses the ETH69 format (no additional block range fields).
   - Receipts continue to omit bloom; `GetReceipts`/`Receipts` add the eth/70 variants to support partial receipt ranges (`firstBlockReceiptIndex` and `lastBlockIncomplete`).
+- Starting with ETH71 (EIP-8159), `GetBlockAccessLists`/`BlockAccessLists` exchange block access lists.
+- Starting with ETH72 (EIP-8070), the default for reth:
+  - `PooledTransactions` carries blob transactions without their blobs; a blob transaction with blobs fails to decode.
+  - `NewPooledTransactionHashes72` adds the cell mask of the announced blob transactions.
+  - `GetCells`/`Cells` fetch the cells of blob transactions.
+- Starting with ETH73 (EIP-8408), `GetCells`/`Cells` carry a cell mask per transaction.
