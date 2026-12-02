@@ -112,6 +112,7 @@ use prune::prune_unlisted_outputs;
 use reth_chainspec::{EthChainSpec, EthereumHardfork, EthereumHardforks, MAINNET};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_cli_util::cancellation::CancellationToken;
+use reth_concurrency::sync::Runtime;
 use reth_config::config::Config;
 use reth_db::{init_db, Database};
 use reth_db_api::{tables, transaction::DbTx};
@@ -614,14 +615,16 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> DownloadCo
         .await?;
 
         reth_tasks::spawn_blocking(move || {
-            self.finalize_modular_download::<N>(
-                &selections,
-                &prepared,
-                preset,
-                &config_path,
-                &transaction_jars,
-            )?;
-            Ok(Some(prepared))
+            Runtime::new().run(move || {
+                self.finalize_modular_download::<N>(
+                    &selections,
+                    &prepared,
+                    preset,
+                    &config_path,
+                    &transaction_jars,
+                )?;
+                Ok(Some(prepared))
+            })
         })
         .await?
     }
@@ -1324,6 +1327,7 @@ mod tests {
     use reth_storage_api::metadata::keys;
     use std::ops::RangeInclusive;
     use tempfile::{tempdir, TempDir};
+    use tokio::runtime::Builder;
 
     #[derive(Parser)]
     struct CommandParser<T: Args> {
@@ -2398,34 +2402,38 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn minimal_restore_with_existing_archive_config() -> Result<()> {
-        let source = tempdir()?;
-        snapshot_db(&source)?.update(|tx| set_layout(tx, StorageSettings::v2()))?;
-        let target = tempdir()?;
-        let config_path = target.path().join("reth.toml");
-        let archive_config = "[prune.segments]\n";
-        fs::write(&config_path, archive_config)?;
+    #[test]
+    fn minimal_restore_with_existing_archive_config() -> Result<()> {
+        Runtime::new().run(|| {
+            Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let source = tempdir()?;
+                snapshot_db(&source)?.update(|tx| set_layout(tx, StorageSettings::v2()))?;
+                let target = tempdir()?;
+                let config_path = target.path().join("reth.toml");
+                let archive_config = "[prune.segments]\n";
+                fs::write(&config_path, archive_config)?;
 
-        restore_snapshot(&source, &target, SNAPSHOT_TIP, &["--minimal"]).await?;
+                restore_snapshot(&source, &target, SNAPSHOT_TIP, &["--minimal"]).await?;
 
-        assert_eq!(fs::read_to_string(config_path)?, archive_config);
-        let db = snapshot_db(&target)?;
-        let tx = db.tx()?;
-        for (segment, prune_mode) in [
-            (PruneSegment::SenderRecovery, PruneMode::Full),
-            (PruneSegment::Bodies, PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE)),
-        ] {
-            assert_eq!(
-                tx.get::<tables::PruneCheckpoints>(segment)?,
-                Some(PruneCheckpoint {
-                    prune_mode,
-                    ..PruneCheckpoint::pruned_through(SNAPSHOT_TIP)
-                }),
-                "{segment}"
-            );
-        }
-        Ok(())
+                assert_eq!(fs::read_to_string(config_path)?, archive_config);
+                let db = snapshot_db(&target)?;
+                let tx = db.tx()?;
+                for (segment, prune_mode) in [
+                    (PruneSegment::SenderRecovery, PruneMode::Full),
+                    (PruneSegment::Bodies, PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE)),
+                ] {
+                    assert_eq!(
+                        tx.get::<tables::PruneCheckpoints>(segment)?,
+                        Some(PruneCheckpoint {
+                            prune_mode,
+                            ..PruneCheckpoint::pruned_through(SNAPSHOT_TIP)
+                        }),
+                        "{segment}"
+                    );
+                }
+                Ok(())
+            })
+        })
     }
 
     pub(super) fn set_layout(tx: &impl DbTxMut, settings: impl serde::Serialize) {
