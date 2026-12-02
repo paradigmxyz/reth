@@ -1006,13 +1006,7 @@ fn compute_execution_overlay_inner<N: NodePrimitives>(
             Arc::make_mut(&mut parent_input).extend_block(&block);
             Arc::try_unwrap(parent_input).expect("Arc::make_mut leaves the child overlay unique")
         }
-        ComputeOverlayInput::MergeBlocks(blocks) => {
-            let mut overlay = ExecutionOverlay::default();
-            for block in blocks.iter().rev() {
-                overlay.extend_block(block);
-            }
-            overlay
-        }
+        ComputeOverlayInput::MergeBlocks(blocks) => ExecutionOverlay::from_blocks(&blocks),
     };
 
     let elapsed = started_at.elapsed();

@@ -85,6 +85,81 @@ pub struct ExecutionOverlay {
 }
 
 impl ExecutionOverlay {
+    /// Builds an overlay from `blocks`, ordered from newest to oldest.
+    ///
+    /// The first value seen for an account, slot or code hash is the newest, so older blocks
+    /// only fill entries that are still vacant, and their slots are skipped for an account whose
+    /// storage a newer block wiped. This yields the same overlay as extending an empty one with
+    /// each block from oldest to newest, without overwriting entries that newer blocks replace.
+    pub(crate) fn from_blocks<N: NodePrimitives>(blocks: &[ExecutedBlock<N>]) -> Self {
+        let mut overlay = Self {
+            block_hashes: blocks
+                .iter()
+                .rev()
+                .map(|block| block.recovered_block().num_hash())
+                .collect(),
+            // The newest block's accounts bound the entries it adds, and are all of them when it is
+            // the only block.
+            accounts: AddressMap::with_capacity_and_hasher(
+                blocks.first().map_or(0, |block| block.execution_output.state.state().len()),
+                Default::default(),
+            ),
+            ..Default::default()
+        };
+        let (accounts, storage, storage_wipes, code_hashes) = (
+            &mut overlay.accounts,
+            &mut overlay.storage,
+            &mut overlay.storage_wipes,
+            &mut overlay.code_hashes,
+        );
+
+        #[allow(unused_mut)]
+        let mut prepend_accounts_and_storage = || {
+            for block in blocks {
+                for (address, account) in block.execution_output.state.state() {
+                    if account.info != account.original_info {
+                        accounts.entry(*address).or_insert_with(|| account.info.clone());
+                    }
+                    // The destroying block's own slots are written after the wipe, so they are
+                    // kept, and only blocks older than it are shadowed.
+                    if !account.storage.is_empty() && !storage_wipes.contains(address) {
+                        let account_storage = storage.entry(*address).or_insert_with(|| {
+                            U256Map::with_capacity_and_hasher(
+                                account.storage.len(),
+                                Default::default(),
+                            )
+                        });
+                        for (slot, value) in &account.storage {
+                            account_storage.entry(*slot).or_insert(value.present_value);
+                        }
+                    }
+                    if account.was_destroyed() {
+                        storage_wipes.insert(*address);
+                    }
+                }
+            }
+        };
+        #[allow(unused_mut)]
+        let mut prepend_code_hashes = || {
+            for block in blocks {
+                for (hash, code) in &block.execution_output.state.contracts {
+                    code_hashes.entry(*hash).or_insert_with(|| code.clone());
+                }
+            }
+        };
+
+        #[cfg(feature = "rayon")]
+        rayon::join(prepend_accounts_and_storage, prepend_code_hashes);
+
+        #[cfg(not(feature = "rayon"))]
+        {
+            prepend_accounts_and_storage();
+            prepend_code_hashes();
+        }
+
+        overlay
+    }
+
     /// Returns the in-memory block hashes in ascending block-number order.
     pub const fn block_hashes(&self) -> &[BlockNumHash] {
         self.block_hashes.as_slice()
@@ -954,7 +1029,7 @@ mod tests {
     use reth_stages_types::{FinishCheckpoint, StageCheckpoint};
     use reth_storage_api::StageCheckpointWriter;
     use reth_trie::{BranchNodeCompact, HashedPostState, HashedStorage, Nibbles, SortedTrieData};
-    use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState};
+    use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
 
     fn with_unique_trie_data(
         block: &ExecutedBlock<EthPrimitives>,
@@ -1110,6 +1185,133 @@ mod tests {
         overlay.accounts.insert(address, Some(info.clone()));
         overlay.extend_state(&state);
         assert_eq!(overlay.accounts[&address], Some(info));
+    }
+
+    /// Returns `blocks` with their bundle states replaced by `states`, ordered from oldest to
+    /// newest.
+    fn blocks_with_states(states: Vec<BundleState>) -> Vec<ExecutedBlock<EthPrimitives>> {
+        TestBlockBuilder::eth()
+            .get_executed_blocks(0..states.len() as u64)
+            .zip(states)
+            .map(|(mut block, state)| {
+                let mut execution_output = (*block.execution_output).clone();
+                execution_output.state = state;
+                block.execution_output = Arc::new(execution_output);
+                block
+            })
+            .collect()
+    }
+
+    /// Builds the overlay of `blocks`, ordered from oldest to newest, both from newest to oldest
+    /// and by extending an empty overlay with each block in turn, and asserts that they match.
+    fn assert_from_blocks_matches_extend_block(blocks: &[ExecutedBlock<EthPrimitives>]) {
+        let mut expected = ExecutionOverlay::default();
+        for block in blocks {
+            expected.extend_block(block);
+        }
+        let newest_first = blocks.iter().rev().cloned().collect::<Vec<_>>();
+        let overlay = ExecutionOverlay::from_blocks(&newest_first);
+
+        assert_eq!(overlay.block_hashes, expected.block_hashes);
+        assert_eq!(overlay.accounts, expected.accounts);
+        assert_eq!(overlay.storage, expected.storage);
+        assert_eq!(overlay.storage_wipes, expected.storage_wipes);
+        assert_eq!(overlay.code_hashes, expected.code_hashes);
+    }
+
+    #[reth_concurrency::test]
+    fn execution_overlay_from_blocks_skips_storage_wiped_by_newer_block() {
+        let address = Address::with_last_byte(1);
+        let (old_slot, new_slot) = (U256::from(1), U256::from(2));
+        let account = |storage: &[(U256, u64)], status| {
+            BundleAccount::new(
+                None,
+                Some(AccountInfo::default().with_balance(U256::from(storage.len()))),
+                storage
+                    .iter()
+                    .map(|&(slot, value)| {
+                        (slot, StorageSlot::new_changed(U256::ZERO, U256::from(value)))
+                    })
+                    .collect(),
+                status,
+            )
+        };
+        let states = [
+            account(&[(old_slot, 1), (new_slot, 1)], AccountStatus::Changed),
+            account(&[(new_slot, 2)], AccountStatus::DestroyedChanged),
+        ]
+        .map(|account| BundleState {
+            state: AddressMap::from_iter([(address, account)]),
+            ..Default::default()
+        });
+        let blocks = blocks_with_states(states.into());
+
+        let overlay =
+            ExecutionOverlay::from_blocks(&blocks.iter().rev().cloned().collect::<Vec<_>>());
+        assert_eq!(overlay.storage[&address], U256Map::from_iter([(new_slot, U256::from(2))]));
+        assert_eq!(overlay.storage_value(address, old_slot), Some(U256::ZERO));
+        assert_from_blocks_matches_extend_block(&blocks);
+    }
+
+    #[reth_concurrency::test]
+    fn execution_overlay_from_blocks_matches_extend_block() {
+        const STATUSES: [AccountStatus; 5] = [
+            AccountStatus::Changed,
+            AccountStatus::InMemoryChange,
+            AccountStatus::Destroyed,
+            AccountStatus::DestroyedChanged,
+            AccountStatus::DestroyedAgain,
+        ];
+
+        // Small address, slot and code hash spaces make blocks overwrite, wipe and recreate each
+        // other's entries often.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for _ in 0..256 {
+            let block_count = 1 + next(8);
+            let states = (0..block_count)
+                .map(|block| {
+                    let mut state = BundleState::default();
+                    for _ in 0..next(6) {
+                        let address = Address::with_last_byte(next(8) as u8);
+                        let original_info =
+                            Some(AccountInfo::default().with_balance(U256::from(next(2))));
+                        let info = match next(3) {
+                            0 => None,
+                            1 => original_info.clone(),
+                            _ => Some(AccountInfo::default().with_nonce(block)),
+                        };
+                        let storage = (0..next(4))
+                            .map(|_| {
+                                (
+                                    U256::from(next(6)),
+                                    StorageSlot::new_changed(U256::ZERO, U256::from(next(4))),
+                                )
+                            })
+                            .collect();
+                        let status = STATUSES[next(STATUSES.len() as u64) as usize];
+                        state.state.insert(
+                            address,
+                            BundleAccount::new(original_info, info, storage, status),
+                        );
+                    }
+                    for _ in 0..next(3) {
+                        state.contracts.insert(
+                            B256::with_last_byte(next(4) as u8),
+                            Bytecode::new_raw(vec![block as u8].into()),
+                        );
+                    }
+                    state
+                })
+                .collect();
+
+            assert_from_blocks_matches_extend_block(&blocks_with_states(states));
+        }
     }
 
     #[reth_concurrency::test]
