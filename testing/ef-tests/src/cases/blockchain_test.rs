@@ -679,6 +679,7 @@ fn create_test_provider_factory(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::FixtureTransaction;
     use alloy_consensus::{BlockBody, Header, TxEip8141};
     use alloy_eips::eip8141::{Frame, FrameLimits, FrameMode};
     use alloy_primitives::{Address, Bytes, Sealable, U256};
@@ -786,12 +787,22 @@ mod tests {
         };
         let fixture = serde_json::from_value::<crate::models::Block>(json!({
             "rlp": Bytes::from(alloy_rlp::encode(&block)),
-            "transactions": [metadata.clone()]
+            "transactions": [metadata]
         }))
         .unwrap();
         let decoded =
             SealedBlock::<Block>::decode(&mut fixture.rlp.as_ref()).unwrap().try_recover().unwrap();
-        assert_eq!(fixture.transactions, Some(vec![metadata]));
+        let transactions = fixture.transactions.unwrap();
+        assert_eq!(transactions.len(), 1);
+        let FixtureTransaction::Frame(frame) = &transactions[0] else {
+            panic!("frame transaction was parsed as a normal transaction");
+        };
+        assert_eq!(frame.sender, sender);
+        assert_eq!(frame.nonce, U256::from(7));
+        assert_eq!(frame.nonce_keys.as_deref(), Some([U256::from(1)].as_slice()));
+        assert_eq!(frame.frames.len(), 1);
+        assert_eq!(frame.frames[0].mode, U256::from(FrameMode::Sender as u8));
+        assert_eq!(frame.frames[0].gas_limit, U256::from(100_000));
         assert_eq!(decoded.body().transactions, vec![tx]);
         assert_eq!(decoded.senders(), &[sender]);
     }
