@@ -5,8 +5,8 @@ use reth_execution_errors::StorageRootError;
 use reth_storage_api::{BlockNumReader, StorageChangeSetReader};
 use reth_storage_errors::provider::ProviderResult;
 use reth_trie::{
-    hashed_cursor::HashedPostStateCursorFactory, trie_cursor::InMemoryTrieCursorFactory,
-    HashedStorage, StorageRoot, TrieInputSorted,
+    hashed_cursor::HashedPostStateCursorFactory, keccak256_batch_with,
+    trie_cursor::InMemoryTrieCursorFactory, HashedStorage, StorageRoot, TrieInputSorted,
 };
 
 #[cfg(feature = "metrics")]
@@ -44,16 +44,19 @@ where
         return Ok(storage)
     }
 
-    for (BlockNumberAddress((_, storage_address)), storage_change) in
-        provider.storage_changesets_range(from..=tip)?
-    {
-        if storage_address == address {
-            let hashed_slot = keccak256(storage_change.key);
+    let changes = provider
+        .storage_changesets_range(from..=tip)?
+        .into_iter()
+        .filter(|(BlockNumberAddress((_, storage_address)), _)| *storage_address == address);
+    keccak256_batch_with(
+        changes,
+        |(_, storage_change)| storage_change.key,
+        |(_, storage_change), hashed_slot| {
             if let hash_map::Entry::Vacant(entry) = storage.storage.entry(hashed_slot) {
                 entry.insert(storage_change.value);
             }
-        }
-    }
+        },
+    );
 
     Ok(storage)
 }

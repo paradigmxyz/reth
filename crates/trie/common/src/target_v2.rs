@@ -1,8 +1,8 @@
 //! V2 proof targets and chunking.
 
-use crate::Nibbles;
+use crate::{keccak_batch::keccak256_batch_with, Nibbles};
 use alloc::vec::Vec;
-use alloy_primitives::{keccak256, map::B256Map, B256};
+use alloy_primitives::{map::B256Map, B256};
 use evm2::evm::AccountChanges;
 
 /// Target describes a proof target. For every proof target given, a proof calculator will calculate
@@ -133,30 +133,32 @@ impl MultiProofTargetsV2 {
     ) -> (Self, usize) {
         let mut targets = Self::default();
         let mut storage_target_count = 0;
-        for changes in changes {
-            if changes.selfdestructed {
-                continue
-            }
+        // Only accounts that get a target have their address hashed.
+        let changed = changes.into_iter().filter(|changes| {
+            !changes.selfdestructed &&
+                (changes.original != changes.current ||
+                    changes.storage.changed_slots().next().is_some())
+        });
+        keccak256_batch_with(
+            changed,
+            |changes| changes.address,
+            |changes, hashed_address| {
+                if changes.original != changes.current {
+                    targets.account_targets.push(ProofV2Target::new(hashed_address));
+                }
 
-            let storage_slots = changes
-                .storage
-                .changed_slots()
-                .map(|(key, _)| ProofV2Target::new(keccak256(B256::from(*key))))
-                .collect::<Vec<_>>();
-            let info_changed = changes.original != changes.current;
-            if !info_changed && storage_slots.is_empty() {
-                continue
-            }
-
-            let hashed_address = keccak256(changes.address);
-            if info_changed {
-                targets.account_targets.push(ProofV2Target::new(hashed_address));
-            }
-            if !storage_slots.is_empty() {
-                storage_target_count += storage_slots.len();
-                targets.storage_targets.insert(hashed_address, storage_slots);
-            }
-        }
+                let mut storage_slots = Vec::new();
+                keccak256_batch_with(
+                    changes.storage.changed_slots(),
+                    |(key, _)| B256::from(**key),
+                    |_, hashed_slot| storage_slots.push(ProofV2Target::new(hashed_slot)),
+                );
+                if !storage_slots.is_empty() {
+                    storage_target_count += storage_slots.len();
+                    targets.storage_targets.insert(hashed_address, storage_slots);
+                }
+            },
+        );
 
         (targets, storage_target_count)
     }
@@ -297,7 +299,7 @@ impl Iterator for ChunkedMultiProofTargetsV2 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::{Address, U256};
+    use alloy_primitives::{keccak256, Address, U256};
     use evm2::evm::{AccountInfo, StorageOverlay, StorageSlot, Tracked};
 
     fn overlay(slots: &[(u64, u64, u64)]) -> StorageOverlay {

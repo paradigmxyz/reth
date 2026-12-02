@@ -11,7 +11,10 @@ use reth_libmdbx::{
 };
 use reth_provider::{DBProvider, ExecutionOutcome};
 use reth_stages_api::StageError;
-use reth_trie::bundle_state::{AccountRevert, RevertToSlot};
+use reth_trie::{
+    bundle_state::{AccountRevert, RevertToSlot},
+    keccak256_batch_with,
+};
 use std::path::Path;
 use tracing::trace;
 
@@ -138,26 +141,23 @@ pub(super) fn inject_plain_wipe_slots<P: DBProvider, R>(
     // StorageKey in revm is U256, representing a plain EVM slot index.
     let mut preimage_entries = Vec::new();
     let mut seen_hashes = HashSet::new();
-    for account in state.bundle.state().values() {
-        for &slot_key in account.storage.keys() {
-            let plain = B256::from(slot_key);
-            let hashed = keccak256(plain);
+    let slot_keys = state.bundle.state().values().flat_map(|account| account.storage.keys()).chain(
+        state
+            .bundle
+            .reverts
+            .iter()
+            .flat_map(|block_reverts| block_reverts.iter())
+            .flat_map(|(_, revert)| revert.storage.keys()),
+    );
+    keccak256_batch_with(
+        slot_keys.map(|&slot_key| B256::from(slot_key)),
+        |plain| *plain,
+        |plain, hashed| {
             if seen_hashes.insert(hashed) {
                 preimage_entries.push((hashed, plain));
             }
-        }
-    }
-    for block_reverts in state.bundle.reverts.iter() {
-        for (_, revert) in block_reverts {
-            for &slot_key in revert.storage.keys() {
-                let plain = B256::from(slot_key);
-                let hashed = keccak256(plain);
-                if seen_hashes.insert(hashed) {
-                    preimage_entries.push((hashed, plain));
-                }
-            }
-        }
-    }
+        },
+    );
 
     // Pre-sort entries by hash key for optimal MDBX insert performance.
     preimage_entries.par_sort_unstable_by_key(|(hash, _)| *hash);
