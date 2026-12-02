@@ -3,12 +3,13 @@
 //! eth/72 peers send blob transaction bodies without their blobs. The body is still fetched by
 //! the [`TransactionFetcher`](crate::transactions::TransactionFetcher), while this fetcher requests
 //! the first half of the columns with `GetCells`, which hold the blobs, checks them against the
-//! body and hands the transaction back for the pool import.
+//! body and hands the transaction back for the pool import. Any other half needs a KZG recovery
+//! that recomputes every proof, about ten times the cost of validating the blobs.
 
 use super::{error::StoreError, unverified::UnverifiedBlobTx};
 use crate::transactions::{announcement::TransactionAnnouncement, PeerMetadata};
 use alloy_consensus::constants::EIP4844_TX_TYPE_ID;
-use alloy_eips::eip7594::{BlobCellMask, CELLS_PER_EXT_BLOB};
+use alloy_eips::eip7594::BlobCellMask;
 use alloy_primitives::{
     map::{hash_map::Entry, B256Map, FbBuildHasher, HashMap},
     B256,
@@ -19,17 +20,13 @@ use reth_eth_wire::{Cells, GetCells, NetworkPrimitives};
 use reth_metrics::{metrics::Counter, Metrics};
 use reth_network_api::PeerRequest;
 use reth_network_peers::PeerId;
-use reth_transaction_pool::PoolTransaction;
+use reth_transaction_pool::{blobstore::DATA_COLUMNS, PoolTransaction};
 use std::{
     cmp::Reverse,
     pin::Pin,
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-
-/// The first half of the columns, which hold the blobs. Any other half needs a KZG recovery that
-/// recomputes every proof, about ten times the cost of validating the blobs.
-pub(super) const DATA_COLUMNS: BlobCellMask = BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2);
 
 /// Most transactions waiting for their cells. This bounds the entries, while
 /// `MAX_BUFFERED_BYTES` bounds the bodies and cells they hold.

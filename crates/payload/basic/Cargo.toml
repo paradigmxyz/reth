@@ -42,6 +42,12 @@ metrics.workspace = true
 tracing.workspace = true
 serde.workspace = true
 
+[dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
+reth-ethereum-engine-primitives.workspace = true
+reth-provider = { workspace = true, features = ["test-utils"] }
+alloy-rpc-types-engine.workspace = true
+
 [features]
 fuzz = [
     "reth-execution-cache/fuzz",
@@ -55,4 +61,5 @@ fuzz = [
     "reth-chain-state/fuzz",
     "reth-metrics/fuzz",
     "reth-concurrency/fuzz",
+    "reth-provider/fuzz",
 ]
