@@ -13,7 +13,7 @@ use reth_db_api::{
     },
     table::{Compress, Decode, Decompress, DupSort, Encode, IntoVec, Table},
 };
-use reth_libmdbx::{Error as MDBXError, TransactionKind, WriteFlags, RO, RW};
+use reth_libmdbx::{Error as MDBXError, LockedCursor, TransactionKind, WriteFlags, RO, RW};
 use reth_storage_errors::db::{DatabaseErrorInfo, DatabaseWriteError, DatabaseWriteOperation};
 use std::{borrow::Cow, collections::Bound, marker::PhantomData, ops::RangeBounds};
 
@@ -415,6 +415,418 @@ impl<K: TransactionKind, T: DupSort> DbDupCursorRO<T> for Cursor<K, T> {
                 .map_err(|e| DatabaseError::Read(e.into()))
                 .and_then(|opt| opt.transpose()),
         )
+    }
+}
+
+/// A locked read-write MDBX cursor that holds the transaction mutex and reuses the cursor's
+/// internal compression buffer across a batch of operations.
+#[derive(Debug)]
+pub struct LockedWriteCursor<'a, T: Table> {
+    inner: LockedCursor<'a>,
+    buf: &'a mut Vec<u8>,
+    _dbi: PhantomData<T>,
+}
+
+impl<T: Table> LockedWriteCursor<'_, T> {
+    #[inline]
+    fn write_err(
+        &self,
+        e: MDBXError,
+        operation: DatabaseWriteOperation,
+        key: &[u8],
+    ) -> DatabaseError {
+        DatabaseWriteError { info: e.into(), operation, table_name: T::NAME, key: key.to_vec() }
+            .into()
+    }
+
+    /// Returns mutable access to the reusable compression buffer.
+    #[inline]
+    pub const fn buf_mut(&mut self) -> &mut Vec<u8> {
+        self.buf
+    }
+
+    /// Upserts a raw encoded key and a value compressed into the reusable buffer.
+    #[inline]
+    pub fn upsert_encoded(&mut self, key: &[u8], value: &T::Value) -> Result<(), DatabaseError> {
+        let data = if let Some(raw) = value.uncompressable_ref() {
+            raw
+        } else {
+            self.buf.clear();
+            value.compress_to_buf(self.buf);
+            self.buf.as_slice()
+        };
+        self.inner
+            .put(key, data, WriteFlags::UPSERT)
+            .map_err(|e| self.write_err(e, DatabaseWriteOperation::CursorUpsert, key))
+    }
+
+    /// Appends a raw encoded key and a value compressed into the reusable buffer.
+    #[inline]
+    pub fn append_encoded(&mut self, key: &[u8], value: &T::Value) -> Result<(), DatabaseError> {
+        let data = if let Some(raw) = value.uncompressable_ref() {
+            raw
+        } else {
+            self.buf.clear();
+            value.compress_to_buf(self.buf);
+            self.buf.as_slice()
+        };
+        self.inner
+            .put(key, data, WriteFlags::APPEND)
+            .map_err(|e| self.write_err(e, DatabaseWriteOperation::CursorAppend, key))
+    }
+
+    /// Overwrites the value at the current cursor position (which must match `key`) without a
+    /// second B-tree seek.
+    #[inline]
+    pub fn put_current_encoded(
+        &mut self,
+        key: &[u8],
+        value: &T::Value,
+    ) -> Result<(), DatabaseError> {
+        let data = if let Some(raw) = value.uncompressable_ref() {
+            raw
+        } else {
+            self.buf.clear();
+            value.compress_to_buf(self.buf);
+            self.buf.as_slice()
+        };
+        self.inner
+            .put(key, data, WriteFlags::CURRENT)
+            .map_err(|e| self.write_err(e, DatabaseWriteOperation::CursorUpsert, key))
+    }
+
+    /// Overwrites the value at the current cursor position (which must match `key`) with
+    /// already-compressed raw bytes, without a second B-tree seek.
+    #[inline]
+    pub fn put_current_raw(&mut self, key: &[u8], data: &[u8]) -> Result<(), DatabaseError> {
+        self.inner
+            .put(key, data, WriteFlags::CURRENT)
+            .map_err(|e| self.write_err(e, DatabaseWriteOperation::CursorUpsert, key))
+    }
+
+    /// Upserts a raw encoded key with already-compressed raw value bytes.
+    #[inline]
+    pub fn upsert_raw(&mut self, key: &[u8], data: &[u8]) -> Result<(), DatabaseError> {
+        self.inner
+            .put(key, data, WriteFlags::UPSERT)
+            .map_err(|e| self.write_err(e, DatabaseWriteOperation::CursorUpsert, key))
+    }
+
+    /// Seeks to `key` and returns its raw value bytes if present.
+    #[inline]
+    pub fn get_raw_exact(&mut self, key: &[u8]) -> Result<Option<&[u8]>, DatabaseError> {
+        self.inner.get_raw_exact(key).map_err(|e| DatabaseError::Read(e.into()))
+    }
+
+    /// Deletes `key` if it exists, without decoding the stored value.
+    #[inline]
+    pub fn delete_if_exists_raw(&mut self, key: &[u8]) -> Result<bool, DatabaseError> {
+        if self.inner.set_exists(key).map_err(|e| DatabaseError::Read(e.into()))? {
+            self.inner.del(WriteFlags::CURRENT).map_err(|e| DatabaseError::Delete(e.into()))?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+impl<T: DupSort> LockedWriteCursor<'_, T> {
+    /// Deletes all duplicates for `key` if `key` exists.
+    #[inline]
+    pub fn delete_all_dups_if_exists(&mut self, key: &[u8]) -> Result<bool, DatabaseError> {
+        if self.inner.set_exists(key).map_err(|e| DatabaseError::Read(e.into()))? {
+            self.inner.del(WriteFlags::NO_DUP_DATA).map_err(|e| DatabaseError::Delete(e.into()))?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Appends a duplicate entry using `WriteFlags::APPEND_DUP`.
+    #[inline]
+    pub fn append_dup_encoded(
+        &mut self,
+        key: &[u8],
+        value: &T::Value,
+    ) -> Result<(), DatabaseError> {
+        let data = if let Some(raw) = value.uncompressable_ref() {
+            raw
+        } else {
+            self.buf.clear();
+            value.compress_to_buf(self.buf);
+            self.buf.as_slice()
+        };
+        self.inner
+            .put(key, data, WriteFlags::APPEND_DUP)
+            .map_err(|e| self.write_err(e, DatabaseWriteOperation::CursorAppendDup, key))
+    }
+
+    /// Applies a strictly ascending sequence of fixed-width-subkey updates/deletes for a single
+    /// `DUPSORT` outer `key`.
+    pub fn write_sorted_dups_for_key<S, V, I, FEncode>(
+        &mut self,
+        key: &[u8],
+        key_known_empty: bool,
+        entries: I,
+        mut encode_val: FEncode,
+    ) -> Result<usize, DatabaseError>
+    where
+        S: AsRef<[u8]>,
+        I: IntoIterator<Item = (S, Option<V>)>,
+        FEncode: FnMut(&[u8], V, &mut Vec<u8>),
+    {
+        #[derive(Clone, Copy)]
+        enum State {
+            Unpositioned,
+            AtProcessed,
+            HasNext { at_cursor: bool },
+            AtEnd { key_exists: bool },
+        }
+
+        const MAX_SUBKEY_LEN: usize = 65;
+        const MAX_NEXT_STEPS: usize = 3;
+
+        let mut state =
+            if key_known_empty { State::AtEnd { key_exists: false } } else { State::Unpositioned };
+        let mut db_subkey_buf = [0u8; MAX_SUBKEY_LEN];
+        let mut count = 0usize;
+
+        'entry: for (subkey_holder, maybe_val) in entries {
+            count += 1;
+            let subkey = subkey_holder.as_ref();
+            let slen = subkey.len();
+            debug_assert!(slen <= MAX_SUBKEY_LEN);
+
+            if let State::AtEnd { key_exists } = state {
+                if let Some(val) = maybe_val {
+                    self.buf.clear();
+                    encode_val(subkey, val, self.buf);
+                    let flags =
+                        if key_exists { WriteFlags::APPEND_DUP } else { WriteFlags::UPSERT };
+                    self.inner.put(key, self.buf, flags).map_err(|e| {
+                        self.write_err(e, DatabaseWriteOperation::CursorUpsert, key)
+                    })?;
+                    state = State::AtEnd { key_exists: true };
+                }
+                continue;
+            }
+
+            if let State::HasNext { at_cursor } = state {
+                match subkey.cmp(&db_subkey_buf[..slen]) {
+                    std::cmp::Ordering::Less => {
+                        if let Some(val) = maybe_val {
+                            self.buf.clear();
+                            encode_val(subkey, val, self.buf);
+                            self.inner.put(key, self.buf, WriteFlags::UPSERT).map_err(|e| {
+                                self.write_err(e, DatabaseWriteOperation::CursorUpsert, key)
+                            })?;
+                            state = State::HasNext { at_cursor: false };
+                        }
+                        continue;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        if !at_cursor {
+                            let raw = self
+                                .inner
+                                .next_dup_raw()
+                                .map_err(|e| DatabaseError::Read(e.into()))?;
+                            debug_assert!(
+                                raw.is_some_and(|r| r.len() >= slen && &r[..slen] == subkey)
+                            );
+                            if let Some(val) = maybe_val {
+                                self.buf.clear();
+                                encode_val(subkey, val, self.buf);
+                                let unchanged = raw.is_some_and(|r| r == self.buf.as_slice());
+                                if !unchanged {
+                                    self.inner.put(key, self.buf, WriteFlags::CURRENT).map_err(
+                                        |e| {
+                                            self.write_err(
+                                                e,
+                                                DatabaseWriteOperation::CursorUpsert,
+                                                key,
+                                            )
+                                        },
+                                    )?;
+                                }
+                                state = State::AtProcessed;
+                            } else {
+                                self.inner
+                                    .del(WriteFlags::CURRENT)
+                                    .map_err(|e| DatabaseError::Delete(e.into()))?;
+                                state = State::Unpositioned;
+                            }
+                        } else if let Some(val) = maybe_val {
+                            self.buf.clear();
+                            encode_val(subkey, val, self.buf);
+                            let unchanged = self
+                                .inner
+                                .get_current_raw()
+                                .map_err(|e| DatabaseError::Read(e.into()))?
+                                .is_some_and(|r| r == self.buf.as_slice());
+                            if !unchanged {
+                                self.inner.put(key, self.buf, WriteFlags::CURRENT).map_err(
+                                    |e| {
+                                        self.write_err(e, DatabaseWriteOperation::CursorUpsert, key)
+                                    },
+                                )?;
+                            }
+                            state = State::AtProcessed;
+                        } else {
+                            self.inner
+                                .del(WriteFlags::CURRENT)
+                                .map_err(|e| DatabaseError::Delete(e.into()))?;
+                            state = State::Unpositioned;
+                        }
+                        continue;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        if !at_cursor {
+                            let _ = self
+                                .inner
+                                .next_dup_raw()
+                                .map_err(|e| DatabaseError::Read(e.into()))?;
+                        }
+                        state = State::AtProcessed;
+                    }
+                }
+            }
+
+            if matches!(state, State::AtProcessed) {
+                for _ in 0..MAX_NEXT_STEPS {
+                    match self.inner.next_dup_raw().map_err(|e| DatabaseError::Read(e.into()))? {
+                        None => {
+                            if let Some(val) = maybe_val {
+                                self.buf.clear();
+                                encode_val(subkey, val, self.buf);
+                                self.inner.put(key, self.buf, WriteFlags::APPEND_DUP).map_err(
+                                    |e| {
+                                        self.write_err(e, DatabaseWriteOperation::CursorUpsert, key)
+                                    },
+                                )?;
+                            }
+                            state = State::AtEnd { key_exists: true };
+                            continue 'entry;
+                        }
+                        Some(raw) => {
+                            let raw_subkey = &raw[..slen.min(raw.len())];
+                            match subkey.cmp(raw_subkey) {
+                                std::cmp::Ordering::Less => {
+                                    db_subkey_buf[..slen].copy_from_slice(raw_subkey);
+                                    if let Some(val) = maybe_val {
+                                        self.buf.clear();
+                                        encode_val(subkey, val, self.buf);
+                                        self.inner.put(key, self.buf, WriteFlags::UPSERT).map_err(
+                                            |e| {
+                                                self.write_err(
+                                                    e,
+                                                    DatabaseWriteOperation::CursorUpsert,
+                                                    key,
+                                                )
+                                            },
+                                        )?;
+                                        state = State::HasNext { at_cursor: false };
+                                    } else {
+                                        state = State::HasNext { at_cursor: true };
+                                    }
+                                    continue 'entry;
+                                }
+                                std::cmp::Ordering::Equal => {
+                                    if let Some(val) = maybe_val {
+                                        self.buf.clear();
+                                        encode_val(subkey, val, self.buf);
+                                        let unchanged = raw == self.buf.as_slice();
+                                        if !unchanged {
+                                            self.inner
+                                                .put(key, self.buf, WriteFlags::CURRENT)
+                                                .map_err(|e| {
+                                                    self.write_err(
+                                                        e,
+                                                        DatabaseWriteOperation::CursorUpsert,
+                                                        key,
+                                                    )
+                                                })?;
+                                        }
+                                        state = State::AtProcessed;
+                                    } else {
+                                        self.inner
+                                            .del(WriteFlags::CURRENT)
+                                            .map_err(|e| DatabaseError::Delete(e.into()))?;
+                                        state = State::Unpositioned;
+                                    }
+                                    continue 'entry;
+                                }
+                                std::cmp::Ordering::Greater => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            match self
+                .inner
+                .get_both_range_raw(key, subkey)
+                .map_err(|e| DatabaseError::Read(e.into()))?
+            {
+                None => {
+                    if let Some(val) = maybe_val {
+                        self.buf.clear();
+                        encode_val(subkey, val, self.buf);
+                        self.inner.put(key, self.buf, WriteFlags::UPSERT).map_err(|e| {
+                            self.write_err(e, DatabaseWriteOperation::CursorUpsert, key)
+                        })?;
+                        state = State::AtEnd { key_exists: true };
+                    } else {
+                        state = State::AtEnd { key_exists: false };
+                    }
+                }
+                Some(raw) => {
+                    let raw_subkey = &raw[..slen.min(raw.len())];
+                    if raw_subkey == subkey {
+                        if let Some(val) = maybe_val {
+                            self.buf.clear();
+                            encode_val(subkey, val, self.buf);
+                            let unchanged = raw == self.buf.as_slice();
+                            if !unchanged {
+                                self.inner.put(key, self.buf, WriteFlags::CURRENT).map_err(
+                                    |e| {
+                                        self.write_err(e, DatabaseWriteOperation::CursorUpsert, key)
+                                    },
+                                )?;
+                            }
+                            state = State::AtProcessed;
+                        } else {
+                            self.inner
+                                .del(WriteFlags::CURRENT)
+                                .map_err(|e| DatabaseError::Delete(e.into()))?;
+                            state = State::Unpositioned;
+                        }
+                    } else {
+                        debug_assert!(subkey < raw_subkey);
+                        db_subkey_buf[..slen].copy_from_slice(raw_subkey);
+                        if let Some(val) = maybe_val {
+                            self.buf.clear();
+                            encode_val(subkey, val, self.buf);
+                            self.inner.put(key, self.buf, WriteFlags::UPSERT).map_err(|e| {
+                                self.write_err(e, DatabaseWriteOperation::CursorUpsert, key)
+                            })?;
+                            state = State::HasNext { at_cursor: false };
+                        } else {
+                            state = State::HasNext { at_cursor: true };
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(count)
+    }
+}
+
+impl<T: Table> Cursor<RW, T> {
+    /// Acquires the underlying transaction lock for a batch of raw MDBX cursor operations.
+    #[inline]
+    pub fn lock_write(&mut self) -> LockedWriteCursor<'_, T> {
+        LockedWriteCursor { inner: self.inner.lock(), buf: &mut self.buf, _dbi: PhantomData }
     }
 }
 

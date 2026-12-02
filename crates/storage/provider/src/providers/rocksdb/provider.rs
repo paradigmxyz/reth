@@ -5,6 +5,7 @@ use alloy_primitives::{
     map::{AddressMap, HashMap},
     Address, BlockNumber, TxNumber, B256,
 };
+use evm2::block::bundle_state::AccountInfoRevert;
 use itertools::Itertools;
 use metrics::Label;
 use parking_lot::Mutex;
@@ -13,8 +14,9 @@ use reth_concurrency::sync::rayon::prelude::*;
 use reth_db_api::{
     database_metrics::DatabaseMetrics,
     models::{
-        sharded_key::NUM_OF_INDICES_IN_SHARD, storage_sharded_key::StorageShardedKey, ShardedKey,
-        StorageSettings,
+        sharded_key::{ShardedKeyAddressEncoded, NUM_OF_INDICES_IN_SHARD},
+        storage_sharded_key::{StorageShardedKey, StorageShardedKeyEncoded},
+        ShardedKey, StorageSettings,
     },
     table::{Compress, Decode, Decompress, Encode, Table},
     tables, BlockNumberList, DatabaseError,
@@ -32,7 +34,6 @@ use rocksdb::{
     WriteBatchWithTransaction, WriteBufferManager, WriteOptions, DB, DEFAULT_COLUMN_FAMILY_NAME,
 };
 use std::{
-    collections::BTreeMap,
     fmt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -576,6 +577,22 @@ impl RocksDBProviderInner {
         match self {
             Self::ReadWrite { db, .. } => db.get_cf(cf, key),
             Self::Secondary { db, .. } => db.get_cf(cf, key),
+        }
+    }
+
+    /// Gets multiple values from a column family using `RocksDB` batched multi-get.
+    fn batched_multi_get_cf<'a, K>(
+        &self,
+        cf: &rocksdb::ColumnFamily,
+        keys: &'a [K],
+        sorted_input: bool,
+    ) -> Vec<Result<Option<rocksdb::DBPinnableSlice<'_>>, rocksdb::Error>>
+    where
+        K: AsRef<[u8]> + 'a,
+    {
+        match self {
+            Self::ReadWrite { db, .. } => db.batched_multi_get_cf(cf, keys, sorted_input),
+            Self::Secondary { db, .. } => db.batched_multi_get_cf(cf, keys, sorted_input),
         }
     }
 
@@ -1541,94 +1558,386 @@ impl RocksDBProvider {
         tx_nums: &[TxNumber],
         ctx: &RocksDBWriteCtx,
     ) -> ProviderResult<()> {
-        let mut batch = self.batch();
+        let cf = self.get_cf_handle::<tables::TransactionHashNumbers>()?;
+        let total_txs: usize =
+            blocks.iter().map(|b| b.recovered_block().body().transaction_count()).sum();
+        let mut batch = WriteBatchWithTransaction::<true>::with_capacity_bytes(total_txs * 48);
+        let mut val_buf = Vec::with_capacity(16);
+
         for (block, &first_tx_num) in blocks.iter().zip(tx_nums) {
             let body = block.recovered_block().body();
             for (tx_num, transaction) in (first_tx_num..).zip(body.transactions_iter()) {
-                batch.put::<tables::TransactionHashNumbers>(*transaction.tx_hash(), &tx_num)?;
+                val_buf.clear();
+                tx_num.compress_to_buf(&mut val_buf);
+                batch.put_cf(cf, transaction.tx_hash().as_slice(), &val_buf);
             }
         }
-        ctx.pending_batches.lock().push(batch.into_inner());
+        ctx.pending_batches.lock().push(batch);
         Ok(())
     }
 
     /// Writes account history indices for the given blocks.
     ///
-    /// Derives history indices from reverts (same source as changesets) to ensure consistency.
+    /// Derives history indices directly from reverts without materializing `PlainStateReverts`.
     #[instrument(level = "debug", target = "providers::rocksdb", skip_all)]
     fn write_account_history<N: reth_node_types::NodePrimitives>(
         &self,
         blocks: &[ExecutedBlock<N>],
         ctx: &RocksDBWriteCtx,
     ) -> ProviderResult<()> {
-        let mut batch = self.batch();
-        let mut account_history: BTreeMap<Address, Vec<u64>> = BTreeMap::new();
+        let cf = self.get_cf_handle::<tables::AccountsHistory>()?;
+        let est_entries: usize = blocks
+            .iter()
+            .map(|b| b.execution_outcome().state.reverts.iter().map(Vec::len).sum::<usize>())
+            .sum();
 
-        for (block_idx, block) in blocks.iter().enumerate() {
-            let block_number = ctx.first_block_number + block_idx as u64;
-            let reverts = block.execution_outcome().state.reverts.to_plain_state_reverts();
+        if est_entries == 0 {
+            ctx.pending_batches.lock().push(WriteBatchWithTransaction::<true>::default());
+            return Ok(());
+        }
 
-            // Iterate through account reverts - these are exactly the accounts that have
-            // changesets written, ensuring history indices match changeset entries.
-            for account_block_reverts in reverts.accounts {
-                for (address, _) in account_block_reverts {
-                    account_history.entry(address).or_default().push(block_number);
+        let single_block_fast =
+            blocks.len() == 1 && blocks[0].execution_outcome().state.reverts.len() == 1;
+
+        let mut keys: Vec<ShardedKeyAddressEncoded>;
+        let (block_nums, ranges): (Vec<u64>, Vec<u32>) = if single_block_fast {
+            let block_number = ctx.first_block_number;
+            let transition = &blocks[0].execution_outcome().state.reverts[0];
+            keys = Vec::with_capacity(transition.len());
+            for (address, revert_account) in transition {
+                if !matches!(revert_account.account, AccountInfoRevert::DoNothing) {
+                    keys.push(ShardedKey::last(*address).encode());
+                }
+            }
+            if keys.len() >= 4096 {
+                keys.par_sort_unstable_by(Ord::cmp);
+            } else {
+                keys.sort_unstable();
+            }
+            (vec![block_number], Vec::new())
+        } else {
+            let mut raw_entries: Vec<(Address, u64)> = Vec::with_capacity(est_entries);
+            for (block_idx, block) in blocks.iter().enumerate() {
+                let block_number = ctx.first_block_number + block_idx as u64;
+                for transition in block.execution_outcome().state.reverts.iter() {
+                    for (address, revert_account) in transition {
+                        if !matches!(revert_account.account, AccountInfoRevert::DoNothing) {
+                            raw_entries.push((*address, block_number));
+                        }
+                    }
+                }
+            }
+            if raw_entries.len() >= 4096 {
+                raw_entries.par_sort_unstable_by(Ord::cmp);
+            } else {
+                raw_entries.sort_unstable();
+            }
+            keys = Vec::with_capacity(raw_entries.len());
+            let mut bn = Vec::with_capacity(raw_entries.len());
+            let mut rng = Vec::with_capacity(raw_entries.len() + 1);
+            let mut i = 0;
+            while i < raw_entries.len() {
+                let addr = raw_entries[i].0;
+                rng.push(bn.len() as u32);
+                keys.push(ShardedKey::last(addr).encode());
+                while i < raw_entries.len() && raw_entries[i].0 == addr {
+                    bn.push(raw_entries[i].1);
+                    i += 1;
+                }
+            }
+            rng.push(bn.len() as u32);
+            (bn, rng)
+        };
+
+        if keys.is_empty() {
+            ctx.pending_batches.lock().push(WriteBatchWithTransaction::<true>::default());
+            return Ok(());
+        }
+
+        const PAR_THRESHOLD: usize = 1024;
+        let mut batch = WriteBatchWithTransaction::<true>::with_capacity_bytes(keys.len() * 80);
+
+        if keys.len() <= PAR_THRESHOLD {
+            let existing = self.0.batched_multi_get_cf(cf, &keys, true);
+            let mut val_buf = Vec::with_capacity(256);
+            for (idx, (key, existing_res)) in keys.iter().zip(existing).enumerate() {
+                let pinned = existing_res.map_err(|e| {
+                    ProviderError::Database(DatabaseError::Read(DatabaseErrorInfo {
+                        message: e.to_string().into(),
+                        code: -1,
+                    }))
+                })?;
+                let indices: &[u64] = if single_block_fast {
+                    &block_nums
+                } else {
+                    &block_nums[ranges[idx] as usize..ranges[idx + 1] as usize]
+                };
+                if try_append_roaring_treemap_bytes(pinned.as_deref(), indices, &mut val_buf) {
+                    batch.put_cf(cf, key, &val_buf);
+                } else {
+                    let shards = append_history_shard_slow(pinned.as_deref(), indices)?;
+                    for (highest, shard_bytes) in shards {
+                        let mut k = *key;
+                        k[20..28].copy_from_slice(&highest.to_be_bytes());
+                        batch.put_cf(cf, k, &shard_bytes);
+                    }
+                }
+            }
+        } else {
+            let chunk_size = (keys.len() / 8).clamp(512, 2048);
+            let num_chunks = keys.len().div_ceil(chunk_size);
+            let chunk_outputs = (0..num_chunks)
+                .into_par_iter()
+                .map(|c| {
+                    let start = c * chunk_size;
+                    let end = (start + chunk_size).min(keys.len());
+                    let chunk_keys = &keys[start..end];
+                    let existing = self.0.batched_multi_get_cf(cf, chunk_keys, true);
+                    let mut arena = Vec::with_capacity(chunk_keys.len() * 48);
+                    let mut puts: Vec<(ShardedKeyAddressEncoded, u32, u32)> =
+                        Vec::with_capacity(chunk_keys.len());
+                    let mut tmp_buf = Vec::with_capacity(256);
+
+                    for (offset, (key, existing_res)) in chunk_keys.iter().zip(existing).enumerate()
+                    {
+                        let idx = start + offset;
+                        let pinned = existing_res.map_err(|e| {
+                            ProviderError::Database(DatabaseError::Read(DatabaseErrorInfo {
+                                message: e.to_string().into(),
+                                code: -1,
+                            }))
+                        })?;
+                        let indices: &[u64] = if single_block_fast {
+                            &block_nums
+                        } else {
+                            &block_nums[ranges[idx] as usize..ranges[idx + 1] as usize]
+                        };
+                        if try_append_roaring_treemap_bytes(
+                            pinned.as_deref(),
+                            indices,
+                            &mut tmp_buf,
+                        ) {
+                            let s = arena.len() as u32;
+                            arena.extend_from_slice(&tmp_buf);
+                            let e = arena.len() as u32;
+                            puts.push((*key, s, e));
+                        } else {
+                            let shards = append_history_shard_slow(pinned.as_deref(), indices)?;
+                            for (highest, shard_bytes) in shards {
+                                let mut k = *key;
+                                k[20..28].copy_from_slice(&highest.to_be_bytes());
+                                let s = arena.len() as u32;
+                                arena.extend_from_slice(&shard_bytes);
+                                let e = arena.len() as u32;
+                                puts.push((k, s, e));
+                            }
+                        }
+                    }
+                    Ok((arena, puts))
+                })
+                .collect::<ProviderResult<Vec<_>>>()?;
+
+            for (arena, puts) in chunk_outputs {
+                for (key, s, e) in puts {
+                    batch.put_cf(cf, key, &arena[s as usize..e as usize]);
                 }
             }
         }
 
-        // Write account history using proper shard append logic
-        for (address, indices) in account_history {
-            batch.append_account_history_shard(address, indices)?;
-        }
-        ctx.pending_batches.lock().push(batch.into_inner());
+        ctx.pending_batches.lock().push(batch);
         Ok(())
     }
 
     /// Writes storage history indices for the given blocks.
     ///
-    /// Derives history indices from reverts (same source as changesets) to ensure consistency.
+    /// Derives history indices directly from reverts without materializing `PlainStateReverts`.
     #[instrument(level = "debug", target = "providers::rocksdb", skip_all)]
     fn write_storage_history<N: reth_node_types::NodePrimitives>(
         &self,
         blocks: &[ExecutedBlock<N>],
         ctx: &RocksDBWriteCtx,
     ) -> ProviderResult<()> {
-        let mut storage_history: BTreeMap<(Address, B256), Vec<u64>> = BTreeMap::new();
+        let cf = self.get_cf_handle::<tables::StoragesHistory>()?;
+        let est_entries: usize = blocks
+            .iter()
+            .map(|b| {
+                b.execution_outcome()
+                    .state
+                    .reverts
+                    .iter()
+                    .map(|t| t.iter().map(|(_, acc)| acc.storage.len()).sum::<usize>())
+                    .sum::<usize>()
+            })
+            .sum();
 
-        for (block_idx, block) in blocks.iter().enumerate() {
-            let block_number = ctx.first_block_number + block_idx as u64;
-            let reverts = block.execution_outcome().state.reverts.to_plain_state_reverts();
+        if est_entries == 0 {
+            ctx.pending_batches.lock().push(WriteBatchWithTransaction::<true>::default());
+            return Ok(());
+        }
 
-            // Iterate through storage reverts - these are exactly the slots that have
-            // changesets written, ensuring history indices match changeset entries.
-            for storage_block_reverts in reverts.storage {
-                for revert in storage_block_reverts {
-                    for (slot, _) in revert.storage_revert {
-                        let plain_key = B256::from(slot);
-                        storage_history
-                            .entry((revert.address, plain_key))
-                            .or_default()
-                            .push(block_number);
+        let single_block_fast =
+            blocks.len() == 1 && blocks[0].execution_outcome().state.reverts.len() == 1;
+
+        let mut keys: Vec<StorageShardedKeyEncoded>;
+        let (block_nums, ranges): (Vec<u64>, Vec<u32>) = if single_block_fast {
+            let block_number = ctx.first_block_number;
+            let transition = &blocks[0].execution_outcome().state.reverts[0];
+            keys = Vec::with_capacity(est_entries);
+            for (address, revert_account) in transition {
+                if revert_account.storage.is_empty() {
+                    continue;
+                }
+                for &slot in revert_account.storage.keys() {
+                    let mut encoded = [0u8; 60];
+                    encoded[..20].copy_from_slice(address.as_slice());
+                    encoded[20..52].copy_from_slice(&slot.to_be_bytes::<32>());
+                    encoded[52..60].copy_from_slice(&u64::MAX.to_be_bytes());
+                    keys.push(encoded);
+                }
+            }
+            if keys.len() >= 4096 {
+                keys.par_sort_unstable_by(Ord::cmp);
+            } else {
+                keys.sort_unstable();
+            }
+            (vec![block_number], Vec::new())
+        } else {
+            let mut raw_entries: Vec<((Address, B256), u64)> = Vec::with_capacity(est_entries);
+            for (block_idx, block) in blocks.iter().enumerate() {
+                let block_number = ctx.first_block_number + block_idx as u64;
+                for transition in block.execution_outcome().state.reverts.iter() {
+                    for (address, revert_account) in transition {
+                        if revert_account.storage.is_empty() {
+                            continue;
+                        }
+                        for &slot in revert_account.storage.keys() {
+                            raw_entries.push(((*address, B256::from(slot)), block_number));
+                        }
                     }
+                }
+            }
+            if raw_entries.len() >= 4096 {
+                raw_entries.par_sort_unstable_by(Ord::cmp);
+            } else {
+                raw_entries.sort_unstable();
+            }
+            keys = Vec::with_capacity(raw_entries.len());
+            let mut bn = Vec::with_capacity(raw_entries.len());
+            let mut rng = Vec::with_capacity(raw_entries.len() + 1);
+            let mut i = 0;
+            while i < raw_entries.len() {
+                let pair = raw_entries[i].0;
+                rng.push(bn.len() as u32);
+                let mut encoded = [0u8; 60];
+                encoded[..20].copy_from_slice(pair.0.as_slice());
+                encoded[20..52].copy_from_slice(pair.1.as_slice());
+                encoded[52..60].copy_from_slice(&u64::MAX.to_be_bytes());
+                keys.push(encoded);
+                while i < raw_entries.len() && raw_entries[i].0 == pair {
+                    bn.push(raw_entries[i].1);
+                    i += 1;
+                }
+            }
+            rng.push(bn.len() as u32);
+            (bn, rng)
+        };
+
+        if keys.is_empty() {
+            ctx.pending_batches.lock().push(WriteBatchWithTransaction::<true>::default());
+            return Ok(());
+        }
+
+        const PAR_THRESHOLD: usize = 512;
+        let mut batch = WriteBatchWithTransaction::<true>::with_capacity_bytes(keys.len() * 112);
+
+        if keys.len() <= PAR_THRESHOLD {
+            let existing = self.0.batched_multi_get_cf(cf, &keys, true);
+            let mut val_buf = Vec::with_capacity(256);
+            for (idx, (key, existing_res)) in keys.iter().zip(existing).enumerate() {
+                let pinned = existing_res.map_err(|e| {
+                    ProviderError::Database(DatabaseError::Read(DatabaseErrorInfo {
+                        message: e.to_string().into(),
+                        code: -1,
+                    }))
+                })?;
+                let indices: &[u64] = if single_block_fast {
+                    &block_nums
+                } else {
+                    &block_nums[ranges[idx] as usize..ranges[idx + 1] as usize]
+                };
+                if try_append_roaring_treemap_bytes(pinned.as_deref(), indices, &mut val_buf) {
+                    batch.put_cf(cf, key, &val_buf);
+                } else {
+                    let shards = append_history_shard_slow(pinned.as_deref(), indices)?;
+                    for (highest, shard_bytes) in shards {
+                        let mut k = *key;
+                        k[52..60].copy_from_slice(&highest.to_be_bytes());
+                        batch.put_cf(cf, k, &shard_bytes);
+                    }
+                }
+            }
+        } else {
+            let chunk_size = (keys.len() / 8).clamp(512, 2048);
+            let num_chunks = keys.len().div_ceil(chunk_size);
+            let chunk_outputs = (0..num_chunks)
+                .into_par_iter()
+                .map(|c| {
+                    let start = c * chunk_size;
+                    let end = (start + chunk_size).min(keys.len());
+                    let chunk_keys = &keys[start..end];
+                    let existing = self.0.batched_multi_get_cf(cf, chunk_keys, true);
+                    let mut arena = Vec::with_capacity(chunk_keys.len() * 48);
+                    let mut puts: Vec<(StorageShardedKeyEncoded, u32, u32)> =
+                        Vec::with_capacity(chunk_keys.len());
+                    let mut tmp_buf = Vec::with_capacity(256);
+
+                    for (offset, (key, existing_res)) in chunk_keys.iter().zip(existing).enumerate()
+                    {
+                        let idx = start + offset;
+                        let pinned = existing_res.map_err(|e| {
+                            ProviderError::Database(DatabaseError::Read(DatabaseErrorInfo {
+                                message: e.to_string().into(),
+                                code: -1,
+                            }))
+                        })?;
+                        let indices: &[u64] = if single_block_fast {
+                            &block_nums
+                        } else {
+                            &block_nums[ranges[idx] as usize..ranges[idx + 1] as usize]
+                        };
+                        if try_append_roaring_treemap_bytes(
+                            pinned.as_deref(),
+                            indices,
+                            &mut tmp_buf,
+                        ) {
+                            let s = arena.len() as u32;
+                            arena.extend_from_slice(&tmp_buf);
+                            let e = arena.len() as u32;
+                            puts.push((*key, s, e));
+                        } else {
+                            let shards = append_history_shard_slow(pinned.as_deref(), indices)?;
+                            for (highest, shard_bytes) in shards {
+                                let mut k = *key;
+                                k[52..60].copy_from_slice(&highest.to_be_bytes());
+                                let s = arena.len() as u32;
+                                arena.extend_from_slice(&shard_bytes);
+                                let e = arena.len() as u32;
+                                puts.push((k, s, e));
+                            }
+                        }
+                    }
+                    Ok((arena, puts))
+                })
+                .collect::<ProviderResult<Vec<_>>>()?;
+
+            for (arena, puts) in chunk_outputs {
+                for (key, s, e) in puts {
+                    batch.put_cf(cf, key, &arena[s as usize..e as usize]);
                 }
             }
         }
 
-        let shard_puts = storage_history
-            .into_par_iter()
-            .map(|((address, slot), indices)| {
-                self.storage_history_shards_to_put(address, slot, indices)
-            })
-            .collect::<ProviderResult<Vec<_>>>()?;
-
-        let mut batch = self.batch();
-        for shards in shard_puts {
-            for (key, shard) in shards {
-                batch.put::<tables::StoragesHistory>(key, &shard)?;
-            }
-        }
-        ctx.pending_batches.lock().push(batch.into_inner());
+        ctx.pending_batches.lock().push(batch);
         Ok(())
     }
 
@@ -1678,6 +1987,167 @@ impl RocksDBProvider {
 
         Ok(shards)
     }
+}
+
+/// Standard `RoaringBitmap` cookie when no run containers are present.
+const ROARING_SERIAL_COOKIE_NO_RUNCONTAINER: u32 = 12346;
+
+/// Fast-path binary append for serialized `BlockNumberList` (`RoaringTreemap`) shards.
+///
+/// Produces bytes identical to decompress + append + `compress_to_buf` without allocating a
+/// `RoaringTreemap`, `BTreeMap`, or container vectors. Returns false when any precondition is not
+/// met so the caller falls back to full deserialization.
+#[inline]
+pub(crate) fn try_append_roaring_treemap_bytes(
+    existing: Option<&[u8]>,
+    indices: &[u64],
+    out_buf: &mut Vec<u8>,
+) -> bool {
+    let n = indices.len();
+    if n == 0 || n > NUM_OF_INDICES_IN_SHARD {
+        return false;
+    }
+    if n > 1 && !indices.windows(2).all(|w| w[0] < w[1]) {
+        return false;
+    }
+
+    let first = indices[0];
+    let last = indices[n - 1];
+    if (first >> 16) != (last >> 16) {
+        return false;
+    }
+    let high32 = (first >> 32) as u32;
+    let mid16 = ((first >> 16) & 0xFFFF) as u16;
+
+    let raw = match existing {
+        None => None,
+        Some(b) if b.len() == 8 && b == [0u8; 8] => None,
+        Some(b) => Some(b),
+    };
+
+    match raw {
+        None => {
+            out_buf.clear();
+            out_buf.reserve(28 + n * 2);
+            out_buf.extend_from_slice(&1u64.to_le_bytes());
+            out_buf.extend_from_slice(&high32.to_le_bytes());
+            out_buf.extend_from_slice(&ROARING_SERIAL_COOKIE_NO_RUNCONTAINER.to_le_bytes());
+            out_buf.extend_from_slice(&1u32.to_le_bytes());
+            out_buf.extend_from_slice(&mid16.to_le_bytes());
+            out_buf.extend_from_slice(&((n - 1) as u16).to_le_bytes());
+            out_buf.extend_from_slice(&16u32.to_le_bytes());
+            for &b in indices {
+                out_buf.extend_from_slice(&(b as u16).to_le_bytes());
+            }
+        }
+        Some(raw) => {
+            if raw.len() < 28 {
+                return false;
+            }
+            let num_bitmaps = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+            if num_bitmaps != 1 {
+                return false;
+            }
+            let existing_high32 = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            if existing_high32 != high32 {
+                return false;
+            }
+            let cookie = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+            if cookie != ROARING_SERIAL_COOKIE_NO_RUNCONTAINER {
+                return false;
+            }
+            let num_containers = u32::from_le_bytes(raw[16..20].try_into().unwrap()) as usize;
+            if num_containers == 0 {
+                return false;
+            }
+            let desc_start = 20usize;
+            let Some(data_start) =
+                num_containers.checked_mul(8).and_then(|v| desc_start.checked_add(v))
+            else {
+                return false;
+            };
+            if raw.len() < data_start {
+                return false;
+            }
+
+            let mut total_len = 0usize;
+            let mut last_card = 0usize;
+            for i in 0..num_containers {
+                let card_off = desc_start + i * 4 + 2;
+                let card = u16::from_le_bytes(raw[card_off..card_off + 2].try_into().unwrap())
+                    as usize +
+                    1;
+                total_len += card;
+                last_card = card;
+            }
+            if total_len + n > NUM_OF_INDICES_IN_SHARD {
+                return false;
+            }
+            if raw.len() != data_start + total_len * 2 {
+                return false;
+            }
+
+            let last_desc_off = desc_start + (num_containers - 1) * 4;
+            let last_container_key =
+                u16::from_le_bytes(raw[last_desc_off..last_desc_off + 2].try_into().unwrap());
+            if last_container_key != mid16 {
+                return false;
+            }
+
+            let prev_max_low16 =
+                u16::from_le_bytes(raw[raw.len() - 2..raw.len()].try_into().unwrap());
+            if (first as u16) <= prev_max_low16 {
+                return false;
+            }
+
+            out_buf.clear();
+            out_buf.reserve(raw.len() + n * 2);
+            out_buf.extend_from_slice(raw);
+            let new_last_card_minus_1 = (last_card + n - 1) as u16;
+            out_buf[last_desc_off + 2..last_desc_off + 4]
+                .copy_from_slice(&new_last_card_minus_1.to_le_bytes());
+            for &b in indices {
+                out_buf.extend_from_slice(&(b as u16).to_le_bytes());
+            }
+        }
+    }
+    true
+}
+
+/// Slow fallback for appending history indices when deserialization or shard splitting is needed.
+fn append_history_shard_slow(
+    existing: Option<&[u8]>,
+    indices: &[u64],
+) -> ProviderResult<Vec<(u64, Vec<u8>)>> {
+    let mut last_shard = existing
+        .and_then(|raw| BlockNumberList::decompress(raw).ok())
+        .unwrap_or_else(BlockNumberList::empty);
+
+    last_shard.append(indices.iter().copied()).map_err(ProviderError::other)?;
+
+    if last_shard.len() <= NUM_OF_INDICES_IN_SHARD as u64 {
+        let mut buf = Vec::new();
+        last_shard.compress_to_buf(&mut buf);
+        return Ok(vec![(u64::MAX, buf)]);
+    }
+
+    let chunks = last_shard.iter().chunks(NUM_OF_INDICES_IN_SHARD);
+    let mut chunks_peekable = chunks.into_iter().peekable();
+    let mut shards = Vec::new();
+
+    while let Some(chunk) = chunks_peekable.next() {
+        let shard = BlockNumberList::new_pre_sorted(chunk);
+        let highest_block_number = if chunks_peekable.peek().is_some() {
+            shard.iter().next_back().expect("chunks does not return empty list")
+        } else {
+            u64::MAX
+        };
+        let mut buf = Vec::new();
+        shard.compress_to_buf(&mut buf);
+        shards.push((highest_block_number, buf));
+    }
+
+    Ok(shards)
 }
 
 /// A point-in-time read snapshot of the `RocksDB` database.
@@ -3175,6 +3645,36 @@ const fn current_file_descriptor_limit() -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_try_append_roaring_treemap_bytes_matches_roaring() {
+        let mut buf = Vec::new();
+        assert!(try_append_roaring_treemap_bytes(None, &[42], &mut buf));
+        assert_eq!(buf, BlockNumberList::new_pre_sorted([42]).to_bytes());
+        assert!(try_append_roaring_treemap_bytes(None, &[1, 5, 100, 65535], &mut buf));
+        assert_eq!(buf, BlockNumberList::new_pre_sorted([1, 5, 100, 65535]).to_bytes());
+        let existing = BlockNumberList::new_pre_sorted([10, 20, 30]).to_bytes();
+        assert!(try_append_roaring_treemap_bytes(Some(&existing), &[31, 50, 999], &mut buf));
+        let mut exp_list = BlockNumberList::new_pre_sorted([10, 20, 30]);
+        exp_list.append([31, 50, 999]).unwrap();
+        assert_eq!(buf, exp_list.to_bytes());
+        let existing_multi = BlockNumberList::new_pre_sorted([1, 2, 70000, 70005]).to_bytes();
+        assert!(try_append_roaring_treemap_bytes(Some(&existing_multi), &[70010, 70020], &mut buf));
+        let mut exp_multi = BlockNumberList::new_pre_sorted([1, 2, 70000, 70005]);
+        exp_multi.append([70010, 70020]).unwrap();
+        assert_eq!(buf, exp_multi.to_bytes());
+        assert!(!try_append_roaring_treemap_bytes(Some(&existing), &[65536], &mut buf));
+        assert!(!try_append_roaring_treemap_bytes(None, &[65535, 65536], &mut buf));
+        assert!(!try_append_roaring_treemap_bytes(Some(&existing), &[30], &mut buf));
+        assert!(!try_append_roaring_treemap_bytes(Some(&existing), &[40, 40], &mut buf));
+        let almost_full: Vec<u64> = (0..NUM_OF_INDICES_IN_SHARD as u64).collect();
+        let almost_full_bytes = BlockNumberList::new_pre_sorted(almost_full).to_bytes();
+        assert!(!try_append_roaring_treemap_bytes(
+            Some(&almost_full_bytes),
+            &[NUM_OF_INDICES_IN_SHARD as u64],
+            &mut buf
+        ));
+    }
+
     use super::*;
     use crate::providers::HistoryInfo;
     use alloy_primitives::{Address, Bytes, TxHash, B256};

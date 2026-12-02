@@ -33,7 +33,7 @@ use alloy_eips::BlockHashOrNumber;
 use alloy_primitives::{
     keccak256,
     map::{hash_map, AddressMap, AddressSet, B256Map, HashMap},
-    Address, BlockHash, BlockNumber, StorageKey, StorageValue, TxHash, TxNumber, B256,
+    Address, BlockHash, BlockNumber, StorageKey, StorageValue, TxHash, TxNumber, B256, U256,
 };
 use itertools::Itertools;
 use parking_lot::RwLock;
@@ -48,7 +48,7 @@ use reth_db_api::{
         BlockNumberAddressRange, ShardedKey, StorageBeforeTx, StorageSettings,
         StoredBlockBodyIndices,
     },
-    table::Table,
+    table::{Compress, Decompress, Encode, Table},
     tables,
     transaction::{DbTx, DbTxMut},
     BlockNumberList,
@@ -76,7 +76,7 @@ use reth_storage_overlay::OverlayManager;
 use reth_trie::{
     bundle_state::{PlainStateReverts, PlainStorageChangeset, PlainStorageRevert, StateChangeset},
     updates::{StorageTrieUpdatesSorted, TrieUpdatesSorted},
-    HashedPostStateSorted, SortedTrieData,
+    BranchNodeCompact, HashedPostStateSorted, Nibbles, SortedTrieData,
 };
 use reth_trie_db::{DatabaseStorageTrieCursor, TrieTableAdapter};
 use smallvec::SmallVec;
@@ -89,6 +89,147 @@ use std::{
     sync::{Arc, OnceLock},
 };
 use tracing::{debug, instrument, trace};
+
+/// Hashed storage slices (one per block) for a single address.
+type HashedSlices<'a> = SmallVec<[&'a [(B256, U256)]; 4]>;
+/// Storage trie update slices (one per block) for a single hashed address.
+type TrieSlices<'a> = SmallVec<[&'a [(Nibbles, Option<BranchNodeCompact>)]; 4]>;
+/// Changed account and storage history keys captured while writing reverts.
+type V1DirectHistory = (Vec<(Address, BlockNumber)>, Vec<((Address, B256), BlockNumber)>);
+
+/// Threshold above which parallel sorting is worth rayon dispatch overhead.
+const PAR_SORT_THRESHOLD: usize = 4096;
+
+#[inline]
+fn sort_unstable_by_key_adaptive<T: Send, K: Ord>(slice: &mut [T], f: impl Fn(&T) -> K + Sync) {
+    if slice.len() >= PAR_SORT_THRESHOLD {
+        slice.par_sort_unstable_by_key(f);
+    } else {
+        slice.sort_unstable_by_key(f);
+    }
+}
+
+#[inline]
+fn sort_by_key_adaptive<T: Send, K: Ord>(slice: &mut [T], f: impl Fn(&T) -> K + Sync) {
+    if slice.len() >= PAR_SORT_THRESHOLD {
+        slice.par_sort_by_key(f);
+    } else {
+        slice.sort_by_key(f);
+    }
+}
+
+/// Downcasts a generic database transaction to the concrete MDBX RW transaction at zero runtime
+/// cost (resolved at monomorphization time via `TypeId`).
+#[inline]
+fn as_mdbx_rw<TX: 'static>(tx: &TX) -> Option<&reth_db::mdbx::tx::Tx<reth_db::mdbx::RW>> {
+    (tx as &dyn std::any::Any).downcast_ref::<reth_db::mdbx::tx::Tx<reth_db::mdbx::RW>>()
+}
+
+/// Streams (key, &value) in sorted key order from priority-ordered slices (index 0 = highest
+/// priority) without cloning K or V.
+fn kway_merge_sorted_refs<'a, K, V>(
+    slices: impl IntoIterator<Item = &'a [(K, V)]>,
+) -> impl Iterator<Item = (&'a K, &'a V)>
+where
+    K: Ord + 'a,
+    V: 'a,
+{
+    slices
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .enumerate()
+        .map(|(i, s)| s.iter().map(move |(k, v)| (i, k, v)))
+        .kmerge_by(|(i1, k1, _), (i2, k2, _)| (k1, i1) < (k2, i2))
+        .dedup_by(|(_, k1, _), (_, k2, _)| *k1 == *k2)
+        .map(|(_, k, v)| (k, v))
+}
+
+/// Streams `(key, &value)` in sorted key order from priority-ordered `left_slices`, excluding keys
+/// present in `right_slices` unless at least one right value equals the winning left value.
+fn kway_merge_disjoint_sorted_refs<'a, K, V>(
+    left_slices: impl IntoIterator<Item = &'a [(K, V)]>,
+    right_slices: impl IntoIterator<Item = &'a [(K, V)]>,
+) -> impl Iterator<Item = (&'a K, &'a V)>
+where
+    K: Ord + 'a,
+    V: PartialEq + 'a,
+{
+    let mut right_entries = right_slices
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.iter())
+        .kmerge_by(|(left_key, _), (right_key, _)| left_key < right_key)
+        .peekable();
+
+    left_slices
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .enumerate()
+        .map(|(i, s)| s.iter().map(move |(k, v)| (i, k, v)))
+        .kmerge_by(|(i1, k1, _), (i2, k2, _)| (k1, i1) < (k2, i2))
+        .dedup_by(|(_, k1, _), (_, k2, _)| *k1 == *k2)
+        .filter_map(move |(_, key, value)| {
+            while let Some((right_key, _)) = right_entries.peek().copied() {
+                if right_key >= key {
+                    break
+                }
+                right_entries.next();
+            }
+
+            let mut has_mask = false;
+            let mut has_equal_mask = false;
+            while let Some((right_key, right_value)) = right_entries.peek().copied() {
+                if right_key != key {
+                    break
+                }
+                has_mask = true;
+                if !has_equal_mask {
+                    has_equal_mask = right_value == value;
+                }
+                right_entries.next();
+            }
+
+            if has_mask && !has_equal_mask {
+                return None
+            }
+
+            Some((key, value))
+        })
+}
+
+/// Yields `(key, block_numbers_iter)` runs from a sorted `[(K, BlockNumber)]` slice.
+struct GroupedHistoryRuns<'a, K> {
+    items: &'a [(K, BlockNumber)],
+    pos: usize,
+}
+
+impl<'a, K: Copy + Eq> GroupedHistoryRuns<'a, K> {
+    const fn new(items: &'a [(K, BlockNumber)]) -> Self {
+        Self { items, pos: 0 }
+    }
+}
+
+impl<'a, K: Copy + Eq> Iterator for GroupedHistoryRuns<'a, K> {
+    type Item =
+        (K, std::iter::Map<std::slice::Iter<'a, (K, BlockNumber)>, fn(&(K, BlockNumber)) -> u64>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.items.len() {
+            return None;
+        }
+        let start = self.pos;
+        let key = self.items[start].0;
+        let mut end = start + 1;
+        while end < self.items.len() && self.items[end].0 == key {
+            end += 1;
+        }
+        self.pos = end;
+        const fn get_block<K>(item: &(K, BlockNumber)) -> u64 {
+            item.1
+        }
+        Some((key, self.items[start..end].iter().map(get_block as fn(&(K, BlockNumber)) -> u64)))
+    }
+}
 
 /// Determines the commit order for database operations.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -699,59 +840,79 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                 );
             }
 
-            for (i, block) in blocks.iter().enumerate() {
-                let recovered_block = block.recovered_block();
-
+            // Batch MDBX-only block metadata writes across all blocks to reuse cursors.
+            if !blocks.is_empty() {
                 let start = Instant::now();
-                self.insert_block_mdbx_only(recovered_block, tx_nums[i])?;
+                self.insert_blocks_mdbx_only_batch(blocks, &tx_nums)?;
                 timings.insert_block += start.elapsed();
-
-                if save_mode.with_state() {
-                    let execution_output = block.execution_outcome();
-                    let sf_ctx =
-                        sf_ctx.expect("static file context exists when blocks are persisted");
-
-                    // Write state and changesets to the database.
-                    // Must be written after blocks because of the receipt lookup.
-                    // Skip receipts/account changesets if they're being written to static files.
-                    let start = Instant::now();
-                    self.write_state(
-                        WriteStateInput::Single {
-                            outcome: execution_output,
-                            block: recovered_block.number(),
-                        },
-                        OriginalValuesKnown::No,
-                        StateWriteConfig {
-                            write_receipts: !sf_ctx.write_receipts,
-                            write_account_changesets: !sf_ctx.write_account_changesets,
-                            write_storage_changesets: !sf_ctx.write_storage_changesets,
-                        },
-                    )?;
-                    timings.write_state += start.elapsed();
-                }
             }
 
-            // Write all hashed state and trie updates in single batches.
-            // This reduces cursor open/close overhead from N calls to 1.
+            // Write per-block state and changesets (reusing cursors across blocks).
+            // In legacy v1 mode, also capture changed account/storage keys directly while writing
+            // reverts so update_history_indices avoids re-reading MDBX changeset tables.
+            let mut v1_direct_history: Option<V1DirectHistory> = None;
+
+            if !blocks.is_empty() && save_mode.with_state() {
+                let sf_ctx = sf_ctx.expect("static file context exists when blocks are persisted");
+                let state_config = StateWriteConfig {
+                    write_receipts: !sf_ctx.write_receipts,
+                    write_account_changesets: !sf_ctx.write_account_changesets,
+                    write_storage_changesets: !sf_ctx.write_storage_changesets,
+                };
+                let storage_settings = self.cached_storage_settings();
+
+                let start = Instant::now();
+                if storage_settings.use_hashed_state() &&
+                    !state_config.write_receipts &&
+                    !state_config.write_account_changesets &&
+                    !state_config.write_storage_changesets
+                {
+                    // Storage v2 fast path: only new bytecodes need MDBX writes.
+                    if blocks.iter().any(|b| !b.execution_outcome().state.contracts.is_empty()) {
+                        let mut owned_contracts = Vec::new();
+                        for block in blocks {
+                            for (h, b) in &block.execution_outcome().state.contracts {
+                                owned_contracts.push((*h, Bytecode(b.clone())));
+                            }
+                        }
+                        if owned_contracts.len() > 1 {
+                            sort_unstable_by_key_adaptive(&mut owned_contracts, |(h, _)| *h);
+                        }
+                        self.write_bytecodes(owned_contracts)?;
+                    }
+                } else if !storage_settings.storage_v2 &&
+                    !storage_settings.use_hashed_state() &&
+                    state_config.write_account_changesets &&
+                    state_config.write_storage_changesets &&
+                    !state_config.write_receipts
+                {
+                    // Legacy v1 fast path: reuse cursors across all blocks and record history keys
+                    // directly from the written reverts.
+                    v1_direct_history = Some(self.write_v1_blocks_state_batch(blocks)?);
+                } else {
+                    for block in blocks {
+                        self.write_state(
+                            WriteStateInput::Single {
+                                outcome: block.execution_outcome(),
+                                block: block.recovered_block().number(),
+                            },
+                            OriginalValuesKnown::No,
+                            state_config,
+                        )?;
+                    }
+                }
+                timings.write_state += start.elapsed();
+            }
+
+            // Write all hashed state and trie updates in single batches directly by reference,
+            // avoiding intermediate cloned HashedPostStateSorted / TrieUpdatesSorted allocations.
             if save_mode.with_state() && !state_trie_blocks.is_empty() {
                 let start = Instant::now();
-                let batch = ExecutedBlock::hashed_state_refs(state_trie_blocks);
-                let mask = ExecutedBlock::hashed_state_refs(state_trie_masking_blocks);
-                let merged_hashed_state =
-                    HashedPostStateSorted::disjointed_merge_batch(&batch, &mask);
-                if !merged_hashed_state.is_empty() {
-                    self.write_hashed_state(&merged_hashed_state)?;
-                }
+                self.write_hashed_state_batch(state_trie_blocks, state_trie_masking_blocks)?;
                 timings.write_hashed_state += start.elapsed();
 
                 let start = Instant::now();
-                let batch = ExecutedBlock::trie_updates_refs(state_trie_blocks);
-                let mask = ExecutedBlock::trie_updates_refs(state_trie_masking_blocks);
-                let merged_trie =
-                    Arc::new(TrieUpdatesSorted::disjointed_merge_batch(&batch, &mask));
-                if !merged_trie.is_empty() {
-                    self.write_trie_updates_sorted(&merged_trie)?;
-                }
+                self.write_trie_updates_batch(state_trie_blocks, state_trie_masking_blocks)?;
                 timings.write_trie_updates += start.elapsed();
             }
 
@@ -760,7 +921,18 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
                 let Some(first_number) = first_number
             {
                 let start = Instant::now();
-                self.update_history_indices(first_number..=last_block_number)?;
+                if let Some((mut changed_accounts, mut changed_storages)) = v1_direct_history {
+                    if blocks.len() > 1 {
+                        sort_unstable_by_key_adaptive(&mut changed_accounts, |(a, b)| (*a, *b));
+                        sort_unstable_by_key_adaptive(&mut changed_storages, |((a, k), b)| {
+                            (*a, *k, *b)
+                        });
+                    }
+                    self.insert_account_history_index(GroupedHistoryRuns::new(&changed_accounts))?;
+                    self.insert_storage_history_index(GroupedHistoryRuns::new(&changed_storages))?;
+                } else {
+                    self.update_history_indices(first_number..=last_block_number)?;
+                }
                 timings.update_history_indices = start.elapsed();
             }
 
@@ -809,69 +981,597 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
         Ok(())
     }
 
-    /// Writes MDBX-only data for a block (indices, lookups, and senders if configured for MDBX).
-    ///
-    /// SF data (headers, transactions, senders if SF, receipts if SF) must be written separately.
-    #[instrument(level = "debug", target = "providers::db", skip_all)]
-    fn insert_block_mdbx_only(
+    /// Batched version of `insert_block_mdbx_only` that reuses MDBX cursors across all
+    /// blocks in a `save_blocks` call.
+    fn insert_blocks_mdbx_only_batch(
         &self,
-        block: &RecoveredBlock<BlockTy<N>>,
-        first_tx_num: TxNumber,
-    ) -> ProviderResult<StoredBlockBodyIndices> {
+        blocks: &[ExecutedBlock<N::Primitives>],
+        tx_nums: &[TxNumber],
+    ) -> ProviderResult<()> {
+        // TransactionSenders (when stored in MDBX)
         if self.prune_modes.sender_recovery.is_none_or(|m| !m.is_full()) &&
             EitherWriterDestination::senders(self).is_database()
         {
             let start = Instant::now();
-            let tx_nums_iter = std::iter::successors(Some(first_tx_num), |n| Some(n + 1));
-            let mut cursor = self.tx.cursor_write::<tables::TransactionSenders>()?;
-            for (tx_num, sender) in tx_nums_iter.zip(block.senders_iter().copied()) {
-                cursor.append(tx_num, &sender)?;
+            if let Some(mdbx_tx) = as_mdbx_rw(self.tx_ref()) {
+                let mut cursor = mdbx_tx.cursor_write::<tables::TransactionSenders>()?;
+                let mut locked = cursor.lock_write();
+                for (i, block) in blocks.iter().enumerate() {
+                    for (tx_num, sender) in
+                        (tx_nums[i]..).zip(block.recovered_block().senders_iter())
+                    {
+                        locked.append_encoded(&tx_num.to_be_bytes(), sender)?;
+                    }
+                }
+            } else {
+                let mut cursor = self.tx.cursor_write::<tables::TransactionSenders>()?;
+                for (i, block) in blocks.iter().enumerate() {
+                    let tx_nums_iter = std::iter::successors(Some(tx_nums[i]), |n| Some(n + 1));
+                    for (tx_num, sender) in
+                        tx_nums_iter.zip(block.recovered_block().senders_iter().copied())
+                    {
+                        cursor.append(tx_num, &sender)?;
+                    }
+                }
             }
             self.metrics
                 .record_duration(metrics::Action::InsertTransactionSenders, start.elapsed());
         }
 
-        let block_number = block.number();
-        let tx_count = block.body().transaction_count() as u64;
-
-        let start = Instant::now();
-        self.tx.put::<tables::HeaderNumbers>(block.hash(), block_number)?;
-        self.metrics.record_duration(metrics::Action::InsertHeaderNumbers, start.elapsed());
-
-        self.write_block_body_indices(block_number, block.body(), first_tx_num, tx_count)?;
-
-        Ok(StoredBlockBodyIndices { first_tx_num, tx_count })
-    }
-
-    /// Writes MDBX block body indices (`BlockBodyIndices`, `TransactionBlocks`,
-    /// `Ommers`/`Withdrawals`).
-    fn write_block_body_indices(
-        &self,
-        block_number: BlockNumber,
-        body: &BodyTy<N>,
-        first_tx_num: TxNumber,
-        tx_count: u64,
-    ) -> ProviderResult<()> {
-        // MDBX: BlockBodyIndices
-        let start = Instant::now();
-        self.tx
-            .cursor_write::<tables::BlockBodyIndices>()?
-            .append(block_number, &StoredBlockBodyIndices { first_tx_num, tx_count })?;
-        self.metrics.record_duration(metrics::Action::InsertBlockBodyIndices, start.elapsed());
-
-        // MDBX: TransactionBlocks (last tx -> block mapping)
-        if tx_count > 0 {
+        // HeaderNumbers (hash -> block_number)
+        {
             let start = Instant::now();
-            self.tx
-                .cursor_write::<tables::TransactionBlocks>()?
-                .append(first_tx_num + tx_count - 1, &block_number)?;
-            self.metrics.record_duration(metrics::Action::InsertTransactionBlocks, start.elapsed());
+            if blocks.len() == 1 {
+                let rb = blocks[0].recovered_block();
+                self.tx.put::<tables::HeaderNumbers>(rb.hash(), rb.number())?;
+            } else {
+                let mut entries: SmallVec<[(B256, BlockNumber); 16]> =
+                    SmallVec::with_capacity(blocks.len());
+                for block in blocks {
+                    let rb = block.recovered_block();
+                    entries.push((rb.hash(), rb.number()));
+                }
+                entries.sort_unstable_by_key(|(h, _)| *h);
+                if let Some(mdbx_tx) = as_mdbx_rw(self.tx_ref()) {
+                    let mut cursor = mdbx_tx.cursor_write::<tables::HeaderNumbers>()?;
+                    let mut locked = cursor.lock_write();
+                    for (hash, num) in entries {
+                        locked.upsert_encoded(hash.as_slice(), &num)?;
+                    }
+                } else {
+                    let mut cursor = self.tx.cursor_write::<tables::HeaderNumbers>()?;
+                    for (hash, num) in entries {
+                        cursor.upsert(hash, &num)?;
+                    }
+                }
+            }
+            self.metrics.record_duration(metrics::Action::InsertHeaderNumbers, start.elapsed());
         }
 
-        // MDBX: Ommers/Withdrawals
-        self.storage.writer().write_block_bodies(self, vec![(block_number, Some(body))])?;
+        // BlockBodyIndices
+        {
+            let start = Instant::now();
+            if let Some(mdbx_tx) = as_mdbx_rw(self.tx_ref()) {
+                let mut cursor = mdbx_tx.cursor_write::<tables::BlockBodyIndices>()?;
+                let mut locked = cursor.lock_write();
+                for (i, block) in blocks.iter().enumerate() {
+                    let rb = block.recovered_block();
+                    let tx_count = rb.body().transaction_count() as u64;
+                    locked.append_encoded(
+                        &rb.number().to_be_bytes(),
+                        &StoredBlockBodyIndices { first_tx_num: tx_nums[i], tx_count },
+                    )?;
+                }
+            } else {
+                let mut cursor = self.tx.cursor_write::<tables::BlockBodyIndices>()?;
+                for (i, block) in blocks.iter().enumerate() {
+                    let rb = block.recovered_block();
+                    let tx_count = rb.body().transaction_count() as u64;
+                    cursor.append(
+                        rb.number(),
+                        &StoredBlockBodyIndices { first_tx_num: tx_nums[i], tx_count },
+                    )?;
+                }
+            }
+            self.metrics.record_duration(metrics::Action::InsertBlockBodyIndices, start.elapsed());
+        }
+
+        // TransactionBlocks (last tx -> block mapping)
+        {
+            let start = Instant::now();
+            let mut any_tx = false;
+            if let Some(mdbx_tx) = as_mdbx_rw(self.tx_ref()) {
+                let mut cursor = mdbx_tx.cursor_write::<tables::TransactionBlocks>()?;
+                let mut locked = cursor.lock_write();
+                for (i, block) in blocks.iter().enumerate() {
+                    let rb = block.recovered_block();
+                    let tx_count = rb.body().transaction_count() as u64;
+                    if tx_count > 0 {
+                        any_tx = true;
+                        let last_tx = tx_nums[i] + tx_count - 1;
+                        locked.append_encoded(&last_tx.to_be_bytes(), &rb.number())?;
+                    }
+                }
+            } else {
+                let mut cursor = self.tx.cursor_write::<tables::TransactionBlocks>()?;
+                for (i, block) in blocks.iter().enumerate() {
+                    let rb = block.recovered_block();
+                    let tx_count = rb.body().transaction_count() as u64;
+                    if tx_count > 0 {
+                        any_tx = true;
+                        cursor.append(tx_nums[i] + tx_count - 1, &rb.number())?;
+                    }
+                }
+            }
+            if any_tx {
+                self.metrics
+                    .record_duration(metrics::Action::InsertTransactionBlocks, start.elapsed());
+            }
+        }
+
+        // Ommers/Withdrawals in a single batched call
+        let mut bodies = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let rb = block.recovered_block();
+            bodies.push((rb.number(), Some(rb.body())));
+        }
+        self.storage.writer().write_block_bodies(self, bodies)?;
 
         Ok(())
+    }
+
+    /// Legacy v1 batched state writer: reuses MDBX cursors across all blocks and directly collects
+    /// `(Address, BlockNumber)` and `((Address, B256), BlockNumber)` history keys while writing
+    /// changesets.
+    #[expect(clippy::type_complexity)]
+    fn write_v1_blocks_state_batch(
+        &self,
+        blocks: &[ExecutedBlock<N::Primitives>],
+    ) -> ProviderResult<(Vec<(Address, BlockNumber)>, Vec<((Address, B256), BlockNumber)>)> {
+        let mut changed_accounts = Vec::new();
+        let mut changed_storages = Vec::new();
+
+        if let Some(mdbx_tx) = as_mdbx_rw(self.tx_ref()) {
+            let mut plain_accounts_cursor = mdbx_tx.cursor_write::<tables::PlainAccountState>()?;
+            let mut plain_storages_cursor =
+                mdbx_tx.cursor_dup_write::<tables::PlainStorageState>()?;
+            let mut storage_cs_cursor = mdbx_tx.cursor_dup_write::<tables::StorageChangeSets>()?;
+            let mut account_cs_cursor = mdbx_tx.cursor_dup_write::<tables::AccountChangeSets>()?;
+            let mut bytecodes_cursor = mdbx_tx.cursor_write::<tables::Bytecodes>()?;
+
+            for block in blocks {
+                let block_number = block.recovered_block().number();
+                let (mut plain_state, reverts) = block
+                    .execution_outcome()
+                    .state
+                    .to_plain_state_and_reverts(OriginalValuesKnown::No);
+
+                // 1. Storage changesets (must read wiped storage from PlainStorageState BEFORE
+                //    applying this block's plain state updates).
+                for (block_index, mut storage_changes) in reverts.storage.into_iter().enumerate() {
+                    let bn = block_number + block_index as BlockNumber;
+                    sort_unstable_by_key_adaptive(&mut storage_changes, |a| a.address);
+                    let total_changes: usize =
+                        storage_changes.iter().map(|c| c.storage_revert.len()).sum();
+                    changed_storages.reserve(total_changes);
+
+                    let mut block_entries: Vec<(Address, StorageEntry)> =
+                        Vec::with_capacity(total_changes);
+                    for PlainStorageRevert { address, wiped, storage_revert } in storage_changes {
+                        let mut storage = storage_revert
+                            .into_iter()
+                            .map(|(k, v)| (B256::from(k), v))
+                            .collect::<Vec<_>>();
+                        sort_unstable_by_key_adaptive(&mut storage, |a| a.0);
+
+                        let mut wiped_storage = Vec::new();
+                        if wiped &&
+                            let Some((_, entry)) = plain_storages_cursor.seek_exact(address)?
+                        {
+                            wiped_storage.push((entry.key, entry.value));
+                            while let Some(entry) = plain_storages_cursor.next_dup_val()? {
+                                wiped_storage.push((entry.key, entry.value));
+                            }
+                        }
+
+                        for (key, value) in StorageRevertsIter::new(storage, wiped_storage) {
+                            block_entries.push((address, StorageEntry { key, value }));
+                            changed_storages.push(((address, key), bn));
+                        }
+                    }
+
+                    if !block_entries.is_empty() {
+                        let mut locked = storage_cs_cursor.lock_write();
+                        let mut key_buf = [0u8; 28];
+                        key_buf[..8].copy_from_slice(&bn.to_be_bytes());
+                        for (address, entry) in block_entries {
+                            key_buf[8..].copy_from_slice(address.as_slice());
+                            locked.append_dup_encoded(&key_buf, &entry)?;
+                        }
+                    }
+                }
+
+                // 2. Account changesets
+                for (block_index, account_block_reverts) in reverts.accounts.into_iter().enumerate()
+                {
+                    let bn = block_number + block_index as BlockNumber;
+                    let mut changeset: Vec<AccountBeforeTx> = account_block_reverts
+                        .into_iter()
+                        .map(|(address, info)| AccountBeforeTx {
+                            address,
+                            info: info.map(Into::into),
+                        })
+                        .collect();
+                    sort_by_key_adaptive(&mut changeset, |a| a.address);
+                    changed_accounts.reserve(changeset.len());
+                    if !changeset.is_empty() {
+                        let bn_bytes = bn.to_be_bytes();
+                        let mut locked = account_cs_cursor.lock_write();
+                        for change in changeset {
+                            changed_accounts.push((change.address, bn));
+                            locked.append_dup_encoded(&bn_bytes, &change)?;
+                        }
+                    }
+                }
+
+                // 3. Plain account state
+                sort_by_key_adaptive(&mut plain_state.accounts, |a| a.0);
+                if !plain_state.accounts.is_empty() {
+                    let mut locked = plain_accounts_cursor.lock_write();
+                    for (address, account) in plain_state.accounts {
+                        if let Some(account) = account {
+                            locked.upsert_encoded(address.as_slice(), &account.into())?;
+                        } else {
+                            locked.delete_if_exists_raw(address.as_slice())?;
+                        }
+                    }
+                }
+
+                // 4. Plain storage state
+                sort_by_key_adaptive(&mut plain_state.storage, |a| a.address);
+                if !plain_state.storage.is_empty() {
+                    let mut locked = plain_storages_cursor.lock_write();
+                    for PlainStorageChangeset { address, wipe_storage, storage } in
+                        plain_state.storage
+                    {
+                        if wipe_storage {
+                            locked.delete_all_dups_if_exists(address.as_slice())?;
+                        }
+                        let mut storage = storage
+                            .into_iter()
+                            .map(|(k, value)| (B256::from(k), value))
+                            .collect::<Vec<_>>();
+                        sort_unstable_by_key_adaptive(&mut storage, |a| a.0);
+                        locked.write_sorted_dups_for_key(
+                            address.as_slice(),
+                            wipe_storage,
+                            storage.into_iter().map(|(key, value)| {
+                                (key, (!value.is_zero()).then_some((key, value)))
+                            }),
+                            |_subkey, (key, value), buf| {
+                                StorageEntry { key, value }.compress_to_buf(buf);
+                            },
+                        )?;
+                    }
+                }
+
+                // 5. Bytecodes
+                if !plain_state.contracts.is_empty() {
+                    sort_by_key_adaptive(&mut plain_state.contracts, |a| a.0);
+                    let mut locked = bytecodes_cursor.lock_write();
+                    for (hash, bytecode) in plain_state.contracts {
+                        locked.upsert_encoded(hash.as_slice(), &Bytecode(bytecode))?;
+                    }
+                }
+            }
+        } else {
+            let state_config = StateWriteConfig {
+                write_receipts: false,
+                write_account_changesets: true,
+                write_storage_changesets: true,
+            };
+            for block in blocks {
+                let bn = block.recovered_block().number();
+                self.write_state(
+                    WriteStateInput::Single { outcome: block.execution_outcome(), block: bn },
+                    OriginalValuesKnown::No,
+                    state_config,
+                )?;
+            }
+            let first = blocks.first().unwrap().recovered_block().number();
+            let last = blocks.last().unwrap().recovered_block().number();
+            for (addr, bns) in self.changed_accounts_and_blocks_with_range(first..=last)? {
+                for bn in bns {
+                    changed_accounts.push((addr, bn));
+                }
+            }
+            for (key, bns) in self.changed_storages_and_blocks_with_range(first..=last)? {
+                for bn in bns {
+                    changed_storages.push((key, bn));
+                }
+            }
+        }
+
+        Ok((changed_accounts, changed_storages))
+    }
+
+    /// Streams merged (and optionally masked) hashed state directly from `state_trie_blocks` into
+    /// MDBX without allocating an intermediate `HashedPostStateSorted`.
+    fn write_hashed_state_batch(
+        &self,
+        state_trie_blocks: &[ExecutedBlock<N::Primitives>],
+        state_trie_masking_blocks: &[ExecutedBlock<N::Primitives>],
+    ) -> ProviderResult<()> {
+        let batch = ExecutedBlock::hashed_state_refs(state_trie_blocks);
+        let mask = ExecutedBlock::hashed_state_refs(state_trie_masking_blocks);
+        if batch.len() == 1 && mask.is_empty() {
+            let hs = batch[0];
+            if !hs.is_empty() {
+                self.write_hashed_state(hs)?;
+            }
+            return Ok(());
+        }
+
+        // 1. Accounts
+        if mask.is_empty() {
+            let accounts =
+                kway_merge_sorted_refs(batch.iter().rev().map(|hs| hs.accounts().as_slice()));
+            self.write_hashed_accounts_iter(accounts)?;
+        } else {
+            let accounts = kway_merge_disjoint_sorted_refs(
+                batch.iter().rev().map(|hs| hs.accounts().as_slice()),
+                mask.iter().map(|hs| hs.accounts().as_slice()),
+            );
+            self.write_hashed_accounts_iter(accounts)?;
+        }
+
+        // 2. Storages: group per-block slices by hashed_address in one map, sort once, stream-merge
+        let est_storages: usize = batch.iter().map(|hs| hs.account_storages().len()).sum();
+        if est_storages == 0 {
+            return Ok(());
+        }
+
+        let mut grouped: B256Map<HashedSlices<'_>> =
+            B256Map::with_capacity_and_hasher(est_storages, Default::default());
+        for hs in batch.iter().rev() {
+            for (addr, storage) in hs.account_storages() {
+                let slots = storage.storage_slots_ref();
+                if !slots.is_empty() {
+                    grouped.entry(*addr).or_default().push(slots);
+                }
+            }
+        }
+        if grouped.is_empty() {
+            return Ok(());
+        }
+
+        let mut masks: B256Map<HashedSlices<'_>> = if mask.is_empty() {
+            B256Map::default()
+        } else {
+            let cap: usize = mask.iter().map(|hs| hs.account_storages().len()).sum();
+            let mut m: B256Map<HashedSlices<'_>> =
+                B256Map::with_capacity_and_hasher(cap, Default::default());
+            for hs in &mask {
+                for (addr, storage) in hs.account_storages() {
+                    let slots = storage.storage_slots_ref();
+                    if !slots.is_empty() {
+                        m.entry(*addr).or_default().push(slots);
+                    }
+                }
+            }
+            m
+        };
+
+        let mut sorted: Vec<(B256, HashedSlices<'_>)> = grouped.into_iter().collect();
+        sort_unstable_by_key_adaptive(&mut sorted, |(addr, _)| *addr);
+
+        if let Some(mdbx_tx) = as_mdbx_rw(self.tx_ref()) {
+            let mut cursor = mdbx_tx.cursor_dup_write::<tables::HashedStorages>()?;
+            let mut locked = cursor.lock_write();
+            for (hashed_address, slices) in sorted {
+                let mask_slices = masks.remove(&hashed_address);
+                match mask_slices {
+                    None if slices.len() == 1 => {
+                        locked.write_sorted_dups_for_key(
+                            hashed_address.as_slice(),
+                            false,
+                            slices[0].iter().map(|&(slot, value)| {
+                                (slot, (!value.is_zero()).then_some((slot, value)))
+                            }),
+                            |_subkey, (key, value), buf| {
+                                StorageEntry { key, value }.compress_to_buf(buf);
+                            },
+                        )?;
+                    }
+                    None => {
+                        locked.write_sorted_dups_for_key(
+                            hashed_address.as_slice(),
+                            false,
+                            kway_merge_sorted_refs(slices.iter().copied()).map(
+                                |(&slot, &value)| {
+                                    (slot, (!value.is_zero()).then_some((slot, value)))
+                                },
+                            ),
+                            |_subkey, (key, value), buf| {
+                                StorageEntry { key, value }.compress_to_buf(buf);
+                            },
+                        )?;
+                    }
+                    Some(mask_entry) => {
+                        locked.write_sorted_dups_for_key(
+                            hashed_address.as_slice(),
+                            false,
+                            kway_merge_disjoint_sorted_refs(
+                                slices.iter().copied(),
+                                mask_entry.iter().copied(),
+                            )
+                            .map(|(&slot, &value)| {
+                                (slot, (!value.is_zero()).then_some((slot, value)))
+                            }),
+                            |_subkey, (key, value), buf| {
+                                StorageEntry { key, value }.compress_to_buf(buf);
+                            },
+                        )?;
+                    }
+                }
+            }
+        } else {
+            let mut cursor = self.tx_ref().cursor_dup_write::<tables::HashedStorages>()?;
+            for (hashed_address, slices) in sorted {
+                let mask_slices = masks.remove(&hashed_address);
+                let write_slot = |cursor: &mut <TX as DbTxMut>::DupCursorMut<
+                    tables::HashedStorages,
+                >,
+                                  hashed_slot: B256,
+                                  value: U256|
+                 -> ProviderResult<()> {
+                    let entry = StorageEntry { key: hashed_slot, value };
+                    if let Some(db_entry) = cursor.seek_by_key_subkey(hashed_address, entry.key)? &&
+                        db_entry.key == entry.key
+                    {
+                        cursor.delete_current()?;
+                    }
+                    if !entry.value.is_zero() {
+                        cursor.upsert(hashed_address, &entry)?;
+                    }
+                    Ok(())
+                };
+                match mask_slices {
+                    None if slices.len() == 1 => {
+                        for &(slot, value) in slices[0] {
+                            write_slot(&mut cursor, slot, value)?;
+                        }
+                    }
+                    None => {
+                        for (&slot, &value) in kway_merge_sorted_refs(slices.iter().copied()) {
+                            write_slot(&mut cursor, slot, value)?;
+                        }
+                    }
+                    Some(mask_entry) => {
+                        for (&slot, &value) in kway_merge_disjoint_sorted_refs(
+                            slices.iter().copied(),
+                            mask_entry.iter().copied(),
+                        ) {
+                            write_slot(&mut cursor, slot, value)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn write_hashed_accounts_iter<'a>(
+        &self,
+        accounts: impl Iterator<Item = (&'a B256, &'a Option<Account>)>,
+    ) -> ProviderResult<()> {
+        if let Some(mdbx_tx) = as_mdbx_rw(self.tx_ref()) {
+            let mut cursor = mdbx_tx.cursor_write::<tables::HashedAccounts>()?;
+            let mut locked = cursor.lock_write();
+            for (hashed_address, account) in accounts {
+                if let Some(account) = account {
+                    locked.upsert_encoded(hashed_address.as_slice(), account)?;
+                } else {
+                    locked.delete_if_exists_raw(hashed_address.as_slice())?;
+                }
+            }
+        } else {
+            let mut cursor = self.tx_ref().cursor_write::<tables::HashedAccounts>()?;
+            for (hashed_address, account) in accounts {
+                if let Some(account) = account {
+                    cursor.upsert(*hashed_address, account)?;
+                } else if cursor.seek_exact(*hashed_address)?.is_some() {
+                    cursor.delete_current()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Streams merged (and optionally masked) trie updates directly from `state_trie_blocks` into
+    /// MDBX without cloning any `BranchNodeCompact` or allocating an intermediate
+    /// `TrieUpdatesSorted`.
+    fn write_trie_updates_batch(
+        &self,
+        state_trie_blocks: &[ExecutedBlock<N::Primitives>],
+        state_trie_masking_blocks: &[ExecutedBlock<N::Primitives>],
+    ) -> ProviderResult<usize> {
+        let batch = ExecutedBlock::trie_updates_refs(state_trie_blocks);
+        let mask = ExecutedBlock::trie_updates_refs(state_trie_masking_blocks);
+        if batch.len() == 1 && mask.is_empty() {
+            let tu = batch[0];
+            if !tu.is_empty() {
+                return self.write_trie_updates_sorted(tu);
+            }
+            return Ok(0);
+        }
+
+        let mut num_entries = 0;
+
+        // 1. Account trie nodes
+        reth_trie_db::with_adapter!(self, |A| {
+            if mask.is_empty() {
+                let iter =
+                    kway_merge_sorted_refs(batch.iter().rev().map(|tu| tu.account_nodes_ref()));
+                Self::write_account_trie_updates_iter::<A>(self.tx_ref(), iter, &mut num_entries)?;
+            } else {
+                let iter = kway_merge_disjoint_sorted_refs(
+                    batch.iter().rev().map(|tu| tu.account_nodes_ref()),
+                    mask.iter().map(|tu| tu.account_nodes_ref()),
+                );
+                Self::write_account_trie_updates_iter::<A>(self.tx_ref(), iter, &mut num_entries)?;
+            }
+        });
+
+        // 2. Storage trie nodes: group slices by hashed_address, sort once, stream-merge
+        let est_tries: usize = batch.iter().map(|tu| tu.storage_tries_ref().len()).sum();
+        if est_tries == 0 {
+            return Ok(num_entries);
+        }
+
+        let mut grouped: B256Map<TrieSlices<'_>> =
+            B256Map::with_capacity_and_hasher(est_tries, Default::default());
+        for tu in batch.iter().rev() {
+            for (addr, st) in tu.storage_tries_ref() {
+                if !st.storage_nodes.is_empty() {
+                    grouped.entry(*addr).or_default().push(st.storage_nodes.as_slice());
+                }
+            }
+        }
+        if grouped.is_empty() {
+            return Ok(num_entries);
+        }
+
+        let mut masks: B256Map<TrieSlices<'_>> = if mask.is_empty() {
+            B256Map::default()
+        } else {
+            let cap: usize = mask.iter().map(|tu| tu.storage_tries_ref().len()).sum();
+            let mut m: B256Map<TrieSlices<'_>> =
+                B256Map::with_capacity_and_hasher(cap, Default::default());
+            for tu in &mask {
+                for (addr, st) in tu.storage_tries_ref() {
+                    if !st.storage_nodes.is_empty() {
+                        m.entry(*addr).or_default().push(st.storage_nodes.as_slice());
+                    }
+                }
+            }
+            m
+        };
+
+        let mut sorted: Vec<(B256, TrieSlices<'_>)> = grouped.into_iter().collect();
+        sort_unstable_by_key_adaptive(&mut sorted, |(addr, _)| *addr);
+
+        reth_trie_db::with_adapter!(self, |A| {
+            Self::write_storage_tries_grouped::<A>(
+                self.tx_ref(),
+                sorted,
+                &mut masks,
+                &mut num_entries,
+            )?;
+        });
+
+        Ok(num_entries)
     }
 
     /// Unwinds trie state starting at and including the given block.
@@ -940,9 +1640,21 @@ impl<TX: DbTx + DbTxMut + 'static, N: NodeTypesForProvider> DatabaseProvider<TX,
         &self,
         bytecodes: impl IntoIterator<Item = (B256, Bytecode)>,
     ) -> ProviderResult<()> {
-        let mut bytecodes_cursor = self.tx_ref().cursor_write::<tables::Bytecodes>()?;
-        for (hash, bytecode) in bytecodes {
-            bytecodes_cursor.upsert(hash, &bytecode)?;
+        let mut iter = bytecodes.into_iter().peekable();
+        if iter.peek().is_none() {
+            return Ok(());
+        }
+        if let Some(mdbx_tx) = as_mdbx_rw(self.tx_ref()) {
+            let mut bytecodes_cursor = mdbx_tx.cursor_write::<tables::Bytecodes>()?;
+            let mut locked = bytecodes_cursor.lock_write();
+            for (hash, bytecode) in iter {
+                locked.upsert_encoded(hash.as_slice(), &bytecode)?;
+            }
+        } else {
+            let mut bytecodes_cursor = self.tx_ref().cursor_write::<tables::Bytecodes>()?;
+            for (hash, bytecode) in iter {
+                bytecodes_cursor.upsert(hash, &bytecode)?;
+            }
         }
         Ok(())
     }
@@ -1402,37 +2114,112 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> DatabaseProvider<TX, N> {
         // will append duplicate entries instead of updating existing ones, causing data corruption.
         assert!(!T::DUPSORT, "append_history_index cannot be used with DUPSORT tables");
 
-        let mut cursor = self.tx.cursor_write::<T>()?;
+        if let Some(mdbx_tx) = as_mdbx_rw(&self.tx) {
+            let mut cursor = mdbx_tx.cursor_write::<T>()?;
+            let mut locked = cursor.lock_write();
+            // Reused across keys: the new block numbers for the current key and the serialized
+            // shard produced by the byte-level append fast path.
+            let mut indices_buf: Vec<u64> = Vec::new();
+            let mut shard_buf: Vec<u8> = Vec::new();
 
-        for (partial_key, indices) in index_updates {
-            let last_key = sharded_key_factory(partial_key, u64::MAX);
-            let mut last_shard = cursor
-                .seek_exact(last_key.clone())?
-                .map(|(_, list)| list)
-                .unwrap_or_else(BlockNumberList::empty);
+            for (partial_key, indices) in index_updates {
+                let encoded_last_key = sharded_key_factory(partial_key, u64::MAX).encode();
+                indices_buf.clear();
+                indices_buf.extend(indices);
 
-            last_shard.append(indices).map_err(ProviderError::other)?;
-
-            // fast path: all indices fit in one shard
-            if last_shard.len() <= sharded_key::NUM_OF_INDICES_IN_SHARD as u64 {
-                cursor.upsert(last_key, &last_shard)?;
-                continue;
-            }
-
-            // slow path: rechunk into multiple shards
-            let chunks = last_shard.iter().chunks(sharded_key::NUM_OF_INDICES_IN_SHARD);
-            let mut chunks_peekable = chunks.into_iter().peekable();
-
-            while let Some(chunk) = chunks_peekable.next() {
-                let shard = BlockNumberList::new_pre_sorted(chunk);
-                let highest_block_number = if chunks_peekable.peek().is_some() {
-                    shard.iter().next_back().expect("`chunks` does not return empty list")
-                } else {
-                    // Insert last list with `u64::MAX`.
-                    u64::MAX
+                // Fast path: append the new indices directly to the serialized last shard. This
+                // produces the same bytes as decompress + append + compress without building a
+                // RoaringTreemap, and falls back below whenever its preconditions don't hold.
+                let (fast, existed, last_shard) = {
+                    let raw = locked.get_raw_exact(encoded_last_key.as_ref())?;
+                    let existed = raw.is_some();
+                    if crate::providers::rocksdb::try_append_roaring_treemap_bytes(
+                        raw,
+                        &indices_buf,
+                        &mut shard_buf,
+                    ) {
+                        (true, existed, None)
+                    } else {
+                        let shard = match raw {
+                            Some(raw) => BlockNumberList::decompress(raw)?,
+                            None => BlockNumberList::empty(),
+                        };
+                        (false, existed, Some(shard))
+                    }
                 };
+                if fast {
+                    if existed {
+                        locked.put_current_raw(encoded_last_key.as_ref(), &shard_buf)?;
+                    } else {
+                        locked.upsert_raw(encoded_last_key.as_ref(), &shard_buf)?;
+                    }
+                    continue;
+                }
+                let mut last_shard = last_shard.expect("slow path always decodes the last shard");
 
-                cursor.upsert(sharded_key_factory(partial_key, highest_block_number), &shard)?;
+                last_shard.append(indices_buf.iter().copied()).map_err(ProviderError::other)?;
+
+                // fast path: all indices fit in one shard
+                if last_shard.len() <= sharded_key::NUM_OF_INDICES_IN_SHARD as u64 {
+                    if existed {
+                        locked.put_current_encoded(encoded_last_key.as_ref(), &last_shard)?;
+                    } else {
+                        locked.upsert_encoded(encoded_last_key.as_ref(), &last_shard)?;
+                    }
+                    continue;
+                }
+
+                // slow path: rechunk into multiple shards
+                let chunks = last_shard.iter().chunks(sharded_key::NUM_OF_INDICES_IN_SHARD);
+                let mut chunks_peekable = chunks.into_iter().peekable();
+
+                while let Some(chunk) = chunks_peekable.next() {
+                    let shard = BlockNumberList::new_pre_sorted(chunk);
+                    let highest_block_number = if chunks_peekable.peek().is_some() {
+                        shard.iter().next_back().expect("`chunks` does not return empty list")
+                    } else {
+                        // Insert last list with `u64::MAX`.
+                        u64::MAX
+                    };
+
+                    let key = sharded_key_factory(partial_key, highest_block_number).encode();
+                    locked.upsert_encoded(key.as_ref(), &shard)?;
+                }
+            }
+        } else {
+            let mut cursor = self.tx.cursor_write::<T>()?;
+
+            for (partial_key, indices) in index_updates {
+                let last_key = sharded_key_factory(partial_key, u64::MAX);
+                let mut last_shard = cursor
+                    .seek_exact(last_key.clone())?
+                    .map(|(_, list)| list)
+                    .unwrap_or_else(BlockNumberList::empty);
+
+                last_shard.append(indices).map_err(ProviderError::other)?;
+
+                // fast path: all indices fit in one shard
+                if last_shard.len() <= sharded_key::NUM_OF_INDICES_IN_SHARD as u64 {
+                    cursor.upsert(last_key, &last_shard)?;
+                    continue;
+                }
+
+                // slow path: rechunk into multiple shards
+                let chunks = last_shard.iter().chunks(sharded_key::NUM_OF_INDICES_IN_SHARD);
+                let mut chunks_peekable = chunks.into_iter().peekable();
+
+                while let Some(chunk) = chunks_peekable.next() {
+                    let shard = BlockNumberList::new_pre_sorted(chunk);
+                    let highest_block_number = if chunks_peekable.peek().is_some() {
+                        shard.iter().next_back().expect("`chunks` does not return empty list")
+                    } else {
+                        // Insert last list with `u64::MAX`.
+                        u64::MAX
+                    };
+
+                    cursor
+                        .upsert(sharded_key_factory(partial_key, highest_block_number), &shard)?;
+                }
             }
         }
 
@@ -2804,7 +3591,7 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypesForProvider> StateWriter
 
                 tracing::trace!(block_number, "Writing block change");
                 // sort changes by address.
-                storage_changes.par_sort_unstable_by_key(|a| a.address);
+                sort_unstable_by_key_adaptive(&mut storage_changes, |a| a.address);
                 let total_changes =
                     storage_changes.iter().map(|change| change.storage_revert.len()).sum();
                 let mut changeset = Vec::with_capacity(total_changes);
@@ -2814,7 +3601,7 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypesForProvider> StateWriter
                         .map(|(k, v)| (B256::from(k), v))
                         .collect::<Vec<_>>();
                     // sort storage slots by key.
-                    storage.par_sort_unstable_by_key(|a| a.0);
+                    sort_unstable_by_key_adaptive(&mut storage, |a| a.0);
 
                     // If we are writing the primary storage wipe transition, the pre-existing
                     // storage state has to be taken from the database and written to storage
@@ -2870,53 +3657,93 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypesForProvider> StateWriter
     fn write_state_changes(&self, mut changes: StateChangeset) -> ProviderResult<()> {
         // sort all entries so they can be written to database in more performant way.
         // and take smaller memory footprint.
-        changes.accounts.par_sort_by_key(|a| a.0);
-        changes.storage.par_sort_by_key(|a| a.address);
-        changes.contracts.par_sort_by_key(|a| a.0);
+        sort_by_key_adaptive(&mut changes.accounts, |a| a.0);
+        sort_by_key_adaptive(&mut changes.storage, |a| a.address);
+        sort_by_key_adaptive(&mut changes.contracts, |a| a.0);
 
         if !self.cached_storage_settings().use_hashed_state() {
             // Write new account state
             tracing::trace!(len = changes.accounts.len(), "Writing new account state");
-            let mut accounts_cursor = self.tx_ref().cursor_write::<tables::PlainAccountState>()?;
-            // write account to database.
-            for (address, account) in changes.accounts {
-                if let Some(account) = account {
-                    tracing::trace!(?address, "Updating plain state account");
-                    accounts_cursor.upsert(address, &account.into())?;
-                } else if accounts_cursor.seek_exact(address)?.is_some() {
-                    tracing::trace!(?address, "Deleting plain state account");
-                    accounts_cursor.delete_current()?;
-                }
-            }
-
-            // Write new storage state and wipe storage if needed.
-            tracing::trace!(len = changes.storage.len(), "Writing new storage state");
-            let mut storages_cursor =
-                self.tx_ref().cursor_dup_write::<tables::PlainStorageState>()?;
-            for PlainStorageChangeset { address, wipe_storage, storage } in changes.storage {
-                // Wiping of storage.
-                if wipe_storage && storages_cursor.seek_exact(address)?.is_some() {
-                    storages_cursor.delete_current_duplicates()?;
-                }
-                // cast storages to B256.
-                let mut storage = storage
-                    .into_iter()
-                    .map(|(k, value)| StorageEntry { key: k.into(), value })
-                    .collect::<Vec<_>>();
-                // sort storage slots by key.
-                storage.par_sort_unstable_by_key(|a| a.key);
-
-                for entry in storage {
-                    tracing::trace!(?address, ?entry.key, "Updating plain state storage");
-                    if let Some(db_entry) =
-                        storages_cursor.seek_by_key_subkey(address, entry.key)? &&
-                        db_entry.key == entry.key
-                    {
-                        storages_cursor.delete_current()?;
+            if let Some(mdbx_tx) = as_mdbx_rw(self.tx_ref()) {
+                if !changes.accounts.is_empty() {
+                    let mut accounts_cursor =
+                        mdbx_tx.cursor_write::<tables::PlainAccountState>()?;
+                    let mut locked = accounts_cursor.lock_write();
+                    for (address, account) in changes.accounts {
+                        if let Some(account) = account {
+                            locked.upsert_encoded(address.as_slice(), &account.into())?;
+                        } else {
+                            locked.delete_if_exists_raw(address.as_slice())?;
+                        }
                     }
+                }
 
-                    if !entry.value.is_zero() {
-                        storages_cursor.upsert(address, &entry)?;
+                // Write new storage state and wipe storage if needed.
+                tracing::trace!(len = changes.storage.len(), "Writing new storage state");
+                if !changes.storage.is_empty() {
+                    let mut storages_cursor =
+                        mdbx_tx.cursor_dup_write::<tables::PlainStorageState>()?;
+                    let mut locked = storages_cursor.lock_write();
+                    for PlainStorageChangeset { address, wipe_storage, storage } in changes.storage
+                    {
+                        if wipe_storage {
+                            locked.delete_all_dups_if_exists(address.as_slice())?;
+                        }
+                        let mut storage = storage
+                            .into_iter()
+                            .map(|(k, value)| (B256::from(k), value))
+                            .collect::<Vec<_>>();
+                        sort_unstable_by_key_adaptive(&mut storage, |a| a.0);
+                        locked.write_sorted_dups_for_key(
+                            address.as_slice(),
+                            wipe_storage,
+                            storage.into_iter().map(|(key, value)| {
+                                (key, (!value.is_zero()).then_some((key, value)))
+                            }),
+                            |_subkey, (key, value), buf| {
+                                StorageEntry { key, value }.compress_to_buf(buf);
+                            },
+                        )?;
+                    }
+                }
+            } else {
+                let mut accounts_cursor =
+                    self.tx_ref().cursor_write::<tables::PlainAccountState>()?;
+                for (address, account) in changes.accounts {
+                    if let Some(account) = account {
+                        tracing::trace!(?address, "Updating plain state account");
+                        accounts_cursor.upsert(address, &account.into())?;
+                    } else if accounts_cursor.seek_exact(address)?.is_some() {
+                        tracing::trace!(?address, "Deleting plain state account");
+                        accounts_cursor.delete_current()?;
+                    }
+                }
+
+                tracing::trace!(len = changes.storage.len(), "Writing new storage state");
+                let mut storages_cursor =
+                    self.tx_ref().cursor_dup_write::<tables::PlainStorageState>()?;
+                for PlainStorageChangeset { address, wipe_storage, storage } in changes.storage {
+                    if wipe_storage && storages_cursor.seek_exact(address)?.is_some() {
+                        storages_cursor.delete_current_duplicates()?;
+                    }
+                    let mut storage = storage
+                        .into_iter()
+                        .map(|(k, value)| StorageEntry { key: k.into(), value })
+                        .collect::<Vec<_>>();
+                    sort_unstable_by_key_adaptive(&mut storage, |a| a.key);
+
+                    for entry in storage {
+                        tracing::trace!(?address, ?entry.key, "Updating plain state storage");
+                        if let Some(db_entry) =
+                            storages_cursor.seek_by_key_subkey(address, entry.key)? &&
+                            db_entry.key == entry.key
+                        {
+                            storages_cursor.delete_current()?;
+                        }
+
+                        if !entry.value.is_zero() {
+                            storages_cursor.upsert(address, &entry)?;
+                        }
                     }
                 }
             }
@@ -2934,32 +3761,50 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypesForProvider> StateWriter
     #[instrument(level = "debug", target = "providers::db", skip_all)]
     fn write_hashed_state(&self, hashed_state: &HashedPostStateSorted) -> ProviderResult<()> {
         // Write hashed account updates.
-        let mut hashed_accounts_cursor = self.tx_ref().cursor_write::<tables::HashedAccounts>()?;
-        for (hashed_address, account) in hashed_state.accounts() {
-            if let Some(account) = account {
-                hashed_accounts_cursor.upsert(*hashed_address, account)?;
-            } else if hashed_accounts_cursor.seek_exact(*hashed_address)?.is_some() {
-                hashed_accounts_cursor.delete_current()?;
-            }
+        if !hashed_state.accounts().is_empty() {
+            self.write_hashed_accounts_iter(hashed_state.accounts().iter().map(|(k, v)| (k, v)))?;
         }
 
         // Write hashed storage changes.
-        let sorted_storages = hashed_state.account_storages().iter().sorted_by_key(|(key, _)| *key);
-        let mut hashed_storage_cursor =
-            self.tx_ref().cursor_dup_write::<tables::HashedStorages>()?;
-        for (hashed_address, storage) in sorted_storages {
-            for (hashed_slot, value) in storage.storage_slots_ref() {
-                let entry = StorageEntry { key: *hashed_slot, value: *value };
+        if hashed_state.account_storages().is_empty() {
+            return Ok(());
+        }
+        let mut sorted_storages: Vec<_> = hashed_state.account_storages().iter().collect();
+        sort_unstable_by_key_adaptive(&mut sorted_storages, |(key, _)| **key);
 
-                if let Some(db_entry) =
-                    hashed_storage_cursor.seek_by_key_subkey(*hashed_address, entry.key)? &&
-                    db_entry.key == entry.key
-                {
-                    hashed_storage_cursor.delete_current()?;
-                }
+        if let Some(mdbx_tx) = as_mdbx_rw(self.tx_ref()) {
+            let mut hashed_storage_cursor = mdbx_tx.cursor_dup_write::<tables::HashedStorages>()?;
+            let mut locked = hashed_storage_cursor.lock_write();
+            for (hashed_address, storage) in sorted_storages {
+                locked.write_sorted_dups_for_key(
+                    hashed_address.as_slice(),
+                    false,
+                    storage
+                        .storage_slots_ref()
+                        .iter()
+                        .map(|&(slot, value)| (slot, (!value.is_zero()).then_some((slot, value)))),
+                    |_subkey, (key, value), buf| {
+                        StorageEntry { key, value }.compress_to_buf(buf);
+                    },
+                )?;
+            }
+        } else {
+            let mut hashed_storage_cursor =
+                self.tx_ref().cursor_dup_write::<tables::HashedStorages>()?;
+            for (hashed_address, storage) in sorted_storages {
+                for (hashed_slot, value) in storage.storage_slots_ref() {
+                    let entry = StorageEntry { key: *hashed_slot, value: *value };
 
-                if !entry.value.is_zero() {
-                    hashed_storage_cursor.upsert(*hashed_address, &entry)?;
+                    if let Some(db_entry) =
+                        hashed_storage_cursor.seek_by_key_subkey(*hashed_address, entry.key)? &&
+                        db_entry.key == entry.key
+                    {
+                        hashed_storage_cursor.delete_current()?;
+                    }
+
+                    if !entry.value.is_zero() {
+                        hashed_storage_cursor.upsert(*hashed_address, &entry)?;
+                    }
                 }
             }
         }
@@ -3329,21 +4174,56 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> DatabaseProvider<TX, N> {
     where
         TX: DbTxMut,
     {
-        let mut account_trie_cursor = tx.cursor_write::<A::AccountTrieTable>()?;
-        // Process sorted account nodes
-        for (key, updated_node) in trie_updates.account_nodes_ref() {
-            let nibbles = A::AccountKey::from(*key);
-            match updated_node {
-                Some(node) => {
-                    if !key.is_empty() {
+        Self::write_account_trie_updates_iter::<A>(
+            tx,
+            trie_updates.account_nodes_ref().iter().map(|(k, v)| (k, v)),
+            num_entries,
+        )
+    }
+
+    fn write_account_trie_updates_iter<'a, A: TrieTableAdapter>(
+        tx: &TX,
+        account_nodes: impl Iterator<Item = (&'a Nibbles, &'a Option<BranchNodeCompact>)>,
+        num_entries: &mut usize,
+    ) -> ProviderResult<()>
+    where
+        TX: DbTxMut,
+    {
+        if let Some(mdbx_tx) = as_mdbx_rw(tx) {
+            let mut account_trie_cursor = mdbx_tx.cursor_write::<A::AccountTrieTable>()?;
+            let mut locked = account_trie_cursor.lock_write();
+            for (key, updated_node) in account_nodes {
+                match updated_node {
+                    Some(node) => {
+                        if !key.is_empty() {
+                            *num_entries += 1;
+                            let encoded = A::AccountKey::from(*key).encode();
+                            locked.upsert_encoded(encoded.as_ref(), node)?;
+                        }
+                    }
+                    None => {
                         *num_entries += 1;
-                        account_trie_cursor.upsert(nibbles, node)?;
+                        let encoded = A::AccountKey::from(*key).encode();
+                        locked.delete_if_exists_raw(encoded.as_ref())?;
                     }
                 }
-                None => {
-                    *num_entries += 1;
-                    if account_trie_cursor.seek_exact(nibbles)?.is_some() {
-                        account_trie_cursor.delete_current()?;
+            }
+        } else {
+            let mut account_trie_cursor = tx.cursor_write::<A::AccountTrieTable>()?;
+            for (key, updated_node) in account_nodes {
+                let nibbles = A::AccountKey::from(*key);
+                match updated_node {
+                    Some(node) => {
+                        if !key.is_empty() {
+                            *num_entries += 1;
+                            account_trie_cursor.upsert(nibbles, node)?;
+                        }
+                    }
+                    None => {
+                        *num_entries += 1;
+                        if account_trie_cursor.seek_exact(nibbles)?.is_some() {
+                            account_trie_cursor.delete_current()?;
+                        }
                     }
                 }
             }
@@ -3359,13 +4239,119 @@ impl<TX: DbTxMut + DbTx + 'static, N: NodeTypes> DatabaseProvider<TX, N> {
     where
         TX: DbTxMut,
     {
-        let mut cursor = tx.cursor_dup_write::<A::StorageTrieTable>()?;
-        for (hashed_address, storage_trie_updates) in storage_tries {
-            let mut db_storage_trie_cursor: DatabaseStorageTrieCursor<_, A> =
-                DatabaseStorageTrieCursor::new(cursor, *hashed_address);
-            *num_entries +=
-                db_storage_trie_cursor.write_storage_trie_updates_sorted(storage_trie_updates)?;
-            cursor = db_storage_trie_cursor.cursor;
+        if let Some(mdbx_tx) = as_mdbx_rw(tx) {
+            let mut cursor = mdbx_tx.cursor_dup_write::<A::StorageTrieTable>()?;
+            let mut locked = cursor.lock_write();
+            for (hashed_address, storage_trie_updates) in storage_tries {
+                *num_entries += locked.write_sorted_dups_for_key(
+                    hashed_address.as_slice(),
+                    false,
+                    storage_trie_updates.storage_nodes.iter().filter(|(n, _)| !n.is_empty()).map(
+                        |(nibbles, maybe_updated)| {
+                            (A::StorageSubKey::from(*nibbles).encode(), maybe_updated.as_ref())
+                        },
+                    ),
+                    |subkey, node, buf| {
+                        buf.extend_from_slice(subkey);
+                        node.compress_to_buf(buf);
+                    },
+                )?;
+            }
+        } else {
+            let mut cursor = tx.cursor_dup_write::<A::StorageTrieTable>()?;
+            for (hashed_address, storage_trie_updates) in storage_tries {
+                let mut db_storage_trie_cursor: DatabaseStorageTrieCursor<_, A> =
+                    DatabaseStorageTrieCursor::new(cursor, *hashed_address);
+                *num_entries += db_storage_trie_cursor
+                    .write_storage_trie_updates_sorted(storage_trie_updates)?;
+                cursor = db_storage_trie_cursor.cursor;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_storage_tries_grouped<A: TrieTableAdapter>(
+        tx: &TX,
+        storage_tries: Vec<(B256, TrieSlices<'_>)>,
+        masks: &mut B256Map<TrieSlices<'_>>,
+        num_entries: &mut usize,
+    ) -> ProviderResult<()>
+    where
+        TX: DbTxMut,
+    {
+        if let Some(mdbx_tx) = as_mdbx_rw(tx) {
+            let mut cursor = mdbx_tx.cursor_dup_write::<A::StorageTrieTable>()?;
+            let mut locked = cursor.lock_write();
+            for (hashed_address, slices) in storage_tries {
+                let mask_slices = masks.remove(&hashed_address);
+                *num_entries += match mask_slices {
+                    None if slices.len() == 1 => locked.write_sorted_dups_for_key(
+                        hashed_address.as_slice(),
+                        false,
+                        slices[0].iter().filter(|(n, _)| !n.is_empty()).map(
+                            |(nibbles, maybe_updated)| {
+                                (A::StorageSubKey::from(*nibbles).encode(), maybe_updated.as_ref())
+                            },
+                        ),
+                        |subkey, node, buf| {
+                            buf.extend_from_slice(subkey);
+                            node.compress_to_buf(buf);
+                        },
+                    )?,
+                    None => locked.write_sorted_dups_for_key(
+                        hashed_address.as_slice(),
+                        false,
+                        kway_merge_sorted_refs(slices.iter().copied())
+                            .filter(|(n, _)| !n.is_empty())
+                            .map(|(nibbles, maybe_updated)| {
+                                (A::StorageSubKey::from(*nibbles).encode(), maybe_updated.as_ref())
+                            }),
+                        |subkey, node, buf| {
+                            buf.extend_from_slice(subkey);
+                            node.compress_to_buf(buf);
+                        },
+                    )?,
+                    Some(mask_entry) => locked.write_sorted_dups_for_key(
+                        hashed_address.as_slice(),
+                        false,
+                        kway_merge_disjoint_sorted_refs(
+                            slices.iter().copied(),
+                            mask_entry.iter().copied(),
+                        )
+                        .filter(|(n, _)| !n.is_empty())
+                        .map(|(nibbles, maybe_updated)| {
+                            (A::StorageSubKey::from(*nibbles).encode(), maybe_updated.as_ref())
+                        }),
+                        |subkey, node, buf| {
+                            buf.extend_from_slice(subkey);
+                            node.compress_to_buf(buf);
+                        },
+                    )?,
+                };
+            }
+        } else {
+            let mut cursor = tx.cursor_dup_write::<A::StorageTrieTable>()?;
+            for (hashed_address, slices) in storage_tries {
+                let mask_slices = masks.remove(&hashed_address);
+                let storage_nodes: Vec<_> = match mask_slices {
+                    None if slices.len() == 1 => slices[0].to_vec(),
+                    None => kway_merge_sorted_refs(slices.iter().copied())
+                        .map(|(k, v)| (*k, v.clone()))
+                        .collect(),
+                    Some(mask_entry) => kway_merge_disjoint_sorted_refs(
+                        slices.iter().copied(),
+                        mask_entry.iter().copied(),
+                    )
+                    .map(|(k, v)| (*k, v.clone()))
+                    .collect(),
+                };
+                let updates = StorageTrieUpdatesSorted { storage_nodes };
+                let mut db_storage_trie_cursor: DatabaseStorageTrieCursor<_, A> =
+                    DatabaseStorageTrieCursor::new(cursor, hashed_address);
+                *num_entries +=
+                    db_storage_trie_cursor.write_storage_trie_updates_sorted(&updates)?;
+                cursor = db_storage_trie_cursor.cursor;
+            }
         }
         Ok(())
     }
