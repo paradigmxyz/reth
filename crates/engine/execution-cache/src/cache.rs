@@ -140,7 +140,7 @@ unsafe trait EmptyBucket: Sized {
     fn empty() -> Self;
 }
 
-/// Allocates `len` empty buckets.
+/// Allocates `len` empty buckets (at most `DST_MAX_BUCKETS` under deterministic simulation).
 ///
 /// Natively this is one zeroed allocation: all-zero bytes are an empty bucket (atomics read zero,
 /// `MaybeUninit` slots need no initialization), and the kernel maps the pages lazily, so a large
@@ -150,7 +150,11 @@ fn new_buckets<T: EmptyBucket>(len: usize) -> Box<[T]> {
     assert!(len > 0 && size_of::<T>() > 0);
     #[cfg(all(feature = "fuzz", dst))]
     {
-        (0..len).map(|_| T::empty()).collect()
+        // Simulated atomics are heap objects tracked by the scheduler, so a full-size cache (4 GiB
+        // by default) would take minutes to build. Simulation exercises the cache's behaviour, not
+        // its capacity, so cap it.
+        const DST_MAX_BUCKETS: usize = 1 << 10;
+        (0..len.min(DST_MAX_BUCKETS)).map(|_| T::empty()).collect()
     }
     #[cfg(not(all(feature = "fuzz", dst)))]
     {
