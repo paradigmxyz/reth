@@ -1,9 +1,5 @@
-use alloy_primitives::{b256, bytes::BufMut, keccak256, Address, B256};
-use itertools::Itertools;
-use reth_concurrency::sync::{
-    channel::mpsc::{self, Receiver},
-    rayon,
-};
+use alloy_primitives::{keccak256, Address, B256};
+use reth_concurrency::sync::rayon::{self, prelude::*};
 use reth_config::config::{EtlConfig, HashingConfig};
 use reth_db_api::{
     cursor::{DbCursorRO, DbDupCursorRW},
@@ -27,15 +23,14 @@ use std::{
 };
 use tracing::*;
 
-/// Maximum number of channels that can exist in memory.
-const MAXIMUM_CHANNELS: usize = 10_000;
+/// Number of plain storage entries read per batch when hashing all storage.
+///
+/// At most three batches are in memory at once: one being read, one being hashed and one being
+/// inserted into the ETL collector.
+const CLEAN_BATCH_SIZE: usize = 16 * 1024;
 
-/// Maximum number of storage entries to hash per rayon worker job.
-const WORKER_CHUNK_SIZE: usize = 100;
-
-/// Keccak256 hash of the zero address.
-const HASHED_ZERO_ADDRESS: B256 =
-    b256!("0x5380c7b7ae81a58eb98d9c78de4a1fd7fd9535fc953ed2be602daaa41767312a");
+/// Number of storage entries hashed per rayon task.
+const HASH_CHUNK_SIZE: usize = 1024;
 
 /// Storage hashing stage hashes plain storage.
 /// This is preparation before generating intermediate hashes and calculating Merkle tree root.
@@ -119,36 +114,8 @@ where
             let mut storage_cursor = tx.cursor_read::<tables::PlainStorageState>()?;
             let mut collector =
                 Collector::new(self.etl_config.file_size, self.etl_config.dir.clone());
-            let mut channels = Vec::with_capacity(MAXIMUM_CHANNELS);
-
-            for chunk in &storage_cursor.walk(None)?.chunks(WORKER_CHUNK_SIZE) {
-                // An _unordered_ channel to receive results from a rayon job
-                let chunk = chunk.collect::<Result<Vec<_>, _>>()?;
-                let (tx, rx) = mpsc::sync_channel(chunk.len());
-                channels.push(rx);
-                // Spawn the hashing task onto the global rayon pool
-                rayon::spawn(move || {
-                    // Cache hashed address since PlainStorageState is sorted by address
-                    let (mut last_addr, mut hashed_addr) = (Address::ZERO, HASHED_ZERO_ADDRESS);
-                    for (address, slot) in chunk {
-                        if address != last_addr {
-                            last_addr = address;
-                            hashed_addr = keccak256(address);
-                        }
-                        let mut addr_key = Vec::with_capacity(64);
-                        addr_key.put_slice(hashed_addr.as_slice());
-                        addr_key.put_slice(keccak256(slot.key).as_slice());
-                        let _ = tx.send((addr_key, CompactU256::from(slot.value)));
-                    }
-                });
-
-                // Flush to ETL when channels length reaches MAXIMUM_CHANNELS
-                if !channels.is_empty() && channels.len().is_multiple_of(MAXIMUM_CHANNELS) {
-                    collect(&mut channels, &mut collector)?;
-                }
-            }
-
-            collect(&mut channels, &mut collector)?;
+            collect_hashed_storage(&mut storage_cursor, &mut collector)?;
+            info!(target: "sync::stages::hashing_storage", "Hashed {} entries", collector.len());
 
             let total_hashes = collector.len();
             let interval = (total_hashes / 10).max(1);
@@ -253,18 +220,97 @@ where
     }
 }
 
-/// Flushes channels hashes to ETL collector.
-fn collect(
-    channels: &mut Vec<Receiver<(Vec<u8>, CompactU256)>>,
-    collector: &mut Collector<Vec<u8>, CompactU256>,
-) -> Result<(), StageError> {
-    for channel in channels.iter_mut() {
-        while let Ok((key, v)) = channel.recv() {
-            collector.insert(key, v)?;
+/// A batch of plain storage entries and their hashed keys.
+#[derive(Default)]
+struct StorageBatch {
+    /// `PlainStorageState` entries, in table order.
+    entries: Vec<(Address, StorageEntry)>,
+    /// The hashed address followed by the hashed slot of each entry in `entries`, filled by
+    /// [`Self::hash`].
+    keys: Vec<[u8; 64]>,
+}
+
+impl StorageBatch {
+    /// Replaces the batch with the next [`CLEAN_BATCH_SIZE`] entries of `walker`.
+    fn read<I, E>(&mut self, walker: &mut I) -> Result<(), StageError>
+    where
+        I: Iterator<Item = Result<(Address, StorageEntry), E>>,
+        StageError: From<E>,
+    {
+        self.entries.clear();
+        for entry in walker.take(CLEAN_BATCH_SIZE) {
+            self.entries.push(entry?);
         }
+        Ok(())
     }
-    info!(target: "sync::stages::hashing_storage", "Hashed {} entries", collector.len());
-    channels.clear();
+
+    /// Hashes the addresses and slots of the batch on the rayon pool.
+    ///
+    /// Entries are sorted by address, so each task hashes an address once for all of its
+    /// consecutive slots.
+    fn hash(&mut self) {
+        self.keys.resize(self.entries.len(), [0; 64]);
+        // Chunk pairs are built serially so the same code runs on the rayon pool and on the
+        // deterministic simulation backend, which has no parallel slice chunking.
+        let chunks: Vec<_> = self
+            .entries
+            .chunks(HASH_CHUNK_SIZE)
+            .zip(self.keys.chunks_mut(HASH_CHUNK_SIZE))
+            .collect();
+        chunks.into_par_iter().for_each(|(entries, keys)| {
+            let mut last: Option<(Address, B256)> = None;
+            for ((address, entry), key) in entries.iter().zip(keys) {
+                let hashed_address = match last {
+                    Some((last_address, hashed)) if last_address == *address => hashed,
+                    _ => {
+                        let hashed = keccak256(address);
+                        last = Some((*address, hashed));
+                        hashed
+                    }
+                };
+                key[..32].copy_from_slice(hashed_address.as_slice());
+                key[32..].copy_from_slice(keccak256(entry.key).as_slice());
+            }
+        });
+    }
+
+    /// Moves the hashed entries of the batch into `collector`, leaving the batch empty.
+    fn insert_into(
+        &mut self,
+        collector: &mut Collector<Vec<u8>, CompactU256>,
+    ) -> Result<(), StageError> {
+        for (key, (_, entry)) in self.keys.iter().zip(self.entries.drain(..)) {
+            collector.insert(key.to_vec(), CompactU256::from(entry.value))?;
+        }
+        Ok(())
+    }
+}
+
+/// Hashes every entry in `PlainStorageState` and inserts it into `collector`, keyed by the hashed
+/// address followed by the hashed slot.
+///
+/// Entries are read in batches of [`CLEAN_BATCH_SIZE`]. While the rayon pool hashes one batch,
+/// this thread inserts the previous batch into `collector` and reads the next one, so reading,
+/// hashing and inserting overlap. The database is only accessed from this thread.
+fn collect_hashed_storage<C>(
+    cursor: &mut C,
+    collector: &mut Collector<Vec<u8>, CompactU256>,
+) -> Result<(), StageError>
+where
+    C: DbCursorRO<tables::PlainStorageState>,
+{
+    let mut walker = cursor.walk(None)?.fuse();
+    let [mut hashed, mut current, mut next] = std::array::from_fn(|_| StorageBatch::default());
+    current.read(&mut walker)?;
+    while !current.entries.is_empty() || !hashed.entries.is_empty() {
+        rayon::in_place_scope(|scope| {
+            scope.spawn(|_| current.hash());
+            hashed.insert_into(collector)?;
+            next.read(&mut walker)
+        })?;
+        std::mem::swap(&mut hashed, &mut current);
+        std::mem::swap(&mut current, &mut next);
+    }
     Ok(())
 }
 
@@ -362,6 +408,101 @@ mod tests {
             }
             panic!("Failed execution");
         }
+    }
+
+    /// Hashes random plain storage of one contract per entry of `slots_per_contract`, with that
+    /// many slots, from genesis with an ETL buffer of `etl_file_size` bytes, and checks that
+    /// `HashedStorages` holds exactly the plain storage under hashed addresses and slots.
+    fn assert_clean_storage_hashing(slots_per_contract: &[usize], etl_file_size: usize) {
+        use reth_provider::DatabaseProviderFactory;
+
+        let db = TestStageDB::default();
+        let mut rng = generators::rng();
+        let mut storage = BTreeMap::<Address, BTreeMap<B256, U256>>::new();
+        for &slots in slots_per_contract {
+            let contract = storage.entry(Address::random()).or_default();
+            while contract.len() < slots {
+                // Values of every length, so their compact encodings differ in size.
+                let mut value: [u8; 32] = rng.random();
+                value[..rng.random_range(0..32)].fill(0);
+                contract.insert(B256::random(), U256::from_be_bytes(value));
+            }
+        }
+        db.commit(|tx| {
+            for (address, slots) in &storage {
+                for (&key, &value) in slots {
+                    tx.put::<tables::PlainStorageState>(*address, StorageEntry { key, value })?;
+                }
+            }
+            // A stale entry that the clean path must remove.
+            tx.put::<tables::HashedStorages>(
+                B256::random(),
+                StorageEntry { key: B256::random(), value: U256::from(1) },
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let provider = db.factory.database_provider_rw().unwrap();
+        let mut stage = StorageHashingStage {
+            etl_config: EtlConfig::new(None, etl_file_size),
+            ..Default::default()
+        };
+        let output =
+            stage.execute(&provider, ExecInput { target: Some(1), checkpoint: None }).unwrap();
+        provider.commit().unwrap();
+
+        let total = slots_per_contract.iter().sum::<usize>() as u64;
+        assert_eq!(db.count_entries::<tables::PlainStorageState>().unwrap() as u64, total);
+        assert_eq!(
+            output,
+            ExecOutput::done(StageCheckpoint::new(1).with_storage_hashing_stage_checkpoint(
+                StorageHashingCheckpoint {
+                    progress: EntitiesCheckpoint { processed: total, total },
+                    ..Default::default()
+                }
+            ))
+        );
+
+        let mut expected = storage
+            .iter()
+            .flat_map(|(address, slots)| {
+                let hashed_address = keccak256(address);
+                slots.iter().map(move |(key, value)| (hashed_address, keccak256(key), *value))
+            })
+            .collect::<Vec<_>>();
+        expected.sort_unstable();
+        let hashed = db
+            .query(|tx| {
+                tx.cursor_dup_read::<tables::HashedStorages>()?
+                    .walk(None)?
+                    .map(|entry| entry.map(|(address, entry)| (address, entry.key, entry.value)))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(Into::into)
+            })
+            .unwrap();
+        assert_eq!(hashed, expected);
+    }
+
+    /// One contract whose slots span more than one batch, and many small contracts.
+    fn many_contracts() -> Vec<usize> {
+        std::iter::once(CLEAN_BATCH_SIZE + 3).chain((0..500).map(|i| i % 50 + 1)).collect()
+    }
+
+    #[test]
+    fn execute_clean_storage_hashing_empty() {
+        assert_clean_storage_hashing(&[], EtlConfig::default_file_size());
+    }
+
+    #[reth_concurrency::test]
+    fn execute_clean_storage_hashing_many_contracts() {
+        assert_clean_storage_hashing(&many_contracts(), EtlConfig::default_file_size());
+    }
+
+    #[reth_concurrency::test]
+    fn execute_clean_storage_hashing_spills() {
+        // A tiny ETL buffer spills dozens of sorted files, merged while writing the hashed table.
+        assert_clean_storage_hashing(&many_contracts(), 64 * 1024);
     }
 
     struct StorageHashingTestRunner {

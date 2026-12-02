@@ -17,6 +17,7 @@ reth-concurrency = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 alloy-primitives = { workspace = true, features = ["getrandom"] }
+rand.workspace = true
 
 [features]
 fuzz = ["reth-concurrency/fuzz"]
