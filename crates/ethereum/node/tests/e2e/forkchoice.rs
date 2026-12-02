@@ -1,19 +1,25 @@
 //! Tests for canonical chain and atomic forkchoice state updates via the Engine API.
 
 use alloy_eips::BlockNumberOrTag;
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256, U256};
 use alloy_provider::Provider;
 use alloy_rpc_types_engine::{
     ForkchoiceState, ForkchoiceUpdateError, ForkchoiceUpdated, PayloadStatus, PayloadStatusEnum,
 };
 use futures::FutureExt;
 use reth_chainspec::EthereumHardfork;
-use reth_e2e_test_utils::{eth_payload_attributes, test_chain_spec, E2ETestSetupExt};
+use reth_e2e_test_utils::{
+    eth_payload_attributes, node::Finality, test_chain_spec, E2ETestSetupExt,
+};
 use reth_node_api::BeaconForkChoiceUpdateError;
 use reth_node_ethereum::EthereumNode;
-use reth_provider::{DatabaseProviderFactory, HeaderProvider};
+use reth_provider::{CanonStateSubscriptions, DatabaseProviderFactory, HeaderProvider};
+use reth_rpc::EthApiBuilder;
 use reth_rpc_api::{TestingBuildBlockRequestV1, TestingBuildBlockResponseV1};
+use reth_rpc_eth_api::helpers::{EthTransactions, LoadTransaction};
+use reth_rpc_eth_types::{cache::cache_new_blocks_task, EthStateCache};
 use reth_rpc_server_types::{RethRpcModule, RpcModuleSelection};
+use reth_tasks::Runtime;
 use std::time::Duration;
 
 #[tokio::test]
@@ -446,5 +452,60 @@ async fn advance_block_ignores_foreign_payload_jobs() -> eyre::Result<()> {
     assert_eq!(payload.block().parent_hash, genesis);
     assert_eq!(node.block_hash(1), payload.block().hash());
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn canonical_rewind_invalidates_warm_mined_transaction_and_receipt_cache() -> eyre::Result<()>
+{
+    let (mut node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Cancun)
+        .with_tree_config_modifier(|config| {
+            config.with_persistence_backpressure_threshold(200).with_persistence_threshold(100)
+        })
+        .build_single()
+        .await?;
+    node.set_finality(Finality::Keep);
+    let genesis = node.block_hash(0);
+    let mut notifications = node.inner.provider.subscribe_to_canonical_state();
+    let mut account = wallet.account(0);
+    let tx = account.transfer(Address::with_last_byte(0x77), U256::from(1)).await;
+    let mined = node.mine([tx]).await?.ensure_success()?;
+    let hash = mined.receipts[0].transaction_hash;
+    let removed_hash = mined.block().hash();
+    let notification =
+        tokio::time::timeout(Duration::from_secs(10), notifications.recv()).await??;
+
+    let cache =
+        EthStateCache::spawn_with(node.inner.provider.clone(), Default::default(), Runtime::test());
+    cache_new_blocks_task(cache.clone(), futures::stream::iter([notification])).await;
+    let api = EthApiBuilder::new(
+        node.inner.provider.clone(),
+        node.inner.pool.clone(),
+        node.inner.network.clone(),
+        node.inner.evm_config.clone(),
+    )
+    .eth_cache(cache.clone())
+    .build();
+    assert!(cache.get_transaction_by_hash(hash).await.unwrap().receipts.is_some());
+    assert!(LoadTransaction::transaction_by_hash(&api, hash).await?.is_some());
+    assert!(EthTransactions::transaction_receipt(&api, hash).await?.is_some());
+
+    let response = node
+        .engine
+        .forkchoice_updated(ForkchoiceState {
+            head_block_hash: genesis,
+            safe_block_hash: B256::ZERO,
+            finalized_block_hash: B256::ZERO,
+        })
+        .await?;
+    assert_eq!(response.payload_status.status, PayloadStatusEnum::Valid);
+    assert_eq!(node.rpc_provider().get_block_number().await?, 0);
+    // No eviction event was delivered to this cache: both mined fast paths must check canonicality.
+    assert_eq!(cache.get_transaction_by_hash(hash).await.unwrap().block.hash(), removed_hash);
+    assert!(EthTransactions::transaction_receipt(&api, hash).await?.is_none());
+    let transaction = LoadTransaction::transaction_by_hash(&api, hash).await?;
+    assert!(
+        transaction.is_none_or(|tx| matches!(tx, reth_rpc_eth_types::TransactionSource::Pool(_)))
+    );
     Ok(())
 }

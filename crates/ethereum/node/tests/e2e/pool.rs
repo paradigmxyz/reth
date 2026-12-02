@@ -125,7 +125,6 @@ async fn maintain_txpool_reorg() -> eyre::Result<()> {
     // Directly generate a node to simulate various traits such as `StateProviderFactory` required
     // by the pool maintenance task
     let chain_spec = test_chain_spec(EthereumHardfork::Cancun);
-    let genesis_hash = chain_spec.genesis_hash();
     let (mut node, wallet) = EthereumNode::test_setup(1, chain_spec).build_single().await?;
     // keep genesis finalized, so the block with tx1 can be reorged
     node.set_finality(Finality::Keep);
@@ -176,6 +175,12 @@ async fn maintain_txpool_reorg() -> eyre::Result<()> {
     txpool.add_transaction(TransactionOrigin::External, pooled_tx1).await.unwrap();
     txpool.add_transaction(TransactionOrigin::External, pooled_tx2).await.unwrap();
 
+    // Prepare the replacement before mining tx1. An ancestor forkchoice now rewinds first,
+    // which would return tx1 to the node's pool while building the replacement.
+    let _ = node.rpc.inject_tx(envelop2.encoded_2718().into()).await.unwrap();
+    let replacement = node.new_payload().await?;
+    node.inner.pool.remove_transactions(vec![tx_hash2]);
+
     // inject tx1, make the node advance and eventually generate `CanonStateNotification::Commit`
     // event to propagate to the pool. Wait for the node's own pool to drop tx1, so the block of the
     // reorg below can't include it.
@@ -189,10 +194,8 @@ async fn maintain_txpool_reorg() -> eyre::Result<()> {
     })
     .await?;
 
-    // inject tx2 and mine it in a block on genesis, make the node reorg and eventually generate
-    // `CanonStateNotification::Reorg` event to propagate to the pool
-    let _ = node.rpc.inject_tx(envelop2.encoded_2718().into()).await.unwrap();
-    node.advance_block_on(genesis_hash).await?;
+    // Import the replacement containing tx2 and propagate a nonempty reorg to the pool.
+    node.import_payload(replacement).await?;
 
     // wait for pool to process `CanonStateNotification::Reorg` event properly, and finally tx1
     // will be added back to the pool and tx2 will be removed.

@@ -823,8 +823,10 @@ where
                     // is stripped from the transaction and not included in a block.
                     // check if the blob is in the store, if it's included we previously validated
                     // it and inserted it
-                    if self.blob_store.contains(*transaction.hash()).is_ok_and(|c| c) {
-                        // validated transaction is already in the store
+                    if let Ok(Some(sidecar)) = self.blob_store.get(*transaction.hash()) {
+                        // Carry the data through admission so reinsertion also cancels a queued
+                        // disk deletion, even when the submitted transaction had no sidecar.
+                        maybe_blob_sidecar = Some(Arc::unwrap_or_clone(sidecar).into());
                     } else {
                         self.validation_metrics.invalid_4844.increment(1);
                         return Err(InvalidPoolTransactionError::Eip4844(
@@ -1636,7 +1638,10 @@ mod tests {
         eip2718::{Decodable2718, Encodable2718},
         eip2930::{AccessList, AccessListItem},
         eip4844::{env_settings::EnvKzgSettings, Blob, BlobTransactionValidationError},
-        eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, Cell, CELLS_PER_EXT_BLOB},
+        eip7594::{
+            BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell,
+            CELLS_PER_EXT_BLOB,
+        },
         eip7702::Authorization,
     };
     use alloy_primitives::{hex, Address, Bytes, Signature, B256, U256};
@@ -1645,6 +1650,21 @@ mod tests {
     use reth_evm_ethereum::EthEvmConfig;
     use reth_primitives_traits::{Recovered, SignedTransaction};
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
+
+    #[test]
+    fn missing_sidecar_is_carried_through_readmission() {
+        let consensus = TransactionBuilder::default().into_eip4844().try_into_recovered().unwrap();
+        let sidecar = BlobTransactionSidecarVariant::Eip4844(Default::default());
+        let mut tx = EthPooledTransaction::try_from_eip4844(consensus, sidecar.clone()).unwrap();
+        let hash = *tx.hash();
+        assert!(matches!(tx.take_blob(), EthBlobTransactionSidecar::Present(_)));
+        let store = InMemoryBlobStore::default();
+        store.insert(hash, sidecar.clone().into()).unwrap();
+        let validator =
+            EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config()).build(store);
+        let recovered = validator.validate_eip4844(&mut tx).unwrap().unwrap();
+        assert_eq!(recovered.sidecar(), &sidecar);
+    }
 
     fn test_evm_config() -> EthEvmConfig {
         EthEvmConfig::mainnet()

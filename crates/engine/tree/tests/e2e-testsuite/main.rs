@@ -323,36 +323,7 @@ async fn test_engine_tree_fcu_canon_chain_insertion_v1_e2e() -> Result<()> {
 /// persisted main chain blocks above the fork base and persists the fork instead.
 #[tokio::test]
 async fn test_engine_tree_fcu_reorg_with_all_blocks_v1_e2e() -> Result<()> {
-    reth_tracing::init_test_tracing();
-
-    let test = TestBuilder::new()
-        .with_setup(v1_engine_tree_setup())
-        // create a main chain with 5 blocks (blocks 1-5).
-        .with_action(ProduceBlocks::<EthEngineTypes>::new(2))
-        .with_action(CaptureBlock::new("fork_base"))
-        .with_action(ProduceBlocks::<EthEngineTypes>::new(3))
-        .with_action(CaptureBlock::new("main_tip"))
-        .with_action(MakeCanonical::new())
-        // the main chain blocks above the fork base reach disk before the reorg.
-        .with_action(WaitForPersistedChain::new(0, "main_tip"))
-        // block production finalizes the produced blocks, so re-establish finality at the fork
-        // base: building below the finalized block is rejected as a too deep reorg
-        .with_action(
-            FinalizeBlock::<EthEngineTypes>::new(BlockReference::Tag("fork_base".to_string()))
-                .with_head(BlockReference::Tag("main_tip".to_string())),
-        )
-        // create a fork from block 2 with 3 additional blocks. Building on the first fork block
-        // makes it canonical, which unwinds the persisted main chain blocks above the fork base.
-        .with_action(CreateFork::<EthEngineTypes>::new_from_tag("fork_base", 3))
-        .with_action(CaptureBlock::new("fork_tip"))
-        // perform FCU to the fork tip - this should make the fork canonical
-        .with_action(ReorgTo::<EthEngineTypes>::new_from_tag("fork_tip"))
-        // the fork replaces the unwound main chain blocks on disk.
-        .with_action(WaitForPersistedChain::new(0, "fork_tip").with_unwound("main_tip"));
-
-    test.run::<EthereumNode>().await?;
-
-    Ok(())
+    persisted_fcu_reorg_with_all_blocks(false).await
 }
 
 /// Test that verifies valid forks with an older canonical head.
@@ -381,8 +352,7 @@ async fn test_engine_tree_valid_forks_with_older_canonical_head_e2e() -> Result<
                 .with_head(BlockReference::Tag("fork_point".to_string())),
         )
         // send an FCU back to the old head to simulate a CL with an older view of the canonical
-        // head. The old head is a canonical ancestor, so the engine accepts the FCU without
-        // unwinding the canonical chain.
+        // head. The engine immediately rewinds to that retained canonical ancestor.
         .with_action(ReorgTo::<EthEngineTypes>::new_from_tag("old_head"))
         // create first competing chain (chain A) from fork point with 10 blocks
         .with_action(CreateFork::<EthEngineTypes>::new_from_tag("fork_point", 10))
@@ -426,8 +396,7 @@ async fn test_engine_tree_valid_and_invalid_forks_with_older_canonical_head_e2e(
                 .with_head(BlockReference::Tag("fork_point".to_string())),
         )
         // send an FCU back to the old head to simulate a CL with an older view of the canonical
-        // head. The old head is a canonical ancestor, so the engine accepts the FCU without
-        // unwinding the canonical chain.
+        // head. The engine immediately rewinds to that retained canonical ancestor.
         .with_action(ReorgTo::<EthEngineTypes>::new_from_tag("old_head"))
         // create chain B (the valid chain) from fork point with 10 blocks
         .with_action(CreateFork::<EthEngineTypes>::new_from_tag("fork_point", 10))
@@ -441,7 +410,7 @@ async fn test_engine_tree_valid_and_invalid_forks_with_older_canonical_head_e2e(
                 .with_head(BlockReference::Tag("chain_b_tip".to_string())),
         )
         // create chain A (competing chain) from the fork point. The fork point is a canonical
-        // ancestor of chain B, so the FCU to it is accepted without unwinding chain B. First
+        // ancestor of chain B, so the FCU rewinds chain B before producing the new branch. First
         // produce valid blocks, then test invalid scenario.
         .with_action(ReorgTo::<EthEngineTypes>::new_from_tag("fork_point"))
         .with_action(ProduceBlocks::<EthEngineTypes>::new(10))
@@ -716,30 +685,7 @@ async fn test_engine_tree_fcu_canon_chain_insertion_v2_e2e() -> Result<()> {
 /// static file changesets and rocksdb history indices, then persists the fork instead.
 #[tokio::test]
 async fn test_engine_tree_fcu_reorg_with_all_blocks_v2_e2e() -> Result<()> {
-    reth_tracing::init_test_tracing();
-
-    let test = TestBuilder::new()
-        .with_setup(v2_engine_tree_setup())
-        .with_action(ProduceBlocks::<EthEngineTypes>::new(2))
-        .with_action(CaptureBlock::new("fork_base"))
-        .with_action(ProduceBlocks::<EthEngineTypes>::new(3))
-        .with_action(CaptureBlock::new("main_tip"))
-        .with_action(MakeCanonical::new())
-        .with_action(WaitForPersistedChain::new(0, "main_tip"))
-        // block production finalizes the produced blocks, so re-establish finality at the fork
-        // base: building below the finalized block is rejected as a too deep reorg
-        .with_action(
-            FinalizeBlock::<EthEngineTypes>::new(BlockReference::Tag("fork_base".to_string()))
-                .with_head(BlockReference::Tag("main_tip".to_string())),
-        )
-        .with_action(CreateFork::<EthEngineTypes>::new_from_tag("fork_base", 3))
-        .with_action(CaptureBlock::new("fork_tip"))
-        .with_action(ReorgTo::<EthEngineTypes>::new_from_tag("fork_tip"))
-        .with_action(WaitForPersistedChain::new(0, "fork_tip").with_unwound("main_tip"));
-
-    test.run::<EthereumNode>().await?;
-
-    Ok(())
+    persisted_fcu_reorg_with_all_blocks(true).await
 }
 
 /// v2 variant: Verifies progressive canonical chain extension in v2 storage mode.
@@ -905,4 +851,46 @@ async fn test_engine_tree_disk_reorg_with_masked_state_trie_e2e() -> Result<()> 
         .await?;
 
     Ok(())
+}
+
+/// Builds a sibling branch on another node so the disk reorg does not require a persisted rewind.
+async fn persisted_fcu_reorg_with_all_blocks(storage_v2: bool) -> Result<()> {
+    reth_tracing::init_test_tracing();
+    let setup = if storage_v2 { v2_engine_tree_setup() } else { v1_engine_tree_setup() };
+    TestBuilder::new()
+        .with_setup(setup.with_network(NetworkSetup::multi_node_unconnected(2)))
+        .with_action(ProduceBlocks::<EthEngineTypes>::new(2))
+        .with_action(CaptureBlock::new("fork_base"))
+        .with_action(ProduceBlocksLocally::<EthEngineTypes>::new(3))
+        .with_action(CaptureBlock::new("main_tip"))
+        .with_action(MakeCanonical::with_active_node())
+        .with_action(WaitForPersistedChain::new(0, "main_tip"))
+        .with_action(
+            FinalizeBlock::<EthEngineTypes>::new(BlockReference::Tag("fork_base".into()))
+                .with_head(BlockReference::Tag("main_tip".into())),
+        )
+        .with_action(SelectActiveNode::new(1))
+        .with_action(SetForkBase::new(2))
+        .with_action(ProduceBlocksLocally::<EthEngineTypes>::new(3))
+        .with_action(CaptureBlock::new("fork_tip"))
+        .with_action(MakeCanonical::with_active_node())
+        .with_action(
+            SendNewPayloads::<EthEngineTypes>::new()
+                .with_source_node(1)
+                .with_target_node(0)
+                .with_start_block(3)
+                .with_total_blocks(3),
+        )
+        .with_action(
+            SendForkchoiceUpdate::<EthEngineTypes>::new(
+                BlockReference::Tag("fork_base".into()),
+                BlockReference::Tag("fork_base".into()),
+                BlockReference::Tag("fork_tip".into()),
+            )
+            .with_node_idx(0)
+            .with_expected_status(PayloadStatusEnum::Valid),
+        )
+        .with_action(WaitForPersistedChain::new(0, "fork_tip").with_unwound("main_tip"))
+        .run::<EthereumNode>()
+        .await
 }

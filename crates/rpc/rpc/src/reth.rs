@@ -1,10 +1,14 @@
 use std::{future::Future, sync::Arc};
 
 use alloy_consensus::BlockHeader;
-use alloy_eips::BlockId;
+use alloy_eips::{BlockId, NumHash};
 use alloy_primitives::{map::AddressMap, U256, U64};
 use futures::{Stream, StreamExt};
-use jsonrpsee::{core::RpcResult, PendingSubscriptionSink, SubscriptionMessage, SubscriptionSink};
+use jsonrpsee::{
+    core::{RpcResult, SubscriptionError, SubscriptionResult},
+    types::{error::INTERNAL_ERROR_CODE, ErrorObjectOwned},
+    PendingSubscriptionSink, SubscriptionMessage, SubscriptionSink,
+};
 use reth_chain_state::{
     CanonStateNotification, CanonStateSubscriptions, ForkChoiceSubscriptions,
     PersistedBlockSubscriptions,
@@ -16,13 +20,14 @@ use reth_primitives_traits::{NodePrimitives, SealedHeader};
 use reth_rpc_api::{RethApiServer, RethJitAction};
 use reth_rpc_eth_types::{EthApiError, EthResult};
 use reth_storage_api::{
-    BlockReader, BlockReaderIdExt, ChangeSetReader, StateProvider, StateProviderFactory,
-    TransactionVariant,
+    BlockHashReader, BlockReader, BlockReaderIdExt, ChangeSetReader, StateProvider,
+    StateProviderFactory, TransactionVariant,
 };
 use reth_tasks::{pool::BlockingTaskGuard, CancelOnDrop, Runtime};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use tokio::sync::oneshot;
+use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream};
 
 /// `reth` API implementation.
 ///
@@ -293,15 +298,10 @@ where
         pending: PendingSubscriptionSink,
     ) -> jsonrpsee::core::SubscriptionResult {
         let sink = pending.accept().await?;
-        let canon_stream = self.provider().canonical_state_stream();
+        // Keep lag visible so a missed reorg ends the subscription instead of hiding a gap.
+        let canon_stream = BroadcastStream::new(self.provider().subscribe_to_canonical_state());
         let finalized_stream = self.provider().finalized_block_stream();
-        self.inner.task_spawner.spawn_task(finalized_chain_notifications(
-            sink,
-            canon_stream,
-            finalized_stream,
-        ));
-
-        Ok(())
+        finalized_chain_notifications(sink, canon_stream, finalized_stream, self.provider()).await
     }
 }
 
@@ -335,15 +335,20 @@ where
     }
 }
 
-/// Buffers committed chain notifications and emits them when a new finalized block is received.
+/// Buffers committed chains and rechecks finalized delivery after either stream advances.
 async fn finalized_chain_notifications<N>(
     sink: SubscriptionSink,
-    mut canon_stream: reth_chain_state::CanonStateNotificationStream<N>,
-    mut finalized_stream: reth_chain_state::ForkChoiceStream<SealedHeader<N::BlockHeader>>,
-) where
+    mut canon_stream: impl Stream<Item = Result<CanonStateNotification<N>, BroadcastStreamRecvError>>
+        + Unpin,
+    mut finalized_stream: impl Stream<Item = SealedHeader<N::BlockHeader>> + Unpin,
+    provider: impl BlockHashReader,
+) -> SubscriptionResult
+where
     N: NodePrimitives,
 {
     let mut buffered: Vec<CanonStateNotification<N>> = Vec::new();
+    let mut finalized = None;
+    let mut last_delivered = None;
 
     loop {
         tokio::select! {
@@ -351,7 +356,19 @@ async fn finalized_chain_notifications<N>(
                 break
             }
             maybe_canon = canon_stream.next() => {
-                let Some(notification) = maybe_canon else { break };
+                let notification = match maybe_canon {
+                    Some(Ok(notification)) => notification,
+                    Some(Err(BroadcastStreamRecvError::Lagged(skipped))) => {
+                        tracing::debug!(target: "rpc::reth", skipped, "Finalized subscription missed canonical notifications");
+                        let error = ErrorObjectOwned::owned(
+                            INTERNAL_ERROR_CODE,
+                            "Canonical notifications missed; resynchronize and resubscribe",
+                            Some(skipped),
+                        );
+                        return Err(SubscriptionError::from_json(serde_json::value::to_raw_value(&error)?))
+                    }
+                    None => break,
+                };
                 match &notification {
                     CanonStateNotification::Commit { .. } => {
                         buffered.push(notification);
@@ -386,41 +403,98 @@ async fn finalized_chain_notifications<N>(
             }
             maybe_finalized = finalized_stream.next() => {
                 let Some(finalized_header) = maybe_finalized else { break };
-                let finalized_num = finalized_header.number();
-
-                let mut committed = Vec::new();
-                buffered.retain(|n| {
-                    if *n.committed().range().end() <= finalized_num {
-                        committed.push(n.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-
-                if committed.is_empty() {
-                    continue;
-                }
-
-                committed.sort_by_key(|n| *n.committed().range().start());
-
-                let msg = match SubscriptionMessage::new(
-                    sink.method_name(),
-                    sink.subscription_id(),
-                    &committed,
-                ) {
-                    Ok(msg) => msg,
-                    Err(err) => {
-                        tracing::error!(target: "rpc::reth", %err, "Failed to serialize finalized chain notification");
-                        break
-                    }
-                };
-                if sink.send(msg).await.is_err() {
-                    break;
-                }
+                finalized = Some(finalized_header.num_hash());
             }
         }
+
+        let Some(NumHash { number: finalized_num, hash }) = finalized else { continue };
+        match provider.block_hash(finalized_num) {
+            Ok(Some(canonical)) if canonical == hash => {}
+            Ok(_) => continue,
+            Err(err) => {
+                tracing::debug!(target: "rpc::reth", %err, "Cannot check finalized chain");
+                continue
+            }
+        }
+        buffered.sort_by_key(|n| n.committed().first().number());
+        let mut committed = Vec::new();
+        let mut blocked = false;
+        buffered.retain(|n| {
+            if blocked {
+                return true
+            }
+            let chain = n.committed();
+            if last_delivered.is_some_and(|delivered| chain.tip().number() <= delivered) {
+                return false
+            }
+            if chain.tip().number() <= finalized_num {
+                match provider.block_hash(chain.tip().number()) {
+                    Ok(Some(hash)) if hash == chain.tip().hash() => {
+                        committed.push(n.clone());
+                        return false
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::debug!(target: "rpc::reth", %err, "Cannot check buffered chain");
+                    }
+                }
+            }
+            // A later segment must not advance the watermark past an unresolved earlier one.
+            blocked = true;
+            true
+        });
+
+        if committed.is_empty() {
+            continue;
+        }
+
+        committed.retain_mut(|notification| {
+            let chain = notification.committed();
+            let tip = chain.tip().number();
+            if let Some(delivered) = last_delivered {
+                if tip <= delivered {
+                    return false
+                }
+                if chain.first().number() <= delivered {
+                    // `tip > delivered` guarantees the next block number cannot overflow.
+                    let first = delivered + 1;
+                    let (blocks, outcome, mut trie_data) = (*chain).clone().into_inner();
+                    let (_, outcome) = outcome.split_at(first);
+                    let mut new = Chain::new(
+                        blocks.into_blocks().skip_while(|block| block.number() < first),
+                        outcome,
+                        trie_data.split_off(&first),
+                    );
+                    for (number, bal) in chain.bals().range(first..) {
+                        new.insert_bal(*number, Arc::clone(bal));
+                    }
+                    *notification = CanonStateNotification::Commit { new: Arc::new(new) };
+                }
+            }
+            // Finalized blocks remain delivered even across queued rewinds and readoptions.
+            last_delivered = Some(tip);
+            true
+        });
+        if committed.is_empty() {
+            continue
+        }
+
+        let msg = match SubscriptionMessage::new(
+            sink.method_name(),
+            sink.subscription_id(),
+            &committed,
+        ) {
+            Ok(msg) => msg,
+            Err(err) => {
+                tracing::error!(target: "rpc::reth", %err, "Failed to serialize finalized chain notification");
+                break
+            }
+        };
+        if sink.send(msg).await.is_err() {
+            break;
+        }
     }
+    Ok(())
 }
 
 impl<Provider, EvmConfig> std::fmt::Debug for RethApi<Provider, EvmConfig> {
@@ -451,16 +525,29 @@ mod tests {
     use super::*;
     use alloy_consensus::{Block, Header};
     use alloy_genesis::{Genesis, GenesisAccount};
-    use alloy_primitives::Address;
+    use alloy_primitives::{Address, B256};
     use evm2::evm::AccountInfo;
+    use reth_chain_state::{
+        CanonicalInMemoryStateWriter, ChainInfoHeaders, ForkChoiceStream, InMemoryState,
+    };
     use reth_chainspec::ChainSpecBuilder;
     use reth_db_common::init::init_genesis;
+    use reth_ethereum_primitives::EthPrimitives;
     use reth_primitives_traits::Block as _;
     use reth_provider::{
-        providers::BlockchainProvider, test_utils::create_test_provider_factory_with_chain_spec,
-        BlockWriter,
+        providers::BlockchainProvider,
+        test_utils::{create_test_provider_factory_with_chain_spec, MockEthProvider},
+        BlockWriter, ProviderError, ProviderResult,
     };
+    use reth_testing_utils::generators::{self, BlockParams};
     use reth_trie_common::{bundle_state::BundleState, HashedPostState, KeccakKeyHasher};
+    use std::{
+        collections::BTreeMap,
+        io,
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+    use tokio::sync::mpsc;
 
     #[test]
     fn balance_changes_ignore_account_existence() {
@@ -548,5 +635,452 @@ mod tests {
                 (Address::with_last_byte(6), U256::ZERO),
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn finalized_subscription_flushes_after_marker_first_rewind() {
+        for stale_commit in [false, true] {
+            let mut writer = CanonicalInMemoryStateWriter::<EthPrimitives>::new(
+                ChainInfoHeaders {
+                    canonical_head: SealedHeader::default(),
+                    safe: None,
+                    finalized: None,
+                },
+                InMemoryState::new().1,
+            );
+            let provider = MockEthProvider::default();
+            let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+            let mut module = jsonrpsee::RpcModule::new((
+                writer.canonical_in_memory_state().clone(),
+                observed_tx,
+                provider.clone(),
+            ));
+            module
+                .register_subscription("sub", "notif", "unsub", |_, pending, context| async move {
+                    let sink = pending.accept().await.unwrap();
+                    let canon_ack = context.1.clone();
+                    let finalized_ack = context.1.clone();
+                    let canon = BroadcastStream::new(context.0.subscribe_canon_state()).inspect(
+                        move |_| {
+                            canon_ack.send(0).unwrap();
+                        },
+                    );
+                    let finalized = ForkChoiceStream::new(context.0.subscribe_finalized_block())
+                        .inspect(move |_| {
+                            finalized_ack.send(1).unwrap();
+                        });
+                    finalized_chain_notifications(sink, canon, finalized, context.2.clone()).await
+                })
+                .unwrap();
+            let (_, mut responses) = module
+                .raw_json_request(r#"{"jsonrpc":"2.0","id":1,"method":"sub"}"#, 8)
+                .await
+                .unwrap();
+            let mut rng = generators::rng();
+            let mut parent = Default::default();
+            let blocks = (1..=10)
+                .map(|number| {
+                    let block = generators::random_block(
+                        &mut rng,
+                        number,
+                        BlockParams {
+                            parent: Some(parent),
+                            tx_count: Some(0),
+                            ..Default::default()
+                        },
+                    )
+                    .try_recover()
+                    .unwrap();
+                    parent = block.hash();
+                    block
+                })
+                .collect::<Vec<_>>();
+            for block in &blocks {
+                provider.add_block(block.hash(), block.sealed_block().clone().into_block());
+            }
+            let retained = if stale_commit {
+                let block = generators::random_block(
+                    &mut rng,
+                    5,
+                    BlockParams {
+                        parent: Some(blocks[3].hash()),
+                        tx_count: Some(0),
+                        ..Default::default()
+                    },
+                )
+                .try_recover()
+                .unwrap();
+                for removed in &blocks[4..] {
+                    provider.blocks.lock().remove(&removed.hash());
+                    provider.headers.lock().remove(&removed.hash());
+                }
+                provider.add_block(block.hash(), block.sealed_block().clone().into_block());
+                block
+            } else {
+                blocks[4].clone()
+            };
+            if !stale_commit {
+                writer.notify_canon_state(CanonStateNotification::Commit {
+                    new: Arc::new(Chain::new(
+                        blocks.clone(),
+                        ExecutionOutcome::new(Default::default(), vec![vec![]; 10], 1, vec![]),
+                        BTreeMap::new(),
+                    )),
+                });
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+                    Some(0)
+                );
+            }
+            writer.set_finalized(retained.clone_sealed_header());
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+                Some(1)
+            );
+            assert!(responses.try_recv().is_err());
+            if stale_commit {
+                writer.notify_canon_state(CanonStateNotification::Commit {
+                    new: Arc::new(Chain::new(
+                        [blocks[4].clone()],
+                        Default::default(),
+                        BTreeMap::new(),
+                    )),
+                });
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+                    Some(0)
+                );
+                // Finality belongs to B5; the queued A5 commit must remain buffered until its
+                // reorg.
+                assert!(responses.try_recv().is_err());
+            }
+            let first_removed = if stale_commit { 4 } else { 5 };
+            writer.notify_canon_state(CanonStateNotification::Reorg {
+                old: Arc::new(Chain::new(
+                    blocks[first_removed..].to_vec(),
+                    ExecutionOutcome::new(
+                        Default::default(),
+                        vec![vec![]; 10 - first_removed],
+                        first_removed as u64 + 1,
+                        vec![],
+                    ),
+                    BTreeMap::new(),
+                )),
+                new: if stale_commit {
+                    Arc::new(Chain::new([retained.clone()], Default::default(), BTreeMap::new()))
+                } else {
+                    Default::default()
+                },
+            });
+            let response = tokio::time::timeout(Duration::from_secs(5), responses.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let response = serde_json::from_str::<serde_json::Value>(&response).unwrap();
+            let committed = serde_json::from_value::<Vec<CanonStateNotification>>(
+                response["params"]["result"].clone(),
+            )
+            .unwrap();
+            assert_eq!(committed.len(), 1);
+            assert_eq!(committed[0].committed().range(), if stale_commit { 5..=5 } else { 1..=5 });
+            assert_eq!(committed[0].tip().hash(), retained.hash());
+        }
+    }
+
+    #[tokio::test]
+    async fn finalized_subscription_deduplicates_readopted_and_overlapping_segments() {
+        let mut writer = CanonicalInMemoryStateWriter::<EthPrimitives>::new(
+            ChainInfoHeaders {
+                canonical_head: SealedHeader::default(),
+                safe: None,
+                finalized: None,
+            },
+            InMemoryState::new().1,
+        );
+        let provider = MockEthProvider::default();
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+        let mut module = jsonrpsee::RpcModule::new((
+            writer.canonical_in_memory_state().clone(),
+            observed_tx,
+            provider.clone(),
+        ));
+        module
+            .register_subscription("sub", "notif", "unsub", |_, pending, context| async move {
+                let sink = pending.accept().await.unwrap();
+                let canon_ack = context.1.clone();
+                let finalized_ack = context.1.clone();
+                let canon =
+                    BroadcastStream::new(context.0.subscribe_canon_state()).inspect(move |_| {
+                        canon_ack.send(0).unwrap();
+                    });
+                let finalized = ForkChoiceStream::new(context.0.subscribe_finalized_block())
+                    .inspect(move |_| {
+                        finalized_ack.send(1).unwrap();
+                    });
+                finalized_chain_notifications(sink, canon, finalized, context.2.clone()).await
+            })
+            .unwrap();
+        let (_, mut responses) =
+            module.raw_json_request(r#"{"jsonrpc":"2.0","id":1,"method":"sub"}"#, 8).await.unwrap();
+        let mut rng = generators::rng();
+        let mut parent = Default::default();
+        let blocks = (1..=3)
+            .map(|number| {
+                let block = generators::random_block(
+                    &mut rng,
+                    number,
+                    BlockParams { parent: Some(parent), tx_count: Some(0), ..Default::default() },
+                )
+                .try_recover()
+                .unwrap();
+                parent = block.hash();
+                provider.add_block(block.hash(), block.sealed_block().clone().into_block());
+                block
+            })
+            .collect::<Vec<_>>();
+        let first = Arc::new(Chain::new(
+            blocks[..2].to_vec(),
+            ExecutionOutcome::new(Default::default(), vec![vec![]; 2], 1, vec![]),
+            BTreeMap::new(),
+        ));
+        writer.set_finalized(blocks[2].clone_sealed_header());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+            Some(1)
+        );
+        writer.notify_canon_state(CanonStateNotification::Commit { new: first.clone() });
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), responses.recv()).await.unwrap().unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let committed: Vec<CanonStateNotification> =
+            serde_json::from_value(response["params"]["result"].clone()).unwrap();
+        assert_eq!(committed[0].committed().range(), 1..=2);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+            Some(0)
+        );
+        writer.notify_canon_state(CanonStateNotification::Reorg {
+            old: first.clone(),
+            new: Default::default(),
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+            Some(0)
+        );
+        writer.notify_canon_state(CanonStateNotification::Commit { new: first });
+        writer.notify_canon_state(CanonStateNotification::Commit {
+            new: Arc::new(Chain::new(
+                blocks[1..].to_vec(),
+                ExecutionOutcome::new(Default::default(), vec![vec![]; 2], 2, vec![]),
+                BTreeMap::new(),
+            )),
+        });
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), responses.recv()).await.unwrap().unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        let committed: Vec<CanonStateNotification> =
+            serde_json::from_value(response["params"]["result"].clone()).unwrap();
+        assert_eq!(committed.len(), 1);
+        let chain = committed[0].committed();
+        assert_eq!(chain.range(), 3..=3);
+        assert_eq!(chain.tip().hash(), blocks[2].hash());
+        assert_eq!(chain.inner().1.first_block(), 3);
+        assert_eq!(chain.inner().1.receipts().len(), 1);
+        assert!(tokio::time::timeout(Duration::from_millis(100), responses.recv()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn finalized_subscription_retains_segments_after_hash_lookup_failure() {
+        for missing in [false, true] {
+            let mut writer = CanonicalInMemoryStateWriter::<EthPrimitives>::new(
+                ChainInfoHeaders {
+                    canonical_head: SealedHeader::default(),
+                    safe: None,
+                    finalized: None,
+                },
+                InMemoryState::new().1,
+            );
+            let provider = MockEthProvider::default();
+            let failed = Arc::new(AtomicBool::new(true));
+            let checked = FailingBlockHashReader {
+                provider: provider.clone(),
+                failed: failed.clone(),
+                missing,
+            };
+            let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+            let mut module = jsonrpsee::RpcModule::new((
+                writer.canonical_in_memory_state().clone(),
+                observed_tx,
+                checked,
+            ));
+            module
+                .register_subscription("sub", "notif", "unsub", |_, pending, context| async move {
+                    let sink = pending.accept().await.unwrap();
+                    let canon_ack = context.1.clone();
+                    let finalized_ack = context.1.clone();
+                    let canon = BroadcastStream::new(context.0.subscribe_canon_state()).inspect(
+                        move |_| {
+                            canon_ack.send(0).unwrap();
+                        },
+                    );
+                    let finalized = ForkChoiceStream::new(context.0.subscribe_finalized_block())
+                        .inspect(move |_| {
+                            finalized_ack.send(1).unwrap();
+                        });
+                    finalized_chain_notifications(sink, canon, finalized, context.2.clone()).await
+                })
+                .unwrap();
+            let (_, mut responses) = module
+                .raw_json_request(r#"{"jsonrpc":"2.0","id":1,"method":"sub"}"#, 8)
+                .await
+                .unwrap();
+
+            let mut rng = generators::rng();
+            let mut parent = Default::default();
+            let blocks = (1..=3)
+                .map(|number| {
+                    let block = generators::random_block(
+                        &mut rng,
+                        number,
+                        BlockParams {
+                            parent: Some(parent),
+                            tx_count: Some(0),
+                            ..Default::default()
+                        },
+                    )
+                    .try_recover()
+                    .unwrap();
+                    parent = block.hash();
+                    provider.add_block(block.hash(), block.sealed_block().clone().into_block());
+                    block
+                })
+                .collect::<Vec<_>>();
+            for block in &blocks[..2] {
+                writer.notify_canon_state(CanonStateNotification::Commit {
+                    new: Arc::new(Chain::new([block.clone()], Default::default(), BTreeMap::new())),
+                });
+                assert_eq!(
+                    tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+                    Some(0)
+                );
+            }
+            writer.set_finalized(blocks[2].clone_sealed_header());
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+                Some(1)
+            );
+            assert!(tokio::time::timeout(Duration::from_millis(100), responses.recv())
+                .await
+                .is_err());
+            failed.store(false, Ordering::Relaxed);
+            writer.notify_canon_state(CanonStateNotification::Commit {
+                new: Arc::new(Chain::new([blocks[2].clone()], Default::default(), BTreeMap::new())),
+            });
+            let response = tokio::time::timeout(Duration::from_secs(5), responses.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+            let committed: Vec<CanonStateNotification> =
+                serde_json::from_value(response["params"]["result"].clone()).unwrap();
+            assert_eq!(committed.len(), 3);
+            for (notification, block) in committed.iter().zip(&blocks) {
+                assert_eq!(notification.committed().range(), block.number()..=block.number());
+                assert_eq!(notification.tip().hash(), block.hash());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn finalized_subscription_reports_lag_and_releases_buffer() {
+        let (tx, _) = tokio::sync::broadcast::channel::<CanonStateNotification>(1);
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel();
+        let mut module = jsonrpsee::RpcModule::new((tx.clone(), observed_tx));
+        module
+            .register_subscription("sub", "notif", "unsub", |_, pending, context| async move {
+                let observed = context.1.clone();
+                let canon = BroadcastStream::new(context.0.subscribe()).inspect(move |event| {
+                    if event.is_ok() {
+                        observed.send(()).unwrap();
+                    }
+                });
+                let sink = pending.accept().await?;
+                finalized_chain_notifications(
+                    sink,
+                    canon,
+                    futures::stream::pending(),
+                    MockEthProvider::default(),
+                )
+                .await
+            })
+            .unwrap();
+        let (_, mut responses) =
+            module.raw_json_request(r#"{"jsonrpc":"2.0","id":1,"method":"sub"}"#, 8).await.unwrap();
+        let mut rng = generators::rng();
+        let blocks = (0..2)
+            .map(|_| {
+                generators::random_block(
+                    &mut rng,
+                    1,
+                    BlockParams {
+                        parent: Some(B256::ZERO),
+                        tx_count: Some(0),
+                        ..Default::default()
+                    },
+                )
+                .try_recover()
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let old = Arc::new(Chain::new([blocks[0].clone()], Default::default(), BTreeMap::new()));
+        tx.send(CanonStateNotification::Commit { new: old.clone() }).unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), observed_rx.recv()).await.unwrap(),
+            Some(())
+        );
+        // No await between sends: the capacity-one receiver must lose the rewind.
+        tx.send(CanonStateNotification::Reorg { old, new: Default::default() }).unwrap();
+        tx.send(CanonStateNotification::Commit {
+            new: Arc::new(Chain::new([blocks[1].clone()], Default::default(), BTreeMap::new())),
+        })
+        .unwrap();
+        let response =
+            tokio::time::timeout(Duration::from_secs(5), responses.recv()).await.unwrap().unwrap();
+        let response: serde_json::Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(response["params"]["error"]["code"], INTERNAL_ERROR_CODE);
+        assert_eq!(
+            response["params"]["error"]["message"],
+            "Canonical notifications missed; resynchronize and resubscribe"
+        );
+        assert_eq!(response["params"]["error"]["data"], 1);
+        assert_eq!(tx.receiver_count(), 0);
+        assert!(tokio::time::timeout(Duration::from_secs(5), responses.recv())
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[derive(Clone)]
+    struct FailingBlockHashReader {
+        provider: MockEthProvider,
+        failed: Arc<AtomicBool>,
+        missing: bool,
+    }
+
+    impl BlockHashReader for FailingBlockHashReader {
+        fn block_hash(&self, number: u64) -> ProviderResult<Option<B256>> {
+            if number == 1 && self.failed.load(Ordering::Relaxed) {
+                return if self.missing {
+                    Ok(None)
+                } else {
+                    Err(ProviderError::other(io::Error::from(io::ErrorKind::Interrupted)))
+                }
+            }
+            self.provider.block_hash(number)
+        }
+
+        fn canonical_hashes_range(&self, start: u64, end: u64) -> ProviderResult<Vec<B256>> {
+            self.provider.canonical_hashes_range(start, end)
+        }
     }
 }

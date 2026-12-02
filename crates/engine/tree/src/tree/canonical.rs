@@ -1,6 +1,9 @@
 //! Canonical chain updates of the engine API tree handler.
 
-use crate::tree::{payload_validator::EngineValidator, EngineApiTreeHandler, WaitForCaches};
+use crate::tree::{
+    payload_validator::EngineValidator, persistence_state::CurrentPersistenceAction,
+    EngineApiTreeHandler, WaitForCaches,
+};
 use alloy_consensus::BlockHeader;
 use alloy_eips::NumHash;
 use alloy_primitives::B256;
@@ -413,14 +416,29 @@ where
     ///
     /// This is invoked on a valid forkchoice update, or if we can make the target block canonical.
     pub(super) fn on_canonical_chain_update(&mut self, chain_update: NewCanonicalChain<N>) {
+        let tip = chain_update.tip().clone_sealed_header();
+        if let NewCanonicalChain::Reorg { old, .. } = &chain_update {
+            self.update_reorg_metrics(
+                old.len(),
+                old.first().map(|block| block.recovered_block().num_hash()),
+            );
+        }
+        self.on_canonical_chain_update_with_head(chain_update, tip);
+    }
+
+    /// Publishes a prepared update with its explicit head, including an empty-new rewind.
+    pub(super) fn on_canonical_chain_update_with_head(
+        &mut self,
+        chain_update: NewCanonicalChain<N>,
+        tip: SealedHeader<N::BlockHeader>,
+    ) {
         trace!(target: "engine::tree", new_blocks = %chain_update.new_block_count(), reorged_blocks =  %chain_update.reorged_block_count(), "applying new chain update");
         let start = Instant::now();
 
-        // update the tracked canonical head
-        self.state.tree_state.set_canonical_head(chain_update.tip().num_hash());
-
-        let tip = chain_update.tip().clone_sealed_header();
         let notification = chain_update.to_chain_notification();
+
+        // update the tracked canonical head
+        self.state.tree_state.set_canonical_head(tip.num_hash());
 
         if let NewCanonicalChain::Reorg { new, old } = &chain_update {
             let new_first = new.first().map(|first| first.recovered_block().num_hash());
@@ -428,12 +446,11 @@ where
             trace!(target: "engine::tree", ?new_first, ?old_first, "Reorg detected, new and old first blocks");
 
             self.state.set_pending_sparse_trie_prune(false);
-            self.update_reorg_metrics(old.len(), old_first);
         }
 
         // update the tracked in-memory state with the new chain, which also tracks the blocks of a
         // reorg that are missing from it, and makes the tip the canonical head in the same update.
-        self.canonical_in_memory_state_writer.update_chain(chain_update);
+        self.canonical_in_memory_state_writer.update_chain_with_head(chain_update, tip.clone());
         self.metrics.engine.executed_blocks.set(self.state.tree_state.block_count() as f64);
         self.payload_validator.on_canonical_head_changed(tip.hash(), &self.state);
 
@@ -472,5 +489,48 @@ where
             debug_unreachable!("Reorged chain doesn't have any blocks");
         }
         self.metrics.tree.latest_reorg_depth.set(old_chain_length as f64);
+    }
+
+    /// Prepares a bounded rewind using only retained canonical execution data.
+    ///
+    /// Unsupported history, durable boundaries and incompatible persistence operations return
+    /// `None` without changing the accepted chain. The ancestor itself needs no execution output.
+    pub(super) fn retained_canonical_rewind(
+        &self,
+        ancestor: &SealedHeader<N::BlockHeader>,
+    ) -> Option<NewCanonicalChain<N>> {
+        // This bounds synchronous engine work; it is not a consensus limit.
+        const MAX_REWIND_DEPTH: u64 = 64;
+        let mut cursor = self.state.tree_state.current_canonical_head;
+        let depth = cursor.number.checked_sub(ancestor.number())?;
+        if depth == 0 ||
+            depth > MAX_REWIND_DEPTH ||
+            ancestor.number() < self.persistence_state.last_persisted_block.number ||
+            ancestor.number() < self.persistence_state.last_state_trie_persisted_block.number ||
+            self.persistence_state.rx.as_ref().is_some_and(|(_, _, action)| match action {
+                CurrentPersistenceAction::SavingBlocks { highest } => {
+                    highest.number > ancestor.number()
+                }
+                CurrentPersistenceAction::RemovingBlocks { .. } => true,
+            })
+        {
+            return None
+        }
+
+        let mut old = Vec::new();
+        while cursor.number > ancestor.number() {
+            let state = self.canonical_in_memory_state().state_by_hash(cursor.hash)?;
+            let block = state.block();
+            if block.recovered_block().num_hash() != cursor {
+                return None
+            }
+            cursor = NumHash::new(cursor.number - 1, block.recovered_block().parent_hash());
+            old.push(block);
+        }
+        if cursor != ancestor.num_hash() {
+            return None
+        }
+        old.reverse();
+        Some(NewCanonicalChain::Reorg { new: Vec::new(), old })
     }
 }

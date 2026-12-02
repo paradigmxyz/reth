@@ -64,6 +64,8 @@ pub struct MockEthProvider<T: NodePrimitives = EthPrimitives, ChainSpec = reth_c
     pub blocks: Arc<Mutex<B256Map<T::Block>>>,
     /// Local header store
     pub headers: Arc<Mutex<B256Map<<T::Block as Block>::Header>>>,
+    /// Number of successful header reads allowed before returning a provider error.
+    pub header_reads_before_error: Arc<Mutex<Option<usize>>>,
     /// Local receipt store indexed by block number
     pub receipts: Arc<Mutex<HashMap<BlockNumber, Vec<T::Receipt>>>>,
     /// Local account store
@@ -80,6 +82,8 @@ pub struct MockEthProvider<T: NodePrimitives = EthPrimitives, ChainSpec = reth_c
     next_chain_info: Arc<Mutex<Option<ChainInfo>>>,
     /// The engine's pending block, if any
     pending_block_num_hash: Arc<Mutex<Option<BlockNumHash>>>,
+    /// Finalized marker exposed independently of canonical block publication.
+    finalized_block_num_hash: Arc<Mutex<Option<BlockNumHash>>>,
     /// Local BAL store handle
     pub bal_store: BalStoreHandle,
     /// Whether database provider creation succeeds.
@@ -131,6 +135,7 @@ where
         Self {
             blocks: self.blocks.clone(),
             headers: self.headers.clone(),
+            header_reads_before_error: self.header_reads_before_error.clone(),
             receipts: self.receipts.clone(),
             accounts: self.accounts.clone(),
             chain_spec: self.chain_spec.clone(),
@@ -139,6 +144,7 @@ where
             stage_checkpoints: self.stage_checkpoints.clone(),
             next_chain_info: self.next_chain_info.clone(),
             pending_block_num_hash: self.pending_block_num_hash.clone(),
+            finalized_block_num_hash: self.finalized_block_num_hash.clone(),
             bal_store: self.bal_store.clone(),
             database_provider_available: self.database_provider_available.clone(),
             snap_state_reads_fail: self.snap_state_reads_fail.clone(),
@@ -163,6 +169,7 @@ impl<T: NodePrimitives> MockEthProvider<T, reth_chainspec::ChainSpec> {
         Self {
             blocks: Default::default(),
             headers: Default::default(),
+            header_reads_before_error: Default::default(),
             receipts: Default::default(),
             accounts: Default::default(),
             chain_spec: Arc::new(reth_chainspec::ChainSpecBuilder::mainnet().build()),
@@ -171,6 +178,7 @@ impl<T: NodePrimitives> MockEthProvider<T, reth_chainspec::ChainSpec> {
             stage_checkpoints: Default::default(),
             next_chain_info: Default::default(),
             pending_block_num_hash: Default::default(),
+            finalized_block_num_hash: Default::default(),
             bal_store: Default::default(),
             database_provider_available: Default::default(),
             snap_state_reads_fail: Default::default(),
@@ -190,6 +198,11 @@ impl<T: NodePrimitives> MockEthProvider<T, reth_chainspec::ChainSpec> {
 }
 
 impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
+    /// Sets the finalized marker without changing canonical block data.
+    pub fn set_finalized_block(&self, block: Option<BlockNumHash>) {
+        *self.finalized_block_num_hash.lock() = block;
+    }
+
     /// Allows database provider creation to return this mock.
     pub fn enable_database_provider(&self) {
         self.database_provider_available.store(true, Ordering::Relaxed);
@@ -352,6 +365,7 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
         MockEthProvider {
             blocks: self.blocks,
             headers: self.headers,
+            header_reads_before_error: self.header_reads_before_error,
             receipts: self.receipts,
             accounts: self.accounts,
             chain_spec: Arc::new(chain_spec),
@@ -360,6 +374,7 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
             stage_checkpoints: self.stage_checkpoints,
             next_chain_info: self.next_chain_info,
             pending_block_num_hash: self.pending_block_num_hash,
+            finalized_block_num_hash: self.finalized_block_num_hash,
             bal_store: self.bal_store,
             database_provider_available: self.database_provider_available,
             snap_state_reads_fail: self.snap_state_reads_fail,
@@ -611,6 +626,12 @@ impl<T: NodePrimitives, ChainSpec: EthChainSpec + 'static> HeaderProvider
     type Header = <T::Block as Block>::Header;
 
     fn header(&self, block_hash: BlockHash) -> ProviderResult<Option<Self::Header>> {
+        if let Some(remaining) = &mut *self.header_reads_before_error.lock() {
+            if *remaining == 0 {
+                return Err(ProviderError::UnsupportedProvider)
+            }
+            *remaining -= 1;
+        }
         let lock = self.headers.lock();
         Ok(lock.get(&block_hash).cloned())
     }
@@ -944,7 +965,7 @@ impl<T: NodePrimitives, ChainSpec: EthChainSpec + 'static> BlockIdReader
     }
 
     fn finalized_block_num_hash(&self) -> ProviderResult<Option<alloy_eips::BlockNumHash>> {
-        Ok(None)
+        Ok(*self.finalized_block_num_hash.lock())
     }
 }
 

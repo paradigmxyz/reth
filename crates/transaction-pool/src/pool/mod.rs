@@ -1397,6 +1397,16 @@ where
         let _ = self.blob_store.delete_all(txs);
     }
 
+    /// Deletes only unpooled sidecars while preventing concurrent pool admission.
+    pub fn delete_unpooled_blobs(&self, txs: Vec<TxHash>) -> usize {
+        let pool = self.pool.read();
+        let txs = txs.into_iter().filter(|hash| !pool.contains(hash)).collect::<Vec<_>>();
+        let deleted = txs.len();
+        self.delete_blobs(txs);
+        drop(pool);
+        deleted
+    }
+
     /// Cleans up the blob store
     pub fn cleanup_blobs(&self) {
         let stat = self.blob_store.cleanup();

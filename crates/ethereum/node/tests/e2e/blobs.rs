@@ -11,10 +11,13 @@ async fn can_handle_blobs() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
     let chain_spec = test_chain_spec(EthereumHardfork::Cancun);
-    let genesis_hash = chain_spec.genesis_hash();
     let (mut node, wallet) = EthereumNode::test_setup(1, chain_spec).build_single().await?;
     // keep genesis finalized, so the blob block can be reorged
     node.set_finality(Finality::Keep);
+
+    // Build the competing block before reinsertion can make the blob transaction eligible.
+    let replacement = node.new_payload().await?;
+    assert!(replacement.block().body().transactions().next().is_none());
 
     // build blob tx
     let blob_tx = TransactionTestContext::tx_with_blobs_bytes(1, wallet.signer(0)).await?;
@@ -30,10 +33,10 @@ async fn can_handle_blobs() -> eyre::Result<()> {
     let blob_payload = node.advance_block_synced().await?;
     assert!(blob_payload.block().body().transactions().any(|tx| *tx.hash() == blob_tx_hash));
 
-    // reorg the blob block out with a block on genesis, which can't include the blob tx anymore
-    let block_hash = node.advance_block_on(genesis_hash).await?.block().hash();
+    // Reorg to the prebuilt empty sibling, which cannot re-mine the blob transaction.
+    let block_hash = node.import_payload(replacement).await?;
 
-    // wait for the pool to process the reorg, and then re-inject the blob tx
+    // Wait for pool maintenance to process the reorg and reinsert the blob transaction.
     node.wait_for_pool_head(block_hash).await?;
     node.wait_for_pooled([blob_tx_hash]).await?;
 

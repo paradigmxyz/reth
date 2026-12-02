@@ -13,7 +13,7 @@ use alloy_consensus::{
 };
 use alloy_dyn_abi::TypedData;
 use alloy_eip7928::bal::DecodedBal;
-use alloy_eips::{eip2718::Encodable2718, BlockId};
+use alloy_eips::{eip2718::Encodable2718, BlockId, NumHash};
 use alloy_network::{TransactionBuilder, TransactionBuilder4844};
 use alloy_primitives::{Address, Bytes, TxHash, B256, U256};
 use alloy_rpc_types_eth::{state::EvmOverrides, TransactionInfo, TransactionRequest};
@@ -31,7 +31,7 @@ use reth_rpc_eth_types::{
     EthResult, FillTransaction, SignError, TransactionSource,
 };
 use reth_storage_api::{
-    BlockNumReader, BlockReaderIdExt, ProviderBlock, ProviderReceipt, ProviderTx,
+    BlockHashReader, BlockNumReader, BlockReaderIdExt, ProviderBlock, ProviderReceipt, ProviderTx,
     TransactionsProvider,
 };
 use reth_transaction_pool::{
@@ -318,6 +318,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
     {
         async move {
             if let Some(cached) = self.cache().get_transaction_by_hash(hash).await &&
+                self.is_cached_block_canonical(cached.block.num_hash()).await? &&
                 let Some(tx) = cached.recovered_transaction().map(|tx| tx.cloned())
             {
                 let meta = cached.transaction_meta(hash);
@@ -878,6 +879,7 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
         async move {
             // First, try the RPC cache
             if let Some(cached) = self.cache().get_transaction_by_hash(hash).await &&
+                self.is_cached_block_canonical(cached.block.num_hash()).await? &&
                 let Some(source) = cached.to_transaction_source()
             {
                 return Ok(Some(source));
@@ -906,6 +908,22 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
 
             Ok(None)
         }
+    }
+
+    /// Checks canonicality before serving a cached mined transaction or receipt.
+    ///
+    /// Cache eviction follows canonical notifications asynchronously. Check the provider so a
+    /// queued rewind cannot expose a removed block as a canonical mined result.
+    fn is_cached_block_canonical(
+        &self,
+        block: NumHash,
+    ) -> impl Future<Output = Result<bool, Self::Error>> + Send {
+        self.spawn_blocking_io(move |this| {
+            this.provider()
+                .block_hash(block.number)
+                .map(|hash| hash == Some(block.hash))
+                .map_err(Self::Error::from_eth_err)
+        })
     }
 
     /// Returns the transaction by including its corresponding [`BlockId`].

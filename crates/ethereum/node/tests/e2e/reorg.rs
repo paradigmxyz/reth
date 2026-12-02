@@ -38,9 +38,9 @@ async fn can_build_forks_and_reorg() -> eyre::Result<()> {
         }
     );
 
-    // Building on a canonical ancestor leaves the head.
+    // Building on a canonical ancestor first lowers the head.
     assert_eq!(node.build_payload_on(b1).await?.block().parent_hash, b1);
-    assert_eq!(node.current_forkchoice_state()?.head_block_hash, b3);
+    assert_eq!(node.current_forkchoice_state()?.head_block_hash, b1);
 
     node.reorg_to(a2).await?;
     assert_eq!(node.current_forkchoice_state()?.head_block_hash, a2);
@@ -56,13 +56,9 @@ async fn can_build_forks_and_reorg() -> eyre::Result<()> {
         .await?;
     assert_eq!(bodies, vec![Some(b3_body.into())]);
 
-    assert_eq!(
-        node.reorg_to(a1).await.unwrap_err().to_string(),
-        format!(
-            "block {a1} is a canonical ancestor of the head {a2}, which the engine does not move \
-             the head back to, build a block on it with `advance_block_on` instead"
-        )
-    );
+    node.reorg_to(a1).await?;
+    assert_eq!(node.current_forkchoice_state()?.head_block_hash, a1);
+    node.reorg_to(a2).await?;
 
     // Once a3 is finalized, neither chain B nor the blocks below a3 can become the head.
     node.set_finality(Finality::Head);

@@ -662,8 +662,26 @@ impl<N: NodePrimitives> CanonicalInMemoryStateWriter<N> {
     /// head of the chain info in the same update.
     ///
     /// No notification is sent.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the replacement segment is empty. Use [`Self::update_chain_with_head`] for a
+    /// pure rewind.
     pub fn update_chain(&mut self, new_chain: NewCanonicalChain<N>) {
         let canonical_head = new_chain.tip().clone_sealed_header();
+        self.update_chain_with_head(new_chain, canonical_head);
+    }
+
+    /// Applies a prepared chain update and publishes its canonical head in the same update.
+    ///
+    /// For a pure rewind, `canonical_head` is the retained ancestor and the new segment is empty.
+    /// Callers must validate that the supplied head matches the update before calling this method.
+    /// No notification is sent.
+    pub fn update_chain_with_head(
+        &mut self,
+        new_chain: NewCanonicalChain<N>,
+        canonical_head: SealedHeader<N::BlockHeader>,
+    ) {
         self.update_with_canonical_head(canonical_head, |blocks| blocks.update_chain(new_chain));
     }
 
@@ -1494,5 +1512,70 @@ mod tests {
         assert_eq!(state.get_canonical_head(), header);
         assert_eq!(state.get_safe_num_hash(), Some(header.num_hash()));
         assert_eq!(state.get_finalized_num_hash(), Some(header.num_hash()));
+    }
+
+    #[reth_concurrency::test]
+    fn pure_rewind_publishes_blocks_and_retained_head_together() {
+        let mut writer = test_canonical_in_memory_state_writer(InMemoryState::new().1);
+        let state = writer.canonical_in_memory_state().clone();
+        let blocks = TestBlockBuilder::eth().get_executed_blocks(1..5).collect::<Vec<_>>();
+        writer.update_chain(NewCanonicalChain::Commit { new: blocks.clone() });
+        let before = state.inner.in_memory_state.snapshot_during(|| ());
+        let ancestor = blocks[1].recovered_block().clone_sealed_header();
+        writer.update_chain_with_head(
+            NewCanonicalChain::Reorg { new: Vec::new(), old: blocks[2..].to_vec() },
+            ancestor.clone(),
+        );
+        assert_eq!(state.get_canonical_head(), ancestor);
+        assert_eq!(state.head_state().unwrap().hash(), ancestor.hash());
+        assert_eq!(state.canonical_chain().map(|block| block.number()).collect::<Vec<_>>(), [2, 1]);
+        assert_eq!(
+            before
+                .snapshot()
+                .canonical_head()
+                .unwrap()
+                .chain()
+                .map(BlockState::number)
+                .collect::<Vec<_>>(),
+            [4, 3, 2, 1]
+        );
+        assert_eq!(
+            state.inner.in_memory_state.block_counts(),
+            InMemoryStateBlockCounts { canonical: 2, non_canonical: 2 }
+        );
+        writer.update_chain(NewCanonicalChain::Commit { new: blocks[2..].to_vec() });
+        assert_eq!(state.get_canonical_head().num_hash(), blocks[3].recovered_block().num_hash());
+    }
+
+    #[reth_concurrency::test]
+    fn rewind_snapshots_keep_the_public_head_and_canonical_blocks_coherent() {
+        let mut writer = test_canonical_in_memory_state_writer(InMemoryState::new().1);
+        let state = writer.canonical_in_memory_state().clone();
+        let blocks = TestBlockBuilder::eth().get_executed_blocks(1..5).collect::<Vec<_>>();
+        writer.update_chain(NewCanonicalChain::Commit { new: blocks.clone() });
+        reth_concurrency::sync::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..64 {
+                    writer.update_chain_with_head(
+                        NewCanonicalChain::Reorg { new: Vec::new(), old: blocks[2..].to_vec() },
+                        blocks[1].recovered_block().clone_sealed_header(),
+                    );
+                    writer.update_chain(NewCanonicalChain::Commit { new: blocks[2..].to_vec() });
+                }
+            });
+            for _ in 0..128 {
+                let read =
+                    state.inner.in_memory_state.snapshot_during(|| state.get_canonical_head());
+                assert_eq!(
+                    read.num_hash(),
+                    read.snapshot()
+                        .canonical_head()
+                        .unwrap()
+                        .block_ref()
+                        .recovered_block()
+                        .num_hash()
+                );
+            }
+        });
     }
 }

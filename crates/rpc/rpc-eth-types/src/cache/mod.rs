@@ -1895,4 +1895,38 @@ mod tests {
             Ok(None)
         }
     }
+
+    #[tokio::test]
+    async fn empty_committed_reorg_evicts_removed_transactions_and_receipts() {
+        let cache = EthStateCache::<EthPrimitives>::spawn_with(
+            NoopProvider::default(),
+            Default::default(),
+            Runtime::test(),
+        );
+        let block = test_block();
+        let hash = block.hash();
+        let tx_hash = *block.body().transactions().next().unwrap().tx_hash();
+        let chain = Arc::new(Chain::new(
+            [block],
+            ExecutionOutcome::new(Default::default(), vec![vec![Receipt::default()]], 1, vec![]),
+            Default::default(),
+        ));
+        cache_new_blocks_task(
+            cache.clone(),
+            tokio_stream::iter([CanonStateNotification::Commit { new: chain.clone() }]),
+        )
+        .await;
+        assert!(cache.get_transaction_by_hash(tx_hash).await.unwrap().receipts.is_some());
+        cache_new_blocks_task(
+            cache.clone(),
+            tokio_stream::iter([CanonStateNotification::Reorg {
+                old: chain,
+                new: Default::default(),
+            }]),
+        )
+        .await;
+        assert!(cache.get_transaction_by_hash(tx_hash).await.is_none());
+        assert!(cache.get_maybe_block(hash).await.unwrap().is_none());
+        assert!(cache.get_receipts(hash).await.unwrap().is_none());
+    }
 }
