@@ -523,17 +523,21 @@ mod tests {
     }
 
     #[test]
-    fn mem_delete_drops_computed_cells() {
+    fn mem_deletes_drop_computed_cells() {
         let store = InMemoryBlobStore::default();
-        let tx_hash = B256::random();
         let (sidecar, _, _) = eip7594_single_blob_sidecar();
-        store.insert(tx_hash, sidecar.into()).unwrap();
+        let (first, second) = (B256::random(), B256::random());
+        store.insert_all(vec![(first, sidecar.clone().into()), (second, sidecar.into())]).unwrap();
 
         // A parity column, so the cells are computed and cached.
-        store.get_cells(tx_hash, BlobCellMask::from_bits(1 << 100)).unwrap().unwrap();
-        assert!(store.inner.computed.cache.lock().cells.contains(&tx_hash));
+        let mask = BlobCellMask::from_bits(1 << 100);
+        store.get_cells(first, mask).unwrap().unwrap();
+        store.get_cells(second, mask).unwrap().unwrap();
+        assert_eq!(store.inner.computed.cache.lock().cells.len(), 2);
 
-        store.delete(tx_hash).unwrap();
+        store.delete(first).unwrap();
+        assert!(!store.inner.computed.cache.lock().cells.contains(&first));
+        store.delete_all(vec![second]).unwrap();
         assert!(store.inner.computed.cache.lock().cells.is_empty());
     }
 
