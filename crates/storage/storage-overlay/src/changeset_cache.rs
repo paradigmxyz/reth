@@ -655,8 +655,10 @@ mod tests {
     };
     use reth_primitives_traits::{Account, StorageEntry};
     use reth_provider::{
-        test_utils::create_test_provider_factory, BlockWriter, StaticFileProviderFactory,
-        StaticFileSegment, StaticFileWriter,
+        test_utils::{
+            create_test_provider_factory, create_test_provider_factory_with_genesis_block_number,
+        },
+        BlockWriter, StaticFileProviderFactory, StaticFileSegment, StaticFileWriter,
     };
     use reth_stages_types::{FinishCheckpoint, StageCheckpoint, StageId};
     use reth_storage_api::{StageCheckpointWriter, TrieWriter};
@@ -705,11 +707,16 @@ mod tests {
         let static_file_provider = factory.static_file_provider();
         let mut header_writer =
             static_file_provider.latest_writer(StaticFileSegment::Headers).unwrap();
-        for block_number in 0..=end_block {
+        let genesis = static_file_provider.genesis_block_number();
+        for block_number in genesis..=end_block {
             let header = Header { number: block_number, ..Default::default() };
-            header_writer
-                .append_header(&header, &B256::with_last_byte(block_number as u8))
-                .unwrap();
+            let hash = B256::with_last_byte(block_number as u8);
+            if block_number == genesis && genesis > 0 {
+                header_writer.user_header_mut().set_block_range(genesis, genesis);
+                header_writer.append_header_direct(&header, U256::ZERO, &hash).unwrap();
+            } else {
+                header_writer.append_header(&header, &hash).unwrap();
+            }
         }
         header_writer.commit().unwrap();
     }
@@ -1131,35 +1138,7 @@ mod tests {
         provider.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(2)).unwrap();
         let address = Address::with_last_byte(1);
         let hashed_address = keccak256(address);
-        provider
-            .tx_ref()
-            .put::<tables::AccountChangeSets>(1, AccountBeforeTx { address, info: None })
-            .unwrap();
-        provider
-            .tx_ref()
-            .put::<tables::AccountChangeSets>(
-                2,
-                AccountBeforeTx { address, info: Some(test_account(1)) },
-            )
-            .unwrap();
-        // The account and its storage exist only at block 1. Enough slots to branch below the first
-        // nibble ensure the trie stores non-root nodes.
-        for slot in 0..257 {
-            provider
-                .tx_ref()
-                .put::<tables::StorageChangeSets>(
-                    BlockNumberAddress((1, address)),
-                    test_storage(slot, 0),
-                )
-                .unwrap();
-            provider
-                .tx_ref()
-                .put::<tables::StorageChangeSets>(
-                    BlockNumberAddress((2, address)),
-                    test_storage(slot, 1),
-                )
-                .unwrap();
-        }
+        insert_transient_storage(provider.tx_ref(), address, 1);
         let state_trie_provider =
             OverlayStateProvider::<&_, reth_ethereum_primitives::EthPrimitives>::new_with_state_trie(
                 &*provider,
@@ -1639,5 +1618,96 @@ mod tests {
         assert!(get_test_changesets(&cache, hash_10b, 10).is_none());
         assert!(get_test_changesets(&cache, hash_10c, 10).is_none());
         assert!(get_test_changesets(&cache, hash_20, 20).is_some());
+    }
+
+    fn insert_transient_storage(tx: &impl DbTxMut, address: Address, block: BlockNumber) {
+        tx.put::<tables::AccountChangeSets>(block, AccountBeforeTx { address, info: None })
+            .unwrap();
+        tx.put::<tables::AccountChangeSets>(
+            block + 1,
+            AccountBeforeTx { address, info: Some(test_account(1)) },
+        )
+        .unwrap();
+        // The account and its storage exist only at this block. Enough slots to branch below the
+        // first nibble ensure the trie stores non-root nodes.
+        for slot in 0..257 {
+            tx.put::<tables::StorageChangeSets>(
+                BlockNumberAddress((block, address)),
+                test_storage(slot, 0),
+            )
+            .unwrap();
+            tx.put::<tables::StorageChangeSets>(
+                BlockNumberAddress((block + 1, address)),
+                test_storage(slot, 1),
+            )
+            .unwrap();
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn trie_rewind_restarts_after_genesis() {
+        let factory = create_test_provider_factory();
+        seed_headers(&factory, 1);
+        let provider = factory.provider_rw().unwrap();
+        provider.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(1)).unwrap();
+        insert_transient_storage(provider.tx_ref(), Address::with_last_byte(1), 0);
+        let manager = OverlayManager::<reth_ethereum_primitives::EthPrimitives>::default();
+        let mut rewind = None;
+        let updates = manager.rewind_block_trie_updates(&*provider, &mut rewind, 0).unwrap();
+        assert!(!updates.is_empty());
+        let cursor = rewind.as_mut().unwrap();
+        assert_eq!(cursor.next_block(), None);
+        let error = cursor.rewind_block().unwrap_err();
+        let error = error.downcast_other_ref::<std::io::Error>().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(error.to_string(), "trie rewind exhausted");
+        assert_eq!(manager.rewind_block_trie_updates(&*provider, &mut rewind, 0).unwrap(), updates);
+    }
+
+    #[reth_concurrency::test]
+    fn trie_rewind_rejects_missing_canonical_block() {
+        let factory = create_test_provider_factory_with_genesis_block_number(2);
+        seed_headers(&factory, 3);
+        let provider = factory.provider_rw().unwrap();
+        provider.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(3)).unwrap();
+        let manager = OverlayManager::<reth_ethereum_primitives::EthPrimitives>::default();
+        let mut rewind = None;
+        assert!(matches!(
+            manager.rewind_block_trie_updates(&*provider, &mut rewind, 1).unwrap_err(),
+            ProviderError::HeaderNotFound(number) if number == 1.into()
+        ));
+        assert!(rewind.is_none());
+        manager.rewind_block_trie_updates(&*provider, &mut rewind, 2).unwrap();
+        assert!(matches!(
+            manager.rewind_block_trie_updates(&*provider, &mut rewind, 1).unwrap_err(),
+            ProviderError::HeaderNotFound(number) if number == 1.into()
+        ));
+        assert_eq!(rewind.as_ref().unwrap().next_block(), Some(1));
+    }
+
+    #[reth_concurrency::test]
+    fn trie_rewind_restarts_for_another_provider() {
+        let factory_a = create_test_provider_factory();
+        let factory_b = create_test_provider_factory();
+        seed_headers(&factory_a, 2);
+        seed_headers(&factory_b, 2);
+        let provider_a = factory_a.provider_rw().unwrap();
+        let provider_b = factory_b.provider_rw().unwrap();
+        provider_a.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(2)).unwrap();
+        provider_b.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(2)).unwrap();
+        insert_transient_storage(provider_a.tx_ref(), Address::with_last_byte(1), 1);
+        let manager = OverlayManager::<reth_ethereum_primitives::EthPrimitives>::default();
+        let expected_a = manager.compute_block_trie_updates(&*provider_a, 1).unwrap();
+        let expected_b = OverlayManager::<reth_ethereum_primitives::EthPrimitives>::default()
+            .compute_block_trie_updates(&*provider_b, 1)
+            .unwrap();
+        assert_ne!(expected_a, expected_b);
+        let mut rewind = None;
+        manager.rewind_block_trie_updates(&*provider_a, &mut rewind, 2).unwrap();
+        assert_eq!(
+            manager.rewind_block_trie_updates(&*provider_b, &mut rewind, 1).unwrap(),
+            expected_b
+        );
+        assert!(std::ptr::eq(rewind.as_ref().unwrap().provider(), &*provider_b));
     }
 }

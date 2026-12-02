@@ -237,7 +237,8 @@ impl<N: NodePrimitives> OverlayManager<N> {
     }
 
     /// Computes the trie updates produced by `block`, continuing `rewind` if `block` is the block
-    /// it yields next and otherwise starting a new rewind from the database tip in its place.
+    /// it yields next and `provider` is the same instance, otherwise starting a new rewind from the
+    /// database tip in its place. The provider must remain on the same immutable snapshot.
     ///
     /// Requesting consecutive blocks from the highest down reverts each block once.
     pub fn rewind_block_trie_updates<'a, P>(
@@ -256,7 +257,12 @@ impl<N: NodePrimitives> OverlayManager<N> {
             + StorageSettingsCache,
     {
         let rewind = match rewind {
-            Some(current) if current.next_block() == block => current,
+            Some(current)
+                if current.next_block() == Some(block) &&
+                    std::ptr::eq(current.provider(), provider) =>
+            {
+                current
+            }
             _ => {
                 let (partial_state_trie, finish) = database_state_frontiers(provider)?;
                 let overlay = self

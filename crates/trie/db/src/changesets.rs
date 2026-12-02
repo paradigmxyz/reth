@@ -147,7 +147,7 @@ pub struct TrieUpdatesRewind<'a, Provider, StateTrieProvider> {
     provider: &'a Provider,
     state_trie_provider: StateTrieProvider,
     overlay: TrieInputSorted,
-    next_block: BlockNumber,
+    next_block: Option<BlockNumber>,
 }
 
 impl<'a, Provider, StateTrieProvider> TrieUpdatesRewind<'a, Provider, StateTrieProvider>
@@ -158,11 +158,12 @@ where
     /// Rewinds the trie to the state after `block`.
     ///
     /// `state_trie_provider` must expose the complete trie and hashed state at `db_tip_block`.
+    /// Both providers must remain on the same immutable snapshot for the lifetime of the rewind.
     ///
     /// # Errors
     ///
-    /// Returns an error if `block` exceeds `db_tip_block`, database access fails, or state root
-    /// computation fails.
+    /// Returns an error if `block` exceeds `db_tip_block`, has no canonical hash, database access
+    /// fails, or state root computation fails.
     pub fn new(
         provider: &'a Provider,
         state_trie_provider: StateTrieProvider,
@@ -176,6 +177,8 @@ where
             })
         }
 
+        provider.block_hash(block)?.ok_or(ProviderError::HeaderNotFound(block.into()))?;
+
         let mut overlay = TrieInputSorted::default();
         if block < db_tip_block {
             rewind_trie_range(
@@ -188,11 +191,12 @@ where
             )?;
         }
 
-        Ok(Self { provider, state_trie_provider, overlay, next_block: block })
+        Ok(Self { provider, state_trie_provider, overlay, next_block: Some(block) })
     }
 
-    /// Returns the block whose trie updates [`Self::rewind_block`] returns next.
-    pub const fn next_block(&self) -> BlockNumber {
+    /// Returns the block whose trie updates [`Self::rewind_block`] returns next, or `None` after
+    /// block zero has been rewound.
+    pub const fn next_block(&self) -> Option<BlockNumber> {
         self.next_block
     }
 
@@ -201,9 +205,16 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error if database access fails or state root computation fails.
+    /// Returns an error if the rewind is exhausted, the next block has no canonical hash, database
+    /// access fails, or state root computation fails.
     pub fn rewind_block(&mut self) -> Result<TrieUpdatesSorted, ProviderError> {
-        let block = self.next_block;
+        let block = self.next_block.ok_or_else(|| {
+            ProviderError::other(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "trie rewind exhausted",
+            ))
+        })?;
+        self.provider.block_hash(block)?.ok_or(ProviderError::HeaderNotFound(block.into()))?;
         let reverts = revert_state(
             self.provider,
             &self.state_trie_provider,
@@ -239,9 +250,14 @@ where
         };
 
         Arc::make_mut(&mut self.overlay.nodes).extend_ref_and_sort(&reverts);
-        self.next_block = block.saturating_sub(1);
+        self.next_block = block.checked_sub(1);
 
         Ok(updates)
+    }
+
+    /// Returns the provider whose immutable snapshot this rewind uses.
+    pub const fn provider(&self) -> &Provider {
+        self.provider
     }
 }
 
