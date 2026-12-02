@@ -55,3 +55,32 @@ async fn peer_connecting_later_fetches_every_pooled_blob_tx() -> eyre::Result<()
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn blob_txs_of_one_sender_reach_a_peer_in_nonce_order() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut nodes, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Osaka)
+        .with_num_nodes(2)
+        .with_connect_nodes(false)
+        .build()
+        .await?;
+    let [source, sink] = &mut nodes[..] else { unreachable!() };
+
+    // Two nonces from each of 10 accounts, 120 blobs within the pool's 20 MB.
+    let mut hashes = Vec::new();
+    for signer in 0..10 {
+        for nonce in 0..2 {
+            let tx =
+                TransactionTestContext::eip7594_blob_tx(1, wallet.signer(signer), nonce, 6).await?;
+            hashes.push(source.rpc.inject_tx(tx.encoded_2718().into()).await?);
+        }
+    }
+    source.wait_for_pooled(hashes.clone()).await?;
+
+    // The source announces both nonces together, the sink checks their cells in parallel, and the
+    // pool turns away a blob transaction ahead of its nonce.
+    sink.connect(source).await;
+    sink.wait_for_pooled(hashes).await?;
+    Ok(())
+}
