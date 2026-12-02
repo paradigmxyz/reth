@@ -1819,15 +1819,19 @@ mod tests {
         assert_eq!(download_command_for_binary("tempo"), "tempo download");
     }
 
-    #[tokio::test]
-    async fn restore_rejects_incompatible_layout_at_finalization() -> Result<()> {
-        let source = tempdir()?;
-        snapshot_db(&source)?.update(|tx| {
-            set_layout(tx, serde_json::json!({"account_changesets_in_static_files": true}));
-        })?;
-        let error = restore_history(&source, "--archive", None).await.unwrap_err();
-        assert_eq!(error.to_string(), "Unsupported legacy snapshot setting for this download: account_changesets_in_static_files=true");
-        Ok(())
+    #[test]
+    fn restore_rejects_incompatible_layout_at_finalization() -> Result<()> {
+        Runtime::new().run(|| {
+            Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let source = tempdir()?;
+                snapshot_db(&source)?.update(|tx| {
+                    set_layout(tx, serde_json::json!({"account_changesets_in_static_files": true}));
+                })?;
+                let error = restore_history(&source, "--archive", None).await.unwrap_err();
+                assert_eq!(error.to_string(), "Unsupported legacy snapshot setting for this download: account_changesets_in_static_files=true");
+                Ok(())
+            })
+        })
     }
 
     #[tokio::test]
