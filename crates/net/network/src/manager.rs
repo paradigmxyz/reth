@@ -262,6 +262,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             handshake,
             eth_max_message_size,
             p2p_max_payload_size,
+            rlpx_frame_size_width,
             required_block_hashes,
         } = config;
 
@@ -320,6 +321,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             handshake,
             eth_max_message_size,
             p2p_max_payload_size,
+            rlpx_frame_size_width,
             network_mode.is_stake(),
         );
 

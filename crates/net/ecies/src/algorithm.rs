@@ -73,6 +73,7 @@ pub struct ECIES {
     remote_init_msg: Option<Bytes>,
 
     body_size: Option<usize>,
+    frame_size_width: FrameSizeWidth,
 }
 
 impl core::fmt::Debug for ECIES {
@@ -92,6 +93,7 @@ impl core::fmt::Debug for ECIES {
             .field("init_msg", &self.init_msg)
             .field("remote_init_msg", &self.remote_init_msg)
             .field("body_size", &self.body_size)
+            .field("frame_size_width", &self.frame_size_width)
             .finish()
     }
 }
@@ -302,6 +304,7 @@ impl ECIES {
             remote_id: Some(remote_id),
 
             body_size: None,
+            frame_size_width: FrameSizeWidth::Standard,
             egress_aes: None,
             ingress_aes: None,
             egress_mac: None,
@@ -344,6 +347,7 @@ impl ECIES {
             remote_id: None,
 
             body_size: None,
+            frame_size_width: FrameSizeWidth::Standard,
             egress_aes: None,
             ingress_aes: None,
             egress_mac: None,
@@ -620,6 +624,16 @@ impl ECIES {
         self.egress_mac.as_mut().unwrap().update(self.init_msg.as_ref().unwrap());
     }
 
+    /// Returns the width of the `frame-size` field in frame headers.
+    pub(crate) const fn frame_size_width(&self) -> FrameSizeWidth {
+        self.frame_size_width
+    }
+
+    /// Sets the width of the `frame-size` field in frame headers.
+    pub(crate) const fn set_frame_size_width(&mut self, width: FrameSizeWidth) {
+        self.frame_size_width = width;
+    }
+
     #[cfg(test)]
     fn create_header(&mut self, size: usize) -> BytesMut {
         let mut out = BytesMut::new();
@@ -628,11 +642,12 @@ impl ECIES {
     }
 
     pub fn write_header(&mut self, out: &mut BytesMut, size: usize) {
+        let width = self.frame_size_width.byte_len();
         let mut buf = [0u8; 8];
-        BigEndian::write_uint(&mut buf, size as u64, 3);
+        BigEndian::write_uint(&mut buf, size as u64, width);
         let mut header = [0u8; 16];
-        header[..3].copy_from_slice(&buf[..3]);
-        header[3..6].copy_from_slice(&[194, 128, 128]);
+        header[..width].copy_from_slice(&buf[..width]);
+        header[width..width + 3].copy_from_slice(&[194, 128, 128]);
 
         self.egress_aes.as_mut().unwrap().apply_keystream(&mut header);
         self.egress_mac.as_mut().unwrap().update_header(&header);
@@ -664,11 +679,12 @@ impl ECIES {
         }
 
         self.ingress_aes.as_mut().unwrap().apply_keystream(header);
-        if header.len() < 3 {
+        let width = self.frame_size_width.byte_len();
+        if header.len() < width {
             return Err(ECIESErrorImpl::InvalidHeader.into())
         }
 
-        let body_size = usize::try_from((&header[..]).read_uint::<BigEndian>(3)?)?;
+        let body_size = usize::try_from((&header[..]).read_uint::<BigEndian>(width)?)?;
 
         self.body_size = Some(body_size);
 
@@ -732,6 +748,37 @@ impl ECIES {
     #[inline]
     const fn align_16(num: usize) -> usize {
         (num + (16 - 1)) & !(16 - 1)
+    }
+}
+
+/// Width of the `frame-size` field in the 16-byte `RLPx` frame header.
+///
+/// Both peers of a connection must use the same width.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameSizeWidth {
+    /// The 3-byte field of devp2p, which describes frame bodies up to `16 MiB - 1`.
+    #[default]
+    Standard,
+    /// A 4-byte field, which describes frame bodies up to `4 GiB - 1`. Standard devp2p peers
+    /// cannot parse these frames.
+    Wide,
+}
+
+impl FrameSizeWidth {
+    /// Returns the width of the field in bytes.
+    const fn byte_len(self) -> usize {
+        match self {
+            Self::Standard => 3,
+            Self::Wide => 4,
+        }
+    }
+
+    /// Returns the largest frame body the field can describe.
+    pub(crate) const fn max_frame_size(self) -> usize {
+        match self {
+            Self::Standard => (1 << 24) - 1,
+            Self::Wide => u32::MAX as usize,
+        }
     }
 }
 
@@ -967,6 +1014,30 @@ mod tests {
                 &[0x01, 0x33, 0x70, 0xbe, 0xef],
                 &mut dest,
             );
+        }
+    }
+
+    #[test]
+    fn wide_frame_size_describes_frames_over_16_mib() {
+        let mut rng = rng();
+        let server_secret_key = SecretKey::new(&mut rng);
+        let server_public_key = PublicKey::from_secret_key(&server_secret_key);
+        let client_secret_key = SecretKey::new(&mut rng);
+
+        let mut server_ecies = ECIES::new_server(server_secret_key).unwrap();
+        let mut client_ecies =
+            ECIES::new_client(client_secret_key, pk2id(&server_public_key)).unwrap();
+        server_ecies.set_frame_size_width(FrameSizeWidth::Wide);
+        client_ecies.set_frame_size_width(FrameSizeWidth::Wide);
+
+        let mut auth = client_ecies.create_auth();
+        server_ecies.read_auth(&mut auth).unwrap();
+        let mut ack = server_ecies.create_ack();
+        client_ecies.read_ack(&mut ack).unwrap();
+
+        for body_size in [(1 << 24) - 1, 1 << 24, FrameSizeWidth::Wide.max_frame_size()] {
+            let mut header = server_ecies.create_header(body_size);
+            assert_eq!(client_ecies.read_header(&mut header).unwrap(), body_size);
         }
     }
 }

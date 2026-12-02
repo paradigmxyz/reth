@@ -1,7 +1,8 @@
 //! The ECIES Stream implementation which wraps over [`AsyncRead`] and [`AsyncWrite`].
 
 use crate::{
-    codec::ECIESCodec, error::ECIESErrorImpl, ECIESError, EgressECIESValue, IngressECIESValue,
+    algorithm::FrameSizeWidth, codec::ECIESCodec, error::ECIESErrorImpl, ECIESError,
+    EgressECIESValue, IngressECIESValue,
 };
 use alloy_primitives::{
     bytes::{Bytes, BytesMut},
@@ -154,14 +155,23 @@ impl<Io> ECIESStream<Io> {
         self.stream.set_backpressure_boundary(boundary);
     }
 
-    /// Sets the maximum frame body size in bytes, which defaults to and is capped at `16 MiB - 1`,
-    /// the most an `RLPx` frame header can describe.
+    /// Sets the maximum frame body size in bytes, which defaults to `16 MiB - 1`. The limit takes
+    /// effect up to the most an `RLPx` frame header of the configured [`FrameSizeWidth`] can
+    /// describe.
     ///
     /// The limit applies to every frame sent and to every frame received after the first, which
     /// is capped at 2 KiB instead. An incoming frame over the limit fails at its header, so it
     /// also bounds how much a peer can make the stream buffer for a single frame.
     pub fn set_max_frame_size(&mut self, max_frame_size: usize) {
         self.stream.codec_mut().set_max_frame_size(max_frame_size);
+    }
+
+    /// Sets the width of the `frame-size` field in `RLPx` frame headers, which defaults to
+    /// [`FrameSizeWidth::Standard`].
+    ///
+    /// Both peers must use the same width, and set it before sending or receiving any frame.
+    pub fn set_frame_size_width(&mut self, width: FrameSizeWidth) {
+        self.stream.codec_mut().set_frame_size_width(width);
     }
 }
 
