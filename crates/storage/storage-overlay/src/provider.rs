@@ -508,7 +508,6 @@ where
     Provider: Deref,
     Provider::Target: DBProvider
         + HistoryReader
-        + StorageSettingsCache
         + StageCheckpointReader
         + PruneCheckpointReader
         + ChangeSetReader
@@ -547,7 +546,7 @@ where
 impl<Provider, N: NodePrimitives> OverlayStateProvider<Provider, N>
 where
     Provider: Deref,
-    Provider::Target: DBProvider + StorageSettingsCache,
+    Provider::Target: DBProvider,
 {
     fn basic_account_from_db(&self, address: &Address) -> ProviderResult<Option<Account>> {
         if self.is_v2 {
@@ -946,7 +945,7 @@ where
 impl<Provider, N: NodePrimitives> OverlayStateProvider<Provider, N>
 where
     Provider: Deref,
-    Provider::Target: DBProvider + StorageSettingsCache,
+    Provider::Target: DBProvider,
 {
     fn storage_from_db(
         &self,
