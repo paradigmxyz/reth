@@ -114,7 +114,7 @@ where
 }
 
 // Keep timer waits off the async executor's poll, and remove them when the wait is cancelled.
-async fn sleep(duration: Duration) {
+pub(super) async fn sleep(duration: Duration) {
     if !IS_SIMULATED {
         tokio::time::sleep(duration).await;
         return

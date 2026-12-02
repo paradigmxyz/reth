@@ -1,7 +1,7 @@
 //! Alternates header catch-up and snap bootstrap until the state is downloaded.
 
 use super::{
-    context::NodeSnapContext,
+    context::{sleep, NodeSnapContext},
     handoff::{HandoffOutcome, RebuildOutcome, SnapHandoff},
 };
 use alloy_consensus::{BlockHeader, Sealable};
@@ -348,7 +348,7 @@ where
                 biased;
                 () = self.stop.cancelled() => return Ok(None),
                 Ok(()) = targets.changed() => {},
-                () = tokio::time::sleep(HEADER_LOOKUP_RETRY) => {},
+                () = sleep(HEADER_LOOKUP_RETRY) => {},
             }
         }
     }
@@ -950,7 +950,7 @@ pub(crate) mod tests {
         assert_eq!(*pipeline_tip.borrow(), next_target());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn an_empty_response_retries_a_stale_target_without_starting_headers() {
         let (tip, pipeline_tip) = watch::channel(B256::ZERO);
         let (mut pipeline, factory) = pipeline_with(TestStage::new(StageId::Headers), tip);
