@@ -939,7 +939,7 @@ mod tests {
         origins
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn downloads_the_state_and_hands_it_to_the_trie_rebuild() {
         let accounts = accounts();
         let factory = hashed_factory();
@@ -958,7 +958,7 @@ mod tests {
         assert!(provider.is_trie_rebuild_started(write).unwrap());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pending_repairs_follow_the_pivot_once_the_accounts_are_complete() {
         let accounts = accounts();
         let root = state_root(&accounts);
@@ -990,7 +990,7 @@ mod tests {
         assert_eq!(*client.origins(), [key(2)]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn scheduled_repairs_are_fetched_at_the_pivot_before_ranges() {
         let accounts = accounts();
         let factory = hashed_factory();
@@ -1017,7 +1017,7 @@ mod tests {
         assert!(provider.snap_repairs(write).unwrap().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn repairs_yield_to_pivot_checks_between_batches() {
         let accounts = accounts();
         let root = state_root(&accounts);
@@ -1087,7 +1087,7 @@ mod tests {
         assert_eq!((verified.target(), verified.state_root()), (pivot, root));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn peers_without_the_state_wait_and_the_next_run_resumes() {
         let accounts = accounts();
         let factory = hashed_factory();
@@ -1138,7 +1138,7 @@ mod tests {
         assert!(factory.database_provider_ro().unwrap().snap_attempt().unwrap().is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_reorged_pivot_without_kept_blocks_restarts_the_attempt() {
         let accounts = accounts();
         let factory = hashed_factory();
@@ -1175,7 +1175,7 @@ mod tests {
         assert_eq!(metrics["restarts"], DebugValue::Counter(1));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_handed_off_attempt_is_not_downloaded_again() {
         let accounts = accounts();
         let factory = hashed_factory();
@@ -1194,7 +1194,7 @@ mod tests {
         assert_eq!(metrics["applied_block"], DebugValue::Gauge(2.0.into()));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_catch_up_stalled_past_the_served_lists_restarts() {
         let accounts = accounts();
         let factory = hashed_factory();
@@ -1251,7 +1251,7 @@ mod tests {
         assert_eq!(metrics["account_progress"], DebugValue::Gauge(1.0.into()));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unreadable_progress_restarts_the_attempt() {
         // A record another build wrote, and one that is not a record at all.
         for record in [br#"{"version":999}"#.as_slice(), b"not json"] {
@@ -1283,7 +1283,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn cancellation_between_storage_responses_stops_the_run() {
         let slots = vec![(key(1), U256::from(11)), (key(2), U256::from(12))];
         let mut contract = account(1);
@@ -1414,7 +1414,7 @@ mod tests {
         assert_eq!(verified.state_root(), state_root(&accounts));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unserved_orphaned_lists_are_waited_for() {
         let accounts = reorg_accounts();
         let factory = hashed_factory();
@@ -1444,7 +1444,7 @@ mod tests {
         assert_eq!(client.block_requests()[0], hashes(&orphaned));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_reorg_across_block_access_list_activation_restarts_the_attempt() {
         let accounts = accounts();
         let root = state_root(&accounts);
@@ -1476,7 +1476,7 @@ mod tests {
         assert!(client.block_requests().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_catch_up_stalled_below_the_ancestor_restarts_before_fetching_lists() {
         let accounts = accounts();
         let root = state_root(&accounts);
@@ -1512,7 +1512,7 @@ mod tests {
         assert!(client.block_requests().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn orphaned_lists_unserved_past_the_state_window_restart_the_attempt() {
         let accounts = accounts();
         let root = state_root(&accounts);
@@ -1545,7 +1545,7 @@ mod tests {
         assert_ne!(attempt_id(&factory), attempt);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_cancelled_repair_resumes_at_its_pending_slots() {
         let slots = vec![(key(1), U256::from(11)), (key(2), U256::from(12))];
         let mut contract = account(1);
