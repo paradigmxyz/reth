@@ -40,7 +40,7 @@ const MAX_REBUILT_SIDECARS_SIZE: usize = 64 * 1024 * 1024;
 const MAX_COMPUTED_CELLS_SIZE: usize = 64 * 1024 * 1024;
 
 /// The first half of the columns, whose cells are the blob itself.
-const DATA_COLUMNS: BlobCellMask = BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2);
+pub const DATA_COLUMNS: BlobCellMask = BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2);
 
 /// Blob cell availability stored for a transaction.
 ///
