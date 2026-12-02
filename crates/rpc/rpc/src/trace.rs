@@ -1386,7 +1386,7 @@ mod tests {
             assert!(response.get("error").is_none(), "{response}");
             assert_eq!(response["result"], serde_json::to_value(expected).unwrap());
         }
-        for (indices, data) in [
+        for (indices, message) in [
             (
                 serde_json::json!([0]),
                 "invalid type: integer `0`, expected a string at line 1 column 2",
@@ -1407,7 +1407,7 @@ mod tests {
             let response: serde_json::Value = serde_json::from_str(&response).unwrap();
             assert_eq!(
                 response["error"],
-                serde_json::json!({ "code": -32602, "message": "Invalid params", "data": data })
+                serde_json::json!({ "code": -32602, "message": message })
             );
         }
         assert!(api.trace_get(B256::ZERO, vec![]).await.unwrap().is_none());
