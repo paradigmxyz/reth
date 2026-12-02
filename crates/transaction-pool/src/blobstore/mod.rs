@@ -491,8 +491,8 @@ struct RebuiltCache {
 ///
 /// Evicts the least recently used cells past [`MAX_COMPUTED_CELLS_SIZE`]. A transaction hash
 /// commits to its versioned hashes, which full sidecars are checked against when stored, so cached
-/// cells never go stale. A delete racing a computation can leave its cells cached until evicted,
-/// but stores only read them while the sidecar is stored.
+/// cells never go stale. Cells of a deleted transaction can be cached again by a request racing the
+/// delete, or by one the disk store serves from its blob cache, and stay until evicted.
 #[derive(Debug)]
 pub(crate) struct ComputedCells {
     cache: Mutex<ComputedCache>,
