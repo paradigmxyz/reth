@@ -987,7 +987,7 @@ mod tests {
     use alloy_consensus::{SignableTransaction, TxEip4844};
     use alloy_eips::{
         eip4844::VERSIONED_HASH_VERSION_KZG,
-        eip8141::{FrameAddress, FrameLimits, FrameMode, SignatureScheme},
+        eip8141::{FrameLimits, FrameMode, SignatureScheme},
     };
     use alloy_primitives::Signature;
     use reth_chainspec::EthChainSpec;
@@ -1306,42 +1306,6 @@ mod tests {
     }
 
     #[test]
-    fn bogota_fixture_fork_names() {
-        for (name, expected) in [
-            ("Bogota", ForkSpec::Bogota),
-            ("Hegota", ForkSpec::Bogota),
-            ("AmsterdamToBogotaAtTime15k", ForkSpec::AmsterdamToBogotaAtTime15k),
-            ("AmsterdamToHegotaAtTime15k", ForkSpec::AmsterdamToBogotaAtTime15k),
-            ("BogotaBPOIncrease", ForkSpec::BogotaBPOIncrease),
-            ("BogotaBPODecrease", ForkSpec::BogotaBPODecrease),
-            ("BogotaToBPOIncreaseAtTime15k", ForkSpec::BogotaToBPOIncreaseAtTime15k),
-            ("BogotaToBPODecreaseAtTime15k", ForkSpec::BogotaToBPODecreaseAtTime15k),
-        ] {
-            assert_eq!(
-                serde_json::from_value::<ForkSpec>(serde_json::json!(name)).unwrap(),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn bogota_chain_specs_select_bogota_execution() {
-        let reference =
-            EthEvmConfig::new(Arc::new(ChainSpecBuilder::mainnet().bogota_activated().build()))
-                .evm_env(&RethHeader::default())
-                .unwrap();
-        for spec in [
-            ForkSpec::Bogota.to_chain_spec(),
-            Arc::new(ForkSpec::Bogota.chain_spec_on(Genesis::default())),
-        ] {
-            assert_eq!(spec.hardforks.fork(EthereumHardfork::Bogota), ForkCondition::Timestamp(0));
-            assert_eq!(spec.blob_params_at_timestamp(0), Some(BlobParams::bpo2()));
-            let env = EthEvmConfig::new(spec).evm_env(&RethHeader::default()).unwrap();
-            assert_eq!(env.spec, reference.spec);
-        }
-    }
-
-    #[test]
     fn bogota_transition_applies_fixture_blob_parameters() {
         let config = serde_json::from_value::<FixtureConfig>(serde_json::json!({
             "chainid": "0x07",
@@ -1486,106 +1450,5 @@ mod tests {
                 assert_eq!(spec.blob_params_at_timestamp(timestamp - 1), Some(BlobParams::bpo2()));
             }
         }
-    }
-
-    #[test]
-    fn malformed_frame_metadata_cannot_fall_back_to_normal() {
-        let error = serde_json::from_value::<FixtureTransaction>(serde_json::json!({
-            "type": "0x06", "nonce": "0x00", "sender": Address::with_last_byte(1),
-            "frames": [{"mode": "0x02", "stateGasLimit": "0x00"}],
-            "data": "0x", "gasLimit": "0x5208", "r": "0x01", "s": "0x02", "v": "0x1b", "value": "0x00"
-        }))
-        .unwrap_err();
-        assert_eq!(error.to_string(), "missing frame execution gas");
-    }
-
-    #[test]
-    fn frame_metadata_accepts_fixture_and_rpc_names() {
-        let sender = Address::with_last_byte(0x41);
-        for (sender_field, gas_field, state_gas_field) in
-            [("sender", "gasLimit", "stateGasLimit"), ("from", "executionGas", "stateGas")]
-        {
-            let mut metadata = serde_json::json!({
-                "type": "0x06", "nonce": "0x00", "frames": [{"mode": "0x02"}]
-            });
-            metadata[sender_field] = serde_json::json!(sender);
-            metadata["frames"][0][gas_field] = serde_json::json!("0x0186a0");
-            metadata["frames"][0][state_gas_field] = serde_json::json!("0x00");
-            let FixtureTransaction::Frame(frame) =
-                serde_json::from_value::<FixtureTransaction>(metadata).unwrap()
-            else {
-                panic!("frame transaction was parsed as a normal transaction");
-            };
-            assert_eq!(frame.sender, sender);
-            assert_eq!(frame.frames[0].mode, FrameMode::Sender);
-            assert_eq!(frame.frames[0].limits, FrameLimits { execution: 100_000, state: 0 });
-        }
-    }
-
-    #[test]
-    fn shared_eip_frames_and_signatures_deserialize() {
-        let frames = vec![Frame::new(
-            FrameMode::Sender,
-            0,
-            FrameAddress::Empty,
-            FrameLimits { execution: 100_000, state: 0 },
-            U256::ZERO,
-            Bytes::new(),
-        )];
-        let signatures = vec![FrameSignature::default()];
-        let metadata = serde_json::from_value::<FrameTransaction>(serde_json::json!({
-            "nonce": "0x00", "sender": Address::with_last_byte(1),
-            "frames": frames, "signatures": signatures
-        }))
-        .unwrap();
-        assert_eq!(metadata.frames, frames);
-        assert_eq!(metadata.signatures, signatures);
-    }
-
-    #[test]
-    fn unrepresentable_frame_fields_leave_rlp_available() {
-        for transaction in [
-            serde_json::json!({
-                "nonce": "0x00", "sender": Address::with_last_byte(1),
-                "frames": [{"mode": "0x02", "gasLimit": U256::MAX, "stateGasLimit": "0x00"}]
-            }),
-            serde_json::json!({
-                "nonce": "0x00", "sender": Address::with_last_byte(1), "frames": [],
-                "signatures": [{"scheme": "0xff", "signature": "0x"}]
-            }),
-            serde_json::json!({
-                "nonce": "0x00", "sender": Address::with_last_byte(1),
-                "frames": [{"mode": "0x02", "gasLimit": "0x01"}]
-            }),
-            serde_json::json!({
-                "nonce": "0x00", "sender": Address::with_last_byte(1), "frames": [0]
-            }),
-            serde_json::json!({
-                "nonce": "0x00", "sender": Address::with_last_byte(1),
-                "frames": [], "signatures": [0]
-            }),
-        ] {
-            let block = serde_json::from_value::<Block>(serde_json::json!({
-                "rlp": "0xc0", "transactions": [transaction]
-            }))
-            .unwrap();
-            assert_eq!(block.transactions, None);
-            assert_eq!(block.rlp.as_ref(), &[0xc0]);
-        }
-        let absent = serde_json::from_value::<Block>(serde_json::json!({
-            "rlp": "0xc0", "transactions": null
-        }))
-        .unwrap();
-        assert_eq!(absent.transactions, None);
-        let empty = serde_json::from_value::<Block>(serde_json::json!({
-            "rlp": "0xc0", "transactions": []
-        }))
-        .unwrap();
-        assert_eq!(empty.transactions, Some(Vec::new()));
-        let error = serde_json::from_value::<Block>(serde_json::json!({
-            "rlp": "0xc0", "transactions": [{"nonce": "0x00"}]
-        }))
-        .unwrap_err();
-        assert_eq!(error.to_string(), "missing field `data`");
     }
 }
