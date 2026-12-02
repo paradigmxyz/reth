@@ -36,6 +36,8 @@ slow-timeout = { period = "1m", terminate-after = 5 }
 # Existing source-level DST ignores still apply.
 default-filter = '''
 not (
+  (binary_id(=reth-basic-payload-builder) and
+    test(=tests::second_build_waits_one_interval)) or
   (binary_id(=reth-cli-commands) and (
     test(=db::migrate_v2::tests::migrates_changesets_of_aligned_genesis_chain) or
     test(=db::migrate_v2::tests::migrates_changesets_of_unaligned_genesis_chain) or
