@@ -266,6 +266,11 @@ Networking:
 
           [default: 1073741824]
 
+      --tx-blob-full-fetch-percent <PERCENT>
+          Percent of eth/72 blob transactions whose blobs are fetched in full. The rest are only sampled at the columns the consensus client custodies. EIP-8070 sets the minimum of 15.
+
+          [default: 15]
+
       --net-if.experimental <IF_NAME>
           Name of network interface used to communicate with peers.
 
