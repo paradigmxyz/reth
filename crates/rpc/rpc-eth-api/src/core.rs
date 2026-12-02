@@ -4,14 +4,15 @@ use crate::{
     helpers::{
         Call, EthApiSpec, EthBlocks, EthCall, EthFees, EthState, EthTransactions, FullEthApi,
     },
-    CallManyRequest, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction, SimulateV1Request,
+    simulate::parse_simulate_payload,
+    BoundedCallMany, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
 };
 use alloy_dyn_abi::TypedData;
 use alloy_eips::{eip2930::AccessListResult, eip7928::BlockAccessList, BlockId, BlockNumberOrTag};
 use alloy_json_rpc::RpcObject;
 use alloy_primitives::{Address, Bytes, B256, B64, U256, U64};
 use alloy_rpc_types_eth::{
-    simulate::SimulatedBlock,
+    simulate::{RawSimulatePayload, SimulatedBlock},
     state::{EvmOverrides, StateOverride},
     BlockOverrides, Bundle, EIP1186AccountProofResponse, EthCallResponse, FeeHistory, Index,
     StateContext, SyncStatus, Work,
@@ -245,7 +246,7 @@ pub trait EthApi<
     #[method(name = "simulateV1")]
     async fn simulate_v1(
         &self,
-        opts: SimulateV1Request<TxReq>,
+        opts: RawSimulatePayload<TxReq>,
         block_number: Option<BlockId>,
     ) -> RpcResult<Vec<SimulatedBlock<B>>>;
 
@@ -271,7 +272,7 @@ pub trait EthApi<
     #[method(name = "callMany")]
     async fn call_many(
         &self,
-        bundles: CallManyRequest<Vec<Bundle<TxReq>>>,
+        bundles: BoundedCallMany<Vec<Bundle<TxReq>>>,
         state_context: Option<StateContext>,
         state_override: Option<StateOverride>,
     ) -> RpcResult<Vec<Vec<EthCallResponse>>>;
@@ -756,7 +757,7 @@ where
     /// Handler for: `eth_simulateV1`
     async fn simulate_v1(
         &self,
-        payload: SimulateV1Request<RpcTxReq<T::NetworkTypes>>,
+        payload: RawSimulatePayload<RpcTxReq<T::NetworkTypes>>,
         block_number: Option<BlockId>,
     ) -> RpcResult<Vec<SimulatedBlock<RpcBlock<T::NetworkTypes>>>> {
         trace!(target: "rpc::eth", ?block_number, "Serving eth_simulateV1");
@@ -764,7 +765,7 @@ where
         // the simulation.
         let _permit = self.tracing_task_guard().clone().acquire_owned().await;
         let max_blocks = usize::try_from(Call::max_simulate_blocks(self)).unwrap_or(usize::MAX);
-        let payload = payload.into_inner(max_blocks)?;
+        let payload = parse_simulate_payload(payload, max_blocks)?;
         Ok(EthCall::simulate_v1(self, payload, block_number).await?)
     }
 
@@ -799,13 +800,12 @@ where
     /// Handler for: `eth_callMany`
     async fn call_many(
         &self,
-        bundles: CallManyRequest<Vec<Bundle<RpcTxReq<T::NetworkTypes>>>>,
+        bundles: BoundedCallMany<Vec<Bundle<RpcTxReq<T::NetworkTypes>>>>,
         state_context: Option<StateContext>,
         state_override: Option<StateOverride>,
     ) -> RpcResult<Vec<Vec<EthCallResponse>>> {
-        let bundles = bundles.into_inner()?;
         trace!(target: "rpc::eth", ?bundles, ?state_context, ?state_override, "Serving eth_callMany");
-        Ok(EthCall::call_many(self, bundles, state_context, state_override).await?)
+        Ok(EthCall::call_many(self, bundles.0, state_context, state_override).await?)
     }
 
     /// Handler for: `eth_createAccessList`
