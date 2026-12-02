@@ -36,7 +36,7 @@ use reth_network::{
             tx_manager::{
                 DEFAULT_MAX_BYTE_SIZE_PENDING_POOL_IMPORTS, DEFAULT_MAX_COUNT_PENDING_POOL_IMPORTS,
                 DEFAULT_MAX_COUNT_TRANSACTIONS_SEEN_BY_PEER,
-                DEFAULT_TX_MANAGER_CHANNEL_MEMORY_LIMIT_BYTES,
+                DEFAULT_TX_MANAGER_CHANNEL_MEMORY_LIMIT_BYTES, MIN_BLOB_FULL_FETCH_PERCENT,
             },
         },
         TransactionFetcherConfig, TransactionPropagationMode, TransactionsManagerConfig,
@@ -377,6 +377,16 @@ pub struct NetworkArgs {
     #[arg(long = "tx-channel-memory-limit", value_name = "BYTES", default_value_t = DefaultNetworkArgs::get_global().tx_channel_memory_limit_bytes, verbatim_doc_comment)]
     pub tx_channel_memory_limit_bytes: usize,
 
+    /// Percent of eth/72 blob transactions whose blobs are fetched in full. The rest are only
+    /// sampled at the columns the consensus client custodies. EIP-8070 sets the minimum of 15.
+    #[arg(
+        long = "tx-blob-full-fetch-percent",
+        value_name = "PERCENT",
+        default_value_t = MIN_BLOB_FULL_FETCH_PERCENT,
+        value_parser = clap::value_parser!(u8).range(MIN_BLOB_FULL_FETCH_PERCENT as i64..=100)
+    )]
+    pub blob_full_fetch_percent: u8,
+
     /// Name of network interface used to communicate with peers.
     ///
     /// If flag is set, but no value is passed, the default interface for docker `eth0` is tried.
@@ -540,6 +550,7 @@ impl NetworkArgs {
             propagation_mode: self.propagation_mode,
             ingress_policy: self.tx_ingress_policy,
             tx_channel_memory_limit_bytes: self.tx_channel_memory_limit_bytes,
+            blob_full_fetch_percent: self.blob_full_fetch_percent,
         }
     }
 
@@ -753,6 +764,7 @@ impl Default for NetworkArgs {
             max_seen_tx_history,
             max_capacity_cache_txns_pending_fetch,
             tx_channel_memory_limit_bytes,
+            blob_full_fetch_percent: MIN_BLOB_FULL_FETCH_PERCENT,
             net_if: None,
             tx_propagation_policy,
             tx_ingress_policy,
@@ -1260,6 +1272,28 @@ mod tests {
         let config = args.transactions_manager_config();
 
         assert_eq!(config.max_pending_pool_imports, 50_000);
+    }
+
+    #[test]
+    fn parse_blob_full_fetch_percent() {
+        let args = CommandParser::<NetworkArgs>::parse_from(["reth"]).args;
+        assert_eq!(args.transactions_manager_config().blob_full_fetch_percent, 15);
+        let args = CommandParser::<NetworkArgs>::parse_from([
+            "reth",
+            "--tx-blob-full-fetch-percent",
+            "40",
+        ])
+        .args;
+        assert_eq!(args.transactions_manager_config().blob_full_fetch_percent, 40);
+        // EIP-8070 sets the minimum.
+        for percent in ["14", "101"] {
+            assert!(CommandParser::<NetworkArgs>::try_parse_from([
+                "reth",
+                "--tx-blob-full-fetch-percent",
+                percent
+            ])
+            .is_err());
+        }
     }
 
     #[test]
