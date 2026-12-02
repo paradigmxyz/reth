@@ -409,6 +409,7 @@ pub(crate) mod tests {
         },
         task::{Context, Poll},
     };
+    use tokio::{sync::oneshot, task::JoinHandle};
 
     // Answers a header request with the requested one of `headers`, or with all of them when none
     // matches, as a faulty peer would. Snap requests fail like the noop client's.
@@ -617,7 +618,21 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
+    // Keep the run on its fixture runtime while retaining both its task and pipeline result.
+    fn spawn_run(
+        run: SnapRun<MockNodeTypesWithDB, ServesHeaders>,
+        pipeline: Pipeline<MockNodeTypesWithDB>,
+        receiver: watch::Receiver<B256>,
+    ) -> (JoinHandle<()>, oneshot::Receiver<PipelineWithResult<MockNodeTypesWithDB>>) {
+        let runtime = run.runtime.clone();
+        let (result_tx, result_rx) = oneshot::channel();
+        let task = runtime.spawn_task(async move {
+            assert!(result_tx.send(run.run(pipeline, receiver).await).is_ok());
+        });
+        (task, result_rx)
+    }
+
+    #[reth_concurrency::test]
     async fn a_new_target_refreshes_headers_then_resumes_until_stopped() {
         let (pipeline, factory) = pipeline(
             TestStage::new(StageId::Headers).add_exec(headers_done(0)).add_exec(headers_done(1)),
@@ -625,7 +640,7 @@ pub(crate) mod tests {
         let (targets, receiver) = watch::channel(target());
         let (run, stop) = snap_run(&factory);
         let mut events = pipeline.events();
-        let run = tokio::spawn(run.run(pipeline, receiver));
+        let (run, result_rx) = spawn_run(run, pipeline, receiver);
         headers_reach(&mut events, 0).await;
 
         targets.send(next_target()).unwrap();
@@ -635,11 +650,12 @@ pub(crate) mod tests {
         assert!(!run.is_finished());
 
         stop.cancel();
-        let (_pipeline, result) = run.await.unwrap();
+        run.await.unwrap();
+        let (_pipeline, result) = result_rx.await.unwrap();
         assert!(matches!(result, Ok(ControlFlow::NoProgress { block_number: None })));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_target_moved_during_headers_is_synced_before_the_bootstrap() {
         let (open, gate) = watch::channel(false);
         let attempts = Arc::new(Mutex::new(Vec::new()));
@@ -676,7 +692,7 @@ pub(crate) mod tests {
         let (targets, receiver) = watch::channel(target_hash);
         let (run, stop) = snap_run_with(&factory, client);
         let mut events = pipeline.events();
-        let run = tokio::spawn(run.run(pipeline, receiver));
+        let (run, result_rx) = spawn_run(run, pipeline, receiver);
 
         // Forkchoice moves while the first header pass is still downloading.
         pipeline_tip.wait_for(|tip| *tip == target_hash).await.unwrap();
@@ -687,13 +703,14 @@ pub(crate) mod tests {
             .await
             .expect("headers are synced to the moved target");
         stop.cancel();
-        let (_pipeline, result) = run.await.unwrap();
+        run.await.unwrap();
+        let (_pipeline, result) = result_rx.await.unwrap();
         assert!(matches!(result, Ok(ControlFlow::NoProgress { block_number: None })));
         // No bootstrap recorded an attempt on the outdated headers between the two passes.
         assert_eq!(*attempts.lock().unwrap(), [false, false]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_detached_head_syncs_headers_again_before_the_bootstrap() {
         let (pipeline, factory) = pipeline(
             TestStage::new(StageId::Headers)
@@ -703,14 +720,15 @@ pub(crate) mod tests {
         let (_targets, receiver) = watch::channel(target());
         let (run, stop) = snap_run(&factory);
         let mut events = pipeline.events();
-        let run = tokio::spawn(run.run(pipeline, receiver));
+        let (run, result_rx) = spawn_run(run, pipeline, receiver);
 
         // Forkchoice never moves, so only the unwind itself can trigger the second header run.
         tokio::time::timeout(Duration::from_secs(5), headers_reach(&mut events, 2))
             .await
             .expect("headers are synced again after the unwind");
         stop.cancel();
-        let (_pipeline, result) = run.await.unwrap();
+        run.await.unwrap();
+        let (_pipeline, result) = result_rx.await.unwrap();
         assert!(matches!(result, Ok(ControlFlow::NoProgress { block_number: None })));
     }
 
