@@ -399,7 +399,7 @@ use futures_util::TryStreamExt;
 use reth_chainspec::EthereumHardfork;
 use reth_e2e_test_utils::{wait::WAIT_TIMEOUT, E2ETestSetupExt};
 use reth_node_ethereum::EthereumNode;
-use tokio::sync::mpsc;
+use reth_concurrency::_async::sync::mpsc;
 
 async fn exex_receives_committed_chain() -> eyre::Result<()> {
     let (committed_tx, mut committed_rx) = mpsc::unbounded_channel();
@@ -422,7 +422,7 @@ async fn exex_receives_committed_chain() -> eyre::Result<()> {
         .await?;
 
     let payload = node.advance_block().await?;
-    let chain = tokio::time::timeout(WAIT_TIMEOUT, committed_rx.recv())
+    let chain = reth_concurrency::_async::time::timeout(WAIT_TIMEOUT, committed_rx.recv())
         .await?
         .ok_or_else(|| eyre::eyre!("ExEx stopped before receiving a committed chain"))?;
     assert_eq!(chain.tip().hash(), payload.block().hash());

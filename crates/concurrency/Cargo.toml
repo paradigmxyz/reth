@@ -36,7 +36,10 @@ futures-util = { workspace = true, optional = true, features = ["sink"] }
 shuttle-tokio-util = { workspace = true, optional = true, features = ["rt"] }
 tokio-util = { workspace = true, optional = true, features = ["rt"] }
 shuttle-tokio = { workspace = true, optional = true, features = ["rt", "sync", "macros"] }
-tokio = { workspace = true, optional = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+tokio = { workspace = true, optional = true, features = ["rt", "sync", "time", "macros"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+tokio = { workspace = true, optional = true, features = ["rt-multi-thread"] }
 
 [features]
 default = ["std", "fast-time"]

@@ -90,7 +90,7 @@ impl Runtime {
     {
         assert!(config.worker_threads != Some(0), "worker_threads must be greater than zero");
         assert!(
-            config.worker_threads.is_none() || config.flavor == AsyncRuntimeFlavor::MultiThread,
+            config.worker_threads.is_none() || config.flavor != AsyncRuntimeFlavor::CurrentThread,
             "worker_threads requires the multi-thread runtime"
         );
         assert!(
@@ -113,6 +113,7 @@ impl Runtime {
         {
             let mut builder = match config.flavor {
                 AsyncRuntimeFlavor::CurrentThread => tokio::runtime::Builder::new_current_thread(),
+                #[cfg(not(target_family = "wasm"))]
                 AsyncRuntimeFlavor::MultiThread => tokio::runtime::Builder::new_multi_thread(),
             };
             if let Some(threads) = config.worker_threads {
@@ -133,7 +134,8 @@ pub enum AsyncRuntimeFlavor {
     /// Polls native tasks on the calling thread.
     #[default]
     CurrentThread,
-    /// Polls native tasks on Tokio's worker pool.
+    /// Polls native tasks on Tokio's worker pool. Unavailable on WebAssembly.
+    #[cfg(not(target_family = "wasm"))]
     MultiThread,
 }
 

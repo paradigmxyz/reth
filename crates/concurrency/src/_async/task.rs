@@ -27,9 +27,11 @@ pub use shuttle_tokio::task::{coop, yield_now, AbortHandle, JoinError};
 
 #[cfg(not(all(feature = "fuzz", dst)))]
 pub use tokio::task::{
-    block_in_place, coop, spawn, spawn_blocking, yield_now, AbortHandle, JoinError, JoinHandle,
-    JoinSet,
+    coop, spawn, spawn_blocking, yield_now, AbortHandle, JoinError, JoinHandle, JoinSet,
 };
+
+#[cfg(all(not(all(feature = "fuzz", dst)), not(target_family = "wasm")))]
+pub use tokio::task::block_in_place;
 
 #[cfg(all(feature = "fuzz", dst))]
 pub use shuttle_tokio::task::coop::unconstrained;
