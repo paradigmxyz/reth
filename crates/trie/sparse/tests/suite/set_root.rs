@@ -67,6 +67,11 @@ pub(super) fn test_set_root_with_extension_node<T: SparseTrie>(new_trie: fn() ->
         other => panic!("expected Reveal error, got {other:?}"),
     }
     assert_eq!(trie.take_updates(), SparseTrieUpdates::default());
+    let mut intervening = invalid_child.clone();
+    intervening.path = extension.key.slice(..1);
+    let separated_error =
+        trie.set_root(&mut [root.clone(), intervening, invalid_child.clone()], true).unwrap_err();
+    assert_eq!(separated_error.to_string(), error.to_string());
 
     // Rejection must preserve the prior retention policy, not the requested opposite policy.
     let storage = BTreeMap::from([

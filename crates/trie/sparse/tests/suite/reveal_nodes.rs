@@ -461,7 +461,13 @@ pub(super) fn test_reveal_nodes_rejects_nonbranch_extension_child<T: SparseTrie>
     let mut incomplete = proof.clone();
     incomplete.iter_mut().find(|node| node.path == branch_path).unwrap().node =
         TrieNode::Extension(extension.clone());
+    let mut separated = incomplete.clone();
+    let mut intervening = separated.iter().find(|node| node.path == branch_path).unwrap().clone();
+    intervening.path = branch_path.slice(..branch_path.len() - 1);
+    separated.push(intervening);
+    let separated_error = trie.reveal_nodes(&mut separated).unwrap_err();
     let error = trie.reveal_nodes(&mut incomplete).unwrap_err();
+    assert_eq!(separated_error.to_string(), error.to_string());
     match error.kind() {
         SparseTrieErrorKind::Reveal { path, node } => {
             assert_eq!(*path, extension_path);
