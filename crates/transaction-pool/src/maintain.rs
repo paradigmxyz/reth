@@ -7,7 +7,7 @@ use crate::{
     traits::{CanonicalStateUpdate, EthPoolTransaction, TransactionPool, TransactionPoolExt},
     BlockInfo, PoolTransaction, PoolUpdateKind, TransactionOrigin,
 };
-use alloy_consensus::{transaction::TxHashRef, BlockHeader, Transaction, Typed2718};
+use alloy_consensus::{transaction::TxHashRef, BlockHeader, Typed2718};
 use alloy_eips::{BlockNumberOrTag, Decodable2718};
 use alloy_primitives::{
     map::{AddressSet, B256Set, HashSet},
@@ -658,7 +658,7 @@ where
         return Ok(())
     }
 
-    let mut pool_transactions: Vec<(TransactionOrigin, <P as TransactionPool>::Transaction)> =
+    let pool_transactions: Vec<(TransactionOrigin, <P as TransactionPool>::Transaction)> =
         if let Ok(tx_backups) = serde_json::from_slice::<Vec<TxBackup>>(&data) {
             tx_backups
                 .into_iter()
@@ -690,10 +690,10 @@ where
                 .collect()
         };
 
-    // The batch is inserted in input order, so a sender over its slot limit loses only its
-    // highest nonces instead of leaving nonce gaps.
-    pool_transactions.sort_unstable_by_key(|(_, tx)| (tx.sender(), tx.nonce()));
-    let inserted = pool.add_transactions_with_origins(pool_transactions).await;
+    let inserted = futures_util::future::join_all(
+        pool_transactions.into_iter().map(|(origin, tx)| pool.add_transaction(origin, tx)),
+    )
+    .await;
 
     info!(target: "txpool", txs_file =?file_path, num_txs=%inserted.len(), "Successfully reinserted local transactions from file");
     reth_fs_util::remove_file(file_path)?;
@@ -798,15 +798,10 @@ mod tests {
         test_utils::TransactionBuilder,
         validate::EthTransactionValidatorBuilder,
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin,
-        TXPOOL_MAX_LOCAL_ACCOUNT_SLOTS_PER_SENDER,
     };
     use alloy_consensus::Header;
-    use alloy_eips::{
-        eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M,
-        eip2718::{Decodable2718, Encodable2718},
-    };
+    use alloy_eips::{eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M, eip2718::Decodable2718};
     use alloy_primitives::{address, hex, B256, U256};
-    use rand::seq::SliceRandom;
     use reth_ethereum_primitives::{Block, PooledTransactionVariant};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_execution_types::Chain;
@@ -870,56 +865,6 @@ mod tests {
 
         let txs: Vec<TxBackup> = serde_json::from_slice::<Vec<TxBackup>>(&data).unwrap();
         assert_eq!(txs.len(), 1);
-
-        temp_dir.close().unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn reinsert_local_txs_backup_in_nonce_order() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let transactions_path = temp_dir.path().join(FILENAME).with_extension(EXTENSION);
-        let signer = B256::repeat_byte(1);
-        let txs = (0..TXPOOL_MAX_LOCAL_ACCOUNT_SLOTS_PER_SENDER as u64 + 200)
-            .map(|nonce| {
-                TransactionBuilder::default()
-                    .signer(signer)
-                    .nonce(nonce)
-                    .gas_limit(21_000)
-                    .max_fee_per_gas(1_000_000_000)
-                    .to(Address::ZERO)
-                    .into_eip1559()
-            })
-            .collect::<Vec<_>>();
-        let sender = txs[0].try_recover().unwrap();
-        let mut backups = txs
-            .iter()
-            .map(|tx| TxBackup { rlp: tx.encoded_2718().into(), origin: TransactionOrigin::Local })
-            .collect::<Vec<_>>();
-        backups.shuffle(&mut rand::rng());
-        fs::write(&transactions_path, serde_json::to_vec(&backups).unwrap()).unwrap();
-
-        let provider = MockEthProvider::default().with_genesis_block();
-        provider.add_account(sender, ExtendedAccount::new(0, U256::MAX));
-        let blob_store = InMemoryBlobStore::default();
-        let validator = EthTransactionValidatorBuilder::new(provider, EthEvmConfig::mainnet())
-            .set_block_gas_limit(ETHEREUM_BLOCK_GAS_LIMIT_30M)
-            .build::<EthPooledTransaction, _>(blob_store.clone());
-        let txpool =
-            Pool::new(validator, CoinbaseTipOrdering::default(), blob_store, Default::default());
-
-        load_and_reinsert_transactions(txpool.clone(), &transactions_path).await.unwrap();
-
-        let mut nonces = txpool
-            .get_transactions_by_sender(sender)
-            .iter()
-            .map(|tx| tx.nonce())
-            .collect::<Vec<_>>();
-        nonces.sort_unstable();
-        assert_eq!(
-            nonces,
-            (0..TXPOOL_MAX_LOCAL_ACCOUNT_SLOTS_PER_SENDER as u64).collect::<Vec<_>>()
-        );
-        assert_eq!(txpool.pending_transactions().len(), TXPOOL_MAX_LOCAL_ACCOUNT_SLOTS_PER_SENDER);
 
         temp_dir.close().unwrap();
     }

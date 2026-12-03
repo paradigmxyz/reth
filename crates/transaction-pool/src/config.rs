@@ -11,13 +11,6 @@ use std::{ops::Mul, time::Duration};
 /// Guarantees max transactions for one sender, compatible with geth/erigon
 pub const TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER: usize = 16;
 
-/// Max transactions for one local sender, unless `max_account_slots` is higher.
-///
-/// Local senders are exempt from `max_account_slots`, but are still capped because every insert
-/// walks all pooled transactions of the sender. The transaction at the sender's on-chain nonce is
-/// always admitted and not counted, so a sender can hold one more transaction than this cap.
-pub const TXPOOL_MAX_LOCAL_ACCOUNT_SLOTS_PER_SENDER: usize = 1_000;
-
 /// The default maximum allowed number of transactions in the given subpool.
 pub const TXPOOL_SUBPOOL_MAX_TXS_DEFAULT: usize = 10_000;
 
@@ -289,7 +282,6 @@ pub struct LocalTransactionConfig {
     ///
     /// This includes:
     ///   - available slots are limited to the configured `max_account_slots` of [`PoolConfig`]
-    ///     instead of [`TXPOOL_MAX_LOCAL_ACCOUNT_SLOTS_PER_SENDER`]
     ///   - no price exemptions
     ///   - no eviction exemptions
     pub no_exemptions: bool,
