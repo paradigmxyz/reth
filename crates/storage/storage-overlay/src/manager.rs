@@ -50,8 +50,6 @@ use std::{sync::OnceLock, time::Instant};
 use reth_concurrency::sync::{parking_lot::Mutex, time::Instant, OnceLock};
 
 #[cfg(feature = "rayon")]
-use reth_concurrency::sync::rayon;
-#[cfg(feature = "rayon")]
 use reth_tasks::WorkerPool;
 
 /// Manages state trie and execution overlays for in-memory blocks.
