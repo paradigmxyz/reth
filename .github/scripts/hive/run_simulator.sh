@@ -18,6 +18,7 @@ run_hive() {
   --sim.limit.exact=false \
   --sim.parallelism "${parallelism}" \
   --client reth \
+  --sim.loglevel 5 \
   2>&1 | tee /tmp/log || true
 }
 

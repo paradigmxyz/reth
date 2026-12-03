@@ -98,6 +98,8 @@ jobs:
         scenario:
           - sim: devp2p
             limit: eth
+            include:
+              - BlobViolations
     needs:
       - build-reth
       - prepare-hive
@@ -176,6 +178,13 @@ jobs:
             printf 'Runtime: **%ss** (simulator only).\n' "$elapsed"
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$simulator_status"
+
+      - name: Upload hive logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hive-logs
+          path: hivetests/workspace/logs
 
       - name: Parse hive output
         run: |
