@@ -3745,6 +3745,27 @@ fn test_start_number_mismatch_rejects_buffered_child() {
         test_harness.from_tree_rx.try_recv(),
         Err(tokio::sync::mpsc::error::TryRecvError::Empty)
     );
+
+    // A distant finalized block below the rejected head still gets another backfill run.
+    let finalized = test_harness
+        .block_builder
+        .generate_random_block(block_number + DEFAULT_BACKFILL_RUN_THRESHOLD + 1, B256::random());
+    test_harness.tree.state.buffer.insert_block(finalized.clone().into());
+    test_harness.tree.state.forkchoice_state_tracker.set_latest(
+        ForkchoiceState {
+            head_block_hash: grandchild.hash(),
+            safe_block_hash: finalized.hash(),
+            finalized_block_hash: finalized.hash(),
+        },
+        ForkchoiceStatus::Syncing,
+    );
+    test_harness.tree.on_backfill_sync_finished(ControlFlow::Continue { block_number }).unwrap();
+    test_harness.expect_finalized_forwarded();
+    assert_matches!(
+        test_harness.from_tree_rx.try_recv(),
+        Ok(EngineApiEvent::BackfillAction(BackfillAction::Start(target)))
+            if target.sync_target() == Some(finalized.hash())
+    );
 }
 
 /// A stale persisted hash must not count as an ancestor after an in-memory reorg.

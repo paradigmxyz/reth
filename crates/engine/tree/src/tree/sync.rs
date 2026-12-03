@@ -186,10 +186,6 @@ where
         if target_hash.is_zero() {
             return Ok(())
         }
-        let lowest_ancestor = self.lowest_buffered_ancestor_or(sync_target_state.head_block_hash);
-        if self.state.invalid_headers.get(&lowest_ancestor).is_some() {
-            return Ok(())
-        }
         // get the block number of the backfill target block, if we have it buffered
         let newest_target = self.state.buffer.block(&target_hash).map(|block| block.number());
 
@@ -211,6 +207,12 @@ where
             )));
             return Ok(())
         };
+
+        // A head on a rejected block has nothing left to download.
+        let lowest_ancestor = self.lowest_buffered_ancestor_or(sync_target_state.head_block_hash);
+        if self.state.invalid_headers.get(&lowest_ancestor).is_some() {
+            return self.try_connect_buffered_blocks(self.state.tree_state.current_canonical_head)
+        }
 
         // Check if there are more blocks to sync between current head and FCU target
         if let Some(lowest_buffered) =
