@@ -40,8 +40,8 @@ const MAX_REBUILT_SIDECARS_SIZE: usize = 64 * 1024 * 1024;
 /// Most bytes of cells computed from full sidecars to keep in memory.
 const MAX_COMPUTED_CELLS_SIZE: usize = 64 * 1024 * 1024;
 
-/// Most blobs to compute cells for at once.
-const MAX_COMPUTED_CELL_BLOBS: u32 = 128;
+/// Most blobs to compute cells for at once, ~60 ms of work at ~1.9 ms per blob.
+const MAX_COMPUTED_CELL_BLOBS: u32 = 32;
 
 /// Refill of one blob to compute, ~15 ms of work a second at ~1.9 ms per blob.
 const COMPUTED_CELL_BLOB_REFILL: Duration = Duration::from_millis(125);
