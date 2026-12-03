@@ -575,7 +575,9 @@ where
     // Per the eth_simulateV1 spec, unspecified fee fields default to 0 (not the block base fee),
     // matching geth's `CallDefaults` behavior. This lets simulation behave like a free-gas
     // `eth_call` when validation is off, and surfaces "max fee per gas less than block base fee"
-    // errors when validation is on with a real base fee.
+    // errors when validation is on with a real base fee. `complete_4844` needs a sidecar and
+    // `maxFeePerBlobGas`, so a blob call missing either is never buildable and takes this branch.
+    // Simulate blob calls usually have no sidecar.
     let _ = block_base_fee_per_gas;
     if tx.as_ref().output_tx_type_checked().is_none() {
         if tx_type.is_legacy() || tx_type.is_eip2930() {
@@ -591,6 +593,9 @@ where
             }
             if tx.as_ref().max_priority_fee_per_gas().is_none() {
                 tx.as_mut().set_max_priority_fee_per_gas(fee);
+            }
+            if tx_type.is_eip4844() {
+                tx.as_mut().max_fee_per_blob_gas.get_or_insert(0);
             }
         }
     }
