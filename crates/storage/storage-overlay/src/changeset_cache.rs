@@ -243,8 +243,8 @@ impl ChangesetCache {
     /// Gets or computes trie reverts for a range of blocks.
     ///
     /// If all blocks in the range are cached, this method retrieves and accumulates those
-    /// per-block trie changesets (reverts) in reverse order (newest to oldest), so that older
-    /// values take precedence when there are conflicts.
+    /// per-block trie changesets (reverts), so that older values take precedence when there are
+    /// conflicts.
     ///
     /// If any block is missing from cache, this falls back to one aggregate database computation
     /// for the whole range. The aggregate result restores the trie to the state before the range
@@ -301,8 +301,9 @@ impl ChangesetCache {
 
     /// Same as [`Self::get_or_compute_range`], additionally returning the hashed state reverts of
     /// the range (equal to `HashedPostStateSorted::from_reverts(provider, range)`) when they are
-    /// known: computed as a by-product of a cache miss, or cached alongside the range's trie
-    /// reverts. Callers fall back to reading the changesets when `None` is returned.
+    /// known: computed as a by-product of a cache miss, cached alongside the range's trie reverts,
+    /// or merged from the hashed state reverts cached with every block of the range. Callers fall
+    /// back to reading the changesets when `None` is returned.
     pub(crate) fn get_or_compute_range_with_state<N, P>(
         &self,
         provider: &P,
@@ -423,15 +424,15 @@ impl ChangesetCache {
                             None,
                         )?;
                     let suffix_reverts = Arc::new(suffix_reverts);
-                    let suffix_state_reverts = suffix_state_reverts.map(Arc::new);
+                    let suffix_state_reverts = Arc::new(suffix_state_reverts);
                     if write_reverts_to_cache {
                         self.inner.write().insert_with_state(
                             ChangesetRangeKey::new(end_block + 1, finish.number, finish.hash),
                             Arc::clone(&suffix_reverts),
-                            suffix_state_reverts.clone(),
+                            Some(Arc::clone(&suffix_state_reverts)),
                         );
                     }
-                    (suffix_reverts, suffix_state_reverts)
+                    (suffix_reverts, Some(suffix_state_reverts))
                 }
             };
             Some(suffix)
@@ -450,7 +451,7 @@ impl ChangesetCache {
                 suffix.as_ref().and_then(|(_, state)| state.as_deref()),
             )?;
         let accumulated_reverts = Arc::new(accumulated_reverts);
-        let state_reverts = state_reverts.map(Arc::new);
+        let state_reverts = Arc::new(state_reverts);
 
         let elapsed = timer.elapsed();
 
@@ -470,14 +471,16 @@ impl ChangesetCache {
         );
 
         if write_reverts_to_cache {
+            // Single-block entries keep their hashed state reverts too, so ranges later merged
+            // from cached blocks do not have to read the changesets again.
             self.inner.write().insert_with_state(
                 ChangesetRangeKey::new(start_block, end_block, end_block_hash),
                 Arc::clone(&accumulated_reverts),
-                state_reverts.clone(),
+                Some(Arc::clone(&state_reverts)),
             );
         }
 
-        Ok((accumulated_reverts, state_reverts))
+        Ok((accumulated_reverts, Some(state_reverts)))
     }
 
     /// Returns the trie reverts for `range` when the cache can serve them without computing, with
@@ -501,11 +504,7 @@ impl ChangesetCache {
         let timer = Instant::now();
         let range_key = ChangesetRangeKey::new(start_block, end_block, end_block_hash);
 
-        let cached_range = {
-            let inner = self.inner.read();
-            inner.get(&range_key).map(|reverts| (reverts, inner.get_state(&range_key)))
-        };
-        if let Some(accumulated_reverts) = cached_range {
+        if let Some(accumulated_reverts) = self.inner.read().get_with_state(&range_key) {
             let elapsed = timer.elapsed();
 
             debug!(
@@ -531,10 +530,16 @@ impl ChangesetCache {
             if let Some(newer) = inner.peek(&newer_key) &&
                 let Some(oldest) = inner.peek(&start_key)
             {
+                let newer_state = inner.state_entries.get(&newer_key).cloned();
+                let oldest_state = inner.state_entries.get(&start_key).cloned();
                 drop(inner);
                 // `merge_slice` gives precedence to earlier items, so pass the oldest first.
                 let accumulated_reverts =
                     Arc::new(TrieUpdatesSorted::merge_slice(&[oldest, newer]));
+                // Same for the hashed state reverts, when both parts have them.
+                let accumulated_state_reverts = oldest_state.zip(newer_state).map(|states| {
+                    Arc::new(HashedPostStateSorted::merge_slice(&<[_; 2]>::from(states)))
+                });
                 debug!(
                     target: "trie::changeset_cache",
                     elapsed = ?timer.elapsed(),
@@ -543,14 +548,20 @@ impl ChangesetCache {
                     "Extended cached trie reverts by one block"
                 );
                 if write_reverts_to_cache {
-                    self.inner.write().insert(range_key, Arc::clone(&accumulated_reverts));
+                    self.inner.write().insert_with_state(
+                        range_key,
+                        Arc::clone(&accumulated_reverts),
+                        accumulated_state_reverts.clone(),
+                    );
                 }
-                return Ok(Some((accumulated_reverts, None)))
+                return Ok(Some((accumulated_reverts, accumulated_state_reverts)))
             }
         }
 
-        let mut cached_reverts =
-            Vec::with_capacity(end_block.saturating_sub(start_block).saturating_add(1) as usize);
+        let num_blocks = end_block.saturating_sub(start_block).saturating_add(1) as usize;
+        let mut cached_reverts = Vec::with_capacity(num_blocks);
+        // Hashed state reverts of the cached blocks, while every block visited so far has them.
+        let mut cached_state_reverts = Some(Vec::with_capacity(num_blocks));
         let mut all_cached = true;
 
         for block_number in range.rev() {
@@ -569,8 +580,16 @@ impl ChangesetCache {
             );
 
             let block_key = ChangesetRangeKey::single(block_number, block_hash);
-            if let Some(changesets) = self.inner.read().get(&block_key) {
+            if let Some((changesets, state)) = self.inner.read().get_with_state(&block_key) {
                 cached_reverts.push(changesets);
+                match state {
+                    Some(state) => {
+                        if let Some(states) = &mut cached_state_reverts {
+                            states.push(state);
+                        }
+                    }
+                    None => cached_state_reverts = None,
+                }
             } else {
                 all_cached = false;
                 break
@@ -581,6 +600,12 @@ impl ChangesetCache {
             // `merge_slice` gives precedence to earlier items, so pass reverts oldest-to-newest.
             cached_reverts.reverse();
             let accumulated_reverts = Arc::new(TrieUpdatesSorted::merge_slice(&cached_reverts));
+            // Same for the hashed state reverts: the oldest value of each key is its value before
+            // the range, matching `HashedPostStateSorted::from_reverts`.
+            let accumulated_state_reverts = cached_state_reverts.map(|mut states| {
+                states.reverse();
+                Arc::new(HashedPostStateSorted::merge_slice(&states))
+            });
             let elapsed = timer.elapsed();
 
             let num_account_nodes = accumulated_reverts.account_nodes_ref().len();
@@ -598,9 +623,13 @@ impl ChangesetCache {
             );
 
             if write_reverts_to_cache {
-                self.inner.write().insert(range_key, Arc::clone(&accumulated_reverts));
+                self.inner.write().insert_with_state(
+                    range_key,
+                    Arc::clone(&accumulated_reverts),
+                    accumulated_state_reverts.clone(),
+                );
             }
-            return Ok(Some((accumulated_reverts, None)))
+            return Ok(Some((accumulated_reverts, accumulated_state_reverts)))
         }
 
         Ok(None)
@@ -670,8 +699,9 @@ struct ChangesetCacheInner {
     /// Cache entries keyed by inclusive block range plus the range's canonical end hash.
     entries: HashMap<ChangesetRangeKey, Arc<TrieUpdatesSorted>>,
 
-    /// Hashed state reverts of ranges whose trie reverts were computed from the database, keyed
-    /// like `entries`. Only present for keys that are also in `entries` and evicted with them.
+    /// Hashed state reverts of single blocks and ranges whose trie reverts were computed from the
+    /// database, or merged from cached blocks that all had them, keyed like `entries`. Only
+    /// present for keys that are also in `entries` and evicted with them.
     state_entries: HashMap<ChangesetRangeKey, Arc<HashedPostStateSorted>>,
 
     /// Range start block to cache keys mapping for eviction.
@@ -721,8 +751,12 @@ impl ChangesetCacheInner {
         }
     }
 
-    fn get_state(&self, key: &ChangesetRangeKey) -> Option<Arc<HashedPostStateSorted>> {
-        self.state_entries.get(key).cloned()
+    /// Returns the cached trie reverts of `key` and, when cached too, its hashed state reverts.
+    fn get_with_state(
+        &self,
+        key: &ChangesetRangeKey,
+    ) -> Option<(Arc<TrieUpdatesSorted>, Option<Arc<HashedPostStateSorted>>)> {
+        self.get(key).map(|reverts| (reverts, self.state_entries.get(key).cloned()))
     }
 
     /// Caches the trie reverts of a range and, when known, its hashed state reverts, which are
@@ -1695,10 +1729,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(with_state, legacy_compute_range_trie_changesets(&*provider, 1..=3));
-        assert_eq!(state, Some(HashedPostStateSorted::from_reverts(&*provider, 1..=3).unwrap()));
+        assert_eq!(state, HashedPostStateSorted::from_reverts(&*provider, 1..=3).unwrap());
 
-        // Not ending at the tip, the state is not returned.
-        let (_, state) = reth_trie_db::compute_range_trie_changesets_with_state(
+        // Not ending at the tip, the range's state is accumulated apart from the later blocks.
+        let (with_state, state) = reth_trie_db::compute_range_trie_changesets_with_state(
             &*provider,
             &state_trie_provider,
             &[],
@@ -1708,7 +1742,8 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(state, None);
+        assert_eq!(with_state, legacy_compute_range_trie_changesets(&*provider, 1..=2));
+        assert_eq!(state, HashedPostStateSorted::from_reverts(&*provider, 1..=2).unwrap());
 
         // The cache returns the same state on a miss and on a hit, and drops it on eviction.
         let cache = ChangesetCache::new();
@@ -1731,6 +1766,129 @@ mod tests {
         }
         cache.evict(3);
         assert!(cache.inner.read().state_entries.is_empty());
+    }
+
+    #[reth_concurrency::test]
+    fn range_merged_from_cached_blocks_reuses_block_state_reverts() {
+        let factory = create_test_provider_factory();
+        seed_headers(&factory, 3);
+
+        let provider = factory.provider_rw().unwrap();
+        let address = Address::with_last_byte(1);
+        let wiped = Address::with_last_byte(2);
+        let slot1 = B256::with_last_byte(1);
+        let slot2 = B256::with_last_byte(2);
+
+        // `address` is created in block 1 and updated in blocks 2 and 3, so the oldest value of
+        // each key must win. `wiped` is changed in block 2 and self-destructed in block 3, which
+        // records every slot it held.
+        let account_changesets = [
+            (1, address, None),
+            (2, address, Some(test_account(10))),
+            (2, wiped, Some(test_account(1))),
+            (3, address, Some(test_account(20))),
+            (3, wiped, Some(test_account(2))),
+        ];
+        for (block, address, info) in account_changesets {
+            provider
+                .tx_ref()
+                .put::<tables::AccountChangeSets>(block, AccountBeforeTx { address, info })
+                .unwrap();
+        }
+        let storage_changesets = [
+            (1, address, slot1, 0),
+            (1, address, slot2, 0),
+            (2, address, slot1, 10),
+            (2, wiped, slot1, 6),
+            (3, address, slot1, 15),
+            (3, address, slot2, 20),
+            (3, wiped, slot1, 7),
+            (3, wiped, slot2, 8),
+        ];
+        for (block, address, key, value) in storage_changesets {
+            provider
+                .tx_ref()
+                .put::<tables::StorageChangeSets>(
+                    BlockNumberAddress((block, address)),
+                    StorageEntry { key, value: U256::from(value) },
+                )
+                .unwrap();
+        }
+
+        provider.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(3)).unwrap();
+        reth_trie_db::with_adapter!(provider, |A| seed_tip_trie_tables::<_, A>(&*provider));
+
+        let cache = ChangesetCache::new();
+        let overlay_manager = OverlayManager::<reth_ethereum_primitives::EthPrimitives>::default();
+        let (partial_state_trie, finish) = database_state_frontiers(&*provider).unwrap();
+        let range_with_state = |range: RangeInclusive<BlockNumber>, write: bool| {
+            cache
+                .get_or_compute_range_with_state(
+                    &*provider,
+                    range,
+                    partial_state_trie,
+                    finish,
+                    write,
+                    || overlay_manager.overlay_builder(finish.hash),
+                )
+                .unwrap()
+        };
+
+        // Computing single blocks caches each block's hashed state reverts beside its trie reverts,
+        // including blocks below the database tip.
+        for block in 1..=3 {
+            let changesets = cache
+                .get_or_compute(&*provider, block, partial_state_trie, finish, || {
+                    overlay_manager.overlay_builder(finish.hash)
+                })
+                .unwrap();
+            assert_eq!(*changesets, legacy_compute_block_trie_changesets(&*provider, block));
+            let key = ChangesetRangeKey::single(block, B256::with_last_byte(block as u8));
+            assert_eq!(
+                cache.inner.read().state_entries.get(&key).map(|state| state.as_ref()),
+                Some(&HashedPostStateSorted::from_reverts(&*provider, block..=block).unwrap())
+            );
+        }
+
+        // Computing block 1 also cached the reverts of the blocks above it, with their state.
+        let suffix_key = ChangesetRangeKey::new(2, 3, B256::with_last_byte(3));
+        assert_eq!(
+            cache.inner.read().state_entries.get(&suffix_key).map(|state| state.as_ref()),
+            Some(&HashedPostStateSorted::from_reverts(&*provider, 2..=3).unwrap())
+        );
+
+        // Ranges assembled from cached entries carry their merged state reverts, equal to reading
+        // the range's changesets.
+        for range in [1..=3, 2..=3, 1..=2] {
+            let (reverts, state) = range_with_state(range.clone(), false);
+            assert_eq!(*reverts, legacy_compute_range_trie_changesets(&*provider, range.clone()));
+            assert_eq!(
+                state.as_deref(),
+                Some(&HashedPostStateSorted::from_reverts(&*provider, range).unwrap())
+            );
+        }
+        assert_eq!(cache.inner.read().entries.len(), 4);
+
+        // A merged range written to the cache keeps its state for later hits, and drops the state
+        // of the range it supersedes.
+        let expected_state = HashedPostStateSorted::from_reverts(&*provider, 1..=3).unwrap();
+        let (merged, state) = range_with_state(1..=3, true);
+        assert_eq!(state.as_deref(), Some(&expected_state));
+        let (hit, state) = range_with_state(1..=3, true);
+        assert!(Arc::ptr_eq(&merged, &hit));
+        assert_eq!(state.as_deref(), Some(&expected_state));
+        assert!(!cache.inner.read().state_entries.contains_key(&suffix_key));
+
+        // When a cached block has no state, the range is still merged from the cached trie reverts
+        // and callers fall back to reading the changesets.
+        cache
+            .inner
+            .write()
+            .state_entries
+            .remove(&ChangesetRangeKey::single(2, B256::with_last_byte(2)));
+        let (reverts, state) = range_with_state(2..=3, false);
+        assert_eq!(*reverts, legacy_compute_range_trie_changesets(&*provider, 2..=3));
+        assert_eq!(state, None);
     }
 
     #[test]
