@@ -12,7 +12,7 @@ use reth_trie::{
     DecodedMultiProofV2, HashedPostStateSorted, MultiProofTargetsV2, TrieInputSorted,
 };
 use reth_trie_db::{
-    DatabaseHashedCursorFactory, DatabaseTrieCursorFactory, LegacyKeyAdapter, PackedKeyAdapter,
+    DatabaseTrieCursorFactory, LegacyKeyAdapter, MonotonicHashedCursorFactory, PackedKeyAdapter,
     TrieTableAdapter,
 };
 use std::sync::Arc;
@@ -101,7 +101,7 @@ type TableMultiProofCalculator<TX, A> = MultiProofCalculator<
     >,
     InstrumentedHashedCursorFactory<
         HashedPostStateCursorFactory<
-            DatabaseHashedCursorFactory<&'static TX>,
+            MonotonicHashedCursorFactory<&'static TX>,
             &'static HashedPostStateSorted,
         >,
     >,
@@ -122,7 +122,7 @@ fn table_multiproof_calculator<TX: DbTx + 'static, A: TrieTableAdapter>(
             nodes,
         )),
         metrics.instrument_hashed_factory(HashedPostStateCursorFactory::new(
-            DatabaseHashedCursorFactory::new(tx),
+            MonotonicHashedCursorFactory::new(tx),
             state,
         )),
         prefix_sets,

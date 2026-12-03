@@ -124,12 +124,17 @@ impl<'a, C: TrieCursor> InMemoryTrieCursor<'a, C> {
     }
 
     /// Returns the storage overlay for `hashed_address`.
+    #[inline]
     fn get_storage_overlay(
         trie_updates: &'a TrieUpdatesSorted,
         hashed_address: B256,
     ) -> ForwardInMemoryCursor<'a, Nibbles, Option<BranchNodeCompact>> {
-        let storage_trie_updates = trie_updates.storage_tries_ref().get(&hashed_address);
-        let storage_nodes = storage_trie_updates.map(|u| u.storage_nodes_ref()).unwrap_or(&[]);
+        let storage_tries = trie_updates.storage_tries_ref();
+        let storage_nodes = if storage_tries.is_empty() {
+            &[]
+        } else {
+            storage_tries.get(&hashed_address).map(|u| u.storage_nodes_ref()).unwrap_or(&[])
+        };
 
         ForwardInMemoryCursor::new(storage_nodes)
     }

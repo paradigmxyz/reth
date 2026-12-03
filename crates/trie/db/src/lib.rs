@@ -14,6 +14,7 @@ mod verify;
 
 pub use hashed_cursor::{
     DatabaseHashedAccountCursor, DatabaseHashedCursorFactory, DatabaseHashedStorageCursor,
+    MonotonicHashedCursorFactory, MonotonicHashedStorageCursor,
 };
 pub use prefix_set::load_prefix_sets_with_provider;
 pub use proof::{DatabaseProof, DatabaseStorageProof};

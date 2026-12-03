@@ -177,12 +177,17 @@ impl ExecutionOverlay {
 
     /// Returns an explicitly observed storage value, or zero when the account's storage was
     /// wiped.
+    #[inline]
     pub(crate) fn storage_value(&self, address: Address, slot: U256) -> Option<U256> {
-        self.storage
-            .get(&address)
-            .and_then(|storage| storage.get(&slot))
-            .copied()
-            .or_else(|| self.storage_wipes.contains(&address).then_some(U256::ZERO))
+        if let Some(storage) = self.storage.get(&address) &&
+            let Some(&value) = storage.get(&slot)
+        {
+            return Some(value);
+        }
+        if !self.storage_wipes.is_empty() && self.storage_wipes.contains(&address) {
+            return Some(U256::ZERO);
+        }
+        None
     }
 
     /// Returns the bytecode by code hash.
