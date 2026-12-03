@@ -45,7 +45,8 @@ default = []
 http-helpers = ["bytes", "futures-util", "http-body", "http-body-util", "http"]
 server = [
     "dep:reth-concurrency",
-    "futures-util",
+    "bytes",
+    "futures-util/std",
     "rustc-hash/std",
     "rand",
     "tokio/rt",
