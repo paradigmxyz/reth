@@ -11071,6 +11071,7 @@ dependencies = [
  "arrayvec",
  "bincode",
  "bytes",
+ "codspeed-criterion-compat",
  "derive_more",
  "evm2",
  "hash-db",

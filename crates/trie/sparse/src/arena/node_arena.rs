@@ -9,6 +9,17 @@ use reth_trie_common::RlpNode;
 /// Bits per word of a [`BlindedMarks`] bitmap.
 const WORD_BITS: usize = u64::BITS as usize;
 
+/// Pruning compacts an arena once at most one in this many of its node (or blinded) slots is
+/// live. See [`NodeArena::should_compact`] for the memory trade-off.
+pub(super) const COMPACT_LIVE_DIVISOR: usize = 4;
+
+/// Node vectors shorter than this are never compacted: their dead slots cost little and are
+/// reused by the next reveal.
+pub(super) const COMPACT_MIN_NODE_SLOTS: usize = 256;
+
+/// Blinded side tables shorter than this are never compacted.
+pub(super) const COMPACT_MIN_BLINDED_SLOTS: usize = 512;
+
 /// Arena of trie nodes addressed by an [`Index`].
 ///
 /// Nodes live in a flat vector; [`NodeArena::remove`] leaves an [`ArenaSparseNode::Free`] tombstone
@@ -90,6 +101,94 @@ impl NodeArena {
         self.nodes.len() - self.free.len()
     }
 
+    /// Returns the backing node slice for fast internal scans.
+    #[inline]
+    pub(super) fn nodes_slice(&self) -> &[ArenaSparseNode] {
+        &self.nodes
+    }
+
+    /// Returns the mutable backing node slice for fast internal updates.
+    #[inline]
+    pub(super) fn nodes_slice_mut(&mut self) -> &mut [ArenaSparseNode] {
+        &mut self.nodes
+    }
+
+    /// Returns the backing blinded RLP slice for fast internal reads.
+    #[inline]
+    pub(super) fn blinded_slice(&self) -> &[RlpNode] {
+        &self.blinded
+    }
+
+    /// Hints the CPU to start loading the node slot at `idx` into cache.
+    ///
+    /// Has no effect on non-x86_64 targets.
+    #[inline(always)]
+    pub(super) fn prefetch_node(&self, idx: Index) {
+        prefetch_range(
+            self.nodes.as_ptr().wrapping_add(idx.get()).cast::<u8>(),
+            size_of::<ArenaSparseNode>(),
+        );
+    }
+
+    /// Hints the CPU to start loading the node slot or blinded RLP referenced by `child` into
+    /// cache.
+    ///
+    /// Has no effect on non-x86_64 targets.
+    #[inline(always)]
+    pub(super) fn prefetch_child(&self, child: BranchChild) {
+        match child.revealed_index() {
+            Some(idx) => self.prefetch_node(idx),
+            None => prefetch_range(
+                self.blinded
+                    .as_ptr()
+                    .wrapping_add((child.0 & !BranchChild::BLINDED) as usize)
+                    .cast::<u8>(),
+                size_of::<RlpNode>(),
+            ),
+        }
+    }
+
+    /// Pre-reserves capacity before revealing a batch of proof nodes into a small/fresh arena.
+    #[inline]
+    pub(super) fn reserve_for_reveal(&mut self, num_nodes: usize) {
+        if self.len() <= 2 && num_nodes >= 4 {
+            if self.nodes.capacity() < num_nodes + 2 {
+                self.nodes.reserve(num_nodes);
+            }
+            let est_blinded = num_nodes.saturating_mul(4);
+            if self.blinded.capacity() < est_blinded {
+                self.blinded.reserve(est_blinded);
+            }
+        }
+    }
+
+    /// Returns true when dead slots dominate the arena or blinded side table enough to justify
+    /// compaction and capacity release after a prune.
+    ///
+    /// Pruning frees nodes in place and puts their slots on the free lists, which later reveals
+    /// and inserts drain before the vectors grow. Without compaction the vectors therefore stay
+    /// at the peak number of live slots instead of growing with every prune, but they keep that
+    /// peak's memory: dead slots ([`ArenaSparseNode::Free`] tombstones and stale blinded RLPs)
+    /// are not released, and a long-lived trie that shrank keeps its high-water mark.
+    ///
+    /// Compacting rebuilds the arena breadth-first and releases spare capacity, which costs a
+    /// copy of every live node. Compacting after every prune that removed anything (the
+    /// previous policy) keeps memory at the live size but repeats that copy each block, so
+    /// compaction only runs once at most 1 in [`COMPACT_LIVE_DIVISOR`] slots is live (75% dead
+    /// by default) and the table is at least [`COMPACT_MIN_NODE_SLOTS`] (nodes) or
+    /// [`COMPACT_MIN_BLINDED_SLOTS`] (blinded RLPs) long. A pruned arena so holds at most about
+    /// `COMPACT_LIVE_DIVISOR` times its live slots. Setting `COMPACT_LIVE_DIVISOR` to 1 restores
+    /// compaction after every prune of an arena above the minimum sizes.
+    #[inline]
+    pub(super) const fn should_compact(&self) -> bool {
+        let live_nodes = self.nodes.len() - self.free.len();
+        let live_blinded = self.blinded.len() - self.blinded_free.len();
+        (self.nodes.len() >= COMPACT_MIN_NODE_SLOTS &&
+            live_nodes * COMPACT_LIVE_DIVISOR <= self.nodes.len()) ||
+            (self.blinded.len() >= COMPACT_MIN_BLINDED_SLOTS &&
+                live_blinded * COMPACT_LIVE_DIVISOR <= self.blinded.len())
+    }
+
     /// Iterates over the occupied slots.
     pub(super) fn iter(&self) -> impl Iterator<Item = (Index, &ArenaSparseNode)> + '_ {
         self.nodes
@@ -131,6 +230,39 @@ impl NodeArena {
         &self.blinded[child.blinded_slot().expect("child is revealed") as usize]
     }
 
+    /// Stores a slice of unrevealed child RLPs and returns their inline `BranchChildren`.
+    #[inline]
+    pub(super) fn insert_blinded_batch(&mut self, rlps: &[RlpNode]) -> super::BranchChildren {
+        let mut children = super::BranchChildren::new();
+        let mut i = 0;
+        while i < rlps.len() {
+            let Some(slot) = self.blinded_free.pop() else {
+                break;
+            };
+            self.blinded[slot as usize] = rlps[i].clone();
+            children.push(BranchChild::blinded(slot));
+            i += 1;
+        }
+        let rem = rlps.len() - i;
+        if rem > 0 {
+            let base = self.blinded.len();
+            assert!(
+                base + rem <= BranchChild::BLINDED as usize,
+                "blinded slot overflows the tag bit"
+            );
+            if self.blinded.capacity() == 0 {
+                self.blinded.reserve(rem.max(16));
+            } else {
+                self.blinded.reserve(rem);
+            }
+            self.blinded.extend_from_slice(&rlps[i..]);
+            for offset in 0..rem {
+                children.push(BranchChild::blinded((base + offset) as u32));
+            }
+        }
+        children
+    }
+
     /// Takes the RLP of a blinded child, releasing its slot.
     ///
     /// # Panics
@@ -140,6 +272,17 @@ impl NodeArena {
         let slot = child.blinded_slot().expect("child is revealed");
         self.blinded_free.push(slot);
         core::mem::take(&mut self.blinded[slot as usize])
+    }
+
+    /// Releases a blinded child's slot without reading out its RLP.
+    ///
+    /// # Panics
+    ///
+    /// Panics if child is revealed.
+    #[inline]
+    pub(super) fn free_blinded(&mut self, child: BranchChild) {
+        let slot = child.blinded_slot().expect("child is revealed");
+        self.blinded_free.push(slot);
     }
 
     /// Releases the node vector's unused capacity.
@@ -308,6 +451,8 @@ pub(super) struct BranchChild(u32);
 impl BranchChild {
     /// Tag bit marking a child as blinded.
     const BLINDED: u32 = 1 << 31;
+    /// Placeholder value for unused slots in fixed-size inline child arrays.
+    pub(super) const EMPTY: Self = Self(0);
 
     /// Returns a child referencing the revealed node at `idx`.
     ///
@@ -344,7 +489,8 @@ impl BranchChild {
     }
 
     /// Returns the side-table slot of a blinded child, or `None` if it is revealed.
-    const fn blinded_slot(self) -> Option<u32> {
+    #[inline]
+    pub(super) const fn blinded_slot(self) -> Option<u32> {
         if self.is_blinded() {
             Some(self.0 & !Self::BLINDED)
         } else {
@@ -362,6 +508,30 @@ impl fmt::Debug for BranchChild {
     }
 }
 
+/// Hints the CPU to start loading the `len` bytes at `ptr` into all cache levels.
+///
+/// The address is only a hint: it is never dereferenced, and may be dangling or out of bounds.
+#[inline(always)]
+fn prefetch_range(ptr: *const u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        let ptr = ptr.cast::<i8>();
+        // SAFETY: a prefetch has no architectural side effects and never faults, whatever the
+        // address, so any pointer value is sound here.
+        #[allow(unused_unsafe)]
+        unsafe {
+            _mm_prefetch::<_MM_HINT_T0>(ptr);
+            if len > 128 {
+                _mm_prefetch::<_MM_HINT_T0>(ptr.wrapping_add(64));
+            }
+            _mm_prefetch::<_MM_HINT_T0>(ptr.wrapping_add(len - 1));
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (ptr, len);
+}
+
 /// Reclaims capacity after a large contraction while leaving room for subsequent growth.
 fn shrink_excess_capacity<T>(vec: &mut Vec<T>) {
     // Shrink at quarter-full to avoid reallocating on small prunes. Empty vectors release all
@@ -376,6 +546,38 @@ mod tests {
     use super::*;
     use crate::arena::{ArenaSparseNodeBranch, ArenaSparseNodeState};
     use alloy_primitives::B256;
+
+    /// Compaction triggers exactly when live node slots drop to one in
+    /// `COMPACT_LIVE_DIVISOR` of a vector at least `COMPACT_MIN_NODE_SLOTS` long.
+    #[test]
+    fn should_compact_follows_the_dead_slot_policy() {
+        let leaf = || ArenaSparseNode::EmptyRoot { state: ArenaSparseNodeState::Dirty };
+
+        let mut arena = NodeArena::new();
+        let slots: Vec<_> = (0..COMPACT_MIN_NODE_SLOTS).map(|_| arena.insert(leaf())).collect();
+        let live_at_threshold = COMPACT_MIN_NODE_SLOTS / COMPACT_LIVE_DIVISOR;
+        for &idx in &slots[live_at_threshold + 1..] {
+            arena.remove(idx);
+        }
+        assert!(!arena.should_compact(), "one slot above the live threshold");
+        arena.remove(slots[live_at_threshold]);
+        assert!(arena.should_compact(), "at the live threshold");
+
+        // Smaller arenas are left alone however empty they are.
+        let mut small = NodeArena::new();
+        let slots: Vec<_> = (0..COMPACT_MIN_NODE_SLOTS - 1).map(|_| small.insert(leaf())).collect();
+        for &idx in &slots[1..] {
+            small.remove(idx);
+        }
+        assert!(!small.should_compact());
+
+        // Freed slots are reused before the vector grows.
+        let before = small.nodes_slice().len();
+        for _ in 1..slots.len() {
+            small.insert(leaf());
+        }
+        assert_eq!(small.nodes_slice().len(), before);
+    }
 
     #[test]
     fn removed_slots_are_recycled() {
@@ -611,7 +813,7 @@ mod tests {
     }
 
     fn branch(children: impl IntoIterator<Item = BranchChild>) -> ArenaSparseNode {
-        let children: smallvec::SmallVec<_> = children.into_iter().collect();
+        let children: crate::arena::nodes::BranchChildren = children.into_iter().collect();
         ArenaSparseNode::Branch(ArenaSparseNodeBranch {
             state_mask: alloy_trie::TrieMask::new((1 << children.len()) - 1),
             children,

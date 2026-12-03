@@ -50,6 +50,10 @@ pub use target_v2::{
 mod key;
 pub use key::{KeccakKeyHasher, KeyHasher};
 
+/// Batched Keccak-256 hashing of many independent inputs.
+pub mod keccak_batch;
+pub use keccak_batch::{keccak256_batch, keccak256_batch_into, keccak256_batch_with};
+
 mod nibbles;
 pub use nibbles::{
     depth_first_cmp, Nibbles, PackedStoredNibbles, PackedStoredNibblesSubKey, StoredNibbles,

@@ -1,5 +1,4 @@
 use alloy_primitives::{
-    keccak256,
     map::{AddressMap, AddressSet, B256Set},
     BlockNumber,
 };
@@ -13,6 +12,7 @@ use reth_db_api::{
 use reth_storage_api::{ChangeSetReader, DBProvider, StorageChangeSetReader};
 use reth_storage_errors::provider::ProviderError;
 use reth_trie::{
+    keccak256_batch_with,
     prefix_set::{PrefixSetMut, TriePrefixSets, TriePrefixSetsMut},
     Nibbles,
 };
@@ -37,7 +37,12 @@ where
     let mut prefix_sets = TriePrefixSetsMut::default();
 
     // Sorted hashed addresses make the `HashedAccounts` cursor seek forward only.
-    let mut hashed_addresses = account_addresses.into_iter().map(keccak256).collect::<Vec<_>>();
+    let mut hashed_addresses = Vec::with_capacity(account_addresses.len());
+    keccak256_batch_with(
+        account_addresses,
+        |address| *address,
+        |_, hashed_address| hashed_addresses.push(hashed_address),
+    );
     hashed_addresses.sort_unstable();
     let mut account_hashed_state_cursor =
         provider.tx_ref().cursor_read::<tables::HashedAccounts>()?;
@@ -56,14 +61,20 @@ where
 
     // An address can also be in the account changesets. `PrefixSetMut::freeze` removes the
     // duplicate account prefix.
-    for (address, slots) in storage_slots {
-        let hashed_address = keccak256(address);
-        prefix_sets.account_prefix_set.insert(Nibbles::unpack(hashed_address));
-        prefix_sets.storage_prefix_sets.insert(
-            hashed_address,
-            PrefixSetMut::from(slots.into_iter().map(|slot| Nibbles::unpack(keccak256(slot)))),
-        );
-    }
+    keccak256_batch_with(
+        storage_slots,
+        |(address, _)| *address,
+        |(_, slots), hashed_address| {
+            prefix_sets.account_prefix_set.insert(Nibbles::unpack(hashed_address));
+            let mut storage_prefix_set = PrefixSetMut::with_capacity(slots.len());
+            keccak256_batch_with(
+                slots,
+                |slot| *slot,
+                |_, hashed_slot| storage_prefix_set.insert(Nibbles::unpack(hashed_slot)),
+            );
+            prefix_sets.storage_prefix_sets.insert(hashed_address, storage_prefix_set);
+        },
+    );
 
     Ok(prefix_sets.freeze())
 }
@@ -71,7 +82,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_primitives::{Address, B256, U256};
+    use alloy_primitives::{keccak256, Address, B256, U256};
     use proptest::{collection::btree_set, prelude::*};
     use reth_db_api::{
         models::{StorageBeforeTx, StorageSettings},
