@@ -574,6 +574,15 @@ impl ComputedCells {
         Ok(cell_mask.matching_cells_from_computed_cells(&cells))
     }
 
+    /// Whether the cells of `tx` at `cell_mask` are free to serve or fit in the budget.
+    pub(crate) fn can_compute(&self, tx: &TxHash, cell_mask: BlobCellMask) -> bool {
+        if cell_mask.is_subset_of(DATA_COLUMNS) {
+            return true
+        }
+        let cache = self.cache.lock();
+        cache.cells.contains(tx) || cache.has_budget(Instant::now())
+    }
+
     /// Drops the computed cells of `tx`, if any.
     pub(crate) fn remove(&self, tx: &TxHash) {
         let cache = &mut *self.cache.lock();
@@ -608,13 +617,18 @@ struct ComputedCache {
 impl ComputedCache {
     /// Spends `blobs` of the compute budget at `now`, or returns `false` if none is left.
     fn spend(&mut self, now: Instant, blobs: usize) -> bool {
-        let full_at = self.full_at.max(now);
-        if full_at - now > COMPUTED_CELL_BLOB_REFILL * (MAX_COMPUTED_CELL_BLOBS - 1) {
+        if !self.has_budget(now) {
             return false
         }
-        self.full_at =
-            full_at + COMPUTED_CELL_BLOB_REFILL * u32::try_from(blobs).unwrap_or(u32::MAX);
+        self.full_at = self.full_at.max(now) +
+            COMPUTED_CELL_BLOB_REFILL * u32::try_from(blobs).unwrap_or(u32::MAX);
         true
+    }
+
+    /// Whether any of the compute budget is left at `now`.
+    fn has_budget(&self, now: Instant) -> bool {
+        self.full_at.saturating_duration_since(now) <=
+            COMPUTED_CELL_BLOB_REFILL * (MAX_COMPUTED_CELL_BLOBS - 1)
     }
 }
 

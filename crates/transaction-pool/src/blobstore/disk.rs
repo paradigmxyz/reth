@@ -529,6 +529,11 @@ impl BlobStore for DiskFileBlobStore {
             })
         }
 
+        // Skips reading a sidecar whose cells the budget can't compute.
+        if !self.inner.computed.can_compute(&tx, cell_mask) {
+            return Ok(None)
+        }
+
         let Some(sidecar) = self.get(tx)? else {
             return Ok(None);
         };
@@ -1117,9 +1122,12 @@ mod tests {
     };
 
     use super::*;
-    use crate::blobstore::cells::tests::{fixture, subset};
+    use crate::blobstore::{
+        cells::tests::{fixture, subset},
+        DATA_COLUMNS,
+    };
     use alloy_primitives::{b256, hex, keccak256};
-    use std::sync::atomic::Ordering;
+    use std::{sync::atomic::Ordering, time::Instant};
 
     fn tmp_store() -> (DiskFileBlobStore, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -1290,6 +1298,22 @@ mod tests {
         store.delete(tx).unwrap();
         store.cleanup();
         assert!(store.inner.computed.cache.lock().cells.is_empty());
+    }
+
+    #[test]
+    fn disk_get_cells_past_the_budget_skips_the_read() {
+        let (store, _dir) = tmp_store();
+        let (sidecar, _, _) = eip7594_single_blob_sidecar();
+        let tx = B256::random();
+        store.insert(tx, sidecar.into()).unwrap();
+        store.clear_cache();
+
+        assert!(store.inner.computed.cache.lock().spend(Instant::now(), 10_000));
+        assert_eq!(store.get_cells(tx, BlobCellMask::from_bits(1 << 100)).unwrap(), None);
+        assert!(!store.is_cached(&tx));
+        // Data columns cost no computation, so they're still read.
+        assert!(store.get_cells(tx, DATA_COLUMNS).unwrap().is_some());
+        assert!(store.is_cached(&tx));
     }
 
     #[test]
