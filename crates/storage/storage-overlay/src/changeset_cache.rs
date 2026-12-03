@@ -2160,6 +2160,69 @@ mod tests {
     }
 
     #[test]
+    fn get_or_compute_range_layers_rejects_past_finish() {
+        // A cache hit whose end_block exceeds finish.number must return
+        // InsufficientChangesets, not stale data.
+        let factory = create_test_provider_factory();
+        let blocks = TestBlockBuilder::eth().get_executed_blocks(0..5).collect::<Vec<_>>();
+        let provider_rw = factory.provider_rw().unwrap();
+        for block in &blocks {
+            provider_rw.insert_block(block.recovered_block()).unwrap();
+        }
+        provider_rw
+            .save_stage_checkpoint(
+                StageId::Finish,
+                StageCheckpoint::new(3)
+                    .with_finish_stage_checkpoint(FinishCheckpoint { partial_state_trie: Some(1) }),
+            )
+            .unwrap();
+        provider_rw.commit().unwrap();
+
+        let (manager, _writer) = overlay_manager_with_writer();
+        let cache = manager.changeset_cache();
+
+        // Insert single-block cache entries for blocks 1..=4.
+        for block in &blocks[1..=4] {
+            let block_hash = block.recovered_block().hash();
+            let block_number = block.block_number();
+            cache.inner.write().insert(
+                ChangesetRangeKey::single(block_number, block_hash),
+                create_test_changesets(),
+            );
+        }
+
+        let provider = factory.provider().unwrap();
+        let (partial_state_trie, finish) = database_state_frontiers(&provider).unwrap();
+
+        // Request range 2..=4: end_block 4 > finish.number 3 → InsufficientChangesets.
+        let result = cache
+            .get_or_compute_range_layers::<reth_ethereum_primitives::EthPrimitives, _>(
+                &provider,
+                2..=4,
+                partial_state_trie,
+                finish,
+                false,
+                || manager.overlay_builder(finish.hash),
+            );
+        assert!(
+            matches!(result, Err(ProviderError::InsufficientChangesets { requested: 4, .. })),
+            "Expected InsufficientChangesets, got {result:?}"
+        );
+
+        // Request range 2..=3: within finish.number → should succeed.
+        let result = cache
+            .get_or_compute_range_layers::<reth_ethereum_primitives::EthPrimitives, _>(
+                &provider,
+                2..=3,
+                partial_state_trie,
+                finish,
+                false,
+                || manager.overlay_builder(finish.hash),
+            );
+        assert!(result.is_ok(), "Expected Ok, got {result:?}");
+    }
+
+    #[test]
     fn test_eviction_removes_all_side_chains() {
         let mut cache = ChangesetCacheInner::new();
 
