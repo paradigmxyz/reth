@@ -897,8 +897,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         ResponseCheck { unsolicited, mismatched }
     }
 
-    /// Retires the session that answered the request with transactions unlike their
-    /// announcement, unless it already closed.
+    /// Retires the responding session from fetch scheduling if it is still tracked.
     fn on_announcement_mismatch(
         &mut self,
         key: PeerKey,
@@ -912,7 +911,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             peer_id=format!("{peer_id:#}"),
             "received transactions in `PooledTransactions` response that don't match their announced type or size"
         );
-        // The peer is disconnected, so it must not be asked again before its session closes.
+        // Stop scheduling requests while the session's disconnect is pending.
         self.on_peer_disconnected(&peer_id);
         FetchEvent::AnnouncementMismatch { peer_id }
     }

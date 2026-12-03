@@ -46,6 +46,7 @@ use crate::{
     cache::{LruCache, LruMap},
     duration_metered_exec, metered_poll_nested_stream_with_budget,
     metrics::{AnnouncedTxTypesMetrics, TransactionsManagerMetrics},
+    network::NetworkHandleMessage,
     transactions::config::{StrictEthAnnouncementFilter, TransactionPropagationKind},
     NetworkHandle, TxTypesCounter,
 };
@@ -1714,12 +1715,15 @@ where
                 trace!(target: "net::tx", ?peer_id, "peer returned empty response");
             }
             FetchEvent::AnnouncementMismatch { peer_id } => {
-                // The announced type and size let peers make us fetch what we didn't agree to,
-                // so a mismatch is a protocol violation. The session is closed here already, so
-                // announcements it sends before the disconnect lands are ignored.
+                let Some(peer) = self.peers.get(&peer_id) else { return };
+                let requests = peer.request_tx().clone();
+                // Remove the session from transaction tracking before the transport disconnects.
                 self.on_peer_session_closed(&peer_id);
                 self.report_peer(peer_id, ReputationChangeKind::BadAnnouncement);
-                self.network.disconnect_peer_with_reason(peer_id, DisconnectReason::ProtocolBreach);
+                self.network.send_message(NetworkHandleMessage::DisconnectSession(
+                    requests,
+                    DisconnectReason::ProtocolBreach,
+                ));
             }
         }
     }
