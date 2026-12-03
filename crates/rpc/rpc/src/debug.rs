@@ -38,7 +38,7 @@ use reth_rpc_eth_api::{
     helpers::{EthTransactions, InspectedTx, TraceExt},
     AsEthApiError, BoundedCallMany, FromEthApiError, FromEvmError, RpcConvert, RpcNodeCore,
 };
-use reth_rpc_eth_types::{utils::CallManyBudget, EthApiError, StateCacheDb};
+use reth_rpc_eth_types::{utils::CallManyBudget, EthApiError, StateCacheDb, TransactionSource};
 use reth_rpc_server_types::{result::internal_rpc_err, ToRpcResult};
 use reth_storage_api::{
     BlockIdReader, BlockReaderIdExt, HashedPostStateProvider, HeaderProvider, ProviderBlock,
@@ -435,18 +435,12 @@ where
         tx_hash: B256,
         opts: GethDebugTracingOptions,
     ) -> Result<DebugTrace, Eth::Error> {
-        let (transaction, block, mut bal) =
-            match self.eth_api().transaction_and_block_and_maybe_bal(tx_hash).await? {
-                None => return Err(EthApiError::TracingTransactionNotFound.into()),
-                Some(res) => res,
-            };
-
-        let (tx, tx_info) = transaction.split();
-
-        // index should always be available because `transaction_and_block` only
-        // returns transactions included in a block
-        let index =
-            tx_info.index.expect("transaction_and_block only returns block transactions") as usize;
+        let Some((TransactionSource::Block { transaction: tx, index, .. }, block, mut bal)) =
+            self.eth_api().transaction_and_block_and_maybe_bal(tx_hash).await?
+        else {
+            return Err(EthApiError::TracingTransactionNotFound.into())
+        };
+        let index = index as usize;
 
         // Replay counts the preceding logs, so only the BAL path needs receipts. If they are
         // unavailable, replay instead to keep block-level log indices.
