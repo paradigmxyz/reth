@@ -56,9 +56,6 @@ use std::{
 };
 use tracing::instrument;
 
-#[cfg(test)]
-use reth_trie::prefix_set::TriePrefixSets;
-
 /// Factory for creating overlay state providers with optional reverts and overlays.
 ///
 /// This factory allows building an `OverlayStateProvider` whose DB state has been reverted to a
@@ -1274,52 +1271,6 @@ struct HistoricalFallback {
     storage_history_block_number: Option<BlockNumber>,
     /// Hashed state reverts of `block_number..=finish`, once found already computed.
     state_reverts: OnceCell<Arc<HashedPostStateSorted>>,
-}
-
-/// Calculates a state root over `trie_cursor_factory` and the hashed state of `tx`, with
-/// `state` layered on top of `overlay_state`. Empty layers are left out.
-#[cfg(test)]
-fn layered_state_root<T, TX, R>(
-    trie_cursor_factory: T,
-    tx: &TX,
-    overlay_state: &HashedPostStateSorted,
-    state: &HashedPostStateSorted,
-    prefix_sets: TriePrefixSets,
-) -> ProviderResult<R>
-where
-    T: TrieCursorFactory,
-    TX: DbTx,
-    R: StateRootOutput,
-{
-    let db_cursor_factory = MonotonicHashedCursorFactory::new(tx);
-    if overlay_state.is_empty() {
-        R::calculate(
-            StateRoot::new(
-                trie_cursor_factory,
-                HashedPostStateCursorFactory::new(db_cursor_factory, state),
-            )
-            .with_prefix_sets(prefix_sets),
-        )
-    } else if state.is_empty() {
-        R::calculate(
-            StateRoot::new(
-                trie_cursor_factory,
-                HashedPostStateCursorFactory::new(db_cursor_factory, overlay_state),
-            )
-            .with_prefix_sets(prefix_sets),
-        )
-    } else {
-        R::calculate(
-            StateRoot::new(
-                trie_cursor_factory,
-                HashedPostStateCursorFactory::new(
-                    HashedPostStateCursorFactory::new(db_cursor_factory, overlay_state),
-                    state,
-                ),
-            )
-            .with_prefix_sets(prefix_sets),
-        )
-    }
 }
 
 /// The result of a state root calculation: the root alone, or with its trie updates.
