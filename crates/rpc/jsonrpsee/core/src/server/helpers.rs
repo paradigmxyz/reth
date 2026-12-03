@@ -103,18 +103,7 @@ impl MethodSink {
         msg: String,
         timeout: Duration,
     ) -> Result<(), SendTimeoutError> {
-        match reth_concurrency::_async::time::timeout(timeout, self.tx.reserve()).await {
-            Ok(Ok(permit)) => {
-                permit.send(msg);
-                Ok(())
-            }
-            Ok(Err(_)) => Err(SendTimeoutError::Closed(
-                super::SubscriptionMessage::from_complete_message(msg),
-            )),
-            Err(_) => Err(SendTimeoutError::Timeout(
-                super::SubscriptionMessage::from_complete_message(msg),
-            )),
-        }
+        reth_concurrency::_async::send_timeout(&self.tx, msg, timeout).await.map_err(Into::into)
     }
 
     /// Get the capacity of the channel.
