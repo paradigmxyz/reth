@@ -1,4 +1,5 @@
 use crate::{
+    layered::LayeredTrieInput,
     manager::{OverlayCacheConfig, StateTrieOverlayError},
     OverlayManager, OverlayStateProvider, OwnedProvider,
 };
@@ -22,7 +23,9 @@ use reth_storage_api::{
     BlockNumReader, ChangeSetReader, DBProvider, PruneCheckpointReader, StageCheckpointReader,
     StorageChangeSetReader, StorageSettingsCache,
 };
-use reth_trie::{updates::TrieUpdatesSorted, HashedPostStateSorted, TrieInputSorted};
+#[cfg(test)]
+use reth_trie::updates::TrieUpdatesSorted;
+use reth_trie::{HashedPostStateSorted, TrieInputSorted};
 use reth_trie_common::bundle_state::BundleState;
 use reth_trie_db::DatabaseHashedPostState;
 use std::{
@@ -39,7 +42,7 @@ use reth_concurrency::sync::rayon;
 /// Contains the trie and hashed-state data required to initialize an overlay state provider.
 #[derive(Debug, Clone)]
 pub struct StateTrieOverlay {
-    input: TrieInputSorted,
+    layered: Arc<LayeredTrieInput>,
     /// Whether construction was skipped because a reused sparse trie covers this range.
     skipped_for_reused_sparse_trie: bool,
     /// The hashed state reverts of the persisted blocks this overlay reverts, when they were
@@ -48,21 +51,34 @@ pub struct StateTrieOverlay {
 }
 
 impl StateTrieOverlay {
-    pub(crate) const fn new(input: TrieInputSorted) -> Self {
-        Self { input, skipped_for_reused_sparse_trie: false, state_reverts: None }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn new(input: TrieInputSorted) -> Self {
+        Self {
+            layered: Arc::new(LayeredTrieInput::from_flat(input)),
+            skipped_for_reused_sparse_trie: false,
+            state_reverts: None,
+        }
+    }
+
+    pub(crate) const fn from_layered(layered: Arc<LayeredTrieInput>) -> Self {
+        Self { layered, skipped_for_reused_sparse_trie: false, state_reverts: None }
     }
 
     fn empty() -> Self {
         Self {
-            input: TrieInputSorted::default(),
+            layered: Arc::new(LayeredTrieInput::default()),
             skipped_for_reused_sparse_trie: true,
             state_reverts: None,
         }
     }
 
     /// Returns the trie input represented by this overlay.
-    pub const fn input(&self) -> &TrieInputSorted {
-        &self.input
+    pub fn input(&self) -> &TrieInputSorted {
+        self.layered.materialize()
+    }
+
+    pub(crate) const fn layered(&self) -> &Arc<LayeredTrieInput> {
+        &self.layered
     }
 
     pub(crate) const fn skipped_for_reused_sparse_trie(&self) -> bool {
@@ -535,7 +551,7 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
 
         // Collect any reverts which are required to bring the DB view back to the anchor hash.
         let mut state_reverts = None;
-        let (trie_updates, hashed_post_state, prefix_sets) = match &anchor_for_parent {
+        let layered = match &anchor_for_parent {
             AnchorForParent::RevertsRequired { anchor, finish } => {
                 let revert_blocks =
                     self.revert_blocks(&anchor_for_parent)?.expect("reverts are required");
@@ -547,38 +563,32 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                     "Collecting trie reverts for overlay state provider"
                 );
 
-                // Trie updates applied directly over the on-disk trie. With trie changesets these
-                // are exact reverts down to the anchor's trie; without them they are the in-memory
-                // nodes up to Finish (or nothing when the trie is already at Finish), and the
-                // prefix sets cover every key that differs from the anchor.
                 let mut known_state_reverts = None;
-                let base_trie_updates = if trie_changesets {
+                let base_trie_layers = if trie_changesets {
                     let _guard = debug_span!(target: "storage::overlay", "retrieving_trie_reverts")
                         .entered();
                     let start = Instant::now();
-                    let (accumulated_reverts, state_reverts) =
-                        self.overlay_manager.changeset_cache().get_or_compute_range_with_state(
-                            provider,
-                            revert_blocks.clone(),
-                            state_trie_tip_block,
-                            finish_tip_block,
-                            self.write_reverts_to_cache,
-                            || {
-                                self.overlay_manager.overlay_builder_from(
-                                    self.blocks.clone(),
-                                    finish_tip_block.hash,
-                                )
-                            },
-                        )?;
+                    let (accumulated_reverts, s_reverts) = self
+                        .overlay_manager
+                        .changeset_cache()
+                        .get_or_compute_range_layers(
+                        provider,
+                        revert_blocks.clone(),
+                        state_trie_tip_block,
+                        finish_tip_block,
+                        self.write_reverts_to_cache,
+                        || {
+                            self.overlay_manager
+                                .overlay_builder_from(self.blocks.clone(), finish_tip_block.hash)
+                        },
+                    )?;
                     retrieve_trie_reverts_duration = start.elapsed();
-                    known_state_reverts = state_reverts;
+                    known_state_reverts = s_reverts;
                     accumulated_reverts
                 } else if state_trie_tip_block == finish_tip_block {
                     retrieve_trie_reverts_duration = Duration::ZERO;
-                    Arc::default()
+                    Vec::new()
                 } else {
-                    // Revert prefixes describe changes since the anchor, not stale hashes in
-                    // masked DB rows. Complete the trie at Finish before applying those prefixes.
                     let start = Instant::now();
                     let finish_state = self
                         .blocks
@@ -592,86 +602,94 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                                 anchor_hash: state_trie_tip_block.hash,
                             })
                         })?;
-                    let (nodes, _) = self
+                    let finish_layered = self
                         .overlay_manager
-                        .overlay_for_parent(
+                        .overlay_layers_for_parent(
                             &finish_state,
                             state_trie_tip_block.hash,
                             OverlayCacheConfig::default(),
                         )
                         .map_err(ProviderError::other)?;
                     retrieve_trie_reverts_duration = start.elapsed();
-                    nodes
+                    finish_layered.node_layers.clone()
                 };
 
-                let mut hashed_state_reverts = {
+                let hashed_state_revert_layers = {
                     let _guard =
                         debug_span!(target: "storage::overlay", "retrieving_hashed_state_reverts")
                             .entered();
                     let start = Instant::now();
-                    // Reuse the hashed state reverts accumulated while computing (or cached with)
-                    // the trie reverts of the same range instead of re-reading the changesets.
                     let res = match known_state_reverts {
-                        Some(state) => state,
+                        Some(state_layers) => state_layers,
                         None => {
-                            Arc::new(HashedPostStateSorted::from_reverts(provider, revert_blocks)?)
+                            let s = HashedPostStateSorted::from_reverts(provider, revert_blocks)?;
+                            if s.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![Arc::new(s)]
+                            }
                         }
                     };
                     retrieve_hashed_state_reverts_duration = start.elapsed();
                     res
                 };
 
-                // Resolve overlays and extend reverts with them. If reverts are empty, use overlays
-                // directly to avoid cloning.
-                let (overlay_trie, overlay_state) =
-                    self.resolve_state_trie_overlays(anchor.hash)?;
+                let overlay_layered = self.resolve_state_trie_overlay_layers(anchor.hash)?;
 
-                // Without trie changesets the base trie updates describe Finish, while the overlay
-                // trie nodes are relative to the anchor's trie. Mixing them can leave Finish-only
-                // nodes beneath anchor-relative branches, so only the prefix sets may describe the
-                // in-memory blocks.
-                let trie_updates = if !trie_changesets {
-                    base_trie_updates
-                } else if base_trie_updates.is_empty() {
-                    overlay_trie
-                } else if !overlay_trie.is_empty() {
-                    let mut base_trie_updates = (*base_trie_updates).clone();
-                    base_trie_updates.extend_ref_and_sort(&overlay_trie);
-                    Arc::new(base_trie_updates)
+                let node_layers = if !trie_changesets {
+                    base_trie_layers
+                } else if base_trie_layers.is_empty() {
+                    overlay_layered.node_layers.clone()
+                } else if overlay_layered.node_layers.is_empty() {
+                    base_trie_layers
                 } else {
-                    base_trie_updates
+                    let mut combined = Vec::with_capacity(
+                        overlay_layered.node_layers.len() + base_trie_layers.len(),
+                    );
+                    combined.extend(overlay_layered.node_layers.iter().cloned());
+                    combined.extend(base_trie_layers);
+                    combined
                 };
 
                 // Without in-memory blocks on top of the anchor the reverts are the overlay's
                 // state, so retaining them for historical reads costs no copy.
-                if overlay_state.is_empty() {
+                if overlay_layered.state_layers.is_empty() && hashed_state_revert_layers.len() == 1
+                {
                     state_reverts = Some(RangeStateReverts {
                         first_block: anchor.number + 1,
                         last_block: *finish,
-                        state: Arc::clone(&hashed_state_reverts),
+                        state: Arc::clone(&hashed_state_revert_layers[0]),
                     });
                 }
 
-                let hashed_state_updates = if hashed_state_reverts.is_empty() {
-                    overlay_state
-                } else if !overlay_state.is_empty() {
-                    Arc::make_mut(&mut hashed_state_reverts).extend_ref_and_sort(&overlay_state);
-                    hashed_state_reverts
+                let state_layers = if hashed_state_revert_layers.is_empty() {
+                    overlay_layered.state_layers.clone()
+                } else if overlay_layered.state_layers.is_empty() {
+                    hashed_state_revert_layers
                 } else {
-                    hashed_state_reverts
+                    let mut combined = Vec::with_capacity(
+                        overlay_layered.state_layers.len() + hashed_state_revert_layers.len(),
+                    );
+                    combined.extend(overlay_layered.state_layers.iter().cloned());
+                    combined.extend(hashed_state_revert_layers);
+                    combined
                 };
 
-                // Without trie changesets the trie nodes still describe Finish, so every key whose
-                // value differs from Finish must be invalidated: both the reverted keys and the
-                // keys changed by the in-memory blocks replayed on top of the anchor.
                 let prefix_sets = if trie_changesets {
                     Default::default()
                 } else {
-                    hashed_state_updates.construct_prefix_sets()
+                    match state_layers.len() {
+                        0 => Default::default(),
+                        1 => state_layers[0].construct_prefix_sets(),
+                        _ => HashedPostStateSorted::merge_slice(&state_layers)
+                            .construct_prefix_sets(),
+                    }
                 };
 
-                trie_updates_total_len = trie_updates.total_len();
-                hashed_state_updates_total_len = hashed_state_updates.total_len();
+                let layered =
+                    Arc::new(LayeredTrieInput::new(node_layers, state_layers, prefix_sets));
+                trie_updates_total_len = layered.total_nodes_len();
+                hashed_state_updates_total_len = layered.total_state_len();
 
                 debug!(
                     target: "storage::overlay",
@@ -681,12 +699,9 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                     "Reverted to anchor block",
                 );
 
-                (trie_updates, hashed_state_updates, prefix_sets)
+                layered
             }
             AnchorForParent::NoReverts { anchor } => {
-                // If no reverts are needed, use the manager overlay directly unless the reused
-                // sparse trie already covers both durable frontiers through the
-                // requested parent.
                 if self.should_skip_overlay_for_reused_sparse_trie(
                     state_trie_tip_block.hash,
                     finish_tip_block.hash,
@@ -696,13 +711,12 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                     return Ok(StateTrieOverlay::empty())
                 }
 
-                let (trie_updates, hashed_post_state) =
-                    self.resolve_state_trie_overlays(anchor.hash)?;
+                let layered = self.resolve_state_trie_overlay_layers(anchor.hash)?;
 
                 retrieve_trie_reverts_duration = Duration::ZERO;
                 retrieve_hashed_state_reverts_duration = Duration::ZERO;
-                trie_updates_total_len = trie_updates.total_len();
-                hashed_state_updates_total_len = hashed_post_state.total_len();
+                trie_updates_total_len = layered.total_nodes_len();
+                hashed_state_updates_total_len = layered.total_state_len();
 
                 debug!(
                     target: "storage::overlay",
@@ -712,7 +726,7 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                     "Built overlay directly from durable frontier"
                 );
 
-                (trie_updates, hashed_post_state, Default::default())
+                layered
             }
         };
 
@@ -724,11 +738,7 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
         metrics.trie_updates_size.record(trie_updates_total_len as f64);
         metrics.hashed_state_size.record(hashed_state_updates_total_len as f64);
 
-        let mut overlay = StateTrieOverlay::new(TrieInputSorted::new(
-            trie_updates,
-            hashed_post_state,
-            prefix_sets,
-        ));
+        let mut overlay = StateTrieOverlay::from_layered(layered);
         overlay.state_reverts = state_reverts;
         Ok(overlay)
     }
@@ -783,7 +793,27 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
         Ok((self.resolve_execution_overlay(anchor_hash)?, fallback_block_number))
     }
 
+    /// Resolves the layered (unmerged) state trie overlay from anchor to parent.
+    fn resolve_state_trie_overlay_layers(
+        &self,
+        anchor_hash: BlockHash,
+    ) -> ProviderResult<Arc<LayeredTrieInput>> {
+        if anchor_hash == self.parent_hash {
+            Ok(Arc::new(LayeredTrieInput::default()))
+        } else {
+            let parent_state = self.parent_state.as_deref().ok_or_else(|| {
+                ProviderError::other(std::io::Error::other(
+                    "state trie overlay cannot be anchored without in-memory parent state",
+                ))
+            })?;
+            self.overlay_manager
+                .overlay_layers_for_parent(parent_state, anchor_hash, self.overlay_cache_config)
+                .map_err(ProviderError::other)
+        }
+    }
+
     /// Resolves the effective overlay (trie updates, hashed state).
+    #[cfg(test)]
     fn resolve_state_trie_overlays(
         &self,
         anchor_hash: BlockHash,

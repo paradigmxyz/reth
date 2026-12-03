@@ -496,6 +496,123 @@ impl ChangesetCache {
         Ok((accumulated_reverts, Some(state_reverts)))
     }
 
+    #[allow(clippy::type_complexity)]
+    /// Zero-merge layered variant of `get_or_compute_range_with_state`: returns cached layers
+    /// in precedence order (oldest-to-newest) without eagerly running k-way merges when all blocks
+    /// in `range` are cached, falling back to the flat path otherwise.
+    pub(crate) fn get_or_compute_range_layers<N, P>(
+        &self,
+        provider: &P,
+        range: RangeInclusive<BlockNumber>,
+        partial_state_trie: BlockNumHash,
+        finish: BlockNumHash,
+        write_reverts_to_cache: bool,
+        finish_builder: impl FnOnce() -> OverlayBuilder<N>,
+    ) -> ProviderResult<(Vec<Arc<TrieUpdatesSorted>>, Option<Vec<Arc<HashedPostStateSorted>>>)>
+    where
+        N: NodePrimitives,
+        P: DBProvider
+            + ChangeSetReader
+            + StorageChangeSetReader
+            + StageCheckpointReader
+            + PruneCheckpointReader
+            + BlockNumReader
+            + StorageSettingsCache,
+    {
+        let start_block = *range.start();
+        let end_block = *range.end();
+
+        // Fix: enforce the same check on cache paths as get_or_compute_range_with_state.
+        if end_block > finish.number {
+            return Err(ProviderError::InsufficientChangesets {
+                requested: end_block,
+                available: 0..=finish.number,
+            });
+        }
+
+        if start_block > end_block {
+            return Ok((Vec::new(), None));
+        }
+        let end_block_hash = provider.block_hash(end_block)?.ok_or_else(|| {
+            ProviderError::other(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("block hash not found for end block number {}", end_block),
+            ))
+        })?;
+        let range_key = ChangesetRangeKey::new(start_block, end_block, end_block_hash);
+
+        // Try to assemble layers from cached single-block entries.
+        let mut cached_reverts: Vec<Arc<TrieUpdatesSorted>> = Vec::new();
+        let mut cached_state_reverts: Vec<Arc<HashedPostStateSorted>> = Vec::new();
+        let mut all_cached = true;
+        let mut all_state_cached = true;
+
+        {
+            let inner = self.inner.read();
+            // Check if the whole range is cached first.
+            if let Some(reverts) = inner.get(&range_key) {
+                let state = inner.state_entries.get(&range_key).cloned();
+                let trie_layers = if reverts.is_empty() { Vec::new() } else { vec![reverts] };
+                let state_layers = state.map(|s| if s.is_empty() { Vec::new() } else { vec![s] });
+                return Ok((trie_layers, state_layers));
+            }
+
+            for block_number in (start_block..=end_block).rev() {
+                let block_hash = if block_number == end_block {
+                    end_block_hash
+                } else {
+                    provider.block_hash(block_number)?.ok_or_else(|| {
+                        ProviderError::other(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("block hash not found for block number {}", block_number),
+                        ))
+                    })?
+                };
+                let block_key = ChangesetRangeKey::single(block_number, block_hash);
+                if let Some(reverts) = inner.peek(&block_key) {
+                    if !reverts.is_empty() {
+                        cached_reverts.push(reverts);
+                    }
+                    if all_state_cached {
+                        if let Some(state) = inner.state_entries.get(&block_key) {
+                            if !state.is_empty() {
+                                cached_state_reverts.push(Arc::clone(state));
+                            }
+                        } else {
+                            all_state_cached = false;
+                        }
+                    }
+                } else {
+                    all_cached = false;
+                    break;
+                }
+            }
+        }
+
+        if all_cached {
+            // Reverse from newest-first to oldest-first (merge precedence order).
+            cached_reverts.reverse();
+            let state_reverts = all_state_cached.then(|| {
+                cached_state_reverts.reverse();
+                cached_state_reverts
+            });
+            return Ok((cached_reverts, state_reverts));
+        }
+
+        // Fall back to the flat compute path.
+        let (reverts, state_reverts) = self.get_or_compute_range_with_state(
+            provider,
+            range,
+            partial_state_trie,
+            finish,
+            write_reverts_to_cache,
+            finish_builder,
+        )?;
+        let trie_layers = if reverts.is_empty() { Vec::new() } else { vec![reverts] };
+        let state_layers = state_reverts.map(|s| if s.is_empty() { Vec::new() } else { vec![s] });
+        Ok((trie_layers, state_layers))
+    }
+
     /// Returns the trie reverts for `range` when the cache can serve them without computing, with
     /// the range's hashed state reverts when they are cached too.
     ///
@@ -1147,7 +1264,9 @@ mod tests {
             .unwrap();
         assert_eq!(cached(), 6);
         builder.build_state_trie_overlay_at_frontiers(&*provider, frontier, finish, true).unwrap();
-        assert_eq!(cached(), 7);
+        // With the layered path, cached blocks are returned as layers without
+        // writing a merged range entry to the cache.
+        assert_eq!(cached(), 6);
     }
 
     #[reth_concurrency::test]

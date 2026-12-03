@@ -1,6 +1,8 @@
 use crate::{
-    database_state_frontiers, multiproof_calculator::OverlayMultiProofCalculator, ExecutionOverlay,
-    OverlayBuilder, StateTrieOverlay,
+    database_state_frontiers,
+    layered::{LayeredHashedCursorFactory, LayeredTrieCursorFactory, LayeredTrieInput},
+    multiproof_calculator::OverlayMultiProofCalculator,
+    ExecutionOverlay, OverlayBuilder, StateTrieOverlay,
 };
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{keccak256, map::B256Map, Address, BlockHash, BlockNumber, B256, U256};
@@ -25,7 +27,6 @@ use reth_trie::{
     hashed_cursor::{
         zero_destroyed_account_storage, HashedCursorFactory, HashedPostStateCursorFactory,
     },
-    prefix_set::TriePrefixSets,
     proof::{Proof, StorageProof as TrieStorageProof},
     proof_v2::ProofCursorMetrics,
     trie_cursor::{
@@ -54,6 +55,9 @@ use std::{
     time::Instant,
 };
 use tracing::instrument;
+
+#[cfg(test)]
+use reth_trie::prefix_set::TriePrefixSets;
 
 /// Factory for creating overlay state providers with optional reverts and overlays.
 ///
@@ -434,24 +438,36 @@ where
         if overlay.skipped_for_reused_sparse_trie() {
             return Err(ProviderError::UnsupportedProvider)
         }
-        let overlay = overlay.input();
-        let mut prefix_sets = state.construct_prefix_sets();
-        prefix_sets.extend_ref(&overlay.prefix_sets);
-        let prefix_sets = prefix_sets.freeze();
-
-        let tx = self.provider().tx();
-        let trie_cursor_factory = DatabaseTrieCursorFactory::<_, A>::new(tx);
-        if overlay.nodes.is_empty() {
-            layered_state_root(trie_cursor_factory, tx, &overlay.state, &state, prefix_sets)
-        } else {
-            layered_state_root(
-                InMemoryTrieCursorFactory::new(trie_cursor_factory, overlay.nodes.as_ref()),
-                tx,
-                &overlay.state,
-                &state,
-                prefix_sets,
-            )
+        let overlay_layered = overlay.layered();
+        let input_state = Arc::new(state);
+        let mut prefix_sets = input_state.construct_prefix_sets();
+        if !overlay_layered.prefix_sets.is_empty() {
+            prefix_sets.extend_ref(&overlay_layered.prefix_sets);
         }
+        let state_layered_owned;
+        let state_layered = if input_state.is_empty() {
+            overlay_layered.as_ref()
+        } else {
+            let mut layers = Vec::with_capacity(overlay_layered.state_layers.len() + 1);
+            layers.push(input_state);
+            layers.extend(overlay_layered.state_layers.iter().cloned());
+            state_layered_owned = LayeredTrieInput::new(Vec::new(), layers, Default::default());
+            &state_layered_owned
+        };
+        let tx = self.provider().tx();
+        R::calculate(
+            StateRoot::new(
+                LayeredTrieCursorFactory::new(
+                    DatabaseTrieCursorFactory::<_, A>::new(tx),
+                    overlay_layered.as_ref(),
+                ),
+                LayeredHashedCursorFactory::new(
+                    MonotonicHashedCursorFactory::new(tx),
+                    state_layered,
+                ),
+            )
+            .with_prefix_sets(prefix_sets.freeze()),
+        )
     }
 
     fn execution_overlay(
@@ -889,18 +905,15 @@ where
         let cached = match &mut *calculator_slot {
             Some(cached) if cached.requires_masks == requires_masks => cached,
             slot => {
-                let input = self.state_trie_overlay(requires_masks)?.input();
+                let layered = self.state_trie_overlay(requires_masks)?.layered();
                 // SAFETY: The transaction lives behind `provider`, which is pinned or borrowed for
-                // the provider's lifetime, and the overlay allocations live in `OnceCell`s that are
-                // never reset. `Drop` releases the calculator before either, and the calculator
-                // never leaves this provider, which is not `Sync`. An owned
-                // transaction therefore only moves between threads together with
-                // the calculator. A borrowed provider is `Send` only if it is
-                // `Sync`, in which case its transaction may be shared.
+                // the provider's lifetime, and the overlay `Arc<LayeredTrieInput>` lives in
+                // `OnceCell`s that are never reset. `Drop` releases the calculator before either,
+                // and the calculator never leaves this provider, which is not `Sync`.
                 let calculator = unsafe {
                     OverlayMultiProofCalculator::new(
                         self.provider().tx(),
-                        input,
+                        layered,
                         self.is_v2,
                         self.proof_cursor_metrics.clone(),
                         self.known_storage_roots.clone(),
@@ -1264,6 +1277,7 @@ struct HistoricalFallback {
 
 /// Calculates a state root over `trie_cursor_factory` and the hashed state of `tx`, with
 /// `state` layered on top of `overlay_state`. Empty layers are left out.
+#[cfg(test)]
 fn layered_state_root<T, TX, R>(
     trie_cursor_factory: T,
     tx: &TX,
