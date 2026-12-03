@@ -8,6 +8,8 @@ use reth_concurrency as _;
 mod builder;
 pub use builder::*;
 
+pub(crate) mod layered;
+
 mod changeset_cache;
 pub(crate) use changeset_cache::ChangesetCache;
 

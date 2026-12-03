@@ -1,15 +1,15 @@
 //! Multiproof calculators over database trie tables with an immutable in-memory overlay.
 
+use crate::layered::{LayeredHashedCursorFactory, LayeredTrieCursorFactory, LayeredTrieInput};
 use alloy_primitives::{map::B256Map, B256};
 use reth_db_api::transaction::DbTx;
 use reth_errors::ProviderResult;
 use reth_trie::{
-    hashed_cursor::{HashedPostStateCursorFactory, InstrumentedHashedCursorFactory},
+    hashed_cursor::InstrumentedHashedCursorFactory,
     prefix_set::TriePrefixSets,
     proof_v2::{MultiProofCalculator, ProofCursorMetrics},
-    trie_cursor::{InMemoryTrieCursorFactory, InstrumentedTrieCursorFactory},
-    updates::TrieUpdatesSorted,
-    DecodedMultiProofV2, HashedPostStateSorted, MultiProofTargetsV2, TrieInputSorted,
+    trie_cursor::InstrumentedTrieCursorFactory,
+    DecodedMultiProofV2, MultiProofTargetsV2,
 };
 use reth_trie_db::{
     DatabaseTrieCursorFactory, LegacyKeyAdapter, MonotonicHashedCursorFactory, PackedKeyAdapter,
@@ -29,33 +29,30 @@ pub(crate) enum OverlayMultiProofCalculator<TX: DbTx + 'static> {
 }
 
 impl<TX: DbTx + 'static> OverlayMultiProofCalculator<TX> {
-    /// Creates a calculator over `tx` with `input` layered on top.
+    /// Creates a calculator over `tx` with `layered` on top.
     ///
     /// `is_v2` selects the packed trie tables used by v2 storage settings.
     ///
     /// # Safety
     ///
-    /// The transaction and the `Arc` allocations in `input` must stay alive and at stable addresses
-    /// until the calculator drops. Unless the transaction is `Sync`, the calculator must not be
-    /// sent to another thread separately from the transaction, and the transaction must not be
-    /// used from another thread while the calculator exists.
+    /// The transaction and the `Arc<LayeredTrieInput>` allocation must stay alive and at stable
+    /// addresses until the calculator drops. Unless the transaction is `Sync`, the calculator must
+    /// not be sent to another thread separately from the transaction, and the transaction must not
+    /// be used from another thread while the calculator exists.
     pub(crate) unsafe fn new(
         tx: &TX,
-        input: &TrieInputSorted,
+        layered: &Arc<LayeredTrieInput>,
         is_v2: bool,
         metrics: ProofCursorMetrics,
         known_storage_roots: Arc<B256Map<B256>>,
     ) -> Self {
         // SAFETY: The caller keeps these allocations alive and in place until the calculator drops.
-        let (tx, nodes, state) = unsafe {
-            (&*(tx as *const TX), &*Arc::as_ptr(&input.nodes), &*Arc::as_ptr(&input.state))
-        };
-        let prefix_sets = input.prefix_sets.clone().freeze();
+        let (tx, layered_ref) = unsafe { (&*(tx as *const TX), &*Arc::as_ptr(layered)) };
+        let prefix_sets = layered_ref.prefix_sets.clone().freeze();
         if is_v2 {
             Self::Packed(table_multiproof_calculator(
                 tx,
-                nodes,
-                state,
+                layered_ref,
                 prefix_sets,
                 metrics,
                 known_storage_roots,
@@ -63,8 +60,7 @@ impl<TX: DbTx + 'static> OverlayMultiProofCalculator<TX> {
         } else {
             Self::Legacy(table_multiproof_calculator(
                 tx,
-                nodes,
-                state,
+                layered_ref,
                 prefix_sets,
                 metrics,
                 known_storage_roots,
@@ -94,36 +90,29 @@ unsafe impl<TX: DbTx + 'static> Send for OverlayMultiProofCalculator<TX> {}
 type TableMultiProofCalculator<TX, A> = MultiProofCalculator<
     'static,
     InstrumentedTrieCursorFactory<
-        InMemoryTrieCursorFactory<
-            DatabaseTrieCursorFactory<&'static TX, A>,
-            &'static TrieUpdatesSorted,
-        >,
+        LayeredTrieCursorFactory<'static, DatabaseTrieCursorFactory<&'static TX, A>>,
     >,
     InstrumentedHashedCursorFactory<
-        HashedPostStateCursorFactory<
-            MonotonicHashedCursorFactory<&'static TX>,
-            &'static HashedPostStateSorted,
-        >,
+        LayeredHashedCursorFactory<'static, MonotonicHashedCursorFactory<&'static TX>>,
     >,
 >;
 
 /// Creates a calculator for trie table layout `A`.
 fn table_multiproof_calculator<TX: DbTx + 'static, A: TrieTableAdapter>(
     tx: &'static TX,
-    nodes: &'static TrieUpdatesSorted,
-    state: &'static HashedPostStateSorted,
+    layered: &'static LayeredTrieInput,
     prefix_sets: TriePrefixSets,
     metrics: ProofCursorMetrics,
     known_storage_roots: Arc<B256Map<B256>>,
 ) -> TableMultiProofCalculator<TX, A> {
     MultiProofCalculator::new(
-        metrics.instrument_trie_factory(InMemoryTrieCursorFactory::new(
+        metrics.instrument_trie_factory(LayeredTrieCursorFactory::new(
             DatabaseTrieCursorFactory::new(tx),
-            nodes,
+            layered,
         )),
-        metrics.instrument_hashed_factory(HashedPostStateCursorFactory::new(
+        metrics.instrument_hashed_factory(LayeredHashedCursorFactory::new(
             MonotonicHashedCursorFactory::new(tx),
-            state,
+            layered,
         )),
         prefix_sets,
         known_storage_roots,

@@ -8,6 +8,7 @@ use crate::{
     builder::{InMemoryBlockSource, OverlayBuilderMetrics},
     changeset_cache::compute_block_trie_updates,
     database_state_frontiers,
+    layered::LayeredTrieInput,
     manager_metrics::{ExecutionOverlayMetrics, OverlayCacheMetrics, StateTrieOverlayMetrics},
     provider::OverlayStateProviderFactoryMetrics,
     ChangesetCache, ExecutionOverlay, OverlayBuilder,
@@ -26,10 +27,10 @@ use reth_storage_api::{
     BlockNumReader, ChangeSetReader, DBProvider, PruneCheckpointReader, StageCheckpointReader,
     StorageChangeSetReader, StorageSettingsCache,
 };
-use reth_trie::{
-    proof_v2::ProofCursorMetrics, updates::TrieUpdatesSorted, HashedPostStateSorted,
-    TrieInputSorted,
-};
+#[cfg(test)]
+use reth_trie::HashedPostStateSorted;
+use reth_trie::{proof_v2::ProofCursorMetrics, updates::TrieUpdatesSorted};
+
 use std::{
     fmt,
     ops::RangeInclusive,
@@ -71,7 +72,7 @@ pub struct OverlayManager<N: NodePrimitives = EthPrimitives> {
 /// State shared by all clones of an [`OverlayManager`].
 struct OverlayManagerInner<N: NodePrimitives> {
     in_memory_state: InMemoryState<N>,
-    state_trie_overlays: OverlayCache<TrieInputSorted>,
+    state_trie_overlays: OverlayCache<LayeredTrieInput>,
     execution_overlays: OverlayCache<ExecutionOverlay>,
     /// The removal generation of `in_memory_state` the overlay caches were pruned at last.
     pruned_generation: AtomicU64,
@@ -387,18 +388,15 @@ impl<N: NodePrimitives> OverlayManager<N> {
         skip_all,
         fields(tip_hash = %parent_state.hash(), anchor_hash = %anchor_hash)
     )]
-    pub(crate) fn overlay_for_parent(
+    pub(crate) fn overlay_layers_for_parent(
         &self,
         parent_state: &BlockState<N>,
         anchor_hash: B256,
         cache_config: OverlayCacheConfig,
-    ) -> Result<(Arc<TrieUpdatesSorted>, Arc<HashedPostStateSorted>), StateTrieOverlayError> {
+    ) -> Result<Arc<LayeredTrieInput>, StateTrieOverlayError> {
         let parent_hash = parent_state.hash();
         if parent_hash == anchor_hash {
-            return Ok((
-                Arc::new(TrieUpdatesSorted::default()),
-                Arc::new(HashedPostStateSorted::default()),
-            ))
+            return Ok(Arc::new(LayeredTrieInput::default()))
         }
         debug!(
             target: "storage::overlay::manager",
@@ -423,7 +421,20 @@ impl<N: NodePrimitives> OverlayManager<N> {
                 },
             )?
             .expect("required overlay lookup cannot skip an in-progress computation");
-        Ok((Arc::clone(&input.nodes), Arc::clone(&input.state)))
+        Ok(input)
+    }
+
+    /// Returns the flattened overlay from anchor to parent.
+    #[cfg(test)]
+    pub(crate) fn overlay_for_parent(
+        &self,
+        parent_state: &BlockState<N>,
+        anchor_hash: B256,
+        cache_config: OverlayCacheConfig,
+    ) -> Result<(Arc<TrieUpdatesSorted>, Arc<HashedPostStateSorted>), StateTrieOverlayError> {
+        let layered = self.overlay_layers_for_parent(parent_state, anchor_hash, cache_config)?;
+        let flat = layered.materialize();
+        Ok((Arc::clone(&flat.nodes), Arc::clone(&flat.state)))
     }
 
     /// Returns execution data for the in-memory chain from `anchor_hash` to `parent_hash`.
@@ -655,11 +666,11 @@ impl<N: NodePrimitives> OverlayManager<N> {
 
     fn compute_state_trie_overlay(
         &self,
-        compute_input: ComputeOverlayInput<N, TrieInputSorted>,
+        compute_input: ComputeOverlayInput<N, LayeredTrieInput>,
         anchor_hash: B256,
         _span: tracing::Span,
         write_to_cache: bool,
-    ) -> TrieInputSorted {
+    ) -> LayeredTrieInput {
         if !write_to_cache {
             return compute_overlay(compute_input, anchor_hash, &self.inner.metrics)
         }
@@ -876,10 +887,10 @@ enum ComputeOverlayInput<N: NodePrimitives, T> {
     )
 )]
 fn compute_overlay<N: NodePrimitives>(
-    input: ComputeOverlayInput<N, TrieInputSorted>,
+    input: ComputeOverlayInput<N, LayeredTrieInput>,
     anchor_hash: B256,
     metrics: &StateTrieOverlayMetrics,
-) -> TrieInputSorted {
+) -> LayeredTrieInput {
     let started_at = Instant::now();
     let block_count = match &input {
         ComputeOverlayInput::ExtendCached { .. } => 1,
@@ -900,13 +911,7 @@ fn compute_overlay<N: NodePrimitives>(
                 "extending cached parent state trie overlay"
             );
 
-            let mut parent_input = parent_input;
-            extend_overlay(
-                Arc::make_mut(&mut parent_input),
-                &trie_data.hashed_state,
-                &trie_data.trie_updates,
-            );
-            Arc::try_unwrap(parent_input).expect("Arc::make_mut leaves the child overlay unique")
+            parent_input.prepend_block(trie_data.trie_updates, trie_data.hashed_state)
         }
         ComputeOverlayInput::MergeBlocks(blocks) => merge_blocks(blocks),
     };
@@ -926,64 +931,19 @@ fn compute_overlay<N: NodePrimitives>(
     overlay
 }
 
-fn merge_blocks<N: NodePrimitives>(blocks: Vec<ExecutedBlock<N>>) -> TrieInputSorted {
-    let trie_data = blocks.iter().map(ExecutedBlock::trie_data).collect::<Vec<_>>();
-
-    #[cfg(feature = "rayon")]
-    let (nodes, state) = rayon::join(
-        || {
-            TrieUpdatesSorted::merge_batch(
-                trie_data.iter().map(|data| Arc::clone(&data.trie_updates)),
-            )
-        },
-        || {
-            HashedPostStateSorted::merge_batch(
-                trie_data.iter().map(|data| Arc::clone(&data.hashed_state)),
-            )
-        },
-    );
-
-    #[cfg(not(feature = "rayon"))]
-    let (nodes, state) = (
-        TrieUpdatesSorted::merge_batch(trie_data.iter().map(|data| Arc::clone(&data.trie_updates))),
-        HashedPostStateSorted::merge_batch(
-            trie_data.iter().map(|data| Arc::clone(&data.hashed_state)),
-        ),
-    );
-
-    TrieInputSorted::new(nodes, state, Default::default())
-}
-
-fn extend_overlay(
-    overlay: &mut TrieInputSorted,
-    hashed_state: &HashedPostStateSorted,
-    trie_updates: &TrieUpdatesSorted,
-) {
-    #[cfg(feature = "rayon")]
-    {
-        rayon::join(
-            || {
-                if !hashed_state.is_empty() {
-                    Arc::make_mut(&mut overlay.state).extend_ref_and_sort(hashed_state);
-                }
-            },
-            || {
-                if !trie_updates.is_empty() {
-                    Arc::make_mut(&mut overlay.nodes).extend_ref_and_sort(trie_updates);
-                }
-            },
-        );
-    }
-
-    #[cfg(not(feature = "rayon"))]
-    {
-        if !hashed_state.is_empty() {
-            Arc::make_mut(&mut overlay.state).extend_ref_and_sort(hashed_state);
+fn merge_blocks<N: NodePrimitives>(blocks: Vec<ExecutedBlock<N>>) -> LayeredTrieInput {
+    let mut node_layers = Vec::with_capacity(blocks.len());
+    let mut state_layers = Vec::with_capacity(blocks.len());
+    for block in &blocks {
+        let data = block.trie_data();
+        if !data.trie_updates.is_empty() {
+            node_layers.push(data.trie_updates);
         }
-        if !trie_updates.is_empty() {
-            Arc::make_mut(&mut overlay.nodes).extend_ref_and_sort(trie_updates);
+        if !data.hashed_state.is_empty() {
+            state_layers.push(data.hashed_state);
         }
     }
+    LayeredTrieInput::new(node_layers, state_layers, Default::default())
 }
 
 fn compute_execution_overlay_inner<N: NodePrimitives>(
@@ -1034,7 +994,10 @@ mod tests {
     use reth_concurrency::sync::{channel::mpsc, thread};
     use reth_ethereum_primitives::EthPrimitives;
     use reth_primitives_traits::Account;
-    use reth_trie::{updates::TrieUpdatesSorted, HashedPostState, HashedStorage, SortedTrieData};
+    use reth_trie::{
+        updates::TrieUpdatesSorted, HashedPostState, HashedPostStateSorted, HashedStorage,
+        SortedTrieData,
+    };
     use reth_trie_common::bundle_state::BundleState;
     use std::{sync::Arc, time::Duration};
 
@@ -1195,7 +1158,7 @@ mod tests {
             .inner
             .state_trie_overlays
             .entries
-            .insert(first_key, OverlayCacheEntry::Ready(Arc::new(TrieInputSorted::default())));
+            .insert(first_key, OverlayCacheEntry::Ready(Arc::new(LayeredTrieInput::default())));
         manager
             .inner
             .execution_overlays
@@ -1275,7 +1238,7 @@ mod tests {
 
         assert!(!manager.inner.state_trie_overlays.entries.contains_key(&parent_key));
         assert!(!manager.inner.execution_overlays.entries.contains_key(&parent_key));
-        assert_eq!(state_parent.state.accounts.len(), 2);
+        assert_eq!(state_parent.materialize().state.accounts.len(), 2);
         assert_eq!(execution_parent.accounts().len(), 2);
         assert_eq!(child_state.accounts.len(), 3);
         assert_eq!(child_execution.accounts().len(), 3);
@@ -1501,7 +1464,7 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Timeout)
         ));
 
-        waiter.finish(Arc::new(TrieInputSorted::default()));
+        waiter.finish(Arc::new(LayeredTrieInput::default()));
 
         let state = rx.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
         assert!(state.is_empty());
