@@ -2079,7 +2079,7 @@ mod tests {
         ));
         init_genesis(&factory).unwrap();
         let provider = factory.latest().unwrap();
-        let proof = provider.proof(Default::default(), address, &slots).unwrap();
+        let proof = provider.proof(address, &slots).unwrap();
         let mut state = evm2::evm::CacheDB::<evm2::evm::EmptyDB>::default();
         state.cache.accounts.insert(address, None);
         state.cache.storage.entry(address).or_default().wipe();
