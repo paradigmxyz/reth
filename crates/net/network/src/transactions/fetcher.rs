@@ -844,15 +844,17 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         let timed_out = matches!(&outcome, Err(RequestError::Timeout));
         self.on_delivery(key, request_id, &requested, &delivered, timed_out);
         self.scratch_delivered = delivered;
-        self.mark_ready(key, QueuePosition::Back);
 
         if mismatched {
             trace!(target: "net::tx",
                 peer_id=format!("{peer_id:#}"),
                 "received transactions in `PooledTransactions` response that don't match their announced type or size"
             );
+            // The peer is disconnected, so it must not be asked again before its session closes.
+            self.on_peer_disconnected(&peer_id);
             return FetchEvent::AnnouncementMismatch { peer_id }
         }
+        self.mark_ready(key, QueuePosition::Back);
 
         match outcome {
             Ok((transactions, unsolicited)) => {
@@ -2158,6 +2160,27 @@ mod tests {
                 "disconnect: {disconnect}"
             );
         }
+    }
+
+    #[test]
+    fn peer_contradicting_its_announcement_is_not_asked_again() {
+        let mut rig = Rig::new();
+        let peer_a = peer(1);
+        rig.add_peer(peer_a);
+        let txs = pooled_txs(2);
+        let hashes = hashes_of(&txs);
+        rig.announce_with_sizes(
+            peer_a,
+            [(hashes[0], txs[0].encode_2718_len() + 9), (hashes[1], txs[1].encode_2718_len())],
+        );
+        rig.dispatch_with_budget(1);
+
+        let event = rig.respond(peer_a, txs[..1].to_vec());
+        assert!(matches!(event, FetchEvent::AnnouncementMismatch { peer_id } if peer_id == peer_a));
+        // its disconnect is pending, so its other hash isn't requested from it meanwhile
+        assert_eq!(rig.dispatch(), 0);
+        assert!(rig.take_request(peer_a).is_none());
+        assert_eq!(rig.fetcher.num_hashes(), 0);
     }
 
     #[test]
