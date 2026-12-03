@@ -18,12 +18,18 @@ use tracing::debug;
 /// Maximum number of request bodies that may be decompressed concurrently.
 ///
 /// Each in-flight decompression can materialize up to the configured maximum body size, so this
-/// bounds the worst-case memory usage at `MAX_CONCURRENT_DECOMPRESSIONS * max_body_size` (120 MiB
-/// with the default 15 MiB request size limit). Excess requests wait for a permit instead of
-/// being rejected.
+/// bounds decompression memory at `MAX_CONCURRENT_DECOMPRESSIONS * max_body_size` (120 MiB with
+/// the default 15 MiB request size limit). Decompressed bodies handed to the RPC server are then
+/// bounded by its connection limit, like uncompressed ones.
 const MAX_CONCURRENT_DECOMPRESSIONS: usize = 8;
 
-/// Maximum time to read and decompress a compressed request body.
+/// Maximum number of compressed requests that may hold or wait for a decompression permit.
+///
+/// Each one already owns a decoder and is not yet counted against the RPC server's connection
+/// limit, so requests beyond this bound are rejected instead of queued.
+const MAX_PENDING_DECOMPRESSIONS: usize = 4 * MAX_CONCURRENT_DECOMPRESSIONS;
+
+/// Maximum time to wait for a decompression permit and read and decompress the request body.
 const DECOMPRESSION_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// This layer is a wrapper around [`tower_http::decompression::RequestDecompressionLayer`] that
@@ -36,6 +42,8 @@ pub struct DecompressionLayer {
     max_body_size: usize,
     /// Bounds concurrent decompression work across all services created from this layer.
     decompression_permits: Arc<Semaphore>,
+    /// Bounds compressed requests holding or waiting for a decompression permit.
+    pending_decompressions: Arc<Semaphore>,
 }
 
 impl DecompressionLayer {
@@ -60,6 +68,7 @@ impl DecompressionLayer {
             inner_layer: layer,
             max_body_size,
             decompression_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_DECOMPRESSIONS)),
+            pending_decompressions: Arc::new(Semaphore::new(MAX_PENDING_DECOMPRESSIONS)),
         }
     }
 }
@@ -73,6 +82,7 @@ impl<S> Layer<S> for DecompressionLayer {
                 inner,
                 max_body_size: self.max_body_size,
                 decompression_permits: self.decompression_permits.clone(),
+                pending_decompressions: self.pending_decompressions.clone(),
             }),
             max_body_size: self.max_body_size,
         }
@@ -96,6 +106,7 @@ struct InnerService<S> {
     inner: S,
     max_body_size: usize,
     decompression_permits: Arc<Semaphore>,
+    pending_decompressions: Arc<Semaphore>,
 }
 
 /// Marks a request whose body Tower will decompress before it reaches [`InnerService`].
@@ -125,6 +136,7 @@ where
         let mut inner = self.inner.clone();
         let max_body_size = self.max_body_size;
         let decompression_permits = self.decompression_permits.clone();
+        let pending_decompressions = self.pending_decompressions.clone();
         Box::pin(async move {
             let (mut parts, body) = req.into_parts();
 
@@ -137,17 +149,19 @@ where
                 return Ok(err_response(StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large"));
             }
 
+            let Ok(pending) = pending_decompressions.try_acquire_owned() else {
+                return Ok(err_response(StatusCode::TOO_MANY_REQUESTS, "Too many requests"));
+            };
+
             // HTTP/2 allows many concurrent streams per connection, so bound how many bodies are
             // decompressed and materialized at once to cap memory and CPU usage.
-            let permit = decompression_permits
-                .acquire_owned()
-                .await
-                .expect("decompression semaphore is never closed");
-
-            let body = match tokio::time::timeout(
-                DECOMPRESSION_BODY_READ_TIMEOUT,
-                Limited::new(body, max_body_size).collect(),
-            )
+            let body = match tokio::time::timeout(DECOMPRESSION_BODY_READ_TIMEOUT, async {
+                let _permit = decompression_permits
+                    .acquire()
+                    .await
+                    .expect("decompression semaphore is never closed");
+                Limited::new(body, max_body_size).collect().await
+            })
             .await
             {
                 Ok(Ok(body)) => body,
@@ -163,8 +177,8 @@ where
                 }
             };
 
-            // Decompression is done; release the permit before dispatching the request.
-            drop(permit);
+            // Decompression is done; the RPC server's connection limit applies from here.
+            drop(pending);
 
             poll_fn(|cx| inner.poll_ready(cx)).await?;
             inner.call(HttpRequest::from_parts(parts, HttpBody::new(body))).await
@@ -475,8 +489,16 @@ mod tests {
         slow_body_polled.notified().await;
         assert_eq!(permits.available_permits(), 0);
 
+        // A request queued behind the stalled one shares its deadline instead of waiting forever.
+        let (queued_request, _) = build_pending_compressed_request("gzip");
+        let mut queued_service = service.clone();
+        let queued =
+            tokio::spawn(async move { queued_service.call(queued_request).await.unwrap() });
+        tokio::task::yield_now().await;
+
         tokio::time::advance(DECOMPRESSION_BODY_READ_TIMEOUT).await;
         assert_eq!(slow.await.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(queued.await.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
         assert_eq!(permits.available_permits(), 1);
 
         let mut fast_service = service;
@@ -485,6 +507,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn compressed_requests_beyond_pending_bound_are_rejected() {
+        let mut layer = DecompressionLayer::new(&["gzip"], DEFAULT_MAX_SIZE);
+        layer.pending_decompressions = Arc::new(Semaphore::new(1));
+        let pending = layer.pending_decompressions.clone();
+        let service = layer.layer(MockEchoService);
+
+        let (slow_request, slow_body_polled) = build_pending_compressed_request("gzip");
+        let mut slow_service = service.clone();
+        let slow = tokio::spawn(async move { slow_service.call(slow_request).await.unwrap() });
+        slow_body_polled.notified().await;
+
+        let mut service = service;
+        let request = build_compressed_request("gzip", compress_gzip(TEST_DATA.as_bytes()));
+        let response = service.call(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Uncompressed requests do not take a pending slot.
+        let response = service.call(HttpRequest::new(HttpBody::from(TEST_DATA))).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        slow.abort();
+        assert!(slow.await.unwrap_err().is_cancelled());
+        assert_eq!(pending.available_permits(), 1);
     }
 
     #[tokio::test]
