@@ -42,15 +42,22 @@ pub struct StateTrieOverlay {
     input: TrieInputSorted,
     /// Whether construction was skipped because a reused sparse trie covers this range.
     skipped_for_reused_sparse_trie: bool,
+    /// The hashed state reverts of the persisted blocks this overlay reverts, when they were
+    /// retained without copying them.
+    state_reverts: Option<RangeStateReverts>,
 }
 
 impl StateTrieOverlay {
     pub(crate) const fn new(input: TrieInputSorted) -> Self {
-        Self { input, skipped_for_reused_sparse_trie: false }
+        Self { input, skipped_for_reused_sparse_trie: false, state_reverts: None }
     }
 
     fn empty() -> Self {
-        Self { input: TrieInputSorted::default(), skipped_for_reused_sparse_trie: true }
+        Self {
+            input: TrieInputSorted::default(),
+            skipped_for_reused_sparse_trie: true,
+            state_reverts: None,
+        }
     }
 
     /// Returns the trie input represented by this overlay.
@@ -61,6 +68,23 @@ impl StateTrieOverlay {
     pub(crate) const fn skipped_for_reused_sparse_trie(&self) -> bool {
         self.skipped_for_reused_sparse_trie
     }
+
+    /// Returns the hashed state reverts of the persisted blocks this overlay reverts, if retained.
+    pub(crate) const fn state_reverts(&self) -> Option<&RangeStateReverts> {
+        self.state_reverts.as_ref()
+    }
+}
+
+/// Hashed state reverts of a range of persisted blocks: for every account and storage slot changed
+/// in the range, its value before the range's first block.
+#[derive(Debug, Clone)]
+pub(crate) struct RangeStateReverts {
+    /// The first reverted block.
+    pub(crate) first_block: BlockNumber,
+    /// The last reverted block, the database tip the reverts apply to.
+    pub(crate) last_block: BlockNumHash,
+    /// The reverts, as returned by [`DatabaseHashedPostState::from_reverts`].
+    pub(crate) state: Arc<HashedPostStateSorted>,
 }
 
 /// Execution state required to initialize an overlay state provider.
@@ -585,8 +609,9 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
             self.anchor_at_parent_with_frontiers(provider, state_trie_tip_block, finish_tip_block)?;
 
         // Collect any reverts which are required to bring the DB view back to the anchor hash.
+        let mut state_reverts = None;
         let (trie_updates, hashed_post_state, prefix_sets) = match &anchor_for_parent {
-            AnchorForParent::RevertsRequired { anchor, .. } => {
+            AnchorForParent::RevertsRequired { anchor, finish } => {
                 let revert_blocks =
                     self.revert_blocks(&anchor_for_parent)?.expect("reverts are required");
 
@@ -692,6 +717,16 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                     base_trie_updates
                 };
 
+                // Without in-memory blocks on top of the anchor the reverts are the overlay's
+                // state, so retaining them for historical reads costs no copy.
+                if overlay_state.is_empty() {
+                    state_reverts = Some(RangeStateReverts {
+                        first_block: anchor.number + 1,
+                        last_block: *finish,
+                        state: Arc::clone(&hashed_state_reverts),
+                    });
+                }
+
                 let hashed_state_updates = if hashed_state_reverts.is_empty() {
                     overlay_state
                 } else if !overlay_state.is_empty() {
@@ -764,11 +799,13 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
         metrics.trie_updates_size.record(trie_updates_total_len as f64);
         metrics.hashed_state_size.record(hashed_state_updates_total_len as f64);
 
-        Ok(StateTrieOverlay::new(TrieInputSorted::new(
+        let mut overlay = StateTrieOverlay::new(TrieInputSorted::new(
             trie_updates,
             hashed_post_state,
             prefix_sets,
-        )))
+        ));
+        overlay.state_reverts = state_reverts;
+        Ok(overlay)
     }
 
     /// Returns the in-memory execution overlay and the block for historical fallback reads.
