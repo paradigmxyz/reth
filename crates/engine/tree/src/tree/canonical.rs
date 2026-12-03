@@ -3,7 +3,7 @@
 use crate::tree::{payload_validator::EngineValidator, EngineApiTreeHandler, WaitForCaches};
 use alloy_consensus::BlockHeader;
 use alloy_eips::NumHash;
-use alloy_primitives::B256;
+use alloy_primitives::{BlockNumber, B256};
 use reth_chain_state::{ExecutedBlock, NewCanonicalChain};
 use reth_concurrency::sync::time::FastInstant as Instant;
 use reth_engine_primitives::ConsensusEngineEvent;
@@ -17,8 +17,8 @@ use reth_provider::{
     StateProviderFactory, StateReader, StorageChangeSetReader, StorageSettingsCache,
     TransactionVariant,
 };
-use reth_trie::{HashedPostState, KeccakKeyHasher, SortedTrieData};
-use std::sync::Arc;
+use reth_trie::{updates::TrieUpdatesSorted, HashedPostState, KeccakKeyHasher, SortedTrieData};
+use std::{cell::OnceCell, sync::Arc};
 use tracing::{debug, instrument, trace, warn};
 
 impl<N, P, T, V, C> EngineApiTreeHandler<N, P, T, V, C>
@@ -98,10 +98,31 @@ where
         let mut old_chain = Vec::new();
         let mut old_hash = self.state.tree_state.current_canonical_head.hash;
 
+        // The old chain is walked from its head down, so one rewind of the trie from the database
+        // tip yields the trie updates of all its persisted blocks.
+        let db_provider = OnceCell::new();
+        let mut rewind = None;
+        let mut old_block = |hash| {
+            if let Some(block) = self.state.tree_state.executed_block_by_hash(hash) {
+                return Ok(block)
+            }
+            self.persisted_executed_block(hash, |number| {
+                let db_provider = db_provider
+                    .get_or_init(|| self.provider.database_provider_ro())
+                    .as_ref()
+                    .map_err(Clone::clone)?;
+                self.state.tree_state.overlay_manager.rewind_block_trie_updates(
+                    db_provider,
+                    &mut rewind,
+                    number,
+                )
+            })
+        };
+
         // If the canonical chain is ahead of the new chain,
         // gather all blocks until new head number.
         while current_canonical_number > current_number {
-            let block = self.canonical_block_by_hash(old_hash)?;
+            let block = old_block(old_hash)?;
             old_hash = block.recovered_block().parent_hash();
             old_chain.push(block);
             current_canonical_number -= 1;
@@ -113,7 +134,7 @@ where
         // Walk both chains from specified hashes at same height until
         // a common ancestor (fork block) is reached.
         while old_hash != current_hash {
-            let block = self.canonical_block_by_hash(old_hash)?;
+            let block = old_block(old_hash)?;
             old_hash = block.recovered_block().parent_hash();
             old_chain.push(block);
 
@@ -354,6 +375,19 @@ where
             return Ok(block)
         }
 
+        self.persisted_executed_block(hash, |number| {
+            let db_provider = self.provider.database_provider_ro()?;
+            self.state.tree_state.overlay_manager.compute_block_trie_updates(&db_provider, number)
+        })
+    }
+
+    /// Loads the persisted block `hash` as an [`ExecutedBlock`], with the trie updates
+    /// `trie_updates` returns for its number.
+    fn persisted_executed_block(
+        &self,
+        hash: B256,
+        trie_updates: impl FnOnce(BlockNumber) -> ProviderResult<TrieUpdatesSorted>,
+    ) -> ProviderResult<ExecutedBlock<N>> {
         let (block, senders) = self
             .provider
             .sealed_block_with_senders(hash.into(), TransactionVariant::WithHash)?
@@ -381,12 +415,7 @@ where
             number = ?block.number(),
             "computing block trie updates",
         );
-        let db_provider = self.provider.database_provider_ro()?;
-        let trie_updates = self
-            .state
-            .tree_state
-            .overlay_manager
-            .compute_block_trie_updates(&db_provider, block.number())?;
+        let trie_updates = trie_updates(block.number())?;
 
         let sorted_hashed_state = Arc::new(hashed_state.into_sorted());
         let sorted_trie_updates = Arc::new(trie_updates);

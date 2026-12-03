@@ -5,6 +5,8 @@
 #[cfg(all(feature = "fuzz", not(dst), not(feature = "rayon")))]
 use reth_concurrency as _;
 
+pub use reth_trie_db::TrieUpdatesRewind;
+
 mod builder;
 pub use builder::*;
 

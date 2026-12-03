@@ -10,7 +10,7 @@ use crate::{
     database_state_frontiers,
     manager_metrics::{ExecutionOverlayMetrics, OverlayCacheMetrics, StateTrieOverlayMetrics},
     provider::OverlayStateProviderFactoryMetrics,
-    ChangesetCache, ExecutionOverlay, OverlayBuilder,
+    ChangesetCache, ExecutionOverlay, OverlayBuilder, OverlayStateProvider,
 };
 use alloy_primitives::{BlockNumber, B256};
 use reth_chain_state::{
@@ -30,6 +30,7 @@ use reth_trie::{
     proof_v2::ProofCursorMetrics, updates::TrieUpdatesSorted, HashedPostStateSorted,
     TrieInputSorted,
 };
+use reth_trie_db::TrieUpdatesRewind;
 use std::{
     fmt,
     ops::RangeInclusive,
@@ -233,6 +234,60 @@ impl<N: NodePrimitives> OverlayManager<N> {
             + StorageSettingsCache,
     {
         compute_block_trie_updates(self, provider, block_number)
+    }
+
+    /// Computes the trie updates produced by `block`, continuing `rewind` if `block` is the block
+    /// it yields next and `provider` is the same instance, otherwise starting a new rewind from the
+    /// database tip in its place. The provider must remain on the same immutable snapshot.
+    ///
+    /// Requesting consecutive blocks from the highest down reverts each block once.
+    pub fn rewind_block_trie_updates<'a, P>(
+        &self,
+        provider: &'a P,
+        rewind: &mut Option<TrieUpdatesRewind<'a, P, OverlayStateProvider<&'a P, N>>>,
+        block: BlockNumber,
+    ) -> ProviderResult<TrieUpdatesSorted>
+    where
+        P: DBProvider
+            + ChangeSetReader
+            + StorageChangeSetReader
+            + PruneCheckpointReader
+            + StageCheckpointReader
+            + BlockNumReader
+            + StorageSettingsCache,
+    {
+        let rewind = match rewind {
+            Some(current)
+                if current.next_block() == Some(block) &&
+                    std::ptr::eq(current.provider(), provider) =>
+            {
+                current
+            }
+            _ => {
+                let (partial_state_trie, finish) = database_state_frontiers(provider)?;
+                let overlay = self
+                    .overlay_builder(finish.hash)
+                    .with_no_reverts()
+                    .build_state_trie_overlay_at_frontiers(
+                        provider,
+                        partial_state_trie,
+                        finish,
+                        true,
+                    )?;
+                let state_trie_provider = OverlayStateProvider::new_with_state_trie(
+                    provider,
+                    overlay,
+                    provider.cached_storage_settings().is_v2(),
+                );
+                rewind.insert(TrieUpdatesRewind::new(
+                    provider,
+                    state_trie_provider,
+                    block,
+                    finish.number,
+                )?)
+            }
+        };
+        rewind.rewind_block()
     }
 
     /// Takes the preserved sparse trie if present.
