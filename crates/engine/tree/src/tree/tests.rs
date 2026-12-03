@@ -3730,7 +3730,7 @@ fn test_start_number_mismatch_rejects_buffered_child() {
 
     assert!(test_harness.tree.state.invalid_headers.get(&child.hash()).is_some());
     assert!(test_harness.tree.state.buffer.block(&child.hash()).is_none());
-    // the grandchild stays buffered on top of the invalid child, which rejects it
+    // the grandchild stays buffered on top of the invalid child, which rejects it.
     assert_eq!(test_harness.tree.lowest_buffered_ancestor_or(grandchild.hash()), child.hash());
 
     assert_matches!(

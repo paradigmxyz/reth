@@ -537,7 +537,7 @@ mod tests {
         block_downloader.on_action(DownloadAction::Download(request().with_access_lists(true)));
         assert_eq!(block_downloader.inflight_block_range_requests.len(), 3);
 
-        // a different start number can resolve differently, so it is not a duplicate
+        // a different start number can resolve differently, so it is not a duplicate.
         let wrong_start = BlockNumHash::new(start.number + 1, start.hash);
         block_downloader
             .on_action(DownloadAction::Download(DownloadRequest::block_range(wrong_start, 2)));
@@ -687,7 +687,7 @@ mod tests {
         let TestHarness { mut block_downloader, client } = TestHarness::new(3);
         let tip = client.highest_block().expect("there should be blocks here");
 
-        // a buffered child claiming a higher number requests the range one block below it
+        // a buffered child claiming a higher number requests the range one block below it.
         let start = BlockNumHash::new(tip.number + 5, tip.hash());
         for count in [1, start.number] {
             block_downloader
@@ -696,7 +696,7 @@ mod tests {
             let next_ready = poll_fn(|cx| block_downloader.poll(cx)).await;
             assert_matches!(next_ready, DownloadOutcome::NewDownloadStarted { .. });
 
-            // the poll that resolves the range reports the mismatch immediately
+            // the poll that resolves the range reports the mismatch immediately.
             let next_ready = poll_fn(|cx| block_downloader.poll(cx))
                 .now_or_never()
                 .expect("mismatch should be reported");
