@@ -520,6 +520,17 @@ impl ComputedCells {
         sidecar: &BlobTransactionSidecarEip7594,
         cell_mask: BlobCellMask,
     ) -> Result<Option<Vec<Cell>>, BlobStoreError> {
+        self.matching_cells_with_clock(tx, sidecar, cell_mask, Instant::now)
+    }
+
+    // Sample the clock only when a cache miss needs to reserve computation time.
+    fn matching_cells_with_clock(
+        &self,
+        tx: TxHash,
+        sidecar: &BlobTransactionSidecarEip7594,
+        cell_mask: BlobCellMask,
+        now: impl FnOnce() -> Instant,
+    ) -> Result<Option<Vec<Cell>>, BlobStoreError> {
         if cell_mask.is_subset_of(DATA_COLUMNS) {
             let mut cells = Vec::with_capacity(sidecar.blobs.len() * cell_mask.count());
             for blob in &sidecar.blobs {
@@ -533,7 +544,7 @@ impl ComputedCells {
             let cached = cache.cells.get(&tx).cloned();
             // Any peer can ask for uncached cells, so computing them shares one budget. Past it
             // they're skipped, as EIP-8070 allows.
-            if cached.is_none() && !cache.spend(Instant::now(), sidecar.blobs.len()) {
+            if cached.is_none() && !cache.spend(now(), sidecar.blobs.len()) {
                 return Ok(None)
             }
             cached
@@ -752,24 +763,41 @@ mod tests {
     }
 
     #[test]
-    fn computed_cells_past_the_budget_are_not_served() {
+    fn computed_cells_resume_at_budget_refill() {
         let (full, all) = fixture();
         let parity = BlobCellMask::from_bits(1 << 64);
         let empty = BlobTransactionSidecarEip7594::default();
         let (cached, uncached) = (B256::random(), B256::random());
         let computed = ComputedCells::default();
-        assert!(computed.matching_cells(cached, full, parity).unwrap().is_some());
+        let start = Instant::now();
+        let expected = all.matching_cells(parity);
+        assert_eq!(
+            computed.matching_cells_with_clock(cached, full, parity, || start).unwrap(),
+            expected
+        );
 
-        computed.cache.lock().spend(Instant::now(), MAX_COMPUTED_CELL_BLOBS as usize);
-        assert_eq!(computed.matching_cells(uncached, full, parity).unwrap(), None);
+        let remaining = MAX_COMPUTED_CELL_BLOBS as usize - full.blobs.len();
+        assert!(computed.cache.lock().spend(start, remaining));
+        let refill = start + COMPUTED_CELL_BLOB_REFILL;
+        let before_refill = refill - Duration::from_nanos(1);
+        assert_eq!(
+            computed.matching_cells_with_clock(uncached, full, parity, || before_refill).unwrap(),
+            None
+        );
         // Cached cells and data cells cost nothing to serve.
         assert_eq!(
-            computed.matching_cells(cached, &empty, parity).unwrap(),
-            all.matching_cells(parity)
+            computed.matching_cells_with_clock(cached, &empty, parity, || before_refill).unwrap(),
+            expected
         );
         assert_eq!(
-            computed.matching_cells(uncached, full, DATA_COLUMNS).unwrap(),
+            computed
+                .matching_cells_with_clock(uncached, full, DATA_COLUMNS, || before_refill)
+                .unwrap(),
             all.matching_cells(DATA_COLUMNS)
+        );
+        assert_eq!(
+            computed.matching_cells_with_clock(uncached, full, parity, || refill).unwrap(),
+            expected
         );
     }
 
