@@ -8092,6 +8092,7 @@ dependencies = [
  "metrics-util",
  "reth-chainspec",
  "reth-cli-util",
+ "reth-concurrency",
  "reth-consensus",
  "reth-engine-primitives",
  "reth-errors",
