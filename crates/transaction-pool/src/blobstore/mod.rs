@@ -22,6 +22,7 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
+    time::{Duration, Instant},
 };
 use tracing::error;
 pub use tracker::{BlobStoreCanonTracker, BlobStoreUpdates};
@@ -38,6 +39,12 @@ const MAX_REBUILT_SIDECARS_SIZE: usize = 64 * 1024 * 1024;
 
 /// Most bytes of cells computed from full sidecars to keep in memory.
 const MAX_COMPUTED_CELLS_SIZE: usize = 64 * 1024 * 1024;
+
+/// Most blobs to compute cells for at once, ~60 ms of work at ~1.9 ms per blob.
+const MAX_COMPUTED_CELL_BLOBS: u32 = 32;
+
+/// Refill of one blob to compute, ~15 ms of work a second at ~1.9 ms per blob.
+const COMPUTED_CELL_BLOB_REFILL: Duration = Duration::from_millis(125);
 
 /// The first half of the columns, whose cells are the blob itself.
 pub const DATA_COLUMNS: BlobCellMask = BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2);
@@ -305,7 +312,8 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
     ///
     /// The `cell_mask` is applied independently to every blob in the tx.
     ///
-    /// Returned cells are flattened in blob order, then cell-index order.
+    /// Returned cells are flattened in blob order, then cell-index order. Returns `None` if the
+    /// transaction isn't stored or its cells can't be computed within the budget.
     ///
     /// Example:
     /// If the tx contains blobs `[blob0, blob1]` and the requested indices are
@@ -489,6 +497,8 @@ struct RebuiltCache {
 /// Every cell of the full sidecars whose parity cells were requested, so serving them to several
 /// peers computes them once.
 ///
+/// Computing cells is charged to one budget shared by all peers.
+///
 /// Evicts the least recently used cells past [`MAX_COMPUTED_CELLS_SIZE`]. A transaction hash
 /// commits to its versioned hashes, which full sidecars are checked against when stored, so cached
 /// cells never go stale. Cells of a deleted transaction can be cached again by a request racing the
@@ -503,11 +513,23 @@ pub(crate) struct ComputedCells {
 impl ComputedCells {
     /// Returns the cells of `sidecar` at the columns in `cell_mask`. Data cells are copied from the
     /// blobs, any parity cell computes every cell of `tx` outside the lock unless they are cached.
+    /// Returns `None` if they aren't cached and the budget is used up.
     pub(crate) fn matching_cells(
         &self,
         tx: TxHash,
         sidecar: &BlobTransactionSidecarEip7594,
         cell_mask: BlobCellMask,
+    ) -> Result<Option<Vec<Cell>>, BlobStoreError> {
+        self.matching_cells_with_clock(tx, sidecar, cell_mask, Instant::now)
+    }
+
+    // Sample the clock only when a cache miss needs to reserve computation time.
+    fn matching_cells_with_clock(
+        &self,
+        tx: TxHash,
+        sidecar: &BlobTransactionSidecarEip7594,
+        cell_mask: BlobCellMask,
+        now: impl FnOnce() -> Instant,
     ) -> Result<Option<Vec<Cell>>, BlobStoreError> {
         if cell_mask.is_subset_of(DATA_COLUMNS) {
             let mut cells = Vec::with_capacity(sidecar.blobs.len() * cell_mask.count());
@@ -517,7 +539,16 @@ impl ComputedCells {
             }
             return Ok(Some(cells))
         }
-        let cached = self.cache.lock().cells.get(&tx).cloned();
+        let cached = {
+            let cache = &mut *self.cache.lock();
+            let cached = cache.cells.get(&tx).cloned();
+            // Any peer can ask for uncached cells, so computing them shares one budget. Past it
+            // they're skipped, as EIP-8070 allows.
+            if cached.is_none() && !cache.spend(now(), sidecar.blobs.len()) {
+                return Ok(None)
+            }
+            cached
+        };
         let cells = match cached {
             Some(cells) => cells,
             None => {
@@ -543,6 +574,15 @@ impl ComputedCells {
         Ok(cell_mask.matching_cells_from_computed_cells(&cells))
     }
 
+    /// Whether the cells of `tx` at `cell_mask` are free to serve or fit in the budget.
+    pub(crate) fn can_compute(&self, tx: &TxHash, cell_mask: BlobCellMask) -> bool {
+        if cell_mask.is_subset_of(DATA_COLUMNS) {
+            return true
+        }
+        let cache = self.cache.lock();
+        cache.cells.contains(tx) || cache.has_budget(Instant::now())
+    }
+
     /// Drops the computed cells of `tx`, if any.
     pub(crate) fn remove(&self, tx: &TxHash) {
         let cache = &mut *self.cache.lock();
@@ -558,17 +598,38 @@ impl Default for ComputedCells {
             cache: Mutex::new(ComputedCache {
                 cells: LruMap::with_hasher(u32::MAX, Default::default()),
                 size: 0,
+                full_at: Instant::now(),
             }),
             max_size: MAX_COMPUTED_CELLS_SIZE,
         }
     }
 }
 
-// The computed cells, least recently used first out, and their total size.
+// The computed cells, least recently used first out, their total size, and when the compute budget
+// is full again.
 #[derive(Debug)]
 struct ComputedCache {
     cells: LruMap<TxHash, Arc<[Cell]>, FbBuildHasher<32>>,
     size: usize,
+    full_at: Instant,
+}
+
+impl ComputedCache {
+    /// Spends `blobs` of the compute budget at `now`, or returns `false` if none is left.
+    fn spend(&mut self, now: Instant, blobs: usize) -> bool {
+        if !self.has_budget(now) {
+            return false
+        }
+        self.full_at = self.full_at.max(now) +
+            COMPUTED_CELL_BLOB_REFILL * u32::try_from(blobs).unwrap_or(u32::MAX);
+        true
+    }
+
+    /// Whether any of the compute budget is left at `now`.
+    fn has_budget(&self, now: Instant) -> bool {
+        self.full_at.saturating_duration_since(now) <=
+            COMPUTED_CELL_BLOB_REFILL * (MAX_COMPUTED_CELL_BLOBS - 1)
+    }
 }
 
 /// Statistics for the cleanup operation.
@@ -713,6 +774,66 @@ mod tests {
         let cache = computed.cache.lock();
         assert!(cache.cells.is_empty());
         assert_eq!(cache.size, 0);
+    }
+
+    #[test]
+    fn computed_cells_resume_at_budget_refill() {
+        let (full, all) = fixture();
+        let parity = BlobCellMask::from_bits(1 << 64);
+        let empty = BlobTransactionSidecarEip7594::default();
+        let (cached, uncached) = (B256::random(), B256::random());
+        let computed = ComputedCells::default();
+        let start = Instant::now();
+        let expected = all.matching_cells(parity);
+        assert_eq!(
+            computed.matching_cells_with_clock(cached, full, parity, || start).unwrap(),
+            expected
+        );
+
+        let remaining = MAX_COMPUTED_CELL_BLOBS as usize - full.blobs.len();
+        assert!(computed.cache.lock().spend(start, remaining));
+        let refill = start + COMPUTED_CELL_BLOB_REFILL;
+        let before_refill = refill - Duration::from_nanos(1);
+        assert_eq!(
+            computed.matching_cells_with_clock(uncached, full, parity, || before_refill).unwrap(),
+            None
+        );
+        // Cached cells and data cells cost nothing to serve.
+        assert_eq!(
+            computed.matching_cells_with_clock(cached, &empty, parity, || before_refill).unwrap(),
+            expected
+        );
+        assert_eq!(
+            computed
+                .matching_cells_with_clock(uncached, full, DATA_COLUMNS, || before_refill)
+                .unwrap(),
+            all.matching_cells(DATA_COLUMNS)
+        );
+        assert_eq!(
+            computed.matching_cells_with_clock(uncached, full, parity, || refill).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn compute_budget_refills_one_blob_per_interval_up_to_the_cap() {
+        let start = Instant::now();
+        let max = MAX_COMPUTED_CELL_BLOBS as usize;
+        let budget = &mut ComputedCells::default().cache.into_inner();
+        budget.full_at = start;
+        assert!(budget.spend(start, max - 1));
+        // One blob left still computes a whole transaction.
+        assert!(budget.spend(start, 4));
+        assert!(!budget.spend(start, 1));
+        // The 3 blobs computed past the budget are paid back first.
+        assert!(!budget.spend(start + COMPUTED_CELL_BLOB_REFILL * 3, 1));
+        assert!(budget.spend(start + COMPUTED_CELL_BLOB_REFILL * 4, 1));
+
+        // A full budget doesn't save up idle time.
+        let later = start + COMPUTED_CELL_BLOB_REFILL * 1000;
+        budget.full_at = start;
+        assert!(budget.spend(later, max));
+        assert!(!budget.spend(later, 1));
     }
 
     #[test]
