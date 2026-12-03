@@ -248,8 +248,10 @@ impl EraFileType {
     pub fn from_dir(dir: impl AsRef<Path>) -> io::Result<Option<Self>> {
         let mut found: Option<Self> = None;
         for entry in std::fs::read_dir(dir)? {
-            if let Some(name) = entry?.file_name().to_str() &&
-                let Some(era_type) = Self::from_filename(name)
+            let entry = entry?;
+            if let Some(name) = entry.file_name().to_str() &&
+                let Some(era_type) = Self::from_filename(name) &&
+                entry.path().is_file()
             {
                 match found {
                     Some(existing) if existing != era_type => {
@@ -380,5 +382,17 @@ mod tests {
         std::fs::write(dir.path().join("mainnet-00000-bbbbbbbb.era"), b"x").unwrap();
 
         assert!(EraFileType::from_dir(dir.path()).is_err());
+    }
+
+    #[test]
+    fn from_dir_ignores_subdirectories() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mainnet-00000-aaaaaaaa.era1"), b"x").unwrap();
+        std::fs::create_dir(dir.path().join("mainnet-00000-bbbbbbbb.era")).unwrap();
+
+        assert_eq!(
+            EraFileType::from_dir(dir.path()).map_err(|err| err.kind()),
+            Ok(Some(EraFileType::Era1))
+        );
     }
 }
