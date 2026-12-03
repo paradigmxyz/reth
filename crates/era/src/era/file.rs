@@ -183,9 +183,8 @@ impl<R: Read + Seek> EraReader<R> {
             group.add_entry(entry);
         }
 
-        let (start_slot, slot_count) = group.slot_range();
-
-        let id = EraId::new(network_name, start_slot, slot_count);
+        // The state slot index identifies the era, the block index starts one era earlier.
+        let id = EraId::new(network_name, group.state_slot_index.starting_slot, group.slot_count());
 
         Ok(EraFile::new(group, id))
     }
@@ -338,13 +337,41 @@ impl<W: Write> EraWriter<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::{create_beacon_block, create_beacon_state};
+    use crate::{
+        common::file_ops::EraFileId,
+        e2s::types::IndexEntry,
+        era::types::group::SLOTS_PER_HISTORICAL_ROOT,
+        test_utils::{create_beacon_block, create_beacon_state},
+    };
     use std::io::Cursor;
+    use test_case::test_case;
+
+    /// Builds the era whose state is at `state_slot`, a genesis era when it is 0.
+    fn era_file(state_slot: u64) -> EraFile {
+        let state = create_beacon_state(50);
+        let state_index = SlotIndex::new(state_slot, vec![16]);
+        let group = if state_slot == 0 {
+            EraGroup::new(Vec::new(), state, state_index)
+        } else {
+            let mut offsets = vec![0; SLOTS_PER_HISTORICAL_ROOT as usize];
+            offsets[0] = 8;
+            offsets[1] = 30;
+            let block_index = SlotIndex::new(state_slot - SLOTS_PER_HISTORICAL_ROOT, offsets);
+            let blocks = vec![create_beacon_block(10), create_beacon_block(15)];
+            EraGroup::with_block_index(blocks, state, block_index, state_index)
+        };
+        let slot_count = group.slot_count();
+        EraFile::new(group, EraId::new("mainnet", state_slot, slot_count))
+    }
 
     fn write_era(file: &EraFile) -> Vec<u8> {
         let mut buf = Vec::new();
         EraWriter::new(&mut buf).write_file(file).unwrap();
         buf
+    }
+
+    fn read_era(bytes: &[u8]) -> Result<EraFile, E2sError> {
+        EraReader::new(Cursor::new(bytes)).read("mainnet".into())
     }
 
     #[test]
@@ -358,9 +385,9 @@ mod tests {
             block_index.clone(),
             state_index.clone(),
         );
-        let file = EraFile::new(group, EraId::new("mainnet", 8192, 2));
+        let file = EraFile::new(group, EraId::new("mainnet", 16384, 2));
 
-        let read = EraReader::new(Cursor::new(write_era(&file))).read("mainnet".into()).unwrap();
+        let read = read_era(&write_era(&file)).unwrap();
 
         assert_eq!(read.group.slot_index, Some(block_index));
         assert_eq!(read.group.state_slot_index, state_index);
@@ -374,10 +401,34 @@ mod tests {
         let group = EraGroup::new(Vec::new(), create_beacon_state(50), state_index.clone());
         let file = EraFile::new(group, EraId::new("mainnet", 0, 0));
 
-        let read = EraReader::new(Cursor::new(write_era(&file))).read("mainnet".into()).unwrap();
+        let read = read_era(&write_era(&file)).unwrap();
 
         assert_eq!(read.group.slot_index, None);
         assert_eq!(read.group.state_slot_index, state_index);
         assert_eq!(read.group.slot_range(), (0, 0));
+    }
+
+    #[test_case(0, "mainnet-00000-00000000.era"; "genesis mainnet-00000")]
+    #[test_case(8192, "mainnet-00001-00000000.era"; "first era mainnet-00001")]
+    #[test_case(16384, "mainnet-00002-00000000.era"; "mainnet-00002")]
+    #[test_case(6209536, "mainnet-00758-00000000.era"; "capella boundary mainnet-00758")]
+    fn read_keeps_slot_indices_and_era(state_slot: u64, file_name: &str) {
+        let file = era_file(state_slot);
+        let bytes = write_era(&file);
+
+        let read = read_era(&bytes).unwrap();
+
+        assert_eq!(read.group.slot_index, file.group.slot_index);
+        assert_eq!(read.group.state_slot_index, file.group.state_slot_index);
+        assert_eq!(read.id.to_file_name(), file_name);
+        assert_eq!(write_era(&read), bytes, "rewrite should be byte-identical");
+    }
+
+    #[test]
+    fn read_rejects_third_slot_index() {
+        let mut bytes = write_era(&era_file(SLOTS_PER_HISTORICAL_ROOT));
+        SlotIndex::new(0, vec![8]).to_entry().write(&mut bytes).unwrap();
+
+        assert!(read_era(&bytes).is_err());
     }
 }
