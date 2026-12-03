@@ -3,6 +3,8 @@ rpc-compat:
   - debug_getRawTransaction/get-invalid-hash (reth)
   - debug_getRawReceipts/get-block-n (reth)
   - debug_getRawReceipts/get-block-hash (reth)
+  - debug_traceBlockByNumber/calltracer-block-with-log (reth)
+  - debug_traceTransaction/calltracer-with-log-index (reth)
   - eth_getTransactionReceipt/get-legacy-contract (reth)
   - eth_getTransactionReceipt/get-legacy-input (reth)
   - eth_getTransactionReceipt/get-legacy-receipt (reth)
