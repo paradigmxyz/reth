@@ -884,8 +884,9 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         let mut requested_set = std::mem::take(&mut self.scratch_requested);
         requested_set.clear();
         requested_set.extend(requested.iter().copied().zip(announced));
-        let unsolicited = verify_response(transactions, &requested_set, delivered);
+        // Checked before duplicates are dropped, so every copy must match the announcement.
         let mismatched = contradicts_announcement(transactions, &requested_set);
+        let unsolicited = verify_response(transactions, &requested_set, delivered);
         self.scratch_requested = requested_set;
 
         if unsolicited > 0 {
@@ -1535,10 +1536,14 @@ mod tests {
     use crate::test_utils::transactions::new_mock_session_with_capacity;
     use alloy_consensus::{
         constants::{EIP1559_TX_TYPE_ID, EIP4844_TX_TYPE_ID, LEGACY_TX_TYPE_ID},
-        transaction::Recovered,
-        SignableTransaction, TxEip1559,
+        transaction::{Recovered, TxEip4844WithSidecar},
+        SignableTransaction, TxEip1559, TxEip4844,
     };
-    use alloy_eips::eip2718::Encodable2718;
+    use alloy_eips::{
+        eip2718::Encodable2718,
+        eip4844::{Blob, Bytes48},
+        eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB},
+    };
     use alloy_primitives::{Bytes, Signature, B256};
     use futures::task::noop_waker_ref;
     use rand::{rngs::StdRng, seq::IndexedRandom, Rng, SeedableRng};
@@ -2204,6 +2209,28 @@ mod tests {
         };
         assert_eq!(transactions.len(), 1);
         assert!(!report_peer);
+
+        // A blob sidecar isn't covered by the hash, so a later copy must match as well.
+        let blob_tx = |blobs: usize| {
+            let sidecar = BlobTransactionSidecarEip7594::new(
+                vec![Blob::default(); blobs],
+                vec![Bytes48::default(); blobs],
+                vec![Bytes48::default(); blobs * CELLS_PER_EXT_BLOB],
+            );
+            let tx = TxEip4844WithSidecar { tx: TxEip4844::default(), sidecar: sidecar.into() };
+            PooledTransactionVariant::Eip4844(tx.into_signed(Signature::test_signature()))
+        };
+        let (small, large) = (blob_tx(1), blob_tx(2));
+        assert_eq!(small.tx_hash(), large.tx_hash());
+        let metadata =
+            TransactionMetadata { tx_type: EIP4844_TX_TYPE_ID, size: small.encode_2718_len() };
+        let announced = AnnouncedTransaction { hash: *small.tx_hash(), metadata: Some(metadata) };
+        rig.fetcher.on_announcement(peer_a, [announced]);
+        rig.dispatch();
+        assert!(matches!(
+            rig.respond(peer_a, vec![small, large]),
+            FetchEvent::AnnouncementMismatch { peer_id, .. } if peer_id == peer_a
+        ));
     }
 
     #[test]
