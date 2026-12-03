@@ -2261,7 +2261,7 @@ mod tests {
                 error: "invalid header".to_string(),
             }],
         );
-        tokio::time::timeout(Duration::from_secs(5), async {
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
             while debug_api.inner.bad_block_store.get(hash).is_none() {
                 tokio::task::yield_now().await;
             }
