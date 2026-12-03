@@ -335,7 +335,7 @@ where
                 let simulated_block_timestamp =
                     evm_env.block_env().timestamp.saturating_to::<u64>();
                 let coinbase = evm_env.block_env().beneficiary;
-                let basefee = evm_env.block_base_fee();
+                let basefee = evm_env.block_env().basefee;
 
                 let initial_coinbase_balance = db
                     .get_account(&coinbase)
@@ -447,7 +447,7 @@ where
                 for item in &flattened_bundle {
                     if let Some(refund_percent) = item.refund_percent {
                         // Calculate payout transaction fee
-                        let payout_tx_fee = U256::from(basefee) *
+                        let payout_tx_fee = basefee *
                             U256::from(SBUNDLE_PAYOUT_MAX_COST) *
                             U256::from(item.refund_payouts);
 
@@ -986,8 +986,9 @@ mod tests {
         let coinbase = Address::repeat_byte(0x11);
         let mut rng = generators::rng();
         let key = generate_key(&mut rng);
-        let txs: Vec<_> =
-            [(0, coinbase, U256::from(10u128.pow(17))), (1, Address::random(), U256::ZERO)]
+        // Pays `value` to the coinbase, then sends a plain transfer.
+        let txs = |value: U256, max_fee_per_gas: u128| -> Vec<_> {
+            [(0, coinbase, value), (1, Address::random(), U256::ZERO)]
                 .into_iter()
                 .map(|(nonce, to, value)| {
                     sign_tx_with_key_pair(
@@ -996,15 +997,18 @@ mod tests {
                             chain_id: 1,
                             nonce,
                             gas_limit: 21_000,
-                            max_fee_per_gas: INITIAL_BASE_FEE as u128,
+                            max_fee_per_gas,
                             to: TxKind::Call(to),
                             value,
                             ..Default::default()
                         }),
                     )
                 })
-                .collect();
-        let sender = txs[0].recover_signer().unwrap();
+                .collect()
+        };
+        let coinbase_payment = U256::from(10u128.pow(17));
+        let bundle_txs = txs(coinbase_payment, INITIAL_BASE_FEE as u128);
+        let sender = bundle_txs[0].recover_signer().unwrap();
 
         let genesis = Genesis::default()
             .with_gas_limit(30_000_000)
@@ -1012,7 +1016,7 @@ mod tests {
             .with_coinbase(coinbase)
             .extend_accounts([(
                 sender,
-                GenesisAccount::default().with_balance(U256::from(10u128.pow(18))),
+                GenesisAccount::default().with_balance(U256::from(u128::MAX)),
             )]);
         let chain_spec =
             Arc::new(ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis).build());
@@ -1039,7 +1043,7 @@ mod tests {
             ),
         ] {
             let mut bundle =
-                create_test_bundle(txs.iter().map(|tx| tx.encoded_2718().into()).collect());
+                create_test_bundle(bundle_txs.iter().map(|tx| tx.encoded_2718().into()).collect());
             bundle.validity = Some(Validity {
                 refund: Some(vec![Refund { body_idx: 1, percent: 50 }]),
                 refund_config,
@@ -1047,7 +1051,28 @@ mod tests {
 
             let response = api.sim_bundle(bundle, SimBundleOverrides::default()).await.unwrap();
             assert_eq!(response.gas_used, 42_000 + SBUNDLE_PAYOUT_MAX_COST * payouts);
-            assert_eq!(response.refundable_value, U256::from(10u128.pow(17)));
+            assert_eq!(response.refundable_value, coinbase_payment);
         }
+
+        // The payout is charged at the base fee override as given: the refund covers it at
+        // `u64::MAX`, but not at this base fee.
+        let base_fee = U256::from(1u128 << 100);
+        let override_txs = txs(U256::from(10u128.pow(30)), base_fee.to::<u128>() * 2);
+        let mut bundle =
+            create_test_bundle(override_txs.iter().map(|tx| tx.encoded_2718().into()).collect());
+        bundle.validity = Some(Validity {
+            refund: Some(vec![Refund { body_idx: 1, percent: 50 }]),
+            refund_config: None,
+        });
+        let overrides = SimBundleOverrides {
+            block_overrides: BlockOverrides { base_fee: Some(base_fee), ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(
+            api.sim_bundle(bundle, overrides).await.unwrap_err(),
+            ErrorObjectOwned::from(EthApiError::InvalidParams(
+                EthSimBundleError::NegativeProfit.to_string()
+            ))
+        );
     }
 }
