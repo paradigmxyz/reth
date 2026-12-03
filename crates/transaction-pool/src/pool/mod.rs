@@ -715,8 +715,7 @@ where
 
     /// Inserts the validated transactions under one pool lock and enforces the pool size limits.
     ///
-    /// `reorged` marks transactions re-added after a reorg: they may fill a nonce gap below the
-    /// sender's pooled transactions past the per-sender slot limit.
+    /// `reorged` marks transactions re-added after a reorg: they skip the per-sender slot limit.
     pub(crate) fn insert_transactions(
         &self,
         transactions: impl IntoIterator<
@@ -2260,7 +2259,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reorged_transactions_fill_nonce_gap_past_slot_limit() {
+    async fn reorged_transactions_skip_slot_limit() {
         let sender = Address::with_last_byte(1);
         let tx = |nonce| MockTransaction::eip1559().with_sender(sender).with_nonce(nonce);
         // The validator reports on-chain nonce 0, as after a reorg that reverted nonces 0 and 1
@@ -2276,25 +2275,24 @@ mod tests {
         let err = &results[1].as_ref().unwrap_err().kind;
         assert!(matches!(err, PoolErrorKind::SpammerExceededCapacity(s) if *s == sender));
 
+        // Re-added as reorged transactions, nonce 1 skips the slot limit.
         let pool = testing_pool();
-        assert!(pool.add_external_transactions(pooled.clone()).await.iter().all(Result::is_ok));
+        assert!(pool.add_external_transactions(pooled).await.iter().all(Result::is_ok));
         assert!(pool.add_reorged_transactions(reorged).await.iter().all(Result::is_ok));
         let txs = pool.all_transactions_by_sender(sender);
         assert_eq!(transaction_nonces(&txs.pending), (0..=16).collect::<Vec<_>>());
         assert!(txs.queued.is_empty());
 
-        // Above the sender's pooled transactions there is no gap to fill, so the limit applies.
-        let results = pool.add_reorged_transactions(vec![tx(17)]).await;
-        let err = &results[0].as_ref().unwrap_err().kind;
-        assert!(matches!(err, PoolErrorKind::SpammerExceededCapacity(s) if *s == sender));
-
-        // Behind a missing reorged nonce the limit applies too: with nonce 0 missing and the sender
-        // at the limit, nonce 1 doesn't close the gap.
+        // A sender with more reverted transactions than the slot limit and nothing else pooled
+        // gets all of them back.
         let pool = testing_pool();
-        let at_limit = (2..=17).map(tx).collect();
-        assert!(pool.add_external_transactions(at_limit).await.iter().all(Result::is_ok));
-        let results = pool.add_reorged_transactions(vec![tx(1)]).await;
-        let err = &results[0].as_ref().unwrap_err().kind;
-        assert!(matches!(err, PoolErrorKind::SpammerExceededCapacity(s) if *s == sender));
+        assert!(pool
+            .add_reorged_transactions((0..30).map(tx).collect())
+            .await
+            .iter()
+            .all(Result::is_ok));
+        let txs = pool.all_transactions_by_sender(sender);
+        assert_eq!(transaction_nonces(&txs.pending), (0..30).collect::<Vec<_>>());
+        assert!(txs.queued.is_empty());
     }
 }

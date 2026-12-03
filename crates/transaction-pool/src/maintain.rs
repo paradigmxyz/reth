@@ -450,8 +450,8 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 // Because the transactions are not finalized, the corresponding blobs are still in
                 // blob store (if we previously received them from the network)
                 //
-                // They may exceed the per-sender slot limit when they fill a nonce below the
-                // sender's pooled transactions, which would otherwise be left behind a nonce gap.
+                // They skip the per-sender slot limit, otherwise a sender at the limit would be
+                // left with only part of its reverted transactions.
                 metrics.inc_reinserted_transactions(pruned_old_transactions.len());
                 let failed = pool
                     .add_reorged_transactions(pruned_old_transactions)

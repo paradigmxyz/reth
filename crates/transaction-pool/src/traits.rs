@@ -153,11 +153,10 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
 
     /// Re-adds transactions that were mined in blocks that are no longer canonical after a reorg.
     ///
-    /// They are added as [`TransactionOrigin::External`]. [`Pool`](crate::Pool) lets one past the
-    /// per-sender slot limit when it fills a nonce below one of the sender's pooled transactions,
-    /// so the sender isn't left with a nonce gap; the default implementation doesn't and is the
-    /// same as [`TransactionPool::add_external_transactions`]. Pools that wrap another pool should
-    /// forward this method. Only call this with transactions from blocks removed by a reorg.
+    /// They are added as [`TransactionOrigin::External`]. [`Pool`](crate::Pool) doesn't apply the
+    /// per-sender slot limit to them; the default implementation applies it and is the same as
+    /// [`TransactionPool::add_external_transactions`]. Pools that wrap another pool should forward
+    /// this method. Only call this with transactions from blocks removed by a reorg.
     ///
     /// Consumer: Pool maintenance
     fn add_reorged_transactions(
