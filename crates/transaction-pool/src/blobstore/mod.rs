@@ -531,6 +531,8 @@ impl ComputedCells {
         let cached = {
             let cache = &mut *self.cache.lock();
             let cached = cache.cells.get(&tx).cloned();
+            // Any peer can ask for uncached cells, so computing them shares one budget. Past it
+            // they're skipped, as EIP-8070 allows.
             if cached.is_none() && !cache.spend(Instant::now(), sidecar.blobs.len()) {
                 return Ok(None)
             }
