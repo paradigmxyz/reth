@@ -133,18 +133,6 @@ impl LayeredTrieInput {
     }
 
     #[inline]
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) const fn is_nodes_empty(&self) -> bool {
-        self.node_layers.is_empty()
-    }
-
-    #[inline]
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) const fn is_state_empty(&self) -> bool {
-        self.state_layers.is_empty()
-    }
-
-    #[inline]
     pub(crate) fn total_nodes_len(&self) -> usize {
         self.node_layers.iter().map(|n| n.total_len()).sum()
     }
