@@ -1713,6 +1713,12 @@ where
             FetchEvent::EmptyResponse { peer_id } => {
                 trace!(target: "net::tx", ?peer_id, "peer returned empty response");
             }
+            FetchEvent::AnnouncementMismatch { peer_id } => {
+                // The announced type and size let peers make us fetch what we didn't agree to,
+                // so a mismatch is a protocol violation.
+                self.report_peer(peer_id, ReputationChangeKind::BadAnnouncement);
+                self.network.disconnect_peer(peer_id);
+            }
         }
     }
 }

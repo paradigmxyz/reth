@@ -188,7 +188,7 @@ impl Wake for WakeFlag {
 mod tests {
     use super::*;
     use crate::transactions::SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE;
-    use alloy_eips::eip2718::Encodable2718;
+    use alloy_eips::{eip2718::Encodable2718, Typed2718};
     use alloy_primitives::map::B256Set;
     use futures::StreamExt;
     use reth_eth_wire::NewPooledTransactionHashes68;
@@ -235,14 +235,23 @@ mod tests {
         })
     }
 
+    // Announces `txs` with their real type and size, which fetched responses are checked against.
+    fn tx_announcement(txs: &[PooledTransactionVariant]) -> NewPooledTransactionHashes {
+        NewPooledTransactionHashes::Eth68(NewPooledTransactionHashes68 {
+            types: txs.iter().map(|tx| tx.ty()).collect(),
+            sizes: txs.iter().map(|tx| tx.encode_2718_len()).collect(),
+            hashes: txs.iter().map(|tx| *tx.tx_hash()).collect(),
+        })
+    }
+
     #[tokio::test]
     async fn failed_request_is_retried_from_alternate_peer() {
         let txs = pooled_txs(3);
         let hashes = txs.iter().map(|tx| *tx.tx_hash()).collect::<Vec<_>>();
         let mut harness = TxFetchHarness::new([PEER_A, PEER_B]).await;
 
-        harness.announce(PEER_A, announcement(&hashes));
-        harness.announce(PEER_B, announcement(&hashes));
+        harness.announce(PEER_A, tx_announcement(&txs));
+        harness.announce(PEER_B, tx_announcement(&txs));
         harness.poll_until_idle();
 
         let mut requests = harness.take_requests();
@@ -309,8 +318,8 @@ mod tests {
         let config =
             TransactionsManagerConfig { max_pending_pool_imports: 1, ..Default::default() };
         let mut harness = TxFetchHarness::with_config(config, [PEER_A, PEER_B]).await;
-        harness.announce(PEER_A, announcement(&hashes[..1]));
-        harness.announce(PEER_B, announcement(&hashes[1..]));
+        harness.announce(PEER_A, tx_announcement(&txs[..1]));
+        harness.announce(PEER_B, tx_announcement(&txs[1..]));
         harness.poll_until_idle();
         let requests = harness.take_requests();
         assert_eq!(requests.len(), 2);
@@ -337,7 +346,7 @@ mod tests {
         let config =
             TransactionsManagerConfig { max_pending_pool_imports: 256, ..Default::default() };
         let mut harness = TxFetchHarness::with_config(config, [PEER_A, PEER_B]).await;
-        harness.announce(PEER_A, announcement(&hashes[..256]));
+        harness.announce(PEER_A, tx_announcement(&txs[..256]));
         harness.poll_until_idle();
         let request = harness.take_requests().pop().unwrap();
         assert_eq!(request.request.0.len(), 256);
@@ -375,7 +384,7 @@ mod tests {
             .fetch_sub(255, Ordering::Relaxed);
         harness.manager.peers.remove(&PEER_A);
         harness.manager.transaction_fetcher.on_peer_disconnected(&PEER_A);
-        harness.announce(PEER_B, announcement(&hashes[..256]));
+        harness.announce(PEER_B, tx_announcement(&txs[..256]));
         harness.poll_until_idle();
         assert!(harness.take_requests().is_empty());
         assert_eq!(harness.pool().get_all(hashes[..256].to_vec()).len(), 256);
@@ -414,7 +423,7 @@ mod tests {
         let config =
             TransactionsManagerConfig { max_pending_pool_imports: 2, ..Default::default() };
         let mut harness = TxFetchHarness::with_config(config, [PEER_A, PEER_B]).await;
-        harness.announce(PEER_A, announcement(&hashes[..1]));
+        harness.announce(PEER_A, tx_announcement(&txs[..1]));
         for _ in 0..10 {
             harness.manager.import_transactions(
                 PEER_B,
@@ -469,7 +478,7 @@ mod tests {
         assert!(!harness.manager.transactions_by_peers.contains_key(&hashes[2]));
 
         // Completed imports release their bytes, which frees capacity for fetching.
-        harness.announce(PEER_A, announcement(&hashes[2..]));
+        harness.announce(PEER_A, tx_announcement(&txs[2..]));
         harness.poll_until_idle();
         assert_eq!(
             harness
@@ -488,7 +497,7 @@ mod tests {
         let txs = pooled_txs(3);
         let hashes = txs.iter().map(|tx| *tx.tx_hash()).collect::<Vec<_>>();
         let mut harness = TxFetchHarness::new([PEER_A]).await;
-        harness.announce(PEER_A, announcement(&hashes[2..]));
+        harness.announce(PEER_A, tx_announcement(&txs[2..]));
         // leaves room for one fetch response and the first broadcast transaction
         let info = &harness.manager.pending_pool_imports_info;
         info.pending_pool_imports_bytes.store(
