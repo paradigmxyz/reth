@@ -455,9 +455,9 @@ mod tests {
         let service = setup_service(&["gzip"], DEFAULT_MAX_SIZE);
         let mut tasks = tokio::task::JoinSet::new();
 
-        // Spawn more requests than there are decompression permits to ensure permits are
-        // released and waiting requests complete.
-        for _ in 0..4 * MAX_CONCURRENT_DECOMPRESSIONS {
+        // Fill every pending slot, more than there are decompression permits, to ensure permits
+        // are released and waiting requests complete.
+        for _ in 0..MAX_PENDING_DECOMPRESSIONS {
             let mut service = service.clone();
             tasks.spawn(async move {
                 let request = build_compressed_request("gzip", compress_gzip(TEST_DATA.as_bytes()));
