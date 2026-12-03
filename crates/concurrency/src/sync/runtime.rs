@@ -122,7 +122,11 @@ impl Runtime {
             #[cfg(feature = "async-test")]
             builder.start_paused(config.start_paused);
             let runtime = builder.enable_all().build().expect("async runtime construction failed");
-            runtime.block_on(async move { work().await })
+            // Borrow the pinned root, as Tokio's test macro does, to avoid moving large futures.
+            let _guard = runtime.enter();
+            let future = core::pin::pin!(work());
+            let future: core::pin::Pin<&mut dyn Future<Output = T>> = future;
+            runtime.block_on(future)
         }
     }
 }
