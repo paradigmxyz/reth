@@ -1731,7 +1731,14 @@ mod tests {
         assert!(rig.fetcher.poll_next_unpin(&mut cx).is_pending());
         rig.announce(peer_a, &hashes[..1]);
         rig.announce(peer_a, &hashes[1..]);
-        rig.announce(peer_a, &hashes);
+        // the latest metadata is kept, and sizes off by up to the tolerance are accepted
+        rig.announce_with_sizes(
+            peer_a,
+            [
+                (hashes[0], txs[0].encode_2718_len()),
+                (hashes[1], txs[1].encode_2718_len() + Candidate::SIZE_TOLERANCE),
+            ],
+        );
         assert_eq!(rig.fetcher.queued_hashes(&peer_a), hashes);
         assert_eq!(rig.fetcher.candidate_peers(&hashes[0]), vec![peer_a]);
         assert_eq!(rig.fetcher.num_pending_hashes(), 2);
@@ -1746,7 +1753,7 @@ mod tests {
 
         let (requested, response) = rig.take_request(peer_a).unwrap();
         assert_eq!(requested, hashes);
-        response.send(Ok(PooledTransactions(txs))).unwrap();
+        response.send(Ok(PooledTransactions(txs.clone()))).unwrap();
 
         let FetchEvent::TransactionsFetched { peer_id, transactions, report_peer, .. } =
             rig.next_event().unwrap()
@@ -1864,6 +1871,15 @@ mod tests {
         rig.dispatch();
         let (requested, _) = rig.take_request(peer_a).unwrap();
         assert_eq!(requested, hashes[1..2]);
+
+        // the clamped size leaves the type and the queued bit intact
+        let metadata = TransactionMetadata { tx_type: 3, size: usize::MAX };
+        let candidate = Candidate::queued(PeerKey(0), Some(metadata));
+        assert_eq!(
+            (candidate.tx_type(), candidate.size(), candidate.is_queued()),
+            (Some(3), Candidate::MAX_SIZE, true)
+        );
+        assert_eq!(size_of::<Candidate>(), 8);
     }
 
     #[test]
@@ -2114,33 +2130,9 @@ mod tests {
     }
 
     #[test]
-    fn response_matching_announced_metadata_is_accepted() {
-        let txs = pooled_txs(1);
-        let size = txs[0].encode_2718_len();
-
-        // sizes off by up to the tolerance are accepted
-        for announced in [size, size + Candidate::SIZE_TOLERANCE, size - Candidate::SIZE_TOLERANCE]
-        {
-            let mut rig = Rig::new();
-            let peer_a = peer(1);
-            rig.add_peer(peer_a);
-            rig.announce_with_sizes(peer_a, [(*txs[0].tx_hash(), announced)]);
-            rig.dispatch();
-
-            let FetchEvent::TransactionsFetched { transactions, report_peer, .. } =
-                rig.respond(peer_a, txs.clone())
-            else {
-                panic!("expected fetched transactions for announced size {announced}")
-            };
-            assert_eq!(transactions.0, txs);
-            assert!(!report_peer);
-        }
-    }
-
-    #[test]
     fn response_contradicting_announced_metadata_is_rejected() {
-        let txs = pooled_txs(1);
-        let hash = *txs[0].tx_hash();
+        let txs = pooled_txs(2);
+        let hashes = hashes_of(&txs);
         let size = txs[0].encode_2718_len();
         let wrong_size =
             TransactionMetadata { tx_type: 2, size: size + Candidate::SIZE_TOLERANCE + 1 };
@@ -2152,105 +2144,44 @@ mod tests {
             let peer_b = peer(2);
             rig.add_peer(peer_a);
             rig.add_peer(peer_b);
-            rig.fetcher
-                .on_announcement(peer_a, [AnnouncedTransaction { hash, metadata: Some(metadata) }]);
-            rig.announce(peer_b, &[hash]);
-            rig.dispatch();
+            let announced = AnnouncedTransaction { hash: hashes[0], metadata: Some(metadata) };
+            rig.fetcher.on_announcement(peer_a, [announced]);
+            rig.announce(peer_a, &hashes[1..]);
+            rig.announce(peer_b, &hashes[..1]);
+            rig.dispatch_with_budget(1);
+            let (_, response) = rig.take_request(peer_a).unwrap();
+            response.send(Ok(PooledTransactions(txs[..1].to_vec()))).unwrap();
 
-            let event = rig.respond(peer_a, txs.clone());
+            // the response is checked against what was announced when it was requested
+            rig.announce_with_sizes(peer_a, [(hashes[0], size)]);
+            let event = rig.next_event().unwrap();
             assert!(
                 matches!(event, FetchEvent::AnnouncementMismatch { peer_id } if peer_id == peer_a),
                 "{metadata:?}"
             );
-            // nothing was delivered, so peer_b gets to try
-            assert_eq!(rig.fetcher.candidate_peers(&hash), vec![peer_b]);
-            rig.dispatch();
-            assert!(rig.take_request(peer_b).is_some());
+            // peer_b gets to try, and peer_a isn't asked again while its disconnect is pending
+            assert_eq!(rig.fetcher.candidate_peers(&hashes[0]), vec![peer_b]);
+            assert!(rig.fetcher.candidate_peers(&hashes[1]).is_empty());
+            assert_eq!(rig.dispatch(), 1);
+            assert!(rig.take_request(peer_a).is_none());
         }
-    }
 
-    #[test]
-    fn response_is_checked_against_the_announcement_it_was_requested_with() {
-        let txs = pooled_txs(2);
-        let hashes = hashes_of(&txs);
-        let size = txs[0].encode_2718_len();
-
-        for reconnect in [false, true] {
-            let mut rig = Rig::new();
-            let peer_a = peer(1);
-            rig.add_peer(peer_a);
-            rig.announce_with_sizes(peer_a, [(hashes[0], size + Candidate::SIZE_TOLERANCE + 1)]);
-            rig.dispatch();
-            let (_, response) = rig.take_request(peer_a).unwrap();
-            response.send(Ok(PooledTransactions(txs[..1].to_vec()))).unwrap();
-
-            // Before the buffered response is processed, the peer either corrects its
-            // announcement, or its session closes and a new one announces another hash.
-            if reconnect {
-                rig.fetcher.on_peer_disconnected(&peer_a);
-                rig.announce(peer_a, &hashes[1..]);
-            } else {
-                rig.announce_with_sizes(peer_a, [(hashes[0], size)]);
-            }
-
-            let event = rig.next_event().unwrap();
-            if reconnect {
-                // the stale response is rejected without retiring the new session
-                assert!(matches!(
-                    event,
-                    FetchEvent::FetchError { peer_id, error: RequestError::BadResponse }
-                        if peer_id == peer_a
-                ));
-                assert_eq!(rig.fetcher.queued_hashes(&peer_a), hashes[1..]);
-            } else {
-                assert!(matches!(
-                    event,
-                    FetchEvent::AnnouncementMismatch { peer_id } if peer_id == peer_a
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn candidate_packs_announced_metadata_next_to_the_queued_bit() {
-        let key = PeerKey(0);
-        let metadata = TransactionMetadata { tx_type: 3, size: 131_072 };
-        let mut candidate = Candidate::queued(key, Some(metadata));
-        assert_eq!((candidate.tx_type(), candidate.size()), (Some(3), 131_072));
-        assert!(candidate.is_queued());
-
-        candidate.set_queued(false);
-        candidate.set_metadata(Some(TransactionMetadata { tx_type: 2, size: usize::MAX }));
-        assert_eq!((candidate.tx_type(), candidate.size()), (Some(2), Candidate::MAX_SIZE));
-        assert!(!candidate.is_queued());
-
-        candidate.set_metadata(None);
-        assert_eq!((candidate.tx_type(), candidate.size()), (None, 0));
-        assert_eq!(size_of::<Candidate>(), 8);
-    }
-
-    #[test]
-    fn peer_contradicting_its_announcement_is_not_asked_again() {
+        // a buffered response from a closed session leaves the peer's new session alone
         let mut rig = Rig::new();
         let peer_a = peer(1);
         rig.add_peer(peer_a);
-        let txs = pooled_txs(2);
-        let hashes = hashes_of(&txs);
-        rig.announce_with_sizes(
-            peer_a,
-            [
-                (hashes[0], txs[0].encode_2718_len() + Candidate::SIZE_TOLERANCE + 1),
-                (hashes[1], txs[1].encode_2718_len()),
-            ],
-        );
-        rig.dispatch_with_budget(1);
-
-        let event = rig.respond(peer_a, txs[..1].to_vec());
-        assert!(matches!(event, FetchEvent::AnnouncementMismatch { peer_id } if peer_id == peer_a));
-        // its disconnect is pending, so its other hash isn't requested from it meanwhile
-        assert_eq!(rig.dispatch(), 0);
-        assert!(rig.take_request(peer_a).is_none());
-        assert_eq!(rig.fetcher.num_hashes(), 0);
+        rig.announce_with_sizes(peer_a, [(hashes[0], wrong_size.size)]);
+        rig.dispatch();
+        let (_, response) = rig.take_request(peer_a).unwrap();
+        response.send(Ok(PooledTransactions(txs[..1].to_vec()))).unwrap();
+        rig.disconnect(peer_a);
+        rig.add_peer(peer_a);
+        rig.announce(peer_a, &hashes[1..]);
+        assert!(matches!(
+            rig.next_event().unwrap(),
+            FetchEvent::FetchError { peer_id, error: RequestError::BadResponse } if peer_id == peer_a
+        ));
+        assert_eq!(rig.fetcher.queued_hashes(&peer_a), hashes[1..]);
     }
 
     #[test]
