@@ -13,6 +13,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod bundle;
+mod call_many;
 pub mod core;
 pub mod ext;
 pub mod filter;
@@ -23,6 +24,7 @@ mod simulate;
 pub mod types;
 
 pub use bundle::{EthBundleApiServer, EthCallBundleApiServer};
+pub use call_many::BoundedCallMany;
 pub use core::{EthApiServer, FullEthApiServer};
 pub use ext::L2EthApiExtServer;
 pub use filter::{EngineEthFilter, EthFilterApiServer, QueryLimits};
@@ -33,7 +35,6 @@ pub use reth_rpc_convert::*;
 pub use reth_rpc_eth_types::error::{
     AsEthApiError, FromEthApiError, FromEvmError, IntoEthApiError,
 };
-pub use simulate::SimulateV1Request;
 pub use types::{EthApiTypes, FullEthApiTypes, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction};
 
 use reth_trie_common as _;
