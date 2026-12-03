@@ -3083,7 +3083,16 @@ Post-merge hard forks (timestamp based):
         }
 
         genesis.config.merge_netsplit_block = Some(42);
-        assert_eq!(ChainSpec::from(genesis).paris_block_and_final_difficulty, Some((42, ttd)));
+        let spec = ChainSpec::from(genesis);
+        assert_eq!(spec.paris_block_and_final_difficulty, Some((42, ttd)));
+        assert_eq!(
+            spec.ethereum_fork_activation(EthereumHardfork::Paris),
+            ForkCondition::TTD {
+                activation_block_number: 42,
+                total_difficulty: ttd,
+                fork_block: Some(42),
+            }
+        );
     }
 
     #[test]
