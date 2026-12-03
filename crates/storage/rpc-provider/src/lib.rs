@@ -1216,13 +1216,6 @@ where
         Ok(results)
     }
 
-    fn changed_storages_with_range(
-        &self,
-        _range: RangeInclusive<BlockNumber>,
-    ) -> Result<BTreeMap<Address, std::collections::BTreeSet<StorageKey>>, ProviderError> {
-        Ok(BTreeMap::new())
-    }
-
     fn changed_storages_and_blocks_with_range(
         &self,
         _range: RangeInclusive<BlockNumber>,

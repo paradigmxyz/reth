@@ -6,7 +6,7 @@ use reth_trie::{
     hashed_cursor::HashedPostStateCursorFactory,
     proof::{Proof, StorageProof},
     trie_cursor::InMemoryTrieCursorFactory,
-    AccountProof, HashedPostStateSorted, HashedStorage, StorageMultiProof, TrieInputSorted,
+    HashedPostStateSorted, HashedStorage, StorageMultiProof, TrieInputSorted,
 };
 
 /// Extends [`Proof`] with operations specific for working with a database transaction.
@@ -16,14 +16,6 @@ pub trait DatabaseProof<'a> {
 
     /// Create a new [`Proof`] instance from database transaction.
     fn from_tx(tx: &'a Self::Tx) -> Self;
-
-    /// Generates the state proof for target account based on [`TrieInputSorted`].
-    fn overlay_account_proof(
-        &self,
-        input: TrieInputSorted,
-        address: Address,
-        slots: &[B256],
-    ) -> Result<AccountProof, StateProofError>;
 }
 
 impl<'a, TX: DbTx, A: TrieTableAdapter> DatabaseProof<'a>
@@ -34,32 +26,10 @@ impl<'a, TX: DbTx, A: TrieTableAdapter> DatabaseProof<'a>
     fn from_tx(tx: &'a Self::Tx) -> Self {
         Self::new(DatabaseTrieCursorFactory::new(tx), DatabaseHashedCursorFactory::new(tx))
     }
-    fn overlay_account_proof(
-        &self,
-        input: TrieInputSorted,
-        address: Address,
-        slots: &[B256],
-    ) -> Result<AccountProof, StateProofError> {
-        Proof::new(
-            InMemoryTrieCursorFactory::new(
-                self.trie_cursor_factory().clone(),
-                input.nodes.as_ref(),
-            ),
-            HashedPostStateCursorFactory::new(
-                self.hashed_cursor_factory().clone(),
-                input.state.as_ref(),
-            ),
-        )
-        .with_prefix_sets_mut(input.prefix_sets)
-        .account_proof(address, slots)
-    }
 }
 
 /// Extends [`StorageProof`] with operations specific for working with a database transaction.
 pub trait DatabaseStorageProof<'a, TX> {
-    /// Create a new [`StorageProof`] from database transaction and account address.
-    fn from_tx(tx: &'a TX, address: Address) -> Self;
-
     /// Generates the storage proof for target slot based on [`HashedStorage`].
     fn overlay_storage_proof(
         tx: &'a TX,
@@ -80,14 +50,6 @@ pub trait DatabaseStorageProof<'a, TX> {
 impl<'a, TX: DbTx, A: TrieTableAdapter> DatabaseStorageProof<'a, TX>
     for StorageProof<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>
 {
-    fn from_tx(tx: &'a TX, address: Address) -> Self {
-        Self::new(
-            DatabaseTrieCursorFactory::<_, A>::new(tx),
-            DatabaseHashedCursorFactory::new(tx),
-            address,
-        )
-    }
-
     fn overlay_storage_proof(
         tx: &'a TX,
         address: Address,
