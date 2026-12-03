@@ -86,17 +86,16 @@ pub fn set_log_verbosity(level: usize) -> Result<(), String> {
     }
 
     let level_filter = match level {
-        0 => LevelFilter::OFF,
+        0 => {
+            return guard
+                .reload_all(|_| Ok(EnvFilter::default().add_directive(LevelFilter::OFF.into())))
+        }
         1 => LevelFilter::ERROR,
         2 => LevelFilter::WARN,
         3 => LevelFilter::INFO,
         4 => LevelFilter::DEBUG,
         _ => LevelFilter::TRACE,
     };
-
-    if level_filter == LevelFilter::OFF {
-        return guard.reload_all(|_| Ok(EnvFilter::default().add_directive(level_filter.into())));
-    }
 
     guard.reload_all(|_| filter_with_defaults(&level_filter.to_string()))
 }
@@ -200,11 +199,10 @@ mod tests {
 
             // The restored filter lets the same events through as before the reload.
             assert_eq!(*seen.lock().unwrap(), ["discv5::unit", "reload_test"]);
-            seen.lock().unwrap().clear();
 
             set_log_verbosity(0).unwrap();
             tracing::warn!(target: "rustls", "suppressed at verbosity zero");
-            assert!(seen.lock().unwrap().is_empty());
+            assert_eq!(*seen.lock().unwrap(), ["discv5::unit", "reload_test"]);
         });
     }
 }
