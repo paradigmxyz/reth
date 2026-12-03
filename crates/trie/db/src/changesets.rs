@@ -5,7 +5,7 @@
 
 use crate::DatabaseHashedPostState;
 use alloy_primitives::BlockNumber;
-use reth_storage_api::{BlockNumReader, ChangeSetReader, StorageChangeSetReader};
+use reth_storage_api::{ChangeSetReader, StorageChangeSetReader};
 use reth_storage_errors::provider::ProviderError;
 use reth_trie::{
     hashed_cursor::{HashedCursorFactory, HashedPostStateCursorFactory},
@@ -15,34 +15,6 @@ use reth_trie::{
 use reth_trie_common::{updates::TrieUpdatesSorted, TrieInputSorted};
 use std::{iter::once, ops::RangeInclusive, sync::Arc};
 use tracing::debug;
-
-/// Computes trie changesets for a block.
-///
-/// For block `N`, this reconstructs the trie as it existed after `N`, then calculates the trie
-/// updates needed to restore the state before `N`.
-///
-/// # Errors
-///
-/// Returns an error if the block exceeds the database tip, database access fails, or state root
-/// computation fails.
-pub fn compute_block_trie_changesets<Provider, StateTrieProvider>(
-    provider: &Provider,
-    state_trie_provider: &StateTrieProvider,
-    block_number: BlockNumber,
-) -> Result<TrieUpdatesSorted, ProviderError>
-where
-    Provider: ChangeSetReader + StorageChangeSetReader + BlockNumReader,
-    StateTrieProvider: TrieCursorFactory + HashedCursorFactory,
-{
-    let db_tip_block = provider.best_block_number()?;
-    compute_range_trie_changesets(
-        provider,
-        state_trie_provider,
-        &[],
-        block_number..=block_number,
-        db_tip_block,
-    )
-}
 
 /// Computes aggregate trie changesets for an inclusive block range.
 ///
@@ -68,7 +40,7 @@ pub fn compute_range_trie_changesets<Provider, StateTrieProvider>(
     db_tip_block: BlockNumber,
 ) -> Result<TrieUpdatesSorted, ProviderError>
 where
-    Provider: ChangeSetReader + StorageChangeSetReader + BlockNumReader,
+    Provider: ChangeSetReader + StorageChangeSetReader,
     StateTrieProvider: TrieCursorFactory + HashedCursorFactory,
 {
     debug_assert!(
@@ -144,7 +116,7 @@ fn rewind_trie_range<Provider, StateTrieProvider>(
     reverts: &mut Option<TrieUpdatesSorted>,
 ) -> Result<(), ProviderError>
 where
-    Provider: ChangeSetReader + StorageChangeSetReader + BlockNumReader,
+    Provider: ChangeSetReader + StorageChangeSetReader,
     StateTrieProvider: TrieCursorFactory + HashedCursorFactory,
 {
     let mut end = *blocks.end();
