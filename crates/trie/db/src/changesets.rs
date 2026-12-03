@@ -74,7 +74,7 @@ pub fn compute_range_trie_changesets_with_suffix<Provider, StateTrieProvider>(
     suffix_reverts: Option<&TrieUpdatesSorted>,
 ) -> Result<TrieUpdatesSorted, ProviderError>
 where
-    Provider: ChangeSetReader + StorageChangeSetReader + BlockNumReader,
+    Provider: ChangeSetReader + StorageChangeSetReader,
     StateTrieProvider: TrieCursorFactory + HashedCursorFactory,
 {
     debug_assert!(
