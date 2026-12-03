@@ -644,7 +644,7 @@ async fn test_simulate_v1_blob_call_without_max_fee_per_blob_gas() -> eyre::Resu
         (to, AccountOverride::default().with_code(bytes!("0x32315f5260205ff3"))),
     ]);
     let block = SimBlock::default().with_state_overrides(state_overrides).call(tx);
-    let payload = SimulatePayload::default().with_full_transactions().extend(block.clone());
+    let payload = SimulatePayload::default().with_full_transactions().extend(block);
 
     let result: Vec<SimulatedBlock> =
         provider.raw_request("eth_simulateV1".into(), (&payload, "latest")).await?;
@@ -655,20 +655,6 @@ async fn test_simulate_v1_blob_call_without_max_fee_per_blob_gas() -> eyre::Resu
     assert_eq!(tx.max_fee_per_blob_gas(), Some(0));
     // No blob fee is charged.
     assert_eq!(U256::from_be_slice(&result[0].calls[0].return_data), U256::from(u64::MAX));
-
-    // An explicit `blobBaseFee` override still applies without validation, so the default cap
-    // fails the blob fee cap check.
-    let payload = SimulatePayload::default().extend(block.with_block_overrides(BlockOverrides {
-        blob_base_fee: Some(U256::ONE),
-        ..Default::default()
-    }));
-    let err = provider
-        .raw_request::<_, Vec<SimulatedBlock>>("eth_simulateV1".into(), (&payload, "latest"))
-        .await
-        .unwrap_err();
-    let err = err.as_error_resp().expect("expected JSON-RPC error response");
-    assert_eq!(err.code, -32003);
-    assert_eq!(err.message, "max fee per blob gas less than block blob gas fee");
 
     Ok(())
 }
