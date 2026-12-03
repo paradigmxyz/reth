@@ -1499,7 +1499,7 @@ mod tests {
         let mut pool = PendingPool::new(MockOrdering::default());
 
         let blob = f.validated_arc(MockTransaction::eip4844().with_blob_fee(150));
-        // a transaction without blobs has no blob fee to compare
+        // A transaction without blobs has no blob fee to compare.
         let plain = f.validated_arc(MockTransaction::eip1559());
         for tx in [&blob, &plain] {
             pool.add_transaction(tx.clone(), 0);
