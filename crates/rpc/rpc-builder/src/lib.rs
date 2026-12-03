@@ -1386,8 +1386,8 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
     /// Creates the `Host` validation layer unless `vhosts` allows any host.
     fn maybe_host_layer(
         vhosts: Option<&str>,
-    ) -> Option<ValidateRequestHeaderLayer<cors::HostValidator>> {
-        cors::HostValidator::new(vhosts).map(ValidateRequestHeaderLayer::custom)
+    ) -> Result<Option<ValidateRequestHeaderLayer<cors::HostValidator>>, CorsDomainError> {
+        Ok(cors::HostValidator::new(vhosts)?.map(ValidateRequestHeaderLayer::custom))
     }
 
     /// Creates the [`AuthLayer`] if any
@@ -1501,7 +1501,7 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
                 let server = ServerBuilder::new()
                     .set_http_middleware(
                         tower::ServiceBuilder::new()
-                            .option_layer(Self::maybe_host_layer(self.http_vhosts.as_deref()))
+                            .option_layer(Self::maybe_host_layer(self.http_vhosts.as_deref())?)
                             .option_layer(Self::maybe_cors_layer(cors.clone())?)
                             .option_layer(Self::maybe_jwt_layer(self.jwt_secret))
                             .option_layer(Self::maybe_decompression_layer(
@@ -1599,7 +1599,7 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
                 .set_config(config.http_only().build())
                 .set_http_middleware(
                     tower::ServiceBuilder::new()
-                        .option_layer(Self::maybe_host_layer(self.http_vhosts.as_deref()))
+                        .option_layer(Self::maybe_host_layer(self.http_vhosts.as_deref())?)
                         .option_layer(Self::maybe_cors_layer(self.http_cors_domains.clone())?)
                         .option_layer(Self::maybe_jwt_layer(self.jwt_secret))
                         .option_layer(Self::maybe_decompression_layer(

@@ -12,7 +12,7 @@ use std::{
 use jsonrpsee::Methods;
 use reth_rpc_builder::{
     error::{RpcError, ServerKind, WsHttpSamePortError},
-    RpcServerConfig, TransportRpcModuleConfig,
+    CorsDomainError, RpcServerConfig, TransportRpcModuleConfig,
 };
 use reth_rpc_server_types::RethRpcModule;
 use reth_tokio_util::EventSender;
@@ -347,4 +347,22 @@ async fn test_http_host_allowlist() {
             handle.stop().unwrap();
         }
     }
+
+    let builder = test_rpc_builder();
+    let eth_api = builder.bootstrap_eth_api();
+    let modules = builder.build(
+        TransportRpcModuleConfig::set_http(vec![RethRpcModule::Web3]),
+        eth_api,
+        EventSender::new(1),
+    );
+    let err = RpcServerConfig::http(Default::default())
+        .with_http_address(test_address())
+        .with_http_vhosts(Some("https://rpc.example.com".to_string()))
+        .start(&modules)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        RpcError::Cors(CorsDomainError::InvalidHeader { domain }) if domain == "https://rpc.example.com"
+    ));
 }

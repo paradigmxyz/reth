@@ -33,7 +33,7 @@ pub enum CorsDomainError {
 
 /// Creates a [`CorsLayer`] from the given domains
 pub(crate) fn create_cors_layer(http_cors_domains: &str) -> Result<CorsLayer, CorsDomainError> {
-    let cors = match parse_origins(http_cors_domains)? {
+    let cors = match parse_list(http_cors_domains, |domain| domain.parse().ok())? {
         None => CorsLayer::new()
             .allow_methods([Method::GET, Method::POST])
             .allow_origin(Any)
@@ -60,7 +60,7 @@ pub(crate) enum WsOriginValidator {
 impl WsOriginValidator {
     pub(crate) fn new(domains: Option<&str>) -> Result<Self, CorsDomainError> {
         let Some(domains) = domains else { return Ok(Self::Local) };
-        Ok(match parse_origins(domains)? {
+        Ok(match parse_list(domains, |domain| domain.parse().ok())? {
             Some(origins) => Self::List(origins),
             None => Self::Any,
         })
@@ -104,36 +104,20 @@ pub(crate) enum HostValidator {
 }
 
 impl HostValidator {
-    /// Returns `None` when `hosts` contains `*`, which accepts any host.
-    pub(crate) fn new(hosts: Option<&str>) -> Option<Self> {
-        let Some(hosts) = hosts else { return Some(Self::Local) };
-        let hosts = hosts.split(',').map(str::trim);
-        if hosts.clone().any(|host| host == "*") {
-            return None
-        }
+    /// Returns `None` when `hosts` is `*`, which accepts any host.
+    ///
+    /// Fails if an entry is not a host with an optional port, or if `*` is part of a list.
+    pub(crate) fn new(hosts: Option<&str>) -> Result<Option<Self>, CorsDomainError> {
+        let Some(hosts) = hosts else { return Ok(Some(Self::Local)) };
         // Ports are ignored on both sides.
-        Some(Self::List(
-            hosts
-                .map(|host| {
-                    host.rsplit_once(':')
-                        .filter(|(_, port)| port.parse::<u16>().is_ok())
-                        .map_or(host, |(host, _)| host)
-                        .to_string()
-                })
-                .collect(),
-        ))
+        let hosts = parse_list(hosts, |host| {
+            Authority::try_from(host).ok().as_ref().and_then(bare_host).map(str::to_string)
+        })?;
+        Ok(hosts.map(|hosts| Self::List(hosts.into())))
     }
 
     fn allows(&self, authority: &Authority) -> bool {
-        let host = authority.host();
-        // `host()` drops userinfo and anything after a bracketed literal, so require the value to
-        // be exactly the host and an optional port.
-        if !authority.as_str().strip_prefix(host).is_some_and(|rest| {
-            rest.is_empty() ||
-                rest.strip_prefix(':').is_some_and(|port| port.parse::<u16>().is_ok())
-        }) {
-            return false
-        }
+        let Some(host) = bare_host(authority) else { return false };
         // IPv6 addresses must be bracketed and IPv4 addresses must not.
         let is_ip = match host.strip_prefix('[').and_then(|host| host.strip_suffix(']')) {
             Some(ip) => ip.parse::<Ipv6Addr>().is_ok(),
@@ -181,22 +165,39 @@ fn is_local_origin(origin: &HeaderValue) -> bool {
     let Some(("http" | "https", authority)) = origin.split_once("://") else { return false };
     // Browser origins contain only a scheme, host and optional port.
     let host = match authority.rsplit_once(':') {
-        Some((host, port)) if !port.starts_with('+') && port.parse::<u16>().is_ok() => host,
+        Some((host, port)) if is_port(port) => host,
         _ => authority,
     };
     matches!(host, "localhost" | "127.0.0.1" | "[::1]")
 }
 
-fn parse_origins(domains: &str) -> Result<Option<Vec<HeaderValue>>, CorsDomainError> {
-    if domains.trim() == "*" {
+/// Returns the host of `authority` if it holds only a host and an optional port.
+fn bare_host(authority: &Authority) -> Option<&str> {
+    let host = authority.host();
+    // `host()` drops userinfo and anything after a bracketed literal.
+    let rest = authority.as_str().strip_prefix(host)?;
+    (rest.is_empty() || rest.strip_prefix(':').is_some_and(is_port)).then_some(host)
+}
+
+/// Unlike `u16::from_str`, rejects a leading `+`.
+fn is_port(port: &str) -> bool {
+    !port.starts_with('+') && port.parse::<u16>().is_ok()
+}
+
+/// Parses a comma-separated list. Returns `None` when `input` is `*`, which allows anything.
+fn parse_list<T>(
+    input: &str,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Result<Option<Vec<T>>, CorsDomainError> {
+    if input.trim() == "*" {
         return Ok(None)
     }
-    let iter = domains.split(',').map(str::trim);
-    if iter.clone().any(|origin| origin == "*") {
-        return Err(CorsDomainError::WildCardNotAllowed { input: domains.to_string() })
+    let iter = input.split(',').map(str::trim);
+    if iter.clone().any(|item| item == "*") {
+        return Err(CorsDomainError::WildCardNotAllowed { input: input.to_string() })
     }
-    iter.map(|domain| {
-        domain.parse().map_err(|_| CorsDomainError::InvalidHeader { domain: domain.to_string() })
+    iter.map(|item| {
+        parse(item).ok_or_else(|| CorsDomainError::InvalidHeader { domain: item.to_string() })
     })
     .collect::<Result<Vec<_>, _>>()
     .map(Some)
@@ -215,10 +216,9 @@ mod tests {
 
     #[test]
     fn test_host_validator() {
-        let mut local = HostValidator::new(None).unwrap();
+        let mut local = HostValidator::new(None).unwrap().unwrap();
         let list =
-            HostValidator::new(Some("rpc.example.com:8545, other.example, x@userinfo.example"))
-                .unwrap();
+            HostValidator::new(Some("rpc.example.com:8545, other.example")).unwrap().unwrap();
         for (hosts, local_allowed, list_allowed) in [
             (vec![], true, true),
             (vec![""], true, true),
@@ -230,7 +230,6 @@ mod tests {
             (vec!["10.0.0.1"], true, true),
             (vec!["RPC.example.com:443"], false, true),
             (vec!["unknown.example:8545"], false, false),
-            (vec!["userinfo.example"], false, false),
             (vec!["localhost."], false, false),
             (vec!["127.0.0.1.nip.io"], false, false),
             (vec!["0x7f.1"], false, false),
@@ -239,6 +238,8 @@ mod tests {
             (vec!["unknown.example@127.0.0.1"], false, false),
             (vec!["[127.0.0.1]"], false, false),
             (vec!["127.0.0.1:"], false, false),
+            (vec!["127.0.0.1:+80"], false, false),
+            (vec!["localhost:+80"], false, false),
             (vec!["localhost", "localhost"], false, false),
         ] {
             for (validator, allowed) in [(&local, local_allowed), (&list, list_allowed)] {
@@ -280,6 +281,26 @@ mod tests {
             assert_eq!(local.validate(&mut request).is_ok(), allowed, "{method}");
         }
 
-        assert!(HostValidator::new(Some("rpc.example.com, *")).is_none());
+        assert!(HostValidator::new(Some(" * ")).unwrap().is_none());
+        assert!(matches!(
+            HostValidator::new(Some("rpc.example.com, *")),
+            Err(CorsDomainError::WildCardNotAllowed { input }) if input == "rpc.example.com, *"
+        ));
+        for entry in [
+            "https://rpc.example.com",
+            "rpc.example.com/",
+            "rpc.internal@untrusted.example",
+            "rpc.example.com:+80",
+            "rpc.example.com:",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    HostValidator::new(Some(&format!("other.example,{entry}"))),
+                    Err(CorsDomainError::InvalidHeader { domain }) if domain == entry
+                ),
+                "{entry}"
+            );
+        }
     }
 }
