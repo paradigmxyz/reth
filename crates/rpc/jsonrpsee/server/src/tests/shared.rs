@@ -1,20 +1,22 @@
+use crate::{HttpBody, HttpRequest, HttpResponse};
+use jsonrpsee_core::BoxError;
+use jsonrpsee_test_utils::TimeoutFutureExt;
+use std::time::Duration;
+
 #[cfg(not(all(feature = "fuzz", dst)))]
 use crate::{
     tests::helpers::{init_logger, server_with_handles},
-    HttpBody, HttpRequest, HttpResponse, ServerConfig,
+    ServerConfig,
 };
 #[cfg(not(all(feature = "fuzz", dst)))]
 use hyper::StatusCode;
 #[cfg(not(all(feature = "fuzz", dst)))]
-use jsonrpsee_core::BoxError;
-#[cfg(not(all(feature = "fuzz", dst)))]
 use jsonrpsee_test_utils::{
     helpers::{http_request, ok_response, to_http_uri},
     mocks::{Id, WebSocketTestClient, WebSocketTestError},
-    TimeoutFutureExt,
 };
 #[cfg(not(all(feature = "fuzz", dst)))]
-use std::{net::SocketAddr, time::Duration};
+use std::net::SocketAddr;
 #[cfg(not(all(feature = "fuzz", dst)))]
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -264,8 +266,7 @@ async fn first_request_timeout_keeps_idle_websocket_open() {
     assert_eq!(response, ok_response("hello".to_string().into(), Id::Num(1)));
 }
 
-#[cfg(not(all(feature = "fuzz", dst)))]
-#[tokio::test(start_paused = true)]
+#[reth_concurrency::test(start_paused = true)]
 async fn serve_closes_connection_that_sends_nothing() {
     let (_client, io) = tokio::io::duplex(1024);
     let service = tower::service_fn(|_: HttpRequest<hyper::body::Incoming>| async {
@@ -278,6 +279,7 @@ async fn serve_closes_connection_that_sends_nothing() {
     assert!(served.is_ok(), "connection that never sent a request was kept open");
 }
 
+// Hyper's header-read timeout still uses its native Tokio timer.
 #[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(start_paused = true)]
 async fn serve_closes_connection_with_incomplete_header() {
