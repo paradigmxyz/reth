@@ -1304,14 +1304,19 @@ mod tests {
     fn disk_get_cells_past_the_budget_skips_the_read() {
         let (store, _dir) = tmp_store();
         let (sidecar, _, _) = eip7594_single_blob_sidecar();
-        let tx = B256::random();
-        store.insert(tx, sidecar.into()).unwrap();
+        let (tx, cached) = (B256::random(), B256::random());
+        store.insert(tx, sidecar.clone().into()).unwrap();
+        store.insert(cached, sidecar.into()).unwrap();
+        let parity = BlobCellMask::from_bits(1 << 100);
+        let cells = store.get_cells(cached, parity).unwrap();
+        assert!(cells.is_some());
         store.clear_cache();
 
         assert!(store.inner.computed.cache.lock().spend(Instant::now(), 10_000));
-        assert_eq!(store.get_cells(tx, BlobCellMask::from_bits(1 << 100)).unwrap(), None);
+        assert_eq!(store.get_cells(tx, parity).unwrap(), None);
         assert!(!store.is_cached(&tx));
-        // Data columns cost no computation, so they're still read.
+        // Cached cells and data columns cost no computation, so they're still read.
+        assert_eq!(store.get_cells(cached, parity).unwrap(), cells);
         assert!(store.get_cells(tx, DATA_COLUMNS).unwrap().is_some());
         assert!(store.is_cached(&tx));
     }
