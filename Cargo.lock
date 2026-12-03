@@ -8330,6 +8330,7 @@ version = "2.11.0"
 dependencies = [
  "crossbeam-channel",
  "either",
+ "futures",
  "futures-util",
  "once_cell",
  "parking_lot",

@@ -210,6 +210,7 @@ pub(crate) mod tests {
     use alloy_consensus::Header;
     use alloy_primitives::B256;
     use futures::future::{ready, Ready};
+    use reth_concurrency::_async::block_on;
     use reth_db::{tables, transaction::DbTxMut};
     use reth_downloaders::snap::{AccountRangeDownloader, AccountRangeOutcome};
     use reth_eth_wire_types::snap::{
@@ -336,7 +337,7 @@ pub(crate) mod tests {
     }
 
     // Headers committing to two plain accounts, with an attempt at the pivot that downloaded both.
-    pub(crate) async fn downloaded_attempt() -> (ProviderFactory<MockNodeTypesWithDB>, SnapWrite) {
+    pub(crate) fn downloaded_attempt() -> (ProviderFactory<MockNodeTypesWithDB>, SnapWrite) {
         let accounts: Vec<_> = (1..=2)
             .map(|nonce| {
                 (
@@ -361,7 +362,7 @@ pub(crate) mod tests {
         let downloader =
             AccountRangeDownloader::new(WholeTrieClient(accounts), request, Runtime::test())
                 .unwrap();
-        let AccountRangeOutcome::Verified(range) = downloader.await.unwrap() else {
+        let AccountRangeOutcome::Verified(range) = block_on(downloader).unwrap() else {
             panic!("the client serves the requested root")
         };
         provider.commit_account_range(write, &range, Default::default(), Vec::new()).unwrap();
@@ -370,8 +371,8 @@ pub(crate) mod tests {
     }
 
     // An attempt that downloaded all of its state, handed to the merkle stage.
-    async fn handed_to_merkle() -> (ProviderFactory<MockNodeTypesWithDB>, SnapWrite) {
-        let (factory, write) = downloaded_attempt().await;
+    fn handed_to_merkle() -> (ProviderFactory<MockNodeTypesWithDB>, SnapWrite) {
+        let (factory, write) = downloaded_attempt();
         let provider = factory.database_provider_rw().unwrap();
         provider.start_trie_rebuild(write, DEFAULT_SCAN_CHUNK, &CancellationToken::new()).unwrap();
         provider.commit().unwrap();
@@ -379,8 +380,8 @@ pub(crate) mod tests {
     }
 
     // An attempt that downloaded all of its state, with its trie rebuilt at the pivot.
-    async fn rebuilt() -> (ProviderFactory<MockNodeTypesWithDB>, SnapWrite) {
-        let (factory, write) = handed_to_merkle().await;
+    fn rebuilt() -> (ProviderFactory<MockNodeTypesWithDB>, SnapWrite) {
+        let (factory, write) = handed_to_merkle();
         let rebuild = SnapHandoff::new(factory.clone()).rebuild(write, &CancellationToken::new());
         assert_eq!(rebuild.unwrap(), RebuildOutcome::Rebuilt);
         (factory, write)
@@ -514,8 +515,8 @@ pub(crate) mod tests {
     }
 
     #[reth_concurrency::test]
-    async fn a_handoff_accepts_the_state_with_its_publish() {
-        let (factory, write) = rebuilt().await;
+    fn a_handoff_accepts_the_state_with_its_publish() {
+        let (factory, write) = rebuilt();
 
         let handoff =
             SnapHandoff::new(factory.clone()).hand_off(write, &CancellationToken::new()).unwrap();
@@ -525,8 +526,8 @@ pub(crate) mod tests {
     }
 
     #[reth_concurrency::test]
-    async fn a_publish_interrupted_before_its_checkpoints_resumes_at_startup() {
-        let (factory, ..) = rebuilt().await;
+    fn a_publish_interrupted_before_its_checkpoints_resumes_at_startup() {
+        let (factory, ..) = rebuilt();
         interrupt_publish(&factory);
 
         // Startup finishes the publish before checking consistency, which would otherwise unwind
@@ -537,8 +538,8 @@ pub(crate) mod tests {
     }
 
     #[reth_concurrency::test]
-    async fn a_rejected_publish_keeps_the_static_files() {
-        let (factory, write) = rebuilt().await;
+    fn a_rejected_publish_keeps_the_static_files() {
+        let (factory, write) = rebuilt();
         let provider = factory.database_provider_rw().unwrap();
         provider.abandon_snap_attempt().unwrap();
         provider.commit().unwrap();
@@ -549,8 +550,8 @@ pub(crate) mod tests {
     }
 
     #[reth_concurrency::test]
-    async fn a_resume_cut_short_resumes_again() {
-        let (factory, ..) = rebuilt().await;
+    fn a_resume_cut_short_resumes_again() {
+        let (factory, ..) = rebuilt();
         interrupt_publish(&factory);
 
         // The resume deletes the anchored files at once, then stops before anything commits.
@@ -562,8 +563,8 @@ pub(crate) mod tests {
     }
 
     #[reth_concurrency::test]
-    async fn a_stopped_handoff_publishes_nothing() {
-        let (factory, write) = handed_to_merkle().await;
+    fn a_stopped_handoff_publishes_nothing() {
+        let (factory, write) = handed_to_merkle();
         let stop = CancellationToken::new();
         stop.cancel();
 

@@ -581,7 +581,7 @@ pub(crate) mod tests {
 
     // A downloaded attempt with its trie rebuild started, and a pipeline over the same database
     // running `headers`.
-    async fn handoff_ready(
+    fn handoff_ready(
         headers: TestStage,
     ) -> (
         Pipeline<MockNodeTypesWithDB>,
@@ -589,7 +589,7 @@ pub(crate) mod tests {
         SnapWrite,
         BlockNumHash,
     ) {
-        let (factory, write) = downloaded_attempt().await;
+        let (factory, write) = downloaded_attempt();
         let pivot = factory.sealed_header(PIVOT).unwrap().unwrap().num_hash();
         let provider = factory.database_provider_rw().unwrap();
         provider.start_trie_rebuild(write, DEFAULT_SCAN_CHUNK, &CancellationToken::new()).unwrap();
@@ -739,7 +739,7 @@ pub(crate) mod tests {
     #[reth_concurrency::test]
     async fn a_moved_target_syncs_headers_before_the_handoff() {
         let (mut pipeline, factory, write, pivot) =
-            handoff_ready(TestStage::new(StageId::Headers).add_exec(headers_done(PIVOT))).await;
+            handoff_ready(TestStage::new(StageId::Headers).add_exec(headers_done(PIVOT)));
         let (targets, mut receiver) = watch::channel(target());
         let (run, _stop) = snap_run(&factory);
 
@@ -755,7 +755,7 @@ pub(crate) mod tests {
     #[reth_concurrency::test]
     async fn a_reorg_during_the_rebuild_syncs_headers_again_without_a_handoff() {
         let (mut pipeline, factory, write, pivot) =
-            handoff_ready(TestStage::new(StageId::Headers).add_exec(Err(detached_head()))).await;
+            handoff_ready(TestStage::new(StageId::Headers).add_exec(Err(detached_head())));
         let (_targets, mut receiver) = watch::channel(target());
         let (run, _stop) = snap_run(&factory);
 
@@ -768,8 +768,7 @@ pub(crate) mod tests {
 
     #[reth_concurrency::test]
     async fn a_root_mismatch_starts_a_new_attempt_instead_of_failing() {
-        let (mut pipeline, factory, write, pivot) =
-            handoff_ready(TestStage::new(StageId::Headers)).await;
+        let (mut pipeline, factory, write, pivot) = handoff_ready(TestStage::new(StageId::Headers));
         // State whose root differs from the one the pivot header commits to.
         let provider = factory.database_provider_rw().unwrap();
         provider
@@ -793,7 +792,7 @@ pub(crate) mod tests {
     #[reth_concurrency::test]
     async fn repeated_root_mismatches_fail_the_run() {
         let (mut pipeline, factory, _, _) =
-            handoff_ready(TestStage::new(StageId::Headers).add_exec(headers_done(PIVOT))).await;
+            handoff_ready(TestStage::new(StageId::Headers).add_exec(headers_done(PIVOT)));
         // State whose root differs from the one the pivot header commits to.
         let provider = factory.database_provider_rw().unwrap();
         provider
