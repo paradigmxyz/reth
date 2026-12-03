@@ -3706,13 +3706,22 @@ fn test_backfill_threshold_above_header_limit_triggers_backfill() {
 #[reth_concurrency::test]
 fn test_start_number_mismatch_rejects_buffered_child() {
     let mut test_harness = TestHarness::new(MAINNET.clone());
-    let parent = test_harness.block_builder.get_executed_block_with_number(1, B256::ZERO);
-    let parent = parent.recovered_block().clone_sealed_header();
+    let backfill_tip = test_harness.block_builder.get_executed_block_with_number(1, B256::ZERO);
+    let backfill_tip = backfill_tip.recovered_block().clone_sealed_block();
+    let parent = backfill_tip.sealed_header().clone();
     let child = test_harness.block_builder.generate_random_block(parent.number + 10, parent.hash());
     let grandchild =
         test_harness.block_builder.generate_random_block(child.number + 1, child.hash());
     test_harness.tree.state.buffer.insert_block(child.clone().into());
     test_harness.tree.state.buffer.insert_block(grandchild.clone().into());
+    test_harness.tree.state.forkchoice_state_tracker.set_latest(
+        ForkchoiceState {
+            head_block_hash: grandchild.hash(),
+            safe_block_hash: backfill_tip.hash(),
+            finalized_block_hash: backfill_tip.hash(),
+        },
+        ForkchoiceStatus::Syncing,
+    );
 
     let _ = test_harness
         .tree
@@ -3723,6 +3732,19 @@ fn test_start_number_mismatch_rejects_buffered_child() {
     assert!(test_harness.tree.state.buffer.block(&child.hash()).is_none());
     // the grandchild stays buffered on top of the invalid child, which rejects it
     assert_eq!(test_harness.tree.lowest_buffered_ancestor_or(grandchild.hash()), child.hash());
+
+    assert_matches!(
+        test_harness.from_tree_rx.try_recv(),
+        Ok(EngineApiEvent::BeaconConsensus(ConsensusEngineEvent::InvalidBlock { .. }))
+    );
+    let block_number = backfill_tip.number();
+    test_harness.provider.add_block(backfill_tip.hash(), backfill_tip.into_block());
+    test_harness.provider.enable_database_provider();
+    test_harness.tree.on_backfill_sync_finished(ControlFlow::Continue { block_number }).unwrap();
+    assert_matches!(
+        test_harness.from_tree_rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    );
 }
 
 /// A stale persisted hash must not count as an ancestor after an in-memory reorg.

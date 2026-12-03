@@ -186,6 +186,10 @@ where
         if target_hash.is_zero() {
             return Ok(())
         }
+        let lowest_ancestor = self.lowest_buffered_ancestor_or(sync_target_state.head_block_hash);
+        if self.state.invalid_headers.get(&lowest_ancestor).is_some() {
+            return Ok(())
+        }
         // get the block number of the backfill target block, if we have it buffered
         let newest_target = self.state.buffer.block(&target_hash).map(|block| block.number());
 
