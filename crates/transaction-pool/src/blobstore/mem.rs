@@ -31,8 +31,13 @@ impl InMemoryBlobStore {
         versioned_hashes: &[B256],
     ) -> Vec<Option<BlobAndProofV2>> {
         let mut result = vec![None; versioned_hashes.len()];
+        if result.is_empty() {
+            return result
+        }
         let mut missing_count = result.len();
-        for blob_sidecar in self.inner.store.read().values() {
+        // Hash commitments and copy matches without holding the store lock.
+        let blob_sidecars = self.inner.store.read().values().cloned().collect::<Vec<_>>();
+        for blob_sidecar in blob_sidecars {
             if let Some(blob_sidecar) = blob_sidecar.as_eip7594() {
                 for (hash_idx, match_result) in
                     blob_sidecar.match_versioned_hashes(versioned_hashes)
@@ -137,12 +142,17 @@ impl InMemoryBlobStoreInner {
 
     // Returns the cell sidecars with a blob in `hashes`.
     fn cells_matching(&self, hashes: &B256Set) -> Vec<(B256, Arc<BlobTransactionCellSidecar>)> {
-        self.cells
+        if hashes.is_empty() {
+            return Vec::new()
+        }
+        let mut cells = self
+            .cells
             .read()
             .iter()
-            .filter(|(_, cells)| cells.versioned_hashes().any(|hash| hashes.contains(&hash)))
             .map(|(tx, cells)| (*tx, Arc::clone(cells)))
-            .collect()
+            .collect::<Vec<_>>();
+        cells.retain(|(_, cells)| cells.versioned_hashes().any(|hash| hashes.contains(&hash)));
+        cells
     }
 
     // Removes the cell sidecar of `tx` and returns its size.
@@ -286,7 +296,11 @@ impl BlobStore for InMemoryBlobStore {
         versioned_hashes: &[B256],
     ) -> Result<Vec<Option<BlobAndProofV1>>, BlobStoreError> {
         let mut result = vec![None; versioned_hashes.len()];
-        for blob_sidecar in self.inner.store.read().values() {
+        if result.is_empty() {
+            return Ok(result)
+        }
+        let blob_sidecars = self.inner.store.read().values().cloned().collect::<Vec<_>>();
+        for blob_sidecar in blob_sidecars {
             if let Some(blob_sidecar) = blob_sidecar.as_eip4844() {
                 for (hash_idx, match_result) in
                     blob_sidecar.match_versioned_hashes(versioned_hashes)
@@ -332,7 +346,11 @@ impl BlobStore for InMemoryBlobStore {
 
     fn has_versioned_hashes(&self, versioned_hashes: &[B256]) -> Result<Vec<bool>, BlobStoreError> {
         let mut result = vec![false; versioned_hashes.len()];
-        for blob_sidecar in self.inner.store.read().values() {
+        if result.is_empty() {
+            return Ok(result)
+        }
+        let blob_sidecars = self.inner.store.read().values().cloned().collect::<Vec<_>>();
+        for blob_sidecar in blob_sidecars {
             for available_hash in blob_sidecar.versioned_hashes() {
                 for (idx, requested_hash) in versioned_hashes.iter().enumerate() {
                     if !result[idx] && *requested_hash == available_hash {
@@ -346,7 +364,8 @@ impl BlobStore for InMemoryBlobStore {
             }
         }
         // Only blobs that can be rebuilt from their cells count as available.
-        for cells in self.inner.cells.read().values().filter(|cells| cells.is_recoverable()) {
+        let cells = self.inner.cells.read().values().cloned().collect::<Vec<_>>();
+        for cells in cells.into_iter().filter(|cells| cells.is_recoverable()) {
             for available_hash in cells.versioned_hashes() {
                 for (idx, requested_hash) in versioned_hashes.iter().enumerate() {
                     if *requested_hash == available_hash {
@@ -419,6 +438,7 @@ mod tests {
             BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, CELLS_PER_EXT_BLOB,
         },
     };
+    use std::{sync::mpsc, thread, time::Duration};
 
     fn eip7594_single_blob_sidecar() -> (BlobTransactionSidecarVariant, B256, BlobAndProofV2) {
         let blob = Blob::default();
@@ -552,5 +572,94 @@ mod tests {
 
         assert!(store.get_by_versioned_hashes_v3(&[hash]).unwrap()[0].is_some());
         assert_eq!(store.inner.rebuilt.cache.lock().sidecars.len(), 1);
+    }
+
+    #[test]
+    fn mem_get_blobs_v1_preserves_order_and_duplicates() {
+        let store = InMemoryBlobStore::default();
+        let (sidecar, hash) = eip4844_single_blob_sidecar();
+        let (newer, newer_hash, _) = eip7594_single_blob_sidecar();
+        store.insert(B256::random(), sidecar.into()).unwrap();
+        store.insert(B256::random(), newer.into()).unwrap();
+
+        let expected =
+            BlobAndProofV1 { blob: Box::new(Blob::default()), proof: Bytes48::default() };
+        let request = [B256::ZERO, hash, newer_hash, hash];
+        assert_eq!(
+            store.get_by_versioned_hashes_v1(&request).unwrap(),
+            vec![None, Some(expected.clone()), None, Some(expected)]
+        );
+    }
+
+    #[test]
+    fn mem_get_blobs_v2_v3_preserve_order_and_duplicates() {
+        let store = InMemoryBlobStore::default();
+        let (sidecar, hash, expected) = eip7594_single_blob_sidecar();
+        let (older, older_hash) = eip4844_single_blob_sidecar();
+        store.insert(B256::random(), sidecar.into()).unwrap();
+        store.insert(B256::random(), older.into()).unwrap();
+
+        let request = [B256::ZERO, hash, older_hash, hash];
+        assert_eq!(store.get_by_versioned_hashes_v2(&request).unwrap(), None);
+        assert_eq!(
+            store.get_by_versioned_hashes_v3(&request).unwrap(),
+            vec![None, Some(expected.clone()), None, Some(expected.clone())]
+        );
+        assert_eq!(
+            store.get_by_versioned_hashes_v2(&[hash, hash]).unwrap(),
+            Some(vec![expected.clone(), expected.clone()])
+        );
+        assert_eq!(
+            store.get_by_versioned_hashes_v3(&[hash, hash]).unwrap(),
+            vec![Some(expected.clone()), Some(expected)]
+        );
+    }
+
+    #[test]
+    fn mem_has_blobs_requires_recoverable_cells() {
+        let store = InMemoryBlobStore::default();
+        let (_, all) = fixture();
+        let hashes = all.versioned_hashes().collect::<Vec<_>>();
+        let (sidecar, full_hash) = eip4844_single_blob_sidecar();
+        store.insert(B256::random(), sidecar.into()).unwrap();
+        let recoverable_tx = B256::random();
+        store
+            .insert_cells(recoverable_tx, subset(BlobCellMask::from_bits(u64::MAX as u128)))
+            .unwrap();
+        store.insert_cells(B256::random(), subset(BlobCellMask::from_bits(1))).unwrap();
+
+        let request = [hashes[1], B256::ZERO, full_hash, hashes[0], hashes[1]];
+        assert_eq!(
+            store.has_versioned_hashes(&request).unwrap(),
+            vec![true, false, true, true, true]
+        );
+        store.delete(recoverable_tx).unwrap();
+        assert_eq!(
+            store.has_versioned_hashes(&request).unwrap(),
+            vec![false, false, true, false, false]
+        );
+    }
+
+    #[test]
+    fn mem_empty_lookups_do_not_lock_the_store() {
+        let store = InMemoryBlobStore::default();
+        let store_guard = store.inner.store.write();
+        let cells_guard = store.inner.cells.write();
+
+        let (sender, receiver) = mpsc::channel();
+        let reader = store.clone();
+        let lookup = thread::spawn(move || {
+            assert_eq!(reader.get_by_versioned_hashes_v1(&[]).unwrap(), Vec::new());
+            assert_eq!(reader.get_by_versioned_hashes_v2(&[]).unwrap(), Some(Vec::new()));
+            assert_eq!(reader.get_by_versioned_hashes_v3(&[]).unwrap(), Vec::new());
+            assert_eq!(reader.has_versioned_hashes(&[]).unwrap(), Vec::<bool>::new());
+            assert!(reader.inner.cells_matching(&B256Set::default()).is_empty());
+            sender.send(()).unwrap();
+        });
+        let completed = receiver.recv_timeout(Duration::from_secs(5));
+        drop(cells_guard);
+        drop(store_guard);
+        lookup.join().unwrap();
+        completed.unwrap();
     }
 }
