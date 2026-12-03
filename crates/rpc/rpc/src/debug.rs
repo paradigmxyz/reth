@@ -298,8 +298,8 @@ where
     /// This expects a rlp encoded block
     ///
     /// Note, the parent of this block must be present, or it will fail. Unless the block is
-    /// already stored, its header must extend its parent, see
-    /// [`Self::ensure_header_extends_parent`].
+    /// already stored, its header must extend its parent: the next block number, a timestamp no
+    /// earlier than the parent's and a gas limit within the parent's bound or the RPC gas cap.
     ///
     /// The block is supplied by the caller, so its replay is bounded by a timeout of 30 seconds: no
     /// transaction starts after it expires, the request then fails with
@@ -940,8 +940,8 @@ where
     ///
     /// The block is either canonical or a bad block the engine rejected. Execution stops at the
     /// first transaction that is invalid on top of its predecessors, so the result for a bad block
-    /// holds the roots before that transaction. A bad block's header must extend its parent, see
-    /// [`Self::ensure_header_extends_parent`].
+    /// holds the roots before that transaction. A bad block's header must extend its parent like a
+    /// raw block's, see [`Self::debug_trace_raw_block`].
     pub async fn intermediate_roots(&self, block_hash: B256) -> Result<Vec<B256>, Eth::Error> {
         let block = match self.eth_api().recovered_block(block_hash.into()).await? {
             Some(block) => block,
@@ -1861,7 +1861,6 @@ mod tests {
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
     use reth_transaction_pool::test_utils::{testing_pool, TestPool};
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
-    use std::time::Duration;
 
     #[tokio::test]
     async fn trace_call_out_of_range_block_error() {
