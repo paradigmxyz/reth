@@ -199,6 +199,19 @@ impl ChangesetCache {
         self.inner.write().evict(up_to_block)
     }
 
+    /// Returns the cached hashed state reverts of exactly `range`, whose last block has hash
+    /// `end_block_hash`, without computing them on a miss.
+    ///
+    /// They restore the value before the range of every account and storage slot changed in it.
+    pub(crate) fn cached_state_reverts(
+        &self,
+        range: RangeInclusive<BlockNumber>,
+        end_block_hash: B256,
+    ) -> Option<Arc<HashedPostStateSorted>> {
+        let key = ChangesetRangeKey::new(*range.start(), *range.end(), end_block_hash);
+        self.inner.read().state_entries.get(&key).cloned()
+    }
+
     /// Gets changesets from cache, or computes them on-the-fly if missing.
     ///
     /// This is the primary API for retrieving changesets. It checks the cache first, then falls

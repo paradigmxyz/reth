@@ -2,7 +2,8 @@ use crate::{
     database_state_frontiers, multiproof_calculator::OverlayMultiProofCalculator, ExecutionOverlay,
     OverlayBuilder, StateTrieOverlay,
 };
-use alloy_primitives::{map::B256Map, Address, BlockHash, BlockNumber, B256, U256};
+use alloy_eips::BlockNumHash;
+use alloy_primitives::{keccak256, map::B256Map, Address, BlockHash, BlockNumber, B256, U256};
 use metrics::{Counter, Histogram};
 use reth_db_api::{cursor::DbDupCursorRO, tables, transaction::DbTx, DatabaseError};
 use reth_errors::{ProviderError, ProviderResult};
@@ -24,6 +25,7 @@ use reth_trie::{
     hashed_cursor::{
         zero_destroyed_account_storage, HashedCursorFactory, HashedPostStateCursorFactory,
     },
+    prefix_set::TriePrefixSets,
     proof::{Proof, StorageProof as TrieStorageProof},
     proof_v2::ProofCursorMetrics,
     trie_cursor::{
@@ -40,8 +42,8 @@ use reth_trie::{
 use reth_trie_db::{
     DatabaseAccountTrieCursor, DatabaseHashedCursorFactory, DatabaseProof, DatabaseStateRoot,
     DatabaseStorageProof, DatabaseStorageRoot, DatabaseStorageTrieCursor,
-    DatabaseTrieCursorFactory, LegacyKeyAdapter, PackedAccountsTrie, PackedKeyAdapter,
-    PackedStoragesTrie,
+    DatabaseTrieCursorFactory, LegacyKeyAdapter, MonotonicHashedCursorFactory, PackedAccountsTrie,
+    PackedKeyAdapter, PackedStoragesTrie, TrieTableAdapter,
 };
 use std::{
     cell::{OnceCell, RefCell},
@@ -411,6 +413,48 @@ where
         Ok(TrieInputSorted::new(nodes, state, prefix_sets))
     }
 
+    /// Calculates the state root of `state` on top of the state trie overlay.
+    ///
+    /// Unlike [`Self::build_overlay`], this layers `state` over the overlay's hashed state with a
+    /// separate cursor instead of merging it into a sorted copy of the overlay's state.
+    fn layered_overlay_root<A: TrieTableAdapter, R: StateRootOutput>(
+        &self,
+        state: HashedPostStateSorted,
+        trie_changesets: bool,
+    ) -> ProviderResult<R>
+    where
+        Provider::Target: StageCheckpointReader
+            + PruneCheckpointReader
+            + ChangeSetReader
+            + StorageChangeSetReader
+            + DBProvider
+            + BlockNumReader
+            + StorageSettingsCache,
+    {
+        let overlay = self.state_trie_overlay(trie_changesets)?;
+        if overlay.skipped_for_reused_sparse_trie() {
+            return Err(ProviderError::UnsupportedProvider)
+        }
+        let overlay = overlay.input();
+        let mut prefix_sets = state.construct_prefix_sets();
+        prefix_sets.extend_ref(&overlay.prefix_sets);
+        let prefix_sets = prefix_sets.freeze();
+
+        let tx = self.provider().tx();
+        let trie_cursor_factory = DatabaseTrieCursorFactory::<_, A>::new(tx);
+        if overlay.nodes.is_empty() {
+            layered_state_root(trie_cursor_factory, tx, &overlay.state, &state, prefix_sets)
+        } else {
+            layered_state_root(
+                InMemoryTrieCursorFactory::new(trie_cursor_factory, overlay.nodes.as_ref()),
+                tx,
+                &overlay.state,
+                &state,
+                prefix_sets,
+            )
+        }
+    }
+
     fn execution_overlay(
         &self,
     ) -> ProviderResult<(&Arc<ExecutionOverlay>, Option<&HistoricalFallback>)>
@@ -465,8 +509,11 @@ where
 
                 Ok(HistoricalFallback {
                     block_number,
+                    state_trie_tip_hash: state_trie_tip_block.hash,
+                    finish: finish_tip_block,
                     account_history_block_number,
                     storage_history_block_number,
+                    state_reverts: OnceCell::new(),
                 })
             })
             .transpose()?;
@@ -474,6 +521,54 @@ where
         let _ = self.execution_overlay.set(overlay);
         let overlay = self.execution_overlay.get().expect("execution overlay was just initialized");
         Ok((&overlay.overlay, overlay.historical_fallback.as_ref()))
+    }
+
+    /// Returns the hashed state reverts of the blocks from `fallback.block_number` up to the
+    /// database tip, if they were already computed for a state trie overlay of this provider or its
+    /// factory, or are in the changeset cache. They are never computed here.
+    ///
+    /// They hold the value before `fallback.block_number` of every account and storage slot
+    /// changed since then, so reads can use them instead of a history index lookup.
+    fn historical_state_reverts<'a>(
+        &self,
+        fallback: &'a HistoricalFallback,
+    ) -> Option<&'a HashedPostStateSorted> {
+        if let Some(state_reverts) = fallback.state_reverts.get() {
+            return Some(state_reverts)
+        }
+
+        let from_overlay = |overlay: &StateTrieOverlay| {
+            overlay
+                .state_reverts()
+                .filter(|reverts| {
+                    reverts.first_block == fallback.block_number &&
+                        reverts.last_block == fallback.finish
+                })
+                .map(|reverts| Arc::clone(&reverts.state))
+        };
+        let state_reverts =
+            [&self.state_trie_overlay, &self.state_trie_overlay_with_trie_changesets]
+                .into_iter()
+                .find_map(|overlay| overlay.get().and_then(from_overlay))
+                .or_else(|| {
+                    let cache = self.state_trie_overlay_cache.as_ref()?;
+                    [false, true].into_iter().find_map(|trie_changesets| {
+                        let key =
+                            (fallback.state_trie_tip_hash, fallback.finish.hash, trie_changesets);
+                        cache.get(&key).and_then(|overlay| from_overlay(&overlay))
+                    })
+                })
+                .or_else(|| {
+                    self.overlay_builder
+                        .as_ref()?
+                        .overlay_manager()
+                        .changeset_cache()
+                        .cached_state_reverts(
+                            fallback.block_number..=fallback.finish.number,
+                            fallback.finish.hash,
+                        )
+                })?;
+        Some(fallback.state_reverts.get_or_init(|| state_reverts))
     }
 }
 
@@ -520,6 +615,20 @@ where
             return Ok(account.as_ref().map(Account::from))
         }
         if let Some(historical_fallback) = historical_fallback {
+            if let Some(state_reverts) = self.historical_state_reverts(historical_fallback) {
+                // An account changed since the fallback block has its value before the first
+                // change in the reverts, which the history lookup below would read from that
+                // change's changeset, including `None` for an account first created then. Any
+                // other account has the same value in the database.
+                let hashed_address = keccak256(address);
+                return match state_reverts
+                    .accounts
+                    .binary_search_by(|(key, _)| key.cmp(&hashed_address))
+                {
+                    Ok(index) => Ok(state_reverts.accounts[index].1),
+                    Err(_) => self.basic_account_from_db_hashed(address, hashed_address),
+                }
+            }
             return match self.provider().account_history_info(
                 *address,
                 historical_fallback.block_number,
@@ -550,7 +659,22 @@ where
 {
     fn basic_account_from_db(&self, address: &Address) -> ProviderResult<Option<Account>> {
         if self.is_v2 {
-            let hashed_address = alloy_primitives::keccak256(address);
+            self.basic_account_from_db_hashed(address, keccak256(address))
+        } else {
+            self.provider()
+                .tx()
+                .get_by_encoded_key::<tables::PlainAccountState>(address)
+                .map_err(Into::into)
+        }
+    }
+
+    /// Same as [`Self::basic_account_from_db`], with `keccak256(address)` already computed.
+    fn basic_account_from_db_hashed(
+        &self,
+        address: &Address,
+        hashed_address: B256,
+    ) -> ProviderResult<Option<Account>> {
+        if self.is_v2 {
             self.provider()
                 .tx()
                 .get_by_encoded_key::<tables::HashedAccounts>(&hashed_address)
@@ -640,9 +764,7 @@ where
 {
     fn state_root(&self, hashed_state: HashedPostState) -> ProviderResult<B256> {
         reth_trie_db::with_adapter!(self.provider(), |A| {
-            let input =
-                self.build_overlay(TrieInputSorted::from_state(hashed_state.into_sorted()), false)?;
-            Ok(<DbStateRoot<'_, _, A>>::overlay_root_from_nodes(self.provider().tx(), input)?)
+            self.layered_overlay_root::<A, _>(hashed_state.into_sorted(), false)
         })
     }
 
@@ -661,12 +783,7 @@ where
         hashed_state: HashedPostState,
     ) -> ProviderResult<(B256, TrieUpdates)> {
         reth_trie_db::with_adapter!(self.provider(), |A| {
-            let input =
-                self.build_overlay(TrieInputSorted::from_state(hashed_state.into_sorted()), true)?;
-            Ok(<DbStateRoot<'_, _, A>>::overlay_root_from_nodes_with_updates(
-                self.provider().tx(),
-                input,
-            )?)
+            self.layered_overlay_root::<A, _>(hashed_state.into_sorted(), true)
         })
     }
 
@@ -917,6 +1034,44 @@ where
             return Ok(Some(value));
         }
         if let Some(historical_fallback) = historical_fallback {
+            if let Some(state_reverts) = self.historical_state_reverts(historical_fallback) {
+                let hashed_address = keccak256(address);
+                let hashed_slot = keccak256(storage_key);
+                let reverted = state_reverts.storages.get(&hashed_address).and_then(|storage| {
+                    let slots = &storage.storage_slots;
+                    let index = slots.binary_search_by(|(key, _)| key.cmp(&hashed_slot)).ok()?;
+                    Some(slots[index].1)
+                });
+                match reverted {
+                    // A slot changed since the fallback block has its value before the first
+                    // change in the reverts, which the history lookup below would read from that
+                    // change's changeset. A zero value may instead precede the slot's first write,
+                    // which the lookup reads as never written when history is complete, so let it
+                    // tell the two apart then.
+                    Some(value)
+                        if !value.is_zero() ||
+                            historical_fallback.storage_history_block_number.is_some() =>
+                    {
+                        return Ok(Some(value))
+                    }
+                    Some(_) => {}
+                    // Any other slot has the same value in the database. A missing one may never
+                    // have been written, which the history lookup below tells apart.
+                    None => {
+                        if let Some(value) = self
+                            .storage_from_db_hashed(
+                                address,
+                                storage_key,
+                                hashed_address,
+                                hashed_slot,
+                            )?
+                            .filter(|value| !value.is_zero())
+                        {
+                            return Ok(Some(value))
+                        }
+                    }
+                }
+            }
             return match self.provider().storage_history_info(
                 address,
                 storage_key,
@@ -953,24 +1108,51 @@ where
         storage_key: alloy_primitives::StorageKey,
         zero_if_missing: bool,
     ) -> ProviderResult<Option<alloy_primitives::StorageValue>> {
-        if self.is_v2 {
-            let hashed_address = alloy_primitives::keccak256(address);
-            let hashed_slot = alloy_primitives::keccak256(storage_key);
-            let mut cursor = self.provider().tx().cursor_dup_read::<tables::HashedStorages>()?;
-            let value = cursor
-                .seek_by_key_subkey(hashed_address, hashed_slot)?
-                .filter(|entry| entry.key == hashed_slot)
-                .map(|entry| entry.value);
-            Ok(value.or_else(|| zero_if_missing.then_some(U256::ZERO)))
+        let value = if self.is_v2 {
+            self.hashed_storage_from_db(keccak256(address), keccak256(storage_key))?
         } else {
-            let mut cursor = self.provider().tx().cursor_dup_read::<tables::PlainStorageState>()?;
-            if let Some(entry) = cursor.seek_by_key_subkey(address, storage_key)? &&
-                entry.key == storage_key
-            {
-                return Ok(Some(entry.value))
-            }
-            Ok(zero_if_missing.then_some(U256::ZERO))
+            self.plain_storage_from_db(address, storage_key)?
+        };
+        Ok(value.or_else(|| zero_if_missing.then_some(U256::ZERO)))
+    }
+
+    /// Returns the stored value of a slot, with the address and slot hashes already computed.
+    fn storage_from_db_hashed(
+        &self,
+        address: Address,
+        storage_key: alloy_primitives::StorageKey,
+        hashed_address: B256,
+        hashed_slot: B256,
+    ) -> ProviderResult<Option<alloy_primitives::StorageValue>> {
+        if self.is_v2 {
+            self.hashed_storage_from_db(hashed_address, hashed_slot)
+        } else {
+            self.plain_storage_from_db(address, storage_key)
         }
+    }
+
+    fn hashed_storage_from_db(
+        &self,
+        hashed_address: B256,
+        hashed_slot: B256,
+    ) -> ProviderResult<Option<alloy_primitives::StorageValue>> {
+        let mut cursor = self.provider().tx().cursor_dup_read::<tables::HashedStorages>()?;
+        Ok(cursor
+            .seek_by_key_subkey(hashed_address, hashed_slot)?
+            .filter(|entry| entry.key == hashed_slot)
+            .map(|entry| entry.value))
+    }
+
+    fn plain_storage_from_db(
+        &self,
+        address: Address,
+        storage_key: alloy_primitives::StorageKey,
+    ) -> ProviderResult<Option<alloy_primitives::StorageValue>> {
+        let mut cursor = self.provider().tx().cursor_dup_read::<tables::PlainStorageState>()?;
+        Ok(cursor
+            .seek_by_key_subkey(address, storage_key)?
+            .filter(|entry| entry.key == storage_key)
+            .map(|entry| entry.value))
     }
 }
 
@@ -1098,11 +1280,85 @@ struct CachedExecutionOverlay {
     historical_fallback: Option<HistoricalFallback>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct HistoricalFallback {
     block_number: BlockNumber,
+    /// The state trie frontier the fallback was resolved at.
+    state_trie_tip_hash: BlockHash,
+    /// The database tip the fallback was resolved at.
+    finish: BlockNumHash,
     account_history_block_number: Option<BlockNumber>,
     storage_history_block_number: Option<BlockNumber>,
+    /// Hashed state reverts of `block_number..=finish`, once found already computed.
+    state_reverts: OnceCell<Arc<HashedPostStateSorted>>,
+}
+
+/// Calculates a state root over `trie_cursor_factory` and the hashed state of `tx`, with
+/// `state` layered on top of `overlay_state`. Empty layers are left out.
+fn layered_state_root<T, TX, R>(
+    trie_cursor_factory: T,
+    tx: &TX,
+    overlay_state: &HashedPostStateSorted,
+    state: &HashedPostStateSorted,
+    prefix_sets: TriePrefixSets,
+) -> ProviderResult<R>
+where
+    T: TrieCursorFactory,
+    TX: DbTx,
+    R: StateRootOutput,
+{
+    let db_cursor_factory = MonotonicHashedCursorFactory::new(tx);
+    if overlay_state.is_empty() {
+        R::calculate(
+            StateRoot::new(
+                trie_cursor_factory,
+                HashedPostStateCursorFactory::new(db_cursor_factory, state),
+            )
+            .with_prefix_sets(prefix_sets),
+        )
+    } else if state.is_empty() {
+        R::calculate(
+            StateRoot::new(
+                trie_cursor_factory,
+                HashedPostStateCursorFactory::new(db_cursor_factory, overlay_state),
+            )
+            .with_prefix_sets(prefix_sets),
+        )
+    } else {
+        R::calculate(
+            StateRoot::new(
+                trie_cursor_factory,
+                HashedPostStateCursorFactory::new(
+                    HashedPostStateCursorFactory::new(db_cursor_factory, overlay_state),
+                    state,
+                ),
+            )
+            .with_prefix_sets(prefix_sets),
+        )
+    }
+}
+
+/// The result of a state root calculation: the root alone, or with its trie updates.
+trait StateRootOutput: Sized {
+    fn calculate<T: TrieCursorFactory, H: HashedCursorFactory>(
+        state_root: StateRoot<T, H>,
+    ) -> ProviderResult<Self>;
+}
+
+impl StateRootOutput for B256 {
+    fn calculate<T: TrieCursorFactory, H: HashedCursorFactory>(
+        state_root: StateRoot<T, H>,
+    ) -> ProviderResult<Self> {
+        Ok(state_root.root()?)
+    }
+}
+
+impl StateRootOutput for (B256, TrieUpdates) {
+    fn calculate<T: TrieCursorFactory, H: HashedCursorFactory>(
+        state_root: StateRoot<T, H>,
+    ) -> ProviderResult<Self> {
+        Ok(state_root.root_with_updates()?)
+    }
 }
 
 type DbStateRoot<'a, TX, A> =
@@ -1582,6 +1838,275 @@ mod tests {
             Err(ProviderError::InsufficientChangesets { requested: 1, available })
                 if available == (2..=3)
         ));
+    }
+
+    /// Reads of persisted history from already computed hashed state reverts must match the
+    /// history index lookups, including slots and accounts first written inside the reverted range
+    /// and keys never written, with and without pruned history.
+    #[reth_concurrency::test]
+    fn historical_reads_from_state_reverts_match_history_indexes() {
+        let account = |balance: u64| Account { balance: U256::from(balance), ..Default::default() };
+        let entry =
+            |slot: u8, value: u64| StorageEntry::new(B256::with_last_byte(slot), U256::from(value));
+        let addresses = (1..=5).map(Address::with_last_byte).collect::<Vec<_>>();
+        let slots = (1..=6).map(B256::with_last_byte).collect::<Vec<_>>();
+
+        for pruned in [false, true] {
+            // The parent is block 1, so the persisted blocks 2 and 3 are reverted.
+            let (factory, blocks) = setup_frontiers(3, 3);
+            factory.set_storage_settings_cache(StorageSettings::v1());
+            let provider_rw = factory.provider_rw().unwrap();
+            let tx = provider_rw.tx_ref();
+            let account_history = |address: Address, history: &[u64]| {
+                tx.put::<tables::AccountsHistory>(
+                    ShardedKey { key: address, highest_block_number: u64::MAX },
+                    BlockNumberList::new(history.iter().copied()).unwrap(),
+                )
+                .unwrap();
+            };
+            let account_before = |block: u64, address: Address, info: Option<Account>| {
+                tx.put::<tables::AccountChangeSets>(block, AccountBeforeTx { address, info })
+                    .unwrap();
+            };
+            let [changed, created, unchanged, _never_written, destroyed] = addresses[..] else {
+                unreachable!()
+            };
+            // Changed in block 2, after it was created in block 1.
+            account_history(changed, &[1, 2]);
+            account_before(1, changed, None);
+            account_before(2, changed, Some(account(1)));
+            tx.put::<tables::PlainAccountState>(changed, account(2)).unwrap();
+            // First written in block 3.
+            account_history(created, &[3]);
+            account_before(3, created, None);
+            tx.put::<tables::PlainAccountState>(created, account(3)).unwrap();
+            // Last written before the range.
+            account_history(unchanged, &[1]);
+            account_before(1, unchanged, None);
+            tx.put::<tables::PlainAccountState>(unchanged, account(4)).unwrap();
+            // Destroyed in block 2.
+            account_history(destroyed, &[1, 2]);
+            account_before(1, destroyed, None);
+            account_before(2, destroyed, Some(account(5)));
+
+            let storage_history = |slot: u8, history: &[u64]| {
+                tx.put::<tables::StoragesHistory>(
+                    StorageShardedKey {
+                        address: changed,
+                        sharded_key: ShardedKey {
+                            key: B256::with_last_byte(slot),
+                            highest_block_number: u64::MAX,
+                        },
+                    },
+                    BlockNumberList::new(history.iter().copied()).unwrap(),
+                )
+                .unwrap();
+            };
+            let storage_before = |block: u64, slot: u8, value: u64| {
+                tx.put::<tables::StorageChangeSets>(
+                    BlockNumberAddress((block, changed)),
+                    entry(slot, value),
+                )
+                .unwrap();
+            };
+            // Slot 1 changed in block 2 from a non-zero value.
+            storage_history(1, &[1, 2]);
+            storage_before(1, 1, 0);
+            storage_before(2, 1, 7);
+            tx.put::<tables::PlainStorageState>(changed, entry(1, 8)).unwrap();
+            // Slot 2 first written in block 3, so its revert is zero.
+            storage_history(2, &[3]);
+            storage_before(3, 2, 0);
+            tx.put::<tables::PlainStorageState>(changed, entry(2, 9)).unwrap();
+            // Slot 3 cleared in block 1 and written again in block 2, so its revert is zero too.
+            storage_history(3, &[0, 1, 2]);
+            storage_before(0, 3, 0);
+            storage_before(1, 3, 6);
+            storage_before(2, 3, 0);
+            tx.put::<tables::PlainStorageState>(changed, entry(3, 10)).unwrap();
+            // Slot 4 last written before the range.
+            storage_history(4, &[1]);
+            storage_before(1, 4, 0);
+            tx.put::<tables::PlainStorageState>(changed, entry(4, 11)).unwrap();
+            // Slot 5 written and cleared before the range.
+            storage_history(5, &[0, 1]);
+            storage_before(0, 5, 0);
+            storage_before(1, 5, 12);
+            // Slot 6 was never written.
+
+            if pruned {
+                let checkpoint = PruneCheckpoint {
+                    block_number: Some(0),
+                    tx_number: None,
+                    prune_mode: PruneMode::Full,
+                };
+                for segment in [PruneSegment::AccountHistory, PruneSegment::StorageHistory] {
+                    provider_rw.save_prune_checkpoint(segment, checkpoint).unwrap();
+                }
+            }
+            provider_rw.commit().unwrap();
+
+            let manager = OverlayManager::default();
+            let parent_hash = blocks[1].recovered_block().hash();
+            let new_factory = || {
+                OverlayStateProviderFactory::<_, EthPrimitives>::new(
+                    factory.clone(),
+                    manager.overlay_builder(parent_hash),
+                )
+            };
+            type Reads = (Vec<Option<Account>>, Vec<Option<U256>>);
+            let read = |provider: &OverlayStateProvider<_, EthPrimitives>| -> Reads {
+                (
+                    addresses
+                        .iter()
+                        .map(|address| provider.basic_account(address).unwrap())
+                        .collect(),
+                    slots.iter().map(|slot| provider.storage(changed, *slot).unwrap()).collect(),
+                )
+            };
+            let has_state_reverts = |provider: &OverlayStateProvider<_, EthPrimitives>| {
+                let (_, fallback) = provider.execution_overlay().unwrap();
+                provider.historical_state_reverts(fallback.unwrap()).is_some()
+            };
+
+            // Nothing has computed the reverts yet, so reads use the history indexes.
+            let provider = new_factory().database_provider_ro().unwrap();
+            assert!(!has_state_reverts(&provider));
+            let expected = read(&provider);
+            let zero_or_none = pruned.then_some(U256::ZERO);
+            assert_eq!(
+                expected,
+                (
+                    vec![Some(account(1)), None, Some(account(4)), None, Some(account(5))],
+                    vec![
+                        Some(U256::from(7)),
+                        zero_or_none,
+                        Some(U256::ZERO),
+                        Some(U256::from(11)),
+                        Some(U256::ZERO),
+                        zero_or_none,
+                    ]
+                ),
+                "pruned: {pruned}"
+            );
+
+            // Reverts retained by this provider's state trie overlay.
+            let state_provider_factory = new_factory();
+            let provider = state_provider_factory.database_provider_ro().unwrap();
+            provider.state_trie_overlay(false).unwrap();
+            assert!(has_state_reverts(&provider));
+            assert_eq!(read(&provider), expected, "pruned: {pruned}");
+
+            // Reverts retained by an overlay in the factory's cache.
+            let provider = state_provider_factory.database_provider_ro().unwrap();
+            assert!(has_state_reverts(&provider));
+            assert!(provider.state_trie_overlay.get().is_none());
+            assert_eq!(read(&provider), expected, "pruned: {pruned}");
+
+            // Reverts in the changeset cache, computed with the trie changesets of the range.
+            new_factory().database_provider_ro().unwrap().state_trie_overlay(true).unwrap();
+            let provider = new_factory().database_provider_ro().unwrap();
+            assert!(has_state_reverts(&provider));
+            assert_eq!(read(&provider), expected, "pruned: {pruned}");
+        }
+    }
+
+    /// State roots layering the input state over the overlay's state must match merging both
+    /// into one sorted state first.
+    #[reth_concurrency::test]
+    fn layered_state_roots_match_merged_overlay() {
+        let (factory, blocks) = setup_frontiers(3, 3);
+        factory.set_storage_settings_cache(StorageSettings::v1());
+        let addresses = (1..=4).map(Address::with_last_byte).collect::<Vec<_>>();
+        let slot = |byte: u8| B256::with_last_byte(byte);
+        let account = |balance: u64| Account { balance: U256::from(balance), ..Default::default() };
+
+        let provider_rw = factory.provider_rw().unwrap();
+        let tx = provider_rw.tx_ref();
+        for (index, address) in addresses.iter().enumerate() {
+            let hashed_address = keccak256(address);
+            tx.put::<tables::HashedAccounts>(hashed_address, account(index as u64 + 10)).unwrap();
+            for byte in 1..=3 {
+                tx.put::<tables::HashedStorages>(
+                    hashed_address,
+                    StorageEntry::new(keccak256(slot(byte)), U256::from(byte)),
+                )
+                .unwrap();
+            }
+        }
+        // Blocks 2 and 3 changed the first two accounts and some of their slots.
+        for (block, address) in [(2, addresses[0]), (3, addresses[1]), (3, addresses[0])] {
+            tx.put::<tables::AccountChangeSets>(
+                block,
+                AccountBeforeTx { address, info: Some(account(block)) },
+            )
+            .unwrap();
+            tx.put::<tables::StorageChangeSets>(
+                BlockNumberAddress((block, address)),
+                StorageEntry::new(slot(block as u8), U256::from(block * 100)),
+            )
+            .unwrap();
+        }
+        provider_rw.commit().unwrap();
+
+        let input = HashedPostState::default()
+            .with_accounts([
+                (keccak256(addresses[0]), Some(account(1000))),
+                (keccak256(addresses[2]), None),
+                (B256::with_last_byte(0xaa), Some(account(7))),
+            ])
+            .with_storages([
+                (
+                    keccak256(addresses[0]),
+                    HashedStorage::from_iter([
+                        (keccak256(slot(2)), U256::ZERO),
+                        (keccak256(slot(4)), U256::from(4)),
+                    ]),
+                ),
+                (
+                    keccak256(addresses[1]),
+                    HashedStorage::from_iter([(keccak256(slot(3)), U256::from(9))]),
+                ),
+            ]);
+
+        let manager = OverlayManager::default();
+        // Parent 1 reverts blocks 2 and 3, parent 3 is the database tip.
+        for parent in [1, 3] {
+            for input in [HashedPostState::default(), input.clone()] {
+                let state_provider_factory = OverlayStateProviderFactory::<_, EthPrimitives>::new(
+                    factory.clone(),
+                    manager.overlay_builder(blocks[parent].recovered_block().hash()),
+                );
+                let provider = state_provider_factory.database_provider_ro().unwrap();
+                assert_eq!(
+                    parent == 1,
+                    !provider.state_trie_overlay(false).unwrap().input().state.is_empty()
+                );
+
+                let merged = provider
+                    .build_overlay(TrieInputSorted::from_state(input.clone().into_sorted()), false)
+                    .unwrap();
+                let expected = <DbStateRoot<'_, _, LegacyKeyAdapter>>::overlay_root_from_nodes(
+                    provider.provider().tx(),
+                    merged,
+                )
+                .unwrap();
+                assert_eq!(provider.state_root(input.clone()).unwrap(), expected);
+
+                let merged = provider
+                    .build_overlay(TrieInputSorted::from_state(input.clone().into_sorted()), true)
+                    .unwrap();
+                let expected =
+                    <DbStateRoot<'_, _, LegacyKeyAdapter>>::overlay_root_from_nodes_with_updates(
+                        provider.provider().tx(),
+                        merged,
+                    )
+                    .unwrap();
+                let (root, updates) = provider.state_root_with_updates(input).unwrap();
+                assert_eq!(root, expected.0);
+                assert_eq!(updates.into_sorted(), expected.1.into_sorted());
+            }
+        }
     }
 
     #[test]

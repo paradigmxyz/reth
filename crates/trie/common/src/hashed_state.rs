@@ -468,20 +468,32 @@ impl HashedPostStateSorted {
     /// The prefix sets contain the hashed account and storage keys that have been changed in the
     /// post state.
     pub fn construct_prefix_sets(&self) -> TriePrefixSetsMut {
+        // Ensure account trie covers storage overlays even if account map is empty. Storage
+        // addresses are merged into the sorted accounts, so that the account prefix set stays
+        // sorted and its `freeze` does not need to sort it.
+        let mut storage_addresses = self.storages.keys().copied().collect::<Vec<_>>();
+        storage_addresses.sort_unstable();
+        let mut storage_addresses = storage_addresses.into_iter().peekable();
+
         let mut account_prefix_set = PrefixSetMut::with_capacity(self.accounts.len());
         let mut destroyed_accounts = HashSet::default();
         for (hashed_address, account) in &self.accounts {
+            while let Some(storage_address) =
+                storage_addresses.next_if(|storage_address| storage_address < hashed_address)
+            {
+                account_prefix_set.insert(Nibbles::unpack(storage_address));
+            }
+            storage_addresses.next_if_eq(hashed_address);
             account_prefix_set.insert(Nibbles::unpack(hashed_address));
             if account.is_none() {
                 destroyed_accounts.insert(*hashed_address);
             }
         }
+        account_prefix_set.extend_keys(storage_addresses.map(Nibbles::unpack));
 
         let mut storage_prefix_sets =
             B256Map::with_capacity_and_hasher(self.storages.len(), Default::default());
         for (hashed_address, hashed_storage) in &self.storages {
-            // Ensure account trie covers storage overlays even if account map is empty.
-            account_prefix_set.insert(Nibbles::unpack(hashed_address));
             let mut prefix_set = PrefixSetMut::with_capacity(hashed_storage.storage_slots.len());
             prefix_set.extend_keys(
                 hashed_storage
@@ -1598,6 +1610,89 @@ mod tests {
 
         // Verify the original storage is not consumed
         assert_eq!(storage.storage.len(), 3);
+    }
+
+    /// Builds the prefix sets of a sorted state the straightforward way: every account and storage
+    /// address and every slot inserted in iteration order, sorted and deduplicated on freeze.
+    fn reference_prefix_sets(state: &HashedPostStateSorted) -> crate::prefix_set::TriePrefixSets {
+        let mut account_prefix_set = PrefixSetMut::default();
+        let mut destroyed_accounts = HashSet::default();
+        for (hashed_address, account) in &state.accounts {
+            account_prefix_set.insert(Nibbles::unpack(hashed_address));
+            if account.is_none() {
+                destroyed_accounts.insert(*hashed_address);
+            }
+        }
+        let mut storage_prefix_sets = B256Map::default();
+        for (hashed_address, storage) in &state.storages {
+            account_prefix_set.insert(Nibbles::unpack(hashed_address));
+            let mut prefix_set = PrefixSetMut::default();
+            for (hashed_slot, _) in &storage.storage_slots {
+                prefix_set.insert(Nibbles::unpack(hashed_slot));
+            }
+            storage_prefix_sets.insert(*hashed_address, prefix_set);
+        }
+        TriePrefixSetsMut { account_prefix_set, storage_prefix_sets, destroyed_accounts }.freeze()
+    }
+
+    fn assert_prefix_sets_eq(
+        actual: crate::prefix_set::TriePrefixSets,
+        expected: crate::prefix_set::TriePrefixSets,
+    ) {
+        assert_eq!(actual.account_prefix_set.slice(), expected.account_prefix_set.slice());
+        assert_eq!(actual.destroyed_accounts, expected.destroyed_accounts);
+        assert_eq!(actual.storage_prefix_sets.len(), expected.storage_prefix_sets.len());
+        for (hashed_address, prefix_set) in &expected.storage_prefix_sets {
+            assert_eq!(actual.storage_prefix_sets[hashed_address].slice(), prefix_set.slice());
+        }
+    }
+
+    #[test]
+    fn test_sorted_construct_prefix_sets_matches_reference() {
+        let key = |byte: u8| B256::with_last_byte(byte);
+        let account = Some(Account { nonce: 1, ..Default::default() });
+        let storage = |slots: &[u8]| HashedStorageSorted {
+            storage_slots: slots.iter().map(|slot| (key(*slot), U256::from(*slot))).collect(),
+        };
+
+        let cases = [
+            // Storage addresses before, between, equal to and after the accounts.
+            HashedPostStateSorted::new(
+                vec![(key(3), account), (key(5), None), (key(7), account)],
+                B256Map::from_iter([
+                    (key(1), storage(&[1, 2])),
+                    (key(4), storage(&[9])),
+                    (key(5), storage(&[])),
+                    (key(7), storage(&[3, 4, 5])),
+                    (key(9), storage(&[0])),
+                ]),
+            ),
+            // Storage only.
+            HashedPostStateSorted::new(
+                Vec::new(),
+                B256Map::from_iter([(key(2), storage(&[1])), (key(1), storage(&[2]))]),
+            ),
+            // Accounts only.
+            HashedPostStateSorted::new(vec![(key(1), None), (key(2), account)], B256Map::default()),
+            // Accounts and slots out of order are still sorted and deduplicated on freeze.
+            HashedPostStateSorted::new(
+                vec![(key(7), account), (key(3), None), (key(7), account)],
+                B256Map::from_iter([(key(3), storage(&[4, 1, 4])), (key(8), storage(&[2]))]),
+            ),
+            HashedPostStateSorted::default(),
+        ];
+
+        for (index, state) in cases.iter().enumerate() {
+            let prefix_sets = state.construct_prefix_sets();
+            // Sorted states need no sorting on freeze.
+            let sorted = index != 3;
+            assert_eq!(prefix_sets.account_prefix_set.is_sorted_unique(), sorted);
+            assert!(prefix_sets
+                .storage_prefix_sets
+                .values()
+                .all(|prefix_set| prefix_set.is_sorted_unique() || !sorted));
+            assert_prefix_sets_eq(prefix_sets.freeze(), reference_prefix_sets(state));
+        }
     }
 }
 
