@@ -8707,6 +8707,7 @@ dependencies = [
  "reth-payload-builder",
  "reth-payload-primitives",
  "reth-primitives-traits",
+ "reth-provider",
  "reth-storage-api",
  "reth-transaction-pool",
  "tokio",

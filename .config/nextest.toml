@@ -191,6 +191,7 @@ not (
     test(=providers::blockchain_provider::tests::history_reads_survive_persistence_after_db_tx_creation) or
     test(=providers::blockchain_provider::tests::in_memory_state_checks_pipeline_progress) or
     test(=providers::blockchain_provider::tests::latest_reads_in_memory_state_like_the_hash_lookup) or
+    test(=providers::blockchain_provider::tests::numbers_above_a_reorged_head_are_not_canonical) or
     test(=providers::blockchain_provider::tests::providers_of_one_factory_share_in_memory_blocks) or
     test(=providers::blockchain_provider::tests::state_range_provider_account_range_is_sorted_and_bounded) or
     test(=providers::blockchain_provider::tests::state_range_provider_account_range_respects_response_bytes) or

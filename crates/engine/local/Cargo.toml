@@ -33,5 +33,9 @@ futures-util.workspace = true
 eyre.workspace = true
 tracing.workspace = true
 
+[dev-dependencies]
+reth-provider = { workspace = true, features = ["test-utils"] }
+reth-transaction-pool = { workspace = true, features = ["test-utils"] }
+
 [lints]
 workspace = true

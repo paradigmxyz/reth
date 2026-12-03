@@ -8,7 +8,7 @@ use reth_engine_primitives::ConsensusEngineHandle;
 use reth_payload_builder::PayloadBuilderHandle;
 use reth_payload_primitives::{BuiltPayload, PayloadAttributesBuilder, PayloadKind, PayloadTypes};
 use reth_primitives_traits::{HeaderTy, SealedHeaderFor};
-use reth_storage_api::BlockReader;
+use reth_storage_api::BlockReaderIdExt;
 use reth_transaction_pool::TransactionPool;
 use std::{
     collections::VecDeque,
@@ -163,14 +163,15 @@ where
 {
     /// Spawns a new [`LocalMiner`] with the given parameters.
     pub fn new(
-        provider: impl BlockReader<Header = HeaderTy<<T::BuiltPayload as BuiltPayload>::Primitives>>,
+        provider: impl BlockReaderIdExt<
+            Header = HeaderTy<<T::BuiltPayload as BuiltPayload>::Primitives>,
+        >,
         payload_attributes_builder: B,
         to_engine: ConsensusEngineHandle<T>,
         mode: MiningMode<Pool>,
         payload_builder: PayloadBuilderHandle<T>,
     ) -> Self {
-        let last_header =
-            provider.sealed_header(provider.best_block_number().unwrap()).unwrap().unwrap();
+        let last_header = provider.latest_header().unwrap().unwrap();
 
         Self {
             payload_attributes_builder,
@@ -296,6 +297,13 @@ fn block_hash_at_depth(block_hashes: &VecDeque<B256>, depth: usize) -> B256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::LocalPayloadAttributesBuilder;
+    use alloy_consensus::Header;
+    use reth_ethereum_engine_primitives::EthEngineTypes;
+    use reth_primitives_traits::SealedHeader;
+    use reth_provider::test_utils::MockEthProvider;
+    use reth_storage_api::{BlockNumReader, HeaderProvider};
+    use reth_transaction_pool::test_utils::testing_pool;
 
     #[test]
     fn block_hash_at_configured_depth() {
@@ -305,5 +313,26 @@ mod tests {
         assert_eq!(block_hash_at_depth(&block_hashes, 32), B256::with_last_byte(32));
         assert_eq!(block_hash_at_depth(&block_hashes, 64), B256::with_last_byte(0));
         assert_eq!(block_hash_at_depth(&block_hashes, 128), B256::with_last_byte(0));
+    }
+
+    #[test]
+    fn startup_uses_the_current_header_after_a_shorter_reorg() {
+        let provider = MockEthProvider::default();
+        let header = Header { number: 1, ..Default::default() };
+        let hash = header.hash_slow();
+        provider.add_header(hash, header.clone());
+        provider.set_best_block_number_override(Some(2));
+        assert_eq!(provider.best_block_number().unwrap(), 2);
+        assert!(provider.sealed_header(2).unwrap().is_none());
+        let attributes = LocalPayloadAttributesBuilder::new(provider.chain_spec.clone());
+        let miner = LocalMiner::<EthEngineTypes, _, _>::new(
+            provider,
+            attributes,
+            ConsensusEngineHandle::new(tokio::sync::mpsc::unbounded_channel().0),
+            MiningMode::instant(testing_pool(), None),
+            PayloadBuilderHandle::noop(),
+        );
+        assert_eq!(miner.last_header, SealedHeader::seal_slow(header));
+        assert_eq!(miner.forkchoice_state().head_block_hash, hash);
     }
 }
