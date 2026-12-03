@@ -8,7 +8,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower::{Layer, Service};
 use tower_http::decompression::{
     RequestDecompression, RequestDecompressionLayer as TowerDecompressionLayer,
@@ -76,9 +76,9 @@ impl<S> Layer<S> for DecompressionLayer {
                 inner,
                 max_body_size: self.max_body_size,
                 decompression_permits: self.decompression_permits.clone(),
-                pending_decompressions: self.pending_decompressions.clone(),
             }),
             max_body_size: self.max_body_size,
+            pending_decompressions: self.pending_decompressions.clone(),
         }
     }
 }
@@ -91,6 +91,7 @@ impl<S> Layer<S> for DecompressionLayer {
 pub struct DecompressionService<S> {
     decompression: RequestDecompression<InnerService<S>>,
     max_body_size: usize,
+    pending_decompressions: Arc<Semaphore>,
 }
 
 /// Inner service wrapper to handle type conversion between jsonrpsee and `tower_http`
@@ -100,13 +101,15 @@ struct InnerService<S> {
     inner: S,
     max_body_size: usize,
     decompression_permits: Arc<Semaphore>,
-    pending_decompressions: Arc<Semaphore>,
 }
 
 /// Marks a request whose body Tower will decompress before it reaches [`InnerService`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct CompressedBody {
     content_length: Option<u64>,
+    // Pending slot, released once the body is decompressed; `Arc` only because extensions must
+    // be `Clone`.
+    _pending: Arc<OwnedSemaphorePermit>,
 }
 
 impl<S> Service<http::Request<tower_http::decompression::DecompressionBody<HttpBody>>>
@@ -130,7 +133,6 @@ where
         let mut inner = self.inner.clone();
         let max_body_size = self.max_body_size;
         let decompression_permits = self.decompression_permits.clone();
-        let pending_decompressions = self.pending_decompressions.clone();
         Box::pin(async move {
             let (mut parts, body) = req.into_parts();
 
@@ -142,10 +144,6 @@ where
             if compressed.content_length.is_some_and(|length| length > max_body_size as u64) {
                 return Ok(err_response(StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large"));
             }
-
-            let Ok(pending) = pending_decompressions.try_acquire_owned() else {
-                return Ok(err_response(StatusCode::TOO_MANY_REQUESTS, "Too many requests"));
-            };
 
             // HTTP/2 allows many concurrent streams per connection, so bound how many bodies are
             // decompressed and materialized at once to cap memory and CPU usage.
@@ -172,7 +170,7 @@ where
             };
 
             // Decompression is done; the RPC server's connection limit applies from here.
-            drop(pending);
+            drop(compressed);
 
             poll_fn(|cx| inner.poll_ready(cx)).await?;
             inner.call(HttpRequest::from_parts(parts, HttpBody::new(body))).await
@@ -209,12 +207,19 @@ where
             .get(http::header::CONTENT_ENCODING)
             .is_some_and(|encoding| encoding.as_bytes() != b"identity")
         {
+            // Reject before `tower_http` allocates a decoder for the body.
+            let Ok(pending) = self.pending_decompressions.clone().try_acquire_owned() else {
+                return Box::pin(async {
+                    Ok(err_response(StatusCode::TOO_MANY_REQUESTS, "Too many requests"))
+                });
+            };
             let content_length = req
                 .headers()
                 .get(http::header::CONTENT_LENGTH)
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.parse().ok());
-            req.extensions_mut().insert(CompressedBody { content_length });
+            req.extensions_mut()
+                .insert(CompressedBody { content_length, _pending: Arc::new(pending) });
 
             let (parts, body) = req.into_parts();
             req = HttpRequest::from_parts(
