@@ -45,8 +45,8 @@ jobs:
       - name: Checkout hive tests
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ethereum/hive
-          ref: master
+          repository: Soubhik-10/hive
+          ref: feat/reth-snap-v2
           path: hivetests
           persist-credentials: false
 
@@ -119,6 +119,8 @@ jobs:
             include:
               # failures tracked at https://github.com/paradigmxyz/reth/issues/14825
               - PingLargeRequestID
+          - sim: devp2p
+            limit: "^snap2$"
           - sim: ethereum/engine
             limit: engine-exchange-capabilities
           - sim: ethereum/engine
@@ -278,8 +280,8 @@ jobs:
       - name: Checkout hive tests
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ethereum/hive
-          ref: master
+          repository: Soubhik-10/hive
+          ref: feat/reth-snap-v2
           path: hivetests
           persist-credentials: false
 
