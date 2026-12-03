@@ -446,10 +446,11 @@ where
                 // After processing all transactions, process refunds
                 for item in &flattened_bundle {
                     if let Some(refund_percent) = item.refund_percent {
-                        // Calculate payout transaction fee
-                        let payout_tx_fee = basefee *
-                            U256::from(SBUNDLE_PAYOUT_MAX_COST) *
-                            U256::from(item.refund_payouts);
+                        // Saturates so a huge base fee override fails the profit check instead
+                        // of wrapping.
+                        let payout_tx_fee = basefee
+                            .saturating_mul(U256::from(SBUNDLE_PAYOUT_MAX_COST))
+                            .saturating_mul(U256::from(item.refund_payouts));
 
                         // Add gas used for payout transactions
                         total_gas_used += SBUNDLE_PAYOUT_MAX_COST * item.refund_payouts as u64;
