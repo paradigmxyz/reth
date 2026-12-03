@@ -1,7 +1,7 @@
 use super::frame_policy::RecentRootDependency;
 use crate::TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -43,6 +43,23 @@ pub struct FrameValidation {
     pub exclusive_payer: bool,
 }
 
+/// A recovered signer's code class and the admission share consumed by its use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FrameSignerDependency {
+    /// Address whose raw code was read after a paid recovery.
+    pub address: Address,
+    /// Whether the recovered digest equals the transaction's canonical signing hash.
+    pub canonical: bool,
+    /// Pay frame target, counted once per paymaster rather than per transaction.
+    pub paymaster: Option<Address>,
+    /// Whether empty code or a delegation indicator permitted this recovery.
+    pub permitted: bool,
+}
+
+// Admission policy sizes; the specification requires separate shares but fixes no counts.
+const MAX_PENDING_SIGNER_CANONICAL: usize = 64;
+const MAX_PENDING_SIGNER_OTHER: usize = 16;
+
 /// State addresses and slots observed by the validation prefix.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FrameDependencies {
@@ -54,6 +71,8 @@ pub struct FrameDependencies {
     pub mutable_code: Vec<Address>,
     /// Storage slots whose values can affect validation.
     pub storage: Vec<(Address, U256)>,
+    /// Paid recovered-signer reads, retained even when their call reverts.
+    pub signers: Vec<FrameSignerDependency>,
 }
 
 /// Indexed reservations for frame transactions.
@@ -68,6 +87,7 @@ pub struct FrameReservations {
     storage_address: AddressMap<B256Set>,
     expiry: BTreeMap<u64, B256Set>,
     recent_root_expiry: BTreeMap<u64, B256Set>,
+    signers: AddressMap<B256Set>,
 }
 
 /// Aggregate exposure held against one payer.
@@ -181,6 +201,34 @@ impl FrameReservations {
                 return Err("mutable code dependency capacity exceeded");
             }
         }
+        for signer in &metadata.dependencies.signers {
+            let mut owners = BTreeSet::new();
+            if let Some(hashes) = self.signers.get(&signer.address) {
+                for hash in hashes.iter().filter(|hash| Some(**hash) != replaces) {
+                    let frame = &self.frames[hash];
+                    for dependency in &frame.dependencies.signers {
+                        if dependency.address == signer.address &&
+                            dependency.canonical == signer.canonical &&
+                            dependency.paymaster.is_some() == signer.paymaster.is_some()
+                        {
+                            owners.insert((
+                                dependency.paymaster,
+                                dependency.paymaster.is_none().then_some(*hash),
+                            ));
+                        }
+                    }
+                }
+            }
+            owners.insert((signer.paymaster, signer.paymaster.is_none().then_some(hash)));
+            let limit = if signer.canonical {
+                MAX_PENDING_SIGNER_CANONICAL
+            } else {
+                MAX_PENDING_SIGNER_OTHER
+            };
+            if owners.len() > limit {
+                return Err("recovered signer dependency capacity exceeded");
+            }
+        }
         self.remove_inner(replaces);
         self.frames.insert(hash, metadata.clone());
         self.sender_nonce.insert((metadata.sender, metadata.sender_nonce), hash);
@@ -202,6 +250,9 @@ impl FrameReservations {
         }
         for a in metadata.dependencies.storage.iter().map(|(address, _)| *address) {
             self.storage_address.entry(a).or_default().insert(hash);
+        }
+        for signer in &metadata.dependencies.signers {
+            self.signers.entry(signer.address).or_default().insert(hash);
         }
         if let Some(t) = metadata.expires_at {
             self.expiry.entry(t).or_default().insert(hash);
@@ -263,6 +314,14 @@ impl FrameReservations {
                 }
             }
         }
+        for signer in &m.dependencies.signers {
+            if let Some(hashes) = self.signers.get_mut(&signer.address) {
+                hashes.remove(&hash);
+                if hashes.is_empty() {
+                    self.signers.remove(&signer.address);
+                }
+            }
+        }
         if let Some(t) = m.expires_at &&
             let Some(v) = self.expiry.get_mut(&t)
         {
@@ -297,6 +356,11 @@ impl FrameReservations {
         current_slot: Option<u64>,
     ) -> B256Set {
         let mut out = B256Set::default();
+        for address in changed.accounts.iter().chain(&changed.code) {
+            if let Some(hashes) = self.signers.get(address) {
+                out.extend(hashes.iter().copied());
+            }
+        }
         for a in &changed.accounts {
             if let Some(v) = self.accounts.get(a) {
                 out.extend(v.iter().copied())
@@ -349,6 +413,7 @@ mod tests {
                 accounts: vec![Address::repeat_byte(9), Address::repeat_byte(9)],
                 code: vec![],
                 mutable_code: vec![],
+                signers: vec![],
                 storage: vec![],
             },
             expires_at: None,
@@ -661,5 +726,57 @@ mod tests {
             put(&mut reservations, sender as u8, metadata).unwrap();
         }
         assert_eq!(reservations.code[&helper].len(), TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER + 1);
+    }
+
+    #[test]
+    fn recovered_signer_shares_are_separate_and_released_after_removal() {
+        let signer = Address::repeat_byte(0xf0);
+        let dependency = FrameSignerDependency {
+            address: signer,
+            canonical: false,
+            paymaster: None,
+            permitted: true,
+        };
+        let mut reservations = FrameReservations::default();
+        for n in 1..=MAX_PENDING_SIGNER_OTHER as u8 {
+            let mut metadata = m(n, 0, n, 1);
+            metadata.dependencies.signers.push(dependency);
+            put(&mut reservations, n, metadata).unwrap();
+        }
+        let mut next = m(0x80, 0, 0x80, 1);
+        next.dependencies.signers.push(dependency);
+        assert_eq!(
+            put(&mut reservations, 0x80, next.clone()),
+            Err("recovered signer dependency capacity exceeded")
+        );
+        next.dependencies.signers[0].canonical = true;
+        put(&mut reservations, 0x80, next).unwrap();
+        let touched = FrameDependencies { code: vec![signer], ..Default::default() };
+        assert_eq!(reservations.affected(&touched, 0, None).len(), MAX_PENDING_SIGNER_OTHER + 1);
+        reservations.remove(&B256::repeat_byte(1));
+        let mut replacement = m(0x81, 0, 0x81, 1);
+        replacement.dependencies.signers.push(dependency);
+        put(&mut reservations, 0x81, replacement).unwrap();
+        assert_eq!(reservations.affected(&touched, 0, None).len(), MAX_PENDING_SIGNER_OTHER + 1);
+    }
+
+    #[test]
+    fn paymaster_signer_share_counts_unique_paymasters() {
+        let signer = Address::repeat_byte(0xf0);
+        let paymaster = Address::repeat_byte(0xe0);
+        let mut reservations = FrameReservations::default();
+        for n in 1..=MAX_PENDING_SIGNER_OTHER as u8 + 1 {
+            let mut metadata = m(n, 0, n, 1);
+            metadata.dependencies.signers.push(FrameSignerDependency {
+                address: signer,
+                canonical: false,
+                paymaster: Some(paymaster),
+                permitted: true,
+            });
+            put(&mut reservations, n, metadata).unwrap();
+        }
+        assert_eq!(reservations.hashes().count(), MAX_PENDING_SIGNER_OTHER + 1);
+        let touched = FrameDependencies { accounts: vec![signer], ..Default::default() };
+        assert_eq!(reservations.affected(&touched, 0, None).len(), MAX_PENDING_SIGNER_OTHER + 1);
     }
 }
