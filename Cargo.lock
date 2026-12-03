@@ -8252,8 +8252,9 @@ dependencies = [
 
 [[package]]
 name = "reth-codecs"
-version = "0.8.2"
-source = "git+https://github.com/paradigmxyz/reth-core?rev=15c627dace6027a01c3bc5effe5f1a777f162a9d#15c627dace6027a01c3bc5effe5f1a777f162a9d"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bc1af14dd1c10c87669faa4fe11a3892d9c3a218ba10292932f96fb95836486"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -8271,8 +8272,9 @@ dependencies = [
 
 [[package]]
 name = "reth-codecs-derive"
-version = "0.8.2"
-source = "git+https://github.com/paradigmxyz/reth-core?rev=15c627dace6027a01c3bc5effe5f1a777f162a9d#15c627dace6027a01c3bc5effe5f1a777f162a9d"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d7654fa152aae1c073c54c798196df97cdad05fa563f08e86b55acfe71e465f"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -10078,8 +10080,9 @@ dependencies = [
 
 [[package]]
 name = "reth-primitives-traits"
-version = "0.8.2"
-source = "git+https://github.com/paradigmxyz/reth-core?rev=15c627dace6027a01c3bc5effe5f1a777f162a9d#15c627dace6027a01c3bc5effe5f1a777f162a9d"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "492f2f6818709cce850328ee353fe038cdd23342e011f4f2485c0b786c9c95af"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -10592,8 +10595,9 @@ dependencies = [
 
 [[package]]
 name = "reth-rpc-traits"
-version = "0.8.2"
-source = "git+https://github.com/paradigmxyz/reth-core?rev=15c627dace6027a01c3bc5effe5f1a777f162a9d#15c627dace6027a01c3bc5effe5f1a777f162a9d"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b69888ed87e86b5e39ce7faee3db685b643a0f17687182b031b1ab3b0e9d8713"
 dependencies = [
  "alloy-consensus",
  "alloy-network",
@@ -11180,8 +11184,9 @@ dependencies = [
 
 [[package]]
 name = "reth-zstd-compressors"
-version = "0.8.2"
-source = "git+https://github.com/paradigmxyz/reth-core?rev=15c627dace6027a01c3bc5effe5f1a777f162a9d#15c627dace6027a01c3bc5effe5f1a777f162a9d"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fce5b7d80a634903d336941cde0700ec238f91d1f8e4b99e6bce6097c98804b4"
 dependencies = [
  "zstd",
 ]
