@@ -185,10 +185,11 @@ async fn test_streaming_from_local_directory_ignores_subdirectories() {
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("mainnet-00000-5ec1ffb8.era1").into_boxed_path();
     fs::write(&file, CONTENTS_0).await.unwrap();
-    fs::write(folder.path().join("checksums.txt"), sha2::Sha256::digest(CONTENTS_0).encode_hex())
+    let checksum = sha2::Sha256::digest(CONTENTS_0).encode_hex();
+    fs::write(folder.path().join("checksums.txt"), format!("{checksum}\n{checksum}\n"))
         .await
         .unwrap();
-    fs::create_dir(folder.path().join("mainnet-00001-a5364e9a.ere")).await.unwrap();
+    fs::create_dir(folder.path().join("mainnet-00001-a5364e9a.era1")).await.unwrap();
 
     let mut stream = read_dir(folder.path().to_path_buf(), 0).unwrap();
     assert_eq!(stream.next().await.unwrap().unwrap(), file);

@@ -2,9 +2,9 @@
 
 use crate::e2s::{error::E2sError, types::Version};
 use std::{
-    fs::{DirEntry, File},
+    fs::File,
     io::{self, Read, Seek, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// Represents era file with generic content and identifier types
@@ -248,7 +248,7 @@ impl EraFileType {
     pub fn from_dir(dir: impl AsRef<Path>) -> io::Result<Option<Self>> {
         let mut found: Option<Self> = None;
         for entry in std::fs::read_dir(dir)? {
-            if let Some(era_type) = Self::from_dir_entry(&entry?)? {
+            if let Some(era_type) = Self::from_path(&entry?.path())? {
                 match found {
                     Some(existing) if existing != era_type => {
                         return Err(io::Error::new(
@@ -290,15 +290,20 @@ impl EraFileType {
     ///
     /// Returns `None` for unrecognized names, non-files, or missing targets. Other metadata errors
     /// are propagated.
-    pub fn from_dir_entry(entry: &DirEntry) -> io::Result<Option<Self>> {
-        let Some(era_type) = entry.file_name().to_str().and_then(Self::from_filename) else {
+    pub fn from_path(path: &Path) -> io::Result<Option<Self>> {
+        let Some(era_type) =
+            path.file_name().and_then(|name| name.to_str()).and_then(Self::from_filename)
+        else {
             return Ok(None);
         };
 
-        match entry.path().metadata() {
+        match path.metadata() {
             Ok(metadata) => Ok(metadata.is_file().then_some(era_type)),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err),
+            Err(source) => Err(io::Error::new(
+                source.kind(),
+                EraFileMetadataError { path: path.to_path_buf(), source },
+            )),
         }
     }
 }
@@ -309,6 +314,13 @@ pub fn format_hash(hash: Option<[u8; 4]>) -> String {
         Some(h) => format!("{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2], h[3]),
         None => "00000000".to_string(),
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("could not read metadata for {path}: {source}")]
+struct EraFileMetadataError {
+    path: PathBuf,
+    source: io::Error,
 }
 
 #[cfg(test)]

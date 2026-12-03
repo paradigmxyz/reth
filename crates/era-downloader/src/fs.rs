@@ -100,12 +100,9 @@ fn parse_era_entry(
     accept: &impl Fn(EraFileType) -> bool,
     on_other: &mut impl FnMut(&Path) -> eyre::Result<()>,
 ) -> eyre::Result<Option<(usize, Box<Path>)>> {
-    let entry = entry?;
-    let path = entry.path();
+    let path = entry?.path();
 
-    if EraFileType::from_dir_entry(&entry)
-        .map_err(|err| fs::FsPathError::metadata(err, &path))?
-        .is_some_and(accept) &&
+    if EraFileType::from_path(&path)?.is_some_and(accept) &&
         let Some(name) = path.file_name().and_then(|name| name.to_str())
     {
         let parts = name.split('-').collect::<Vec<_>>();
