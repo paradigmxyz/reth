@@ -341,9 +341,9 @@ async fn request_body_read_timeout_is_a_total_deadline_not_idle() {
         .await
         .unwrap();
 
-    // Send a byte every 100ms, under the 300ms timeout, for much longer than it. A per-request total
-    // deadline fires regardless and the server replies 408; a hypothetical per-byte idle timeout
-    // would keep being reset and never fire.
+    // Send a byte every 100ms, under the 300ms timeout, for much longer than it. A per-request
+    // total deadline fires regardless and the server replies 408; a hypothetical per-byte idle
+    // timeout would keep being reset and never fire.
     let trickle = tokio::spawn(async move {
         for _ in 0..200 {
             tokio::time::sleep(Duration::from_millis(100)).await;
