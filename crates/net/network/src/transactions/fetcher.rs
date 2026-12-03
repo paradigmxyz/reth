@@ -118,8 +118,8 @@ pub struct TransactionFetcher<N: NetworkPrimitives = EthNetworkPrimitives> {
     inflight: FuturesUnordered<InflightRequest<N::PooledTransaction>>,
     /// Number of tracked hashes that are part of an inflight request.
     num_fetching: usize,
-    /// Reused when verifying responses, so no sets are allocated per response.
-    scratch_requested: B256Set,
+    /// Reused when verifying responses, so no maps are allocated per response.
+    scratch_requested: B256Map<Candidate>,
     /// Reused when verifying responses, so no sets are allocated per response.
     scratch_delivered: B256Set,
     /// Reused when processing announcements, so no vector is allocated per announcement.
@@ -382,7 +382,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                 .min(SOFT_LIMIT_COUNT_HASHES_IN_GET_POOLED_TRANSACTIONS_REQUEST);
             let request_id = self.next_request_id;
             self.next_request_id += 1;
-            let hashes = self.pack_request(key, request_id, limit);
+            let (hashes, announced) = self.pack_request(key, request_id, limit);
             if hashes.is_empty() {
                 continue
             }
@@ -410,6 +410,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                         version: session.version(),
                         client_version: session.client_version.clone(),
                         hashes,
+                        announced,
                         response: rx,
                     });
                     sent += 1;
@@ -696,13 +697,20 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
     /// `max_hashes` hashes or the expected response size reaches the configured soft limit. A
     /// transaction that on its own exceeds the size limit is requested alone.
     ///
-    /// The returned hashes are marked as being fetched by the peer.
-    fn pack_request(&mut self, key: PeerKey, request_id: u64, max_hashes: usize) -> Vec<TxHash> {
+    /// The returned hashes are marked as being fetched by the peer, and returned with what the
+    /// peer announced for each of them.
+    fn pack_request(
+        &mut self,
+        key: PeerKey,
+        request_id: u64,
+        max_hashes: usize,
+    ) -> (Vec<TxHash>, Vec<Candidate>) {
         let max_bytes =
             self.config.soft_limit_byte_size_pooled_transactions_response_on_pack_request;
-        let Some(peer) = self.peers.get_mut(&key) else { return Vec::new() };
+        let Some(peer) = self.peers.get_mut(&key) else { return Default::default() };
 
         let mut hashes = Vec::with_capacity(peer.queue.len().min(max_hashes));
+        let mut announced = Vec::with_capacity(hashes.capacity());
         let mut bytes = 0usize;
 
         while let Some((hash, generation)) = peer.queue.pop_front() {
@@ -715,6 +723,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             };
             let Some(candidate) = entry.candidate_mut(key) else { continue };
             candidate.set_queued(false);
+            let candidate = *candidate;
             let size = candidate.request_size();
 
             // hashes that are being fetched elsewhere are queued again if that fetch fails
@@ -735,13 +744,14 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             self.num_fetching += 1;
             bytes = bytes.saturating_add(size);
             hashes.push(hash);
+            announced.push(candidate);
 
             if hashes.len() >= max_hashes {
                 break
             }
         }
 
-        hashes
+        (hashes, announced)
     }
 
     /// Reverts [`Self::pack_request`] for a request that could not be sent: the hashes are pending
@@ -788,14 +798,6 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         }
     }
 
-    /// Returns `false` if `tx` differs from the type or size `key` announced for it.
-    fn matches_announcement<T: SignedTransaction>(&self, key: PeerKey, tx: &T) -> bool {
-        self.hashes
-            .get(tx.tx_hash())
-            .and_then(|entry| entry.candidates.iter().find(|candidate| candidate.peer == key))
-            .is_none_or(|candidate| candidate.matches(tx))
-    }
-
     /// Processes a resolved request and returns the corresponding event.
     fn on_resolved(
         &mut self,
@@ -808,6 +810,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             version,
             client_version,
             hashes: requested,
+            announced,
             result,
         } = resolved;
 
@@ -823,13 +826,13 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             Ok(mut transactions) => {
                 let mut requested_set = std::mem::take(&mut self.scratch_requested);
                 requested_set.clear();
-                requested_set.extend(requested.iter().copied());
+                requested_set.extend(requested.iter().copied().zip(announced));
                 let unsolicited =
                     verify_response(&mut transactions, &requested_set, &mut delivered);
-                self.scratch_requested = requested_set;
                 // A response that contradicts the announcement fails as a whole, so the hashes are
                 // retried with other candidates.
-                mismatched = transactions.iter().any(|tx| !self.matches_announcement(key, tx));
+                mismatched = contradicts_announcement(&transactions, &requested_set);
+                self.scratch_requested = requested_set;
                 if mismatched {
                     delivered.clear();
                 }
@@ -1437,6 +1440,9 @@ struct InflightRequest<T> {
     client_version: Arc<str>,
     /// The requested hashes, in request order.
     hashes: Vec<TxHash>,
+    // What the peer announced for each requested hash, kept so the response is checked even if
+    // the peer disconnects or announces again before it resolves.
+    announced: Vec<Candidate>,
     response: oneshot::Receiver<RequestResult<PooledTransactions<T>>>,
 }
 
@@ -1454,6 +1460,7 @@ impl<T> Future for InflightRequest<T> {
             version: this.version,
             client_version: this.client_version.clone(),
             hashes: std::mem::take(&mut this.hashes),
+            announced: std::mem::take(&mut this.announced),
             result,
         })
     }
@@ -1468,6 +1475,7 @@ struct ResolvedRequest<T> {
     version: EthVersion,
     client_version: Arc<str>,
     hashes: Vec<TxHash>,
+    announced: Vec<Candidate>,
     result: RequestResult<PooledTransactions<T>>,
 }
 
@@ -1477,19 +1485,29 @@ struct ResolvedRequest<T> {
 /// that were dropped.
 fn verify_response<T: SignedTransaction>(
     transactions: &mut PooledTransactions<T>,
-    requested: &B256Set,
+    requested: &B256Map<Candidate>,
     delivered: &mut B256Set,
 ) -> usize {
     let mut unsolicited = 0;
     transactions.0.retain(|tx| {
         let hash = *tx.tx_hash();
-        if !requested.contains(&hash) {
+        if !requested.contains_key(&hash) {
             unsolicited += 1;
             return false
         }
         delivered.insert(hash)
     });
     unsolicited
+}
+
+/// Returns `true` if a requested transaction differs from the type or size its peer announced.
+fn contradicts_announcement<T: SignedTransaction>(
+    transactions: &PooledTransactions<T>,
+    requested: &B256Map<Candidate>,
+) -> bool {
+    transactions
+        .iter()
+        .any(|tx| requested.get(tx.tx_hash()).is_some_and(|candidate| !candidate.matches(tx)))
 }
 
 #[cfg(test)]
@@ -2109,6 +2127,36 @@ mod tests {
             assert_eq!(rig.fetcher.candidate_peers(&hash), vec![peer_b]);
             rig.dispatch();
             assert!(rig.take_request(peer_b).is_some());
+        }
+    }
+
+    #[test]
+    fn response_is_checked_against_the_announcement_it_was_requested_with() {
+        let txs = pooled_txs(1);
+        let hash = *txs[0].tx_hash();
+        let size = txs[0].encode_2718_len();
+
+        for disconnect in [true, false] {
+            let mut rig = Rig::new();
+            let peer_a = peer(1);
+            rig.add_peer(peer_a);
+            rig.announce_with_sizes(peer_a, [(hash, size + 9)]);
+            rig.dispatch();
+            let (_, response) = rig.take_request(peer_a).unwrap();
+            response.send(Ok(PooledTransactions(txs.clone()))).unwrap();
+
+            // the session closes, or the peer corrects its announcement, before the buffered
+            // response is processed
+            if disconnect {
+                rig.fetcher.on_peer_disconnected(&peer_a);
+            } else {
+                rig.announce_with_sizes(peer_a, [(hash, size)]);
+            }
+            let event = rig.next_event().unwrap();
+            assert!(
+                matches!(event, FetchEvent::AnnouncementMismatch { peer_id } if peer_id == peer_a),
+                "disconnect: {disconnect}"
+            );
         }
     }
 
