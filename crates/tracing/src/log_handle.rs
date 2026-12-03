@@ -75,7 +75,7 @@ pub fn log_handle_available() -> bool {
 /// - 5+: TRACE
 ///
 /// Updates all reloadable layers (stdout, file, etc.). The default directives that suppress noisy
-/// dependencies are kept, as they are at startup.
+/// dependencies are kept for nonzero levels, as they are at startup.
 ///
 /// Returns an error if no log handle is installed or if the reload fails.
 pub fn set_log_verbosity(level: usize) -> Result<(), String> {
@@ -93,6 +93,10 @@ pub fn set_log_verbosity(level: usize) -> Result<(), String> {
         4 => LevelFilter::DEBUG,
         _ => LevelFilter::TRACE,
     };
+
+    if level_filter == LevelFilter::OFF {
+        return guard.reload_all(|_| Ok(EnvFilter::default().add_directive(level_filter.into())));
+    }
 
     guard.reload_all(|_| filter_with_defaults(&level_filter.to_string()))
 }
@@ -181,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_pattern_restores_the_initial_filter() {
+    fn runtime_filters_can_restore_and_disable_logging() {
         let initial = EnvFilter::try_new("warn,reload_test=debug").unwrap();
         let (filter, handle) = reload::Layer::new(initial);
         install_log_handle(handle);
@@ -193,10 +197,14 @@ mod tests {
             emit();
             set_log_vmodule("").unwrap();
             emit();
-        });
 
-        // Under "error" nothing passes; the restored filter lets `reload_test` debug and the
-        // `discv5` warning through, exactly as it did before the first reload.
-        assert_eq!(*seen.lock().unwrap(), ["discv5::unit", "reload_test"]);
+            // The restored filter lets the same events through as before the reload.
+            assert_eq!(*seen.lock().unwrap(), ["discv5::unit", "reload_test"]);
+            seen.lock().unwrap().clear();
+
+            set_log_verbosity(0).unwrap();
+            tracing::warn!(target: "rustls", "suppressed at verbosity zero");
+            assert!(seen.lock().unwrap().is_empty());
+        });
     }
 }
