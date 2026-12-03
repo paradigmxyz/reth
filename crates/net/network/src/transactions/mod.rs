@@ -732,6 +732,17 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
 
             return
         };
+        // A session only decodes announcements of its own version, so another format was queued
+        // by an earlier session of the peer and must not be checked against this one.
+        if !msg.is_valid_for_version(peer.version) {
+            trace!(
+                peer_id = format!("{peer_id:#}"),
+                msg_version = ?msg.version(),
+                version = ?peer.version,
+                "discarding announcement from an earlier session"
+            );
+            return
+        }
         let client = peer.client_version.clone();
 
         if msg.is_empty() {
@@ -2980,6 +2991,18 @@ mod tests {
         tx_manager.peers.insert(peer_id_1, peer_1);
 
         assert!(pool.is_empty());
+
+        // An announcement in another version's format comes from an earlier session and is
+        // dropped.
+        tx_manager.on_network_tx_event(NetworkTransactionEvent::IncomingPooledTransactionHashes {
+            peer_id: peer_id_1,
+            msg: NewPooledTransactionHashes::Eth68(NewPooledTransactionHashes68 {
+                types: vec![0],
+                sizes: vec![txs[0].encode_2718_len()],
+                hashes: txs_hashes.clone(),
+            }),
+        });
+        assert_eq!(tx_manager.transaction_fetcher.num_hashes(), 0);
 
         tx_manager.on_network_tx_event(NetworkTransactionEvent::IncomingPooledTransactionHashes {
             peer_id: peer_id_1,
