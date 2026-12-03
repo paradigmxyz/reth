@@ -790,7 +790,7 @@ where
         T::ChainSpec: EthereumHardforks,
     {
         // ensure recorder runs upkeep periodically
-        install_prometheus_recorder().spawn_upkeep_on(self.task_executor());
+        install_prometheus_recorder().spawn_upkeep();
 
         let listen_addr = self.node_config().metrics.prometheus;
         if let Some(addr) = listen_addr {
