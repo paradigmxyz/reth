@@ -223,8 +223,7 @@ pub trait IndexEntry: Sized {
         );
         if declared_count != count as u64 {
             return Err(E2sError::Ssz(format!(
-                "Index entry has incorrect length: count {declared_count} does not match the \
-                 {count} stored offsets"
+                "Index entry count mismatch: declared {declared_count}, stored {count} offsets"
             )));
         }
 
@@ -235,19 +234,12 @@ pub trait IndexEntry: Sized {
                 .map_err(|_| E2sError::Ssz("Failed to read starting_number bytes".to_string()))?,
         );
 
-        // Extract all offsets
-        let mut offsets = Vec::with_capacity(count);
-        for i in 0..count {
-            let start = 8 + i * 8;
-            let end = start + 8;
-            let offset_bytes = &entry.data[start..end];
-            let offset = i64::from_le_bytes(
-                offset_bytes
-                    .try_into()
-                    .map_err(|_| E2sError::Ssz(format!("Failed to read offset {i} bytes")))?,
-            );
-            offsets.push(offset);
-        }
+        let offsets = entry.data[8..8 + offsets_bytes]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|chunk| i64::from_le_bytes(*chunk))
+            .collect();
 
         Ok(Self::new(starting_number, offsets))
     }
