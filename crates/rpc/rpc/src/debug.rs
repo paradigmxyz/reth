@@ -33,7 +33,7 @@ use reth_primitives_traits::{
 use reth_rpc_api::DebugApiServer;
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
-    helpers::{EthTransactions, TraceExt},
+    helpers::{EthTransactions, InspectedTx, TraceExt},
     AsEthApiError, BoundedCallMany, FromEthApiError, FromEvmError, RpcConvert, RpcNodeCore,
 };
 use reth_rpc_eth_types::{utils::CallManyBudget, EthApiError, StateCacheDb};
@@ -387,7 +387,6 @@ where
             };
 
         let (tx, tx_info) = transaction.split();
-        let tx_hash = *tx.tx_hash();
 
         // index should always be available because `transaction_and_block` only
         // returns transactions included in a block
@@ -395,21 +394,14 @@ where
             tx_info.index.expect("transaction_and_block only returns block transactions") as usize;
 
         // Replay counts the preceding logs, so only the BAL path needs receipts. If they are
-        // pruned, replay instead to keep block-level log indices.
+        // unavailable, replay instead to keep block-level log indices.
         let mut next_log_index = 0;
         if index > 0 && bal.is_some() {
-            match self
-                .eth_api()
-                .cache()
-                .get_receipts(block.hash())
-                .await
-                .map_err(Eth::Error::from_eth_err)?
-            {
-                Some(receipts) => {
-                    next_log_index =
-                        receipts.iter().take(index).map(|receipt| receipt.logs().len()).sum()
-                }
-                None => bal = None,
+            if let Ok(Some(receipts)) = self.eth_api().cache().get_receipts(block.hash()).await {
+                next_log_index =
+                    receipts.iter().take(index).map(|receipt| receipt.logs().len()).sum();
+            } else {
+                bal = None;
             }
         }
 
@@ -422,19 +414,19 @@ where
                 let limits =
                     ResponseBudget::new(&inspector, eth_api.eth_api_settings().max_response_size)
                         .limit(eth_api.trace_limits());
-                let inspector = tracer_interrupt.attach(inspector.with_limits(limits));
+                let mut inspector = tracer_interrupt.attach(inspector.with_limits(limits));
                 // configure env for the target transaction
                 let tx_env = eth_api.evm_config().tx_env(tx);
-                let (mut inspector, res, evm_env) = eth_api
-                    .inspect_transaction_in_block_with_hook(
+                let InspectedTx { mut inspector, result, evm_env } = eth_api
+                    .inspect_transaction_in_block(
                         &block,
                         &mut db,
-                        inspector,
+                        |replayed_logs| {
+                            inspector.set_next_log_index(next_log_index + replayed_logs);
+                            inspector
+                        },
                         index,
                         bal.as_deref(),
-                        |inspector, replayed_logs| {
-                            inspector.set_next_log_index(next_log_index + replayed_logs)
-                        },
                     )?;
                 let trace = inspector
                     .get_trace(
@@ -445,7 +437,7 @@ where
                         }),
                         &tx_env,
                         evm_env.block_env(),
-                        &res,
+                        &result,
                         &mut db,
                     )
                     .map_err(Eth::Error::from_eth_err)?;

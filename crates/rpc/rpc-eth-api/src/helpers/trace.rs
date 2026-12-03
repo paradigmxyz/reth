@@ -48,6 +48,22 @@ impl<Insp, EvmTypes: evm2::EvmTypes> TracingCtx<'_, Insp, EvmTypes> {
     }
 }
 
+/// Transaction executed by [`Trace::inspect_transaction_in_block`].
+pub struct InspectedTx<I, Evm: ConfigureEvm> {
+    /// Inspector used while executing the transaction.
+    pub inspector: I,
+    /// Execution result and detached state changes for the transaction.
+    pub result: TxResultWithStateFor<Evm>,
+    /// EVM environment of the transaction's block.
+    pub evm_env: EvmEnvFor<Evm>,
+}
+
+impl<I, Evm: ConfigureEvm> core::fmt::Debug for InspectedTx<I, Evm> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InspectedTx").finish_non_exhaustive()
+    }
+}
+
 /// Executes CPU heavy trace tasks.
 pub trait Trace: LoadState<Error: FromEvmError<Self::Evm>> + Call {
     /// Executes a transaction with the provided inspector without committing state changes.
@@ -172,10 +188,10 @@ pub trait Trace: LoadState<Error: FromEvmError<Self::Evm>> + Call {
             // we need to get the state of the parent block because we're essentially replaying the
             // block the transaction is included in
             self.spawn_with_state_at_block(block.parent_hash(), move |this, mut db| {
-                let (inspector, result, _) = this.inspect_transaction_in_block(
+                let InspectedTx { inspector, result, .. } = this.inspect_transaction_in_block(
                     &block,
                     &mut db,
-                    inspector,
+                    |_| inspector,
                     // index should always be available because `transaction_and_block` only
                     // returns transactions included in a block
                     tx_info.index.expect("transaction_and_block only returns block transactions")
@@ -235,41 +251,18 @@ pub trait Trace: LoadState<Error: FromEvmError<Self::Evm>> + Call {
     /// with [`BlockExecutor::set_block_access_index`]. Otherwise all transactions before the
     /// target transaction are replayed through the executor without inspection first.
     ///
+    /// The inspector is built right before the target runs, from the log count of the replayed
+    /// transactions (zero when a BAL is given).
+    ///
     /// Returns [`EthApiError::InvalidParams`] if the block has no transaction at that index.
-    #[expect(clippy::type_complexity)]
     fn inspect_transaction_in_block<I>(
         &self,
         block: &RecoveredBlock<BlockTy<Self::Primitives>>,
         db: &mut StateCacheDb,
-        inspector: I,
+        inspector: impl FnOnce(usize) -> I,
         target_tx_index: usize,
         bal: Option<&DecodedBal<Arc<EvmBal>>>,
-    ) -> Result<(I, TxResultWithStateFor<Self::Evm>, EvmEnvFor<Self::Evm>), Self::Error>
-    where
-        I: evm2::Inspector<EvmTypesFor<Self::Evm>> + 'static,
-    {
-        self.inspect_transaction_in_block_with_hook(
-            block,
-            db,
-            inspector,
-            target_tx_index,
-            bal,
-            |_, _| {},
-        )
-    }
-
-    /// Like [`Self::inspect_transaction_in_block`], but calls `before_inspect` right before the
-    /// target runs, with the log count of the replayed transactions (zero when a BAL is given).
-    #[expect(clippy::type_complexity)]
-    fn inspect_transaction_in_block_with_hook<I>(
-        &self,
-        block: &RecoveredBlock<BlockTy<Self::Primitives>>,
-        db: &mut StateCacheDb,
-        mut inspector: I,
-        target_tx_index: usize,
-        bal: Option<&DecodedBal<Arc<EvmBal>>>,
-        before_inspect: impl FnOnce(&mut I, usize),
-    ) -> Result<(I, TxResultWithStateFor<Self::Evm>, EvmEnvFor<Self::Evm>), Self::Error>
+    ) -> Result<InspectedTx<I, Self::Evm>, Self::Error>
     where
         I: evm2::Inspector<EvmTypesFor<Self::Evm>> + 'static,
     {
@@ -301,8 +294,8 @@ pub trait Trace: LoadState<Error: FromEvmError<Self::Evm>> + Call {
                 target_tx_index,
             )?;
         }
-        let replayed_logs = executor.receipts().iter().map(|receipt| receipt.logs().len()).sum();
-        before_inspect(&mut inspector, replayed_logs);
+        let inspector =
+            inspector(executor.receipts().iter().map(|receipt| receipt.logs().len()).sum());
         let (inspector, result) = executor
             .inspect_transaction_without_commit(target_tx, inspector)
             .map(|(inspector, output)| (inspector, output.into_result()))
@@ -310,7 +303,7 @@ pub trait Trace: LoadState<Error: FromEvmError<Self::Evm>> + Call {
         let cache = executor.evm_mut().take_state_cache();
         drop(executor);
         db.cache.merge(cache);
-        Ok((inspector, result, evm_env))
+        Ok(InspectedTx { inspector, result, evm_env })
     }
 
     /// Executes all transactions of a block up to a given index.
