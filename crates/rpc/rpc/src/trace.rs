@@ -29,7 +29,7 @@ use reth_rpc_api::{TraceAddressIndex, TraceApiServer};
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
     helpers::{LoadTransaction, RequestTraceBudget, Trace, TraceExt},
-    CallManyRequest, FromEthApiError, RpcNodeCore,
+    BoundedCallMany, FromEthApiError, RpcNodeCore,
 };
 use reth_rpc_eth_types::{
     cache::db::apply_block_overrides, error::EthApiError, utils::CallManyBudget, EthConfig,
@@ -758,18 +758,15 @@ where
     /// Handler for `trace_callMany`
     async fn trace_call_many(
         &self,
-        calls: CallManyRequest<Vec<(RpcTxReq<Eth::NetworkTypes>, HashSet<TraceType>)>>,
+        calls: BoundedCallMany<Vec<(RpcTxReq<Eth::NetworkTypes>, HashSet<TraceType>)>>,
         block_id: Option<BlockId>,
         state_overrides: Option<StateOverride>,
         block_overrides: Option<Box<BlockOverrides>>,
     ) -> RpcResult<Vec<TraceResults>> {
-        // Decoding is bounded by the call limit, so malformed input is rejected without waiting
-        // for a tracing permit.
-        let calls = calls.into_inner()?;
         let _permit = self.acquire_trace_permit().await;
         Self::trace_call_many(
             self,
-            calls,
+            calls.0,
             block_id,
             EvmOverrides::new(state_overrides, block_overrides),
         )
@@ -1386,7 +1383,7 @@ mod tests {
             assert!(response.get("error").is_none(), "{response}");
             assert_eq!(response["result"], serde_json::to_value(expected).unwrap());
         }
-        for (indices, data) in [
+        for (indices, message) in [
             (
                 serde_json::json!([0]),
                 "invalid type: integer `0`, expected a string at line 1 column 2",
@@ -1407,7 +1404,7 @@ mod tests {
             let response: serde_json::Value = serde_json::from_str(&response).unwrap();
             assert_eq!(
                 response["error"],
-                serde_json::json!({ "code": -32602, "message": "Invalid params", "data": data })
+                serde_json::json!({ "code": -32602, "message": message })
             );
         }
         assert!(api.trace_get(B256::ZERO, vec![]).await.unwrap().is_none());

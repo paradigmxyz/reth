@@ -428,7 +428,7 @@ where
         custody_columns: Option<B128>,
     ) -> EngineApiResult<ForkchoiceUpdated> {
         if let Some(custody_columns) = custody_columns {
-            self.inner.cell_custody.set_from_engine_api(custody_columns);
+            self.inner.cell_custody.set(BlobCellMask::new(custody_columns));
         }
         self.validate_and_execute_forkchoice(EngineApiMessageVersion::V4, state, payload_attrs)
             .await
@@ -457,7 +457,7 @@ where
         custody_columns: Option<B128>,
     ) -> EngineApiResult<ForkchoiceUpdatedResponseV2> {
         if let Some(custody_columns) = custody_columns {
-            self.inner.cell_custody.set_from_engine_api(custody_columns);
+            self.inner.cell_custody.set(BlobCellMask::new(custody_columns));
         }
 
         // Todo: Validate IL and populate `inclusion_list_satisfied` properly and test.
@@ -1190,6 +1190,11 @@ where
             return Err(EngineApiError::BlobRequestTooLarge { len: versioned_hashes.len() })
         }
 
+        // Spec requires returning `null` if syncing.
+        if (*self.inner.is_syncing)() {
+            return Ok(None)
+        }
+
         self.inner
             .tx_pool
             .get_blobs_for_versioned_hashes_v2(&versioned_hashes)
@@ -1230,8 +1235,7 @@ where
         versioned_hashes: Vec<B256>,
         indices_bitarray: B128,
     ) -> EngineApiResult<Option<Vec<Option<BlobCellsAndProofsV1>>>> {
-        // Engine API bitvectors encode the lowest cell indices in the first byte.
-        let cell_mask = BlobCellMask::from_bits(u128::from_le_bytes(indices_bitarray.into()));
+        let cell_mask = BlobCellMask::new(indices_bitarray);
         let current_timestamp =
             SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
         if !self.inner.chain_spec.is_osaka_active_at_timestamp(current_timestamp) {
@@ -1949,6 +1953,36 @@ mod tests {
         (handle, api)
     }
 
+    /// Builds an Osaka engine API whose network reports syncing.
+    fn setup_syncing_engine_api<Pool>(
+        tx_pool: Pool,
+    ) -> EngineApi<Arc<MockEthProvider>, EthEngineTypes, Pool, EthereumEngineValidator, ChainSpec>
+    where
+        Pool: TransactionPool + 'static,
+    {
+        let chain_spec: Arc<ChainSpec> =
+            Arc::new(ChainSpecBuilder::mainnet().osaka_activated().build());
+        let (to_engine, _engine_rx) = unbounded_channel::<BeaconEngineMessage<EthEngineTypes>>();
+        EngineApi::new(
+            Arc::new(MockEthProvider::default()),
+            chain_spec.clone(),
+            ConsensusEngineHandle::new(to_engine),
+            spawn_test_payload_service::<EthEngineTypes>().into(),
+            tx_pool,
+            Runtime::test(),
+            ClientVersionV1 {
+                code: ClientCode::RH,
+                name: "Reth".to_string(),
+                version: "v0.0.0-test".to_string(),
+                commit: "test".to_string(),
+            },
+            EngineCapabilities::default(),
+            EthereumEngineValidator::new(chain_spec),
+            false,
+            TestNetworkInfo { syncing: true },
+        )
+    }
+
     #[tokio::test]
     async fn engine_client_version_v1() {
         let client = ClientVersionV1 {
@@ -2530,31 +2564,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_blobs_v3_returns_null_when_syncing() {
-        let chain_spec: Arc<ChainSpec> =
-            Arc::new(ChainSpecBuilder::mainnet().osaka_activated().build());
-        let provider = Arc::new(MockEthProvider::default());
-        let payload_store = spawn_test_payload_service::<EthEngineTypes>();
-        let (to_engine, _engine_rx) = unbounded_channel::<BeaconEngineMessage<EthEngineTypes>>();
+    async fn get_blobs_v2_returns_null_when_syncing() {
+        let api = setup_syncing_engine_api(reth_transaction_pool::test_utils::testing_pool());
 
-        let api = EngineApi::new(
-            provider,
-            chain_spec.clone(),
-            ConsensusEngineHandle::new(to_engine),
-            payload_store.into(),
-            NoopTransactionPool::default(),
-            Runtime::test(),
-            ClientVersionV1 {
-                code: ClientCode::RH,
-                name: "Reth".to_string(),
-                version: "v0.0.0-test".to_string(),
-                commit: "test".to_string(),
-            },
-            EngineCapabilities::default(),
-            EthereumEngineValidator::new(chain_spec),
-            false,
-            TestNetworkInfo { syncing: true },
-        );
+        // The pool answers an empty request with an empty list, so only the syncing check
+        // makes the answer `null`.
+        let res = api.get_blobs_v2_metered(vec![]);
+        assert_matches!(res, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn get_blobs_v3_returns_null_when_syncing() {
+        let api = setup_syncing_engine_api(NoopTransactionPool::default());
 
         let res = api.get_blobs_v3_metered(vec![B256::ZERO]);
         assert_matches!(res, Ok(None));
@@ -2562,30 +2583,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_blobs_v4_returns_null_when_syncing() {
-        let chain_spec: Arc<ChainSpec> =
-            Arc::new(ChainSpecBuilder::mainnet().osaka_activated().build());
-        let provider = Arc::new(MockEthProvider::default());
-        let payload_store = spawn_test_payload_service::<EthEngineTypes>();
-        let (to_engine, _engine_rx) = unbounded_channel::<BeaconEngineMessage<EthEngineTypes>>();
-
-        let api = EngineApi::new(
-            provider,
-            chain_spec.clone(),
-            ConsensusEngineHandle::new(to_engine),
-            payload_store.into(),
-            NoopTransactionPool::default(),
-            Runtime::test(),
-            ClientVersionV1 {
-                code: ClientCode::RH,
-                name: "Reth".to_string(),
-                version: "v0.0.0-test".to_string(),
-                commit: "test".to_string(),
-            },
-            EngineCapabilities::default(),
-            EthereumEngineValidator::new(chain_spec),
-            false,
-            TestNetworkInfo { syncing: true },
-        );
+        let api = setup_syncing_engine_api(NoopTransactionPool::default());
 
         let res = api.get_blobs_v4_metered(vec![B256::ZERO], B128::from(1u128.to_le_bytes()));
         assert_matches!(res, Ok(None));
@@ -2626,7 +2624,7 @@ mod tests {
             finalized_block_hash: B256::ZERO,
         };
         let custody_columns = B128::from(0b1010u128.to_le_bytes());
-        let expected_custody_columns = B128::from(0b1010u128);
+        let expected_custody_columns = BlobCellMask::from_bits(0b1010);
 
         let api_task = tokio::spawn(async move {
             api.fork_choice_updated_v4(state, None, Some(custody_columns)).await
@@ -2702,7 +2700,7 @@ mod tests {
             ..Default::default()
         };
         let custody_columns = B128::from(0b1010u128.to_le_bytes());
-        let expected_custody_columns = B128::from(0b1010u128);
+        let expected_custody_columns = BlobCellMask::from_bits(0b1010);
 
         let api_task = tokio::spawn(async move {
             api.fork_choice_updated_v4(state, Some(payload_attributes), Some(custody_columns)).await

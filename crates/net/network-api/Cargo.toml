@@ -22,6 +22,7 @@ reth-ethereum-forks.workspace = true
 
 # ethereum
 alloy-consensus.workspace = true
+alloy-eips.workspace = true
 alloy-rpc-types-eth.workspace = true
 alloy-primitives = { workspace = true, features = ["getrandom"] }
 alloy-rpc-types-admin.workspace = true
@@ -48,4 +49,5 @@ serde = [
     "reth-ethereum-forks/serde",
     "alloy-consensus/serde",
     "alloy-rpc-types-eth/serde",
+    "alloy-eips/serde",
 ]

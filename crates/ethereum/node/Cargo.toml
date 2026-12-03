@@ -62,7 +62,6 @@ tokio-util.workspace = true
 # misc
 eyre.workspace = true
 ethereum_ssz.workspace = true
-ethereum_ssz_derive.workspace = true
 futures.workspace = true
 http-body-util.workspace = true
 serde.workspace = true
@@ -126,6 +125,7 @@ account-ext = [
     "reth-rpc-eth-api/account-ext",
     "evm2/account-ext",
     "reth-trie-common/account-ext",
+    "alloy-rpc-types-trace/account-ext",
 ]
 jit = ["reth-evm-ethereum/jit"]
 asm-keccak = [
