@@ -134,7 +134,7 @@ pub enum AsyncRuntimeFlavor {
     /// Polls native tasks on the calling thread.
     #[default]
     CurrentThread,
-    /// Polls native tasks on Tokio's worker pool. Unavailable on WebAssembly.
+    /// Polls native tasks on Tokio's worker pool. Unavailable on `WebAssembly`.
     #[cfg(not(target_family = "wasm"))]
     MultiThread,
 }
