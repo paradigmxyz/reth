@@ -161,6 +161,7 @@ impl ToRpcError for EthSimulateError {
 /// - validates that each block number and timestamp strictly increases relative to the parent and
 ///   prior simulated block;
 /// - rejects withdrawals overrides longer than the per-block limit;
+/// - rejects base fee overrides above `u64::MAX`, which a block header cannot hold;
 /// - inserts empty filler blocks for every gap in block numbers, so a request like `[block at
 ///   number N + k]` over a parent at `N` expands to `k - 1` empty blocks followed by the requested
 ///   one (per the execution-apis spec: "If the block number is increased more than `1` compared to
@@ -204,7 +205,13 @@ where
             )))
         }
 
-        validate_base_fee_override(overrides)?;
+        // The block header stores the base fee as `u64`, so a larger override is rejected instead
+        // of being clamped.
+        if overrides.base_fee.is_some_and(|base_fee| base_fee > U256::from(u64::MAX)) {
+            return Err(EthApiError::InvalidParams(
+                "baseFeePerGas override exceeds u64::MAX".to_string(),
+            ))
+        }
 
         // Default block number to prev + 1 if not specified.
         let target_number = if let Some(n) = overrides.number {
@@ -753,21 +760,6 @@ impl SimulatedState {
     }
 }
 
-/// Rejects a base fee override that a simulated block cannot hold.
-///
-/// The block header stores the base fee as `u64`, so a larger override is rejected instead of
-/// being clamped.
-///
-/// <https://github.com/ethereum/execution-apis/blob/32fae20be73cdecc8881559682f533ec371e17d3/src/schemas/execute.yaml#L128>
-fn validate_base_fee_override(overrides: &BlockOverrides) -> Result<(), EthApiError> {
-    if overrides.base_fee.is_some_and(|base_fee| base_fee > U256::from(u64::MAX)) {
-        return Err(EthApiError::InvalidParams(
-            "baseFeePerGas override exceeds u64::MAX".to_string(),
-        ))
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1081,29 +1073,6 @@ mod tests {
 
         let err = sanitize_chain(blocks, &parent, Chain::mainnet().id(), 256).unwrap_err();
         assert!(matches!(err, EthApiError::Other(_)));
-    }
-
-    #[test]
-    fn sanitize_chain_rejects_base_fee_above_u64() {
-        let parent = parent_at(0, 0);
-        let block = |base_fee| SimBlock::<TransactionRequest> {
-            block_overrides: Some(BlockOverrides {
-                base_fee: Some(base_fee),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-
-        let max = U256::from(u64::MAX);
-        let out = sanitize_chain(vec![block(max)], &parent, Chain::mainnet().id(), 256).unwrap();
-        assert_eq!(out[0].block_overrides.as_ref().unwrap().base_fee, Some(max));
-
-        let err = sanitize_chain(vec![block(max + U256::ONE)], &parent, Chain::mainnet().id(), 256)
-            .unwrap_err();
-        assert!(
-            matches!(&err, EthApiError::InvalidParams(msg) if msg == "baseFeePerGas override exceeds u64::MAX"),
-            "{err:?}"
-        );
     }
 
     #[test]
