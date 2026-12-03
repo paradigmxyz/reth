@@ -65,6 +65,9 @@ const MAX_CONCURRENT_VERIFICATIONS: usize = 4;
 /// Most announcing peers kept per transaction to fetch its cells from.
 const MAX_PROVIDERS_PER_TRANSACTION: usize = 16;
 
+/// Least peers announcing every column before a transaction is sampled, set by EIP-8070.
+const MIN_SAMPLE_PROVIDERS: usize = 2;
+
 /// How long a peer has to answer a `GetCells` request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -557,8 +560,8 @@ impl<T: PoolTransaction> Pending<T> {
     }
 
     // Returns whether the received columns and the providers' announced ones cover the target.
-    // Before its cells arrive, a sample also needs a provider with every column, so other
-    // samplers alone, which can hide the blobs, never complete it.
+    // Before its cells arrive, a sample also needs [`MIN_SAMPLE_PROVIDERS`] peers with every
+    // column, so other samplers alone, which can hide the blobs, never complete it.
     fn covers_target(&self) -> bool {
         if self.target.is_subset_of(self.tx.columns()) {
             return true
@@ -569,7 +572,11 @@ impl<T: PoolTransaction> Pending<T> {
             .fold(self.tx.columns(), |mask, (_, announced)| mask.union(*announced));
         self.target.is_subset_of(covered) &&
             (self.target == DATA_COLUMNS ||
-                self.providers.iter().any(|(_, announced)| *announced == BlobCellMask::ALL))
+                self.providers
+                    .iter()
+                    .filter(|(_, announced)| *announced == BlobCellMask::ALL)
+                    .count() >=
+                    MIN_SAMPLE_PROVIDERS)
     }
 }
 
@@ -775,14 +782,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sample_waits_for_a_peer_with_every_column() {
+    async fn sample_waits_for_two_peers_with_every_column() {
         let (tx, cells) = blob_tx_without_blobs(2);
         let hash = *tx.hash();
-        let (sampler, provider) = (PeerId::random(), PeerId::random());
+        let (sampler, first, second) = (PeerId::random(), PeerId::random(), PeerId::random());
         let (sampler_metadata, mut sampler_rx) = peer(sampler);
-        let (provider_metadata, _provider_rx) = peer(provider);
-        let peers =
-            HashMap::from_iter([(sampler, sampler_metadata), (provider, provider_metadata)]);
+        let (first_metadata, _first_rx) = peer(first);
+        let (second_metadata, _second_rx) = peer(second);
+        let peers = HashMap::from_iter([
+            (sampler, sampler_metadata),
+            (first, first_metadata),
+            (second, second_metadata),
+        ]);
         let target = BlobCellMask::from_bits(0b1111 << 70 | 1);
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FULL_FETCH_PERCENT);
         let mut cx = Context::from_waker(noop_waker_ref());
@@ -794,7 +805,12 @@ mod tests {
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         assert!(sampler_rx.try_recv().is_err());
 
-        fetcher.announce(hash, provider, BlobCellMask::ALL);
+        // Nor is one peer with every column.
+        fetcher.announce(hash, first, BlobCellMask::ALL);
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        assert!(sampler_rx.try_recv().is_err());
+
+        fetcher.announce(hash, second, BlobCellMask::ALL);
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut sampler_rx);
         assert_eq!(request.cell_mask(0).unwrap(), target);
@@ -1205,18 +1221,20 @@ mod tests {
         fetcher.drop_peer(&id);
         assert_eq!(next_transactions(&mut fetcher, &Peers::default()).await.len(), 1);
 
-        // So does a complete sample once its only provider with every column leaves.
+        // So does a complete sample once its providers with every column leave.
         let (tx, cells) = blob_tx_without_blobs(2);
         let hash = *tx.hash();
-        let (sampler, provider) = (PeerId::random(), PeerId::random());
+        let (sampler, first, second) = (PeerId::random(), PeerId::random(), PeerId::random());
         let target = BlobCellMask::from_bits(0b1111 << 70 | 1);
         fetcher.announce(hash, sampler, target);
-        fetcher.announce(hash, provider, BlobCellMask::ALL);
+        fetcher.announce(hash, first, BlobCellMask::ALL);
+        fetcher.announce(hash, second, BlobCellMask::ALL);
         fetcher.pending.get_mut(&hash).unwrap().target = target;
         assert!(fetcher.body(sampler, tx));
         fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(1);
         fetcher.on_response(hash, sampler, 1, Some(reply(hash, &cells, target)));
-        fetcher.drop_peer(&provider);
+        fetcher.drop_peer(&first);
+        fetcher.drop_peer(&second);
         assert_eq!(next_transactions(&mut fetcher, &Peers::default()).await.len(), 1);
     }
 
