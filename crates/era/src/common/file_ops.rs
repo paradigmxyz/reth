@@ -2,7 +2,7 @@
 
 use crate::e2s::{error::E2sError, types::Version};
 use std::{
-    fs::File,
+    fs::{DirEntry, File},
     io::{self, Read, Seek, Write},
     path::Path,
 };
@@ -248,11 +248,7 @@ impl EraFileType {
     pub fn from_dir(dir: impl AsRef<Path>) -> io::Result<Option<Self>> {
         let mut found: Option<Self> = None;
         for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            if let Some(name) = entry.file_name().to_str() &&
-                let Some(era_type) = Self::from_filename(name) &&
-                entry.path().is_file()
-            {
+            if let Some(era_type) = Self::from_dir_entry(&entry?)? {
                 match found {
                     Some(existing) if existing != era_type => {
                         return Err(io::Error::new(
@@ -289,6 +285,22 @@ impl EraFileType {
             Self::Era
         }
     }
+
+    /// Detects the ERA format of a regular file, following symbolic links.
+    ///
+    /// Returns `None` for unrecognized names, non-files, or missing targets. Other metadata errors
+    /// are propagated.
+    pub fn from_dir_entry(entry: &DirEntry) -> io::Result<Option<Self>> {
+        let Some(era_type) = entry.file_name().to_str().and_then(Self::from_filename) else {
+            return Ok(None);
+        };
+
+        match entry.path().metadata() {
+            Ok(metadata) => Ok(metadata.is_file().then_some(era_type)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 /// Format hash as hex string, or placeholder if none
@@ -302,6 +314,9 @@ pub fn format_hash(hash: Option<[u8; 4]>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn test_from_url_detection() {
@@ -390,9 +405,18 @@ mod tests {
         std::fs::write(dir.path().join("mainnet-00000-aaaaaaaa.era1"), b"x").unwrap();
         std::fs::create_dir(dir.path().join("mainnet-00000-bbbbbbbb.era")).unwrap();
 
-        assert_eq!(
-            EraFileType::from_dir(dir.path()).map_err(|err| err.kind()),
-            Ok(Some(EraFileType::Era1))
-        );
+        assert_eq!(EraFileType::from_dir(dir.path()).unwrap(), Some(EraFileType::Era1));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn from_dir_follows_file_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("archive");
+        std::fs::write(&target, b"x").unwrap();
+        symlink(target, dir.path().join("mainnet-00000-aaaaaaaa.era1")).unwrap();
+        symlink(dir.path().join("missing"), dir.path().join("mainnet-00000-bbbbbbbb.era")).unwrap();
+
+        assert_eq!(EraFileType::from_dir(dir.path()).unwrap(), Some(EraFileType::Era1));
     }
 }
