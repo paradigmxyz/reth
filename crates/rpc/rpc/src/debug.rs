@@ -1,4 +1,4 @@
-use alloy_consensus::{transaction::TxHashRef, BlockHeader};
+use alloy_consensus::{transaction::TxHashRef, BlockHeader, Sealable};
 use alloy_eips::{eip2718::Encodable2718, BlockId, BlockNumberOrTag};
 use alloy_genesis::ChainConfig;
 use alloy_primitives::{hex::decode, uint, Address, Bytes, B256, U256, U64};
@@ -20,6 +20,7 @@ use futures::Stream;
 use jsonrpsee::{core::RpcResult, PendingSubscriptionSink, SubscriptionMessage};
 use parking_lot::RwLock;
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
+use reth_consensus::ConsensusError;
 use reth_engine_primitives::ConsensusEngineEvent;
 use reth_errors::RethError;
 use reth_evm::{
@@ -28,7 +29,8 @@ use reth_evm::{
     BlockExecutionError, ConfigureEvm, DynDatabase, Evm, EvmEnv, EvmEnvFor,
 };
 use reth_primitives_traits::{
-    Block as BlockTrait, BlockBody, BlockTy, ReceiptWithBloom, RecoveredBlock,
+    constants::GAS_LIMIT_BOUND_DIVISOR, Block as BlockTrait, BlockBody, BlockTy, ReceiptWithBloom,
+    RecoveredBlock,
 };
 use reth_rpc_api::DebugApiServer;
 use reth_rpc_convert::RpcTxReq;
@@ -40,8 +42,8 @@ use reth_rpc_eth_types::{utils::CallManyBudget, EthApiError, StateCacheDb};
 use reth_rpc_server_types::{result::internal_rpc_err, ToRpcResult};
 use reth_storage_api::{
     BlockIdReader, BlockReaderIdExt, HashedPostStateProvider, HeaderProvider, ProviderBlock,
-    ReceiptProviderIdExt, StateProviderFactory, StateRootProvider, StorageRootProvider,
-    TransactionVariant,
+    ProviderHeader, ReceiptProviderIdExt, StateProviderFactory, StateRootProvider,
+    StorageRootProvider, TransactionVariant,
 };
 use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard, Runtime};
 use reth_transaction_pool::TransactionPool;
@@ -295,7 +297,9 @@ where
     ///
     /// This expects a rlp encoded block
     ///
-    /// Note, the parent of this block must be present, or it will fail.
+    /// Note, the parent of this block must be present, or it will fail. Unless the block is
+    /// already stored, its header must extend its parent: the next block number, a timestamp no
+    /// earlier than the parent's and a gas limit within the parent's bound or the RPC gas cap.
     ///
     /// The block is supplied by the caller, so its replay is bounded by a timeout of 30 seconds: no
     /// transaction starts after it expires, the request then fails with
@@ -311,6 +315,16 @@ where
         let block: ProviderBlock<Eth::Provider> = Decodable::decode(&mut rlp_block.as_ref())
             .map_err(BlockError::RlpDecodeRawBlock)
             .map_err(Eth::Error::from_eth_err)?;
+        // A stored header already passed consensus, which may allow gas limit changes the check
+        // doesn't, such as the London elasticity doubling.
+        if self
+            .provider()
+            .header(block.header().hash_slow())
+            .map_err(Eth::Error::from_eth_err)?
+            .is_none()
+        {
+            self.ensure_header_extends_parent(block.header())?;
+        }
 
         let evm_env = self
             .eth_api()
@@ -342,6 +356,47 @@ where
         .map_err(|_| {
             Eth::Error::from_eth_err(EthApiError::ExecutionTimedOut(RAW_BLOCK_TRACE_TIMEOUT))
         })?
+    }
+
+    /// Checks that a header consensus has not validated extends its parent, so the block is not
+    /// traced with a hardfork older than its parent's or a gas limit the chain wouldn't allow.
+    ///
+    /// The header must have the next block number and a timestamp no earlier than its parent's;
+    /// chains with sub-second blocks give consecutive blocks the same timestamp. Its gas limit may
+    /// exceed the parent's by the consensus bound, or reach the RPC gas cap.
+    fn ensure_header_extends_parent(
+        &self,
+        header: &ProviderHeader<Eth::Provider>,
+    ) -> Result<(), Eth::Error> {
+        let parent = self
+            .provider()
+            .header(header.parent_hash())
+            .map_err(Eth::Error::from_eth_err)?
+            .ok_or_else(|| EthApiError::HeaderNotFound(header.parent_hash().into()))?;
+        let max_gas_limit = parent
+            .gas_limit()
+            .saturating_add(parent.gas_limit() / GAS_LIMIT_BOUND_DIVISOR)
+            .max(self.eth_api().call_gas_limit());
+
+        let err = if parent.number().checked_add(1) != Some(header.number()) {
+            ConsensusError::ParentBlockNumberMismatch {
+                parent_block_number: parent.number(),
+                block_number: header.number(),
+            }
+        } else if header.timestamp() < parent.timestamp() {
+            ConsensusError::TimestampIsInPast {
+                parent_timestamp: parent.timestamp(),
+                timestamp: header.timestamp(),
+            }
+        } else if header.gas_limit() > max_gas_limit {
+            ConsensusError::GasLimitInvalidIncrease {
+                parent_gas_limit: parent.gas_limit(),
+                child_gas_limit: header.gas_limit(),
+            }
+        } else {
+            return Ok(())
+        };
+        Err(EthApiError::InvalidParams(err.to_string()).into())
     }
 
     /// Replays a block and returns the trace of each transaction.
@@ -885,16 +940,21 @@ where
     ///
     /// The block is either canonical or a bad block the engine rejected. Execution stops at the
     /// first transaction that is invalid on top of its predecessors, so the result for a bad block
-    /// holds the roots before that transaction.
+    /// holds the roots before that transaction. A bad block's header must extend its parent like a
+    /// raw block's, see [`Self::debug_trace_raw_block`].
     pub async fn intermediate_roots(&self, block_hash: B256) -> Result<Vec<B256>, Eth::Error> {
         let block = match self.eth_api().recovered_block(block_hash.into()).await? {
             Some(block) => block,
             None => {
-                self.inner
+                let block = self
+                    .inner
                     .bad_block_store
                     .get(block_hash)
                     .ok_or(EthApiError::HeaderNotFound(block_hash.into()))?
-                    .block
+                    .block;
+                // Bad blocks include blocks that failed header validation against their parent.
+                self.ensure_header_extends_parent(block.header())?;
+                block
             }
         };
         let evm_env = self.eth_api().evm_env_for_header(block.sealed_block().sealed_header())?;
@@ -1565,6 +1625,8 @@ where
             .bad_block_store
             .get(block_hash)
             .ok_or_else(|| internal_rpc_err("bad block not found in cache"))?;
+        // Bad blocks include blocks that failed header validation against their parent.
+        self.ensure_header_extends_parent(entry.block.header()).map_err(Into::into)?;
 
         let evm_env = self
             .eth_api()
@@ -1787,17 +1849,17 @@ mod tests {
     use reth_chainspec::{ChainSpec, ChainSpecBuilder};
     use reth_db_api::{tables, transaction::DbTxMut};
     use reth_db_common::init::init_genesis;
-    use reth_ethereum_primitives::{Block, BlockBody, Transaction};
+    use reth_ethereum_primitives::{Block, BlockBody, EthPrimitives, Transaction};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
-    use reth_primitives_traits::StorageEntry;
+    use reth_primitives_traits::{SealedBlock, StorageEntry};
     use reth_provider::test_utils::{
         create_test_provider_factory, create_test_provider_factory_with_chain_spec,
         ExtendedAccount, MockEthProvider, NoopProvider,
     };
-    use reth_rpc_eth_api::EthApiServer;
+    use reth_rpc_eth_api::{node::RpcNodeCoreAdapter, EthApiServer};
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
-    use reth_transaction_pool::test_utils::testing_pool;
+    use reth_transaction_pool::test_utils::{testing_pool, TestPool};
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
 
     #[tokio::test]
@@ -1983,6 +2045,133 @@ mod tests {
         debug_api(Some(1)).debug_trace_call(call, None, opts).await.unwrap();
     }
 
+    type MockDebugApi = DebugApi<
+        EthApi<
+            RpcNodeCoreAdapter<MockEthProvider, TestPool, NoopNetwork, EthEvmConfig>,
+            EthRpcConverter<ChainSpec>,
+        >,
+    >;
+
+    /// Parent of the blocks traced by the header tests: number 1 with a 30M gas limit.
+    fn header_test_parent() -> Header {
+        Header { number: 1, timestamp: 100, gas_limit: 30_000_000, ..Default::default() }
+    }
+
+    fn header_test_debug_api(
+        gas_cap: u64,
+        events: Vec<ConsensusEngineEvent<EthPrimitives>>,
+    ) -> MockDebugApi {
+        let provider = MockEthProvider::default();
+        let parent = header_test_parent();
+        provider.add_header(parent.hash_slow(), parent);
+        let eth_api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .gas_cap(gas_cap.into())
+        .build();
+        DebugApi::new(
+            eth_api,
+            BlockingTaskGuard::new(1),
+            &Runtime::test(),
+            futures::stream::iter(events),
+        )
+    }
+
+    /// Returns a child of [`header_test_parent`] changed by `f`.
+    fn header_test_block(f: impl FnOnce(&mut Header)) -> Block {
+        let parent = header_test_parent();
+        let mut header = Header {
+            parent_hash: parent.hash_slow(),
+            number: 2,
+            timestamp: parent.timestamp,
+            gas_limit: parent.gas_limit,
+            ..Default::default()
+        };
+        f(&mut header);
+        Block { header, body: Default::default() }
+    }
+
+    #[tokio::test]
+    async fn trace_raw_block_requires_header_to_extend_parent() {
+        let max_increase = 30_000_000 + 30_000_000 / GAS_LIMIT_BOUND_DIVISOR;
+        for (gas_cap, block, expected) in [
+            (1_000_000, header_test_block(|_| {}), None),
+            (1_000_000, header_test_block(|h| h.gas_limit = max_increase), None),
+            (100_000_000, header_test_block(|h| h.gas_limit = 100_000_000), None),
+            (
+                1_000_000,
+                header_test_block(|h| h.gas_limit = max_increase + 1),
+                Some("child gas_limit 30029297 exceeds the max allowed increase (30000000/1024)"),
+            ),
+            (
+                100_000_000,
+                header_test_block(|h| h.gas_limit = u64::MAX),
+                Some(
+                    "child gas_limit 18446744073709551615 exceeds the max allowed increase (30000000/1024)",
+                ),
+            ),
+            (
+                100_000_000,
+                header_test_block(|h| h.timestamp = 99),
+                Some("block timestamp 99 is in the past compared to the parent timestamp 100"),
+            ),
+            (
+                100_000_000,
+                header_test_block(|h| h.number = 3),
+                Some("block number 3 does not match parent block number 1"),
+            ),
+        ] {
+            let debug_api = header_test_debug_api(gas_cap, Vec::new());
+            let rlp_block = alloy_rlp::encode(&block).into();
+            let result = debug_api.debug_trace_raw_block(rlp_block, Default::default()).await;
+            match expected {
+                None => assert!(result.unwrap().is_empty()),
+                Some(expected) => assert_eq!(result.unwrap_err().to_string(), expected),
+            }
+        }
+
+        // A stored header passed consensus, so a gas limit jump past the bound still traces.
+        let block = header_test_block(|h| h.gas_limit = 60_000_000);
+        let debug_api = header_test_debug_api(1_000_000, Vec::new());
+        debug_api.provider().add_header(block.header.hash_slow(), block.header.clone());
+        let result =
+            debug_api.debug_trace_raw_block(alloy_rlp::encode(&block).into(), Default::default());
+        assert!(result.await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn trace_bad_block_requires_header_to_extend_parent() {
+        let block = SealedBlock::seal_slow(header_test_block(|h| h.gas_limit = u64::MAX));
+        let hash = block.hash();
+        let debug_api = header_test_debug_api(
+            100_000_000,
+            vec![ConsensusEngineEvent::InvalidBlock {
+                block: Box::new(block),
+                error: "invalid header".to_string(),
+            }],
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while debug_api.inner.bad_block_store.get(hash).is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let expected =
+            "child gas_limit 18446744073709551615 exceeds the max allowed increase (30000000/1024)";
+        let err = DebugApiServer::debug_trace_bad_block(&debug_api, hash, None).await.unwrap_err();
+        assert_eq!(err.code(), -32602);
+        assert_eq!(err.message(), expected);
+        let err =
+            DebugApiServer::debug_intermediate_roots(&debug_api, hash, None).await.unwrap_err();
+        assert_eq!(err.code(), -32602);
+        assert_eq!(err.message(), expected);
+    }
+
     #[cfg(feature = "js-tracer")]
     fn js_tracer_opts(timeout: Option<&str>) -> GethDebugTracingOptions {
         GethDebugTracingOptions {
@@ -2079,7 +2268,7 @@ mod tests {
         ));
         init_genesis(&factory).unwrap();
         let provider = factory.latest().unwrap();
-        let proof = provider.proof(Default::default(), address, &slots).unwrap();
+        let proof = provider.proof(address, &slots).unwrap();
         let mut state = evm2::evm::CacheDB::<evm2::evm::EmptyDB>::default();
         state.cache.accounts.insert(address, None);
         state.cache.storage.entry(address).or_default().wipe();

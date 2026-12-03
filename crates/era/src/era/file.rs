@@ -113,13 +113,15 @@ impl<R: Read + Seek> BeaconBlockIterator<R> {
                 }
                 SLOT_INDEX => {
                     let slot_index = SlotIndex::from_entry(&entry)?;
-                    // if we haven't seen the state yet, the slot index is for blocks,
-                    // if we have seen the state, the slot index is for the state
+                    // Both slot indices follow the state: the last one is the state index and
+                    // the one before it, absent in a genesis era, is the block index.
                     if self.state.is_none() {
-                        self.block_slot_index = Some(slot_index);
-                    } else {
-                        self.state_slot_index = Some(slot_index);
+                        return Err(E2sError::Ssz("Slot index before the state entry".to_string()));
                     }
+                    if self.block_slot_index.is_some() {
+                        return Err(E2sError::Ssz("More than two slot index entries".to_string()));
+                    }
+                    self.block_slot_index = self.state_slot_index.replace(slot_index);
                 }
                 _ => {
                     self.other_entries.push(entry);
@@ -184,9 +186,8 @@ impl<R: Read + Seek> EraReader<R> {
             group.add_entry(entry);
         }
 
-        let (start_slot, slot_count) = group.slot_range();
-
-        let id = EraId::new(network_name, start_slot, slot_count);
+        // The state slot index identifies the era, the block index starts one era earlier.
+        let id = EraId::new(network_name, group.state_slot_index.starting_slot, group.slot_count());
 
         Ok(EraFile::new(group, id))
     }
@@ -333,5 +334,74 @@ impl<W: Write> EraWriter<W> {
             self.write_version()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        common::file_ops::EraFileId,
+        e2s::types::IndexEntry,
+        test_utils::{create_beacon_block, create_beacon_state},
+    };
+    use std::io::Cursor;
+
+    fn write_era(file: &EraFile) -> Vec<u8> {
+        let mut buf = Vec::new();
+        EraWriter::new(&mut buf).write_file(file).unwrap();
+        buf
+    }
+
+    fn read_era(bytes: &[u8]) -> Result<EraFile, E2sError> {
+        EraReader::new(Cursor::new(bytes)).read("mainnet".into())
+    }
+
+    #[test]
+    fn read_keeps_block_slot_index() {
+        let blocks = vec![create_beacon_block(10), create_beacon_block(15)];
+        let block_index = SlotIndex::new(8192, vec![8, 30]);
+        let state_index = SlotIndex::new(16384, vec![60]);
+        let group = EraGroup::with_block_index(
+            blocks,
+            create_beacon_state(50),
+            block_index.clone(),
+            state_index.clone(),
+        );
+        let bytes = write_era(&EraFile::new(group, EraId::new("mainnet", 16384, 2)));
+
+        let read = read_era(&bytes).unwrap();
+
+        assert_eq!(read.group.slot_index, Some(block_index));
+        assert_eq!(read.group.state_slot_index, state_index);
+        assert_eq!(read.id.era_number(), 2);
+        assert_eq!(write_era(&read), bytes);
+    }
+
+    #[test]
+    fn read_genesis_has_no_block_slot_index() {
+        let state_index = SlotIndex::new(0, vec![16]);
+        let group = EraGroup::new(Vec::new(), create_beacon_state(50), state_index.clone());
+        let file = EraFile::new(group, EraId::new("mainnet", 0, 0));
+
+        let read = read_era(&write_era(&file)).unwrap();
+
+        assert_eq!(read.group.slot_index, None);
+        assert_eq!(read.group.state_slot_index, state_index);
+        assert_eq!(read.id.era_number(), 0);
+    }
+
+    #[test]
+    fn read_rejects_misplaced_slot_index() {
+        let group = EraGroup::new(Vec::new(), create_beacon_state(50), SlotIndex::new(0, vec![16]));
+        let mut third = write_era(&EraFile::new(group, EraId::new("mainnet", 0, 0)));
+        SlotIndex::new(0, vec![8]).to_entry().write(&mut third).unwrap();
+        SlotIndex::new(0, vec![8]).to_entry().write(&mut third).unwrap();
+        assert!(read_era(&third).is_err());
+
+        let mut before_state = b"e2\0\0\0\0\0\0".to_vec();
+        SlotIndex::new(0, vec![8]).to_entry().write(&mut before_state).unwrap();
+        create_beacon_state(50).to_entry().write(&mut before_state).unwrap();
+        assert!(read_era(&before_state).is_err());
     }
 }

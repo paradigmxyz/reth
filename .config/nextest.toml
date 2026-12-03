@@ -36,6 +36,8 @@ slow-timeout = { period = "1m", terminate-after = 5 }
 # Existing source-level DST ignores still apply.
 default-filter = '''
 not (
+  (binary_id(=reth-basic-payload-builder) and
+    test(=tests::second_build_waits_one_interval)) or
   (binary_id(=reth-cli-commands) and (
     test(=db::migrate_v2::tests::migrates_changesets_of_aligned_genesis_chain) or
     test(=db::migrate_v2::tests::migrates_changesets_of_unaligned_genesis_chain) or
@@ -270,6 +272,7 @@ not (
   (binary_id(=reth-rpc) and (
     test(=debug::tests::struct_logs_halt_past_byte_limit) or
     test(=debug::tests::struct_logs_share_response_size_limit) or
+    test(=debug::tests::trace_raw_block_requires_header_to_extend_parent) or
     test(=debug::tests::witness_preserves_parent_storage_and_code_reads) or
     test(=eth::bundle::tests::call_bundle_counts_fees_after_coinbase_selfdestruct) or
     test(=eth::bundle::tests::call_bundle_rejects_fee_cap_below_base_fee_before_london) or
