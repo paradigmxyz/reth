@@ -1953,7 +1953,7 @@ mod tests {
         })
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn gap_rewind_matches_per_block_rewind() {
         const TIP: BlockNumber = 8;
         let ranges: Vec<_> =
@@ -1966,7 +1966,7 @@ mod tests {
         assert!(has_transient_nodes, "no transient nodes in the ranges");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn gap_rewind_matches_per_block_rewind_across_windows() {
         // Ranges longer than `MAX_GAP_WINDOW` blocks are rewound in several windows.
         const TIP: BlockNumber = MAX_GAP_WINDOW + 6;
