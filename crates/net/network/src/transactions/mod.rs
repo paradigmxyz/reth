@@ -1631,8 +1631,8 @@ where
         }
     }
 
-    // Keeps a verified blob transaction the pool turned away for a nonce gap until the previous
-    // nonce of its sender is imported, or imports it again if that nonce arrived since.
+    /// Keeps a verified blob transaction the pool turned away for a nonce gap until the previous
+    /// nonce of its sender is imported, or imports it again if that nonce arrived since.
     fn on_blob_nonce_gap(&mut self, peer_id: PeerId, tx: Box<Pool::Transaction>) {
         let (sender, nonce) = (tx.sender(), tx.nonce());
         if nonce > 0 && self.pool.get_transaction_by_sender_and_nonce(sender, nonce - 1).is_some() {
@@ -1642,8 +1642,8 @@ where
         }
     }
 
-    // Imports the blob transaction waiting for the nonce after the imported transaction `hash`,
-    // if any. `imported` is the transaction if it came from the blob fetcher.
+    /// Imports the blob transaction waiting for the nonce after the imported transaction `hash`,
+    /// if any. `imported` is the transaction if it came from the blob fetcher.
     fn import_next_nonce_gapped(
         &mut self,
         hash: TxHash,
@@ -3209,6 +3209,25 @@ mod tests {
         tx_manager.on_batch_import_result(vec![Err(err)]);
         assert!(tx_manager.importing_blob_txs.is_empty());
         assert!(tx_manager.nonce_gapped_blob_txs.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blob_txs_checked_together_are_imported_in_nonce_order() {
+        let (mut tx_manager, _network) = new_tx_manager().await;
+        let first = MockTransaction::eip4844();
+        let second = first.next();
+
+        tx_manager.import_verified_blob_transactions(vec![
+            (PeerId::ZERO, second.clone()),
+            (PeerId::ZERO, first),
+        ]);
+        let results = tx_manager.pool_imports.next().await.unwrap();
+        assert!(results.iter().all(Result::is_ok));
+        tx_manager.on_batch_import_result(results);
+        // Neither a retry nor a kept copy is left behind.
+        assert!(tx_manager.pool_imports.is_empty());
+        assert!(tx_manager.importing_blob_txs.is_empty());
+        assert!(tx_manager.pool.contains(second.hash()));
     }
 
     #[tokio::test(flavor = "multi_thread")]
