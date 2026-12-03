@@ -15,21 +15,15 @@ use tower_http::decompression::{
 };
 use tracing::debug;
 
-/// Maximum number of request bodies that may be decompressed concurrently.
-///
-/// Each in-flight decompression can materialize up to the configured maximum body size, so this
-/// bounds decompression memory at `MAX_CONCURRENT_DECOMPRESSIONS * max_body_size` (120 MiB with
-/// the default 15 MiB request size limit). Decompressed bodies handed to the RPC server are then
-/// bounded by its connection limit, like uncompressed ones.
+/// Maximum number of request bodies decompressed concurrently, bounding decompression memory at
+/// `MAX_CONCURRENT_DECOMPRESSIONS * max_body_size`.
 const MAX_CONCURRENT_DECOMPRESSIONS: usize = 8;
 
-/// Maximum number of compressed requests that may hold or wait for a decompression permit.
-///
-/// Each one already owns a decoder and is not yet counted against the RPC server's connection
-/// limit, so requests beyond this bound are rejected instead of queued.
+/// Maximum number of compressed requests holding or waiting for a decompression permit; each owns
+/// a decoder outside the RPC connection limit, so excess requests are rejected.
 const MAX_PENDING_DECOMPRESSIONS: usize = 4 * MAX_CONCURRENT_DECOMPRESSIONS;
 
-/// Maximum time to wait for a decompression permit and read and decompress the request body.
+/// Maximum time to wait for a decompression permit and read the request body.
 const DECOMPRESSION_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// This layer is a wrapper around [`tower_http::decompression::RequestDecompressionLayer`] that
