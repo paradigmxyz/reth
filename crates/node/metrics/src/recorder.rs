@@ -124,20 +124,16 @@ impl PrometheusRecorder {
         #[cfg(all(feature = "fuzz", dst))]
         {
             let handle = self.handle.clone();
-            executor.spawn_with_graceful_shutdown_signal(move |shutdown| {
+            executor.spawn_task(
                 async move {
-                    tokio::pin!(shutdown);
                     loop {
-                        reth_concurrency::_async::select! {
-                            biased;
-                            _guard = &mut shutdown => break,
-                            () = reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(5)) => {
-                                handle.run_upkeep();
-                            }
-                        }
+                        reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(5))
+                            .await;
+                        handle.run_upkeep();
                     }
-                }.in_current_span()
-            });
+                }
+                .in_current_span(),
+            );
         }
     }
 
