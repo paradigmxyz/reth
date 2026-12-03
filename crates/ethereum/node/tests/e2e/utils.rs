@@ -14,6 +14,7 @@ use reqwest::{header, RequestBuilder, Response, StatusCode};
 use reth_e2e_test_utils::{node::Finality, wallet::Wallet, NodeHelperType};
 use reth_ethereum_primitives::TxType;
 use reth_node_ethereum::EthereumNode;
+use reth_primitives_traits::BlockBody;
 use reth_rpc_builder::auth::AuthServerHandle;
 use reth_rpc_layer::secret_to_bearer_header;
 use ssz::{Decode, Encode};
@@ -110,9 +111,16 @@ pub(crate) async fn advance_with_random_transactions(
             }
         }
 
-        node.advance_block().await?;
+        let payload = node.advance_block().await?;
 
         for pending in pending {
+            // Transactions re-added after a reorg, here or by a peer that gossips them, can replace
+            // ours at the same nonce or, if underpriced, hold back ours at later nonces, so only
+            // wait for the transactions the block included.
+            if !payload.block().body().contains_transaction(pending.tx_hash()) {
+                continue
+            }
+
             let receipt = pending.get_receipt().await?;
             if let Some(address) = receipt.contract_address {
                 call_destinations.push(address);
