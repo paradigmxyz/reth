@@ -299,12 +299,15 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 return
             }
             *self.added_by_peer.entry(peer).or_default() += 1;
-            let target =
-                fetch_target(self.custody.get(), self.full_fetch_percent, &mut rand::rng());
-            if target != DATA_COLUMNS {
+            let custody = self.custody.get();
+            let target = fetch_target(custody, self.full_fetch_percent, &mut rand::rng());
+            let keep = if target == DATA_COLUMNS {
+                target
+            } else {
                 self.metrics.sampled.increment(1);
-            }
-            self.pending.insert(hash, Pending::new(peer, now, target));
+                custody
+            };
+            self.pending.insert(hash, Pending::new(peer, now, target, keep));
         }
         let Some(pending) = self.pending.get_mut(&hash) else { return };
         let target = pending.target;
@@ -420,7 +423,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 release(&mut self.bytes, &mut self.bytes_by_peer, &tx);
                 pending.state = State::Verifying;
                 queued = true;
-                self.verifications.push(Box::pin(verify(hash, tx)));
+                self.verifications.push(Box::pin(verify(hash, tx, pending.keep)));
             }
         }
         queued
@@ -477,8 +480,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
 async fn verify<T: PoolTransaction + 'static>(
     hash: B256,
     tx: UnverifiedBlobTx<T>,
+    keep: BlobCellMask,
 ) -> (B256, Option<(PeerId, T)>) {
-    let result = tokio::task::spawn_blocking(move || tx.verify()).await.ok().flatten();
+    let result = tokio::task::spawn_blocking(move || tx.verify(keep)).await.ok().flatten();
     (hash, result)
 }
 
@@ -515,6 +519,8 @@ struct Pending<T> {
     providers: Vec<(PeerId, BlobCellMask)>,
     // The columns to fetch: the data columns, or the sampled ones.
     target: BlobCellMask,
+    // The columns kept once checked: the target without a sample's random column.
+    keep: BlobCellMask,
     // Whether a request is in flight or its cells are being checked.
     state: State,
     // Its body and cells, taken out for the check.
@@ -522,12 +528,13 @@ struct Pending<T> {
 }
 
 impl<T: PoolTransaction> Pending<T> {
-    fn new(added_by: PeerId, created: Instant, target: BlobCellMask) -> Self {
+    fn new(added_by: PeerId, created: Instant, target: BlobCellMask, keep: BlobCellMask) -> Self {
         Self {
             created,
             added_by,
             providers: Vec::new(),
             target,
+            keep,
             state: State::Idle,
             tx: UnverifiedBlobTx::default(),
         }
@@ -794,13 +801,15 @@ mod tests {
             (first, first_metadata),
             (second, second_metadata),
         ]);
-        let target = BlobCellMask::from_bits(0b1111 << 70 | 1);
+        let custody = BlobCellMask::from_bits(0b1111 << 70);
+        let target = custody.union(BlobCellMask::from_bits(1));
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FULL_FETCH_PERCENT);
         let mut cx = Context::from_waker(noop_waker_ref());
 
         // Another sampler holding the target isn't enough to sample.
         fetcher.announce(hash, sampler, target);
-        fetcher.pending.get_mut(&hash).unwrap().target = target;
+        let pending = fetcher.pending.get_mut(&hash).unwrap();
+        (pending.target, pending.keep) = (target, custody);
         assert!(fetcher.body(sampler, tx));
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         assert!(sampler_rx.try_recv().is_err());
@@ -816,7 +825,8 @@ mod tests {
         assert_eq!(request.cell_mask(0).unwrap(), target);
         response.send(Ok(reply(hash, &cells, target))).unwrap();
         let [(_, tx)] = next_transactions(&mut fetcher, &peers).await.try_into().unwrap();
-        assert_eq!(tx.blob_cell_availability().unwrap().get(), target);
+        // The random column was checked, but only the custody columns are kept and announced.
+        assert_eq!(tx.blob_cell_availability().unwrap().get(), custody);
         assert!(fetcher.pending.is_empty());
     }
 
@@ -1225,11 +1235,13 @@ mod tests {
         let (tx, cells) = blob_tx_without_blobs(2);
         let hash = *tx.hash();
         let (sampler, first, second) = (PeerId::random(), PeerId::random(), PeerId::random());
-        let target = BlobCellMask::from_bits(0b1111 << 70 | 1);
+        let custody = BlobCellMask::from_bits(0b1111 << 70);
+        let target = custody.union(BlobCellMask::from_bits(1));
         fetcher.announce(hash, sampler, target);
         fetcher.announce(hash, first, BlobCellMask::ALL);
         fetcher.announce(hash, second, BlobCellMask::ALL);
-        fetcher.pending.get_mut(&hash).unwrap().target = target;
+        let pending = fetcher.pending.get_mut(&hash).unwrap();
+        (pending.target, pending.keep) = (target, custody);
         assert!(fetcher.body(sampler, tx));
         fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(1);
         fetcher.on_response(hash, sampler, 1, Some(reply(hash, &cells, target)));
