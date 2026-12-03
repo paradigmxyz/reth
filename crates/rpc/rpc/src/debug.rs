@@ -39,9 +39,8 @@ use reth_rpc_eth_api::{
 use reth_rpc_eth_types::{utils::CallManyBudget, EthApiError, StateCacheDb};
 use reth_rpc_server_types::{result::internal_rpc_err, ToRpcResult};
 use reth_storage_api::{
-    BlockIdReader, BlockReaderIdExt, HashedPostStateProvider, HeaderProvider, ProviderBlock,
-    ReceiptProviderIdExt, StateProviderFactory, StateRootProvider, StorageRootProvider,
-    TransactionVariant,
+    BlockReaderIdExt, HashedPostStateProvider, ProviderBlock, ReceiptProviderIdExt,
+    StateProviderFactory, StateRootProvider, StorageRootProvider, TransactionVariant,
 };
 use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard, Runtime};
 use reth_transaction_pool::TransactionPool;
@@ -1011,18 +1010,11 @@ where
 {
     /// Handler for `debug_getRawHeader`
     async fn raw_header(&self, block_id: BlockId) -> RpcResult<Bytes> {
-        let header = match block_id {
-            BlockId::Hash(hash) => self.provider().header(hash.into()).to_rpc_result()?,
-            BlockId::Number(number_or_tag) => {
-                let number = self
-                    .provider()
-                    .convert_block_number(number_or_tag)
-                    .to_rpc_result()?
-                    .ok_or(EthApiError::HeaderNotFound(block_id))?;
-                self.provider().header_by_number(number).to_rpc_result()?
-            }
-        }
-        .ok_or(EthApiError::HeaderNotFound(block_id))?;
+        let header = self
+            .provider()
+            .header_by_id(block_id)
+            .to_rpc_result()?
+            .ok_or(EthApiError::HeaderNotFound(block_id))?;
 
         let mut res = Vec::new();
         header.encode(&mut res);
