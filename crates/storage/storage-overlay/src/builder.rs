@@ -182,7 +182,8 @@ impl ExecutionOverlay {
     #[inline]
     pub(crate) fn account(&self, address: &Address) -> Option<Option<Account>> {
         if let Some(index) = &self.index {
-            return index.accounts.get(address)?.info
+            #[allow(clippy::clone_on_copy)]
+            return index.accounts.get(address)?.info.clone()
         }
         let account = self.states.first()?.bundle_state().state().get(address)?;
         (account.info != account.original_info).then(|| account.info.as_ref().map(Account::from))
@@ -380,7 +381,7 @@ impl ExecutionOverlayIndex {
 }
 
 /// An account in an [`ExecutionOverlayIndex`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct IndexedAccount {
     /// Account info from the newest block that changed it, or `None` if no block did.
     info: Option<Option<Account>>,
