@@ -624,8 +624,8 @@ where
     #[allow(clippy::clone_on_copy)]
     fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
         let (overlay, historical_fallback) = self.execution_overlay()?;
-        if let Some(account) = overlay.accounts().get(address) {
-            return Ok(account.as_ref().map(Account::from))
+        if let Some(account) = overlay.account(address) {
+            return Ok(account)
         }
         if let Some(historical_fallback) = historical_fallback {
             if let Some(state_reverts) = self.historical_state_reverts(historical_fallback) {
@@ -753,7 +753,7 @@ where
         code_hash: &B256,
     ) -> ProviderResult<Option<reth_primitives_traits::Bytecode>> {
         let (overlay, _) = self.execution_overlay()?;
-        if let Some(bytecode) = overlay.code_hashes().get(code_hash) {
+        if let Some(bytecode) = overlay.bytecode(code_hash) {
             return Ok(Some(reth_primitives_traits::Bytecode(bytecode.clone())));
         }
         self.provider()
@@ -1335,7 +1335,7 @@ mod tests {
         ExecutionOverlay, OverlayManager,
     };
     use alloy_eips::BlockNumHash;
-    use alloy_primitives::{Address, U256};
+    use alloy_primitives::{map::HashMap, Address, U256};
     use evm2::{bytecode::Bytecode, evm::AccountInfo};
     use reth_chain_state::{test_utils::TestBlockBuilder, ExecutedBlock, NewCanonicalChain};
     use reth_db_api::{
@@ -1359,6 +1359,7 @@ mod tests {
         updates::TrieUpdatesSorted, BranchNodeCompact, HashedPostState, HashedStorage, Nibbles,
         SortedTrieData,
     };
+    use reth_trie_common::bundle_state::BundleState;
     use reth_trie_db::DatabaseStateRoot;
 
     type DbStateRoot<'a, TX, A> =
@@ -1615,15 +1616,20 @@ mod tests {
         let storage_value = U256::from(5);
         let code_hash = B256::with_last_byte(6);
         let bytecode = Bytecode::new_raw([0x60, 0x01].into());
+        let state = BundleState::builder(0..=0)
+            .state_present_account_info(address, account_info.clone())
+            .state_storage(
+                address,
+                HashMap::from_iter([(
+                    U256::from_be_bytes(storage_key.0),
+                    (U256::ZERO, storage_value),
+                )]),
+            )
+            .contract(code_hash, bytecode.clone())
+            .build();
         let mut execution_overlay = ExecutionOverlay::default();
-        execution_overlay.accounts_mut().insert(address, Some(account_info.clone()));
+        execution_overlay.extend_state(Arc::new(state));
         execution_overlay.block_hashes_mut().push(BlockNumHash::new(1, block_hash));
-        execution_overlay
-            .storage_mut()
-            .entry(address)
-            .or_default()
-            .insert(U256::from_be_bytes(storage_key.0), storage_value);
-        execution_overlay.code_hashes_mut().insert(code_hash, bytecode.clone());
         let provider = OverlayStateProvider::<_, EthPrimitives>::new_with_execution(
             factory.provider().unwrap(),
             Arc::new(execution_overlay),
