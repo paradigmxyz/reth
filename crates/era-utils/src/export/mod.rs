@@ -356,7 +356,6 @@ impl ExportProgress {
 mod tests {
     use super::*;
     use alloy_consensus::Header;
-    use reth_db_common::init::init_genesis;
     use reth_primitives_traits::SealedHeader;
     use reth_provider::{
         test_utils::{create_test_provider_factory, insert_headers},
@@ -408,8 +407,8 @@ mod tests {
     #[test]
     fn export_range_uses_the_canonical_header_tip() {
         let factory = create_test_provider_factory();
-        let mut parent_hash = init_genesis(&factory).unwrap();
-        let headers = [1, 2].map(|number| {
+        let mut parent_hash = B256::ZERO;
+        let headers = [0, 1, 2].map(|number| {
             let header =
                 SealedHeader::seal_slow(Header { number, parent_hash, ..Default::default() });
             parent_hash = header.hash();
