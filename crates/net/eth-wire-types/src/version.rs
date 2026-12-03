@@ -251,12 +251,16 @@ impl Encodable for ProtocolVersion {
     }
 }
 
+/// RLP decodes a single byte into `ProtocolVersion`.
+///
+/// A version above 5 decodes as [`ProtocolVersion::V5`], the highest version spoken here: the
+/// devp2p spec requires ignoring any difference in protocol version for forward compatibility.
 impl Decodable for ProtocolVersion {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let version = u8::decode(buf)?;
         match version {
             4 => Ok(Self::V4),
-            5 => Ok(Self::V5),
+            5.. => Ok(Self::V5),
             _ => Err(RlpError::Custom("unknown p2p protocol version")),
         }
     }
@@ -357,5 +361,15 @@ mod tests {
             let result = EthVersion::decode(&mut slice);
             assert_eq!(result, expected);
         }
+    }
+
+    #[test]
+    fn test_protocol_version_rlp_decode() {
+        let decode = |version: u8| ProtocolVersion::decode(&mut &alloy_rlp::encode(version)[..]);
+        assert_eq!(decode(4), Ok(ProtocolVersion::V4));
+        assert_eq!(decode(5), Ok(ProtocolVersion::V5));
+        assert_eq!(decode(6), Ok(ProtocolVersion::V5));
+        assert_eq!(decode(u8::MAX), Ok(ProtocolVersion::V5));
+        assert_eq!(decode(3), Err(RlpError::Custom("unknown p2p protocol version")));
     }
 }
