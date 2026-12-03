@@ -23,7 +23,10 @@ use reth_storage_api::{
 };
 use reth_storage_errors::provider::{ProviderError, ProviderResult};
 use reth_trie::trie_cursor::{InMemoryTrieCursorFactory, TrieCursor, TrieCursorFactory};
-use reth_trie_common::updates::{StorageTrieUpdatesSorted, TrieUpdatesSorted};
+use reth_trie_common::{
+    updates::{StorageTrieUpdatesSorted, TrieUpdatesSorted},
+    HashedPostStateSorted,
+};
 use reth_trie_db::{DatabaseTrieCursorFactory, TrieTableAdapter};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -33,7 +36,7 @@ use std::{
 use tracing::{debug, warn};
 
 #[cfg(test)]
-use reth_trie::{changesets::compute_trie_changesets, HashedPostStateSorted, TrieInputSorted};
+use reth_trie::{changesets::compute_trie_changesets, TrieInputSorted};
 #[cfg(test)]
 use reth_trie_db::{DatabaseHashedCursorFactory, DatabaseHashedPostState, DatabaseStateRoot};
 
@@ -285,6 +288,40 @@ impl ChangesetCache {
             + BlockNumReader
             + StorageSettingsCache,
     {
+        self.get_or_compute_range_with_state(
+            provider,
+            range,
+            partial_state_trie,
+            finish,
+            write_reverts_to_cache,
+            finish_builder,
+        )
+        .map(|(reverts, _)| reverts)
+    }
+
+    /// Same as [`Self::get_or_compute_range`], additionally returning the hashed state reverts of
+    /// the range (equal to `HashedPostStateSorted::from_reverts(provider, range)`) when they are
+    /// known: computed as a by-product of a cache miss, or cached alongside the range's trie
+    /// reverts. Callers fall back to reading the changesets when `None` is returned.
+    pub(crate) fn get_or_compute_range_with_state<N, P>(
+        &self,
+        provider: &P,
+        range: RangeInclusive<BlockNumber>,
+        partial_state_trie: BlockNumHash,
+        finish: BlockNumHash,
+        write_reverts_to_cache: bool,
+        finish_builder: impl FnOnce() -> OverlayBuilder<N>,
+    ) -> ProviderResult<(Arc<TrieUpdatesSorted>, Option<Arc<HashedPostStateSorted>>)>
+    where
+        N: NodePrimitives,
+        P: DBProvider
+            + ChangeSetReader
+            + StorageChangeSetReader
+            + StageCheckpointReader
+            + PruneCheckpointReader
+            + BlockNumReader
+            + StorageSettingsCache,
+    {
         let start_block = *range.start();
         let end_block = *range.end();
         let timer = Instant::now();
@@ -312,7 +349,7 @@ impl ChangesetCache {
                 end_block,
                 "Empty changeset range requested"
             );
-            return Ok(Arc::new(TrieUpdatesSorted::default()))
+            return Ok((Arc::new(TrieUpdatesSorted::default()), None))
         }
 
         let end_block_hash = provider.block_hash(end_block)?.ok_or_else(|| {
@@ -323,7 +360,11 @@ impl ChangesetCache {
         })?;
         let range_key = ChangesetRangeKey::new(start_block, end_block, end_block_hash);
 
-        if let Some(accumulated_reverts) = self.inner.read().get(&range_key) {
+        let cached_range = {
+            let inner = self.inner.read();
+            inner.get(&range_key).map(|reverts| (reverts, inner.get_state(&range_key)))
+        };
+        if let Some(accumulated_reverts) = cached_range {
             let elapsed = timer.elapsed();
 
             debug!(
@@ -395,7 +436,7 @@ impl ChangesetCache {
             if write_reverts_to_cache {
                 self.inner.write().insert(range_key, Arc::clone(&accumulated_reverts));
             }
-            return Ok(accumulated_reverts)
+            return Ok((accumulated_reverts, None))
         }
 
         warn!(
@@ -430,13 +471,16 @@ impl ChangesetCache {
             provider.cached_storage_settings().is_v2(),
         );
 
-        let accumulated_reverts = Arc::new(reth_trie_db::compute_range_trie_changesets(
-            provider,
-            &state_trie_provider,
-            &forward_updates,
-            start_block..=end_block,
-            finish.number,
-        )?);
+        let (accumulated_reverts, state_reverts) =
+            reth_trie_db::compute_range_trie_changesets_with_state(
+                provider,
+                &state_trie_provider,
+                &forward_updates,
+                start_block..=end_block,
+                finish.number,
+            )?;
+        let accumulated_reverts = Arc::new(accumulated_reverts);
+        let state_reverts = state_reverts.map(Arc::new);
 
         let elapsed = timer.elapsed();
 
@@ -456,10 +500,14 @@ impl ChangesetCache {
         );
 
         if write_reverts_to_cache {
-            self.inner.write().insert(range_key, Arc::clone(&accumulated_reverts));
+            let mut inner = self.inner.write();
+            inner.insert(range_key, Arc::clone(&accumulated_reverts));
+            if let Some(state_reverts) = &state_reverts {
+                inner.insert_state(range_key, Arc::clone(state_reverts));
+            }
         }
 
-        Ok(accumulated_reverts)
+        Ok((accumulated_reverts, state_reverts))
     }
 }
 
@@ -510,6 +558,10 @@ struct ChangesetCacheInner {
     /// Cache entries keyed by inclusive block range plus the range's canonical end hash.
     entries: HashMap<ChangesetRangeKey, Arc<TrieUpdatesSorted>>,
 
+    /// Hashed state reverts of ranges whose trie reverts were computed from the database, keyed
+    /// like `entries`. Only present for keys that are also in `entries` and evicted with them.
+    state_entries: HashMap<ChangesetRangeKey, Arc<HashedPostStateSorted>>,
+
     /// Range start block to cache keys mapping for eviction.
     range_starts: BTreeMap<BlockNumber, Vec<ChangesetRangeKey>>,
 
@@ -549,7 +601,23 @@ impl ChangesetCacheInner {
     /// The cache has no capacity limit and relies on explicit eviction
     /// via the `evict()` method to manage memory usage.
     fn new() -> Self {
-        Self { entries: HashMap::new(), range_starts: BTreeMap::new(), metrics: Default::default() }
+        Self {
+            entries: HashMap::new(),
+            state_entries: HashMap::new(),
+            range_starts: BTreeMap::new(),
+            metrics: Default::default(),
+        }
+    }
+
+    fn get_state(&self, key: &ChangesetRangeKey) -> Option<Arc<HashedPostStateSorted>> {
+        self.state_entries.get(key).cloned()
+    }
+
+    /// Caches the hashed state reverts of a range. The range's trie reverts must already be
+    /// cached under the same key, so both are evicted together.
+    fn insert_state(&mut self, key: ChangesetRangeKey, state: Arc<HashedPostStateSorted>) {
+        debug_assert!(self.entries.contains_key(&key));
+        self.state_entries.insert(key, state);
     }
 
     fn get(&self, key: &ChangesetRangeKey) -> Option<Arc<TrieUpdatesSorted>> {
@@ -574,6 +642,8 @@ impl ChangesetCacheInner {
         );
 
         let is_new_entry = self.entries.insert(key, changesets).is_none();
+        // Any previously cached hashed state for this key belongs to the replaced entry.
+        self.state_entries.remove(&key);
 
         if is_new_entry {
             self.range_starts.entry(key.start_block).or_default().push(key);
@@ -614,6 +684,7 @@ impl ChangesetCacheInner {
                     "Evicting ranges from cache"
                 );
                 for key in keys {
+                    self.state_entries.remove(&key);
                     if self.entries.remove(&key).is_some() {
                         evicted_count += 1;
                     }
@@ -1463,6 +1534,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(actual, expected);
+
+        // Ending at the tip, the hashed state accumulated while rewinding equals the range's
+        // hashed state reverts, including the storage wipe of block 1.
+        let (with_state, state) = reth_trie_db::compute_range_trie_changesets_with_state(
+            &*provider,
+            &state_trie_provider,
+            &[],
+            1..=3,
+            3,
+        )
+        .unwrap();
+        assert_eq!(with_state, legacy_compute_range_trie_changesets(&*provider, 1..=3));
+        assert_eq!(state, Some(HashedPostStateSorted::from_reverts(&*provider, 1..=3).unwrap()));
+
+        // Not ending at the tip, the state is not returned.
+        let (_, state) = reth_trie_db::compute_range_trie_changesets_with_state(
+            &*provider,
+            &state_trie_provider,
+            &[],
+            1..=2,
+            3,
+        )
+        .unwrap();
+        assert_eq!(state, None);
+
+        // The cache returns the same state on a miss and on a hit, and drops it on eviction.
+        let cache = ChangesetCache::new();
+        let overlay_manager = OverlayManager::<reth_ethereum_primitives::EthPrimitives>::default();
+        let (partial_state_trie, finish) = database_state_frontiers(&*provider).unwrap();
+        let expected_state = HashedPostStateSorted::from_reverts(&*provider, 2..=3).unwrap();
+        for _ in 0..2 {
+            let (reverts, state) = cache
+                .get_or_compute_range_with_state(
+                    &*provider,
+                    2..=3,
+                    partial_state_trie,
+                    finish,
+                    true,
+                    || overlay_manager.overlay_builder(finish.hash),
+                )
+                .unwrap();
+            assert_eq!(*reverts, expected);
+            assert_eq!(state.as_deref(), Some(&expected_state));
+        }
+        cache.evict(3);
+        assert!(cache.inner.read().state_entries.is_empty());
     }
 
     #[test]
