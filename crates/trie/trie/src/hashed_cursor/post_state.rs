@@ -165,12 +165,16 @@ where
     }
 
     /// Returns the storage overlay for `hashed_address`.
+    #[inline]
     fn get_storage_overlay(
         post_state: &'a HashedPostStateSorted,
         hashed_address: B256,
     ) -> ForwardInMemoryCursor<'a, B256, U256> {
-        let post_state_storage = post_state.storages.get(&hashed_address);
-        let storage_slots = post_state_storage.map(|u| u.storage_slots_ref()).unwrap_or(&[]);
+        let storage_slots = if post_state.storages.is_empty() {
+            &[]
+        } else {
+            post_state.storages.get(&hashed_address).map(|u| u.storage_slots_ref()).unwrap_or(&[])
+        };
 
         ForwardInMemoryCursor::new(storage_slots)
     }
@@ -373,19 +377,37 @@ where
     ///
     /// This function should be called before attempting to call [`HashedCursor::seek`] or
     /// [`HashedCursor::next`].
+    #[inline]
     fn is_storage_empty(&mut self) -> Result<bool, DatabaseError> {
+        if self.post_state_cursor.is_empty() {
+            let is_empty = self.cursor.is_storage_empty()?;
+            if !matches!(self.position, CursorPosition::Unseeked) {
+                self.db_cursor_state = DbCursorState::NeedsPosition;
+                self.position = CursorPosition::Unseeked;
+            }
+            return Ok(is_empty);
+        }
+        self.post_state_cursor.reset();
+        if matches!(self.post_state_cursor.current(), Some((_, v)) if !v.is_zero()) {
+            if !matches!(self.position, CursorPosition::Unseeked) {
+                self.db_cursor_state = DbCursorState::NeedsPosition;
+                self.position = CursorPosition::Unseeked;
+            }
+            return Ok(false);
+        }
         let is_empty = self.seek(B256::ZERO)?.is_none();
         self.reset();
         Ok(is_empty)
     }
 
+    #[inline]
     fn set_hashed_address(&mut self, hashed_address: B256) {
-        self.reset();
+        self.cursor.reset();
         self.cursor.set_hashed_address(hashed_address);
-        let post_state_cursor =
+        self.post_state_cursor =
             HashedPostStateCursor::<C, U256>::get_storage_overlay(self.post_state, hashed_address);
-        self.post_state_cursor = post_state_cursor;
         self.db_cursor_state = DbCursorState::NeedsPosition;
+        self.position = CursorPosition::Unseeked;
     }
 }
 
