@@ -511,7 +511,8 @@ mod tests {
     fn create_jar_with_bare_filename() {
         let file = tempfile::Builder::new().suffix(".jar").tempfile_in(".").unwrap();
         let path = Path::new(file.path().file_name().unwrap());
-        let result = NippyJarWriter::new(NippyJar::new_without_header(1, path)).map(drop);
+        let result = NippyJarWriter::new(NippyJar::new_without_header(1, path))
+            .and_then(|_| NippyJar::load_without_header(path));
         NippyJar::new_without_header(1, path).delete().unwrap();
 
         result.unwrap();
