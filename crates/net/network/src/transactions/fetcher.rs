@@ -229,7 +229,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                 Entry::Occupied(mut occupied) => {
                     let entry = occupied.get_mut();
                     if let Some(candidate) = entry.candidate_mut(key) {
-                        // announced before by this peer, keep the latest metadata
+                        // Keep the latest metadata for repeat announcements from this peer.
                         candidate.set_metadata(metadata);
                         continue
                     }
@@ -538,7 +538,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         let Some(entry) = self.hashes.get_mut(&hash) else { return };
         let generation = entry.generation;
         if let Some(candidate) = entry.candidate_mut(key) {
-            candidate.set_queued(true);
+            candidate.queued = true;
         }
         peer.push_queue(&self.hashes, key, (hash, generation), position, max_per_peer);
     }
@@ -722,7 +722,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                 continue
             };
             let Some(candidate) = entry.candidate_mut(key) else { continue };
-            candidate.set_queued(false);
+            candidate.queued = false;
             let candidate = *candidate;
             let size = candidate.request_size();
 
@@ -733,7 +733,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
 
             if !hashes.is_empty() && bytes.saturating_add(size) > max_bytes {
                 if let Some(candidate) = entry.candidate_mut(key) {
-                    candidate.set_queued(true);
+                    candidate.queued = true;
                 }
                 peer.queue.push_front((hash, generation));
                 break
@@ -1334,106 +1334,60 @@ impl TxEntry {
 #[derive(Debug, Clone, Copy)]
 struct Candidate {
     peer: PeerKey,
-    /// The announced type and size of the transaction, if the announcement carried them, with
-    /// [`Self::QUEUED`] set while the hash is in the peer's queue. See [`Self::TYPE_SHIFT`].
-    packed: u32,
+    /// The exact announced transaction size, or zero if the announcement carried no metadata.
+    size: usize,
+    /// The announced transaction type, if the announcement carried metadata.
+    tx_type: Option<u8>,
+    /// Whether the hash is in the peer's queue.
+    queued: bool,
 }
 
 impl Candidate {
-    /// Marks the hash as queued for the peer.
-    const QUEUED: u32 = 1 << 31;
-
-    /// Marks that the announcement carried a type and size.
-    const ANNOUNCED: u32 = 1 << 30;
-
-    /// The announced type is stored above this bit and the size below it. Larger sizes are
-    /// clamped, and so are the sizes they are compared with.
-    const TYPE_SHIFT: u32 = 22;
-
-    /// The largest size that is stored as is.
-    const MAX_SIZE: usize = (1 << Self::TYPE_SHIFT) - 1;
-
     /// Bytes an announced size may be off by, to tolerate encoding differences between clients.
     const SIZE_TOLERANCE: usize = 8;
 
     /// A candidate that has the hash queued.
     const fn queued(peer: PeerKey, metadata: Option<TransactionMetadata>) -> Self {
         let mut candidate = Self::unqueued(peer, metadata);
-        candidate.packed |= Self::QUEUED;
+        candidate.queued = true;
         candidate
     }
 
     /// A candidate that doesn't have the hash queued.
     const fn unqueued(peer: PeerKey, metadata: Option<TransactionMetadata>) -> Self {
-        let mut candidate = Self { peer, packed: 0 };
+        let mut candidate = Self { peer, size: 0, tx_type: None, queued: false };
         candidate.set_metadata(metadata);
         candidate
     }
 
     const fn is_queued(&self) -> bool {
-        self.packed & Self::QUEUED != 0
-    }
-
-    const fn set_queued(&mut self, queued: bool) {
-        if queued {
-            self.packed |= Self::QUEUED;
-        } else {
-            self.packed &= !Self::QUEUED;
-        }
+        self.queued
     }
 
     const fn set_metadata(&mut self, metadata: Option<TransactionMetadata>) {
-        let announced = match metadata {
-            Some(TransactionMetadata { tx_type, size }) => {
-                Self::ANNOUNCED |
-                    (tx_type as u32) << Self::TYPE_SHIFT |
-                    Self::clamp_size(size) as u32
-            }
-            None => 0,
-        };
-        self.packed = (self.packed & Self::QUEUED) | announced;
-    }
-
-    // Returns the announced type, if the announcement carried one.
-    const fn tx_type(&self) -> Option<u8> {
-        if self.packed & Self::ANNOUNCED == 0 {
-            None
+        if let Some(TransactionMetadata { tx_type, size }) = metadata {
+            self.size = size;
+            self.tx_type = Some(tx_type);
         } else {
-            Some((self.packed >> Self::TYPE_SHIFT) as u8)
-        }
-    }
-
-    // Returns the announced size, 0 if unknown.
-    const fn size(&self) -> usize {
-        (self.packed & Self::MAX_SIZE as u32) as usize
-    }
-
-    const fn clamp_size(size: usize) -> usize {
-        if size > Self::MAX_SIZE {
-            Self::MAX_SIZE
-        } else {
-            size
+            self.size = 0;
+            self.tx_type = None;
         }
     }
 
     /// Returns the size to account for when packing the hash into a request to this peer.
-    const fn request_size(&self) -> usize {
-        let size = self.size();
-        if size == 0 {
+    fn request_size(&self) -> usize {
+        if self.size == 0 {
             AVERAGE_BYTE_SIZE_TX_ENCODED
-        } else if size > SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE {
-            SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE
         } else {
-            size
+            self.size.min(SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE)
         }
     }
 
     /// Returns `false` if `tx` differs from the announced type or size. eth/72 peers announce
     /// and serve blob transactions without their blobs, so both sizes are of the same encoding.
     fn matches<T: SignedTransaction>(&self, tx: &T) -> bool {
-        self.tx_type().is_none_or(|tx_type| {
-            let size = Self::clamp_size(tx.encode_2718_len());
-            tx_type == tx.ty() && self.size().abs_diff(size) <= Self::SIZE_TOLERANCE
+        self.tx_type.is_none_or(|tx_type| {
+            tx_type == tx.ty() && self.size.abs_diff(tx.encode_2718_len()) <= Self::SIZE_TOLERANCE
         })
     }
 }
@@ -1580,9 +1534,13 @@ fn contradicts_announcement<T: SignedTransaction>(
 mod tests {
     use super::*;
     use crate::test_utils::transactions::new_mock_session_with_capacity;
-    use alloy_consensus::transaction::Recovered;
+    use alloy_consensus::{
+        constants::{EIP1559_TX_TYPE_ID, EIP4844_TX_TYPE_ID, LEGACY_TX_TYPE_ID},
+        transaction::Recovered,
+        SignableTransaction, TxEip1559,
+    };
     use alloy_eips::eip2718::Encodable2718;
-    use alloy_primitives::B256;
+    use alloy_primitives::{Bytes, Signature, B256};
     use futures::task::noop_waker_ref;
     use rand::{rngs::StdRng, seq::IndexedRandom, Rng, SeedableRng};
     use reth_eth_wire::EthVersion;
@@ -1679,7 +1637,7 @@ mod tests {
                 peer_id,
                 entries.into_iter().map(|(hash, size)| AnnouncedTransaction {
                     hash,
-                    metadata: Some(TransactionMetadata { tx_type: 2, size }),
+                    metadata: Some(TransactionMetadata { tx_type: EIP1559_TX_TYPE_ID, size }),
                 }),
             );
             self.verify();
@@ -1760,7 +1718,7 @@ mod tests {
         assert!(rig.fetcher.poll_next_unpin(&mut cx).is_pending());
         rig.announce(peer_a, &hashes[..1]);
         rig.announce(peer_a, &hashes[1..]);
-        // the latest metadata is kept, and sizes off by up to the tolerance are accepted
+        // The latest metadata is kept, and sizes off by up to the tolerance are accepted.
         rig.announce_with_sizes(
             peer_a,
             [
@@ -1901,14 +1859,13 @@ mod tests {
         let (requested, _) = rig.take_request(peer_a).unwrap();
         assert_eq!(requested, hashes[1..2]);
 
-        // the clamped size leaves the type and the queued bit intact
-        let metadata = TransactionMetadata { tx_type: 3, size: usize::MAX };
+        let metadata = TransactionMetadata { tx_type: EIP4844_TX_TYPE_ID, size: usize::MAX };
         let candidate = Candidate::queued(PeerKey(0), Some(metadata));
         assert_eq!(
-            (candidate.tx_type(), candidate.size(), candidate.is_queued()),
-            (Some(3), Candidate::MAX_SIZE, true)
+            (candidate.tx_type, candidate.size, candidate.is_queued()),
+            (Some(EIP4844_TX_TYPE_ID), usize::MAX, true)
         );
-        assert_eq!(size_of::<Candidate>(), 8);
+        assert_eq!(candidate.request_size(), SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE);
     }
 
     #[test]
@@ -2163,9 +2120,11 @@ mod tests {
         let txs = pooled_txs(2);
         let hashes = hashes_of(&txs);
         let size = txs[0].encode_2718_len();
-        let wrong_size =
-            TransactionMetadata { tx_type: 2, size: size + Candidate::SIZE_TOLERANCE + 1 };
-        let wrong_type = TransactionMetadata { tx_type: 0, size };
+        let wrong_size = TransactionMetadata {
+            tx_type: EIP1559_TX_TYPE_ID,
+            size: size + Candidate::SIZE_TOLERANCE + 1,
+        };
+        let wrong_type = TransactionMetadata { tx_type: LEGACY_TX_TYPE_ID, size };
 
         for metadata in [wrong_size, wrong_type] {
             let mut rig = Rig::new();
@@ -2181,21 +2140,21 @@ mod tests {
             let (_, response) = rig.take_request(peer_a).unwrap();
             response.send(Ok(PooledTransactions(txs[..1].to_vec()))).unwrap();
 
-            // the response is checked against what was announced when it was requested
+            // The response is checked against what was announced when it was requested.
             rig.announce_with_sizes(peer_a, [(hashes[0], size)]);
             let event = rig.next_event().unwrap();
             assert!(
                 matches!(event, FetchEvent::AnnouncementMismatch { peer_id } if peer_id == peer_a),
                 "{metadata:?}"
             );
-            // peer_b gets to try, and peer_a isn't asked again while its disconnect is pending
+            // The alternate peer can retry while the responding peer is being disconnected.
             assert_eq!(rig.fetcher.candidate_peers(&hashes[0]), vec![peer_b]);
             assert!(rig.fetcher.candidate_peers(&hashes[1]).is_empty());
             assert_eq!(rig.dispatch(), 1);
             assert!(rig.take_request(peer_a).is_none());
         }
 
-        // a buffered response from a closed session leaves the peer's new session alone
+        // A buffered response from a closed session leaves the peer's new session alone.
         let mut rig = Rig::new();
         let peer_a = peer(1);
         rig.add_peer(peer_a);
@@ -2211,6 +2170,22 @@ mod tests {
             FetchEvent::FetchError { peer_id, error: RequestError::BadResponse } if peer_id == peer_a
         ));
         assert_eq!(rig.fetcher.queued_hashes(&peer_a), hashes[1..]);
+    }
+
+    #[test]
+    fn oversized_response_is_checked_against_exact_announced_size() {
+        let body = TxEip1559 { input: Bytes::from(vec![0; 4 * KIB * KIB]), ..Default::default() };
+        let tx = PooledTransactionVariant::Eip1559(body.into_signed(Signature::test_signature()));
+        let size = tx.encode_2718_len();
+        let mut rig = Rig::new();
+        let responder = peer(1);
+        rig.add_peer(responder);
+        rig.announce_with_sizes(responder, [(*tx.tx_hash(), size + KIB)]);
+        assert_eq!(rig.dispatch(), 1);
+        assert!(matches!(
+            rig.respond(responder, vec![tx]),
+            FetchEvent::AnnouncementMismatch { peer_id } if peer_id == responder
+        ));
     }
 
     #[test]

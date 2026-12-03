@@ -286,7 +286,7 @@ mod tests {
         let NewPooledTransactionHashes::Eth68(mut announcement) = tx_announcement(&txs[..1]) else {
             unreachable!("the harness announces over eth/68")
         };
-        // well beyond the size tolerance
+        // The announced size is well beyond the tolerance.
         announcement.sizes[0] += 1024;
         harness.announce(PEER_A, NewPooledTransactionHashes::Eth68(announcement));
         harness.poll_until_idle();
@@ -294,7 +294,7 @@ mod tests {
         request.response.send(Ok(PooledTransactions(txs[..1].to_vec()))).unwrap();
         harness.poll_until_idle();
 
-        // announcements the session sends before its disconnect lands are ignored
+        // Announcements the session sends before its disconnect lands are ignored.
         harness.announce(PEER_A, tx_announcement(&txs[1..]));
         harness.poll_until_idle();
         assert!(harness.take_requests().is_empty());
