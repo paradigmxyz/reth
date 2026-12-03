@@ -21,7 +21,8 @@ use alloy_rpc_types_eth::{
     AccessListResult, TransactionRequest,
 };
 use alloy_rpc_types_trace::geth::{
-    CallConfig, ChainBlockTraceResult, GethDebugTracingOptions, GethTrace,
+    CallConfig, ChainBlockTraceResult, GethDebugTracingOptions, GethDefaultTracingOptions,
+    GethTrace,
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use reth_chain_state::ExecutedBlock;
@@ -375,6 +376,63 @@ async fn test_debug_trace_block_exceeds_max_response_size() -> eyre::Result<()> 
         )
         .await?;
     assert_eq!(traces.len(), 1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_debug_trace_block_streams_large_response() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut node, wallet) =
+        EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
+    let provider = node.rpc_provider_with_wallet(wallet.signer(0));
+
+    // The init code logs 600 KB of zero memory. The default struct logger writes the memory and
+    // `callTracer` the log as 1.2 MB of hex, more than the 1 MiB of a result the server buffers.
+    let init_code = bytes!("620927c06000a000");
+    let _ = provider
+        .send_transaction(
+            TransactionRequest::default().with_deploy_code(init_code).with_gas_limit(10_000_000),
+        )
+        .await?;
+    node.advance_block().await?;
+    let raw_block = provider.debug_get_raw_block(BlockNumberOrTag::Latest.into()).await?;
+
+    let client = reqwest::Client::new();
+    for opts in [
+        GethDebugTracingOptions {
+            config: GethDefaultTracingOptions::default().enable_memory(),
+            ..Default::default()
+        },
+        GethDebugTracingOptions::call_tracer(CallConfig {
+            with_log: Some(true),
+            ..Default::default()
+        }),
+    ] {
+        let call = |method: &str, block: serde_json::Value| {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": [block, opts],
+            });
+            client
+                .post(node.rpc_url())
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(request.to_string())
+                .send()
+        };
+
+        // `debug_traceBlock` traces the same block, but returns the traces as a whole response.
+        let whole = call("debug_traceBlock", serde_json::json!(raw_block)).await?;
+        assert!(whole.headers().contains_key(reqwest::header::CONTENT_LENGTH));
+        let whole = whole.bytes().await?;
+
+        let streamed = call("debug_traceBlockByNumber", serde_json::json!("latest")).await?;
+        assert_eq!(streamed.headers().get(reqwest::header::TRANSFER_ENCODING).unwrap(), "chunked");
+        assert!(streamed.bytes().await? == whole, "streamed traces differ from the whole ones");
+    }
 
     Ok(())
 }
