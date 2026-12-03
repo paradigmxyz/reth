@@ -144,18 +144,14 @@ impl MethodResponse {
     /// replaced with that error, because none of it was sent yet.
     pub async fn buffer(self) -> Self {
         let ResponseKind::Stream(mut stream) = self.kind else { return self };
-        let mut json = Vec::with_capacity(stream.head.len());
+        let mut json = Vec::with_capacity(stream.head.iter().map(Bytes::len).sum());
         while let Some(part) = stream.next().await {
             match part {
                 Ok(part) => json.extend_from_slice(&part),
                 Err(err) => return Self::bounded_error(stream.id, err, stream.max_response_size),
             }
         }
-        let Ok(json) = String::from_utf8(json) else {
-            tracing::error!(target: LOG_TARGET, "Streamed response is not valid UTF-8");
-            return Self::error(stream.id, ErrorCode::InternalError)
-        };
-        Self { json, success_or_error: self.success_or_error, kind: ResponseKind::MethodCall }
+        Self::from_parts(stream.id, json)
     }
 
     /// Get the serialized JSON response.
@@ -330,7 +326,7 @@ impl MethodResponse {
         let producer = (stream.producer)(ResponseSink { parts: tx, remaining: remaining.clone() });
         let mut stream = StreamedJson {
             id,
-            head: Bytes::new(),
+            head: Default::default(),
             parts,
             producer: Some(producer),
             outcome: Ok(()),
@@ -339,31 +335,44 @@ impl MethodResponse {
             done: false,
         };
         let mut head = json.clone().into_bytes();
-        // Only result bytes count, so a large id can't skip the first part.
-        while !stream.done && head.len() - json.len() < STREAM_THRESHOLD {
-            match stream.next().await {
+        while let Some(part) = stream.next().await {
+            match part {
                 // A producer that finished without a part yields only the closing brace, but a
                 // result needs at least one part to be a JSON value.
-                Some(Ok(_)) if stream.done && head.len() == json.len() => {
+                Ok(_) if stream.done && head.len() == json.len() => {
                     return Self::error(stream.id, ErrorCode::InternalError)
                 }
-                Some(Ok(part)) => head.extend_from_slice(&part),
-                Some(Err(err)) => return Self::bounded_error(stream.id, err, max_response_size),
-                None => break,
+                // The part that reaches the threshold can be most of the result, so it is kept as
+                // it is instead of being copied. Only result bytes count, so a large id can't skip
+                // the first part.
+                Ok(part)
+                    if !stream.done && head.len() - json.len() + part.len() >= STREAM_THRESHOLD =>
+                {
+                    stream.head = [head.into(), part];
+                    return Self {
+                        json,
+                        success_or_error: MethodResponseResult::Success,
+                        kind: ResponseKind::Stream(Box::new(stream)),
+                    }
+                }
+                Ok(part) => head.extend_from_slice(&part),
+                Err(err) => return Self::bounded_error(stream.id, err, max_response_size),
             }
         }
-        let done = stream.done;
-        stream.head = head.into();
+        // The result ended below the threshold, so the buffered parts are the whole response.
+        Self::from_parts(stream.id, head)
+    }
 
-        let response = Self {
+    /// Creates the response of a streamed method call from its parts, joined into `json`.
+    fn from_parts(id: Id, json: Vec<u8>) -> Self {
+        let Ok(json) = String::from_utf8(json) else {
+            tracing::error!(target: LOG_TARGET, "Streamed response is not valid UTF-8");
+            return Self::error(id, ErrorCode::InternalError)
+        };
+        Self {
             json,
             success_or_error: MethodResponseResult::Success,
-            kind: ResponseKind::Stream(Box::new(stream)),
-        };
-        if done {
-            response.buffer().await
-        } else {
-            response
+            kind: ResponseKind::MethodCall,
         }
     }
 }
@@ -385,8 +394,9 @@ pub enum ResponseBody {
 /// abort the response instead of completing it. Dropping it drops the producer.
 pub struct StreamedJson {
     id: Id<'static>,
-    /// Envelope and first part of the result, yielded first.
-    head: Bytes,
+    /// The parts buffered by [`MethodResponse::stream`], yielded first: the envelope with the
+    /// result up to [`STREAM_THRESHOLD`] bytes, and the part that reached the threshold.
+    head: [Bytes; 2],
     parts: mpsc::UnboundedReceiver<Bytes>,
     /// `None` once the producer finished with `outcome`.
     producer: Option<Producer>,
@@ -408,9 +418,8 @@ impl Stream for StreamedJson {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
-        // The head can hold the whole response, see `MethodResponse::stream`.
-        if !this.head.is_empty() {
-            return Poll::Ready(Some(Ok(std::mem::take(&mut this.head))))
+        if let Some(part) = this.head.iter_mut().find(|part| !part.is_empty()) {
+            return Poll::Ready(Some(Ok(std::mem::take(part))))
         }
         if this.done {
             return Poll::Ready(None)
@@ -772,11 +781,14 @@ mod tests {
         assert_eq!(json, format!(r#"{{"jsonrpc":"2.0","id":1,"result":[0{}]}}"#, ",0".repeat(300)));
 
         // Past the buffered bytes, the result is streamed and a failure ends it with the error.
-        let big: &'static str = String::leak(format!("[{}", "1".repeat(STREAM_THRESHOLD)));
-        let rp = stream(Vec::leak(vec![big]), Err(custom.clone()), usize::MAX).await;
+        // The part that reaches the threshold is not copied to the buffered ones.
+        let big: &'static str = String::leak("1".repeat(STREAM_THRESHOLD));
+        let rp = stream(Vec::leak(vec!["[", big]), Err(custom.clone()), usize::MAX).await;
         let ResponseBody::Stream(mut body) = rp.into_body() else { panic!("not a stream") };
         let head = body.next().await.unwrap().unwrap();
-        assert_eq!(head, format!(r#"{{"jsonrpc":"2.0","id":1,"result":{big}"#));
+        assert_eq!(head, r#"{"jsonrpc":"2.0","id":1,"result":["#);
+        let part = body.next().await.unwrap().unwrap();
+        assert_eq!((part.as_ptr(), part.len()), (big.as_ptr(), big.len()));
         assert_eq!(body.next().await.unwrap().unwrap_err(), custom);
         assert!(body.next().await.is_none());
 

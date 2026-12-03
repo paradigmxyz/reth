@@ -1100,8 +1100,9 @@ async fn http_streaming_method_sends_parts_as_produced() {
 
     let mut client = raw_call(addr, "HTTP/1.1", "stream_parts").await;
     let mut response = Vec::new();
-    // The first part arrives while the producer still waits.
-    read_until(&mut client, &mut response, br#"{"jsonrpc":"2.0","id":1,"result":[1"#).await;
+    // The first part arrives while the producer still waits, in a chunk of its own after the
+    // envelope.
+    read_until(&mut client, &mut response, b"\r\n[1").await;
     let head = String::from_utf8(response.clone()).unwrap();
     assert!(head.starts_with("HTTP/1.1 200 OK\r\n"));
     assert!(head.contains("transfer-encoding: chunked\r\n"), "{head}");
