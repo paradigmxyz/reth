@@ -13,9 +13,10 @@ use reth_transaction_pool::{
     pool::PoolInner,
     test_utils::{MockOrdering, MockTransaction},
     validate::ValidTransaction,
-    CanonicalStateUpdate, PoolConfig, PoolUpdateKind, SubPoolLimit, TransactionOrigin,
-    TransactionValidationOutcome,
+    CanonicalStateUpdate, PoolConfig, PoolUpdateKind, SubPoolLimit, TransactionListenerKind,
+    TransactionOrigin, TransactionValidationOutcome,
 };
+use std::cell::Cell;
 
 type BenchPool =
     PoolInner<MockTransactionValidator<MockTransaction>, MockOrdering, InMemoryBlobStore>;
@@ -361,8 +362,79 @@ fn bench_canonical_state_change(c: &mut Criterion) {
     group.finish();
 }
 
+/// Times validated tail appends in a shared pool at several sender depths.
+fn bench_append_depth(c: &mut Criterion) {
+    const SENDERS_PER_DEPTH: usize = 64;
+    let (pool, mut counter) = build_single_tx_sender_pool(0);
+    let depths = [0u64, 3, 7, 15];
+    let mut senders = depths.map(|_| Vec::with_capacity(SENDERS_PER_DEPTH));
+    for _ in 0..SENDERS_PER_DEPTH {
+        for (group, depth) in senders.iter_mut().zip(depths) {
+            let sender = sender_address(&mut counter);
+            group.push(sender);
+            // Register empty senders too, so every timed insert has a sender ID.
+            pool.get_sender_ids([sender]);
+            for nonce in 0..depth {
+                let tx = outcome(make_tx(sender, nonce, 200, 20), 0);
+                assert!(pool.add_transactions(TransactionOrigin::External, [tx])[0]
+                    .as_ref()
+                    .unwrap()
+                    .is_pending());
+            }
+        }
+    }
+    let expected = pool.size().pending;
+    assert_eq!(expected, depths.iter().sum::<u64>() as usize * SENDERS_PER_DEPTH);
+    let mut pending = pool.add_pending_listener(TransactionListenerKind::All);
+    let mut group = c.benchmark_group("validated_tail_append");
+    for width in [1, SENDERS_PER_DEPTH] {
+        for (senders, depth) in senders.iter().zip(depths) {
+            let mut rotation = 0;
+            group.bench_function(BenchmarkId::new(format!("batch_{width}"), depth), |b| {
+                let previous = Cell::new(None);
+                let append = |batch: Vec<_>| {
+                    previous.set(Some(pool.add_transactions(TransactionOrigin::External, batch)));
+                };
+                let mut restore_pool = || {
+                    if let Some(added) = previous.take() {
+                        let hashes = added
+                            .into_iter()
+                            .map(|res| {
+                                let tx = res.unwrap();
+                                assert!(tx.is_pending());
+                                assert_eq!(pending.try_recv().unwrap(), tx.hash);
+                                tx.hash
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(pool.remove_transactions(hashes).len(), width);
+                    }
+                };
+                b.iter_batched(
+                    || {
+                        restore_pool();
+                        let batch = (0..width)
+                            .map(|i| {
+                                let sender = senders[(rotation + i) % SENDERS_PER_DEPTH];
+                                outcome(make_tx(sender, depth, 200, 20), 0)
+                            })
+                            .collect::<Vec<_>>();
+                        rotation = (rotation + 1) % SENDERS_PER_DEPTH;
+                        batch
+                    },
+                    append,
+                    BatchSize::PerIteration,
+                );
+                restore_pool();
+                assert_eq!(pool.size().pending, expected);
+            });
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
+    bench_append_depth,
     bench_add_transactions,
     bench_canonical_state_change,
     bench_update_accounts,
