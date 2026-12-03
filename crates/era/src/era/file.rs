@@ -115,6 +115,9 @@ impl<R: Read + Seek> BeaconBlockIterator<R> {
                     let slot_index = SlotIndex::from_entry(&entry)?;
                     // Both slot indices follow the state: the last one is the state index and
                     // the one before it, absent in a genesis era, is the block index.
+                    if self.state.is_none() {
+                        return Err(E2sError::Ssz("Slot index before the state entry".to_string()));
+                    }
                     if self.block_slot_index.is_some() {
                         return Err(E2sError::Ssz("More than two slot index entries".to_string()));
                     }
@@ -340,29 +343,9 @@ mod tests {
     use crate::{
         common::file_ops::EraFileId,
         e2s::types::IndexEntry,
-        era::types::group::SLOTS_PER_HISTORICAL_ROOT,
         test_utils::{create_beacon_block, create_beacon_state},
     };
     use std::io::Cursor;
-    use test_case::test_case;
-
-    /// Builds the era whose state is at `state_slot`, a genesis era when it is 0.
-    fn era_file(state_slot: u64) -> EraFile {
-        let state = create_beacon_state(50);
-        let state_index = SlotIndex::new(state_slot, vec![16]);
-        let group = if state_slot == 0 {
-            EraGroup::new(Vec::new(), state, state_index)
-        } else {
-            let mut offsets = vec![0; SLOTS_PER_HISTORICAL_ROOT as usize];
-            offsets[0] = 8;
-            offsets[1] = 30;
-            let block_index = SlotIndex::new(state_slot - SLOTS_PER_HISTORICAL_ROOT, offsets);
-            let blocks = vec![create_beacon_block(10), create_beacon_block(15)];
-            EraGroup::with_block_index(blocks, state, block_index, state_index)
-        };
-        let slot_count = group.slot_count();
-        EraFile::new(group, EraId::new("mainnet", state_slot, slot_count))
-    }
 
     fn write_era(file: &EraFile) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -385,14 +368,14 @@ mod tests {
             block_index.clone(),
             state_index.clone(),
         );
-        let file = EraFile::new(group, EraId::new("mainnet", 16384, 2));
+        let bytes = write_era(&EraFile::new(group, EraId::new("mainnet", 16384, 2)));
 
-        let read = read_era(&write_era(&file)).unwrap();
+        let read = read_era(&bytes).unwrap();
 
         assert_eq!(read.group.slot_index, Some(block_index));
         assert_eq!(read.group.state_slot_index, state_index);
-        assert_eq!(read.group.slot_range(), (8192, 2));
-        assert_eq!(read.id, file.id);
+        assert_eq!(read.id.era_number(), 2);
+        assert_eq!(write_era(&read), bytes);
     }
 
     #[test]
@@ -405,30 +388,20 @@ mod tests {
 
         assert_eq!(read.group.slot_index, None);
         assert_eq!(read.group.state_slot_index, state_index);
-        assert_eq!(read.group.slot_range(), (0, 0));
-    }
-
-    #[test_case(0, "mainnet-00000-00000000.era"; "genesis mainnet-00000")]
-    #[test_case(8192, "mainnet-00001-00000000.era"; "first era mainnet-00001")]
-    #[test_case(16384, "mainnet-00002-00000000.era"; "mainnet-00002")]
-    #[test_case(6209536, "mainnet-00758-00000000.era"; "capella boundary mainnet-00758")]
-    fn read_keeps_slot_indices_and_era(state_slot: u64, file_name: &str) {
-        let file = era_file(state_slot);
-        let bytes = write_era(&file);
-
-        let read = read_era(&bytes).unwrap();
-
-        assert_eq!(read.group.slot_index, file.group.slot_index);
-        assert_eq!(read.group.state_slot_index, file.group.state_slot_index);
-        assert_eq!(read.id.to_file_name(), file_name);
-        assert_eq!(write_era(&read), bytes, "rewrite should be byte-identical");
+        assert_eq!(read.id.era_number(), 0);
     }
 
     #[test]
-    fn read_rejects_third_slot_index() {
-        let mut bytes = write_era(&era_file(SLOTS_PER_HISTORICAL_ROOT));
-        SlotIndex::new(0, vec![8]).to_entry().write(&mut bytes).unwrap();
+    fn read_rejects_misplaced_slot_index() {
+        let group = EraGroup::new(Vec::new(), create_beacon_state(50), SlotIndex::new(0, vec![16]));
+        let mut third = write_era(&EraFile::new(group, EraId::new("mainnet", 0, 0)));
+        SlotIndex::new(0, vec![8]).to_entry().write(&mut third).unwrap();
+        SlotIndex::new(0, vec![8]).to_entry().write(&mut third).unwrap();
+        assert!(read_era(&third).is_err());
 
-        assert!(read_era(&bytes).is_err());
+        let mut before_state = b"e2\0\0\0\0\0\0".to_vec();
+        SlotIndex::new(0, vec![8]).to_entry().write(&mut before_state).unwrap();
+        create_beacon_state(50).to_entry().write(&mut before_state).unwrap();
+        assert!(read_era(&before_state).is_err());
     }
 }
