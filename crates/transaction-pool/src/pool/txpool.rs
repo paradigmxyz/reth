@@ -4541,6 +4541,38 @@ mod tests {
     }
 
     #[test]
+    fn prune_below_newer_validation_nonce_keeps_independent() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = TxPool::new(MockOrdering::default(), Default::default());
+        let block_info = pool.block_info();
+
+        let template = MockTransaction::eip1559();
+        let tx0 = f.validated(template.clone().with_nonce(0).rng_hash());
+        let tx1 = f.validated(template.clone().with_nonce(1).rng_hash());
+        let sender = tx0.sender_id();
+        let mined = vec![*tx0.hash(), *tx1.hash()];
+        pool.add_transaction(tx0, U256::from(1_000), 0, None).unwrap();
+        pool.add_transaction(tx1, U256::from(1_000), 0, None).unwrap();
+
+        // Validated against a block mining nonces 0..=2 that the pool has not processed yet, so
+        // the pending pool holds nonces 0, 1 and 3.
+        let tx3 = f.validated(template.with_nonce(3).rng_hash());
+        let tx3_hash = *tx3.hash();
+        pool.add_transaction(tx3, U256::from(1_000), 3, None).unwrap();
+        assert_eq!(pool.pending_pool.len(), 3);
+
+        let changed = FxHashMap::from_iter([(
+            sender,
+            SenderInfo { state_nonce: 3, balance: U256::from(1_000) },
+        )]);
+        pool.on_canonical_state_change(block_info, mined, changed, PoolUpdateKind::Commit);
+
+        assert_eq!(pool.pending_pool.len(), 1);
+        pool.assert_invariants();
+        assert_eq!(pool.best_transactions().next().map(|tx| *tx.hash()), Some(tx3_hash));
+    }
+
+    #[test]
     fn discard_with_large_blob_txs() {
         // init tracing
         reth_tracing::init_test_tracing();

@@ -379,8 +379,17 @@ impl<T: TransactionOrdering> PendingPool<T> {
             lowest.transaction.nonce() == id.nonce
         {
             self.independent_transactions.remove(&id.sender);
-            // mark the next as independent if it exists
-            if let Some(unlocked) = self.get(&id.descendant()) {
+            // Mark the sender's next transaction as independent if it exists. It is not
+            // necessarily the direct descendant: a transaction validated against newer state than
+            // the pool's last canonical update is pending above a nonce gap.
+            if let Some((_, unlocked)) = self
+                .by_id
+                .range((
+                    std::ops::Bound::Excluded(*id),
+                    std::ops::Bound::Included(TransactionId::new(id.sender, u64::MAX)),
+                ))
+                .next()
+            {
                 self.independent_transactions.insert(id.sender, unlocked.clone());
             }
         }
