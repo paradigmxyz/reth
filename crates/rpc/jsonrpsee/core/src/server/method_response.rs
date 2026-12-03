@@ -544,6 +544,19 @@ impl ResponseSink {
         self.send(writer.into_bytes().into())
             .map_err(|_| serde_json::Error::io(io::ErrorKind::BrokenPipe.into()))
     }
+
+    /// Checks that `len` more result bytes fit before the producer allocates or serializes them.
+    ///
+    /// An error marks the response as oversized. A successful check leaves the budget available
+    /// for subsequent calls to [`send`](Self::send), which charge each part against the limit.
+    pub fn ensure_capacity(&self, len: usize) -> io::Result<()> {
+        // One byte is reserved for the closing brace.
+        if len >= self.remaining.load(Ordering::Relaxed) {
+            self.remaining.store(0, Ordering::Relaxed);
+            return Err(limit_exceeded())
+        }
+        Ok(())
+    }
 }
 
 /// Represent the outcome of a method call success or failed.
