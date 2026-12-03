@@ -16,11 +16,10 @@ use evm2::evm::StateChangeSource;
 use evm2_inspectors::tracing::{
     DebugInspector, DebugInspectorError, DebugTrace, StructLogMode, TraceLimits, TransactionContext,
 };
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use jsonrpsee::{core::RpcResult, PendingSubscriptionSink, SubscriptionMessage};
 use parking_lot::RwLock;
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
-use reth_concurrency::_async::sync::{AcquireError, OwnedSemaphorePermit};
 use reth_engine_primitives::ConsensusEngineEvent;
 use reth_errors::RethError;
 use reth_evm::{
@@ -52,6 +51,8 @@ use reth_trie_common::{
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit};
+use tokio_stream::StreamExt;
 
 #[cfg(feature = "js-tracer")]
 use alloy_rpc_types_trace::geth::{

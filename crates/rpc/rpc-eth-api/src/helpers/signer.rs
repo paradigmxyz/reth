@@ -4,9 +4,9 @@ use alloy_dyn_abi::TypedData;
 use alloy_primitives::{Address, Signature};
 use alloy_rpc_types_eth::TransactionRequest;
 use dyn_clone::DynClone;
-use reth_concurrency::_async::sync::Mutex;
 use reth_rpc_eth_types::SignError;
 use std::{result, sync::Arc};
+use tokio::sync::Mutex;
 
 /// Result returned by [`EthSigner`] methods.
 pub type Result<T> = result::Result<T, SignError>;

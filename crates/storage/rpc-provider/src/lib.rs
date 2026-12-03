@@ -54,7 +54,7 @@ use reth_provider::{
 };
 use reth_prune_types::{PruneCheckpoint, PruneSegment};
 pub mod rpc_response;
-use reth_concurrency::_async::{runtime::Handle, sync::broadcast};
+use reth_concurrency::_async::runtime::Handle;
 use reth_stages_types::{StageCheckpoint, StageId};
 use reth_storage_api::{
     BlockBodyIndicesProvider, BlockReaderIdExt, BlockSource, DBProvider, DbTxProvider,
@@ -70,6 +70,7 @@ use std::{
     ops::{RangeBounds, RangeInclusive},
     sync::Arc,
 };
+use tokio::sync::broadcast;
 use tracing::{trace, warn};
 
 /// Configuration for `RpcBlockchainProvider`
@@ -1048,7 +1049,7 @@ impl<P: Clone, Node: NodeTypes, N> RpcBlockchainStateProvider<P, Node, N> {
             let balance = self.provider.get_balance(address).block_id(self.block_id);
             let code = self.provider.get_code_at(address).block_id(self.block_id);
 
-            let (nonce, balance, code) = reth_concurrency::_async::join!(nonce, balance, code,);
+            let (nonce, balance, code) = tokio::join!(nonce, balance, code,);
 
             let account_info = AccountInfo {
                 balance: balance.map_err(ProviderError::other)?,

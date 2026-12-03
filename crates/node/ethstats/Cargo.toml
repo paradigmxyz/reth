@@ -20,10 +20,11 @@ reth-chain-state.workspace = true
 
 alloy-primitives.workspace = true
 alloy-consensus.workspace = true
-
 tokio.workspace = true
+
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
 futures-util.workspace = true
+tokio-stream.workspace = true
 
 serde.workspace = true
 serde_json.workspace = true
@@ -40,6 +41,5 @@ reth-concurrency = { workspace = true, features = ["async-test"] }
 fuzz = [
     "reth-concurrency/fuzz",
     "reth-chain-state/fuzz",
-    "reth-storage-api/fuzz",
     "reth-transaction-pool/fuzz",
 ]

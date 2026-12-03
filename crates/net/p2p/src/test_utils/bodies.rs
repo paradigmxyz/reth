@@ -6,13 +6,13 @@ use crate::{
 };
 use alloy_primitives::B256;
 use futures::FutureExt;
-use reth_concurrency::_async::sync::oneshot;
 use reth_ethereum_primitives::BlockBody;
 use reth_network_peers::PeerId;
 use std::{
     fmt::{Debug, Formatter},
     ops::RangeInclusive,
 };
+use tokio::sync::oneshot;
 
 /// A test client for fetching bodies
 pub struct TestBodiesClient<F> {

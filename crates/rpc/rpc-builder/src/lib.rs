@@ -2841,9 +2841,7 @@ mod tests {
 
             handle.stop().unwrap();
             for server in servers {
-                reth_concurrency::_async::time::timeout(Duration::from_secs(5), server.stopped())
-                    .await
-                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(5), server.stopped()).await.unwrap();
             }
             assert!(matches!(cloned.stop(), Err(AlreadyStoppedError)));
         }

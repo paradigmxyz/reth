@@ -5,7 +5,6 @@
 
 use crate::{wait::poll_until, E2ETestSetupBuilder};
 use parking_lot::Mutex;
-use reth_concurrency::_async::sync::watch;
 use reth_eth_wire_types::snap::{
     GetAccountRangeMessage, GetBlockAccessListsMessage, GetByteCodesMessage,
     GetStorageRangesMessage, SnapProtocolMessage,
@@ -25,6 +24,7 @@ use reth_node_ethereum::{
 };
 use reth_provider::{providers::ProviderNodeTypes, ProviderFactory};
 use std::{future::Future, mem, pin::Pin, sync::Arc};
+use tokio::sync::watch;
 
 /// Controls the requests of a node's production snap backfill, including across restarts.
 #[derive(Clone, Debug, Default)]

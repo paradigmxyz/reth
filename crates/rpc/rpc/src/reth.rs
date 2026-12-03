@@ -9,7 +9,6 @@ use reth_chain_state::{
     CanonStateNotification, CanonStateSubscriptions, ForkChoiceSubscriptions,
     PersistedBlockSubscriptions,
 };
-use reth_concurrency::_async::sync::oneshot;
 use reth_errors::{RethError, RethResult};
 use reth_evm::{database::StateProviderDatabase, execute::Executor, ConfigureEvm};
 use reth_execution_types::{Chain, ExecutionOutcome};
@@ -23,6 +22,7 @@ use reth_storage_api::{
 use reth_tasks::{pool::BlockingTaskGuard, CancelOnDrop, Runtime};
 use serde::Serialize;
 use serde_json::value::RawValue;
+use tokio::sync::oneshot;
 
 /// `reth` API implementation.
 ///

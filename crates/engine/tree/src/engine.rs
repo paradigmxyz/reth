@@ -7,7 +7,7 @@ use crate::{
 };
 use alloy_primitives::{map::B256Set, B256};
 use futures::{Stream, StreamExt};
-use reth_concurrency::{_async::sync::mpsc::UnboundedReceiver, sync::channel::Sender};
+use reth_concurrency::sync::channel::Sender;
 use reth_engine_primitives::{BeaconEngineMessage, ConsensusEngineEvent};
 use reth_ethereum_primitives::EthPrimitives;
 use reth_network_p2p::full_block::SealedBlockWithAccessList;
@@ -17,6 +17,7 @@ use std::{
     fmt::Display,
     task::{ready, Context, Poll},
 };
+use tokio::sync::mpsc::UnboundedReceiver;
 
 /// A [`ChainHandler`] that advances the chain based on incoming requests (CL engine API).
 ///

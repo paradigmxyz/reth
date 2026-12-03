@@ -15,14 +15,13 @@ use reth_primitives_traits::{Block, BlockBody};
 use reth_storage_api::{BlockReader, BlockReaderIdExt};
 use reth_transaction_pool::TransactionPool;
 
-use futures_util::{FutureExt, StreamExt};
+use futures_util::FutureExt;
 use jiff::Zoned;
-use reth_concurrency::_async::{
-    sync::{mpsc, Mutex, RwLock},
-    time::{interval, sleep, timeout, Instant},
-};
+use reth_concurrency::_async::time::{interval, sleep, timeout, Instant};
 use serde_json::Value;
 use std::{str::FromStr, sync::Arc, time::Duration};
+use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio_stream::StreamExt;
 use tokio_tungstenite::connect_async;
 use tracing::{debug, info};
 use url::Url;

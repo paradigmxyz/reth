@@ -6,7 +6,6 @@ use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_primitives::{bytes, Address, Bytes, TxKind, B256, U256};
 use futures_util::{FutureExt, StreamExt};
 use reth_chainspec::{ChainSpecBuilder, ChainSpecProvider, MAINNET};
-use reth_concurrency::_async::sync::watch;
 use reth_config::config::StageConfig;
 use reth_consensus::noop::NoopConsensus;
 use reth_db_api::{cursor::DbCursorRO, models::BlockNumberAddress, transaction::DbTx};
@@ -48,6 +47,7 @@ use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
 use reth_trie::{HashedPostState, KeccakKeyHasher, StateRoot};
 use reth_trie_db::DatabaseStateRoot;
 use std::sync::Arc;
+use tokio::sync::watch;
 
 /// Counter contract deployed bytecode compiled with Solidity 0.8.31.
 /// ```solidity
@@ -749,7 +749,7 @@ async fn reopen_provider_factory(
     drop(factory);
     reth_concurrency::_async::time::timeout(std::time::Duration::from_secs(5), async {
         while Arc::strong_count(&db) != 1 {
-            reth_concurrency::_async::task::yield_now().await;
+            tokio::task::yield_now().await;
         }
     })
     .await?;
@@ -768,7 +768,7 @@ async fn reopen_provider_factory(
                     Err(reth_provider::ProviderError::Database(reth_db::DatabaseError::Open(
                         error,
                     ))) if error.message.contains("lock hold by current process") => {
-                        reth_concurrency::_async::task::yield_now().await;
+                        tokio::task::yield_now().await;
                     }
                     Err(error) => break Err(error),
                 }

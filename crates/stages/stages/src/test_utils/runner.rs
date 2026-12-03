@@ -1,11 +1,11 @@
 use super::TestStageDB;
-use reth_concurrency::_async::sync::oneshot;
 use reth_db::{test_utils::TempDatabase, Database, DatabaseEnv};
 use reth_provider::{test_utils::MockNodeTypesWithDB, DatabaseProvider, ProviderError};
 use reth_stages_api::{
     ExecInput, ExecOutput, Stage, StageError, StageExt, UnwindInput, UnwindOutput,
 };
 use reth_storage_errors::db::DatabaseError;
+use tokio::sync::oneshot;
 
 #[derive(thiserror::Error, Debug)]
 pub(crate) enum TestRunnerError {

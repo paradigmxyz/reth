@@ -102,7 +102,6 @@ fuzz = [
     "reth-node-ethereum/fuzz",
     "reth-node-metrics/fuzz",
     "reth-payload-builder/fuzz",
-    "reth-payload-primitives/fuzz",
     "reth-provider/fuzz",
     "reth-rpc/fuzz",
     "reth-rpc-builder/fuzz",

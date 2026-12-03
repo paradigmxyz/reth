@@ -42,7 +42,7 @@ async fn main() -> eyre::Result<()> {
     let config =
         NetworkConfig::builder(local_key, Runtime::test()).build_with_noop_provider(DEV.clone());
 
-    let (requests_tx, mut requests_rx) = reth_concurrency::_async::sync::mpsc::channel(1000);
+    let (requests_tx, mut requests_rx) = tokio::sync::mpsc::channel(1000);
     let (transactions_tx, mut transactions_rx) = memory_bounded_channel::<NetworkTransactionEvent>(
         DEFAULT_TX_MANAGER_CHANNEL_MEMORY_LIMIT_BYTES,
         "tx_events",

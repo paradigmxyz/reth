@@ -180,8 +180,7 @@ const MAX_EXPECTED_GAS_LIMIT_MULTIPLIER: u64 = 2;
 const DEFERRED_TRIE_WORKER_NAME: &str = "deferred-trie";
 
 type ReceiptRootSender<N> = Sender<IndexedReceipt<<N as NodePrimitives>::Receipt>>;
-type ReceiptRootReceiver =
-    reth_concurrency::_async::sync::oneshot::Receiver<(B256, alloy_primitives::Bloom)>;
+type ReceiptRootReceiver = tokio::sync::oneshot::Receiver<(B256, alloy_primitives::Bloom)>;
 
 /// Context providing access to tree state during validation.
 ///
@@ -1208,7 +1207,7 @@ where
     ) -> (ReceiptRootSender<N>, ReceiptRootReceiver) {
         // Unbounded channel is used since tx count bounds capacity anyway.
         let (receipt_tx, receipt_rx) = channel::unbounded();
-        let (result_tx, result_rx) = reth_concurrency::_async::sync::oneshot::channel();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
         let task_handle = ReceiptRootTaskHandle::new(receipt_rx, result_tx);
         self.runtime.spawn_blocking_named("receipt-root", move || task_handle.run(receipts_len));
 

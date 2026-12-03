@@ -15,9 +15,7 @@ where
     Rpc: RpcConvert<Primitives = N::Primitives, Error = EthApiError>,
 {
     #[inline]
-    fn pending_block(
-        &self,
-    ) -> &reth_concurrency::_async::sync::Mutex<Option<PendingBlock<Self::Primitives>>> {
+    fn pending_block(&self) -> &tokio::sync::Mutex<Option<PendingBlock<Self::Primitives>>> {
         self.inner.pending_block()
     }
 

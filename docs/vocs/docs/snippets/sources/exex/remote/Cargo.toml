@@ -13,6 +13,8 @@ reth-node-api = { git = "https://github.com/paradigmxyz/reth.git" }
 reth-tracing = { git = "https://github.com/paradigmxyz/reth.git" }
 
 # async
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
 futures-util = "0.3"
 
 # grpc

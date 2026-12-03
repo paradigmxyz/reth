@@ -413,10 +413,7 @@ mod tests {
     use alloy_eips::NumHash;
     use alloy_primitives::{Address, BlockHash, BlockNumber, Bytes, B256, U256};
     use reth_chain_state::{test_utils::TestBlockBuilder, ExecutedBlock};
-    use reth_concurrency::{
-        _async::sync::mpsc::unbounded_channel,
-        sync::{channel, thread},
-    };
+    use reth_concurrency::sync::{channel, thread};
     use reth_db::{models::ShardedKey, tables, BlockNumberList};
     use reth_db_common::init::init_genesis;
     use reth_exex_types::FinishedExExHeight;
@@ -429,13 +426,14 @@ mod tests {
     };
     use reth_prune::Pruner;
     use reth_prune_types::PruneMode;
+    use tokio::sync::mpsc::unbounded_channel;
 
     fn default_persistence_handle() -> PersistenceHandle<EthPrimitives> {
         let provider = create_test_provider_factory();
         init_genesis(&provider).unwrap();
 
         let (_finished_exex_height_tx, finished_exex_height_rx) =
-            reth_concurrency::_async::sync::watch::channel(FinishedExExHeight::NoExExs);
+            tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
 
         let pruner =
             Pruner::new_with_factory(provider.clone(), vec![], 5, 0, None, finished_exex_height_rx);
@@ -497,7 +495,7 @@ mod tests {
 
         let provider = create_test_provider_factory().with_bal_store(bal_store.clone());
         let (_finished_exex_height_tx, finished_exex_height_rx) =
-            reth_concurrency::_async::sync::watch::channel(FinishedExExHeight::NoExExs);
+            tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
         let pruner =
             Pruner::new_with_factory(provider.clone(), vec![], 0, 0, None, finished_exex_height_rx);
         let (_db_service_tx, db_service_rx) = mpsc::channel();
@@ -519,7 +517,7 @@ mod tests {
         let provider =
             create_test_provider_factory().with_bal_store(BalStoreHandle::new(FailingBalStore));
         let (_finished_exex_height_tx, finished_exex_height_rx) =
-            reth_concurrency::_async::sync::watch::channel(FinishedExExHeight::NoExExs);
+            tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
         let pruner =
             Pruner::new_with_factory(provider.clone(), vec![], 0, 0, None, finished_exex_height_rx);
         let (_db_service_tx, db_service_rx) = mpsc::channel();
@@ -535,7 +533,7 @@ mod tests {
         init_genesis(&provider).unwrap();
 
         let (_finished_exex_height_tx, finished_exex_height_rx) =
-            reth_concurrency::_async::sync::watch::channel(FinishedExExHeight::NoExExs);
+            tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
         let pruner =
             Pruner::new_with_factory(provider.clone(), vec![], 5, 0, None, finished_exex_height_rx);
         let (_db_service_tx, db_service_rx) = mpsc::channel();
@@ -585,7 +583,7 @@ mod tests {
         provider.bal_store().insert(num_hash, RawBal::new(raw_bal.clone())).unwrap();
 
         let (_finished_exex_height_tx, finished_exex_height_rx) =
-            reth_concurrency::_async::sync::watch::channel(FinishedExExHeight::NoExExs);
+            tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
         let pruner =
             Pruner::new_with_factory(provider.clone(), vec![], 5, 0, None, finished_exex_height_rx);
         let (sync_metrics_tx, _sync_metrics_rx) = unbounded_channel();
@@ -612,7 +610,7 @@ mod tests {
         init_genesis(&provider).unwrap();
 
         let (_finished_exex_height_tx, finished_exex_height_rx) =
-            reth_concurrency::_async::sync::watch::channel(FinishedExExHeight::NoExExs);
+            tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
         let pruner =
             Pruner::new_with_factory(provider.clone(), vec![], 5, 0, None, finished_exex_height_rx);
         let (_db_service_tx, db_service_rx) = mpsc::channel();
@@ -638,7 +636,7 @@ mod tests {
         let provider = provider.with_bal_store(bal_store);
 
         let (_finished_exex_height_tx, finished_exex_height_rx) =
-            reth_concurrency::_async::sync::watch::channel(FinishedExExHeight::NoExExs);
+            tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
         let pruner =
             Pruner::new_with_factory(provider.clone(), vec![], 5, 0, None, finished_exex_height_rx);
         let (_db_service_tx, db_service_rx) = mpsc::channel();

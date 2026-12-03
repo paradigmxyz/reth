@@ -7,10 +7,7 @@ use crate::{
 };
 use alloy_primitives::{hex, B256, B512};
 use rand::{rng, Rng, RngCore};
-use reth_concurrency::_async::{
-    sync::mpsc,
-    task::{JoinHandle, JoinSet},
-};
+use reth_concurrency::_async::task::{JoinHandle, JoinSet};
 use reth_ethereum_forks::{ForkHash, ForkId};
 use reth_network_peers::{pk2id, NodeRecord};
 use secp256k1::SecretKey;
@@ -24,7 +21,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::net::UdpSocket;
+use tokio::{net::UdpSocket, sync::mpsc};
 use tokio_stream::{Stream, StreamExt};
 use tracing::debug;
 

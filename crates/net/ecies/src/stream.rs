@@ -7,7 +7,7 @@ use alloy_primitives::{
     bytes::{Bytes, BytesMut},
     B512 as PeerId,
 };
-use futures::{ready, Sink, SinkExt, Stream, TryStreamExt};
+use futures::{ready, Sink, SinkExt, TryStreamExt};
 use reth_concurrency::_async::time::timeout;
 use secp256k1::SecretKey;
 use std::{
@@ -18,6 +18,7 @@ use std::{
     time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_stream::Stream;
 use tokio_util::codec::{Decoder, Framed};
 use tracing::{instrument, trace};
 

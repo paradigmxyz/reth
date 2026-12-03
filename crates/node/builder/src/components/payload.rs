@@ -3,11 +3,11 @@
 use crate::{BuilderContext, FullNodeTypes};
 use reth_basic_payload_builder::{BasicPayloadJobGenerator, BasicPayloadJobGeneratorConfig};
 use reth_chain_state::CanonStateSubscriptions;
-use reth_concurrency::_async::sync::{broadcast, mpsc};
 use reth_node_api::{NodeTypes, PayloadBuilderFor};
 use reth_payload_builder::{PayloadBuilderHandle, PayloadBuilderService, PayloadServiceCommand};
 use reth_transaction_pool::TransactionPool;
 use std::future::Future;
+use tokio::sync::{broadcast, mpsc};
 use tracing::warn;
 
 /// A type that knows how to spawn the payload service.

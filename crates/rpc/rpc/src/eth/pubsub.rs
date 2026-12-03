@@ -9,23 +9,14 @@ use alloy_rpc_types_eth::{
     },
     Filter,
 };
-use futures::{stream::BoxStream, FutureExt, Stream, StreamExt};
+use futures::{stream::BoxStream, FutureExt, StreamExt};
 use jsonrpsee::{
     server::{PendingSubscriptionAcceptError, SharedResult, SubscriptionMessage},
     types::ErrorObject,
     PendingSubscriptionSink, SubscriptionSink,
 };
 use reth_chain_state::CanonStateSubscriptions;
-use reth_concurrency::{
-    _async::{
-        stream::wrappers::{BroadcastStream, ReceiverStream},
-        sync::{
-            broadcast::{self, error::RecvError},
-            oneshot,
-        },
-    },
-    sync::parking_lot::Mutex,
-};
+use reth_concurrency::sync::parking_lot::Mutex;
 use reth_network_api::NetworkInfo;
 use reth_rpc_convert::RpcHeader;
 use reth_rpc_eth_api::{
@@ -40,6 +31,14 @@ use reth_transaction_pool::{
     NewTransactionEvent, TransactionPool,
 };
 use serde::Serialize;
+use tokio::sync::{
+    broadcast::{self, error::RecvError},
+    oneshot,
+};
+use tokio_stream::{
+    wrappers::{BroadcastStream, ReceiverStream},
+    Stream,
+};
 use tracing::{debug, error};
 
 /// Capacity of the shared feeds with one item per block. Like the canonical state notification
@@ -518,7 +517,7 @@ impl SharedFeed {
         mut items: BoxStream<'_, T>,
     ) {
         // The listener is attached. Poll its items in the spawned task, outside the feed lock.
-        reth_concurrency::_async::task::yield_now().await;
+        tokio::task::yield_now().await;
         loop {
             reth_concurrency::_async::select! {
                 _ = sender.closed() => {
@@ -545,7 +544,7 @@ impl SharedFeed {
             }
             // A source that stays ready, like the blocks of one canonical update, never makes the
             // loop wait, so this lets the subscribers run before a whole burst is broadcast.
-            reth_concurrency::_async::task::coop::consume_budget().await;
+            reth_concurrency::_async::task::consume_budget().await;
         }
         debug!(target: "rpc", "shared subscription feed stopped");
     }
@@ -624,10 +623,7 @@ mod tests {
     };
     use reth_chain_state::{CanonStateNotification, CanonicalInMemoryStateWriter};
     use reth_chainspec::{ChainSpecProvider, MAINNET};
-    use reth_concurrency::{
-        _async::sync::mpsc,
-        sync::{mpsc::channel, thread},
-    };
+    use reth_concurrency::sync::{mpsc::channel, thread};
     use reth_db_common::init::init_genesis;
     use reth_ethereum_primitives::Receipt;
     use reth_evm_ethereum::EthEvmConfig;
@@ -647,13 +643,14 @@ mod tests {
     };
     use serde_json::Value;
     use std::{future::pending, time::Duration};
+    use tokio::sync::mpsc;
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use reth_concurrency::_async::runtime::Handle;
     #[cfg(not(all(feature = "fuzz", dst)))]
     use std::pin::pin;
     #[cfg(not(all(feature = "fuzz", dst)))]
     use tokio::runtime::Builder;
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    use tokio::runtime::Handle;
 
     type TestProvider = BlockchainProvider<MockNodeTypesWithDB>;
 
@@ -773,7 +770,7 @@ mod tests {
     async fn wait_for_producers(feeds: &[(&SharedFeed, usize)]) {
         reth_concurrency::_async::time::timeout(TIMEOUT, async {
             while !feeds.iter().all(|(feed, count)| feed_subscribers(feed) == Some(*count)) {
-                reth_concurrency::_async::task::yield_now().await;
+                tokio::task::yield_now().await;
             }
         })
         .await
@@ -784,7 +781,7 @@ mod tests {
     async fn wait_until_stopped(sender: &broadcast::WeakSender<SharedResult>) {
         reth_concurrency::_async::time::timeout(TIMEOUT, async {
             while sender.upgrade().is_some() {
-                reth_concurrency::_async::task::yield_now().await;
+                tokio::task::yield_now().await;
             }
         })
         .await
@@ -889,7 +886,7 @@ mod tests {
 
         // Nothing runs before the first subscriber, even when blocks arrive.
         commit(&mut canonical_in_memory_state_writer, chain_with_logs(1));
-        reth_concurrency::_async::task::yield_now().await;
+        tokio::task::yield_now().await;
         assert!(feed.sender.lock().is_none());
 
         // Two subscribers share one producer.
@@ -940,7 +937,7 @@ mod tests {
         // while the producer keeps broadcasting.
         for number in 1..=BLOCKS {
             commit(&mut canonical_in_memory_state_writer, chain_with_logs(number));
-            reth_concurrency::_async::task::yield_now().await;
+            tokio::task::yield_now().await;
         }
 
         let mut received = Vec::new();
@@ -973,13 +970,12 @@ mod tests {
         // The paused RPC clock advances to the timeout once its tasks are idle.
         rpc.block_on(async {
             assert!(
-                reth_concurrency::_async::time::timeout(TIMEOUT, &mut request).await.is_err(),
+                tokio::time::timeout(TIMEOUT, &mut request).await.is_err(),
                 "acknowledged before the source could attach"
             );
         });
-        let (_, mut notifications) = forward.block_on(async {
-            reth_concurrency::_async::time::timeout(TIMEOUT, request).await.unwrap()
-        });
+        let (_, mut notifications) =
+            forward.block_on(async { tokio::time::timeout(TIMEOUT, request).await.unwrap() });
 
         let mut results = {
             let _guard = rpc.enter();
@@ -998,10 +994,7 @@ mod tests {
         // Commit once after the receipt acknowledgement, before the new header producer runs.
         commit(&mut writer, chain);
         forward.block_on(async {
-            reth_concurrency::_async::time::timeout(TIMEOUT, results.recv())
-                .await
-                .unwrap()
-                .unwrap();
+            tokio::time::timeout(TIMEOUT, results.recv()).await.unwrap().unwrap();
             let msg = next_notification(&mut notifications).await;
             let notification: Value = serde_json::from_str(&msg).unwrap();
             let receipts = notification["params"]["result"].as_array().unwrap();
@@ -1023,7 +1016,7 @@ mod tests {
         // The test doesn't read, so the subscription task ends up waiting for room to send.
         for number in 0..=NOTIFICATION_BUFFER as u64 {
             commit(&mut canonical_in_memory_state_writer, chain_with_logs(number));
-            reth_concurrency::_async::task::yield_now().await;
+            tokio::task::yield_now().await;
         }
         unsubscribe(&module, &id).await;
         wait_until_stopped(&producer).await;

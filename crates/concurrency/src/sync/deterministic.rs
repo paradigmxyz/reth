@@ -362,14 +362,6 @@ pub(crate) fn pause_time() {
 }
 
 #[cfg(feature = "async-test")]
-pub(crate) fn resume_time() {
-    with_clock(|clock| {
-        assert!(clock.time_paused, "time is not frozen");
-        clock.time_paused = false;
-    });
-}
-
-#[cfg(feature = "async-test")]
 pub(crate) fn advance_time(duration: std::time::Duration) {
     let ready = with_clock(|clock| {
         assert!(clock.time_paused, "time is not frozen");

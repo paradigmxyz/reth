@@ -3,8 +3,8 @@
 use std::fmt::Debug;
 
 use futures::Future;
-use reth_concurrency::_async::sync::oneshot;
 use reth_network_p2p::{BlockAccessListsClient, BlockClient};
+use tokio::sync::oneshot;
 
 /// Provides client for downloading blocks.
 #[auto_impl::auto_impl(&, Arc)]

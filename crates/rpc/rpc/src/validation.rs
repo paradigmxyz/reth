@@ -19,7 +19,6 @@ use evm2::interpreter::gas::COLD_ACCOUNT_ACCESS_COST;
 use jsonrpsee::core::RpcResult;
 use jsonrpsee_types::error::ErrorObject;
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
-use reth_concurrency::_async::sync::{oneshot, RwLock};
 use reth_consensus::FullConsensus;
 use reth_consensus_common::validation::MAX_RLP_BLOCK_SIZE;
 use reth_engine_primitives::PayloadValidator;
@@ -48,6 +47,7 @@ use reth_tasks::Runtime;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use tokio::sync::{oneshot, RwLock};
 use tracing::warn;
 
 mod blob_cache;

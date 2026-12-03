@@ -11,7 +11,6 @@ use alloy_primitives::{Bytes, U256};
 use alloy_rpc_client::RpcClient;
 use derive_more::Deref;
 use reth_chainspec::{ChainSpec, ChainSpecProvider};
-use reth_concurrency::_async::sync::{broadcast, mpsc, Mutex, Semaphore};
 use reth_evm_ethereum::EthEvmConfig;
 use reth_network_api::noop::NoopNetwork;
 use reth_rpc_convert::{RpcConvert, RpcConverter};
@@ -33,6 +32,7 @@ use reth_transaction_pool::{
     blobstore::BlobSidecarConverter, noop::NoopTransactionPool, AddedTransactionOutcome,
     BatchTxProcessor, BatchTxRequest, TransactionPool,
 };
+use tokio::sync::{broadcast, mpsc, Mutex, Semaphore};
 
 const DEFAULT_BROADCAST_CAPACITY: usize = 2000;
 
@@ -205,7 +205,7 @@ where
     }
 
     #[inline]
-    fn blocking_io_task_guard(&self) -> &std::sync::Arc<reth_concurrency::_async::sync::Semaphore> {
+    fn blocking_io_task_guard(&self) -> &std::sync::Arc<tokio::sync::Semaphore> {
         self.inner.blocking_io_request_semaphore()
     }
 }
@@ -478,7 +478,7 @@ where
         origin: reth_transaction_pool::TransactionOrigin,
         transaction: <N::Pool as TransactionPool>::Transaction,
     ) -> Result<AddedTransactionOutcome, EthApiError> {
-        let (response_tx, response_rx) = reth_concurrency::_async::sync::oneshot::channel();
+        let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         let request = reth_transaction_pool::BatchTxRequest::new(origin, transaction, response_tx);
 
         self.tx_batch_sender()
@@ -643,8 +643,8 @@ mod tests {
     #[reth_concurrency::test]
     async fn blocking_task_observes_dropped_request() {
         let api = build_test_eth_api(MockEthProvider::default());
-        let (started_tx, started_rx) = reth_concurrency::_async::sync::oneshot::channel();
-        let (cancelled_tx, cancelled_rx) = reth_concurrency::_async::sync::oneshot::channel();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
 
         let (release, wait) = reth_concurrency::sync::mpsc::channel();
         let request = api.spawn_blocking_io(move |_| {
@@ -1761,7 +1761,7 @@ mod tests {
 
             // Keep the only blocking thread busy so the request's task stays queued.
             let (release, blocked) = std::sync::mpsc::channel::<()>();
-            let blocker = reth_concurrency::_async::task::spawn_blocking(move || blocked.recv());
+            let blocker = tokio::task::spawn_blocking(move || blocked.recv());
             // Polls once, which spawns the blocking task, then drops the request.
             assert!(futures::FutureExt::now_or_never(EthApiServer::create_access_list(
                 &api,
@@ -1853,7 +1853,7 @@ mod tests {
                     break
                 }
                 providers = providers.min(count);
-                reth_concurrency::_async::task::yield_now().await;
+                tokio::task::yield_now().await;
             }
         })
         .await

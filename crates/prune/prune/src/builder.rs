@@ -1,5 +1,4 @@
 use crate::{segments::SegmentSet, Pruner};
-use reth_concurrency::_async::sync::watch;
 use reth_config::PruneConfig;
 use reth_db_api::{table::Value, transaction::DbTxMut};
 use reth_exex_types::FinishedExExHeight;
@@ -12,6 +11,7 @@ use reth_provider::{
 use reth_prune_types::PruneModes;
 use reth_storage_api::{ChangeSetReader, StorageChangeSetReader, StorageSettingsCache};
 use std::time::Duration;
+use tokio::sync::watch;
 
 /// Contains the information required to build a pruner
 #[derive(Debug, Clone)]

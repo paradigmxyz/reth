@@ -25,7 +25,6 @@ use reth_concurrency::_async::task;
 use reth_ethereum_forks::{EnrForkIdEntry, ForkId};
 use reth_network_peers::{NodeRecord, PeerId};
 use secp256k1::SecretKey;
-// The external discv5 service owns this native channel.
 use tokio::sync::mpsc;
 use tracing::{debug, error, trace};
 
@@ -189,16 +188,6 @@ impl Discv5 {
     /// Spawns [`discv5::Discv5`]. Returns [`discv5::Discv5`] handle in reth compatible wrapper type
     /// [`Discv5`], a receiver of [`discv5::Event`]s from the underlying node, and the local
     /// [`Enr`](discv5::Enr) converted into the reth compatible [`NodeRecord`] type.
-    ///
-    /// The external service and its returned receiver require native Tokio I/O; they are not
-    /// deterministic resources supplied by the selected concurrency backend.
-    #[cfg_attr(
-        all(feature = "fuzz", dst),
-        expect(
-            clippy::disallowed_types,
-            reason = "The external discv5 service supplies a native Tokio receiver, not a deterministic workload."
-        )
-    )]
     pub async fn start(
         sk: &SecretKey,
         discv5_config: Config,
@@ -783,13 +772,6 @@ mod test {
         }
     }
 
-    #[cfg_attr(
-        all(feature = "fuzz", dst),
-        expect(
-            clippy::disallowed_types,
-            reason = "The external discv5 service supplies a native Tokio receiver, not a deterministic workload."
-        )
-    )]
     async fn start_discovery_node(udp_port_discv5: u16) -> (Discv5, mpsc::Receiver<discv5::Event>) {
         let secret_key = SecretKey::new(&mut rng());
 
@@ -804,13 +786,6 @@ mod test {
         Discv5::start(&secret_key, discv5_config).await.expect("should build discv5")
     }
 
-    #[cfg_attr(
-        all(feature = "fuzz", dst),
-        expect(
-            clippy::disallowed_types,
-            reason = "The external discv5 service supplies a native Tokio receiver, not a deterministic workload."
-        )
-    )]
     async fn start_discovery_node_with_key(
         secret_key: &SecretKey,
         udp_port_discv5: u16,

@@ -60,9 +60,6 @@ mod tests {
     use super::*;
     use alloy_rpc_types_admin::EthProtocolInfo;
     use futures::stream;
-    use reth_concurrency::_async::{
-        stream::wrappers::UnboundedReceiverStream, sync::mpsc::unbounded_channel,
-    };
     use reth_network_api::{CellCustody, NetworkError, NetworkStatus};
     use std::{
         net::{IpAddr, SocketAddr},
@@ -71,6 +68,8 @@ mod tests {
             Arc,
         },
     };
+    use tokio::sync::mpsc::unbounded_channel;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
 
     #[derive(Clone)]
     struct TestNetwork {

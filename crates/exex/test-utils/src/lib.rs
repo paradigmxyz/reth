@@ -18,7 +18,6 @@ use std::{
 use alloy_eips::BlockNumHash;
 use futures_util::FutureExt;
 use reth_chainspec::{ChainSpec, MAINNET};
-use reth_concurrency::_async::sync::mpsc::{Sender, UnboundedReceiver};
 use reth_consensus::test_utils::TestConsensus;
 use reth_db::{
     test_utils::{
@@ -61,6 +60,7 @@ use reth_tasks::Runtime;
 use reth_transaction_pool::test_utils::{testing_pool, TestPool};
 use tempfile::TempDir;
 use thiserror::Error;
+use tokio::sync::mpsc::{Sender, UnboundedReceiver};
 
 /// A test [`PoolBuilder`] that builds a [`TestPool`].
 #[derive(Debug, Default, Clone, Copy)]
@@ -297,8 +297,8 @@ pub async fn test_exex_context_with_chain_spec(
     let wal_directory = tempfile::tempdir()?;
     let wal = Wal::new(wal_directory.path())?;
 
-    let (events_tx, events_rx) = reth_concurrency::_async::sync::mpsc::unbounded_channel();
-    let (notifications_tx, notifications_rx) = reth_concurrency::_async::sync::mpsc::channel(1);
+    let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (notifications_tx, notifications_rx) = tokio::sync::mpsc::channel(1);
     let notifications = ExExNotifications::new(
         head,
         components.provider.clone(),

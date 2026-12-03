@@ -1,10 +1,5 @@
 //! API related to listening for network events.
 
-use futures::{Stream, StreamExt};
-use reth_concurrency::_async::{
-    stream::wrappers::UnboundedReceiverStream,
-    sync::{mpsc, oneshot},
-};
 use reth_eth_wire_types::{
     message::RequestPair, snap::SnapProtocolMessage, BlockAccessLists, BlockBodies, BlockHeaders,
     Capabilities, Cells, DisconnectReason, EthMessage, EthNetworkPrimitives, EthVersion,
@@ -27,6 +22,8 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::{wrappers::UnboundedReceiverStream, Stream, StreamExt};
 
 /// A boxed stream of network peer events that provides a type-erased interface.
 pub struct PeerEventStream(Pin<Box<dyn Stream<Item = PeerEvent> + Send + Sync>>);

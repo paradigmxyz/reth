@@ -61,10 +61,6 @@ use alloy_primitives::{
 use alloy_rlp::Encodable;
 use constants::SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE;
 use futures::{stream::FuturesUnordered, Future, StreamExt};
-use reth_concurrency::_async::{
-    stream::wrappers::UnboundedReceiverStream,
-    sync::{mpsc, oneshot, oneshot::error::RecvError},
-};
 use reth_eth_wire::{
     BroadcastPoolTransactions, Cells, EthNetworkPrimitives, EthVersion, GetCells,
     GetPooledTransactions, LazyEncoded, LazyEncodedTransaction, NetworkPrimitives,
@@ -101,6 +97,8 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
+use tokio::sync::{mpsc, oneshot, oneshot::error::RecvError};
+use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, trace};
 
 /// The future for importing transactions into the pool.

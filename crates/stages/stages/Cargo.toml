@@ -38,7 +38,7 @@ reth-storage-api.workspace = true
 reth-storage-errors.workspace = true
 reth-stages-api.workspace = true
 reth-static-file-types.workspace = true
-reth-concurrency = { workspace = true, features = ["std", "async"] }
+reth-concurrency = { workspace = true, features = ["std"] }
 reth-tasks.workspace = true
 reth-trie = { workspace = true, features = ["metrics"] }
 reth-trie-db = { workspace = true, features = ["metrics"] }
@@ -53,6 +53,7 @@ alloy-consensus.workspace = true
 alloy-rlp.workspace = true
 
 # async
+tokio = { workspace = true, features = ["sync"] }
 futures-util.workspace = true
 
 # observability
@@ -102,9 +103,7 @@ fuzz = [
     "reth-era-downloader/fuzz",
     "reth-era-utils/fuzz",
     "reth-exex/fuzz",
-    "reth-storage-api/fuzz",
     "reth-stages-api/fuzz",
-    "reth-storage-overlay?/fuzz",
     "reth-storage-overlay/fuzz",
     "reth-trie/fuzz",
     "reth-tasks/fuzz",
@@ -120,6 +119,7 @@ fuzz = [
     "reth-prune/fuzz",
 ]
 test-utils = [
+    "reth-concurrency/async",
     "reth-network-p2p/test-utils",
     "reth-db/test-utils",
     "reth-provider/test-utils",

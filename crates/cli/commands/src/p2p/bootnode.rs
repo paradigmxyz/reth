@@ -1,7 +1,7 @@
 //! Standalone bootnode command
 
 use clap::Parser;
-use futures::{FutureExt, StreamExt};
+use futures::FutureExt;
 use reth_cli_util::{get_secret_key, load_secret_key::rng_secret_key};
 use reth_concurrency::_async::select;
 use reth_discv4::{DiscoveryUpdate, Discv4, Discv4Config};
@@ -20,6 +20,7 @@ use std::{
     sync::Arc,
 };
 use tokio::net::UdpSocket;
+use tokio_stream::StreamExt;
 use tracing::{info, warn};
 
 /// Start a discovery only bootnode.

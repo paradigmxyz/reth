@@ -12,19 +12,22 @@ use std::{
 #[cfg(all(feature = "async-test", feature = "fuzz", dst))]
 use crate::sync::deterministic;
 
-pub use tokio::time::MissedTickBehavior;
+#[cfg(all(feature = "fuzz", dst))]
+use std::time::Duration;
+#[cfg(all(feature = "fuzz", dst))]
+use tokio::time::MissedTickBehavior;
 
 #[cfg(not(all(feature = "fuzz", dst)))]
 pub use tokio::time::{
-    error, interval, interval_at, sleep, sleep_until, timeout, timeout_at, Duration, Instant,
-    Interval, Sleep, Timeout,
+    error, interval, interval_at, sleep, sleep_until, timeout, timeout_at, Instant, Interval,
+    Sleep, Timeout,
 };
 
 #[cfg(all(feature = "async-test", not(all(feature = "fuzz", dst))))]
-pub use tokio::time::{advance, pause, resume};
+pub use tokio::time::{advance, pause};
 
 #[cfg(all(feature = "fuzz", dst))]
-pub use crate::sync::time::{Duration, Instant};
+pub use crate::sync::time::Instant;
 
 /// Enables explicit paused-clock controls for the current simulation.
 ///
@@ -37,16 +40,6 @@ pub fn pause() {
     deterministic::pause_time();
 }
 
-/// Disables explicit paused-clock controls for the current simulation.
-///
-/// This does not switch DST to host time: it retains idle-only virtual auto-advancement.
-/// Panics outside the runtime or when paused controls are not enabled. After this call,
-/// [`advance`] panics until [`pause`] enables the controls again.
-#[cfg(all(feature = "async-test", feature = "fuzz", dst))]
-pub fn resume() {
-    deterministic::resume_time();
-}
-
 /// Jumps the virtual clock forward, notifies all due timers, then yields once.
 ///
 /// The jump is immediate rather than a sleep: intermediate deadlines all observe the final
@@ -56,7 +49,7 @@ pub fn resume() {
 #[cfg(all(feature = "async-test", feature = "fuzz", dst))]
 pub async fn advance(duration: Duration) {
     deterministic::advance_time(duration);
-    crate::_async::task::yield_now().await;
+    tokio::task::yield_now().await;
 }
 
 /// A cancellable timer owned by the current runtime execution.
@@ -147,14 +140,6 @@ pub struct Timeout<F> {
 }
 
 #[cfg(all(feature = "fuzz", dst))]
-impl<F> Timeout<F> {
-    /// Returns a shared reference to the wrapped future.
-    pub fn get_ref(&self) -> &F {
-        self.future.as_ref().get_ref()
-    }
-}
-
-#[cfg(all(feature = "fuzz", dst))]
 impl<F: Future> Future for Timeout<F> {
     type Output = Result<F::Output, error::Elapsed>;
 
@@ -235,28 +220,18 @@ impl Interval {
     }
 
     /// Discards missed ticks and schedules the next tick after `after`.
-    pub fn reset_after(&mut self, after: Duration) {
+    fn reset_after(&mut self, after: Duration) {
         self.reset_at(Instant::now() + after);
     }
 
     /// Sets the next deadline, discarding any previously missed ticks.
-    pub fn reset_at(&mut self, deadline: Instant) {
+    fn reset_at(&mut self, deadline: Instant) {
         Pin::new(&mut self.sleep).reset(deadline);
-    }
-
-    /// Returns how this interval handles ticks missed by more than five milliseconds.
-    pub const fn missed_tick_behavior(&self) -> MissedTickBehavior {
-        self.missed_tick_behavior
     }
 
     /// Selects how the interval schedules the next deadline after missed ticks.
     pub const fn set_missed_tick_behavior(&mut self, behavior: MissedTickBehavior) {
         self.missed_tick_behavior = behavior;
-    }
-
-    /// Returns the configured duration between ticks.
-    pub const fn period(&self) -> Duration {
-        self.period
     }
 }
 

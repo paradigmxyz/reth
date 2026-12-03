@@ -8,12 +8,12 @@ use crate::{
 };
 use futures_util::FutureExt;
 use pin_project::pin_project;
-use reth_concurrency::_async::sync::{mpsc, oneshot};
 use std::{
     future::Future,
     pin::Pin,
     task::{ready, Context, Poll},
 };
+use tokio::sync::{mpsc, oneshot};
 
 /// A single batch transaction request
 #[derive(Debug)]
@@ -156,7 +156,7 @@ mod tests {
 
         for i in 0..100 {
             let tx = MockTransaction::legacy().with_nonce(i).with_gas_price(100);
-            let (response_tx, response_rx) = reth_concurrency::_async::sync::oneshot::channel();
+            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
 
             batch_requests.push(BatchTxRequest::new(TransactionOrigin::Local, tx, response_tx));
             responses.push(response_rx);
@@ -186,7 +186,7 @@ mod tests {
             (2, TransactionOrigin::Private),
         ] {
             let tx = MockTransaction::legacy().with_nonce(nonce).with_gas_price(100);
-            let (response_tx, response_rx) = reth_concurrency::_async::sync::oneshot::channel();
+            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
 
             batch_requests.push(BatchTxRequest::new(origin, tx, response_tx));
             responses.push(response_rx);
@@ -215,7 +215,7 @@ mod tests {
 
         for i in 0..50 {
             let tx = MockTransaction::legacy().with_nonce(i).with_gas_price(100);
-            let (response_tx, response_rx) = reth_concurrency::_async::sync::oneshot::channel();
+            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
 
             request_tx
                 .send(BatchTxRequest::new(TransactionOrigin::Local, tx, response_tx))
@@ -248,7 +248,7 @@ mod tests {
         let mut results = Vec::new();
         for i in 0..10 {
             let tx = MockTransaction::legacy().with_nonce(i).with_gas_price(100);
-            let (response_tx, response_rx) = reth_concurrency::_async::sync::oneshot::channel();
+            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
             let request = BatchTxRequest::new(TransactionOrigin::Local, tx, response_tx);
             request_tx.send(request).expect("Could not send batch tx");
             results.push(response_rx);
@@ -276,7 +276,7 @@ mod tests {
         let mut futures = FuturesUnordered::new();
         for i in 0..max_batch_size {
             let tx = MockTransaction::legacy().with_nonce(i as u64).with_gas_price(100);
-            let (response_tx, response_rx) = reth_concurrency::_async::sync::oneshot::channel();
+            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
             let request = BatchTxRequest::new(TransactionOrigin::Local, tx, response_tx);
             let request_tx_clone = request_tx.clone();
 

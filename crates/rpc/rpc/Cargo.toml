@@ -73,6 +73,8 @@ jsonrpsee-types.workspace = true
 
 # async
 async-trait.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tokio-stream.workspace = true
 pin-project.workspace = true
 parking_lot.workspace = true
 
@@ -106,17 +108,13 @@ jsonrpsee = { workspace = true, features = ["server"] }
 fuzz = [
     "reth-concurrency/fuzz",
     "reth-chain-state/fuzz",
-    "reth-engine-primitives/fuzz",
     "reth-evm/fuzz",
     "reth-evm-ethereum/fuzz",
-    "reth-metrics/fuzz",
-    "reth-payload-primitives/fuzz",
     "reth-provider/fuzz",
     "reth-rpc-engine-api/fuzz",
     "reth-rpc-eth-api/fuzz",
     "reth-rpc-eth-types/fuzz",
     "reth-rpc-server-types/fuzz",
-    "reth-storage-api/fuzz",
     "reth-tasks/fuzz",
     "reth-transaction-pool/fuzz",
     "reth-trie-common/fuzz",

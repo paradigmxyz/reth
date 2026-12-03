@@ -4,15 +4,13 @@ use remote_exex::proto::{
     remote_ex_ex_server::{RemoteExEx, RemoteExExServer},
 };
 use reth::{builder::NodeTypes, primitives::EthPrimitives};
-use reth_concurrency::_async::{
-    stream::wrappers::ReceiverStream,
-    sync::{broadcast, mpsc},
-};
 use reth_exex::{ExExContext, ExExEvent, ExExNotification};
 use reth_node_api::FullNodeComponents;
 use reth_node_ethereum::EthereumNode;
 use reth_tracing::tracing::info;
 use std::sync::Arc;
+use tokio::sync::{broadcast, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
 use tonic::{transport::Server, Request, Response, Status};
 
 struct ExExService {

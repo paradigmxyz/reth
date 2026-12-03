@@ -39,6 +39,7 @@ futures.workspace = true
 futures-util.workspace = true
 pin-project.workspace = true
 tokio = { workspace = true, features = ["sync", "fs", "io-util", "rt"] }
+tokio-stream.workspace = true
 tokio-util = { workspace = true, features = ["codec"] }
 async-compression = { workspace = true, features = ["gzip", "tokio"], optional = true }
 
@@ -77,8 +78,6 @@ fuzz = [
     "reth-concurrency/fuzz",
     "reth-trie-common/fuzz",
     "reth-provider/fuzz",
-    "reth-metrics/fuzz",
-    "reth-storage-api/fuzz",
 ]
 default = []
 file-client = ["dep:async-compression", "dep:itertools"]

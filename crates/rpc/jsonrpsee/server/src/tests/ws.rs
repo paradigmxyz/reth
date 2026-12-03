@@ -164,7 +164,7 @@ async fn can_set_max_connections() {
     // Decrement connection count
     drop(conn2);
 
-    reth_concurrency::_async::time::sleep(std::time::Duration::from_millis(100)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
     // Can connect again
     let conn4 = WebSocketTestClient::new(addr).await;
@@ -220,8 +220,8 @@ async fn slow_method_calls_works() {
 async fn pending_method_call_is_dropped_when_connection_closes() {
     init_logger();
 
-    let (started_tx, started_rx) = reth_concurrency::_async::sync::oneshot::channel::<()>();
-    let (dropped_tx, dropped_rx) = reth_concurrency::_async::sync::oneshot::channel::<()>();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
     let mut module = RpcModule::new(std::sync::Mutex::new(Some((started_tx, dropped_tx))));
     module
         .register_async_method("pending", |_, ctx| async move {
@@ -243,7 +243,7 @@ async fn pending_method_call_is_dropped_when_connection_closes() {
     client.close().await.unwrap();
     drop(client);
 
-    let dropped = reth_concurrency::_async::time::timeout(Duration::from_secs(5), dropped_rx).await;
+    let dropped = tokio::time::timeout(Duration::from_secs(5), dropped_rx).await;
     assert!(dropped.is_ok(), "method call kept running after the connection closed");
 
     handle.stop().unwrap();
@@ -889,8 +889,7 @@ async fn batch_subscription_is_answered_once() {
 async fn ws_server_backpressure_works() {
     init_logger();
 
-    let (backpressure_tx, mut backpressure_rx) =
-        reth_concurrency::_async::sync::mpsc::channel::<()>(1);
+    let (backpressure_tx, mut backpressure_rx) = tokio::sync::mpsc::channel::<()>(1);
 
     let config = ServerConfig::builder().set_message_buffer_capacity(5).build();
     let server = ServerBuilder::with_config(config)
@@ -916,7 +915,7 @@ async fn ws_server_backpressure_works() {
                 let mut backpressure_signaled = false;
 
                 loop {
-                    reth_concurrency::_async::select! {
+                    tokio::select! {
                         biased;
                         _ = sink.closed() => {
                             // User closed connection.
@@ -1008,7 +1007,7 @@ async fn close_client_with_pending_calls_works() {
     const CONCURRENT_CALLS: usize = 10;
     init_logger();
 
-    let (tx, mut rx) = reth_concurrency::_async::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
     let (handle, addr) = server_with_infinite_call(tx, ServerConfig::default()).await;
     let mut client = WebSocketTestClient::new(addr).with_default_timeout().await.unwrap().unwrap();
@@ -1039,7 +1038,7 @@ async fn drop_client_with_pending_calls_works() {
     const CONCURRENT_CALLS: usize = 10;
     init_logger();
 
-    let (tx, mut rx) = reth_concurrency::_async::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (handle, addr) = server_with_infinite_call(tx, ServerConfig::default()).await;
 
     {
@@ -1064,7 +1063,7 @@ async fn drop_client_with_pending_calls_works() {
 
 #[cfg(not(all(feature = "fuzz", dst)))]
 async fn server_with_infinite_call(
-    tx: reth_concurrency::_async::sync::mpsc::UnboundedSender<()>,
+    tx: tokio::sync::mpsc::UnboundedSender<()>,
     config: ServerConfig,
 ) -> (crate::ServerHandle, std::net::SocketAddr) {
     let server = ServerBuilder::with_config(config)
@@ -1187,7 +1186,7 @@ async fn ws_write_timeout_closes_unread_connection() {
     // The connection task is done and released its permit, so the only connection slot is free.
     async {
         while WebSocketTestClient::new(addr).await.is_err() {
-            reth_concurrency::_async::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
     .with_timeout(FLOOD_WRITE_TIMEOUT * 10)
@@ -1235,11 +1234,8 @@ const FLOOD_SUBSCRIBE: &str = r#"{"jsonrpc":"2.0","method":"subscribe_flood","pa
 /// 64 KiB notifications as fast as the connection accepts them. The returned receiver yields once
 /// a subscription ends.
 #[cfg(not(all(feature = "fuzz", dst)))]
-async fn server_with_flooding_subscription() -> (
-    crate::ServerHandle,
-    std::net::SocketAddr,
-    reth_concurrency::_async::sync::mpsc::UnboundedReceiver<()>,
-) {
+async fn server_with_flooding_subscription(
+) -> (crate::ServerHandle, std::net::SocketAddr, tokio::sync::mpsc::UnboundedReceiver<()>) {
     let config = ServerConfig::builder()
         .max_connections(1)
         .set_message_buffer_capacity(4)
@@ -1252,7 +1248,7 @@ async fn server_with_flooding_subscription() -> (
         .unwrap()
         .unwrap();
 
-    let (ended_tx, ended_rx) = reth_concurrency::_async::sync::mpsc::unbounded_channel();
+    let (ended_tx, ended_rx) = tokio::sync::mpsc::unbounded_channel();
     let mut module = RpcModule::new(ended_tx);
     module
         .register_subscription(
@@ -1323,8 +1319,8 @@ async fn ws_in_flight_calls_are_bounded() {
         .unwrap();
 
     // Every call reports its start and then waits until the test releases it.
-    let (started_tx, mut started_rx) = reth_concurrency::_async::sync::mpsc::unbounded_channel();
-    let release = Arc::new(reth_concurrency::_async::sync::Semaphore::new(0));
+    let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
     let mut module = RpcModule::new((started_tx, release.clone()));
     module
         .register_async_method("blocked_call", |_, ctx| async move {
@@ -1369,7 +1365,7 @@ async fn ws_waiting_for_call_permit_observes_server_stop() {
     const LIMIT: usize = 4;
     init_logger();
 
-    let (tx, mut rx) = reth_concurrency::_async::sync::mpsc::unbounded_channel();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let config = ServerConfig::builder().set_message_buffer_capacity(LIMIT as u32).build();
     let (handle, addr) = server_with_infinite_call(tx, config).await;
 
@@ -1679,7 +1675,7 @@ async fn ws_pongs_keep_silent_connection_open() {
     let mut module = RpcModule::new(());
     module
         .register_async_method("slow", |_, _| async {
-            reth_concurrency::_async::time::sleep(PING_INTERVAL * 4).await;
+            tokio::time::sleep(PING_INTERVAL * 4).await;
             "done"
         })
         .unwrap();
@@ -1878,9 +1874,9 @@ async fn ws_pings_do_not_restart_read_timeout() {
 
     // The client pings but answers no ping of the server, so the read timeout closes the
     // connection. A ping written after that may reset it, so only the end of the read is checked.
-    let pings = reth_concurrency::_async::spawn(async move {
+    let pings = tokio::spawn(async move {
         while write.write_all(&masked_frame(0x89, &[])).await.is_ok() {
-            reth_concurrency::_async::time::sleep(PING_INTERVAL / 4).await;
+            tokio::time::sleep(PING_INTERVAL / 4).await;
         }
     });
     let mut received = Vec::new();

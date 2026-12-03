@@ -23,7 +23,6 @@ use evm2_inspectors::{
 use futures::{FutureExt, StreamExt};
 use jsonrpsee::core::RpcResult;
 use reth_chainspec::ChainSpecProvider;
-use reth_concurrency::_async::sync::{AcquireError, OwnedSemaphorePermit};
 use reth_evm::ConfigureEvm;
 use reth_primitives_traits::{BlockBody, BlockHeader};
 use reth_rpc_api::{TraceAddressIndex, TraceApiServer};
@@ -40,6 +39,7 @@ use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard};
 use reth_transaction_pool::{PoolTransaction, TransactionPool};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use tokio::sync::{AcquireError, OwnedSemaphorePermit};
 
 /// Maximum number of `trace_filter` blocks replayed concurrently.
 const TRACE_FILTER_BLOCK_BUFFER_SIZE: usize = 4;

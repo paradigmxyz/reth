@@ -1,6 +1,5 @@
 use eyre::Result;
 use reth_cli_util::cancellation::CancellationToken;
-use reth_concurrency::_async::sync::Notify;
 use std::{
     collections::VecDeque,
     io::{self, Read, Write},
@@ -11,6 +10,7 @@ use std::{
     thread::{self, Thread},
     time::{Duration, Instant},
 };
+use tokio::sync::Notify;
 use tracing::info;
 
 const BYTE_UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];

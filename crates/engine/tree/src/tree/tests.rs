@@ -30,7 +30,7 @@ use reth_chain_state::{
     NewCanonicalChain,
 };
 use reth_chainspec::{ChainSpec, HOLESKY, MAINNET};
-use reth_concurrency::{_async::sync::oneshot, sync::thread};
+use reth_concurrency::sync::thread;
 use reth_engine_primitives::{
     BeaconForkChoiceUpdateError, ConsensusEngineHandle, EngineApiValidator, ForkchoiceStatus,
     NoopInvalidBlockHook, DEFAULT_BACKFILL_RUN_THRESHOLD,
@@ -51,6 +51,7 @@ use reth_stages_api::ControlFlow;
 use reth_tasks::spawn_thread;
 use reth_trie_common::SortedTrieData;
 use std::{str::FromStr, sync::Arc, time::Duration};
+use tokio::sync::oneshot;
 use tracing::{span::Attributes, Id, Subscriber};
 use tracing_subscriber::{layer::Context, prelude::*, registry::LookupSpan, Layer};
 

@@ -8,7 +8,6 @@ use crate::{
 use alloy_primitives::bytes::{Bytes, BytesMut};
 use futures::{stream::BoxStream, SinkExt, StreamExt};
 use reth_chainspec::MAINNET;
-use reth_concurrency::_async::sync::Notify;
 use reth_eth_wire::{
     capability::SharedCapabilities,
     errors::P2PStreamError,
@@ -21,7 +20,7 @@ use reth_eth_wire_types::message::MAX_MESSAGE_SIZE;
 use reth_ethereum_forks::EthereumHardfork;
 use reth_network_peers::pk2id;
 use std::{sync::Mutex, task::Waker};
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::Notify};
 
 /// Extra `RLPx` protocol that records which identity the session hands to it.
 #[derive(Clone, Debug, Default)]

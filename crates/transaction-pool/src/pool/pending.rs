@@ -9,7 +9,6 @@ use crate::{
     Priority, SubPoolLimit, TransactionOrdering, ValidPoolTransaction,
 };
 use imbl::OrdMap;
-use reth_concurrency::_async::sync::broadcast;
 use rustc_hash::FxHashMap;
 use std::{
     cmp::Ordering,
@@ -18,6 +17,7 @@ use std::{
     ops::Bound::Unbounded,
     sync::Arc,
 };
+use tokio::sync::broadcast;
 
 /// A pool of validated and gapless transactions that are ready to be executed on the current state
 /// and are waiting to be included in a block.

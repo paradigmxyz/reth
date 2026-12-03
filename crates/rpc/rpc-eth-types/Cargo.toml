@@ -50,6 +50,8 @@ jsonrpsee-types.workspace = true
 
 # async
 futures.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
 reqwest.workspace = true
 
 # metrics
@@ -82,8 +84,6 @@ fuzz = [
     "reth-rpc-server-types/fuzz",
     "reth-trie-common/fuzz",
     "jsonrpsee-core/fuzz",
-    "reth-metrics/fuzz",
-    "reth-storage-api/fuzz",
     "reth-transaction-pool/fuzz",
 ]
 js-tracer = ["evm2-inspectors/js-tracer"]

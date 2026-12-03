@@ -1,12 +1,13 @@
 use super::protocol::proto::{CustomRlpxProtoMessage, CustomRlpxProtoMessageKind};
 use alloy_primitives::bytes::BytesMut;
 use futures::{Stream, StreamExt};
-use reth_concurrency::_async::{stream::wrappers::UnboundedReceiverStream, sync::oneshot};
 use reth_ethereum::network::eth_wire::multiplex::ProtocolConnection;
 use std::{
     pin::Pin,
     task::{ready, Context, Poll},
 };
+use tokio::sync::oneshot;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
 pub(crate) mod handler;
 

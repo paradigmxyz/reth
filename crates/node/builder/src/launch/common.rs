@@ -38,13 +38,7 @@ use alloy_eips::eip2124::Head;
 use alloy_primitives::{BlockNumber, B256};
 use eyre::Context;
 use reth_chainspec::{Chain, EthChainSpec, EthereumHardforks};
-use reth_concurrency::{
-    _async::sync::{
-        mpsc::{unbounded_channel, UnboundedSender},
-        oneshot, watch,
-    },
-    sync::rayon::ThreadPoolBuilder,
-};
+use reth_concurrency::sync::rayon::ThreadPoolBuilder;
 use reth_config::{config::EtlConfig, PruneConfig};
 use reth_consensus::noop::NoopConsensus;
 use reth_db_api::{
@@ -96,6 +90,10 @@ use reth_tasks::TaskExecutor;
 use reth_tracing::tracing::{debug, error, info, warn};
 use reth_transaction_pool::TransactionPool;
 use std::{sync::Arc, time::Duration};
+use tokio::sync::{
+    mpsc::{unbounded_channel, UnboundedSender},
+    oneshot, watch,
+};
 
 use futures::{future::Either, stream, Stream, StreamExt};
 use reth_engine_primitives::ConsensusEngineEvent;

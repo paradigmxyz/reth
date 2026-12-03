@@ -2,7 +2,6 @@
 
 use alloy_primitives::B256;
 use futures::{FutureExt, StreamExt};
-use reth_concurrency::_async::sync::watch;
 use reth_config::Config;
 use reth_consensus::FullConsensus;
 use reth_db_api::{tables, transaction::DbTx};
@@ -27,6 +26,7 @@ use reth_stages::{prelude::*, ControlFlow, Pipeline, StageId, StageSet};
 use reth_static_file::StaticFileProducer;
 use reth_storage_api::StorageSettingsCache;
 use std::{path::Path, sync::Arc};
+use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
 /// Configuration for importing blocks from RLP files.

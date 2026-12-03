@@ -1,15 +1,13 @@
 //! A lazily-resolved handle to a value computed on a background thread.
 
-use reth_concurrency::{
-    _async::sync::oneshot,
-    sync::{parking_lot::Mutex, OnceLock},
-};
+use reth_concurrency::sync::{parking_lot::Mutex, OnceLock};
 use std::sync::Arc;
+use tokio::sync::oneshot;
 
 #[cfg(all(feature = "fuzz", dst))]
-use reth_concurrency::_async::sync::oneshot::error::TryRecvError;
-#[cfg(all(feature = "fuzz", dst))]
 use reth_concurrency::sync::time::{self, Duration};
+#[cfg(all(feature = "fuzz", dst))]
+use tokio::sync::oneshot::error::TryRecvError;
 
 /// Handle to a value computed on a background thread.
 ///

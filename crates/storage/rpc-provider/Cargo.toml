@@ -38,6 +38,7 @@ alloy-rpc-types-eth.workspace = true
 alloy-eips.workspace = true
 
 # async
+tokio = { workspace = true, features = ["sync", "macros", "rt-multi-thread"] }
 
 # other
 tracing.workspace = true
@@ -47,7 +48,6 @@ dashmap = { workspace = true, features = ["inline"] }
 
 [features]
 fuzz = [
-    "reth-storage-api/fuzz",
     "reth-chain-state/fuzz",
     "reth-provider/fuzz",
     "reth-trie/fuzz",

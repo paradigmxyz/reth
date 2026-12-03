@@ -11,9 +11,10 @@ reth-ethereum = { workspace = true, features = ["network"] }
 reth-metrics.workspace = true
 reth-tracing.workspace = true
 futures.workspace = true
+tokio.workspace = true
 eyre.workspace = true
 
 [lints]
 
 [features]
-fuzz = ["reth-metrics/fuzz", "reth-concurrency/fuzz"]
+fuzz = ["reth-concurrency/fuzz"]

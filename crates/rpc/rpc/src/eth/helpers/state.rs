@@ -61,7 +61,6 @@ mod tests {
     };
     use alloy_serde::JsonStorageKey;
     use reth_chainspec::ChainSpec;
-    use reth_concurrency::_async::sync::{Mutex, Semaphore};
     use reth_ethereum_primitives::Block;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
@@ -86,6 +85,7 @@ mod tests {
         TransactionOrigin, TransactionPool,
     };
     use std::{future::Future, sync::Arc};
+    use tokio::sync::{Mutex, Semaphore};
 
     #[cfg(not(all(feature = "fuzz", dst)))]
     use alloy_rpc_types_eth::TransactionRequest;
@@ -252,7 +252,7 @@ mod tests {
             block.header.gas_limit = 30_000_000;
             block.header.base_fee_per_gas = Some(1_000_000_000);
             eth_api.provider().add_block(B256::ZERO, block);
-            reth_concurrency::_async::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(Duration::from_secs(10), async {
                 let balance = eth_api.balance(address, Some(BlockId::pending())).await?;
                 eth_api
                     .create_access_list_at(

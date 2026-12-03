@@ -9,12 +9,12 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_rpc_types_engine::{ForkchoiceState, ForkchoiceUpdated, PayloadAttributes};
 use eyre::{eyre, Result};
 use reth_chainspec::ChainSpec;
-use reth_concurrency::_async::sync::mpsc;
 use reth_node_api::{EngineTypes, PayloadAttrTy, PayloadTypes, TreeConfig};
 use reth_node_core::args::StorageArgs;
 #[cfg(feature = "chain-import")]
 use std::path::Path;
 use std::{marker::PhantomData, sync::Arc, time::Duration};
+use tokio::sync::mpsc;
 use tracing::debug;
 
 /// Configuration for setting up test environment

@@ -1,6 +1,6 @@
 //! Error types that can occur in this crate.
 
-use reth_concurrency::_async::sync::{mpsc::error::SendError, oneshot::error::RecvError};
+use tokio::sync::{mpsc::error::SendError, oneshot::error::RecvError};
 
 /// Error thrown when decoding a UDP packet.
 #[derive(Debug, thiserror::Error)]

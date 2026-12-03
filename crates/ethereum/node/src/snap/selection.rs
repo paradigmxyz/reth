@@ -142,7 +142,7 @@ mod tests {
         let pipeline = pipeline_on(
             &factory,
             StageSetBuilder::default(),
-            reth_concurrency::_async::sync::watch::channel(B256::ZERO).0,
+            tokio::sync::watch::channel(B256::ZERO).0,
         );
         backfill(snap_v2, &factory).build(BackfillContext::new(
             pipeline,

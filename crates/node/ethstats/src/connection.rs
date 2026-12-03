@@ -4,10 +4,9 @@ use futures_util::{
     stream::{SplitSink, SplitStream},
     SinkExt, StreamExt,
 };
-use reth_concurrency::_async::sync::Mutex;
 use serde_json::Value;
 use std::sync::Arc;
-use tokio::net::TcpStream;
+use tokio::{net::TcpStream, sync::Mutex};
 use tokio_tungstenite::{
     tungstenite::protocol::{frame::Utf8Bytes, Message},
     MaybeTlsStream, WebSocketStream,

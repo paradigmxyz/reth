@@ -42,12 +42,7 @@ fixed-cache.workspace = true
 reth-ethereum-primitives.workspace = true
 
 [features]
-fuzz = [
-    "reth-concurrency?/fuzz",
-    "reth-trie-common/fuzz",
-    "reth-metrics?/fuzz",
-    "reth-storage-api/fuzz",
-]
+fuzz = ["reth-concurrency?/fuzz", "reth-trie-common/fuzz"]
 account-ext = [
     "evm2/account-ext",
     "reth-execution-types/account-ext",

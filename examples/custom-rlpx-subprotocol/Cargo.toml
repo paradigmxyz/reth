@@ -6,14 +6,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-reth-concurrency = { workspace = true, features = ["async"] }
+tokio = { workspace = true, features = ["full"] }
 futures.workspace = true
 reth-ethereum = { workspace = true, features = ["node", "network", "cli"] }
+tokio-stream.workspace = true
 eyre.workspace = true
 tracing.workspace = true
 alloy-primitives.workspace = true
 
 [lints]
-
-[features]
-fuzz = ["reth-concurrency/fuzz"]

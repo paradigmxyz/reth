@@ -50,4 +50,4 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 secp256k1 = { workspace = true, features = ["std", "rand"] }
 
 [features]
-fuzz = ["reth-concurrency/fuzz", "reth-metrics/fuzz"]
+fuzz = ["reth-concurrency/fuzz"]

@@ -4,7 +4,6 @@ use crate::{
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
 use futures::{Stream, StreamExt};
-use reth_concurrency::_async::sync::mpsc::{Receiver, UnboundedSender};
 use reth_ethereum_primitives::EthPrimitives;
 use reth_evm::ConfigureEvm;
 use reth_exex_types::ExExHead;
@@ -18,6 +17,7 @@ use std::{
     sync::Arc,
     task::{ready, Context, Poll},
 };
+use tokio::sync::mpsc::{Receiver, UnboundedSender};
 use tracing::debug;
 
 /// A stream of [`ExExNotification`]s. The stream will emit notifications for all blocks. If the
@@ -704,7 +704,6 @@ mod tests {
     use rand::Rng;
     use reth_chain_state::CanonicalInMemoryStateWriter;
     use reth_chainspec::MAINNET;
-    use reth_concurrency::_async::sync::mpsc;
     use reth_db_common::init::init_genesis;
     use reth_ethereum_primitives::Block;
     use reth_evm_ethereum::EthEvmConfig;
@@ -719,6 +718,7 @@ mod tests {
     };
     use reth_testing_utils::generators::{self, random_block, BlockParams};
     use std::collections::BTreeMap;
+    use tokio::sync::mpsc;
 
     #[reth_concurrency::test]
     async fn exex_notifications_behind_head_canonical() -> eyre::Result<()> {

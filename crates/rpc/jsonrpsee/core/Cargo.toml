@@ -35,6 +35,7 @@ http-body = { version = "1", optional = true }
 http-body-util = { workspace = true, optional = true }
 rustc-hash = { workspace = true, features = ["std"], optional = true }
 rand = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 pin-project = { workspace = true, optional = true }
 
@@ -47,6 +48,10 @@ server = [
     "futures-util",
     "rustc-hash/std",
     "rand",
+    "tokio/rt",
+    "tokio/sync",
+    "tokio/macros",
+    "tokio/time",
     "tower",
     "pin-project",
 ]

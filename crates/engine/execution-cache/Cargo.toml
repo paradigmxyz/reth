@@ -35,8 +35,6 @@ fuzz = [
     "reth-evm/fuzz",
     "reth-provider/fuzz",
     "reth-trie-common/fuzz",
-    "reth-metrics/fuzz",
-    "reth-storage-api/fuzz",
 ]
 test-utils = [
     "reth-primitives-traits/test-utils",

@@ -11,7 +11,6 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-tokio-stream.workspace = true
 reth-concurrency = { workspace = true, features = ["async"] }
 reth-chainspec.workspace = true
 reth-tracing.workspace = true
@@ -70,6 +69,8 @@ alloy-provider = { workspace = true, features = ["reqwest"] }
 
 futures-util.workspace = true
 eyre.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 derive_more.workspace = true
@@ -94,14 +95,11 @@ fuzz = [
     "reth-rpc-builder/fuzz",
     "reth-rpc-eth-api/fuzz",
     "reth-payload-builder/fuzz",
-    "reth-payload-builder-primitives/fuzz",
-    "reth-payload-primitives/fuzz",
     "reth-provider/fuzz",
     "reth-node-core/fuzz",
     "reth-node-builder/fuzz",
     "reth-tokio-util/fuzz",
     "reth-storage-overlay/fuzz",
-    "reth-engine-primitives/fuzz",
     "reth-tasks/fuzz",
     "reth-node-ethereum/fuzz",
     "reth-cli-commands/fuzz",

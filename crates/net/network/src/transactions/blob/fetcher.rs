@@ -15,7 +15,6 @@ use alloy_primitives::{
     B256,
 };
 use futures::{stream::FuturesUnordered, Future, StreamExt};
-use reth_concurrency::_async::sync::oneshot;
 use reth_eth_wire::{Cells, GetCells, NetworkPrimitives};
 use reth_metrics::{metrics::Counter, Metrics};
 use reth_network_api::PeerRequest;
@@ -27,6 +26,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
+use tokio::sync::oneshot;
 
 /// Most transactions waiting for their cells. This bounds the entries, while
 /// `MAX_BUFFERED_BYTES` bounds the bodies and cells they hold.
@@ -573,7 +573,6 @@ mod tests {
     use alloy_consensus::{Signed, TxEip4844, TxEip4844WithSidecar};
     use alloy_primitives::Signature;
     use futures::task::noop_waker_ref;
-    use reth_concurrency::_async::sync::mpsc;
     use reth_eth_wire::{EthNetworkPrimitives, EthVersion};
     use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_network_api::{PeerKind, PeerRequestSender};
@@ -583,6 +582,7 @@ mod tests {
         blobstore::BlobTransactionCellSidecar, test_utils::blob_tx_without_blobs,
         validate::DEFAULT_MAX_TX_INPUT_BYTES, EthPooledTransaction,
     };
+    use tokio::sync::mpsc;
 
     type Peers = HashMap<PeerId, PeerMetadata<EthNetworkPrimitives>, FbBuildHasher<64>>;
 
@@ -636,7 +636,7 @@ mod tests {
                 assert!(std::future::poll_fn(|cx| Poll::Ready(fetcher.poll(cx, peers)))
                     .await
                     .is_pending());
-                reth_concurrency::_async::task::yield_now().await;
+                tokio::task::yield_now().await;
             }
         })
         .await

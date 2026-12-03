@@ -13,10 +13,10 @@ use http_body_util::{BodyExt, Full};
 use metrics::describe_gauge;
 use metrics_process::Collector;
 use reqwest::Client;
-use reth_concurrency::_async::sync::Semaphore;
 use reth_metrics::metrics::Unit;
 use reth_tasks::TaskExecutor;
 use std::{convert::Infallible, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::Semaphore;
 use tower::Service;
 use tower_http::compression::Compression;
 
@@ -741,7 +741,7 @@ mod tests {
         let collections = Arc::new(AtomicUsize::new(0));
         let (release, wait_for_release) = mpsc::channel();
         let wait_for_release = Mutex::new(Some(wait_for_release));
-        let completed = Arc::new(reth_concurrency::_async::sync::Notify::new());
+        let completed = Arc::new(tokio::sync::Notify::new());
         let hooks = Hooks::builder()
             .with_background_interval(Duration::from_secs(60))
             .with_background_hook({

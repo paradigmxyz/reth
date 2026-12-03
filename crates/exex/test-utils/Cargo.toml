@@ -11,7 +11,6 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-reth-concurrency = { workspace = true, features = ["async"] }
 ## reth
 reth-chainspec.workspace = true
 reth-config.workspace = true
@@ -39,6 +38,7 @@ alloy-eips.workspace = true
 
 ## async
 futures-util.workspace = true
+tokio.workspace = true
 
 ## misc
 eyre.workspace = true

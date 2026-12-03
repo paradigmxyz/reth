@@ -9,7 +9,6 @@ use alloy_primitives::B256;
 use clap::{Parser, Subcommand};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_cli::chainspec::ChainSpecParser;
-use reth_concurrency::_async::sync::watch;
 use reth_config::Config;
 use reth_consensus::noop::NoopConsensus;
 use reth_db::DatabaseEnv;
@@ -23,6 +22,7 @@ use reth_stages::{
 };
 use reth_static_file::StaticFileProducer;
 use std::sync::Arc;
+use tokio::sync::watch;
 use tracing::info;
 
 /// `reth stage unwind` command

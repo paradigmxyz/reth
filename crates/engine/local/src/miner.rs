@@ -4,7 +4,7 @@ use alloy_primitives::{TxHash, B256};
 use alloy_rpc_types_engine::ForkchoiceState;
 use eyre::OptionExt;
 use futures_util::{stream::Fuse, Stream, StreamExt};
-use reth_concurrency::_async::{stream::wrappers::ReceiverStream, time::Interval};
+use reth_concurrency::_async::time::Interval;
 use reth_engine_primitives::ConsensusEngineHandle;
 use reth_payload_builder::PayloadBuilderHandle;
 use reth_payload_primitives::{BuiltPayload, PayloadAttributesBuilder, PayloadKind, PayloadTypes};
@@ -20,6 +20,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+use tokio_stream::wrappers::ReceiverStream;
 use tracing::error;
 
 /// Default number of confirmations required before a block is finalized in dev mode.

@@ -1,7 +1,7 @@
 use crate::upgrade_status::{UpgradeStatus, UpgradeStatusExtension};
 use alloy_rlp::Decodable;
 use futures::SinkExt;
-use reth_concurrency::_async::time::{timeout, Duration};
+use reth_concurrency::_async::time::timeout;
 use reth_eth_wire::{
     errors::{EthHandshakeError, EthStreamError},
     handshake::{EthRlpxHandshake, EthereumEthHandshake, UnauthEth},
@@ -9,7 +9,7 @@ use reth_eth_wire::{
 };
 use reth_eth_wire_types::{DisconnectReason, EthVersion};
 use reth_ethereum_forks::ForkFilter;
-use std::{future::Future, pin::Pin};
+use std::{future::Future, pin::Pin, time::Duration};
 use tokio_stream::StreamExt;
 use tracing::debug;
 

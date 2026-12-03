@@ -35,6 +35,7 @@ serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std", "raw_value"] }
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "macros", "time"] }
+tokio-stream = { workspace = true, features = ["sync"] }
 tokio-tungstenite = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 tracing = { workspace = true, features = ["std"] }

@@ -3580,6 +3580,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
  "tracing",
  "walkdir",
 ]
@@ -4061,6 +4063,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
  "tokio-stream",
  "tracing",
 ]
@@ -4176,8 +4179,9 @@ dependencies = [
  "alloy-primitives",
  "eyre",
  "futures",
- "reth-concurrency",
  "reth-ethereum",
+ "tokio",
+ "tokio-stream",
  "tracing",
 ]
 
@@ -4277,6 +4281,7 @@ dependencies = [
  "reth-ethereum",
  "reth-metrics",
  "reth-tracing",
+ "tokio",
 ]
 
 [[package]]
@@ -4367,6 +4372,7 @@ dependencies = [
  "reth-ethereum",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
 ]
 
@@ -5816,6 +5822,7 @@ dependencies = [
  "test-case",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tokio-tungstenite",
  "tower",
  "tracing",
@@ -8065,6 +8072,7 @@ dependencies = [
  "reth-tasks",
  "reth-trie-parallel",
  "serde",
+ "tokio",
  "tracing",
 ]
 
@@ -8129,6 +8137,8 @@ dependencies = [
  "reth-trie-sparse",
  "rpds",
  "serde",
+ "tokio",
+ "tokio-stream",
  "tracing",
 ]
 
@@ -8245,6 +8255,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-stream",
  "toml",
  "tracing",
  "url",
@@ -8328,10 +8339,7 @@ dependencies = [
  "shuttle-parking_lot",
  "shuttle-sync",
  "shuttle-tokio",
- "shuttle-tokio-stream",
- "shuttle-tokio-util",
  "tokio",
- "tokio-stream",
  "tokio-util",
 ]
 
@@ -8410,6 +8418,7 @@ dependencies = [
  "ringbuffer",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
 ]
 
@@ -8644,6 +8653,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tracing",
 ]
@@ -8715,6 +8725,7 @@ dependencies = [
  "reth-trie-db",
  "serde_json",
  "tempfile",
+ "tokio",
  "tokio-stream",
  "tracing",
  "url",
@@ -8742,6 +8753,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tracing",
 ]
@@ -8764,6 +8776,7 @@ dependencies = [
  "reth-primitives-traits",
  "reth-storage-api",
  "reth-transaction-pool",
+ "tokio-stream",
  "tracing",
 ]
 
@@ -8779,7 +8792,6 @@ dependencies = [
  "auto_impl",
  "futures",
  "reth-chain-state",
- "reth-concurrency",
  "reth-errors",
  "reth-ethereum-primitives",
  "reth-evm",
@@ -8792,6 +8804,7 @@ dependencies = [
  "reth-trie-common",
  "serde",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 
@@ -8856,6 +8869,7 @@ dependencies = [
  "reth-trie-parallel",
  "reth-trie-sparse",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]
@@ -8872,7 +8886,6 @@ dependencies = [
  "itertools 0.14.0",
  "pin-project",
  "reth-chainspec",
- "reth-concurrency",
  "reth-engine-primitives",
  "reth-engine-tree",
  "reth-errors",
@@ -8883,6 +8896,7 @@ dependencies = [
  "reth-storage-api",
  "serde",
  "serde_json",
+ "tokio",
  "tokio-util",
  "tracing",
 ]
@@ -9003,6 +9017,7 @@ dependencies = [
  "test-fuzz",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tracing",
 ]
@@ -9353,6 +9368,8 @@ dependencies = [
  "secp256k1 0.33.1",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -9386,6 +9403,7 @@ dependencies = [
  "reth-transaction-pool",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -9445,6 +9463,7 @@ dependencies = [
  "serde_json",
  "similar",
  "tempfile",
+ "tokio",
  "tracing",
 ]
 
@@ -9465,6 +9484,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tokio-util",
  "tower",
  "tracing",
@@ -9511,8 +9531,9 @@ dependencies = [
  "libc",
  "metrics",
  "metrics-derive",
- "reth-concurrency",
  "reth-primitives-traits",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -9603,6 +9624,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "tracing",
  "url",
 ]
@@ -9629,6 +9651,8 @@ dependencies = [
  "reth-tokio-util",
  "serde",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-stream",
 ]
 
 [[package]]
@@ -9652,6 +9676,7 @@ dependencies = [
  "reth-primitives-traits",
  "reth-storage-errors",
  "test-case",
+ "tokio",
  "tracing",
 ]
 
@@ -9797,6 +9822,8 @@ dependencies = [
  "secp256k1 0.33.1",
  "serde_json",
  "tempfile",
+ "tokio",
+ "tokio-stream",
  "tracing",
 ]
 
@@ -9936,6 +9963,8 @@ dependencies = [
  "serde_json",
  "similar-asserts",
  "tempfile",
+ "tokio",
+ "tokio-util",
  "tower",
  "tracing",
 ]
@@ -9958,6 +9987,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tokio-tungstenite",
  "tracing",
  "url",
@@ -9983,6 +10013,7 @@ dependencies = [
  "reth-stages",
  "reth-static-file-types",
  "reth-storage-api",
+ "tokio",
  "tracing",
 ]
 
@@ -10056,6 +10087,8 @@ dependencies = [
  "reth-payload-primitives",
  "reth-primitives-traits",
  "reth-trie-parallel",
+ "tokio",
+ "tokio-stream",
  "tracing",
 ]
 
@@ -10064,8 +10097,8 @@ name = "reth-payload-builder-primitives"
 version = "2.11.0"
 dependencies = [
  "pin-project",
- "reth-concurrency",
  "reth-payload-primitives",
+ "tokio",
  "tokio-stream",
  "tracing",
 ]
@@ -10083,7 +10116,6 @@ dependencies = [
  "auto_impl",
  "either",
  "reth-chainspec",
- "reth-concurrency",
  "reth-errors",
  "reth-execution-types",
  "reth-primitives-traits",
@@ -10092,6 +10124,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -10189,6 +10222,7 @@ dependencies = [
  "smallvec",
  "strum 0.27.2",
  "tempfile",
+ "tokio",
  "tracing",
 ]
 
@@ -10218,6 +10252,7 @@ dependencies = [
  "reth-tokio-util",
  "reth-tracing",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 
@@ -10316,6 +10351,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tracing",
  "tracing-futures",
 ]
@@ -10485,6 +10521,7 @@ dependencies = [
  "reth-transaction-pool",
  "serde",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 
@@ -10530,6 +10567,7 @@ dependencies = [
  "reth-trie-common",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
 ]
 
@@ -10581,6 +10619,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tracing",
  "url",
 ]
@@ -10675,6 +10714,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio-util",
  "tracing",
 ]
 
@@ -10737,6 +10777,7 @@ dependencies = [
  "reth-trie-db",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
 ]
 
@@ -10771,6 +10812,7 @@ dependencies = [
  "reth-testing-utils",
  "reth-tokio-util",
  "thiserror 2.0.21",
+ "tokio",
  "tokio-stream",
  "tracing",
 ]
@@ -10844,7 +10886,6 @@ dependencies = [
  "auto_impl",
  "reth-chain-state",
  "reth-chainspec",
- "reth-concurrency",
  "reth-db-api",
  "reth-db-models",
  "reth-ethereum-primitives",
@@ -10855,6 +10896,7 @@ dependencies = [
  "reth-storage-errors",
  "reth-trie-common",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -10928,6 +10970,7 @@ dependencies = [
  "reth-stages-types",
  "reth-storage-api",
  "reth-trie",
+ "tokio",
  "tracing",
 ]
 
@@ -10946,6 +10989,7 @@ dependencies = [
  "shuttle",
  "thiserror 2.0.21",
  "thread-priority",
+ "tokio",
  "tracing",
  "tracing-futures",
 ]
@@ -11062,6 +11106,7 @@ dependencies = [
  "smallvec",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
  "tokio-stream",
  "tracing",
 ]
@@ -12119,49 +12164,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "shuttle-tokio-stream"
-version = "0.1.0"
-source = "git+https://github.com/awslabs/shuttle?rev=dd6df3cf67a79f2d0a278ef6f121cce5d508251c#dd6df3cf67a79f2d0a278ef6f121cce5d508251c"
-dependencies = [
- "cfg-if",
- "shuttle-tokio-stream-impl",
- "tokio-stream",
-]
-
-[[package]]
-name = "shuttle-tokio-stream-impl"
-version = "0.1.0"
-source = "git+https://github.com/awslabs/shuttle?rev=dd6df3cf67a79f2d0a278ef6f121cce5d508251c#dd6df3cf67a79f2d0a278ef6f121cce5d508251c"
-dependencies = [
- "futures-core",
- "pin-project-lite",
- "shuttle",
- "shuttle-tokio-impl",
- "tokio-util",
-]
-
-[[package]]
-name = "shuttle-tokio-util"
-version = "0.7.0"
-source = "git+https://github.com/awslabs/shuttle?rev=dd6df3cf67a79f2d0a278ef6f121cce5d508251c#dd6df3cf67a79f2d0a278ef6f121cce5d508251c"
-dependencies = [
- "cfg-if",
- "shuttle-tokio-util-impl",
- "tokio-util",
-]
-
-[[package]]
-name = "shuttle-tokio-util-impl"
-version = "0.1.0"
-source = "git+https://github.com/awslabs/shuttle?rev=dd6df3cf67a79f2d0a278ef6f121cce5d508251c#dd6df3cf67a79f2d0a278ef6f121cce5d508251c"
-dependencies = [
- "pin-project-lite",
- "shuttle",
- "shuttle-tokio-impl",
- "tokio-util",
-]
-
-[[package]]
 name = "signal-hook"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12895,6 +12897,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
+ "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",

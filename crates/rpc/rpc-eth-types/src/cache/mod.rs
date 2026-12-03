@@ -16,14 +16,7 @@ use evm2::{
 };
 use futures::{Stream, StreamExt};
 use reth_chain_state::CanonStateNotification;
-use reth_concurrency::_async::{
-    stream::wrappers::UnboundedReceiverStream,
-    sync::{
-        mpsc::{unbounded_channel, UnboundedSender},
-        oneshot, OwnedSemaphorePermit, Semaphore,
-    },
-    time::{Instant, Interval, MissedTickBehavior},
-};
+use reth_concurrency::_async::time::{Instant, Interval};
 use reth_errors::{ProviderError, ProviderResult};
 use reth_execution_types::{Chain, DecodedEvmBal};
 use reth_lru::LruMap;
@@ -39,6 +32,14 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+use tokio::{
+    sync::{
+        mpsc::{unbounded_channel, UnboundedSender},
+        oneshot, OwnedSemaphorePermit, Semaphore,
+    },
+    time::MissedTickBehavior,
+};
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
 pub mod config;
 pub mod db;
@@ -1101,13 +1102,13 @@ mod tests {
         assert!(cache.get_maybe_block(hash).await.unwrap().is_some());
 
         reth_concurrency::_async::time::advance(Duration::from_secs(7)).await;
-        reth_concurrency::_async::task::yield_now().await;
+        tokio::task::yield_now().await;
         assert!(retained_block.upgrade().is_some());
         assert!(retained_receipts.upgrade().is_some());
         assert!(retained_bal.upgrade().is_some());
         // No more cache actions: only a later timer tick can release these payloads.
         reth_concurrency::_async::time::advance(Duration::from_secs(11)).await;
-        reth_concurrency::_async::task::yield_now().await;
+        tokio::task::yield_now().await;
         let expired = retained_block.upgrade().is_none() &&
             retained_receipts.upgrade().is_none() &&
             retained_bal.upgrade().is_none();
@@ -1361,9 +1362,7 @@ mod tests {
                 service.queue_fetch(CacheFetch::Bal(B256::repeat_byte(0x02)));
                 assert_eq!(service.pending_fetches.len(), 1);
 
-                reth_concurrency::_async::task::spawn_blocking(move || {
-                    unrelated_tx.send(()).unwrap()
-                });
+                tokio::task::spawn_blocking(move || unrelated_tx.send(()).unwrap());
                 release_tx.send(()).unwrap();
 
                 unrelated_rx
@@ -1570,8 +1569,7 @@ mod tests {
         );
         let block_hash = B256::repeat_byte(0x77);
 
-        let (first, second) =
-            reth_concurrency::_async::join!(cache.get_bal(block_hash), cache.get_bal(block_hash));
+        let (first, second) = tokio::join!(cache.get_bal(block_hash), cache.get_bal(block_hash));
 
         assert!(first.unwrap().is_some());
         assert!(second.unwrap().is_some());

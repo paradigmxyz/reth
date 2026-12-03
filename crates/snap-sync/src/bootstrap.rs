@@ -11,7 +11,6 @@ use crate::{
     DEFAULT_SCAN_CHUNK,
 };
 use alloy_eips::BlockNumHash;
-use reth_concurrency::_async::util::sync::CancellationToken;
 use reth_db_api::transaction::DbTxMut;
 use reth_network_p2p::{error::RequestError, snap::client::SnapClient};
 use reth_primitives_traits::AlloyBlockHeader;
@@ -21,6 +20,7 @@ use reth_storage_api::{
 };
 use reth_tasks::Runtime;
 use std::{fmt, future::Future};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 /// Default number of account ranges committed between pivot checks.

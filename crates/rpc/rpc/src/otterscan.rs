@@ -23,7 +23,6 @@ use evm2_inspectors::{
 };
 use jsonrpsee::{core::RpcResult, types::ErrorObjectOwned};
 use reth_chainspec::ChainSpecProvider;
-use reth_concurrency::_async::sync::OwnedSemaphorePermit;
 use reth_primitives_traits::{BlockBody, TxTy};
 use reth_rpc_api::{EthApiServer, OtterscanServer};
 use reth_rpc_convert::{RpcConvert, RpcTxReq};
@@ -33,6 +32,7 @@ use reth_rpc_eth_api::{
 };
 use reth_rpc_eth_types::{block::BlockAndReceipts, utils::binary_search, EthApiError};
 use reth_rpc_server_types::result::internal_rpc_err;
+use tokio::sync::OwnedSemaphorePermit;
 
 const API_LEVEL: u64 = 8;
 

@@ -25,7 +25,7 @@
 // DEALINGS IN THE SOFTWARE.
 
 use crate::server::SubscriptionMessage;
-use reth_concurrency::_async::sync::mpsc;
+use tokio::sync::mpsc;
 
 /// Error that may occur during [`crate::server::MethodSink::try_send`] or
 /// [`crate::server::SubscriptionSink::try_send`].

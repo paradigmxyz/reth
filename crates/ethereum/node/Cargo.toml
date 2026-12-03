@@ -57,6 +57,8 @@ alloy-rpc-types-eth.workspace = true
 alloy-rpc-types-engine = { workspace = true, features = ["ssz"] }
 
 # async
+tokio = { workspace = true, features = ["sync"] }
+tokio-util.workspace = true
 
 # misc
 eyre.workspace = true
@@ -117,7 +119,6 @@ fuzz = [
     "reth-downloaders/fuzz",
     "reth-e2e-test-utils/fuzz",
     "reth-engine-local/fuzz",
-    "reth-engine-primitives/fuzz",
     "reth-engine-tree/fuzz",
     "reth-evm/fuzz",
     "reth-evm-ethereum/fuzz",
@@ -126,7 +127,6 @@ fuzz = [
     "reth-node-builder/fuzz",
     "reth-node-core/fuzz",
     "reth-payload-builder/fuzz",
-    "reth-payload-primitives/fuzz",
     "reth-provider/fuzz",
     "reth-prune/fuzz",
     "reth-rpc/fuzz",
@@ -140,7 +140,6 @@ fuzz = [
     "reth-stages/fuzz",
     "reth-stages-api/fuzz",
     "reth-static-file/fuzz",
-    "reth-storage-api/fuzz",
     "reth-storage-overlay/fuzz",
     "reth-tasks/fuzz",
     "reth-transaction-pool/fuzz",

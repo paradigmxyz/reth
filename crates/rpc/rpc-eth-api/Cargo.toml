@@ -53,6 +53,7 @@ jsonrpsee-types.workspace = true
 async-trait.workspace = true
 futures.workspace = true
 parking_lot.workspace = true
+tokio.workspace = true
 
 # misc
 auto_impl.workspace = true
@@ -71,7 +72,6 @@ fuzz = [
     "reth-evm/fuzz",
     "reth-rpc-eth-types/fuzz",
     "reth-rpc-server-types/fuzz",
-    "reth-storage-api/fuzz",
     "reth-tasks/fuzz",
     "reth-transaction-pool/fuzz",
     "reth-trie-common/fuzz",

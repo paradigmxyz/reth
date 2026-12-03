@@ -3,7 +3,6 @@
 use crate::{fetch::DownloadRequest, flattened_response::FlattenedResponse};
 use alloy_primitives::B256;
 use futures::{future, future::Either};
-use reth_concurrency::_async::sync::{mpsc::UnboundedSender, oneshot};
 use reth_eth_wire::{BlockAccessLists, EthNetworkPrimitives, NetworkPrimitives};
 use reth_eth_wire_types::snap::{
     GetAccountRangeMessage, GetBlockAccessListsMessage, GetByteCodesMessage,
@@ -30,6 +29,7 @@ use std::{
         Arc,
     },
 };
+use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
 #[cfg_attr(doc, aquamarine::aquamarine)]
 /// Front-end API for fetching data from the network.

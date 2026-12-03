@@ -12,10 +12,7 @@ use eyre::WrapErr;
 use reth_chainspec::{EthChainSpec, EthereumHardforks, Hardforks};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_cli_util::cancellation::CancellationToken;
-use reth_concurrency::{
-    _async::{sync::mpsc, task::JoinSet},
-    sync::thread,
-};
+use reth_concurrency::{_async::task::JoinSet, sync::thread};
 use reth_consensus::FullConsensus;
 use reth_evm::{database::StateProviderDatabase, execute::Executor, ConfigureEvm};
 use reth_node_core::args::JitArgs;
@@ -35,6 +32,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::sync::mpsc;
 use tracing::*;
 
 /// `reth re-execute` command

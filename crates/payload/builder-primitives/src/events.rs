@@ -1,16 +1,13 @@
-use reth_concurrency::_async::{
-    stream::{
-        wrappers::{errors::BroadcastStreamRecvError, BroadcastStream},
-        Stream,
-    },
-    sync::broadcast,
-};
 use reth_payload_primitives::PayloadTypes;
 use std::{
     pin::Pin,
     task::{ready, Context, Poll},
 };
-use tokio_stream::StreamExt;
+use tokio::sync::broadcast;
+use tokio_stream::{
+    wrappers::{errors::BroadcastStreamRecvError, BroadcastStream},
+    Stream, StreamExt,
+};
 use tracing::debug;
 
 /// Payload builder events.

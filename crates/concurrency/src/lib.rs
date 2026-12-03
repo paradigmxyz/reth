@@ -30,7 +30,7 @@ pub use reth_concurrency_macros::test;
 #[cfg(feature = "async")]
 pub use reth_concurrency_macros::main;
 
-/// Async primitives selected for Tokio or deterministic execution.
+/// Async scheduling and time selected for Tokio or deterministic execution.
 #[cfg(feature = "async")]
 pub mod _async;
 
@@ -38,4 +38,4 @@ pub mod _async;
 pub use sync::Runtime;
 
 #[cfg(all(feature = "async", not(all(feature = "fuzz", dst))))]
-use {futures_util as _, shuttle_tokio as _, shuttle_tokio_stream as _, shuttle_tokio_util as _};
+use {futures_util as _, shuttle_tokio as _};

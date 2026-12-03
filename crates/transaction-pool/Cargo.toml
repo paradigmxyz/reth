@@ -12,7 +12,6 @@ description = "Transaction pool implementation"
 workspace = true
 
 [dependencies]
-tokio-stream.workspace = true
 reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-chain-state.workspace = true
@@ -38,6 +37,8 @@ alloy-consensus = { workspace = true, features = ["kzg"] }
 futures-util.workspace = true
 parking_lot.workspace = true
 pin-project.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tokio-stream.workspace = true
 
 # metrics
 reth-metrics.workspace = true
@@ -82,9 +83,7 @@ fuzz = [
     "reth-chain-state/fuzz",
     "reth-evm/fuzz",
     "reth-evm-ethereum/fuzz",
-    "reth-storage-api/fuzz",
     "reth-tasks/fuzz",
-    "reth-metrics/fuzz",
     "reth-concurrency/fuzz",
     "reth-provider/fuzz",
     "reth-transaction-pool/fuzz",

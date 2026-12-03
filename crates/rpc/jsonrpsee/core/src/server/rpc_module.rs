@@ -53,8 +53,8 @@ use jsonrpsee_types::{
     error::{ErrorCode, ErrorObject, ErrorObjectOwned},
     Id, Params, Request, SubscriptionId as RpcSubscriptionId,
 };
-use reth_concurrency::_async::sync::{mpsc, oneshot};
 use rustc_hash::FxHashMap;
+use tokio::sync::{mpsc, oneshot};
 
 use super::{sub_err_to_json, IntoResponse};
 

@@ -14,10 +14,7 @@ use alloy_primitives::{B256, U256};
 use futures_core::ready;
 use futures_util::FutureExt;
 use reth_chain_state::CanonStateNotification;
-use reth_concurrency::_async::{
-    sync::{oneshot, Semaphore},
-    time::{Interval, Sleep},
-};
+use reth_concurrency::_async::time::{Interval, Sleep};
 use reth_evm::cached::CachedReads;
 use reth_execution_cache::SavedCache;
 use reth_payload_builder::{
@@ -39,6 +36,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::sync::{oneshot, Semaphore};
 use tracing::{debug, debug_span, trace, warn, Span};
 
 mod better_payload_emitter;
@@ -287,7 +285,7 @@ impl PayloadTaskGuard {
     }
 
     /// Acquires an owned permit for a payload build task.
-    async fn acquire_owned(&self) -> reth_concurrency::_async::sync::OwnedSemaphorePermit {
+    async fn acquire_owned(&self) -> tokio::sync::OwnedSemaphorePermit {
         self.0.clone().acquire_owned().await.expect("payload task semaphore closed")
     }
 }

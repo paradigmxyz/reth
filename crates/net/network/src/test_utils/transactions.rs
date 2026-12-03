@@ -12,7 +12,6 @@ use crate::{
     NetworkConfigBuilder, NetworkManager,
 };
 use alloy_primitives::TxHash;
-use reth_concurrency::_async::sync::mpsc;
 use reth_eth_wire::EthVersion;
 use reth_eth_wire_types::EthNetworkPrimitives;
 use reth_network_api::{PeerKind, PeerRequest, PeerRequestSender};
@@ -22,6 +21,7 @@ use reth_tasks::Runtime;
 use reth_transaction_pool::test_utils::{testing_pool, TestPool};
 use secp256k1::SecretKey;
 use std::sync::Arc;
+use tokio::sync::mpsc;
 
 /// A new tx manager for testing.
 pub async fn new_tx_manager(

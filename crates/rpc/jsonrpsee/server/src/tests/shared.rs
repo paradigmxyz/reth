@@ -207,8 +207,8 @@ async fn first_request_timeout_does_not_cut_slow_request() {
 #[tokio::test]
 async fn first_request_timeout_counts_request_waiting_for_middleware() {
     use crate::{RpcModule, ServerBuilder};
-    use reth_concurrency::_async::sync::Notify;
     use std::sync::Arc;
+    use tokio::sync::Notify;
 
     // Only one request is processed at a time, a second one waits in `poll_ready` of the
     // middleware.
@@ -229,14 +229,14 @@ async fn first_request_timeout_counts_request_waiting_for_middleware() {
     module
         .register_async_method("slow_hello", |_, slow_started| async move {
             slow_started.notify_one();
-            reth_concurrency::_async::time::sleep(Duration::from_millis(300)).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
             "hello"
         })
         .unwrap();
     let uri = to_http_uri(server.local_addr().unwrap());
-    reth_concurrency::_async::spawn(server.start(module).stopped());
+    tokio::spawn(server.start(module).stopped());
 
-    let slow = reth_concurrency::_async::spawn(http_request(
+    let slow = tokio::spawn(http_request(
         r#"{"jsonrpc":"2.0","method":"slow_hello","id":1}"#.into(),
         uri.clone(),
     ));
@@ -257,7 +257,7 @@ async fn first_request_timeout_counts_request_waiting_for_middleware() {
 async fn first_request_timeout_keeps_idle_websocket_open() {
     let addr = server_with_first_request_timeout(Duration::from_millis(100)).await;
     let mut client = WebSocketTestClient::new(addr).with_default_timeout().await.unwrap().unwrap();
-    reth_concurrency::_async::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
 
     let req = r#"{"jsonrpc":"2.0","method":"say_hello","id":1}"#;
     let response = client.send_request_text(req).with_default_timeout().await.unwrap().unwrap();

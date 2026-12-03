@@ -100,10 +100,7 @@ use alloy_eips::{
     eip7594::{BlobSidecarEncoding, BlobTransactionSidecarVariant},
     Typed2718,
 };
-use reth_concurrency::{
-    _async::sync::mpsc,
-    sync::parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
-};
+use reth_concurrency::sync::parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use reth_primitives_traits::Recovered;
 use rustc_hash::FxHashMap;
 use std::{
@@ -114,6 +111,7 @@ use std::{
     },
     time::Instant,
 };
+use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 mod events;
 pub use best::{BestTransactionFilter, BestTransactionsWithPrioritizedSenders};
@@ -1786,8 +1784,8 @@ mod tests {
     };
     use alloy_primitives::{Address, B256};
     use futures_util::{FutureExt, StreamExt};
-    use reth_concurrency::_async::sync::mpsc::error::TryRecvError;
     use std::sync::Arc;
+    use tokio::sync::mpsc::error::TryRecvError;
 
     /// Inserts a transaction with an explicit validator snapshot, without running maintenance.
     fn insert_with_state_nonce(pool: &TestPool, nonce: u64, state_nonce: u64, propagate: bool) {

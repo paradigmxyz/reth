@@ -11,8 +11,6 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-tokio-stream.workspace = true
-reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-codecs.workspace = true
 reth-primitives-traits.workspace = true
@@ -35,6 +33,7 @@ reth-metrics.workspace = true
 metrics.workspace = true
 
 # async
+tokio = { workspace = true, features = ["sync"] }
 futures-util.workspace = true
 
 # misc
@@ -52,6 +51,7 @@ reth-db-api.workspace = true
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-storage-overlay.workspace = true
 reth-tasks.workspace = true
+tokio-stream.workspace = true
 reth-testing-utils.workspace = true
 
 [features]
@@ -60,13 +60,13 @@ fuzz = [
     "reth-static-file/fuzz",
     "reth-tokio-util/fuzz",
     "reth-prune/fuzz",
-    "reth-metrics/fuzz",
     "reth-concurrency/fuzz",
     "reth-db/fuzz",
     "reth-storage-overlay/fuzz",
     "reth-tasks/fuzz",
 ]
 test-utils = [
+    "reth-concurrency/test-utils",
     "reth-chainspec/test-utils",
     "reth-consensus/test-utils",
     "reth-db-api/test-utils",
@@ -77,5 +77,4 @@ test-utils = [
     "reth-stages-types/test-utils",
     "reth-tasks/test-utils",
     "reth-codecs/test-utils",
-    "reth-concurrency/test-utils",
 ]

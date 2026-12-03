@@ -6,7 +6,6 @@ use alloy_rpc_types_engine::{ForkchoiceState, PayloadStatus};
 use futures::{stream::FuturesUnordered, Stream, StreamExt, TryFutureExt};
 use itertools::Either;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
-use reth_concurrency::_async::sync::oneshot;
 use reth_engine_primitives::{
     BeaconEngineMessage, BeaconOnNewPayloadError, ExecutionPayload as _, OnForkChoiceUpdated,
 };
@@ -26,6 +25,7 @@ use std::{
     pin::Pin,
     task::{ready, Context, Poll},
 };
+use tokio::sync::oneshot;
 use tracing::*;
 
 #[derive(Debug)]

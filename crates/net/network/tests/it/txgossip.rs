@@ -2,7 +2,6 @@
 use crate::utils::{funded_transaction, poll_until};
 use alloy_consensus::TxLegacy;
 use alloy_primitives::{map::B256Set, Signature, TxHash, U256};
-use reth_concurrency::_async::join;
 use reth_ethereum_primitives::TransactionSigned;
 use reth_network::{
     test_utils::{PeerHandle, Testnet},
@@ -15,6 +14,7 @@ use reth_network_api::{PeerId, PeerKind, PeersInfo};
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use reth_transaction_pool::{test_utils::TransactionGenerator, PoolTransaction, TransactionPool};
 use std::{sync::Arc, time::Duration};
+use tokio::join;
 
 #[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_tx_gossip() {

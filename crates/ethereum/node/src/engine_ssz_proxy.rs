@@ -32,7 +32,6 @@ use futures::future::{BoxFuture, Either};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use jsonrpsee::server::{HttpBody, HttpRequest, HttpResponse};
 use reth_chainspec::{EthereumHardfork, EthereumHardforks};
-use reth_concurrency::_async::sync::RwLock;
 use reth_engine_primitives::EngineApiValidator;
 use reth_ethereum_engine_primitives::{EthBuiltPayload, EthEngineTypes};
 use reth_payload_primitives::EngineApiMessageVersion;
@@ -47,6 +46,7 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
+use tokio::sync::RwLock;
 use tower::{BoxError, Layer, Service};
 
 const OCTET_STREAM: &str = "application/octet-stream";
@@ -1363,7 +1363,6 @@ mod tests {
         ForkchoiceUpdateError, PayloadStatus,
     };
     use reth_chainspec::{ChainSpecBuilder, ForkCondition, MAINNET};
-    use reth_concurrency::_async::sync::mpsc::unbounded_channel;
     use reth_engine_primitives::{
         BeaconEngineMessage, BeaconForkChoiceUpdateError, ConsensusEngineHandle,
     };
@@ -1375,6 +1374,7 @@ mod tests {
     use reth_tasks::Runtime;
     use reth_transaction_pool::noop::NoopTransactionPool;
     use ssz::Encode;
+    use tokio::sync::mpsc::unbounded_channel;
 
     #[reth_concurrency::test]
     async fn witness_capabilities_follow_both_wiring_orders() {
@@ -1523,7 +1523,7 @@ mod tests {
         // `€` is 3 bytes, so `MAX_ERROR_BYTES` falls inside a character.
         let validation_error = "€".repeat(MAX_ERROR_BYTES);
 
-        let (response, ()) = reth_concurrency::_async::join!(
+        let (response, ()) = tokio::join!(
             api.new_payload(EngineSszFork::Paris, envelope.as_ssz_bytes().into()),
             async {
                 let Some(BeaconEngineMessage::NewPayload { tx, .. }) = engine_rx.recv().await

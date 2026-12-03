@@ -19,7 +19,6 @@ use alloy_rpc_types_engine::{
 };
 use jsonrpsee_core::{server::RpcModule, RpcResult};
 use reth_chainspec::EthereumHardforks;
-use reth_concurrency::_async::sync::oneshot;
 use reth_engine_primitives::{ConsensusEngineHandle, EngineApiValidator, EngineTypes};
 use reth_network_api::{CellCustody, NetworkInfo};
 use reth_payload_builder::PayloadStore;
@@ -38,6 +37,7 @@ use std::{
     sync::Arc,
     time::{Instant, SystemTime},
 };
+use tokio::sync::oneshot;
 use tracing::{debug, trace, warn};
 
 /// The Engine API response sender.
@@ -1039,7 +1039,7 @@ where
             });
         let block_access_lists = self.get_block_access_lists_by_hashes(hashes);
         let (mut payload_bodies, block_access_lists) =
-            reth_concurrency::_async::try_join!(payload_bodies, block_access_lists)?;
+            tokio::try_join!(payload_bodies, block_access_lists)?;
 
         for (payload_body, block_access_list) in payload_bodies.iter_mut().zip(block_access_lists) {
             if let Some(payload_body) = payload_body {
@@ -1842,9 +1842,7 @@ mod tests {
     use assert_matches::assert_matches;
     use jsonrpsee_types::ErrorObject;
     use reth_chainspec::{ChainSpec, ChainSpecBuilder, MAINNET};
-    use reth_concurrency::_async::sync::mpsc::{
-        error::TryRecvError, unbounded_channel, UnboundedReceiver,
-    };
+    use reth_concurrency::_async::time;
     use reth_engine_primitives::{BeaconEngineMessage, OnForkChoiceUpdated};
     use reth_ethereum_engine_primitives::EthEngineTypes;
     use reth_ethereum_primitives::{Block, TransactionSigned};
@@ -1864,6 +1862,7 @@ mod tests {
         CoinbaseTipOrdering, EthPooledTransaction, Pool, PoolTransaction, TransactionOrigin,
     };
     use std::time::Duration;
+    use tokio::sync::mpsc::{error::TryRecvError, unbounded_channel, UnboundedReceiver};
 
     type EthTestPool = Pool<
         OkValidator<EthPooledTransaction>,
@@ -2454,13 +2453,10 @@ mod tests {
         });
 
         // Invalid attributes never start a build, the forkchoice update is applied without them.
-        let request = reth_concurrency::_async::time::timeout(
-            std::time::Duration::from_secs(1),
-            handle.from_api.recv(),
-        )
-        .await
-        .expect("timed out waiting for forkchoiceUpdated request")
-        .expect("expected forkchoiceUpdated request");
+        let request = time::timeout(std::time::Duration::from_secs(1), handle.from_api.recv())
+            .await
+            .expect("timed out waiting for forkchoiceUpdated request")
+            .expect("expected forkchoiceUpdated request");
         let response_tx = match request {
             BeaconEngineMessage::ForkchoiceUpdated { payload_attrs, tx, .. } => {
                 assert!(payload_attrs.is_none());
@@ -2635,13 +2631,10 @@ mod tests {
             api.fork_choice_updated_v4(state, None, Some(custody_columns)).await
         });
 
-        let request = reth_concurrency::_async::time::timeout(
-            std::time::Duration::from_secs(1),
-            engine_rx.recv(),
-        )
-        .await
-        .expect("timed out waiting for forkchoiceUpdated request")
-        .expect("expected forkchoiceUpdated request");
+        let request = time::timeout(std::time::Duration::from_secs(1), engine_rx.recv())
+            .await
+            .expect("timed out waiting for forkchoiceUpdated request")
+            .expect("expected forkchoiceUpdated request");
         let response_tx = match request {
             BeaconEngineMessage::ForkchoiceUpdated { payload_attrs, tx, .. } => {
                 assert!(payload_attrs.is_none());
@@ -2714,13 +2707,10 @@ mod tests {
             api.fork_choice_updated_v4(state, Some(payload_attributes), Some(custody_columns)).await
         });
 
-        let request = reth_concurrency::_async::time::timeout(
-            std::time::Duration::from_secs(1),
-            engine_rx.recv(),
-        )
-        .await
-        .expect("timed out waiting for forkchoiceUpdated request")
-        .expect("expected forkchoiceUpdated request");
+        let request = time::timeout(std::time::Duration::from_secs(1), engine_rx.recv())
+            .await
+            .expect("timed out waiting for forkchoiceUpdated request")
+            .expect("expected forkchoiceUpdated request");
         let response_tx = match request {
             BeaconEngineMessage::ForkchoiceUpdated { payload_attrs, tx, .. } => {
                 assert!(
@@ -2772,13 +2762,10 @@ mod tests {
             api.fork_choice_updated_v3(state, Some(payload_attributes)).await
         });
 
-        let request = reth_concurrency::_async::time::timeout(
-            std::time::Duration::from_secs(1),
-            handle.from_api.recv(),
-        )
-        .await
-        .expect("timed out waiting for forkchoiceUpdated request")
-        .expect("expected forkchoiceUpdated request");
+        let request = time::timeout(std::time::Duration::from_secs(1), handle.from_api.recv())
+            .await
+            .expect("timed out waiting for forkchoiceUpdated request")
+            .expect("expected forkchoiceUpdated request");
         let response_tx = match request {
             BeaconEngineMessage::ForkchoiceUpdated { payload_attrs, tx, .. } => {
                 assert!(
@@ -2823,13 +2810,10 @@ mod tests {
             api.fork_choice_updated_v3(state, Some(payload_attributes)).await
         });
 
-        let request = reth_concurrency::_async::time::timeout(
-            std::time::Duration::from_secs(1),
-            handle.from_api.recv(),
-        )
-        .await
-        .expect("timed out waiting for forkchoiceUpdated request")
-        .expect("expected forkchoiceUpdated request");
+        let request = time::timeout(std::time::Duration::from_secs(1), handle.from_api.recv())
+            .await
+            .expect("timed out waiting for forkchoiceUpdated request")
+            .expect("expected forkchoiceUpdated request");
 
         let response_tx = match request {
             BeaconEngineMessage::ForkchoiceUpdated { payload_attrs, tx, .. } => {
@@ -2856,12 +2840,7 @@ mod tests {
             ))
         );
 
-        match reth_concurrency::_async::time::timeout(
-            std::time::Duration::from_millis(100),
-            handle.from_api.recv(),
-        )
-        .await
-        {
+        match time::timeout(std::time::Duration::from_millis(100), handle.from_api.recv()).await {
             Err(_) | Ok(None) => {}
             Ok(Some(BeaconEngineMessage::ForkchoiceUpdated { .. })) => {
                 panic!("no second forkchoiceUpdated call should be sent when attrs are invalid")
@@ -2998,7 +2977,7 @@ mod tests {
         let (mut handle, api) = setup_engine_api();
         assert!(!handle.chain_spec.is_shanghai_active_at_timestamp(0));
 
-        let errors = reth_concurrency::_async::time::timeout(Duration::from_secs(1), async {
+        let errors = time::timeout(Duration::from_secs(1), async {
             [
                 api.new_payload_v5(complete_amsterdam_execution_data()).await.unwrap_err(),
                 api.new_payload_v6(complete_amsterdam_execution_data()).await.unwrap_err(),
@@ -3045,13 +3024,10 @@ mod tests {
                 }
             });
 
-            let request = reth_concurrency::_async::time::timeout(
-                Duration::from_secs(1),
-                handle.from_api.recv(),
-            )
-            .await
-            .expect("timed out waiting for forkchoiceUpdated request")
-            .expect("expected forkchoiceUpdated request");
+            let request = time::timeout(Duration::from_secs(1), handle.from_api.recv())
+                .await
+                .expect("timed out waiting for forkchoiceUpdated request")
+                .expect("expected forkchoiceUpdated request");
             let BeaconEngineMessage::ForkchoiceUpdated { payload_attrs, tx, .. } = request else {
                 panic!("unexpected engine message: {request:?}");
             };
@@ -3061,7 +3037,7 @@ mod tests {
             ))))
             .expect("send valid response");
 
-            let error = reth_concurrency::_async::time::timeout(Duration::from_secs(1), api_task)
+            let error = time::timeout(Duration::from_secs(1), api_task)
                 .await
                 .expect("forkchoiceUpdated must complete after the engine response")
                 .expect("api task should not panic")

@@ -12,14 +12,6 @@ use alloy_primitives::{BlockTimestamp, B256};
 use alloy_rpc_types::engine::PayloadId;
 use futures_util::{future::FutureExt, Stream, StreamExt};
 use reth_chain_state::CanonStateNotification;
-use reth_concurrency::_async::{
-    stream::wrappers::UnboundedReceiverStream,
-    sync::{
-        broadcast, mpsc,
-        oneshot::{self, Receiver},
-        watch,
-    },
-};
 use reth_execution_cache::SavedCache;
 use reth_payload_builder_primitives::{Events, PayloadBuilderError, PayloadEvents};
 use reth_payload_primitives::{BuiltPayload, PayloadAttributes, PayloadKind, PayloadTypes};
@@ -31,6 +23,12 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
+use tokio::sync::{
+    broadcast, mpsc,
+    oneshot::{self, Receiver},
+    watch,
+};
+use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, debug_span, info, trace, warn, Span};
 
 type PayloadFuture<P> = Pin<Box<dyn Future<Output = Result<P, PayloadBuilderError>> + Send>>;

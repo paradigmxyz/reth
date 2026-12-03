@@ -7,13 +7,6 @@ use futures::StreamExt;
 use itertools::Itertools;
 use metrics::Gauge;
 use reth_chain_state::ForkChoiceStream;
-use reth_concurrency::_async::{
-    sync::{
-        mpsc::{self, error::SendError, UnboundedReceiver, UnboundedSender},
-        watch,
-    },
-    util::sync::{PollSendError, PollSender, ReusableBoxFuture},
-};
 use reth_ethereum_primitives::EthPrimitives;
 use reth_evm::ConfigureEvm;
 use reth_metrics::{metrics::Counter, Metrics};
@@ -32,6 +25,11 @@ use std::{
     },
     task::{ready, Context, Poll},
 };
+use tokio::sync::{
+    mpsc::{self, error::SendError, UnboundedReceiver, UnboundedSender},
+    watch,
+};
+use tokio_util::sync::{PollSendError, PollSender, ReusableBoxFuture};
 use tracing::{debug, warn};
 
 /// Default max size of the internal state notifications buffer.
@@ -1825,7 +1823,7 @@ mod tests {
             }
             assert!(Pin::new(&mut manager).poll(&mut cx)?.is_pending());
             assert!(manager.buffer.len() <= manager.max_capacity);
-            reth_concurrency::_async::task::yield_now().await;
+            tokio::task::yield_now().await;
         }
         assert!(!manager.queued_notifications.is_empty());
         let expected = updates.into_iter().map(ExExNotification::from).collect::<Vec<_>>();

@@ -1,21 +1,19 @@
 //! Helper for shutdown signals
 
 use futures_util::FutureExt;
-use reth_concurrency::{
-    _async::{
-        sync::{AcquireError, OwnedSemaphorePermit, Semaphore},
-        task::coop::unconstrained,
-    },
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+use reth_concurrency::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
 };
 use std::{
     fmt,
     future::Future,
     pin::Pin,
     task::{ready, Context, Poll, Waker},
+};
+use tokio::{
+    sync::{AcquireError, OwnedSemaphorePermit, Semaphore},
+    task::coop::unconstrained,
 };
 
 /// A Future that resolves when the shutdown event has been fired.
@@ -83,8 +81,9 @@ impl Drop for GracefulShutdownGuard {
 pub struct Shutdown {
     /// Closed when the signal fires. It never holds a permit, so a waiter only wakes on close.
     ///
-    /// Every spawned task polls this selected async primitive. Under `fuzz` plus `--cfg dst`,
-    /// construct and poll shutdown handles inside the deterministic runtime.
+    /// A Tokio primitive rather than a [`reth_concurrency::sync`] one: every spawned task polls a
+    /// [`Shutdown`], including tasks on native Tokio runtimes in `--cfg dst` builds, where the
+    /// simulated primitives only work inside a simulation.
     semaphore: Arc<Semaphore>,
     /// The pending acquire that keeps this handle's waker queued on the semaphore, and that
     /// waker, once polled.
@@ -174,31 +173,31 @@ mod tests {
     use futures_util::future::join_all;
     use std::time::Duration;
 
-    #[reth_concurrency::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_shutdown() {
         let (_signal, _shutdown) = signal();
     }
 
-    #[reth_concurrency::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_drop_signal() {
         let (signal, shutdown) = signal();
 
-        reth_concurrency::_async::task::spawn(async move {
-            reth_concurrency::_async::time::sleep(Duration::from_millis(500)).await;
+        tokio::task::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
             drop(signal)
         });
 
         shutdown.await;
     }
 
-    #[reth_concurrency::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_multi_shutdowns() {
         let (signal, shutdown) = signal();
 
         let mut tasks = Vec::with_capacity(100);
         for _ in 0..100 {
             let shutdown = shutdown.clone();
-            let task = reth_concurrency::_async::task::spawn(async move {
+            let task = tokio::task::spawn(async move {
                 shutdown.await;
             });
             tasks.push(task);
@@ -240,26 +239,23 @@ mod tests {
 
     /// A handle first polled after its task spent its coop budget still queues its waker, so the
     /// signal wakes the task even when nothing else does.
-    #[reth_concurrency::test(flavor = "current_thread")]
+    #[tokio::test(flavor = "current_thread")]
     async fn test_shutdown_polled_without_budget_wakes_on_signal() {
         let (signal, mut shutdown) = signal();
         let mut first_poll = true;
-        let task = reth_concurrency::_async::spawn(std::future::poll_fn(move |cx| {
+        let task = tokio::spawn(std::future::poll_fn(move |cx| {
             if std::mem::take(&mut first_poll) {
-                while std::pin::pin!(reth_concurrency::_async::task::coop::consume_budget())
-                    .poll(cx)
-                    .is_ready()
-                {}
+                while std::pin::pin!(tokio::task::coop::consume_budget()).poll(cx).is_ready() {}
             }
             shutdown.poll_unpin(cx)
         }));
         for _ in 0..4 {
-            reth_concurrency::_async::task::yield_now().await;
+            tokio::task::yield_now().await;
         }
         assert!(!task.is_finished());
 
         signal.fire();
-        reth_concurrency::_async::time::timeout(Duration::from_secs(5), task)
+        tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .expect("the signal did not wake the task")
             .unwrap();
@@ -277,7 +273,7 @@ mod tests {
         assert_eq!(Arc::strong_count(&counter), 2);
     }
 
-    #[reth_concurrency::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_drop_signal_from_thread() {
         let (signal, shutdown) = signal();
 

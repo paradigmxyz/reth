@@ -6,7 +6,7 @@ use crate::{
 };
 use enr::Enr;
 use futures::{FutureExt, StreamExt};
-use reth_concurrency::_async::{stream::wrappers::ReceiverStream, sync::mpsc, task::JoinHandle};
+use reth_concurrency::_async::task::JoinHandle;
 use reth_discv4::{DiscoveryUpdate, Discv4, Discv4Config};
 use reth_discv5::{DiscoveredPeer, Discv5};
 use reth_dns_discovery::{
@@ -27,8 +27,8 @@ use std::{
     task::{ready, Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::net::UdpSocket;
-use tokio_stream::Stream;
+use tokio::{net::UdpSocket, sync::mpsc};
+use tokio_stream::{wrappers::ReceiverStream, Stream};
 use tracing::{debug, trace};
 
 /// Default max capacity for cache of discovered peers.
@@ -62,14 +62,7 @@ pub struct Discovery {
     /// Handler to interact with the Discovery v5 service
     discv5: Option<Discv5>,
     /// All KAD table updates from the discv5 service.
-    #[cfg_attr(
-        all(feature = "fuzz", dst),
-        expect(
-            clippy::disallowed_types,
-            reason = "The external discv5 service supplies native Tokio events."
-        )
-    )]
-    discv5_updates: Option<tokio_stream::wrappers::ReceiverStream<discv5::Event>>,
+    discv5_updates: Option<ReceiverStream<discv5::Event>>,
     /// Background task that, in shared-port mode, drains `UnrecognizedFrame`s from discv5 and
     /// feeds them into the discv4 ingress so packets advance without polling `Discovery`.
     #[cfg_attr(
@@ -276,8 +269,7 @@ impl Discovery {
         // requiring the main `Discovery::poll` loop to be driven for packets to be routed.
         let (discv5_updates, _discv5_forwarder) = match (discv4_ingress, discv5_updates) {
             (Some(mut ingress), Some(mut updates)) => {
-                // This relay stays on the external discv5 service's native channel boundary.
-                let (tx, rx) = tokio::sync::mpsc::channel(updates.max_capacity());
+                let (tx, rx) = mpsc::channel(updates.max_capacity());
                 let handle = tokio::spawn(
                     async move {
                         while let Some(event) = updates.recv().await {
@@ -292,9 +284,9 @@ impl Discovery {
                     }
                     .boxed(),
                 );
-                (Some(tokio_stream::wrappers::ReceiverStream::new(rx)), Some(handle))
+                (Some(ReceiverStream::new(rx)), Some(handle))
             }
-            (_, updates) => (updates.map(tokio_stream::wrappers::ReceiverStream::new), None),
+            (_, updates) => (updates.map(ReceiverStream::new), None),
         };
 
         // setup DNS discovery
@@ -914,7 +906,7 @@ mod tests {
         let mut event_1 = None;
         let mut event_2 = None;
         let timeout = reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(5));
-        reth_concurrency::_async::pin!(timeout);
+        tokio::pin!(timeout);
         loop {
             reth_concurrency::_async::select! {
                 ev = node_1.next(), if event_1.is_none() => {

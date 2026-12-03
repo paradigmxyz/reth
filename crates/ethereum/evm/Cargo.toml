@@ -43,7 +43,7 @@ secp256k1.workspace = true
 alloy-genesis.workspace = true
 
 [features]
-fuzz = ["reth-concurrency?/fuzz", "reth-evm/fuzz", "reth-trie-common/fuzz", "reth-metrics?/fuzz"]
+fuzz = ["reth-concurrency?/fuzz", "reth-evm/fuzz", "reth-trie-common/fuzz"]
 gmp = ["evm2/gmp", "reth-evm/gmp"]
 bn254-mcl = ["evm2/bn254-mcl", "reth-evm/bn254-mcl"]
 default = ["std"]

@@ -9,11 +9,11 @@
 
 use alloy_primitives::B256;
 use futures::FutureExt;
-use reth_concurrency::_async::sync::oneshot;
 use reth_provider::providers::ProviderNodeTypes;
 use reth_stages_api::{ControlFlow, Pipeline, PipelineError, PipelineTarget, PipelineWithResult};
 use reth_tasks::Runtime;
 use std::task::{ready, Context, Poll};
+use tokio::sync::oneshot;
 use tracing::trace;
 
 /// Represents the state of the backfill synchronization process.

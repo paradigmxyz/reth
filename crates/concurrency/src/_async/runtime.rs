@@ -20,7 +20,7 @@ use crate::{
 use std::{error::Error, fmt, future::Future, io, marker::PhantomData, rc::Rc};
 
 #[cfg(not(all(feature = "fuzz", dst)))]
-pub use tokio::runtime::*;
+pub use tokio::runtime::{Builder, Handle, Runtime};
 
 /// A view of the currently active deterministic execution.
 ///
@@ -29,7 +29,6 @@ pub use tokio::runtime::*;
 /// cancel tasks. The outer execution cancels and drains unfinished tasks on exit.
 #[cfg(all(feature = "fuzz", dst))]
 pub struct Runtime {
-    inner: shuttle_tokio::runtime::Runtime,
     handle: Handle,
 }
 
@@ -45,32 +44,6 @@ impl Runtime {
     /// Returns the spawner for the same outer deterministic execution.
     pub const fn handle(&self) -> &Handle {
         &self.handle
-    }
-
-    /// Drives a future to completion using the active deterministic scheduler.
-    pub fn block_on<F: Future>(&self, future: F) -> F::Output {
-        self.inner.block_on(future)
-    }
-
-    /// Spawns a task owned by the outer deterministic execution.
-    pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        task::spawn(future)
-    }
-
-    /// Runs blocking work as a logical task, not on an operating-system thread pool.
-    ///
-    /// The closure must use selected blocking primitives; native blocking I/O can
-    /// stall the entire execution.
-    pub fn spawn_blocking<F, R>(&self, work: F) -> JoinHandle<R>
-    where
-        F: FnOnce() -> R + Send + 'static,
-        R: Send + 'static,
-    {
-        task::spawn_blocking(work)
     }
 }
 
@@ -107,11 +80,7 @@ impl Builder {
     ///
     /// Panics outside [`crate::Runtime::run`] or [`crate::Runtime::run_async`].
     pub fn build(&mut self) -> io::Result<Runtime> {
-        // Upstream's builder does not check that a Shuttle execution is active.
-        deterministic::now();
-        let inner = shuttle_tokio::runtime::Builder::new_current_thread().build()?;
-        let handle = Handle { inner: inner.handle().clone() };
-        Ok(Runtime { inner, handle })
+        Ok(Runtime { handle: Handle::current() })
     }
 }
 

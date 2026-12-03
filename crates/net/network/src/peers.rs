@@ -11,11 +11,7 @@ use alloy_primitives::map::{hash_map::Entry, FbBuildHasher, HashMap, HashSet};
 use futures::StreamExt;
 
 use rand::Rng;
-use reth_concurrency::_async::{
-    stream::wrappers::UnboundedReceiverStream,
-    sync::mpsc,
-    time::{Instant, Interval, Sleep},
-};
+use reth_concurrency::_async::time::{self, Instant, Interval, Sleep};
 use reth_eth_wire::{
     errors::{EthStreamError, P2PHandshakeError, P2PStreamError},
     DisconnectReason,
@@ -43,6 +39,8 @@ use std::{
     time::Duration,
 };
 use thiserror::Error;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{trace, warn};
 
 /// Bound admission-time throttling independently of long-lived security bans.
@@ -221,17 +219,14 @@ impl PeersManager {
             trusted_peer_ids,
             trusted_peers_resolver: TrustedPeersResolver::new(
                 trusted_nodes,
-                reth_concurrency::_async::time::interval(trusted_nodes_resolution_interval), /* 1 hour */
+                time::interval(trusted_nodes_resolution_interval), // 1 hour
             ),
             manager_tx,
             handle_rx: UnboundedReceiverStream::new(handle_rx),
             queued_actions: Default::default(),
             reputation_weights,
-            refill_slots_interval: reth_concurrency::_async::time::interval(refill_slots_interval),
-            release_interval: reth_concurrency::_async::time::interval_at(
-                now + unban_interval,
-                unban_interval,
-            ),
+            refill_slots_interval: time::interval(refill_slots_interval),
+            release_interval: time::interval_at(now + unban_interval, unban_interval),
             connection_info: ConnectionInfo::new(connection_info),
             ban_list,
             incoming_ip_throttle: LruMap::new(MAX_INCOMING_IP_THROTTLE_ENTRIES),
@@ -245,9 +240,8 @@ impl PeersManager {
             incoming_ip_throttle_duration,
             ip_filter,
             enforce_enr_fork_id,
-            peer_rotation_sleep: peer_rotation_interval.map(|mean| {
-                Box::pin(reth_concurrency::_async::time::sleep(jitter_rotation_interval(mean)))
-            }),
+            peer_rotation_sleep: peer_rotation_interval
+                .map(|mean| Box::pin(time::sleep(jitter_rotation_interval(mean)))),
             peer_rotation_mean: peer_rotation_interval,
         }
     }
@@ -1518,10 +1512,7 @@ impl PeersManager {
                 if let Some((mean, sleep)) =
                     self.peer_rotation_mean.zip(self.peer_rotation_sleep.as_mut())
                 {
-                    sleep.as_mut().reset(
-                        reth_concurrency::_async::time::Instant::now() +
-                            jitter_rotation_interval(mean),
-                    );
+                    sleep.as_mut().reset(time::Instant::now() + jitter_rotation_interval(mean));
                 }
             }
 
@@ -2019,7 +2010,7 @@ mod tests {
         assert!(peers.backed_off_peers.contains_key(&peer));
         assert!(peers.peers.get(&peer).unwrap().is_backed_off());
 
-        reth_concurrency::_async::time::sleep(peers.backoff_durations.low).await;
+        time::sleep(peers.backoff_durations.low).await;
 
         match event!(peers) {
             PeerAction::Connect { peer_id, .. } => {
@@ -2078,7 +2069,7 @@ mod tests {
         assert!(peers.backed_off_peers.contains_key(&peer));
         assert!(peers.peers.get(&peer).unwrap().is_backed_off());
 
-        reth_concurrency::_async::time::sleep(backoff_durations.high).await;
+        time::sleep(backoff_durations.high).await;
 
         match event!(peers) {
             PeerAction::Connect { peer_id, .. } => {
@@ -2501,7 +2492,7 @@ mod tests {
         assert!(peers.on_incoming_pending_session(socket_addr.ip()).is_err());
 
         // unbanned after timeout
-        reth_concurrency::_async::time::sleep(ban_duration).await;
+        time::sleep(ban_duration).await;
 
         poll_fn(|cx| {
             let _ = peers.poll(cx);
@@ -2836,7 +2827,7 @@ mod tests {
         assert!(peers.peers.contains_key(&peer));
 
         // await for the ban to expire
-        reth_concurrency::_async::time::sleep(peers.backoff_durations.medium).await;
+        time::sleep(peers.backoff_durations.medium).await;
 
         match event!(peers) {
             PeerAction::Connect { peer_id, remote_addr } => {
@@ -3242,7 +3233,7 @@ mod tests {
             );
 
             peers.release_interval.reset_immediately();
-            reth_concurrency::_async::time::sleep(peers.incoming_ip_throttle_duration).await;
+            time::sleep(peers.incoming_ip_throttle_duration).await;
 
             // await unban
             poll_fn(|cx| loop {
@@ -3341,17 +3332,17 @@ mod tests {
         peer.state = PeerConnectionState::Out;
         peer.reputation = DEFAULT_REPUTATION - 3;
 
-        reth_concurrency::_async::time::advance(Duration::from_millis(600)).await;
+        time::advance(Duration::from_millis(600)).await;
         peer_manager.tick();
         assert_eq!(peer_manager.get_reputation(&peer_id), Some(DEFAULT_REPUTATION - 3));
 
         // both ticks together cover one second, 200 ms are left
-        reth_concurrency::_async::time::advance(Duration::from_millis(600)).await;
+        time::advance(Duration::from_millis(600)).await;
         peer_manager.tick();
         assert_eq!(peer_manager.get_reputation(&peer_id), Some(DEFAULT_REPUTATION - 2));
 
         // the 200 ms left complete the next second
-        reth_concurrency::_async::time::advance(Duration::from_millis(800)).await;
+        time::advance(Duration::from_millis(800)).await;
         peer_manager.tick();
         assert_eq!(peer_manager.get_reputation(&peer_id), Some(DEFAULT_REPUTATION - 1));
     }
@@ -3466,7 +3457,7 @@ mod tests {
         assert!(peers.peers.get(&peer_id).unwrap().backed_off);
 
         // Sleep for the throttle duration
-        reth_concurrency::_async::time::sleep(throttle_duration).await;
+        time::sleep(throttle_duration).await;
 
         // After throttle duration, event! will poll until we get a Connect action
         match event!(peers) {
@@ -3541,7 +3532,7 @@ mod tests {
         assert_eq!(peers.peers.get(&peer_id).unwrap().state, PeerConnectionState::In);
 
         // After throttle duration, the backoff should be cleared
-        reth_concurrency::_async::time::sleep(throttle_duration).await;
+        time::sleep(throttle_duration).await;
 
         poll_fn(|cx| {
             let _ = peers.poll(cx);
@@ -3837,9 +3828,7 @@ mod tests {
 
         let config = PeersConfig::test().with_trusted_nodes(vec![trusted.clone()]);
         let mut manager = PeersManager::new(config);
-        manager
-            .trusted_peers_resolver
-            .set_interval(reth_concurrency::_async::time::interval(Duration::from_millis(1)));
+        manager.trusted_peers_resolver.set_interval(time::interval(Duration::from_millis(1)));
 
         manager.peers.insert(
             peer_id,
@@ -3851,7 +3840,7 @@ mod tests {
             if manager.peers.get(&peer_id).unwrap().addr.tcp().ip() == updated_ip {
                 break;
             }
-            reth_concurrency::_async::time::sleep(Duration::from_millis(10)).await;
+            time::sleep(Duration::from_millis(10)).await;
         }
 
         let updated_peer = manager.peers.get(&peer_id).unwrap();
@@ -4163,7 +4152,7 @@ mod tests {
             std::time::Instant::now() - Duration::from_secs(11 * 60),
         );
 
-        reth_concurrency::_async::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
 
         match event!(peers) {
             PeerAction::Disconnect { peer_id, reason } => {
@@ -4200,7 +4189,7 @@ mod tests {
             std::time::Instant::now() - Duration::from_secs(11 * 60),
         );
 
-        reth_concurrency::_async::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
 
         match event!(peers) {
             PeerAction::Disconnect { peer_id, reason } => {
@@ -4263,7 +4252,7 @@ mod tests {
             std::time::Instant::now() - Duration::from_secs(11 * 60),
         );
 
-        reth_concurrency::_async::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
 
         poll_fn(|cx| {
             assert!(peers.poll(cx).is_pending(), "trusted peer must not be rotated");
@@ -4293,7 +4282,7 @@ mod tests {
         }
         peers.on_active_outgoing_established(peer);
 
-        reth_concurrency::_async::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
 
         poll_fn(|cx| {
             assert!(peers.poll(cx).is_pending(), "recently connected peer must not be rotated");
@@ -4328,7 +4317,7 @@ mod tests {
             std::time::Instant::now() - Duration::from_secs(11 * 60),
         );
 
-        reth_concurrency::_async::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
 
         poll_fn(|cx| {
             assert!(
@@ -4364,7 +4353,7 @@ mod tests {
             std::time::Instant::now() - Duration::from_secs(11 * 60),
         );
 
-        reth_concurrency::_async::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
 
         match event!(peers) {
             PeerAction::Disconnect { peer_id, reason } => {

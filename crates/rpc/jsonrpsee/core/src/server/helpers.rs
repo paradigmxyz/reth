@@ -27,8 +27,8 @@
 use std::time::Duration;
 
 use jsonrpsee_types::{ErrorCode, ErrorObject, Id, InvalidRequest, Response, ResponsePayload};
-use reth_concurrency::_async::sync::mpsc;
 use serde_json::value::RawValue;
+use tokio::sync::mpsc;
 
 use super::{DisconnectError, SendTimeoutError, TrySendError};
 
@@ -57,7 +57,7 @@ impl MethodSink {
         self.tx.is_closed()
     }
 
-    /// Same as [`reth_concurrency::_async::sync::mpsc::Sender::closed`].
+    /// Same as [`tokio::sync::mpsc::Sender::closed`].
     ///
     /// # Cancel safety
     /// This method is cancel safe. Once the channel is closed,

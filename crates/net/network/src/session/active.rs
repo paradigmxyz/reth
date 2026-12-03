@@ -1,6 +1,7 @@
 //! Represents an established session.
 
 use core::sync::atomic::Ordering;
+use reth_concurrency::_async::time;
 use std::{
     collections::VecDeque,
     future::Future,
@@ -26,12 +27,7 @@ use alloy_eips::merge::{EPOCH_DURATION, EPOCH_SLOTS};
 use alloy_primitives::Sealable;
 use futures::{stream::Fuse, SinkExt, StreamExt};
 use metrics::{Counter, Gauge};
-use reth_concurrency::_async::{
-    stream::wrappers::ReceiverStream,
-    sync::{mpsc, mpsc::error::TrySendError, oneshot},
-    time::Interval,
-    util::sync::PollSender,
-};
+use reth_concurrency::_async::time::Interval;
 use reth_eth_wire::{
     errors::{EthHandshakeError, EthStreamError},
     message::{EthBroadcastMessage, MessageError},
@@ -49,6 +45,12 @@ use reth_network_peers::PeerId;
 use reth_network_types::session::config::INITIAL_REQUEST_TIMEOUT;
 use reth_primitives_traits::Block;
 use rustc_hash::FxHashMap;
+use tokio::sync::{
+    mpsc::{self, error::TrySendError},
+    oneshot,
+};
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::PollSender;
 use tracing::{debug, error, trace};
 
 /// The recommended interval at which to check if a new range update should be sent to the remote
@@ -213,7 +215,7 @@ pub(crate) struct ActiveSession<N: NetworkPrimitives> {
     /// Used to avoid sending unnecessary updates when block height hasn't changed significantly
     pub(crate) last_sent_latest_block: Option<u64>,
     /// Deadline for flushing the disconnect message, armed when the disconnect starts.
-    pub(crate) disconnect_deadline: Option<Pin<Box<reth_concurrency::_async::time::Sleep>>>,
+    pub(crate) disconnect_deadline: Option<Pin<Box<time::Sleep>>>,
 }
 
 impl<N: NetworkPrimitives> ActiveSession<N> {
@@ -727,9 +729,9 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
     fn poll_disconnect(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         debug_assert!(self.is_disconnecting(), "not disconnecting");
 
-        let deadline = self.disconnect_deadline.get_or_insert_with(|| {
-            Box::pin(reth_concurrency::_async::time::sleep(DISCONNECT_TIMEOUT))
-        });
+        let deadline = self
+            .disconnect_deadline
+            .get_or_insert_with(|| Box::pin(time::sleep(DISCONNECT_TIMEOUT)));
 
         // try to close the flush out the remaining Disconnect message, but don't wait forever: a
         // peer that stops reading would otherwise pin this session.
@@ -1270,8 +1272,8 @@ impl<N: NetworkPrimitives> From<EthBroadcastMessage<N>> for OutgoingMessage<N> {
 /// Uses delayed missed-tick behavior because the interval is only polled while requests are in
 /// flight, so ticks that elapsed while the session was idle must not fire in a burst.
 pub(super) fn request_timeout_interval(timeout: Duration) -> Interval {
-    let mut interval = reth_concurrency::_async::time::interval(timeout);
-    interval.set_missed_tick_behavior(reth_concurrency::_async::time::MissedTickBehavior::Delay);
+    let mut interval = time::interval(timeout);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     interval
 }
 
@@ -1378,7 +1380,6 @@ mod tests {
     use alloy_primitives::{B128, B256};
     use futures::task::noop_waker;
     use reth_chainspec::MAINNET;
-    use reth_concurrency::_async::sync::mpsc;
     use reth_ecies::stream::ECIESStream;
     use reth_eth_wire::{
         handshake::EthHandshake, protocol::Protocol, BlockBodies, BlockHeaders,
@@ -1401,7 +1402,10 @@ mod tests {
     use reth_network_types::session::config::PROTOCOL_BREACH_REQUEST_TIMEOUT;
     use secp256k1::SecretKey;
     use std::future::poll_fn;
-    use tokio::net::{TcpListener, TcpStream};
+    use tokio::{
+        net::{TcpListener, TcpStream},
+        sync::mpsc,
+    };
 
     /// Returns a testing `HelloMessage` and new secretkey
     fn eth_hello(server_key: &SecretKey) -> HelloMessageWithProtocols {
@@ -1730,7 +1734,7 @@ mod tests {
 
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             drop(client_stream);
-            reth_concurrency::_async::time::sleep(Duration::from_secs(1)).await
+            time::sleep(Duration::from_secs(1)).await
         });
 
         let (tx, rx) = oneshot::channel();
@@ -1796,7 +1800,7 @@ mod tests {
 
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            reth_concurrency::_async::time::sleep(drop_timeout * 60).await;
+            time::sleep(drop_timeout * 60).await;
         });
         reth_concurrency::_async::task::spawn(fut);
 
@@ -1806,13 +1810,11 @@ mod tests {
             .internal_request_timeout
             .store(request_timeout.as_millis() as u64, Ordering::Relaxed);
         session.protocol_breach_request_timeout = drop_timeout;
-        session.internal_request_timeout_interval = reth_concurrency::_async::time::interval_at(
-            reth_concurrency::_async::time::Instant::now(),
-            request_timeout,
-        );
+        session.internal_request_timeout_interval =
+            time::interval_at(time::Instant::now(), request_timeout);
         session
             .internal_request_timeout_interval
-            .set_missed_tick_behavior(reth_concurrency::_async::time::MissedTickBehavior::Delay);
+            .set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let (tx, rx) = oneshot::channel();
         let req = PeerRequest::GetBlockBodies { request: GetBlockBodies(vec![]), response: tx };
         session.on_internal_peer_request(req, Instant::now());
@@ -1836,7 +1838,7 @@ mod tests {
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
+            time::sleep(Duration::from_secs(60)).await;
         });
         reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
@@ -1871,7 +1873,7 @@ mod tests {
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
+            time::sleep(Duration::from_secs(60)).await;
         });
         reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
@@ -1899,7 +1901,7 @@ mod tests {
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
+            time::sleep(Duration::from_secs(60)).await;
         });
         reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
@@ -1907,7 +1909,7 @@ mod tests {
 
         session.internal_request_timeout.store(1, Ordering::Relaxed);
         let (id, rx) = dispatch_snap_request(&mut session, 0);
-        reth_concurrency::_async::time::sleep(Duration::from_millis(20)).await;
+        time::sleep(Duration::from_millis(20)).await;
         assert!(!session.check_timed_out_requests(Instant::now()));
         assert_eq!(rx.await.unwrap().unwrap_err(), RequestError::Timeout);
 
@@ -1932,7 +1934,7 @@ mod tests {
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
+            time::sleep(Duration::from_secs(60)).await;
         });
         reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
@@ -1961,7 +1963,7 @@ mod tests {
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
+            time::sleep(Duration::from_secs(60)).await;
         });
         reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
@@ -1992,7 +1994,7 @@ mod tests {
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
+            time::sleep(Duration::from_secs(60)).await;
         });
         reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
@@ -2019,7 +2021,7 @@ mod tests {
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
+            time::sleep(Duration::from_secs(60)).await;
         });
         reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
@@ -2043,7 +2045,7 @@ mod tests {
 
     #[reth_concurrency::test(flavor = "multi_thread")]
     async fn invalid_local_cells_requests_do_not_affect_session() {
-        reth_concurrency::_async::time::timeout(Duration::from_secs(15), async {
+        time::timeout(Duration::from_secs(15), async {
             let mut builder = SessionBuilder::default();
             builder.hello = HelloMessageWithProtocols::builder(builder.local_peer_id)
                 .protocols(vec![EthVersion::Eth73.into()])
@@ -2149,7 +2151,7 @@ mod tests {
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
+            time::sleep(Duration::from_secs(60)).await;
         });
         reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
@@ -2178,7 +2180,7 @@ mod tests {
         let local_addr = listener.local_addr().unwrap();
         let fut = builder.with_client_stream(local_addr, async move |client_stream| {
             let _client_stream = client_stream;
-            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
+            time::sleep(Duration::from_secs(60)).await;
         });
         reth_concurrency::_async::task::spawn(fut);
         let (incoming, _) = listener.accept().await.unwrap();
@@ -2311,11 +2313,7 @@ mod tests {
         let local_addr = listener.local_addr().unwrap();
 
         let fut = builder.with_client_stream(local_addr, async move |mut client_stream| {
-            let _ = reth_concurrency::_async::time::timeout(
-                Duration::from_secs(1),
-                client_stream.next(),
-            )
-            .await;
+            let _ = time::timeout(Duration::from_secs(1), client_stream.next()).await;
             client_stream.into_inner().disconnect(DisconnectReason::UselessPeer).await.unwrap();
         });
 
@@ -2347,11 +2345,7 @@ mod tests {
                 .send(EthMessage::NewPooledTransactionHashes68(Default::default()))
                 .await
                 .unwrap();
-            let _ = reth_concurrency::_async::time::timeout(
-                Duration::from_secs(100),
-                client_stream.next(),
-            )
-            .await;
+            let _ = time::timeout(Duration::from_secs(100), client_stream.next()).await;
         });
         reth_concurrency::_async::task::spawn(fut);
 
@@ -2375,7 +2369,7 @@ mod tests {
             session.await;
         });
 
-        reth_concurrency::_async::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
 
         for _ in 0..num_fill_messages {
             let message = builder.active_session_rx.next().await.unwrap();
@@ -2399,7 +2393,7 @@ mod tests {
     async fn keepalive_timeout_drives_disconnect_in_same_poll() {
         let mut builder = SessionBuilder::default();
         let (mut session, _client_stream) = builder.connect_idle_peer().await;
-        reth_concurrency::_async::time::pause();
+        time::pause();
 
         let drive_session = poll_fn(|cx| {
             let result = Pin::new(&mut session).poll(cx);
@@ -2408,7 +2402,7 @@ mod tests {
             }
             result
         });
-        reth_concurrency::_async::time::timeout(Duration::from_secs(120), drive_session)
+        time::timeout(Duration::from_secs(120), drive_session)
             .await
             .expect("keepalive disconnect did not complete");
         assert!(session.is_disconnecting());
@@ -2437,7 +2431,7 @@ mod tests {
                     hashes,
                 ))))
                 .unwrap();
-            let _ = reth_concurrency::_async::time::timeout(
+            let _ = time::timeout(
                 Duration::from_millis(1),
                 poll_fn(|cx| Pin::new(&mut session).poll(cx)),
             )
@@ -2450,14 +2444,11 @@ mod tests {
         }
 
         // Pause the clock so the disconnect deadline elapses without waiting in real time.
-        reth_concurrency::_async::time::pause();
+        time::pause();
         commands.try_send(SessionCommand::Disconnect { reason: None }).unwrap();
-        reth_concurrency::_async::time::timeout(
-            DISCONNECT_TIMEOUT * 2,
-            poll_fn(|cx| Pin::new(&mut session).poll(cx)),
-        )
-        .await
-        .expect("session did not terminate after a disconnect command");
+        time::timeout(DISCONNECT_TIMEOUT * 2, poll_fn(|cx| Pin::new(&mut session).poll(cx)))
+            .await
+            .expect("session did not terminate after a disconnect command");
 
         let msg = futures::FutureExt::now_or_never(builder.active_session_rx.next()).flatten();
         assert!(

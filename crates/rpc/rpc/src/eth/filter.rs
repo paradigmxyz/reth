@@ -11,19 +11,12 @@ use async_trait::async_trait;
 use futures::{
     future::TryFutureExt,
     stream::{FuturesOrdered, StreamExt},
-    Future, Stream,
+    Future,
 };
 use itertools::Itertools;
 use jsonrpsee::{core::RpcResult, server::IdProvider};
 use reth_concurrency::{
-    _async::{
-        stream::wrappers::ReceiverStream,
-        sync::{
-            broadcast::{self, error::TryRecvError},
-            oneshot, Mutex,
-        },
-        time::MissedTickBehavior,
-    },
+    _async::time,
     sync::{parking_lot, time::Instant},
 };
 use reth_errors::ProviderError;
@@ -53,6 +46,14 @@ use std::{
     sync::{Arc, OnceLock},
     time::Duration,
 };
+use tokio::{
+    sync::{
+        broadcast::{self, error::TryRecvError},
+        oneshot, Mutex,
+    },
+    time::MissedTickBehavior,
+};
+use tokio_stream::{wrappers::ReceiverStream, Stream};
 use tracing::{debug, error, trace};
 
 impl<Eth> EngineEthFilter<RpcLog<Eth::NetworkTypes>> for EthFilter<Eth>
@@ -227,10 +228,7 @@ where
         // not resolve below a millisecond.
         let period = (self.inner.stale_filter_ttl / STALE_FILTER_SWEEPS_PER_TTL)
             .max(Duration::from_millis(1));
-        let mut interval = reth_concurrency::_async::time::interval_at(
-            reth_concurrency::_async::time::Instant::now() + period,
-            period,
-        );
+        let mut interval = time::interval_at(time::Instant::now() + period, period);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
@@ -844,7 +842,7 @@ where
         self.task_spawner.spawn_blocking_task(async move {
             let _permit = permit;
             let fut = this.get_logs_in_block_range_inner(&filter, from_block, to_block, limits);
-            reth_concurrency::_async::pin!(fut);
+            tokio::pin!(fut);
             let res = reth_concurrency::_async::select! {
                 // Range scans perform blocking reads before their first yield.
                 biased;
@@ -889,7 +887,7 @@ where
             BlockRangeInclusiveIter::new(from_block..=to_block, self.max_headers_range)
         {
             // reading headers is blocking, this gives the cancellation check a chance to run
-            reth_concurrency::_async::task::yield_now().await;
+            tokio::task::yield_now().await;
 
             // collect the headers of this window that match the bloom filter
             let mut matching_headers = Vec::new();
@@ -2808,11 +2806,9 @@ mod tests {
             0,
             QueryLimits::default(),
         );
-        reth_concurrency::_async::pin!(scan);
+        tokio::pin!(scan);
         assert!(
-            reth_concurrency::_async::time::timeout(Duration::from_millis(100), &mut scan)
-                .await
-                .is_err(),
+            time::timeout(Duration::from_millis(100), &mut scan).await.is_err(),
             "scan must wait for a blocking IO permit"
         );
 
@@ -3023,14 +3019,14 @@ mod tests {
         count: usize,
     ) -> Vec<TxHash> {
         let kind = pending_kind(filter, id).await;
-        reth_concurrency::_async::time::timeout(TIMEOUT, async {
+        time::timeout(TIMEOUT, async {
             let mut hashes = Vec::new();
             while hashes.len() < count {
                 match kind.drain().await {
                     FilterChanges::Hashes(new) => hashes.extend(new),
                     changes => panic!("unexpected changes {changes:?}"),
                 }
-                reth_concurrency::_async::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
             hashes
         })
@@ -3040,9 +3036,9 @@ mod tests {
 
     /// Waits until the hash feed has stopped.
     async fn wait_for_feed_stop<Eth: EthApiTypes>(filter: &EthFilter<Eth>) {
-        reth_concurrency::_async::time::timeout(TIMEOUT, async {
+        time::timeout(TIMEOUT, async {
             while hash_feed_sender(filter).is_some() {
-                reth_concurrency::_async::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -3120,9 +3116,9 @@ mod tests {
         let receiver = PendingTransactionsReceiver::new(
             feed.subscribe(&runtime, || (stream::iter(hashes.clone()), CAPACITY)),
         );
-        reth_concurrency::_async::time::timeout(TIMEOUT, async {
+        time::timeout(TIMEOUT, async {
             while feed.sender.lock().is_some() {
-                reth_concurrency::_async::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -3159,9 +3155,9 @@ mod tests {
 
         // Poll only once the feed holds every hash, so the filter has to keep all of them.
         let sender = hash_feed_sender(&eth_filter).unwrap();
-        reth_concurrency::_async::time::timeout(TIMEOUT, async {
+        time::timeout(TIMEOUT, async {
             while sender.len() < TXS {
-                reth_concurrency::_async::time::sleep(Duration::from_millis(5)).await;
+                time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -3219,12 +3215,12 @@ mod tests {
 
         for id in [&first, &second] {
             let kind = pending_kind(&eth_filter, id).await;
-            let txs = reth_concurrency::_async::time::timeout(TIMEOUT, async {
+            let txs = time::timeout(TIMEOUT, async {
                 loop {
                     match kind.drain().await {
                         FilterChanges::Transactions(txs) if !txs.is_empty() => break txs,
                         FilterChanges::Transactions(_) => {
-                            reth_concurrency::_async::time::sleep(Duration::from_millis(5)).await
+                            time::sleep(Duration::from_millis(5)).await
                         }
                         changes => panic!("unexpected changes {changes:?}"),
                     }
@@ -3253,13 +3249,11 @@ mod tests {
             .hash;
 
         // The feed forwards the transaction asynchronously, so poll until it arrives.
-        let txs = reth_concurrency::_async::time::timeout(TIMEOUT, async {
+        let txs = time::timeout(TIMEOUT, async {
             loop {
                 match eth_filter.filter_changes(id.clone()).await.unwrap() {
                     FilterChanges::Transactions(txs) if !txs.is_empty() => break txs,
-                    FilterChanges::Transactions(_) => {
-                        reth_concurrency::_async::time::sleep(Duration::from_millis(5)).await
-                    }
+                    FilterChanges::Transactions(_) => time::sleep(Duration::from_millis(5)).await,
                     changes => panic!("unexpected changes {changes:?}"),
                 }
             }
@@ -3559,7 +3553,7 @@ mod tests {
         let guard = eth_api.blocking_io_task_guard().clone();
         let _permits =
             guard.clone().acquire_many_owned(guard.available_permits() as u32).await.unwrap();
-        let cached = reth_concurrency::_async::time::timeout(
+        let cached = time::timeout(
             Duration::from_secs(5),
             eth_filter.logs_for_filter(filter, QueryLimits::default()),
         )
@@ -3584,7 +3578,7 @@ mod tests {
             EthFilter::new(eth_api.clone(), EthFilterConfig::default(), Runtime::test());
         let logs = eth_filter
             .logs_for_filter(Filter::new().at_block_hash(header.hash()), QueryLimits::default());
-        reth_concurrency::_async::pin!(logs);
+        tokio::pin!(logs);
         assert!(futures::poll!(&mut logs).is_pending());
         // Cache requests are FIFO. Once this reply arrives, the log lookup can reach the permit.
         eth_api.cache().maybe_cached_block_and_receipts(header.hash()).await.unwrap();
@@ -3933,7 +3927,7 @@ mod tests {
         {
             let permits = guard.clone().acquire_many_owned(capacity as u32).await.unwrap();
             let changes = eth_filter.filter_changes(id.clone());
-            reth_concurrency::_async::pin!(changes);
+            tokio::pin!(changes);
             assert!(futures::poll!(&mut changes).is_pending());
             drop(permits);
             assert_eq!(guard.available_permits(), capacity - 1);
@@ -4046,13 +4040,11 @@ mod tests {
         // A block filter waits for the next block, a pending transaction filter does not.
         assert_eq!(eth_filter.filter_changes(block_filter).await.unwrap(), FilterChanges::Empty);
         // The feed forwards the transaction asynchronously, so poll until it arrives.
-        let hashes = reth_concurrency::_async::time::timeout(TIMEOUT, async {
+        let hashes = time::timeout(TIMEOUT, async {
             loop {
                 match eth_filter.filter_changes(pending_filter.clone()).await.unwrap() {
                     FilterChanges::Hashes(hashes) if !hashes.is_empty() => break hashes,
-                    FilterChanges::Hashes(_) => {
-                        reth_concurrency::_async::time::sleep(Duration::from_millis(5)).await
-                    }
+                    FilterChanges::Hashes(_) => time::sleep(Duration::from_millis(5)).await,
                     changes => panic!("unexpected changes {changes:?}"),
                 }
             }
@@ -4105,8 +4097,8 @@ mod tests {
             ttl;
         assert_eq!(eth_filter.new_block_filter().await.unwrap_err().code(), LIMIT_EXCEEDED_CODE);
 
-        reth_concurrency::_async::time::sleep(ttl / STALE_FILTER_SWEEPS_PER_TTL).await;
-        reth_concurrency::_async::task::yield_now().await;
+        time::sleep(ttl / STALE_FILTER_SWEEPS_PER_TTL).await;
+        tokio::task::yield_now().await;
 
         assert!(!eth_filter.active_filters().contains(&id).await);
         eth_filter.new_block_filter().await.unwrap();
@@ -4119,12 +4111,9 @@ mod tests {
             EthFilter::new(build_test_eth_api(provider_with_head()), config, Runtime::test());
 
         // A zero sweep period would panic here instead of sweeping until the timeout.
-        reth_concurrency::_async::time::timeout(
-            Duration::from_millis(10),
-            eth_filter.watch_and_clear_stale_filters(),
-        )
-        .await
-        .unwrap_err();
+        time::timeout(Duration::from_millis(10), eth_filter.watch_and_clear_stale_filters())
+            .await
+            .unwrap_err();
     }
 
     // Runs on one thread, so a poll that blocked the thread on the receiver would deadlock.
@@ -4145,7 +4134,7 @@ mod tests {
             let eth_filter = eth_filter.clone();
             async move { eth_filter.filter_changes(id).await }
         });
-        reth_concurrency::_async::task::yield_now().await;
+        tokio::task::yield_now().await;
         assert!(!poll.is_finished());
 
         drop(guard);

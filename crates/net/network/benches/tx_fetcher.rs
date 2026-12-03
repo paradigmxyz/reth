@@ -10,7 +10,6 @@ use alloy_primitives::{
 };
 use criterion::{criterion_group, criterion_main, BatchSize, Criterion, Throughput};
 use futures::{task::noop_waker_ref, StreamExt};
-use reth_concurrency::_async::sync::mpsc;
 use reth_eth_wire::{EthVersion, PooledTransactions};
 use reth_ethereum_primitives::{PooledTransactionVariant, TransactionSigned};
 use reth_network::{
@@ -26,6 +25,7 @@ use reth_network_api::PeerRequest;
 use reth_network_peers::PeerId;
 use reth_transaction_pool::test_utils::MockTransactionFactory;
 use std::task::{Context, Poll};
+use tokio::sync::mpsc;
 
 /// Number of connected peers.
 const PEERS: usize = 64;

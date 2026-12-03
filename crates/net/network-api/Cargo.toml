@@ -12,7 +12,6 @@ description = "Network interfaces and commonly used types"
 workspace = true
 
 [dependencies]
-reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-network-peers.workspace = true
 reth-network-types.workspace = true
@@ -31,10 +30,12 @@ enr = { workspace = true, default-features = false, features = ["rust-secp256k1"
 
 # async
 futures.workspace = true
+tokio-stream.workspace = true
 
 # misc
 thiserror.workspace = true
 serde = { workspace = true, features = ["derive"], optional = true }
+tokio = { workspace = true, features = ["sync"] }
 auto_impl.workspace = true
 derive_more.workspace = true
 

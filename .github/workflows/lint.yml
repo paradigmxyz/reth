@@ -178,10 +178,10 @@ jobs:
           RUSTFLAGS: --cfg dst
           RUSTUP_TOOLCHAIN: nightly-2026-10-31
 
-      # Only async restrictions apply workspace-wide; native DB std synchronization is
-      # outside this migration. Include test, binary, example and benchmark targets.
-      # Native facade exports are cfg-disabled; host boundaries need item-scoped reasons.
-      - name: Reject native Tokio primitives in DST workspace targets
+      # Only replay boundaries apply workspace-wide: native spawning, runtime context,
+      # clocks and select RNG, not Tokio synchronization or channel stream adapters.
+      # Include every target; host boundaries need item-scoped reasons.
+      - name: Reject native replay boundaries in DST workspace targets
         run: |
           status=0
           report=$(mktemp)

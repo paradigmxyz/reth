@@ -5,11 +5,11 @@
 
 use alloy_eips::BlockNumHash;
 use futures::{FutureExt, StreamExt};
-use reth_concurrency::_async::sync::oneshot;
 use reth_eth_wire_types::{GetBlockHeaders, HeadersDirection};
 use reth_network_api::{
     NetworkEvent, NetworkEventListenerProvider, PeerRequest, Peers, ReputationChangeKind,
 };
+use tokio::sync::oneshot;
 use tracing::{debug, info, trace};
 
 /// Task that filters peers based on required block hashes.

@@ -15,7 +15,6 @@ workspace = true
 fuzz = [
     "reth-chain-state/fuzz",
     "reth-db/fuzz",
-    "reth-engine-primitives/fuzz",
     "reth-engine-tree/fuzz",
     "reth-evm/fuzz",
     "reth-evm-ethereum/fuzz",
@@ -97,6 +96,8 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-stream.workspace = true
 tracing.workspace = true
 walkdir.workspace = true
 

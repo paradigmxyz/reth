@@ -210,7 +210,7 @@ struct FeeHistoryCacheInner<H> {
     /// and max number of blocks
     config: FeeHistoryCacheConfig,
     /// Stores the entries of the cache
-    entries: reth_concurrency::_async::sync::RwLock<BTreeMap<u64, Arc<FeeHistoryEntry<H>>>>,
+    entries: tokio::sync::RwLock<BTreeMap<u64, Arc<FeeHistoryEntry<H>>>>,
 }
 
 /// Awaits for new chain events and directly inserts them into the cache so they're available

@@ -9,7 +9,6 @@ use alloy_rpc_types_eth::BlockId;
 use derive_more::{Deref, DerefMut, From, Into};
 use itertools::Itertools;
 use parking_lot::RwLock;
-use reth_concurrency::_async::sync::Mutex;
 use reth_lru::LruMap;
 use reth_primitives_traits::{Block, RecoveredBlock};
 use reth_rpc_server_types::{
@@ -22,6 +21,7 @@ use reth_rpc_server_types::{
 use reth_storage_api::{BlockReaderIdExt, NodePrimitivesProvider};
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Debug, Formatter};
+use tokio::sync::Mutex;
 use tracing::warn;
 
 /// The default gas limit for `eth_call` and adjacent calls. See

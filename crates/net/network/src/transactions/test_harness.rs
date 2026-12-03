@@ -13,7 +13,6 @@ use crate::{
     NetworkManager,
 };
 use alloy_primitives::TxHash;
-use reth_concurrency::_async::sync::{mpsc, oneshot};
 use reth_eth_wire::{
     EthNetworkPrimitives, EthVersion, GetPooledTransactions, NewPooledTransactionHashes,
     PooledTransactions,
@@ -35,6 +34,7 @@ use std::{
     },
     task::{Context, Wake, Waker},
 };
+use tokio::sync::{mpsc, oneshot};
 
 /// Number of requests a mock session buffers before the manager fails to send to it.
 const SESSION_CHANNEL_CAPACITY: usize = 16;
@@ -115,9 +115,8 @@ impl TxFetchHarness {
         // stop making progress after a number of polls and defer a wake that this loop would
         // never see, leaving responses unprocessed.
         let manager = &mut self.manager;
-        let mut manager = reth_concurrency::_async::task::unconstrained(poll_fn(|cx| {
-            Pin::new(&mut *manager).poll(cx)
-        }));
+        let mut manager =
+            tokio::task::unconstrained(poll_fn(|cx| Pin::new(&mut *manager).poll(cx)));
         let mut polls = 0;
         loop {
             self.wake_flag.0.store(false, Ordering::Relaxed);

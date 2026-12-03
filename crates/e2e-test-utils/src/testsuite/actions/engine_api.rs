@@ -107,7 +107,7 @@ where
                         retries += 1;
                         if retries < MAX_RETRIES {
                             reth_concurrency::_async::time::sleep(
-                                reth_concurrency::_async::time::Duration::from_millis(100),
+                                std::time::Duration::from_millis(100),
                             )
                             .await;
                         }

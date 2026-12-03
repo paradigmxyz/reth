@@ -399,7 +399,7 @@ use futures_util::TryStreamExt;
 use reth_chainspec::EthereumHardfork;
 use reth_e2e_test_utils::{wait::WAIT_TIMEOUT, E2ETestSetupExt};
 use reth_node_ethereum::EthereumNode;
-use reth_concurrency::_async::sync::mpsc;
+use tokio::sync::mpsc;
 
 async fn exex_receives_committed_chain() -> eyre::Result<()> {
     let (committed_tx, mut committed_rx) = mpsc::unbounded_channel();

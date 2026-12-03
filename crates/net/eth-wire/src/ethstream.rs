@@ -14,7 +14,7 @@ use crate::{
 };
 use alloy_primitives::bytes::{Bytes, BytesMut};
 use alloy_rlp::{Decodable, Header};
-use futures::{ready, Sink, SinkExt, Stream};
+use futures::{ready, Sink, SinkExt};
 use pin_project::pin_project;
 use reth_concurrency::_async::time::timeout;
 use reth_eth_wire_types::{EthMessageID, NetworkPrimitives, RawCapabilityMessage};
@@ -26,6 +26,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+use tokio_stream::Stream;
 use tracing::{debug, trace};
 
 /// An un-authenticated [`EthStream`]. This is consumed and returns a [`EthStream`] after the

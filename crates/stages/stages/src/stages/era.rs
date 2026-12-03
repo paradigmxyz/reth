@@ -484,7 +484,6 @@ mod tests {
         use crate::test_utils::{TestRunnerError, TestStageDB};
         use alloy_consensus::{BlockBody, Header};
         use futures_util::stream;
-        use reth_concurrency::_async::sync::watch;
         use reth_db_api::{
             cursor::DbCursorRO,
             models::{StoredBlockBodyIndices, StoredBlockOmmers},
@@ -496,6 +495,7 @@ mod tests {
         use reth_testing_utils::generators::{
             random_block_range, random_signed_tx, BlockRangeParams,
         };
+        use tokio::sync::watch;
 
         pub(crate) struct EraTestRunner {
             channel: (watch::Sender<B256>, watch::Receiver<B256>),

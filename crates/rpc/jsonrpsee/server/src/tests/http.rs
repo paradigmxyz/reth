@@ -44,8 +44,6 @@ use jsonrpsee_test_utils::{
 #[cfg(not(all(feature = "fuzz", dst)))]
 use jsonrpsee_types::ErrorObjectOwned;
 #[cfg(not(all(feature = "fuzz", dst)))]
-use reth_concurrency::_async::sync::Notify;
-#[cfg(not(all(feature = "fuzz", dst)))]
 use serde_json::Value as JsonValue;
 #[cfg(not(all(feature = "fuzz", dst)))]
 use std::{
@@ -56,6 +54,8 @@ use std::{
     },
     time::Duration,
 };
+#[cfg(not(all(feature = "fuzz", dst)))]
+use tokio::sync::Notify;
 #[cfg(not(all(feature = "fuzz", dst)))]
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -959,7 +959,7 @@ async fn http_permit_is_held_until_response_is_written() {
                 break response;
             }
             assert_eq!(response.status, StatusCode::TOO_MANY_REQUESTS);
-            reth_concurrency::_async::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
     .with_timeout(WRITE_TIMEOUT * 10)
@@ -989,7 +989,7 @@ async fn http_response_is_delivered_to_slow_reader() {
             break;
         }
         response.extend_from_slice(&chunk[..read]);
-        reth_concurrency::_async::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 
     let body_start = response.windows(4).position(|window| window == b"\r\n\r\n").unwrap() + 4;

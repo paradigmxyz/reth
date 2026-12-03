@@ -5,11 +5,7 @@ use crate::{
     Runtime,
 };
 use reth_concurrency::{
-    _async::{
-        runtime::Handle,
-        sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
-        task::{self, JoinHandle},
-    },
+    _async::{runtime::Handle, task, task::JoinHandle},
     sync::{
         atomic::{AtomicUsize, Ordering},
         thread, time,
@@ -22,6 +18,7 @@ use std::{
     sync::Arc,
     task::{ready, Context, Poll},
 };
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tracing::debug;
 
 /// A [`TaskExecutor`] is now an alias for [`Runtime`].
@@ -239,11 +236,11 @@ pub(crate) enum TaskEvent {
 mod tests {
     use super::*;
     use crate::test_utils;
-    use reth_concurrency::_async::time::sleep;
     use std::{
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         time::Duration,
     };
+    use tokio::time::sleep;
 
     #[test]
     fn test_critical() {

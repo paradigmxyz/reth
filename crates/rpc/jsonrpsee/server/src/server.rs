@@ -73,7 +73,6 @@ use jsonrpsee_types::{
     },
     ErrorObject, Id, Notification, Request, TwoPointZero,
 };
-use reth_concurrency::_async::sync::{mpsc, watch, Notify};
 use serde::{
     de::{
         value::MapAccessDeserializer, DeserializeSeed, Deserializer, Error as _, IgnoredAny,
@@ -81,8 +80,10 @@ use serde::{
     },
     Deserialize,
 };
-// Socket readiness is native I/O, not a deterministic scheduler event.
-use tokio::net::{TcpListener, TcpStream, ToSocketAddrs};
+use tokio::{
+    net::{TcpListener, TcpStream, ToSocketAddrs},
+    sync::{mpsc, watch, Notify},
+};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tower::{layer::util::Identity, Layer, Service, ServiceExt};
 use tracing::{instrument, Instrument};
@@ -164,7 +165,7 @@ where
         let listener = self.listener;
 
         let stopped = stop_handle.clone().shutdown();
-        reth_concurrency::_async::pin!(stopped);
+        tokio::pin!(stopped);
 
         let (drop_on_completion, mut process_connection_awaiter) = mpsc::channel::<()>(1);
 
@@ -935,7 +936,7 @@ fn process_connection<RpcMiddleware, HttpMiddleware, Body>(
         let conn = builder.serve_connection_with_upgrades(io, service);
         let stopped = stop_handle.shutdown();
 
-        reth_concurrency::_async::pin!(stopped, conn);
+        tokio::pin!(stopped, conn);
 
         let res = reth_concurrency::_async::select! {
             res = &mut conn => res,
@@ -968,7 +969,7 @@ where
     S: Future + Unpin,
 {
     let accept = listener.accept();
-    reth_concurrency::_async::pin!(accept);
+    tokio::pin!(accept);
 
     // `select` polls its first argument first and returns as soon as that one is ready, so the
     // stop signal has to come first: with `accept` first, a listener that keeps returning without
@@ -1242,7 +1243,7 @@ mod tests {
         let _client = TcpStream::connect(addr).await.unwrap();
         // Let the kernel put the connection in the backlog, so that `accept` would hand it over on
         // its first poll and only the polling order keeps it waiting.
-        reth_concurrency::_async::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
 
         let accepted = try_accept_conn(&listener, future::ready(())).await;
         assert!(matches!(accepted, AcceptConnection::Shutdown));

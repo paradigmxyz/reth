@@ -3,7 +3,6 @@ use bytes::Bytes;
 use eyre::{eyre, OptionExt};
 use futures_util::{stream::StreamExt, Stream, TryStreamExt};
 use reqwest::{Client, IntoUrl, Url};
-use reth_concurrency::_async::{sync::Mutex, try_join};
 use reth_era::common::file_ops::EraFileType;
 use reth_fs_util::FsPathError;
 use sha2::{Digest, Sha256};
@@ -11,6 +10,8 @@ use std::{collections::HashMap, future::Future, path::Path, str::FromStr, sync::
 use tokio::{
     fs::{self, File},
     io::{self, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt},
+    sync::Mutex,
+    try_join,
 };
 
 /// Downloaded index page filename
@@ -654,7 +655,7 @@ mod tests {
             "second refresh must wait before downloading sidecars"
         );
         drop(index_guard);
-        let (first, second) = reth_concurrency::_async::join!(first, second);
+        let (first, second) = tokio::join!(first, second);
         first.unwrap();
         second.unwrap();
         assert_eq!(http.calls.load(Ordering::Relaxed), 4);

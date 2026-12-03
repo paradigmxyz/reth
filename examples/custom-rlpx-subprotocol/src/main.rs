@@ -14,7 +14,6 @@ mod subprotocol;
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
-use reth_concurrency::_async::sync::{mpsc, oneshot};
 use reth_ethereum::{
     network::{
         api::{test_utils::PeersHandleProvider, NetworkInfo},
@@ -32,6 +31,7 @@ use subprotocol::{
         handler::{CustomRlpxProtoHandler, ProtocolState},
     },
 };
+use tokio::sync::{mpsc, oneshot};
 use tracing::info;
 
 fn main() -> eyre::Result<()> {

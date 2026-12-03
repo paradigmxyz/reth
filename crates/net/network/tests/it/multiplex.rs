@@ -12,10 +12,6 @@ use std::{
 use alloy_consensus::TxLegacy;
 use alloy_primitives::{bytes::BytesMut, Signature};
 use futures::{Stream, StreamExt};
-use reth_concurrency::_async::{
-    stream::wrappers::UnboundedReceiverStream,
-    sync::{mpsc, oneshot},
-};
 use reth_eth_wire::{
     capability::SharedCapabilities, multiplex::ProtocolConnection, protocol::Protocol,
 };
@@ -26,6 +22,8 @@ use reth_network::{
 };
 use reth_network_api::{Direction, PeerId};
 use reth_provider::test_utils::MockEthProvider;
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::multiplex::proto::{PingPongProtoMessage, PingPongProtoMessageKind};
 

@@ -24,10 +24,6 @@ use alloy_consensus::BlockHeader;
 use alloy_primitives::B256;
 use futures::FutureExt;
 use reth_chainspec::EthChainSpec;
-use reth_concurrency::_async::{
-    sync::{oneshot, watch},
-    util::sync::{CancellationToken, DropGuard},
-};
 use reth_engine_tree::backfill::{BackfillAction, BackfillEvent, BackfillSync};
 use reth_errors::RethError;
 use reth_network_p2p::{headers::client::HeadersClient, snap::client::SnapClient};
@@ -39,6 +35,8 @@ use reth_stages::{Pipeline, PipelineError, PipelineTarget, PipelineWithResult, S
 use reth_tasks::Runtime;
 use run::SnapRun;
 use std::task::{ready, Context, Poll};
+use tokio::sync::{oneshot, watch};
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 /// Backfills canonical headers, then snap/2 state at a recent pivot.
 #[derive(Debug)]

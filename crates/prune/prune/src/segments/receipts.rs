@@ -109,7 +109,6 @@ mod tests {
         FoldWhile::{Continue, Done},
         Itertools,
     };
-    use reth_concurrency::_async::sync::watch;
     use reth_db_api::tables;
     use reth_exex_types::FinishedExExHeight;
     use reth_provider::{
@@ -124,6 +123,7 @@ mod tests {
         self, random_block_range, random_receipt, BlockRangeParams,
     };
     use std::{ops::Sub, thread::sleep, time::Duration};
+    use tokio::sync::watch;
 
     /// [`UserReceipts`] whose time limit expires right after the pruner's own limit check, so the
     /// segment sees the timeout before it deletes anything.

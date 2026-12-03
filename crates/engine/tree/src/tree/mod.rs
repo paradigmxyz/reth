@@ -38,7 +38,7 @@ use reth_tasks::{spawn_thread, utils::increase_thread_priority};
 use state::TreeState;
 use std::{fmt::Debug, ops, sync::Arc, time::Duration};
 
-use reth_concurrency::_async::sync::{
+use tokio::sync::{
     mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
     oneshot,
 };

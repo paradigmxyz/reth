@@ -12,7 +12,6 @@ exclude.workspace = true
 workspace = true
 
 [dependencies]
-reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-primitives-traits.workspace = true
 reth-chainspec.workspace = true
@@ -33,13 +32,13 @@ either.workspace = true
 serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, default-features = false, features = ["sync"] }
 
 [dev-dependencies]
 assert_matches.workspace = true
 serde_json.workspace = true
 
 [features]
-fuzz = ["reth-trie-common/fuzz", "reth-concurrency/fuzz"]
 default = ["std"]
 std = [
     "reth-chainspec/std",
@@ -56,5 +55,4 @@ std = [
     "alloy-rlp/std",
     "serde_json/std",
     "sha2/std",
-    "reth-concurrency/std",
 ]

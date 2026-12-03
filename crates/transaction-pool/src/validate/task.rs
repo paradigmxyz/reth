@@ -9,15 +9,13 @@ use crate::{
 };
 use futures_util::{lock::Mutex, StreamExt};
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
-use reth_concurrency::_async::{
-    stream::wrappers::ReceiverStream,
-    sync::{mpsc, oneshot},
-};
 use reth_evm::ConfigureEvm;
 use reth_primitives_traits::{HeaderTy, SealedBlock};
 use reth_storage_api::BlockReaderIdExt;
 use reth_tasks::Runtime;
 use std::{future::Future, pin::Pin, sync::Arc};
+use tokio::sync::{mpsc, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
 
 /// Represents a future outputting unit type and is sendable.
 type ValidationFuture = Pin<Box<dyn Future<Output = ()> + Send>>;

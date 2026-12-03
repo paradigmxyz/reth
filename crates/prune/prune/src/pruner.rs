@@ -5,7 +5,6 @@ use crate::{
     Metrics, PruneLimiter, PrunerError, PrunerEvent,
 };
 use alloy_primitives::BlockNumber;
-use reth_concurrency::_async::sync::watch;
 use reth_exex_types::FinishedExExHeight;
 use reth_primitives_traits::FastInstant as Instant;
 use reth_provider::{
@@ -16,6 +15,7 @@ use reth_prune_types::{PruneProgress, PrunedSegmentInfo, PrunerOutput};
 use reth_stages_types::StageId;
 use reth_tokio_util::{EventSender, EventStream};
 use std::time::Duration;
+use tokio::sync::watch;
 use tracing::{debug, instrument};
 
 /// Result of [`Pruner::run`] execution.
@@ -392,7 +392,7 @@ mod tests {
         let provider_factory = create_test_provider_factory();
 
         let (finished_exex_height_tx, finished_exex_height_rx) =
-            reth_concurrency::_async::sync::watch::channel(FinishedExExHeight::NoExExs);
+            tokio::sync::watch::channel(FinishedExExHeight::NoExExs);
 
         let mut pruner =
             Pruner::new_with_factory(provider_factory, vec![], 5, 0, None, finished_exex_height_rx);

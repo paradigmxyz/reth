@@ -10,8 +10,6 @@ use jsonrpsee::server::ServerConfigBuilder;
 #[cfg(not(all(feature = "fuzz", dst)))]
 use jsonrpsee_test_utils::mocks::WebSocketTestClient;
 #[cfg(not(all(feature = "fuzz", dst)))]
-use reth_concurrency::_async::time::Instant;
-#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_consensus::noop::NoopConsensus;
 #[cfg(not(all(feature = "fuzz", dst)))]
 use reth_db_common::init::init_genesis;
@@ -43,6 +41,8 @@ use reth_transaction_pool::{
 use serde_json::{json, Value};
 #[cfg(not(all(feature = "fuzz", dst)))]
 use std::time::Duration;
+#[cfg(not(all(feature = "fuzz", dst)))]
+use tokio::time::Instant;
 
 /// Helper to launch a WS server with the Eth module.
 #[cfg(not(all(feature = "fuzz", dst)))]
@@ -143,7 +143,7 @@ async fn test_eth_subscribe_syncing_delivers_initial_status() {
 
     let mut sub = provider.subscribe::<_, Value>(("syncing",)).await.unwrap();
 
-    let initial = reth_concurrency::_async::time::timeout(Duration::from_secs(5), sub.recv())
+    let initial = tokio::time::timeout(Duration::from_secs(5), sub.recv())
         .await
         .expect("timed out waiting for initial sync status")
         .expect("subscription ended unexpectedly");
@@ -278,7 +278,7 @@ async fn test_eth_subscribe_pending_transactions_receives_tx() {
     pool_clone.add_transaction(TransactionOrigin::External, tx).await.unwrap();
 
     // We should receive the tx hash via the subscription
-    let received = reth_concurrency::_async::time::timeout(Duration::from_secs(5), sub.recv())
+    let received = tokio::time::timeout(Duration::from_secs(5), sub.recv())
         .await
         .expect("timed out waiting for pending tx notification")
         .expect("subscription ended unexpectedly");
@@ -310,15 +310,14 @@ async fn test_eth_subscribe_syncing_releases_permit_on_unsubscribe() {
                 None if Instant::now() >= deadline => {
                     panic!("syncing subscription #{i} rejected after unsubscribe: {response}")
                 }
-                None => reth_concurrency::_async::time::sleep(Duration::from_millis(50)).await,
+                None => tokio::time::sleep(Duration::from_millis(50)).await,
             }
         };
 
-        let initial =
-            reth_concurrency::_async::time::timeout(Duration::from_secs(5), client.receive())
-                .await
-                .expect("timed out waiting for initial syncing status")
-                .unwrap();
+        let initial = tokio::time::timeout(Duration::from_secs(5), client.receive())
+            .await
+            .expect("timed out waiting for initial syncing status")
+            .unwrap();
         let initial: Value = serde_json::from_str(&initial).unwrap();
         assert_eq!(initial["params"]["subscription"], sub_id);
         assert_eq!(initial["params"]["result"], Value::Bool(false));
@@ -355,7 +354,7 @@ async fn test_eth_subscribe_syncing_task_exits_on_disconnect() {
 
     // Open and close one connection first so tasks spawned lazily by the server are not counted.
     drop(handle.ws_client().await.unwrap());
-    reth_concurrency::_async::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let baseline = metrics.num_alive_tasks();
 
     // Raw `eth_subscribe` calls: alloy neither deduplicates nor unsubscribes them, so the server
@@ -366,7 +365,7 @@ async fn test_eth_subscribe_syncing_task_exits_on_disconnect() {
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     while metrics.num_alive_tasks() < baseline + SUBSCRIPTIONS && Instant::now() < deadline {
-        reth_concurrency::_async::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(metrics.num_alive_tasks() >= baseline + SUBSCRIPTIONS);
 
@@ -374,7 +373,7 @@ async fn test_eth_subscribe_syncing_task_exits_on_disconnect() {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while metrics.num_alive_tasks() > baseline && Instant::now() < deadline {
-        reth_concurrency::_async::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let alive = metrics.num_alive_tasks();
     assert!(alive <= baseline, "subscription tasks outlived the connection: {baseline} -> {alive}");

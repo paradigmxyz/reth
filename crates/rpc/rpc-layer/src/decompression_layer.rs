@@ -1,7 +1,6 @@
 use http::StatusCode;
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use jsonrpsee_server::{HttpBody, HttpRequest, HttpResponse};
-use reth_concurrency::_async::sync::Semaphore;
 use std::{
     future::{poll_fn, Future},
     pin::Pin,
@@ -9,6 +8,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+use tokio::sync::Semaphore;
 use tower::{Layer, Service};
 use tower_http::decompression::{
     RequestDecompression, RequestDecompressionLayer as TowerDecompressionLayer,
@@ -238,7 +238,6 @@ mod tests {
     use http_body::{Body, Frame};
     use http_body_util::BodyExt;
     use jsonrpsee_server::{HttpRequest, HttpResponse};
-    use reth_concurrency::_async::sync::Notify;
     use std::{
         convert::Infallible,
         future::ready,
@@ -246,6 +245,7 @@ mod tests {
         pin::Pin,
         task::{Context, Poll},
     };
+    use tokio::sync::Notify;
 
     const TEST_DATA: &str = r#"{"method":"test","params":["test data"],"id":1}"#;
     const DEFAULT_MAX_SIZE: usize = 15 * 1024 * 1024;

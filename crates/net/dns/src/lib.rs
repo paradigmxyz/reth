@@ -22,16 +22,7 @@ use crate::{
 pub use config::DnsDiscoveryConfig;
 use enr::Enr;
 pub use error::ParseDnsEntryError;
-use reth_concurrency::_async::{
-    stream::wrappers::{ReceiverStream, UnboundedReceiverStream},
-    sync::{
-        mpsc,
-        mpsc::{error::TrySendError, UnboundedSender},
-        oneshot,
-    },
-    task::JoinHandle,
-    time::{Interval, MissedTickBehavior},
-};
+use reth_concurrency::_async::{task::JoinHandle, time::Interval};
 use reth_ethereum_forks::{EnrForkIdEntry, ForkId};
 use reth_lru::LruMap;
 use reth_network_peers::NodeRecord;
@@ -44,7 +35,17 @@ use std::{
     time::{Duration, Instant},
 };
 use sync::SyncTree;
-use tokio_stream::{Stream, StreamExt};
+use tokio::{
+    sync::{
+        mpsc::{self, error::TrySendError, UnboundedSender},
+        oneshot,
+    },
+    time::MissedTickBehavior,
+};
+use tokio_stream::{
+    wrappers::{ReceiverStream, UnboundedReceiverStream},
+    Stream, StreamExt,
+};
 use tracing::{debug, trace};
 
 mod config;

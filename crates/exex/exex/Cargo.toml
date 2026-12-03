@@ -38,6 +38,8 @@ alloy-eips.workspace = true
 
 ## async
 futures.workspace = true
+tokio-util.workspace = true
+tokio = { workspace = true, features = ["time"] }
 
 ## misc
 eyre.workspace = true
@@ -70,7 +72,6 @@ tempfile.workspace = true
 fuzz = [
     "reth-chain-state/fuzz",
     "reth-evm/fuzz",
-    "reth-metrics/fuzz",
     "reth-node-core/fuzz",
     "reth-provider/fuzz",
     "reth-stages-api/fuzz",

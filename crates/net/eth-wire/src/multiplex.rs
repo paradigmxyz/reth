@@ -31,13 +31,11 @@ use crate::{
 };
 use bytes::{Bytes, BytesMut};
 use futures::{Sink, SinkExt, Stream, StreamExt, TryStream, TryStreamExt};
-use reth_concurrency::_async::{
-    stream::wrappers::{ReceiverStream, UnboundedReceiverStream},
-    sync::{mpsc, mpsc::UnboundedSender},
-};
 use reth_eth_wire_types::NetworkPrimitives;
 use reth_ethereum_forks::ForkFilter;
 use reth_metrics::metrics::counter;
+use tokio::sync::{mpsc, mpsc::UnboundedSender};
+use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 
 /// A Stream and Sink type that wraps a raw rlpx stream [`P2PStream`] and handles message ID
 /// multiplexing.
@@ -1147,10 +1145,10 @@ mod tests {
         UnauthedEthStream, UnauthedP2PStream,
     };
     use futures::{stream, task::noop_waker_ref};
-    use reth_concurrency::_async::sync::oneshot;
+    use reth_concurrency::_async::time;
     use reth_eth_wire_types::EthNetworkPrimitives;
     use std::{sync::atomic::AtomicBool, task::Poll};
-    use tokio::net::TcpListener;
+    use tokio::{net::TcpListener, sync::oneshot};
     use tokio_util::codec::Decoder;
 
     #[derive(Debug)]
@@ -1595,7 +1593,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            reth_concurrency::_async::time::sleep(std::time::Duration::from_millis(100)).await;
+            time::sleep(std::time::Duration::from_millis(100)).await;
         });
 
         let conn = connect_passthrough(local_addr, eth_hello().0).await;

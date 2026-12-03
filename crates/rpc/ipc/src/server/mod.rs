@@ -22,10 +22,7 @@ use jsonrpsee::{
     types::{error::reject_too_big_request, Id},
     BoundedSubscriptions, MethodResponse, MethodSink, Methods,
 };
-use reth_concurrency::_async::{
-    sync::{mpsc, oneshot},
-    util::task::AbortOnDropHandle,
-};
+use reth_concurrency::_async::util::task::AbortOnDropHandle;
 use std::{
     future::Future,
     io,
@@ -33,7 +30,10 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    sync::{mpsc, oneshot},
+};
 use tower::{layer::util::Identity, Layer, Service};
 use tracing::{instrument, trace, warn, Instrument};
 
@@ -629,15 +629,11 @@ pub fn dummy_name() -> String {
     format!(r"/tmp/my-uds-{num}")
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
-    #[cfg(not(all(feature = "fuzz", dst)))]
     use super::*;
-    #[cfg(not(all(feature = "fuzz", dst)))]
     use futures::{future::select, StreamExt};
-    #[cfg(not(all(feature = "fuzz", dst)))]
     use interprocess::local_socket::traits::tokio::Stream as _;
-    #[cfg(not(all(feature = "fuzz", dst)))]
     use jsonrpsee::{
         core::{
             middleware::{Batch, BatchEntry, Notification},
@@ -649,36 +645,26 @@ mod tests {
         },
         PendingSubscriptionSink, RpcModule, SubscriptionMessage,
     };
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use reth_concurrency::_async::{
-        stream::wrappers::BroadcastStream,
-        sync::{broadcast, mpsc},
-    };
-    #[cfg(not(all(feature = "fuzz", dst)))]
     use reth_tracing::init_test_tracing;
-    #[cfg(not(all(feature = "fuzz", dst)))]
     use serde_json::{json, Value};
-    #[cfg(not(all(feature = "fuzz", dst)))]
     use std::{
         pin::pin,
         sync::atomic::{AtomicUsize, Ordering},
         time::Duration,
     };
-    #[cfg(not(all(feature = "fuzz", dst)))]
+    use tokio::sync::{broadcast, mpsc};
+    use tokio_stream::wrappers::BroadcastStream;
     use tokio_util::codec::FramedRead;
 
     #[cfg(unix)]
-    #[cfg(not(all(feature = "fuzz", dst)))]
     use std::{os::unix::net::UnixListener, path::Path};
 
     /// Raw JSON-RPC client that talks to the server over the IPC socket.
-    #[cfg(not(all(feature = "fuzz", dst)))]
     struct TestClient {
         recv: FramedRead<LocalSocketStream, StreamCodec>,
         next_id: u64,
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     impl TestClient {
         async fn connect(endpoint: &str) -> Self {
             let name = endpoint.to_fs_name::<GenericFilePath>().unwrap();
@@ -713,12 +699,10 @@ mod tests {
     }
 
     /// Returns the error code of a response, or `None` if it succeeded.
-    #[cfg(not(all(feature = "fuzz", dst)))]
     fn error_code(response: &Value) -> Option<i64> {
         response.get("error").map(|err| err["code"].as_i64().unwrap())
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     #[cfg(unix)]
     async fn test_ipc_socket_permissions() {
@@ -734,12 +718,7 @@ mod tests {
                     let actual = std::fs::metadata(&endpoint).unwrap().permissions().mode();
                     assert_eq!(actual & 0o777, mode);
                     handle.stop().unwrap();
-                    reth_concurrency::_async::time::timeout(
-                        Duration::from_secs(5),
-                        handle.stopped(),
-                    )
-                    .await
-                    .unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), handle.stopped()).await.unwrap();
                 }
                 Err(error)
                     if !cfg!(any(
@@ -757,7 +736,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     async fn pipe_from_stream_with_bounded_buffer(
         pending: PendingSubscriptionSink,
         stream: BroadcastStream<usize>,
@@ -795,7 +773,6 @@ mod tests {
     }
 
     // Naive example that broadcasts the produced values to all active subscribers.
-    #[cfg(not(all(feature = "fuzz", dst)))]
     fn produce_items(tx: broadcast::Sender<usize>) {
         for c in 1..=100 {
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -803,7 +780,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     async fn can_set_the_max_response_body_size() {
         // init_test_tracing();
@@ -812,14 +788,13 @@ mod tests {
         let mut module = RpcModule::new(());
         module.register_method("anything", |_, _| "a".repeat(101)).unwrap();
         let handle = server.start(module).await.unwrap();
-        reth_concurrency::_async::spawn(handle.stopped());
+        tokio::spawn(handle.stopped());
 
         let mut client = TestClient::connect(endpoint).await;
         let response = client.call("anything", json!([])).await.unwrap();
         assert!(response["error"]["data"].as_str().unwrap().contains("Exceeded max limit of"));
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     async fn can_set_the_max_request_body_size() {
         init_test_tracing();
@@ -828,7 +803,7 @@ mod tests {
         let mut module = RpcModule::new(());
         module.register_method("anything", |_, _| "succeed").unwrap();
         let handle = server.start(module).await.unwrap();
-        reth_concurrency::_async::spawn(handle.stopped());
+        tokio::spawn(handle.stopped());
 
         let mut client = TestClient::connect(endpoint).await;
         let response = client.call("anything", json!(["a".repeat(101)])).await;
@@ -842,7 +817,6 @@ mod tests {
         assert!(response.is_none_or(|response| error_code(&response).is_some()));
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     async fn can_set_max_connections() {
         init_test_tracing();
@@ -852,7 +826,7 @@ mod tests {
         let mut module = RpcModule::new(());
         module.register_method("anything", |_, _| "succeed").unwrap();
         let handle = server.start(module).await.unwrap();
-        reth_concurrency::_async::spawn(handle.stopped());
+        tokio::spawn(handle.stopped());
 
         let mut client1 = TestClient::connect(endpoint).await;
         let mut client2 = TestClient::connect(endpoint).await;
@@ -865,14 +839,13 @@ mod tests {
 
         // Decrement connection count
         drop(client2);
-        reth_concurrency::_async::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
         // Can connect again
         let mut client4 = TestClient::connect(endpoint).await;
         assert_eq!(client4.call("anything", json!([])).await.unwrap()["result"], "succeed");
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_pending_call_aborted_on_disconnect() {
         init_test_tracing();
@@ -892,22 +865,19 @@ mod tests {
             })
             .unwrap();
         let handle = server.start(module).await.unwrap();
-        reth_concurrency::_async::spawn(handle.stopped());
+        tokio::spawn(handle.stopped());
 
         let mut client = TestClient::connect(endpoint).await;
-        reth_concurrency::_async::select! {
+        tokio::select! {
             _ = client.call("hang", json!([])) => panic!("call completed"),
             _ = started_rx => {}
         }
         drop(client);
 
-        let dropped =
-            reth_concurrency::_async::time::timeout(std::time::Duration::from_secs(5), dropped_rx)
-                .await;
+        let dropped = tokio::time::timeout(std::time::Duration::from_secs(5), dropped_rx).await;
         assert!(dropped.is_ok(), "call kept running after the connection closed");
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     async fn test_panicking_call_returns_internal_error() {
         init_test_tracing();
@@ -922,7 +892,7 @@ mod tests {
             })
             .unwrap();
         let handle = server.start(module).await.unwrap();
-        reth_concurrency::_async::spawn(handle.stopped());
+        tokio::spawn(handle.stopped());
 
         let mut client = TestClient::connect(endpoint).await;
         let response = client.call("maybe_panic", json!([true])).await.unwrap();
@@ -942,7 +912,6 @@ mod tests {
         assert_eq!(responses[1]["result"], "ok");
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     async fn test_invalid_id_is_not_a_notification() {
         let endpoint = &dummy_name();
@@ -950,18 +919,15 @@ mod tests {
         let mut module = RpcModule::new(());
         module.register_method("anything", |_, _| "ok").unwrap();
         let handle = server.start(module).await.unwrap();
-        reth_concurrency::_async::spawn(handle.stopped());
+        tokio::spawn(handle.stopped());
 
         let mut client = TestClient::connect(endpoint).await;
         client.send(json!({"jsonrpc": "2.0", "method": "anything", "id": {}})).await.unwrap();
         // The message used to be treated as a notification and left unanswered.
-        let response = reth_concurrency::_async::time::timeout(
-            std::time::Duration::from_secs(5),
-            client.recv(),
-        )
-        .await
-        .expect("message with an invalid id was not answered")
-        .unwrap();
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), client.recv())
+            .await
+            .expect("message with an invalid id was not answered")
+            .unwrap();
         assert_eq!(
             response,
             json!({
@@ -972,7 +938,6 @@ mod tests {
         );
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     async fn test_rpc_request() {
         init_test_tracing();
@@ -982,14 +947,13 @@ mod tests {
         let msg = r#"{"jsonrpc":"2.0","id":83,"result":"0x7a69"}"#;
         module.register_method("eth_chainId", move |_, _| msg).unwrap();
         let handle = server.start(module).await.unwrap();
-        reth_concurrency::_async::spawn(handle.stopped());
+        tokio::spawn(handle.stopped());
 
         let mut client = TestClient::connect(endpoint).await;
         let response = client.call("eth_chainId", json!([])).await.unwrap();
         assert_eq!(response["result"], msg);
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     async fn test_batch_request() {
         let endpoint = &dummy_name();
@@ -997,7 +961,7 @@ mod tests {
         let mut module = RpcModule::new(());
         module.register_method("anything", |_, _| "ok").unwrap();
         let handle = server.start(module).await.unwrap();
-        reth_concurrency::_async::spawn(handle.stopped());
+        tokio::spawn(handle.stopped());
 
         let mut client = TestClient::connect(endpoint).await;
         let batch = (0..3).map(|_| client.request("anything", json!([]))).collect();
@@ -1008,7 +972,6 @@ mod tests {
         assert_eq!(results, vec!["ok", "ok", "ok"]);
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     async fn test_ipc_modules() {
         reth_tracing::init_test_tracing();
@@ -1018,14 +981,13 @@ mod tests {
         let msg = r#"{"admin":"1.0","debug":"1.0","engine":"1.0","eth":"1.0","ethash":"1.0","miner":"1.0","net":"1.0","rpc":"1.0","txpool":"1.0","web3":"1.0"}"#;
         module.register_method("rpc_modules", move |_, _| msg).unwrap();
         let handle = server.start(module).await.unwrap();
-        reth_concurrency::_async::spawn(handle.stopped());
+        tokio::spawn(handle.stopped());
 
         let mut client = TestClient::connect(endpoint).await;
         let response = client.call("rpc_modules", json!([])).await.unwrap();
         assert_eq!(response["result"], msg);
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_rpc_subscription() {
         let endpoint = &dummy_name();
@@ -1050,7 +1012,7 @@ mod tests {
             .unwrap();
 
         let handle = server.start(module).await.unwrap();
-        reth_concurrency::_async::spawn(handle.stopped());
+        tokio::spawn(handle.stopped());
 
         let mut client = TestClient::connect(endpoint).await;
         let response = client.call("subscribe_hello", json!([])).await.unwrap();
@@ -1064,7 +1026,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_unread_subscription_is_bounded() {
         let endpoint = &dummy_name();
@@ -1087,20 +1048,20 @@ mod tests {
             )
             .unwrap();
         let handle = server.start(module).await.unwrap();
-        reth_concurrency::_async::spawn(handle.stopped());
+        tokio::spawn(handle.stopped());
 
         let mut client = TestClient::connect(endpoint).await;
         client.call("subscribe_flood", json!([])).await.unwrap();
 
         // The client doesn't read, so the connection's queues fill up and the subscription stalls.
-        reth_concurrency::_async::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
         let stalled = sent.load(Ordering::Relaxed);
-        reth_concurrency::_async::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(sent.load(Ordering::Relaxed), stalled);
         assert!(stalled < 3 * MESSAGE_BUFFER_CAPACITY, "{stalled} messages queued");
 
         // Reading again lets the subscription continue.
-        reth_concurrency::_async::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while sent.load(Ordering::Relaxed) == stalled {
                 assert_eq!(client.recv().await.unwrap()["method"], "s_flood");
             }
@@ -1109,7 +1070,6 @@ mod tests {
         .unwrap();
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_max_subscriptions_per_connection() {
         let endpoint = &dummy_name();
@@ -1127,7 +1087,7 @@ mod tests {
             )
             .unwrap();
         let handle = server.start(module).await.unwrap();
-        reth_concurrency::_async::spawn(handle.stopped());
+        tokio::spawn(handle.stopped());
 
         let mut client = TestClient::connect(endpoint).await;
         let response = client.call("subscribe_hello", json!([])).await.unwrap();
@@ -1136,7 +1096,6 @@ mod tests {
         assert_eq!(error_code(&response), Some(TOO_MANY_SUBSCRIPTIONS_CODE.into()), "{response}");
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test(flavor = "multi_thread")]
     async fn test_oversized_subscription_response_returns_error() {
         let endpoint = &dummy_name();
@@ -1163,7 +1122,7 @@ mod tests {
             )
             .unwrap();
         let handle = server.start(module).await.unwrap();
-        reth_concurrency::_async::spawn(handle.stopped());
+        tokio::spawn(handle.stopped());
 
         let mut client = TestClient::connect(endpoint).await;
         // The subscribe acknowledgement echoes the request id, so it does not fit into 100 bytes.
@@ -1185,23 +1144,16 @@ mod tests {
                 },
             })
         );
-        let result =
-            reth_concurrency::_async::time::timeout(Duration::from_secs(5), accepted.recv())
-                .await
-                .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), accepted.recv()).await.unwrap();
         assert!(matches!(result, Some(Err(PendingSubscriptionAcceptError))), "{result:?}");
 
         // The failed subscription must not keep the connection's only subscription slot.
         let response = client.call("subscribe_hello", json!([])).await.unwrap();
         assert_eq!(error_code(&response), None, "{response}");
-        let result =
-            reth_concurrency::_async::time::timeout(Duration::from_secs(5), accepted.recv())
-                .await
-                .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), accepted.recv()).await.unwrap();
         assert!(matches!(result, Some(Ok(()))), "{result:?}");
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     async fn test_rpc_middleware() {
         #[derive(Clone)]
@@ -1278,7 +1230,7 @@ mod tests {
         module.register_method("say_hello", move |_, _| hello_msg).unwrap();
         module.register_method("say_goodbye", move |_, _| goodbye_msg).unwrap();
         let handle = server.start(module).await.unwrap();
-        reth_concurrency::_async::spawn(handle.stopped());
+        tokio::spawn(handle.stopped());
 
         let mut client = TestClient::connect(endpoint).await;
         let say_hello_response = client.call("say_hello", json!([])).await.unwrap();
@@ -1288,7 +1240,6 @@ mod tests {
         assert_eq!(say_goodbye_response["result"], hello_msg);
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     async fn test_rpc_middleware_is_built_once_per_connection() {
         let endpoint = &dummy_name();
@@ -1306,7 +1257,7 @@ mod tests {
         let mut module = RpcModule::new(());
         module.register_method("say_hello", |_, _| "hello").unwrap();
         let handle = server.start(module).await.unwrap();
-        reth_concurrency::_async::spawn(handle.stopped());
+        tokio::spawn(handle.stopped());
 
         for connections in 1..=2 {
             let mut client = TestClient::connect(endpoint).await;
@@ -1318,7 +1269,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     #[cfg(unix)]
     async fn invalid_ipc_socket_permissions() {
@@ -1337,7 +1287,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     #[cfg(unix)]
     async fn invalid_ipc_permissions_preserve_existing_endpoint() {
@@ -1362,7 +1311,6 @@ mod tests {
         }
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     #[cfg(unix)]
     async fn replaces_stale_ipc_endpoint() {
@@ -1373,8 +1321,6 @@ mod tests {
         let handle =
             Builder::default().build(endpoint.clone()).start(RpcModule::new(())).await.unwrap();
         handle.stop().unwrap();
-        reth_concurrency::_async::time::timeout(Duration::from_secs(5), handle.stopped())
-            .await
-            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle.stopped()).await.unwrap();
     }
 }

@@ -30,6 +30,7 @@ futures.workspace = true
 eyre.workspace = true
 reqwest = { workspace = true, features = ["query"] }
 serde = { workspace = true, features = ["derive"] }
+tokio = { workspace = true, features = ["time"] }
 serde_json.workspace = true
 tracing.workspace = true
 

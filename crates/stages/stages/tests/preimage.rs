@@ -10,7 +10,6 @@ use alloy_primitives::{bytes, keccak256, Address, Bytes, TxKind, B256, U256};
 use reth_chainspec::{
     ChainSpecBuilder, ChainSpecProvider, EthereumHardfork, ForkCondition, MAINNET,
 };
-use reth_concurrency::_async::sync::watch;
 use reth_config::config::StageConfig;
 use reth_consensus::noop::NoopConsensus;
 use reth_db::tables;
@@ -54,6 +53,7 @@ use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
 use reth_trie::{HashedPostState, KeccakKeyHasher, StateRoot};
 use reth_trie_db::DatabaseStateRoot;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
+use tokio::sync::watch;
 
 type TestProviderFactory =
     reth_provider::ProviderFactory<reth_provider::test_utils::MockNodeTypesWithDB>;

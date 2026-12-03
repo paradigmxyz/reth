@@ -682,7 +682,7 @@ impl<C: Send + Sync, N: NodePrimitives> CanonStateSubscriptions for NoopProvider
     type Primitives = N;
 
     fn subscribe_to_canonical_state(&self) -> CanonStateNotifications<N> {
-        reth_concurrency::_async::sync::broadcast::channel(1).1
+        tokio::sync::broadcast::channel(1).1
     }
 }
 
@@ -691,12 +691,12 @@ impl<C: Send + Sync, N: NodePrimitives> ForkChoiceSubscriptions for NoopProvider
     type Header = N::BlockHeader;
 
     fn subscribe_safe_block(&self) -> ForkChoiceNotifications<N::BlockHeader> {
-        let (_, rx) = reth_concurrency::_async::sync::watch::channel(None);
+        let (_, rx) = tokio::sync::watch::channel(None);
         ForkChoiceNotifications(rx)
     }
 
     fn subscribe_finalized_block(&self) -> ForkChoiceNotifications<N::BlockHeader> {
-        let (_, rx) = reth_concurrency::_async::sync::watch::channel(None);
+        let (_, rx) = tokio::sync::watch::channel(None);
         ForkChoiceNotifications(rx)
     }
 }
@@ -704,7 +704,7 @@ impl<C: Send + Sync, N: NodePrimitives> ForkChoiceSubscriptions for NoopProvider
 #[cfg(feature = "chain-state")]
 impl<C: Send + Sync, N: NodePrimitives> PersistedBlockSubscriptions for NoopProvider<C, N> {
     fn subscribe_persisted_block(&self) -> PersistedBlockNotifications {
-        let (_, rx) = reth_concurrency::_async::sync::watch::channel(None);
+        let (_, rx) = tokio::sync::watch::channel(None);
         PersistedBlockNotifications(rx)
     }
 }

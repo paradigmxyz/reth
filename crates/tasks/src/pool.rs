@@ -1,14 +1,11 @@
 //! Additional helpers for executing tracing calls
 
 use crate::metrics::WorkerPoolMetrics;
-use reth_concurrency::{
-    _async::sync::{oneshot, AcquireError, OwnedSemaphorePermit, Semaphore},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        rayon, thread,
-        time::Instant,
-        OnceLock,
-    },
+use reth_concurrency::sync::{
+    atomic::{AtomicUsize, Ordering},
+    rayon, thread,
+    time::Instant,
+    OnceLock,
 };
 use std::{
     any::Any,
@@ -20,6 +17,7 @@ use std::{
     sync::{Arc, Weak},
     task::{ready, Context, Poll},
 };
+use tokio::sync::{oneshot, AcquireError, OwnedSemaphorePermit, Semaphore};
 
 #[cfg(all(feature = "fuzz", dst))]
 use reth_concurrency::sync::channel;

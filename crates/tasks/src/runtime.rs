@@ -20,7 +20,6 @@ use futures_util::{
 use reth_concurrency::{
     _async::{
         runtime::{Handle, Runtime as TokioRuntime},
-        sync::mpsc::UnboundedSender,
         task::JoinHandle,
     },
     sync::{
@@ -31,6 +30,7 @@ use reth_concurrency::{
     },
 };
 use std::{num::NonZeroUsize, pin::pin, sync::Arc};
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, Span};
 use tracing_futures::Instrument;
 
@@ -977,11 +977,11 @@ impl Runtime {
     /// Caution: This will terminate the entire program.
     pub fn initiate_graceful_shutdown(
         &self,
-    ) -> Result<GracefulShutdown, reth_concurrency::_async::sync::mpsc::error::SendError<()>> {
+    ) -> Result<GracefulShutdown, tokio::sync::mpsc::error::SendError<()>> {
         self.0
             .task_events_tx
             .send(TaskEvent::GracefulShutdown)
-            .map_err(|_send_error_with_task_event| reth_concurrency::_async::sync::mpsc::error::SendError(()))?;
+            .map_err(|_send_error_with_task_event| tokio::sync::mpsc::error::SendError(()))?;
 
         Ok(GracefulShutdown::new(
             self.0.on_shutdown.clone(),
@@ -1258,7 +1258,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reth_concurrency::{_async::sync::oneshot, sync::mpsc};
+    use reth_concurrency::sync::mpsc;
+    use tokio::sync::oneshot;
 
     #[cfg(not(all(feature = "fuzz", dst)))]
     use crate::test_utils;

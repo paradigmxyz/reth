@@ -3,12 +3,12 @@
 use alloy_primitives::B256;
 use futures::{future, TryStreamExt};
 use reth_chainspec::EthereumHardfork;
-use reth_concurrency::_async::sync::mpsc::{self, UnboundedReceiver};
 use reth_e2e_test_utils::{node::Finality, wait::WAIT_TIMEOUT, E2ETestSetupExt};
 use reth_exex::{ExExHead, ExExNotification};
 use reth_node_ethereum::EthereumNode;
 use reth_provider::Chain;
 use std::sync::{Arc, OnceLock};
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 /// Receives the next notification of the `ExEx` and returns the hashes of its reverted and
 /// committed blocks.

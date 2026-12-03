@@ -80,12 +80,10 @@ fuzz = [
     "reth-db/fuzz",
     "reth-discv5/fuzz",
     "reth-engine-local/fuzz",
-    "reth-engine-primitives/fuzz",
     "reth-net-nat/fuzz",
     "reth-network/fuzz",
     "reth-rpc-eth-types/fuzz",
     "reth-rpc-server-types/fuzz",
-    "reth-storage-api/fuzz",
     "reth-tasks/fuzz",
     "reth-transaction-pool/fuzz",
 ]

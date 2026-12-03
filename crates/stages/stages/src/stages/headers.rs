@@ -27,7 +27,7 @@ use reth_stages_api::{
 use reth_static_file_types::StaticFileSegment;
 use std::task::{ready, Context, Poll};
 
-use reth_concurrency::_async::sync::watch;
+use tokio::sync::watch;
 use tracing::*;
 
 /// The headers stage.
@@ -400,13 +400,13 @@ mod tests {
     mod test_runner {
         use super::*;
         use crate::test_utils::{TestRunnerError, TestStageDB};
-        use reth_concurrency::_async::sync::watch;
         use reth_consensus::test_utils::TestConsensus;
         use reth_downloaders::headers::reverse_headers::{
             ReverseHeadersDownloader, ReverseHeadersDownloaderBuilder,
         };
         use reth_network_p2p::test_utils::{TestHeaderDownloader, TestHeadersClient};
         use reth_provider::{test_utils::MockNodeTypesWithDB, BlockNumReader, HeaderProvider};
+        use tokio::sync::watch;
 
         pub(crate) struct HeadersTestRunner<D: HeaderDownloader> {
             pub(crate) client: TestHeadersClient,

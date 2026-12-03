@@ -1,6 +1,6 @@
 use alloy_consensus::{BlobTransactionSidecar, EnvKzgSettings};
 use alloy_eips::eip7594::BlobTransactionSidecarEip7594;
-use reth_concurrency::_async::sync::Semaphore;
+use tokio::sync::Semaphore;
 
 // We allow up to 5 concurrent conversions to avoid excessive memory usage.
 static SEMAPHORE: Semaphore = Semaphore::const_new(5);

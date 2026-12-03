@@ -5,11 +5,11 @@ use futures::TryStreamExt;
 use jsonrpsee::{
     core::SubscriptionResult, proc_macros::rpc, PendingSubscriptionSink, SubscriptionMessage,
 };
-use reth_concurrency::_async::sync::{mpsc, oneshot};
 use reth_ethereum::{
     exex::{ExExContext, ExExEvent, ExExNotification},
     node::{api::FullNodeComponents, builder::NodeHandleFor, EthereumNode},
 };
+use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info};
 
 /// Subscription update format for storage changes.

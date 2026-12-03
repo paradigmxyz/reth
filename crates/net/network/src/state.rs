@@ -15,7 +15,6 @@ use alloy_primitives::{
     B256,
 };
 use rand::seq::SliceRandom;
-use reth_concurrency::_async::sync::oneshot;
 use reth_eth_wire::{
     BlockHashNumber, Capabilities, DisconnectReason, EthNetworkPrimitives, EthVersion,
     GetReceipts70, NetworkPrimitives, NewBlockHashes, NewBlockPayload, UnifiedStatus,
@@ -37,6 +36,7 @@ use std::{
     },
     task::{Context, Poll},
 };
+use tokio::sync::oneshot;
 use tracing::{debug, trace};
 
 /// Cache limit of blocks to keep track of for a single peer.
@@ -688,8 +688,6 @@ mod tests {
     };
     use alloy_consensus::Header;
     use alloy_primitives::B256;
-    use futures::StreamExt;
-    use reth_concurrency::_async::{stream::wrappers::ReceiverStream, sync::mpsc};
     use reth_eth_wire::{BlockBodies, Capabilities, Capability, EthNetworkPrimitives, EthVersion};
     use reth_ethereum_primitives::BlockBody;
     use reth_network_api::PeerRequestSender;
@@ -700,6 +698,8 @@ mod tests {
         future::poll_fn,
         sync::{atomic::AtomicU64, Arc},
     };
+    use tokio::sync::mpsc;
+    use tokio_stream::{wrappers::ReceiverStream, StreamExt};
 
     /// Returns a testing instance of the [`NetworkState`].
     fn state() -> NetworkState<EthNetworkPrimitives> {

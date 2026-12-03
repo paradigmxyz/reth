@@ -8,7 +8,6 @@ use alloy_rpc_types_engine::{
 };
 use futures::TryStreamExt;
 use reth_chainspec::EthereumHardfork;
-use reth_concurrency::_async::sync::mpsc;
 use reth_e2e_test_utils::{
     wait::{poll_until, WAIT_TIMEOUT},
     E2ETestSetupExt,
@@ -26,6 +25,7 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::mpsc;
 
 /// A restarted node reopens the chain it persisted, reinserts its pending local transactions and
 /// builds on its head, with both storage layouts.

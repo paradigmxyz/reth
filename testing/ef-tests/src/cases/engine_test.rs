@@ -22,7 +22,6 @@ use jsonrpsee::{
 };
 use reth_chain_state::{CanonicalInMemoryStateWriter, InMemoryState};
 use reth_chainspec::{ChainSpec, EthChainSpec};
-use reth_concurrency::_async::stream::wrappers::UnboundedReceiverStream;
 use reth_db::{
     init_db,
     mdbx::{DatabaseArguments, SyncMode},
@@ -66,6 +65,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
 /// The cross-block cache size of each fixture's engine, in MB (`--engine.cross-block-cache-size`).
 const CROSS_BLOCK_CACHE_SIZE_MB: usize = 1;
@@ -343,7 +343,7 @@ struct Engine {
     provider: BlockchainProvider<FixtureNode>,
     databases: Databases,
     handler: reth_concurrency::_async::task::JoinHandle<()>,
-    to_handler: reth_concurrency::_async::sync::mpsc::UnboundedSender<FromOrchestrator>,
+    to_handler: tokio::sync::mpsc::UnboundedSender<FromOrchestrator>,
 }
 
 impl Engine {
@@ -408,8 +408,8 @@ impl Engine {
             runtime.clone(),
         );
         let payload_builder = PayloadBuilderHandle::<EthEngineTypes>::noop();
-        let (to_engine, from_api) = reth_concurrency::_async::sync::mpsc::unbounded_channel();
-        let (sync_metrics_tx, _) = reth_concurrency::_async::sync::mpsc::unbounded_channel();
+        let (to_engine, from_api) = tokio::sync::mpsc::unbounded_channel();
+        let (sync_metrics_tx, _) = tokio::sync::mpsc::unbounded_channel();
         // Built as the node's engine launcher builds it. A fixture's payloads extend blocks the
         // engine already has, so nothing is downloaded or backfilled: the block client is a no-op
         // and the backfill pipeline has no stages.
@@ -440,7 +440,7 @@ impl Engine {
         // Polls the orchestrator as the node's consensus engine task does, without the network
         // and event bookkeeping, and passes on the runner's terminate request.
         let (to_handler, mut from_runner) =
-            reth_concurrency::_async::sync::mpsc::unbounded_channel::<FromOrchestrator>();
+            tokio::sync::mpsc::unbounded_channel::<FromOrchestrator>();
         let handler = runtime.handle().spawn(async move {
             loop {
                 reth_concurrency::_async::select! {
@@ -484,7 +484,7 @@ impl Engine {
     async fn stop(self) -> (Databases, Result<(), Error>) {
         let Self { rpc, provider, databases, handler, to_handler } = self;
         drop(rpc);
-        let (tx, rx) = reth_concurrency::_async::sync::oneshot::channel();
+        let (tx, rx) = tokio::sync::oneshot::channel();
         let shutdown = if to_handler.send(FromOrchestrator::Terminate { tx }).is_ok() {
             match reth_concurrency::_async::time::timeout(ENGINE_SHUTDOWN_TIMEOUT, rx).await {
                 Ok(result) => {

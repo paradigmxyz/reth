@@ -5,7 +5,6 @@ use alloy_primitives::{Address, B256, U256};
 use alloy_rpc_client::RpcClient;
 use alloy_rpc_types_debug::ExecutionWitness;
 use evm2::{bytecode::Bytecode, evm::AccountInfo};
-use reth_concurrency::_async::sync::Semaphore;
 use reth_engine_primitives::InvalidBlockHook;
 use reth_evm::{database::StateProviderDatabase, ConfigureEvm, Executor};
 use reth_execution_types::BundleSource;
@@ -26,6 +25,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokio::sync::Semaphore;
 use tracing::{debug, error, warn};
 
 /// Time budget for computing a diff before the remaining lines are reported as replaced.
@@ -452,12 +452,13 @@ mod tests {
         RpcModule,
     };
     use reth_chainspec::ChainSpec;
-    use reth_concurrency::_async::{sync::Notify, time::timeout};
+    use reth_concurrency::_async::time::timeout;
     use reth_ethereum_primitives::{Block, EthPrimitives};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_provider::test_utils::MockEthProvider;
     use reth_trie::bundle_state::{AccountRevert, BundleAccount};
     use tempfile::TempDir;
+    use tokio::sync::Notify;
 
     use reth_testing_utils::generators::{self, random_block, random_eoa_accounts, BlockParams};
     use std::collections::HashSet;

@@ -10,7 +10,6 @@ repository.workspace = true
 exclude.workspace = true
 
 [dependencies]
-reth-concurrency = { workspace = true, features = ["async"] }
 # alloy
 alloy-primitives.workspace = true
 

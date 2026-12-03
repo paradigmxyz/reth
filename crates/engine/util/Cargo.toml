@@ -11,7 +11,6 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-primitives-traits.workspace = true
 reth-errors.workspace = true
@@ -29,6 +28,7 @@ alloy-primitives.workspace = true
 alloy-rpc-types-engine.workspace = true
 
 # async
+tokio = { workspace = true, default-features = false }
 tokio-util.workspace = true
 pin-project.workspace = true
 futures.workspace = true
@@ -43,13 +43,3 @@ itertools.workspace = true
 
 # tracing
 tracing.workspace = true
-
-[features]
-fuzz = [
-    "reth-engine-primitives/fuzz",
-    "reth-engine-tree/fuzz",
-    "reth-evm/fuzz",
-    "reth-storage-api/fuzz",
-    "reth-payload-primitives/fuzz",
-    "reth-concurrency/fuzz",
-]

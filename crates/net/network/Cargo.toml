@@ -56,6 +56,7 @@ pin-project.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "macros", "rt-multi-thread", "time"] }
 socket2 = { workspace = true, features = ["all"] }
 tokio-stream.workspace = true
+tokio-util = { workspace = true, features = ["codec"] }
 
 # io
 serde = { workspace = true, optional = true }
@@ -118,8 +119,6 @@ fuzz = [
     "reth-network/fuzz",
     "reth-provider/fuzz",
     "reth-trie/fuzz",
-    "reth-metrics/fuzz",
-    "reth-storage-api/fuzz",
     "reth-tokio-util/fuzz",
     "reth-transaction-pool/fuzz",
 ]

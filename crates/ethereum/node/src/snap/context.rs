@@ -1,13 +1,14 @@
 //! Reports the node's headers, peers and forkchoice movement to a snap bootstrap run.
 
 use alloy_primitives::B256;
-use reth_concurrency::_async::{sync::watch, time::Instant};
+use reth_concurrency::_async::time::Instant;
 use reth_network_p2p::download::DownloadClient;
 use reth_provider::{
     providers::ProviderNodeTypes, BlockNumReader, DatabaseProviderFactory, ProviderFactory,
 };
 use reth_snap_sync::{SnapSyncContext, SnapSyncError};
 use std::{pin::pin, time::Duration};
+use tokio::sync::watch;
 use tracing::debug;
 
 // Sampling well below the block time resumes a stalled step soon after new peers connect.
@@ -194,11 +195,10 @@ mod tests {
         let (_targets, mut context) = context(&peers);
 
         // Peers count as new only once the wait has sampled its baseline.
-        let (progressed, ()) =
-            reth_concurrency::_async::join!(context.wait_for_progress(0), async {
-                reth_concurrency::_async::time::sleep(TEST_INTERVAL).await;
-                peers.0.fetch_add(1, Ordering::Relaxed);
-            });
+        let (progressed, ()) = tokio::join!(context.wait_for_progress(0), async {
+            reth_concurrency::_async::time::sleep(TEST_INTERVAL).await;
+            peers.0.fetch_add(1, Ordering::Relaxed);
+        });
 
         assert!(progressed);
     }

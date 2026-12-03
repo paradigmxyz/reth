@@ -310,7 +310,6 @@ use alloy_eips::{
 use alloy_primitives::{map::AddressSet, Address, TxHash, B256, U256};
 use aquamarine as _;
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
-use reth_concurrency::_async::sync::mpsc::Receiver;
 use reth_eth_wire_types::HandleMempoolData;
 use reth_evm::ConfigureEvm;
 use reth_evm_ethereum::EthEvmConfig;
@@ -318,6 +317,7 @@ use reth_execution_types::ChangedAccount;
 use reth_primitives_traits::{HeaderTy, Recovered};
 use reth_storage_api::{BlockReaderIdExt, StateProviderFactory};
 use std::sync::Arc;
+use tokio::sync::mpsc::Receiver;
 use tracing::{instrument, trace};
 
 pub mod error;

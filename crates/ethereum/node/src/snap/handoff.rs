@@ -4,7 +4,6 @@
 //! still canonical pivot is published and accepted.
 
 use alloy_eips::BlockNumHash;
-use reth_concurrency::_async::util::sync::CancellationToken;
 use reth_errors::{ConsensusError, RethError};
 use reth_provider::{
     providers::ProviderNodeTypes, DBProvider, DatabaseProviderFactory, HeaderProvider,
@@ -14,6 +13,7 @@ use reth_snap_sync::{SnapAttemptStore, SnapStateVerifier, SnapWrite};
 use reth_stages::{
     stages::MerkleStage, BlockErrorKind, ExecInput, PipelineError, Stage, StageError, StageId,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{error, info};
 
 /// Hands one attempt's downloaded state over to the staged pipeline.

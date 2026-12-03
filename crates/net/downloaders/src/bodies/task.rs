@@ -2,11 +2,6 @@ use alloy_primitives::BlockNumber;
 use futures::Stream;
 use futures_util::StreamExt;
 use pin_project::pin_project;
-use reth_concurrency::_async::{
-    stream::wrappers::{ReceiverStream, UnboundedReceiverStream},
-    sync::{mpsc, mpsc::UnboundedSender},
-    util::sync::PollSender,
-};
 use reth_network_p2p::{
     bodies::downloader::{BodyDownloader, BodyDownloaderResult},
     error::DownloadResult,
@@ -20,6 +15,9 @@ use std::{
     pin::Pin,
     task::{ready, Context, Poll},
 };
+use tokio::sync::{mpsc, mpsc::UnboundedSender};
+use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
+use tokio_util::sync::PollSender;
 
 /// The maximum number of [`BodyDownloaderResult`]s to hold in the buffer.
 pub const BODIES_TASK_BUFFER_SIZE: usize = 4;

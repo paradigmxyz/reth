@@ -16,6 +16,7 @@ pub mod net_if;
 
 pub use net_if::{NetInterfaceError, DEFAULT_NET_IF_NAME};
 
+use reth_concurrency::_async::time;
 use std::{
     fmt,
     future::{poll_fn, Future},
@@ -150,7 +151,7 @@ impl FromStr for NatResolver {
 pub struct ResolveNatInterval {
     resolver: NatResolver,
     future: Option<Pin<Box<dyn Future<Output = Option<IpAddr>> + Send>>>,
-    interval: reth_concurrency::_async::time::Interval,
+    interval: time::Interval,
 }
 
 impl fmt::Debug for ResolveNatInterval {
@@ -164,33 +165,26 @@ impl fmt::Debug for ResolveNatInterval {
 }
 
 impl ResolveNatInterval {
-    fn with_interval(
-        resolver: NatResolver,
-        mut interval: reth_concurrency::_async::time::Interval,
-    ) -> Self {
+    fn with_interval(resolver: NatResolver, mut interval: time::Interval) -> Self {
         // Resolving once is sufficient after a delay; do not replay missed attempts in a burst.
-        interval.set_missed_tick_behavior(reth_concurrency::_async::time::MissedTickBehavior::Skip);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         Self { resolver, future: None, interval }
     }
 
     /// Creates a new [`ResolveNatInterval`] that attempts to resolve the public IP with interval of
-    /// period. See also [`reth_concurrency::_async::time::interval`]
+    /// period. See also [`time::interval`]
     #[track_caller]
     pub fn interval(resolver: NatResolver, period: Duration) -> Self {
-        let interval = reth_concurrency::_async::time::interval(period);
+        let interval = time::interval(period);
         Self::with_interval(resolver, interval)
     }
 
     /// Creates a new [`ResolveNatInterval`] that attempts to resolve the public IP with interval of
     /// period with the first attempt starting at `start`. See also
-    /// [`reth_concurrency::_async::time::interval_at`]
+    /// [`time::interval_at`]
     #[track_caller]
-    pub fn interval_at(
-        resolver: NatResolver,
-        start: reth_concurrency::_async::time::Instant,
-        period: Duration,
-    ) -> Self {
-        let interval = reth_concurrency::_async::time::interval_at(start, period);
+    pub fn interval_at(resolver: NatResolver, start: time::Instant, period: Duration) -> Self {
+        let interval = time::interval_at(start, period);
         Self::with_interval(resolver, interval)
     }
 
@@ -362,18 +356,18 @@ mod tests {
                 ResolveNatInterval::interval(NatResolver::ExternalIp(next_ip), period);
             assert_eq!(interval.tick().await, Some(next_ip));
 
-            let (tx, rx) = reth_concurrency::_async::sync::oneshot::channel();
+            let (tx, rx) = tokio::sync::oneshot::channel();
             interval.future = Some(Box::pin(async move { rx.await.unwrap() }));
             assert!(interval.tick().now_or_never().is_none());
 
-            reth_concurrency::_async::time::advance(period * 3).await;
+            time::advance(period * 3).await;
             assert!(interval.tick().now_or_never().is_none());
             tx.send(result).expect("the pending resolution must not be dropped");
             assert_eq!(interval.tick().await, result);
 
             // The next attempt waits for its interval after either success or failure.
             assert!(interval.tick().now_or_never().is_none());
-            reth_concurrency::_async::time::advance(period).await;
+            time::advance(period).await;
             assert_eq!(interval.tick().await, Some(next_ip));
         }
     }

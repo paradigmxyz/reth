@@ -10,7 +10,6 @@ use reth_chainspec::{EthChainSpec, EthereumHardforks, Hardforks};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_cli_runner::CliContext;
 use reth_cli_util::get_secret_key;
-use reth_concurrency::_async::sync::watch;
 use reth_config::config::{HashingConfig, SenderRecoveryConfig, TransactionLookupConfig};
 use reth_downloaders::{
     bodies::bodies::BodiesDownloaderBuilder,
@@ -43,6 +42,7 @@ use reth_stages::{
     ExecInput, ExecOutput, ExecutionStageThresholds, Stage, StageExt, UnwindInput, UnwindOutput,
 };
 use std::{net::SocketAddr, sync::Arc};
+use tokio::sync::watch;
 use tracing::*;
 
 /// Number of times fetching the tip header is retried before giving up.

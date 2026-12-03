@@ -42,8 +42,6 @@ use itertools::Itertools;
 use parking_lot::Mutex;
 use proto::{EnrRequest, EnrResponse};
 use reth_concurrency::_async::{
-    stream::wrappers::ReceiverStream,
-    sync::{mpsc, mpsc::error::TrySendError, oneshot, oneshot::Sender as OneshotSender},
     task::{JoinHandle, JoinSet},
     time::Interval,
 };
@@ -61,8 +59,14 @@ use std::{
     task::{ready, Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::net::UdpSocket;
-use tokio_stream::{Stream, StreamExt};
+use tokio::{
+    net::UdpSocket,
+    sync::{
+        mpsc::{self, error::TrySendError},
+        oneshot::{self, Sender as OneshotSender},
+    },
+};
+use tokio_stream::{wrappers::ReceiverStream, Stream, StreamExt};
 use tracing::{debug, trace};
 
 pub mod error;
@@ -3978,7 +3982,7 @@ mod tests {
         // Poll for events for a reasonable time
         let mut bootnode_appeared = false;
         let timeout = reth_concurrency::_async::time::sleep(Duration::from_secs(1));
-        reth_concurrency::_async::pin!(timeout);
+        tokio::pin!(timeout);
 
         loop {
             reth_concurrency::_async::select! {

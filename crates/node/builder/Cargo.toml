@@ -70,6 +70,8 @@ alloy-rpc-types-engine.workspace = true
 
 ## async
 futures.workspace = true
+tokio = { workspace = true, features = ["sync", "macros", "time", "rt-multi-thread"] }
+tokio-stream.workspace = true
 
 ## crypto
 secp256k1 = { workspace = true, features = ["global-context", "std", "recovery"] }
@@ -104,9 +106,7 @@ fuzz = [
     "reth-db/fuzz",
     "reth-downloaders/fuzz",
     "reth-engine-local/fuzz",
-    "reth-engine-primitives/fuzz",
     "reth-engine-tree/fuzz",
-    "reth-engine-util/fuzz",
     "reth-evm/fuzz",
     "reth-evm-ethereum/fuzz",
     "reth-exex/fuzz",

@@ -4,22 +4,20 @@
 //! This is a substitute for `spawn_blocking` that reuses the same OS thread for the same
 //! named task, like a 1-thread thread pool keyed by name. Under `fuzz` plus `--cfg dst`, workers
 //! use the deterministic executor and work queues use the selected channel backend.
-//! Task results use the selected async oneshot channels.
+//! Task results still use Tokio oneshot channels.
 
 use crate::metrics::WorkerThreadMetrics;
 use dashmap::DashMap;
-use reth_concurrency::{
-    _async::sync::oneshot,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        thread,
-        time::Instant,
-    },
+use reth_concurrency::sync::{
+    atomic::{AtomicUsize, Ordering},
+    thread,
+    time::Instant,
 };
 use std::{panic::AssertUnwindSafe, sync::Arc};
+use tokio::sync::oneshot;
 
 #[cfg(not(all(feature = "fuzz", dst)))]
-use reth_concurrency::_async::sync::mpsc;
+use tokio::sync::mpsc;
 
 #[cfg(all(feature = "fuzz", dst))]
 use reth_concurrency::sync::channel;
@@ -294,7 +292,7 @@ impl std::fmt::Debug for WorkerMap {
 mod tests {
     use super::*;
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn worker_map_basic() {
         let map = WorkerMap::new();
 
@@ -302,7 +300,7 @@ mod tests {
         assert_eq!(result, 42);
     }
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn worker_map_same_thread() {
         let map = WorkerMap::new();
 
@@ -311,7 +309,7 @@ mod tests {
         assert_eq!(id1, id2, "same name should run on the same thread");
     }
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn worker_map_different_names_different_threads() {
         let map = WorkerMap::new();
 
@@ -320,7 +318,7 @@ mod tests {
         assert_ne!(id1, id2, "different names should run on different threads");
     }
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn worker_map_sequential_execution() {
         let map = WorkerMap::new();
         let counter = Arc::new(AtomicUsize::new(0));
@@ -342,7 +340,7 @@ mod tests {
         }
     }
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn worker_map_thread_name() {
         let map = WorkerMap::new();
 
@@ -353,7 +351,7 @@ mod tests {
         assert_eq!(name, "custom-worker");
     }
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn worker_map_try_spawn_busy() {
         let map = WorkerMap::new();
         let (release_tx, release_rx) = std::sync::mpsc::channel();

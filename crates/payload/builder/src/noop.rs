@@ -2,13 +2,14 @@
 
 use crate::{service::PayloadServiceCommand, PayloadBuilderHandle};
 use futures_util::{ready, StreamExt};
-use reth_concurrency::_async::{stream::wrappers::UnboundedReceiverStream, sync::mpsc};
 use reth_payload_primitives::PayloadTypes;
 use std::{
     future::Future,
     pin::Pin,
     task::{Context, Poll},
 };
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
 /// A service task that does not build any payloads.
 #[derive(Debug)]

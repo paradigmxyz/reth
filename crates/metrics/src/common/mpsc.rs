@@ -4,13 +4,6 @@
 use crate::Metrics;
 use futures::Stream;
 use metrics::Counter;
-use reth_concurrency::_async::{
-    sync::mpsc::{
-        self,
-        error::{SendError, TryRecvError, TrySendError},
-    },
-    util::sync::{PollSendError, PollSender},
-};
 use reth_primitives_traits::InMemorySize;
 use std::{
     pin::Pin,
@@ -20,6 +13,11 @@ use std::{
     },
     task::{ready, Context, Poll},
 };
+use tokio::sync::mpsc::{
+    self,
+    error::{SendError, TryRecvError, TrySendError},
+};
+use tokio_util::sync::{PollSendError, PollSender};
 
 /// Wrapper around [`mpsc::unbounded_channel`] that returns a new unbounded metered channel.
 pub fn metered_unbounded_channel<T>(

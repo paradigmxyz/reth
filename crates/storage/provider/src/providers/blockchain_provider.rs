@@ -1977,8 +1977,7 @@ mod tests {
         let chain = Chain::new(vec![block_2], ExecutionOutcome::default(), BTreeMap::new());
         let commit = CanonStateNotification::Commit { new: Arc::new(chain.clone()) };
         canonical_in_memory_state_writer.notify_canon_state(commit.clone());
-        let (notification_1, notification_2) =
-            reth_concurrency::_async::join!(rx_1.recv(), rx_2.recv());
+        let (notification_1, notification_2) = tokio::join!(rx_1.recv(), rx_2.recv());
         assert_eq!(notification_1, Ok(commit.clone()));
         assert_eq!(notification_2, Ok(commit.clone()));
 
@@ -1990,8 +1989,7 @@ mod tests {
         let re_org =
             CanonStateNotification::Reorg { old: Arc::new(chain), new: Arc::new(new_chain) };
         canonical_in_memory_state_writer.notify_canon_state(re_org.clone());
-        let (notification_1, notification_2) =
-            reth_concurrency::_async::join!(rx_1.recv(), rx_2.recv());
+        let (notification_1, notification_2) = tokio::join!(rx_1.recv(), rx_2.recv());
         assert_eq!(notification_1, Ok(re_org.clone()));
         assert_eq!(notification_2, Ok(re_org.clone()));
 

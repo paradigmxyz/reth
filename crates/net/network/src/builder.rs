@@ -12,11 +12,11 @@ use crate::{
     },
     NetworkHandle, NetworkManager,
 };
-use reth_concurrency::_async::sync::mpsc;
 use reth_eth_wire::{EthNetworkPrimitives, NetworkPrimitives};
 use reth_metrics::common::mpsc::memory_bounded_channel;
 use reth_storage_api::BalProvider;
 use reth_transaction_pool::{BlobStore, TransactionPool};
+use tokio::sync::mpsc;
 
 /// We set the max channel capacity of the `EthRequestHandler` to 256
 /// 256 requests with malicious 10MB body requests is 2.6GB which can be absorbed by the node.

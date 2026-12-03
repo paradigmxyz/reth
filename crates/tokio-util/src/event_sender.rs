@@ -1,5 +1,5 @@
 use crate::EventStream;
-use reth_concurrency::_async::sync::broadcast::{self, Sender};
+use tokio::sync::broadcast::{self, Sender};
 use tracing::trace;
 
 const DEFAULT_SIZE_BROADCAST_CHANNEL: usize = 2000;
@@ -50,10 +50,8 @@ impl<T: Clone + Send + Sync + 'static> EventSender<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reth_concurrency::_async::{
-        task,
-        time::{timeout, Duration},
-    };
+    use reth_concurrency::_async::{task, time::timeout};
+    use std::time::Duration;
     use tokio_stream::StreamExt;
 
     #[reth_concurrency::test]

@@ -11,7 +11,6 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-engine-primitives.workspace = true
 reth-evm = { workspace = true, features = ["witness"] }
@@ -32,6 +31,7 @@ alloy-rpc-types-debug.workspace = true
 alloy-consensus.workspace = true
 
 # async
+tokio = { workspace = true, features = ["sync"] }
 
 # misc
 eyre.workspace = true
@@ -54,7 +54,6 @@ tempfile.workspace = true
 
 [features]
 fuzz = [
-    "reth-engine-primitives/fuzz",
     "reth-evm/fuzz",
     "reth-provider/fuzz",
     "reth-tasks/fuzz",

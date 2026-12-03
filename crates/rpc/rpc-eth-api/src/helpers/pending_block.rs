@@ -10,7 +10,6 @@ use alloy_rpc_types_eth::BlockOverrides;
 use futures::Future;
 use reth_chain_state::ExecutedBlock;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
-use reth_concurrency::_async::sync::Mutex;
 use reth_errors::{BlockExecutionError, BlockValidationError, ProviderError, RethError};
 use reth_evm::{
     database::StateProviderDatabase,
@@ -39,6 +38,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tokio::sync::Mutex;
 use tracing::debug;
 
 /// Loads a provider pending block or builds one from the transaction pool.

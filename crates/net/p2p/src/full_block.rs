@@ -1258,7 +1258,8 @@ mod tests {
     };
 
     const EMPTY_LIST_CODE: u8 = 0xc0;
-    use reth_concurrency::_async::time::{timeout, Duration};
+    use reth_concurrency::_async::time::timeout;
+    use std::time::Duration;
 
     fn sealed_header_with_access_list_hash(bal: &Bytes) -> SealedHeader {
         let header =

@@ -30,12 +30,12 @@ use jsonrpsee_types::{
     Id,
 };
 use parking_lot::Mutex;
-use reth_concurrency::_async::{
-    stream::wrappers::ReceiverStream,
+use reth_concurrency::_async::time::{interval_at, timeout, timeout_at, Instant};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter, ReadBuf, ReadHalf, WriteHalf},
     sync::{mpsc, oneshot, Notify, Semaphore},
-    time::{interval_at, timeout, timeout_at, Instant},
 };
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter, ReadBuf, ReadHalf, WriteHalf};
+use tokio_stream::wrappers::ReceiverStream;
 use tokio_tungstenite::{
     tungstenite::{
         self,
@@ -154,7 +154,7 @@ where
     let stopped = conn.stop_handle.clone().shutdown();
     let rpc_service = Arc::new(rpc_service);
 
-    reth_concurrency::_async::pin!(stopped);
+    tokio::pin!(stopped);
 
     // `tungstenite` reserves a frame's announced length before its payload arrives, so a frame that
     // never completes would hold that buffer for good. A pong can't arrive inside a frame, so a
@@ -208,7 +208,7 @@ where
     })
     .fuse();
 
-    reth_concurrency::_async::pin!(ws_stream);
+    tokio::pin!(ws_stream);
 
     let result = loop {
         let receive = reth_concurrency::_async::select! {
@@ -377,7 +377,7 @@ async fn send_task(
                 // or a large payload has already been written past the buffer. It is also
                 // skipped after one that queued nothing: a call that outlasts many others would
                 // delay each of their responses otherwise.
-                reth_concurrency::_async::task::yield_now().await;
+                tokio::task::yield_now().await;
                 yielded = true;
                 batching = false;
                 continue

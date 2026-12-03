@@ -12,7 +12,7 @@ description = "Reth state related types and functionality."
 workspace = true
 
 [dependencies]
-reth-concurrency = { workspace = true, features = ["std", "async"] }
+reth-concurrency = { workspace = true, features = ["std"] }
 # reth
 reth-chainspec.workspace = true
 reth-execution-types.workspace = true
@@ -28,6 +28,8 @@ alloy-primitives = { workspace = true, features = ["std"] }
 alloy-consensus.workspace = true
 
 # async
+tokio = { workspace = true, default-features = false, features = ["sync", "macros"] }
+tokio-stream = { workspace = true, features = ["sync"] }
 
 # tracing
 tracing.workspace = true
@@ -54,7 +56,7 @@ rand.workspace = true
 evm2.workspace = true
 
 [features]
-fuzz = ["reth-metrics/fuzz", "reth-trie/fuzz", "reth-concurrency/fuzz", "reth-trie-sparse/fuzz"]
+fuzz = ["reth-trie/fuzz", "reth-concurrency/fuzz", "reth-trie-sparse/fuzz"]
 serde = [
     "dep:serde",
     "alloy-consensus/serde",

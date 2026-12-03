@@ -63,8 +63,6 @@ fuzz = [
     "reth-trie-common/fuzz",
     "reth-db/fuzz",
     "reth-provider/fuzz",
-    "reth-metrics/fuzz",
-    "reth-storage-api/fuzz",
 ]
 default = ["metrics"]
 metrics = ["reth-trie/metrics", "reth-trie-db/metrics"]

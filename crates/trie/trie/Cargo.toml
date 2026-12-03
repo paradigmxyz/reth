@@ -70,7 +70,6 @@ fuzz = [
     "reth-trie-common/fuzz",
     "reth-tasks/fuzz",
     "reth-concurrency/fuzz",
-    "reth-metrics?/fuzz",
 ]
 metrics = ["reth-metrics", "dep:metrics"]
 serde = [

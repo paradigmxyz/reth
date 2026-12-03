@@ -9,7 +9,6 @@ use crate::{
 };
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{B256, KECCAK256_EMPTY};
-use reth_concurrency::_async::util::sync::CancellationToken;
 use reth_db_api::{
     cursor::DbCursorRO,
     tables,
@@ -25,6 +24,7 @@ use reth_storage_api::{
 };
 use reth_storage_errors::provider::{ProviderError, RootMismatch};
 use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
 
 /// Accounts scanned between cancellation checks, bounding how long a cancelled session keeps
 /// running.

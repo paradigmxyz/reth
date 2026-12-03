@@ -13,31 +13,31 @@ use futures_util::{
     FutureExt,
 };
 #[cfg(all(feature = "fuzz", dst))]
-use shuttle_tokio::sync::oneshot;
-#[cfg(all(feature = "fuzz", dst))]
 use std::{
     fmt,
     future::{pending, Future},
     pin::Pin,
     task::{ready, Context, Poll},
 };
+#[cfg(all(feature = "fuzz", dst))]
+use tokio::sync::oneshot;
 
 #[cfg(all(feature = "fuzz", dst))]
-pub use shuttle_tokio::task::{coop, yield_now, AbortHandle, JoinError};
+pub use shuttle_tokio::task::{AbortHandle, JoinError};
 
 #[cfg(not(all(feature = "fuzz", dst)))]
-pub use tokio::task::{
-    coop, spawn, spawn_blocking, yield_now, AbortHandle, JoinError, JoinHandle, JoinSet,
-};
+pub use tokio::task::{spawn, spawn_blocking, AbortHandle, JoinError, JoinHandle, JoinSet};
 
 #[cfg(all(not(all(feature = "fuzz", dst)), not(target_family = "wasm")))]
 pub use tokio::task::block_in_place;
 
+// Tokio's cooperative budget exists only inside its own task context. Shuttle's
+// existing implementation yields to the selected scheduler instead.
 #[cfg(all(feature = "fuzz", dst))]
-pub use shuttle_tokio::task::coop::unconstrained;
+pub use shuttle_tokio::task::coop::consume_budget;
 
 #[cfg(not(all(feature = "fuzz", dst)))]
-pub use tokio::task::coop::unconstrained;
+pub use tokio::task::coop::consume_budget;
 
 /// Runs blocking work on the current logical task in DST.
 ///
@@ -65,18 +65,8 @@ impl<T> JoinSet<T> {
         Self { inner: FuturesUnordered::new() }
     }
 
-    /// Returns the number of tasks whose results have not been collected.
-    pub fn len(&self) -> usize {
-        self.inner.len()
-    }
-
-    /// Returns whether all task results have been collected.
-    pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
-    }
-
     /// Requests cancellation of all tasks, retaining their results for collection.
-    pub fn abort_all(&mut self) {
+    fn abort_all(&mut self) {
         for task in &self.inner {
             task.abort();
         }
@@ -109,12 +99,6 @@ impl<T: 'static> JoinSet<T> {
     /// Waits for one result, or returns `None` when the set is empty.
     pub async fn join_next(&mut self) -> Option<Result<T, JoinError>> {
         self.inner.next().await
-    }
-
-    /// Cancels every task and waits until all cancellation results have been collected.
-    pub async fn shutdown(&mut self) {
-        self.abort_all();
-        while self.join_next().await.is_some() {}
     }
 }
 

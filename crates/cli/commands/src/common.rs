@@ -7,7 +7,6 @@ use clap::Parser;
 use eyre::WrapErr;
 use reth_chainspec::EthChainSpec;
 use reth_cli::chainspec::ChainSpecParser;
-use reth_concurrency::_async::sync::watch;
 use reth_config::{config::EtlConfig, Config};
 use reth_consensus::noop::NoopConsensus;
 use reth_db::{init_db, open_db_read_only, DatabaseEnv};
@@ -39,6 +38,7 @@ use reth_stages::{
 use reth_static_file::StaticFileProducer;
 use reth_storage_overlay::OverlayManager;
 use std::{path::PathBuf, sync::Arc};
+use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 /// Struct to hold config and datadir paths

@@ -12,7 +12,6 @@ description = "snap/2 state synchronization"
 workspace = true
 
 [dependencies]
-reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-db-api.workspace = true
 reth-downloaders.workspace = true
@@ -44,6 +43,7 @@ futures.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
@@ -62,10 +62,8 @@ reth-stages-api.workspace = true
 [features]
 fuzz = [
     "reth-downloaders/fuzz",
-    "reth-storage-api/fuzz",
     "reth-tasks/fuzz",
     "reth-trie-common/fuzz",
-    "reth-metrics/fuzz",
     "reth-concurrency/fuzz",
     "reth-evm/fuzz",
     "reth-evm-ethereum/fuzz",

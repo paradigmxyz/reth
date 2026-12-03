@@ -7,7 +7,6 @@ use super::{
 use alloy_consensus::{BlockHeader, Sealable};
 use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
-use reth_concurrency::_async::{sync::watch, util::sync::CancellationToken};
 use reth_errors::RethError;
 use reth_network_p2p::{headers::client::HeadersClient, snap::client::SnapClient};
 use reth_provider::{
@@ -19,6 +18,8 @@ use reth_stages::{
 };
 use reth_tasks::Runtime;
 use std::{pin::pin, time::Duration};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 // Minimum time between header refreshes while forkchoice moves.

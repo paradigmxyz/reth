@@ -85,6 +85,7 @@ tar.workspace = true
 tracing.workspace = true
 backon.workspace = true
 secp256k1 = { workspace = true, features = ["global-context", "std", "recovery"] }
+tokio-stream.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 url.workspace = true
 metrics.workspace = true
@@ -137,7 +138,6 @@ fuzz = [
     "reth-node-core/fuzz",
     "reth-node-events/fuzz",
     "reth-node-metrics/fuzz",
-    "reth-storage-api/fuzz",
     "reth-ethereum-cli/fuzz",
 ]
 arbitrary = [

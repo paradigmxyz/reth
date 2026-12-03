@@ -4,9 +4,9 @@
 use std::net::SocketAddr;
 
 use derive_more::Constructor;
-use reth_concurrency::_async::sync::{mpsc, oneshot};
 use reth_network_peers::{NodeRecord, PeerId};
 use reth_network_types::{Peer, ReputationChangeKind};
+use tokio::sync::{mpsc, oneshot};
 
 /// Provides an API for managing the peers of the network.
 #[auto_impl::auto_impl(&, Arc)]

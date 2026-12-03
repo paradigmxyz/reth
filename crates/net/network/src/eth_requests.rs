@@ -10,8 +10,6 @@ use alloy_primitives::{map::B256Set, Bytes, B256};
 use alloy_rlp::{length_of_length, Encodable};
 use futures::StreamExt;
 use reth_concurrency::_async::{
-    stream::wrappers::ReceiverStream,
-    sync::{mpsc::Receiver, oneshot},
     task::JoinHandle,
     time::{sleep_until, Instant, Sleep},
 };
@@ -45,6 +43,8 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
+use tokio::sync::{mpsc::Receiver, oneshot};
+use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, Span};
 
 // Limits: <https://github.com/ethereum/go-ethereum/blob/b0d44338bbcefee044f1f635a84487cbbd8f0538/eth/protocols/eth/handler.go#L34-L56>
@@ -1181,7 +1181,6 @@ mod tests {
     };
     use alloy_primitives::{keccak256, Address, Log, LogData, TxHash, B128, U256};
     use alloy_rlp::{Decodable, Encodable};
-    use reth_concurrency::_async::sync::mpsc;
     use reth_eth_wire::{message::RequestPair, EthMessage, EthStreamInner, EthVersion};
     use reth_ethereum_primitives::Receipt;
     use reth_primitives_traits::Account;
@@ -1195,6 +1194,7 @@ mod tests {
         Arc,
     };
     use test_case::test_case;
+    use tokio::sync::mpsc;
 
     #[derive(Debug, Default)]
     struct CountingBlobStore {
@@ -1780,7 +1780,7 @@ mod tests {
         let peer_id = PeerId::default();
         let finished = reth_concurrency::_async::spawn(async {});
         while !finished.is_finished() {
-            reth_concurrency::_async::task::yield_now().await;
+            tokio::task::yield_now().await;
         }
         handler.state_range_requests.tasks.push((peer_id, finished));
         for byte in 1..MAX_CONCURRENT_STATE_RANGE_REQUESTS as u8 {

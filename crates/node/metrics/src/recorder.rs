@@ -11,9 +11,9 @@ use tracing::Instrument;
 use parking_lot::Mutex;
 
 #[cfg(not(all(feature = "fuzz", dst)))]
-use reth_concurrency::_async::{runtime, task::JoinHandle};
-#[cfg(not(all(feature = "fuzz", dst)))]
 use std::collections::HashMap;
+#[cfg(not(all(feature = "fuzz", dst)))]
+use tokio::{runtime, task::JoinHandle};
 
 /// Installs the Prometheus recorder as the global recorder.
 ///
@@ -126,7 +126,7 @@ impl PrometheusRecorder {
             let handle = self.handle.clone();
             executor.spawn_with_graceful_shutdown_signal(move |shutdown| {
                 async move {
-                    reth_concurrency::_async::pin!(shutdown);
+                    tokio::pin!(shutdown);
                     loop {
                         reth_concurrency::_async::select! {
                             biased;

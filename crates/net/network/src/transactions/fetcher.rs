@@ -68,7 +68,6 @@ use alloy_primitives::{
     TxHash,
 };
 use futures::{stream::FuturesUnordered, Future, FutureExt, Stream, StreamExt};
-use reth_concurrency::_async::sync::{mpsc::error::TrySendError, oneshot};
 use reth_eth_wire::{EthVersion, GetPooledTransactions, PooledTransactions};
 use reth_eth_wire_types::{EthNetworkPrimitives, NetworkPrimitives};
 use reth_network_api::PeerRequest;
@@ -82,6 +81,7 @@ use std::{
     sync::Arc,
     task::{ready, Context, Poll},
 };
+use tokio::sync::{mpsc::error::TrySendError, oneshot};
 use tracing::trace;
 
 /// Maximum live entries inspected in a global fallback eviction search.
@@ -1450,10 +1450,10 @@ mod tests {
     use alloy_primitives::B256;
     use futures::task::noop_waker_ref;
     use rand::{rngs::StdRng, seq::IndexedRandom, Rng, SeedableRng};
-    use reth_concurrency::_async::sync::mpsc;
     use reth_eth_wire::EthVersion;
     use reth_ethereum_primitives::{PooledTransactionVariant, TransactionSigned};
     use reth_transaction_pool::test_utils::MockTransactionFactory;
+    use tokio::sync::mpsc;
 
     type Fetcher = TransactionFetcher<EthNetworkPrimitives>;
     type ResponseSender =

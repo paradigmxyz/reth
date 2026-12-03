@@ -39,14 +39,12 @@ use jsonrpsee_types::{
     response::SubscriptionPayloadError, ErrorCode, ErrorObjectOwned, Id, SubscriptionId,
     SubscriptionPayload, SubscriptionResponse,
 };
-use reth_concurrency::{
-    _async::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore},
-    sync::parking_lot::Mutex,
-};
+use reth_concurrency::sync::parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 use serde_json::value::RawValue;
 use std::{collections::hash_map::Entry, sync::Arc, time::Duration};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 /// Type-alias for subscribers.
 pub type Subscribers = Arc<Mutex<FxHashMap<SubscriptionKey, (MethodSink, mpsc::Receiver<()>)>>>;
@@ -208,7 +206,7 @@ impl IsUnsubscribed {
         self.0.is_closed()
     }
 
-    /// Wrapper over [`reth_concurrency::_async::sync::mpsc::Sender::closed`]
+    /// Wrapper over [`tokio::sync::mpsc::Sender::closed`]
     ///
     /// # Cancel safety
     ///
@@ -486,7 +484,7 @@ impl Drop for SubscriptionSink {
     }
 }
 
-/// This wraps [`reth_concurrency::_async::sync::Semaphore`] and is used to limit the number of
+/// This wraps [`tokio::sync::Semaphore`] and is used to limit the number of
 /// subscriptions per connection.
 #[derive(Debug, Clone)]
 pub struct BoundedSubscriptions {

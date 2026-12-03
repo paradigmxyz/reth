@@ -1,5 +1,4 @@
 use crate::errors::PingerError;
-use futures::Stream;
 use reth_concurrency::_async::time::{Instant, Sleep};
 use std::{
     future::Future,
@@ -7,6 +6,7 @@ use std::{
     task::{Context, Poll, Waker},
     time::Duration,
 };
+use tokio_stream::Stream;
 
 /// The pinger is a simple state machine that sends a ping, waits for a pong,
 /// and transitions to timeout if the pong is not received within the timeout.

@@ -12,7 +12,6 @@ description = "Pruning implementation"
 workspace = true
 
 [dependencies]
-reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-exex-types.workspace = true
 reth-db-api.workspace = true
@@ -38,6 +37,7 @@ alloy-primitives.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
 itertools.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 # reth
@@ -51,9 +51,7 @@ assert_matches.workspace = true
 
 [features]
 fuzz = [
-    "reth-storage-api/fuzz",
     "reth-tokio-util/fuzz",
-    "reth-metrics/fuzz",
     "reth-concurrency/fuzz",
     "reth-provider/fuzz",
     "reth-stages/fuzz",

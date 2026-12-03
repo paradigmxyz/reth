@@ -8,13 +8,13 @@ use alloy_consensus::Transaction;
 use alloy_primitives::map::AddressSet;
 use core::fmt;
 use imbl::OrdMap;
-use reth_concurrency::_async::sync::broadcast::{error::TryRecvError, Receiver};
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
 use rustc_hash::FxHashSet;
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::Arc,
 };
+use tokio::sync::broadcast::{error::TryRecvError, Receiver};
 use tracing::debug;
 
 const MAX_NEW_TRANSACTIONS_PER_BATCH: usize = 16;
@@ -831,9 +831,8 @@ mod tests {
         let mut best = pool.best();
 
         // Use a broadcast channel for transaction updates
-        let (tx_sender, tx_receiver) = reth_concurrency::_async::sync::broadcast::channel::<
-            PendingTransaction<MockOrdering>,
-        >(1000);
+        let (tx_sender, tx_receiver) =
+            tokio::sync::broadcast::channel::<PendingTransaction<MockOrdering>>(1000);
         best.new_transaction_receiver = Some(tx_receiver);
 
         // Create a new transaction with nonce 5 and validate it
@@ -879,9 +878,8 @@ mod tests {
         let mut best = pool.best();
 
         // Use a broadcast channel for transaction updates
-        let (tx_sender, tx_receiver) = reth_concurrency::_async::sync::broadcast::channel::<
-            PendingTransaction<MockOrdering>,
-        >(1000);
+        let (tx_sender, tx_receiver) =
+            tokio::sync::broadcast::channel::<PendingTransaction<MockOrdering>>(1000);
         best.new_transaction_receiver = Some(tx_receiver);
 
         // Create a new transaction with nonce 5 and validate it
@@ -1114,9 +1112,8 @@ mod tests {
         let mut best = pool.best();
 
         // Use a broadcast channel for transaction updates
-        let (_tx_sender, tx_receiver) = reth_concurrency::_async::sync::broadcast::channel::<
-            PendingTransaction<MockOrdering>,
-        >(1000);
+        let (_tx_sender, tx_receiver) =
+            tokio::sync::broadcast::channel::<PendingTransaction<MockOrdering>>(1000);
         best.new_transaction_receiver = Some(tx_receiver);
 
         // Ensure receiver is set
@@ -1164,9 +1161,8 @@ mod tests {
         let mut best = pool.best();
 
         // Use a broadcast channel for transaction updates
-        let (tx_sender, tx_receiver) = reth_concurrency::_async::sync::broadcast::channel::<
-            PendingTransaction<MockOrdering>,
-        >(1000);
+        let (tx_sender, tx_receiver) =
+            tokio::sync::broadcast::channel::<PendingTransaction<MockOrdering>>(1000);
         best.new_transaction_receiver = Some(tx_receiver);
 
         // yield one tx, effectively locking in the highest prio

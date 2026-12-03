@@ -42,9 +42,12 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use jsonrpsee_core::{middleware::Notification, BoxError, JsonRawValue};
 use jsonrpsee_types::TwoPointZero;
 use pin_project::pin_project;
-use reth_concurrency::_async::{sync::Notify, time::Sleep};
+use reth_concurrency::_async::time::Sleep;
 use serde::{Deserialize, Deserializer};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::Notify,
+};
 
 /// Largest data frame [`PermitBody`] yields.
 const BODY_CHUNK_SIZE: usize = 64 * 1024;
@@ -138,7 +141,7 @@ where
     builder.http1().timer(TokioTimer::new()).header_read_timeout(DEFAULT_FIRST_REQUEST_TIMEOUT);
     let conn = builder.serve_connection_with_upgrades(io, service);
 
-    reth_concurrency::_async::pin!(stopped, conn);
+    tokio::pin!(stopped, conn);
 
     reth_concurrency::_async::select! {
         // Return if the connection was completed.
