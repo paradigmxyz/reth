@@ -90,8 +90,8 @@ where
 }
 
 /// Same as [`compute_range_trie_changesets_with_suffix`], additionally returning the hashed state
-/// reverts of `range` (equal to `HashedPostStateSorted::from_reverts(provider, range)`) when they
-/// are accumulated as a by-product, i.e. when `range` ends at `db_tip_block`.
+/// reverts of `range` (equal to `HashedPostStateSorted::from_reverts(provider, range)`),
+/// accumulated from the per-segment state reverts read while rewinding.
 ///
 /// `suffix_state_reverts`, when given with `suffix_reverts`, must be the hashed state reverts of
 /// `range.end() + 1..=db_tip_block`, as this function returns them for that range. They are used
@@ -111,7 +111,7 @@ pub fn compute_range_trie_changesets_with_state<Provider, StateTrieProvider>(
     db_tip_block: BlockNumber,
     suffix_reverts: Option<&TrieUpdatesSorted>,
     suffix_state_reverts: Option<&HashedPostStateSorted>,
-) -> Result<(TrieUpdatesSorted, Option<HashedPostStateSorted>), ProviderError>
+) -> Result<(TrieUpdatesSorted, HashedPostStateSorted), ProviderError>
 where
     Provider: ChangeSetReader + StorageChangeSetReader,
     StateTrieProvider: TrieCursorFactory + HashedCursorFactory,
@@ -122,7 +122,7 @@ where
     );
 
     if range.is_empty() {
-        return Ok((TrieUpdatesSorted::default(), None))
+        return Ok((TrieUpdatesSorted::default(), HashedPostStateSorted::default()))
     }
 
     let start_block = *range.start();
@@ -144,9 +144,10 @@ where
     );
 
     let mut overlay = TrieInputSorted::default();
-    let rewound_from_tip = end_block == db_tip_block;
-    // Rewind later blocks to reconstruct the trie at the end of the requested range.
-    if end_block < db_tip_block {
+    // Rewind later blocks to reconstruct the trie at the end of the requested range. The hashed
+    // state reverts of the range are then accumulated separately from `overlay.state`, which also
+    // holds the reverts of the later blocks.
+    let mut state_reverts = if end_block < db_tip_block {
         if let Some(suffix_reverts) = suffix_reverts {
             // The suffix reverts are exactly the trie nodes the rewind below would accumulate,
             // so only the hashed state needs to be reverted.
@@ -166,9 +167,13 @@ where
                 (end_block + 1)..=db_tip_block,
                 &mut overlay,
                 &mut None,
+                &mut None,
             )?;
         }
-    }
+        Some(HashedPostStateSorted::default())
+    } else {
+        None
+    };
 
     let mut reverts = Some(TrieUpdatesSorted::default());
     rewind_trie_range(
@@ -178,12 +183,13 @@ where
         range,
         &mut overlay,
         &mut reverts,
+        &mut state_reverts,
     )?;
     let reverts = reverts.expect("revert collection is enabled");
     // Rewinding directly from the tip, `overlay.state` holds exactly the hashed state reverts of
     // the range: each older segment's reverts extend it, taking precedence over newer ones.
-    let state_reverts = rewound_from_tip
-        .then(|| Arc::try_unwrap(overlay.state).unwrap_or_else(|arc| (*arc).clone()));
+    let state_reverts = state_reverts
+        .unwrap_or_else(|| Arc::try_unwrap(overlay.state).unwrap_or_else(|arc| (*arc).clone()));
 
     debug!(
         target: "trie::changesets",
@@ -197,7 +203,8 @@ where
     Ok((reverts, state_reverts))
 }
 
-/// Rewinds the current state and trie views, accumulating changesets when `reverts` is `Some`.
+/// Rewinds the current state and trie views, accumulating trie changesets when `reverts` is
+/// `Some` and hashed state reverts when `state_reverts` is `Some`.
 fn rewind_trie_range<Provider, StateTrieProvider>(
     provider: &Provider,
     state_trie_provider: &StateTrieProvider,
@@ -205,6 +212,7 @@ fn rewind_trie_range<Provider, StateTrieProvider>(
     blocks: RangeInclusive<BlockNumber>,
     overlay: &mut TrieInputSorted,
     reverts: &mut Option<TrieUpdatesSorted>,
+    state_reverts: &mut Option<HashedPostStateSorted>,
 ) -> Result<(), ProviderError>
 where
     Provider: ChangeSetReader + StorageChangeSetReader,
@@ -233,6 +241,10 @@ where
         // segment.
         let segment_state_reverts = HashedPostStateSorted::from_reverts(provider, start..=end)?;
         let prefixes = segment_state_reverts.construct_prefix_sets().freeze();
+        // Segments are visited newest to oldest, so older values take precedence.
+        if let Some(state_reverts) = state_reverts {
+            state_reverts.extend_ref_and_sort(&segment_state_reverts);
+        }
         Arc::make_mut(&mut overlay.state).extend_ref_and_sort(&segment_state_reverts);
 
         let segment_trie_reverts = StateRoot::new(
