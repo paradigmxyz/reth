@@ -821,50 +821,23 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         let mut delivered = std::mem::take(&mut self.scratch_delivered);
         delivered.clear();
 
-        let mut mismatched = false;
-        let outcome = match result {
-            Ok(mut transactions) => {
-                let mut requested_set = std::mem::take(&mut self.scratch_requested);
-                requested_set.clear();
-                requested_set.extend(requested.iter().copied().zip(announced));
-                let unsolicited =
-                    verify_response(&mut transactions, &requested_set, &mut delivered);
-                if unsolicited > 0 {
-                    self.metrics.unsolicited_transactions.increment(unsolicited as u64);
-                }
-                // A response that contradicts the announcement fails as a whole, so the hashes are
-                // retried with other candidates.
-                mismatched = contradicts_announcement(&transactions, &requested_set);
-                self.scratch_requested = requested_set;
-                if mismatched {
-                    delivered.clear();
-                }
-                Ok((transactions, unsolicited))
-            }
-            Err(error) => Err(error),
-        };
+        let outcome = result.map(|mut transactions| {
+            let check =
+                self.check_response(&mut transactions, &requested, announced, &mut delivered);
+            (transactions, check)
+        });
 
         let timed_out = matches!(&outcome, Err(RequestError::Timeout));
         self.on_delivery(key, request_id, &requested, &delivered, timed_out);
         self.scratch_delivered = delivered;
 
-        if mismatched {
-            // A response from a closed session must not retire the peer's current session.
-            if self.peer_keys.get(&peer_id) != Some(&key) {
-                return FetchEvent::FetchError { peer_id, error: RequestError::BadResponse }
-            }
-            warn!(target: "net::tx",
-                peer_id=format!("{peer_id:#}"),
-                "received transactions in `PooledTransactions` response that don't match their announced type or size"
-            );
-            // The peer is disconnected, so it must not be asked again before its session closes.
-            self.on_peer_disconnected(&peer_id);
-            return FetchEvent::AnnouncementMismatch { peer_id }
+        if matches!(&outcome, Ok((_, check)) if check.mismatched) {
+            return self.on_announcement_mismatch(key, peer_id)
         }
         self.mark_ready(key, QueuePosition::Back);
 
         match outcome {
-            Ok((transactions, unsolicited)) => {
+            Ok((transactions, ResponseCheck { unsolicited, .. })) => {
                 if unsolicited > 0 {
                     trace!(target: "net::tx",
                         peer_id=format!("{peer_id:#}"),
@@ -895,6 +868,53 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             }
             Err(error) => FetchEvent::FetchError { peer_id, error },
         }
+    }
+
+    /// Filters a response down to the requested transactions and records them in `delivered`.
+    ///
+    /// A response that contradicts what the peer announced fails as a whole, so nothing is
+    /// recorded as delivered and the hashes are retried with other candidates.
+    fn check_response(
+        &mut self,
+        transactions: &mut PooledTransactions<N::PooledTransaction>,
+        requested: &[TxHash],
+        announced: Vec<Candidate>,
+        delivered: &mut B256Set,
+    ) -> ResponseCheck {
+        let mut requested_set = std::mem::take(&mut self.scratch_requested);
+        requested_set.clear();
+        requested_set.extend(requested.iter().copied().zip(announced));
+        let unsolicited = verify_response(transactions, &requested_set, delivered);
+        let mismatched = contradicts_announcement(transactions, &requested_set);
+        self.scratch_requested = requested_set;
+
+        if unsolicited > 0 {
+            self.metrics.unsolicited_transactions.increment(unsolicited as u64);
+        }
+        if mismatched {
+            delivered.clear();
+        }
+        ResponseCheck { unsolicited, mismatched }
+    }
+
+    /// Retires the session that answered the request with transactions unlike their
+    /// announcement, unless it already closed.
+    fn on_announcement_mismatch(
+        &mut self,
+        key: PeerKey,
+        peer_id: PeerId,
+    ) -> FetchEvent<N::PooledTransaction> {
+        // A response from a closed session must not retire the peer's current session.
+        if self.peer_keys.get(&peer_id) != Some(&key) {
+            return FetchEvent::FetchError { peer_id, error: RequestError::BadResponse }
+        }
+        warn!(target: "net::tx",
+            peer_id=format!("{peer_id:#}"),
+            "received transactions in `PooledTransactions` response that don't match their announced type or size"
+        );
+        // The peer is disconnected, so it must not be asked again before its session closes.
+        self.on_peer_disconnected(&peer_id);
+        FetchEvent::AnnouncementMismatch { peer_id }
     }
 
     /// Settles the requested hashes of a resolved request: delivered hashes are dropped and
@@ -1514,6 +1534,15 @@ struct ResolvedRequest<T> {
     hashes: Vec<TxHash>,
     announced: Vec<Candidate>,
     result: RequestResult<PooledTransactions<T>>,
+}
+
+/// What [`TransactionFetcher::check_response`] found in a response.
+#[derive(Debug, Clone, Copy)]
+struct ResponseCheck {
+    // Number of transactions that weren't requested and were dropped.
+    unsolicited: usize,
+    // Whether a requested transaction differs from what its peer announced.
+    mismatched: bool,
 }
 
 /// Filters a response down to the transactions that were requested, dropping duplicates.
