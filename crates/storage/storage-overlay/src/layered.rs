@@ -1715,3 +1715,7 @@ where
         self.position = CursorPosition::Unseeked;
     }
 }
+
+#[cfg(test)]
+#[path = "layered_tests.rs"]
+mod layered_tests;
