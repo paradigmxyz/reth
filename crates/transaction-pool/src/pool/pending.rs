@@ -60,7 +60,7 @@ pub struct PendingPool<T: TransactionOrdering> {
     /// Used to broadcast new transactions that have been added to the `PendingPool` to existing
     /// `static_files` of this pool.
     new_transaction_notifier: broadcast::Sender<PendingTransaction<T>>,
-    // Which transactions count as local, which `truncate_pool` removes last.
+    /// Which transactions count as local, which `truncate_pool` removes last.
     local_transactions_config: Arc<LocalTransactionConfig>,
 }
 
@@ -667,9 +667,11 @@ impl<T: TransactionOrdering> PendingPool<T> {
 
     /// Asserts that the per-sender side maps are consistent with `by_id`.
     ///
-    /// The side maps track the lowest and highest nonce transactions of each sender in `by_id`.
-    /// If built, the eviction index holds the highest nonce transactions grouped by local policy.
-    /// The tracked size matches the size of all transactions.
+    /// Every sender in `by_id` must be tracked with its lowest nonce transaction in
+    /// `independent_transactions` and its highest nonce transaction in `highest_nonces`, no other
+    /// sender may be tracked, `highest_nonces_by_priority` must hold exactly the values of
+    /// `highest_nonces` if it is built, each in the set of its local policy, and the tracked size
+    /// must match the size of all transactions.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn assert_invariants(&self) {
         let mut senders = 0;
@@ -754,8 +756,8 @@ impl<T: TransactionOrdering> PendingTransaction<T> {
         self.transaction.transaction_id.descendant()
     }
 
-    // Whether `config` treats the transaction as local, including its local addresses and
-    // `no_exemptions`.
+    /// Whether `config` treats the transaction as local, including its local addresses and
+    /// `no_exemptions`.
     fn is_local(&self, config: &LocalTransactionConfig) -> bool {
         config.is_local(self.transaction.origin, self.transaction.sender_ref())
     }
@@ -798,7 +800,9 @@ impl<T: TransactionOrdering> Ord for PendingTransaction<T> {
 
 /// The highest nonce transaction of each sender in a [`PendingPool`], ordered from worst to best.
 ///
-/// The local policy determines set membership. Changing the policy drops the index.
+/// Local transactions are kept in their own set, so that an iteration without them never visits
+/// them. The local policy decides which set holds a transaction, and changing it drops the index,
+/// so a transaction is always looked up in the set it was inserted into.
 #[derive(Debug, Clone)]
 struct HighestNoncesByPriority<T: TransactionOrdering> {
     /// The transactions that are not local.
@@ -808,7 +812,7 @@ struct HighestNoncesByPriority<T: TransactionOrdering> {
 }
 
 impl<T: TransactionOrdering> HighestNoncesByPriority<T> {
-    // Sorts the transactions into the local and non-local sets of `config`.
+    /// Sorts the transactions into the local and non-local sets of `config`.
     fn new(
         txs: impl Iterator<Item = PendingTransaction<T>>,
         config: &LocalTransactionConfig,
@@ -819,12 +823,12 @@ impl<T: TransactionOrdering> HighestNoncesByPriority<T> {
         Self { non_local: non_local.into_iter().collect(), local: local.into_iter().collect() }
     }
 
-    // Inserts the transaction into its set.
+    /// Inserts the transaction into its set.
     fn insert(&mut self, tx: PendingTransaction<T>, config: &LocalTransactionConfig) {
         self.set_mut(&tx, config).insert(tx);
     }
 
-    // Removes the transaction from its set.
+    /// Removes the transaction from its set.
     fn remove(&mut self, tx: &PendingTransaction<T>, config: &LocalTransactionConfig) {
         self.set_mut(tx, config).remove(tx);
     }
@@ -839,7 +843,7 @@ impl<T: TransactionOrdering> HighestNoncesByPriority<T> {
         }
     }
 
-    // Returns the set that holds the given transaction.
+    /// Returns the set that holds the given transaction.
     fn set_mut(
         &mut self,
         tx: &PendingTransaction<T>,
@@ -1375,6 +1379,46 @@ mod tests {
         pool.assert_invariants();
         assert_eq!(removed.len(), 1);
         assert_eq!(removed[0].id(), local.id());
+    }
+
+    #[test]
+    fn built_eviction_order_follows_local_addresses() {
+        let mut f = MockTransactionFactory::default();
+        let limit = |max_txs| SubPoolLimit { max_txs, max_size: usize::MAX };
+
+        // Both senders are local by address only and pay the lowest price.
+        let l = MockTransaction::eip1559().with_gas_price(10);
+        let m = MockTransaction::eip1559().with_gas_price(10);
+        let mut pool = PendingPool::new(MockOrdering::default()).with_local_transactions_config(
+            Arc::new(LocalTransactionConfig {
+                local_addresses: [l.sender(), m.sender()].into_iter().collect(),
+                ..Default::default()
+            }),
+        );
+        let l0 = f.validated_arc(l.clone());
+        let l1 = f.validated_arc(l.inc_nonce().rng_hash());
+        let m0 = f.validated_arc(m);
+        let [b0, c0] =
+            [20, 30].map(|price| f.validated_arc(MockTransaction::eip1559().with_gas_price(price)));
+        for tx in [&l0, &b0, &c0] {
+            pool.add_transaction(tx.clone(), 0);
+        }
+
+        // The first truncation builds the order.
+        let removed = pool.truncate_pool(limit(2));
+        pool.assert_invariants();
+        assert_eq!(removed[0].id(), b0.id());
+
+        // Every later change of a sender's highest nonce keeps it in the local set.
+        pool.add_transaction(l1.clone(), 0);
+        pool.assert_invariants();
+        pool.add_transaction(m0, 0);
+        pool.assert_invariants();
+        pool.remove_transaction(l1.id());
+        pool.assert_invariants();
+        let removed = pool.truncate_pool(limit(2));
+        pool.assert_invariants();
+        assert_eq!(removed[0].id(), c0.id());
     }
 
     // <https://github.com/paradigmxyz/reth/issues/12340>
