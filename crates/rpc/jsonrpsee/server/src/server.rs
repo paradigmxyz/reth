@@ -461,7 +461,8 @@ impl ServerConfigBuilder {
     }
 
     /// Configure how long reading a request body may take after its head has arrived, before the
-    /// request is answered with `408 Request Timeout`. `None` disables the timeout.
+    /// request is answered with `408 Request Timeout`. Bodies already collected by HTTP
+    /// middleware, such as a decompression layer, are not covered. `None` disables the timeout.
     ///
     /// Default is 30 seconds.
     pub fn set_request_body_read_timeout(
