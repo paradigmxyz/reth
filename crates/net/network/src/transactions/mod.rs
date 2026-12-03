@@ -36,7 +36,7 @@ pub(crate) use fetcher::{FetchEvent, TransactionFetcher};
 
 use self::constants::{
     tx_manager::*, DEFAULT_SOFT_LIMIT_BYTE_SIZE_TRANSACTIONS_BROADCAST_MESSAGE,
-    SOFT_LIMIT_COUNT_HASHES_IN_GET_POOLED_TRANSACTIONS_REQUEST,
+    MAX_INCOMING_ANNOUNCEMENT_HASHES, SOFT_LIMIT_COUNT_HASHES_IN_GET_POOLED_TRANSACTIONS_REQUEST,
 };
 use crate::{
     budget::{
@@ -710,7 +710,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
     fn on_new_pooled_transaction_hashes(
         &mut self,
         peer_id: PeerId,
-        msg: NewPooledTransactionHashes,
+        mut msg: NewPooledTransactionHashes,
     ) {
         // If the node is initially syncing, ignore transactions
         if self.network.is_initially_syncing() {
@@ -719,6 +719,9 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         if self.network.tx_gossip_disabled() {
             return
         }
+
+        // Allow some headroom above the soft limit before deduplication and peer-cache updates.
+        msg.truncate(MAX_INCOMING_ANNOUNCEMENT_HASHES);
 
         // get handle to peer's session, if the session is still active
         let Some(peer) = self.peers.get_mut(&peer_id) else {
@@ -2539,6 +2542,7 @@ mod tests {
         error::{RequestError, RequestResult},
         sync::{NetworkSyncUpdater, SyncState},
     };
+    use reth_network_types::peers::reputation::DEFAULT_REPUTATION;
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
@@ -2829,6 +2833,40 @@ mod tests {
         assert!(!NetworkInfo::is_initially_syncing(&network_handle));
         assert!(NetworkInfo::is_syncing(&network_handle));
         assert!(!pool.is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_announcement_keeps_the_prefix_without_penalizing_the_peer() {
+        let (mut manager, network) = new_tx_manager().await;
+        let peer_id = PeerId::repeat_byte(1);
+        let (peer, _rx) = new_mock_session(peer_id, EthVersion::Eth66);
+        manager.peers.insert(peer_id, peer);
+        manager.network.update_sync_state(SyncState::Idle);
+        manager.network.set_network_hibernate();
+        manager.network.add_peer(peer_id, SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+
+        let hashes = (0..=MAX_INCOMING_ANNOUNCEMENT_HASHES)
+            .map(|i| B256::from(U256::from(i)))
+            .collect::<Vec<_>>();
+        let last_kept = hashes[MAX_INCOMING_ANNOUNCEMENT_HASHES - 1];
+        let first_ignored = hashes[MAX_INCOMING_ANNOUNCEMENT_HASHES];
+        manager.on_new_pooled_transaction_hashes(
+            peer_id,
+            NewPooledTransactionHashes::Eth66(hashes.into()),
+        );
+
+        let seen = &manager.peers[&peer_id].seen_transactions;
+        assert!(seen.contains(&last_kept));
+        assert!(!seen.contains(&first_ignored));
+
+        let task = tokio::spawn(network);
+        let reputation =
+            tokio::time::timeout(Duration::from_secs(5), manager.network.reputation_by_id(peer_id))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(reputation, Some(DEFAULT_REPUTATION));
+        task.abort();
     }
 
     // Ensure that the transaction manager correctly handles the `IncomingPooledTransactionHashes`
