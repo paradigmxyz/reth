@@ -195,7 +195,7 @@ async fn e2e_test_send_transactions() -> eyre::Result<()> {
     let mut node = nodes.pop().unwrap();
     let provider = node.rpc_provider();
 
-    advance_with_random_transactions(&mut node, 100, &mut rng, true).await?;
+    advance_with_random_transactions(&mut node, 100, &mut rng, true, false).await?;
 
     let second_node = nodes.pop().unwrap();
     let second_provider = second_node.rpc_provider();
@@ -226,7 +226,7 @@ async fn test_long_reorg() -> eyre::Result<()> {
     let first_provider = first_node.rpc_provider();
 
     // Advance first node 100 blocks.
-    advance_with_random_transactions(&mut first_node, 100, &mut rng, false).await?;
+    advance_with_random_transactions(&mut first_node, 100, &mut rng, false, false).await?;
 
     // Sync second node to 20th block.
     let head = first_provider.get_block_by_number(20.into()).await?.unwrap();
@@ -234,17 +234,17 @@ async fn test_long_reorg() -> eyre::Result<()> {
 
     // Produce a fork chain with blocks 21..60
     second_node.set_next_payload_timestamp(head.header.timestamp + 1)?;
-    advance_with_random_transactions(&mut second_node, 40, &mut rng, true).await?;
+    advance_with_random_transactions(&mut second_node, 40, &mut rng, true, false).await?;
 
     // Reorg first node from 100th block to new 60th block.
     first_node.sync_to(second_node.block_hash(60)).await?;
 
     // Advance second node 20 blocks and ensure that first node is able to follow it.
-    advance_with_random_transactions(&mut second_node, 20, &mut rng, true).await?;
+    advance_with_random_transactions(&mut second_node, 20, &mut rng, true, true).await?;
     first_node.sync_to(second_node.block_hash(80)).await?;
 
     // Ensure that it works the other way around too.
-    advance_with_random_transactions(&mut first_node, 20, &mut rng, true).await?;
+    advance_with_random_transactions(&mut first_node, 20, &mut rng, true, true).await?;
     second_node.sync_to(first_node.block_hash(100)).await?;
 
     Ok(())
@@ -269,8 +269,14 @@ async fn test_pipeline_sync_target_head_becomes_finalized() -> eyre::Result<()> 
     let first_provider = first_node.rpc_provider();
     let second_provider = second_node.rpc_provider();
 
-    advance_with_random_transactions(&mut first_node, TARGET_BLOCK as usize, &mut rng, false)
-        .await?;
+    advance_with_random_transactions(
+        &mut first_node,
+        TARGET_BLOCK as usize,
+        &mut rng,
+        false,
+        false,
+    )
+    .await?;
 
     assert_eq!(second_provider.get_block_number().await?, 0);
 
@@ -308,7 +314,7 @@ async fn test_reorg_through_backfill() -> eyre::Result<()> {
     let first_provider = first_node.rpc_provider();
 
     // Advance first node 100 blocks and finalize the chain.
-    advance_with_random_transactions(&mut first_node, 100, &mut rng, true).await?;
+    advance_with_random_transactions(&mut first_node, 100, &mut rng, true, false).await?;
 
     // Sync second node to 20th block.
     let head = first_provider.get_block_by_number(20.into()).await?.unwrap();
@@ -316,7 +322,7 @@ async fn test_reorg_through_backfill() -> eyre::Result<()> {
 
     // Produce an unfinalized fork chain with 30 blocks
     second_node.set_next_payload_timestamp(head.header.timestamp + 1)?;
-    advance_with_random_transactions(&mut second_node, 30, &mut rng, false).await?;
+    advance_with_random_transactions(&mut second_node, 30, &mut rng, false, false).await?;
 
     // Now reorg second node to the finalized canonical head
     let head = first_provider.get_block_by_number(100.into()).await?.unwrap();

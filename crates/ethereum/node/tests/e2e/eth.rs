@@ -499,7 +499,7 @@ async fn test_share_sparse_trie_with_payload_builder() -> eyre::Result<()> {
     let mut rng = rand::rng();
 
     let num_blocks = 5;
-    advance_with_random_transactions(&mut node, num_blocks, &mut rng, true).await?;
+    advance_with_random_transactions(&mut node, num_blocks, &mut rng, true, false).await?;
 
     let best_block = node.inner.provider.best_block_number()?;
     assert_eq!(best_block, num_blocks as u64, "Expected {} blocks, got {}", num_blocks, best_block);
@@ -534,7 +534,7 @@ async fn test_sparse_trie_reuse_across_blocks() -> eyre::Result<()> {
     // This exercises the sparse trie reuse path where each block's pruned trie
     // is reused for the next block's state root computation.
     let num_blocks = 5;
-    advance_with_random_transactions(&mut node, num_blocks, &mut rng, true).await?;
+    advance_with_random_transactions(&mut node, num_blocks, &mut rng, true, false).await?;
 
     // Verify the chain advanced correctly
     let best_block = node.inner.provider.best_block_number()?;

@@ -23,11 +23,16 @@ use ssz::{Decode, Encode};
 ///
 /// The blocks become the safe and finalized block if `finalize` is set, otherwise the safe and
 /// finalized blocks stay. The node keeps the corresponding [`Finality`] policy afterwards.
+///
+/// Set `after_reorg` after a reorg on this node or a connected peer, whose re-added transactions
+/// can replace or hold back the sent ones: it then only waits for the sent transactions each block
+/// included, otherwise it waits for all of them.
 pub(crate) async fn advance_with_random_transactions(
     node: &mut NodeHelperType<EthereumNode>,
     num_blocks: usize,
     rng: &mut impl Rng,
     finalize: bool,
+    after_reorg: bool,
 ) -> eyre::Result<()> {
     node.set_finality(if finalize { Finality::Head } else { Finality::Keep });
     let provider = node.rpc_provider();
@@ -117,7 +122,7 @@ pub(crate) async fn advance_with_random_transactions(
             // Transactions re-added after a reorg, here or by a peer that gossips them, can replace
             // ours at the same nonce or, if underpriced, hold back ours at later nonces, so only
             // wait for the transactions the block included.
-            if !payload.block().body().contains_transaction(pending.tx_hash()) {
+            if after_reorg && !payload.block().body().contains_transaction(pending.tx_hash()) {
                 continue
             }
 

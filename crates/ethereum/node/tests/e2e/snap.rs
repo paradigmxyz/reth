@@ -104,7 +104,8 @@ async fn serving_and_syncing(
     let runtime = Runtime::test();
     let (mut server, _) = snap_setup(fork, runtime.clone()).build_single().await?;
     let mut rng = StdRng::seed_from_u64(1);
-    advance_with_random_transactions(&mut server, CHAIN_LENGTH as usize, &mut rng, true).await?;
+    advance_with_random_transactions(&mut server, CHAIN_LENGTH as usize, &mut rng, true, false)
+        .await?;
 
     let client = syncing_client(&mut server, snap_setup(fork, runtime)).await?;
     Ok((server, client))
