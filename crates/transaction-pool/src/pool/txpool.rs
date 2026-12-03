@@ -2132,7 +2132,6 @@ impl<T: PoolTransaction> AllTransactions<T> {
 
         let inserted_tx_id = *transaction.id();
         let mut state = TxState::default();
-        let mut cumulative_cost = U256::ZERO;
 
         // Current tx does not exceed block gas limit after ensure_valid check
         state.insert(TxState::NOT_TOO_MUCH_GAS);
@@ -2186,7 +2185,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
             transaction: Arc::clone(&transaction),
             subpool: state.into(),
             state,
-            cumulative_cost,
+            cumulative_cost: U256::ZERO,
         };
 
         // try to insert the transaction
@@ -2233,24 +2232,55 @@ impl<T: PoolTransaction> AllTransactions<T> {
             }
         }
 
+        // If this wasn't a replacement transaction we need to update the counter.
+        if replaced_tx.is_none() {
+            self.tx_inc(inserted_tx_id.sender);
+        }
+
         // Take the scratch buffer only after all fallible checks so rejected inserts retain it.
         let mut updates = std::mem::take(&mut self.update_buffer);
 
+        let sender = inserted_tx_id.sender;
         // The next transaction of this sender
-        let on_chain_id = TransactionId::new(transaction.sender_id(), on_chain_nonce);
+        let on_chain_id = TransactionId::new(sender, on_chain_nonce);
+
+        // A walk from the on chain nonce leaves the transactions before the inserted one unchanged
+        // if all of the sender's transactions are gapless from the on chain nonce, the first one
+        // has a zero cumulative cost, and the ancestor is pending with enough balance, because a
+        // pending transaction only follows pending ones. Then the walk starts at the inserted
+        // transaction, so sequential inserts don't revisit all of the sender's transactions. The
+        // sender's count already includes the inserted transaction.
+        let (walk_start, mut cumulative_cost) = if let Some(ancestor) = ancestor &&
+            let Some(ancestor_tx) = self.txs.get(&ancestor) &&
+            ancestor_tx.state.is_pending() &&
+            ancestor_tx.next_cumulative_cost() <= on_chain_balance &&
+            let mut sender_txs = self.txs.range(sender.range()) &&
+            let Some((first_id, first_tx)) = sender_txs.next() &&
+            let Some((last_id, _)) = sender_txs.next_back() &&
+            first_id.nonce == on_chain_nonce &&
+            first_tx.cumulative_cost.is_zero() &&
+            self.tx_counter
+                .get(&sender)
+                .is_some_and(|&count| last_id.nonce - first_id.nonce == count as u64 - 1)
+        {
+            (inserted_tx_id, ancestor_tx.next_cumulative_cost())
+        } else {
+            (on_chain_id, U256::ZERO)
+        };
+
         let pending_fees = self.pending_fees;
         {
             // Tracks the next nonce we expect if the transactions are gapless
-            let mut next_nonce = on_chain_id.nonce;
+            let mut next_nonce = walk_start.nonce;
 
             // We need to find out if the next transaction of the sender is considered pending
-            // The direct descendant has _no_ parked ancestors because the `on_chain_nonce` is
-            // pending, so we can set this to `false`
+            // The first transaction of the walk has _no_ parked ancestors because it is at the
+            // `on_chain_nonce` or follows a pending transaction, so we can set this to `false`
             let mut has_parked_ancestor = false;
 
-            // Traverse all future transactions of the sender starting with the on chain nonce, and
-            // update existing transactions: `[on_chain_nonce,..]`
-            for (id, tx) in self.descendant_txs_mut(&on_chain_id) {
+            // Traverse all future transactions of the sender starting with the walk start, and
+            // update existing transactions: `[walk_start,..]`
+            for (id, tx) in self.descendant_txs_mut(&walk_start) {
                 let current_pool = tx.subpool;
 
                 // If there's a nonce gap, we can shortcircuit
@@ -2304,11 +2334,6 @@ impl<T: PoolTransaction> AllTransactions<T> {
                 // increment for next iteration
                 next_nonce = id.next_nonce();
             }
-        }
-
-        // If this wasn't a replacement transaction we need to update the counter.
-        if replaced_tx.is_none() {
-            self.tx_inc(inserted_tx_id.sender);
         }
 
         Ok(InsertOk { transaction, move_to: state.into(), state, replaced_tx, updates })
@@ -2524,6 +2549,7 @@ mod tests {
     };
     use alloy_consensus::{Transaction, TxType};
     use alloy_primitives::address;
+    use proptest::prelude::*;
 
     #[test]
     fn test_insert_blob() {
@@ -3826,6 +3852,152 @@ mod tests {
         assert_eq!(descendant.subpool, SubPool::BaseFee);
         assert!(!descendant.state.contains(TxState::ENOUGH_FEE_CAP_BLOCK));
         assert!(descendant.state.contains(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK));
+    }
+
+    proptest! {
+        /// Every insert leaves the sender's transactions as a recomputation from the on chain
+        /// nonce does and reports the sub-pool moves of the other transactions, whether the walk
+        /// starts at the on chain nonce or at the inserted transaction.
+        #[test]
+        fn insert_matches_recomputation_from_on_chain_nonce(
+            ops in proptest::collection::vec(
+                (0..10u8, 0..2usize, 0..6u64, 0..3usize, 0..3u64, any::<bool>()),
+                1..60,
+            )
+        ) {
+            let mut f = MockTransactionFactory::default();
+            let mut pool = AllTransactions::default();
+            let senders = [Address::with_last_byte(1), Address::with_last_byte(2)];
+            let sender_ids = senders.map(|sender| f.ids.sender_id_or_create(sender));
+            let on_chain_nonces = [0, 3];
+            let mut balances = [U256::MAX; 2];
+            let subpools = |pool: &AllTransactions<MockTransaction>| {
+                pool.txs.iter().map(|(id, tx)| (*id, tx.subpool)).collect::<BTreeMap<_, _>>()
+            };
+            let metadata = |pool: &AllTransactions<MockTransaction>| {
+                pool.txs
+                    .iter()
+                    .map(|(id, tx)| (*id, tx.state, tx.subpool, tx.cumulative_cost))
+                    .collect::<Vec<_>>()
+            };
+
+            for (op, sender, nonce, level, value, low_balance) in ops {
+                let id = TransactionId::new(sender_ids[sender], on_chain_nonces[sender] + nonce);
+                match op {
+                    // Discard a transaction, which parks its descendants.
+                    0 => {
+                        if let Some(tx) = pool.txs.get(&id) {
+                            let hash = *tx.transaction.hash();
+                            pool.remove_transaction_by_hash(&hash);
+                            pool.park_descendant_transactions(&id);
+                        }
+                    }
+                    // Move the base fee across the transactions' fee caps.
+                    1 => {
+                        pool.pending_fees.base_fee = [0, 15, 25][level];
+                        pool.update(&Default::default());
+                    }
+                    // Insert a new or replacement transaction, with a balance that may run out.
+                    _ => {
+                        let balance = if low_balance { U256::from(100) } else { U256::MAX };
+                        let tx = MockTransaction::eip1559()
+                            .with_sender(senders[sender])
+                            .with_nonce(id.nonce)
+                            .with_max_fee([10, 20, 30][level])
+                            .with_priority_fee([1, 2, 3][level])
+                            .with_gas_limit(1)
+                            .with_value(U256::from(value * 10));
+                        let before = subpools(&pool);
+                        let Ok(InsertOk { move_to, updates, .. }) =
+                            pool.insert_tx(f.validated(tx), balance, on_chain_nonces[sender])
+                        else {
+                            continue
+                        };
+                        balances[sender] = balance;
+
+                        let after = subpools(&pool);
+                        prop_assert_eq!(after[&id], move_to);
+                        let moves = after
+                            .iter()
+                            .filter(|(other, to)| {
+                                **other != id && before.get(other).is_some_and(|from| from != *to)
+                            })
+                            .map(|(other, to)| (*other, before[other], Some(*to)))
+                            .collect::<Vec<_>>();
+                        let updates = updates
+                            .iter()
+                            .map(|update| {
+                                let destination = match update.destination {
+                                    Destination::Discard => None,
+                                    Destination::Pool(pool) => Some(pool),
+                                };
+                                (update.id, update.current, destination)
+                            })
+                            .collect::<Vec<_>>();
+                        prop_assert_eq!(updates, moves);
+                    }
+                }
+
+                let changed = (0..2)
+                    .map(|i| {
+                        let info =
+                            SenderInfo { state_nonce: on_chain_nonces[i], balance: balances[i] };
+                        (sender_ids[i], info)
+                    })
+                    .collect::<FxHashMap<_, _>>();
+                let expected = metadata(&pool);
+                prop_assert!(pool.update(&changed).is_empty());
+                prop_assert_eq!(metadata(&pool), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn insert_with_stale_ancestors_walks_from_on_chain_nonce() {
+        let mut f = MockTransactionFactory::default();
+        let sender = Address::with_last_byte(1);
+        let mut tx = |nonce| {
+            f.validated(
+                MockTransaction::eip1559()
+                    .with_sender(sender)
+                    .with_nonce(nonce)
+                    .with_gas_limit(1)
+                    .with_value(U256::from(10)),
+            )
+        };
+        let txs = (0..3).map(&mut tx).collect::<Vec<_>>();
+        let pool_with_txs = || {
+            let mut pool = TxPool::new(MockOrdering::default(), Default::default());
+            for tx in &txs {
+                pool.add_transaction(tx.clone(), U256::MAX, 0, None).unwrap();
+            }
+            pool
+        };
+
+        // The validator already reports the next on chain nonce before the pool's account update,
+        // so the ancestors' cumulative costs still include the cost of nonce 0.
+        let mut pool = pool_with_txs();
+        let next = tx(3);
+        pool.add_transaction(next.clone(), U256::MAX, 1, None).unwrap();
+        assert_eq!(
+            pool.all_transactions.txs[next.id()].cumulative_cost,
+            *txs[1].cost() + *txs[2].cost()
+        );
+
+        // Pruning keeps the descendants' states, so they also still include the cost of nonce 0.
+        let mut pool = pool_with_txs();
+        pool.prune_transactions(vec![*txs[0].hash()]);
+        let next = tx(3);
+        pool.add_transaction(next.clone(), U256::MAX, 1, None).unwrap();
+        assert_eq!(
+            pool.all_transactions.txs[next.id()].cumulative_cost,
+            *txs[1].cost() + *txs[2].cost()
+        );
+
+        // Pruning nonce 2 leaves a gap that the ancestor's state doesn't show.
+        pool.prune_transactions(vec![*txs[2].hash()]);
+        let gapped = pool.add_transaction(tx(4), U256::MAX, 1, None).unwrap();
+        assert!(matches!(gapped, AddedTransaction::Parked { subpool: SubPool::Queued, .. }));
     }
 
     #[test]
