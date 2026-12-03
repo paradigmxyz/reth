@@ -1,11 +1,12 @@
 //! Helpers for blob stores that hold [`BlobTransactionCellSidecar`]s, which keep only some of
 //! each blob's cells.
 
+use crate::blobstore::DATA_COLUMNS;
 use alloy_eips::{
     eip4844::{env_settings::KzgSettings, BlobCellsAndProofsV1, BlobTransactionValidationError},
     eip7594::{
-        blob_from_data_cells, BlobCellMask, BlobCellRecoveryError, BlobTransactionCellSidecar,
-        BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB,
+        blob_from_data_cells, BlobCellRecoveryError, BlobTransactionCellSidecar,
+        BlobTransactionSidecarEip7594,
     },
 };
 use alloy_primitives::{map::B256Set, B256};
@@ -43,7 +44,7 @@ pub(crate) fn to_full_sidecar(
     cells: &BlobTransactionCellSidecar,
     settings: &KzgSettings,
 ) -> Result<BlobTransactionSidecarEip7594, BlobTransactionValidationError> {
-    let blobs = if BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2).is_subset_of(cells.mask()) {
+    let blobs = if DATA_COLUMNS.is_subset_of(cells.mask()) {
         // Every blob keeps at least the data columns, so joining them always succeeds.
         cells.cells().chunks_exact(cells.mask().count()).filter_map(blob_from_data_cells).collect()
     } else {

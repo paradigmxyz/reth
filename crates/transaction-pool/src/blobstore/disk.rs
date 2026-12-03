@@ -3,7 +3,7 @@
 use crate::blobstore::{
     cells::{merge_cells, missing_hashes},
     without_blobs, BlobStore, BlobStoreCleanupStat, BlobStoreError, BlobStoreSize,
-    BlobTransactionCellSidecar, PooledBlobSidecar, RebuiltSidecars,
+    BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
 };
 use alloy_eips::{
     eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1, Bytes48},
@@ -299,6 +299,7 @@ impl BlobStore for DiskFileBlobStore {
             for tx in &txs_to_delete {
                 cell_sidecars.remove(tx);
                 self.inner.rebuilt.remove(tx);
+                self.inner.computed.remove(tx);
             }
         }
         for tx in txs_to_delete {
@@ -528,6 +529,11 @@ impl BlobStore for DiskFileBlobStore {
             })
         }
 
+        // Skips reading a sidecar whose cells the budget can't compute.
+        if !self.inner.computed.can_compute(&tx, cell_mask) {
+            return Ok(None)
+        }
+
         let Some(sidecar) = self.get(tx)? else {
             return Ok(None);
         };
@@ -536,10 +542,7 @@ impl BlobStore for DiskFileBlobStore {
             return Ok(None);
         };
 
-        sidecar
-            .compute_matching_cells(cell_mask)
-            .map(Some)
-            .map_err(|err| BlobStoreError::Other(Box::new(err)))
+        self.inner.computed.matching_cells(tx, sidecar, cell_mask)
     }
 
     fn data_size_hint(&self) -> Option<usize> {
@@ -567,6 +570,8 @@ struct DiskFileBlobStoreInner {
     cell_sidecars: RwLock<B256Map<CellSidecarFile>>,
     // Sidecars rebuilt from cell sidecars.
     rebuilt: RebuiltSidecars,
+    // Cells computed from full sidecars.
+    computed: ComputedCells,
 }
 
 impl DiskFileBlobStoreInner {
@@ -584,6 +589,7 @@ impl DiskFileBlobStoreInner {
             )),
             cell_sidecars: Default::default(),
             rebuilt: Default::default(),
+            computed: Default::default(),
         }
     }
 
@@ -1116,9 +1122,12 @@ mod tests {
     };
 
     use super::*;
-    use crate::blobstore::cells::tests::{fixture, subset};
+    use crate::blobstore::{
+        cells::tests::{fixture, subset},
+        DATA_COLUMNS,
+    };
     use alloy_primitives::{b256, hex, keccak256};
-    use std::sync::atomic::Ordering;
+    use std::{sync::atomic::Ordering, time::Instant};
 
     fn tmp_store() -> (DiskFileBlobStore, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
@@ -1274,6 +1283,42 @@ mod tests {
                 proofs: vec![]
             })))
         );
+    }
+
+    #[test]
+    fn disk_cleanup_drops_computed_cells() {
+        let (store, _dir) = tmp_store();
+        let (sidecar, _, _) = eip7594_single_blob_sidecar();
+        let tx = B256::random();
+        store.insert(tx, sidecar.into()).unwrap();
+
+        // A parity column, so the cells are computed and cached.
+        store.get_cells(tx, BlobCellMask::from_bits(1 << 100)).unwrap().unwrap();
+        assert!(store.inner.computed.cache.lock().cells.contains(&tx));
+        store.delete(tx).unwrap();
+        store.cleanup();
+        assert!(store.inner.computed.cache.lock().cells.is_empty());
+    }
+
+    #[test]
+    fn disk_get_cells_past_the_budget_skips_the_read() {
+        let (store, _dir) = tmp_store();
+        let (sidecar, _, _) = eip7594_single_blob_sidecar();
+        let (tx, cached) = (B256::random(), B256::random());
+        store.insert(tx, sidecar.clone().into()).unwrap();
+        store.insert(cached, sidecar.into()).unwrap();
+        let parity = BlobCellMask::from_bits(1 << 100);
+        let cells = store.get_cells(cached, parity).unwrap();
+        assert!(cells.is_some());
+        store.clear_cache();
+
+        assert!(store.inner.computed.cache.lock().spend(Instant::now(), 10_000));
+        assert_eq!(store.get_cells(tx, parity).unwrap(), None);
+        assert!(!store.is_cached(&tx));
+        // Cached cells and data columns cost no computation, so they're still read.
+        assert_eq!(store.get_cells(cached, parity).unwrap(), cells);
+        assert!(store.get_cells(tx, DATA_COLUMNS).unwrap().is_some());
+        assert!(store.is_cached(&tx));
     }
 
     #[test]
