@@ -1,12 +1,12 @@
 //! Helpers for blob stores that hold [`BlobTransactionCellSidecar`]s, which keep only some of
 //! each blob's cells.
 
-use crate::blobstore::DATA_COLUMNS;
+use crate::blobstore::{BlobStoreError, DATA_COLUMNS};
 use alloy_eips::{
     eip4844::{env_settings::KzgSettings, BlobCellsAndProofsV1, BlobTransactionValidationError},
     eip7594::{
-        blob_from_data_cells, BlobCellRecoveryError, BlobTransactionCellSidecar,
-        BlobTransactionSidecarEip7594,
+        blob_from_data_cells, BlobCellMask, BlobCellRecoveryError, BlobTransactionCellSidecar,
+        BlobTransactionSidecarEip7594, Cell, BYTES_PER_CELL, CELLS_PER_EXT_BLOB,
     },
 };
 use alloy_primitives::{map::B256Set, B256};
@@ -62,12 +62,48 @@ pub(crate) fn to_full_sidecar(
     ))
 }
 
+// Matches `versioned_hashes` against a full sidecar and returns the cells and proofs at
+// `cell_mask`. Data cells are copied from the blobs; any parity cell computes every cell.
+pub(crate) fn match_full_sidecar_cells(
+    sidecar: &BlobTransactionSidecarEip7594,
+    versioned_hashes: &[B256],
+    cell_mask: BlobCellMask,
+) -> Result<Vec<(usize, BlobCellsAndProofsV1)>, BlobStoreError> {
+    if !cell_mask.is_subset_of(DATA_COLUMNS) {
+        return sidecar
+            .match_versioned_hashes_cells(versioned_hashes, cell_mask)
+            .map(Iterator::collect)
+            .map_err(|err| BlobStoreError::Other(Box::new(err)))
+    }
+    let mut matches = Vec::new();
+    for (blob_index, blob_hash) in sidecar.versioned_hashes().enumerate() {
+        let proof_start = blob_index * CELLS_PER_EXT_BLOB;
+        if let Some(blob) = sidecar.blobs.get(blob_index) &&
+            let Some(proofs) =
+                sidecar.cell_proofs.get(proof_start..proof_start + CELLS_PER_EXT_BLOB)
+        {
+            let data = blob.as_chunks::<BYTES_PER_CELL>().0;
+            for (hash_idx, _) in
+                versioned_hashes.iter().enumerate().filter(|(_, hash)| **hash == blob_hash)
+            {
+                let cells_and_proofs = BlobCellsAndProofsV1 {
+                    blob_cells: cell_mask
+                        .selected_indices()
+                        .map(|index| Some(Cell::from(data[index])))
+                        .collect(),
+                    proofs: cell_mask.selected_indices().map(|index| Some(proofs[index])).collect(),
+                };
+                matches.push((hash_idx, cells_and_proofs));
+            }
+        }
+    }
+    Ok(matches)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
-    use alloy_eips::{
-        eip4844::{env_settings::EnvKzgSettings, Blob},
-        eip7594::{BlobCellMask, BlobTransactionCellSidecar, BlobTransactionSidecarEip7594},
-    };
+    use super::*;
+    use alloy_eips::eip4844::{env_settings::EnvKzgSettings, Blob};
     use std::sync::OnceLock;
 
     // A full sidecar with two different blobs, and all of its cells.
@@ -97,5 +133,27 @@ pub(crate) mod tests {
             mask,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn full_sidecar_cells_match_computed_cells() {
+        let (full, _) = fixture();
+        // Requests each blob twice, in reverse order, plus a hash the sidecar lacks.
+        let mut hashes = full.versioned_hashes().collect::<Vec<_>>();
+        hashes.reverse();
+        hashes.extend(hashes.clone());
+        hashes.push(B256::ZERO);
+
+        for mask in [
+            BlobCellMask::from_bits(0),
+            DATA_COLUMNS,
+            BlobCellMask::from_bits(0b1011),
+            BlobCellMask::from_bits(0b1011 << 60),
+            BlobCellMask::ALL,
+        ] {
+            let expected =
+                full.match_versioned_hashes_cells(&hashes, mask).unwrap().collect::<Vec<_>>();
+            assert_eq!(match_full_sidecar_cells(full, &hashes, mask).unwrap(), expected);
+        }
     }
 }

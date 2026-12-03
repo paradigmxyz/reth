@@ -1,5 +1,5 @@
 use crate::blobstore::{
-    cells::{merge_cells, missing_hashes},
+    cells::{match_full_sidecar_cells, merge_cells, missing_hashes},
     without_blobs, BlobStore, BlobStoreCleanupStat, BlobStoreError, BlobStoreSize,
     BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
 };
@@ -80,9 +80,8 @@ impl InMemoryBlobStore {
         let blob_sidecars = self.inner.store.read().values().cloned().collect::<Vec<_>>();
         for blob_sidecar in blob_sidecars {
             if let Some(blob_sidecar) = blob_sidecar.as_eip7594() {
-                for (hash_idx, match_result) in blob_sidecar
-                    .match_versioned_hashes_cells(versioned_hashes, cell_mask)
-                    .map_err(|err| BlobStoreError::Other(Box::new(err)))?
+                for (hash_idx, match_result) in
+                    match_full_sidecar_cells(blob_sidecar, versioned_hashes, cell_mask)?
                 {
                     let slot = &mut result[hash_idx];
                     if slot.is_none() {
