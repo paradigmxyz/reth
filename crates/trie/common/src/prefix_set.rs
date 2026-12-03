@@ -90,9 +90,10 @@ pub struct TriePrefixSets {
 ///
 /// Sorting and deduplication do not happen during insertion or membership checks on this mutable
 /// structure. Instead, keys are sorted and deduplicated when converting into the immutable
-/// `PrefixSet` via `freeze()`. The immutable `PrefixSet` provides `contains` and relies on the
-/// sorted and unique keys produced by `freeze()`; it does not perform additional sorting or
-/// deduplication.
+/// `PrefixSet` via `freeze()`. Insertions track whether the keys are still strictly increasing,
+/// so `freeze()` skips the sort when keys were added in order, e.g. from sorted state. The
+/// immutable `PrefixSet` provides `contains` and relies on the sorted and unique keys produced by
+/// `freeze()`; it does not perform additional sorting or deduplication.
 ///
 /// This guarantees that a `PrefixSet` constructed from a `PrefixSetMut` is always sorted and
 /// deduplicated.
@@ -108,48 +109,70 @@ pub struct TriePrefixSets {
 /// assert!(prefix_set.contains(&Nibbles::from_nibbles_unchecked([0xa, 0xb])));
 /// assert!(prefix_set.contains(&Nibbles::from_nibbles_unchecked([0xa, 0xb, 0xc])));
 /// ```
-#[derive(PartialEq, Eq, Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 pub struct PrefixSetMut {
     /// Flag indicating that any entry should be considered changed.
     /// If set, the keys will be discarded.
     all: bool,
+    /// Whether `keys` is strictly increasing, i.e. already sorted and deduplicated. Every
+    /// mutation of `keys` keeps it up to date.
+    sorted_unique: bool,
     keys: Vec<Nibbles>,
 }
+
+impl Default for PrefixSetMut {
+    fn default() -> Self {
+        Self { all: false, sorted_unique: true, keys: Vec::new() }
+    }
+}
+
+impl PartialEq for PrefixSetMut {
+    fn eq(&self, other: &Self) -> bool {
+        // `sorted_unique` is derived from `keys`.
+        self.all == other.all && self.keys == other.keys
+    }
+}
+
+impl Eq for PrefixSetMut {}
 
 impl<I> From<I> for PrefixSetMut
 where
     I: IntoIterator<Item = Nibbles>,
 {
     fn from(value: I) -> Self {
-        Self { all: false, keys: value.into_iter().collect() }
+        let keys: Vec<Nibbles> = value.into_iter().collect();
+        Self { all: false, sorted_unique: is_strictly_increasing(&keys), keys }
     }
 }
 
 impl PrefixSetMut {
     /// Create [`PrefixSetMut`] with pre-allocated capacity.
     pub fn with_capacity(capacity: usize) -> Self {
-        Self { all: false, keys: Vec::with_capacity(capacity) }
+        Self { all: false, sorted_unique: true, keys: Vec::with_capacity(capacity) }
     }
 
     /// Create [`PrefixSetMut`] that considers all key changed.
     pub const fn all() -> Self {
-        Self { all: true, keys: Vec::new() }
+        Self { all: true, sorted_unique: true, keys: Vec::new() }
     }
 
     /// Inserts the given `nibbles` into the set.
     pub fn insert(&mut self, nibbles: Nibbles) {
+        if self.sorted_unique {
+            self.sorted_unique = self.keys.last().is_none_or(|last| *last < nibbles);
+        }
         self.keys.push(nibbles);
     }
 
     /// Extend prefix set with contents of another prefix set.
-    pub fn extend(&mut self, other: Self) {
-        self.all |= other.all;
-        self.keys.extend(other.keys);
+    pub fn extend(&mut self, mut other: Self) {
+        self.append(&mut other);
     }
 
     /// Extend prefix set with contents of another prefix set by reference.
     pub fn extend_ref(&mut self, other: &Self) {
         self.all |= other.all;
+        self.sorted_unique = self.is_sorted_unique_with(other);
         self.keys.extend(other.keys.iter().copied());
     }
 
@@ -157,6 +180,8 @@ impl PrefixSetMut {
     pub fn append(&mut self, other: &mut Self) {
         self.all |= other.all;
         other.all = false;
+        self.sorted_unique = self.is_sorted_unique_with(other);
+        other.sorted_unique = true;
         self.keys.append(&mut other.keys);
     }
 
@@ -165,7 +190,27 @@ impl PrefixSetMut {
     where
         I: IntoIterator<Item = Nibbles>,
     {
-        self.keys.extend(keys);
+        let keys = keys.into_iter();
+        self.keys.reserve(keys.size_hint().0);
+        for key in keys {
+            self.insert(key);
+        }
+    }
+
+    /// Returns whether `freeze` can skip sorting and deduplicating the keys.
+    #[cfg(test)]
+    pub(crate) const fn is_sorted_unique(&self) -> bool {
+        self.sorted_unique
+    }
+
+    /// Returns whether the keys of `self` followed by the keys of `other` are strictly
+    /// increasing.
+    fn is_sorted_unique_with(&self, other: &Self) -> bool {
+        match (self.keys.last(), other.keys.first()) {
+            (_, None) => self.sorted_unique,
+            (None, Some(_)) => other.sorted_unique,
+            (Some(last), Some(first)) => self.sorted_unique && other.sorted_unique && last < first,
+        }
     }
 
     /// Returns an iterator over all currently retained keys.
@@ -186,6 +231,7 @@ impl PrefixSetMut {
     /// Clears the inner vec for reuse, setting `all` to `false`.
     pub fn clear(&mut self) {
         self.all = false;
+        self.sorted_unique = true;
         self.keys.clear();
     }
 
@@ -194,13 +240,20 @@ impl PrefixSetMut {
     /// If not yet sorted, the elements will be sorted and deduplicated.
     pub fn freeze(mut self) -> PrefixSet {
         if !self.all {
-            self.keys.sort_unstable();
-            self.keys.dedup();
+            if !self.sorted_unique {
+                self.keys.sort_unstable();
+                self.keys.dedup();
+            }
             // Shrink after deduplication to release unused capacity.
             self.keys.shrink_to_fit();
         }
         PrefixSet::new(self.all, self.keys)
     }
+}
+
+/// Returns whether `keys` is strictly increasing, i.e. sorted and free of duplicates.
+fn is_strictly_increasing(keys: &[Nibbles]) -> bool {
+    keys.windows(2).all(|pair| pair[0] < pair[1])
 }
 
 impl<'a> IntoIterator for &'a PrefixSetMut {
@@ -516,5 +569,114 @@ mod tests {
         assert_eq!(frozen.storage_prefix_sets[&storage_account].slice(), &[storage_path]);
         assert!(frozen.destroyed_accounts.contains(&destroyed_account));
         assert_eq!(other.account_prefix_set.len(), 1);
+    }
+
+    /// Asserts that the sortedness flag is only set for strictly increasing keys, and that
+    /// freezing yields the same keys as sorting and deduplicating them.
+    fn assert_freezes_like_reference(set: &PrefixSetMut) {
+        if set.sorted_unique {
+            assert!(is_strictly_increasing(&set.keys), "keys flagged sorted: {:?}", set.keys);
+        }
+        let mut expected = set.keys.clone();
+        expected.sort_unstable();
+        expected.dedup();
+        let frozen = set.clone().freeze();
+        if set.all {
+            assert!(frozen.all());
+        } else {
+            assert_eq!(frozen.slice(), expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn test_sorted_insertions_skip_sort_and_unsorted_are_detected() {
+        let a = Nibbles::from_nibbles([1]);
+        let b = Nibbles::from_nibbles([1, 2]);
+        let c = Nibbles::from_nibbles([2]);
+
+        let mut set = PrefixSetMut::default();
+        set.extend_keys([a, b, c]);
+        assert!(set.sorted_unique);
+        assert_freezes_like_reference(&set);
+
+        set.insert(c);
+        assert!(!set.sorted_unique, "duplicate must clear the flag");
+        assert_freezes_like_reference(&set);
+
+        assert!(PrefixSetMut::from([a, b, c]).sorted_unique);
+        assert!(!PrefixSetMut::from([b, a]).sorted_unique);
+
+        let mut sorted = PrefixSetMut::from([a, b]);
+        sorted.extend_ref(&PrefixSetMut::from([c]));
+        assert!(sorted.sorted_unique);
+        sorted.extend_ref(&PrefixSetMut::from([c]));
+        assert!(!sorted.sorted_unique, "overlapping extension must clear the flag");
+        assert_freezes_like_reference(&sorted);
+
+        let mut appended = PrefixSetMut::from([c]);
+        let mut other = PrefixSetMut::from([a]);
+        appended.append(&mut other);
+        assert!(!appended.sorted_unique);
+        assert!(other.sorted_unique && other.keys.is_empty());
+        assert_freezes_like_reference(&appended);
+
+        appended.clear();
+        assert!(appended.sorted_unique);
+        assert_eq!(appended, PrefixSetMut::default());
+    }
+
+    /// Small deterministic xorshift generator for the randomized test below.
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, bound: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % bound
+        }
+
+        /// Returns a key from a small domain, so duplicates and prefixes of other keys are common.
+        fn key(&mut self) -> Nibbles {
+            let len = 1 + self.below(3) as usize;
+            Nibbles::from_nibbles_unchecked(
+                (0..len).map(|_| self.below(3) as u8).collect::<Vec<_>>(),
+            )
+        }
+
+        /// Returns sorted keys, with duplicates half of the time.
+        fn sorted_keys(&mut self) -> Vec<Nibbles> {
+            let mut keys = (0..self.below(5)).map(|_| self.key()).collect::<Vec<_>>();
+            keys.sort_unstable();
+            if self.below(2) == 0 {
+                keys.dedup();
+            }
+            keys
+        }
+    }
+
+    #[test]
+    fn test_random_mutations_freeze_like_reference() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..500 {
+            let mut set = PrefixSetMut::default();
+            for _ in 0..rng.below(8) {
+                match rng.below(8) {
+                    0 => set.insert(rng.key()),
+                    1 => set.extend_keys(rng.sorted_keys()),
+                    2 => set.extend(PrefixSetMut::from(rng.sorted_keys())),
+                    3 => set.extend_ref(&PrefixSetMut::from(rng.sorted_keys())),
+                    4 => {
+                        let mut other = PrefixSetMut::from(rng.sorted_keys());
+                        set.append(&mut other);
+                        assert!(other.is_empty() && other.sorted_unique);
+                    }
+                    5 => set = PrefixSetMut::from(rng.sorted_keys()),
+                    6 => set.clear(),
+                    _ => set.extend_keys(rng.sorted_keys().into_iter().rev()),
+                }
+                assert_freezes_like_reference(&set);
+            }
+        }
     }
 }

@@ -24,6 +24,7 @@ use reth_trie::{
     HashedPostStateSorted, HashedStorageSorted, StateRoot,
 };
 use reth_trie_common::{
+    prefix_set::TriePrefixSets,
     updates::{StorageTrieUpdatesSorted, TrieUpdatesSorted},
     BranchNodeCompact, Nibbles, TrieInputSorted,
 };
@@ -343,15 +344,7 @@ where
     }
     Arc::make_mut(&mut overlay.state).extend_ref_and_sort(&segment_state_reverts);
 
-    let segment_trie_reverts = StateRoot::new(
-        InMemoryTrieCursorFactory::new(state_trie_provider, overlay.nodes.as_ref()),
-        HashedPostStateCursorFactory::new(state_trie_provider, overlay.state.as_ref()),
-    )
-    .with_prefix_sets(prefixes)
-    .root_with_updates()
-    .map_err(ProviderError::other)?
-    .1
-    .into_sorted();
+    let segment_trie_reverts = overlay_trie_updates(state_trie_provider, overlay, prefixes)?;
 
     // A path missing from the calculated reverts has the same value at both segment ends, so
     // its newest forward update is also its value before the segment. Merging the forward
@@ -367,6 +360,36 @@ where
     }
 
     Ok(())
+}
+
+/// Calculates the trie updates of the state trie with `overlay` applied, over the keys in
+/// `prefixes`.
+///
+/// Without overlay nodes the in-memory trie cursor layer only adds overhead, so the state trie is
+/// read directly.
+fn overlay_trie_updates<StateTrieProvider>(
+    state_trie_provider: &StateTrieProvider,
+    overlay: &TrieInputSorted,
+    prefixes: TriePrefixSets,
+) -> Result<TrieUpdatesSorted, ProviderError>
+where
+    StateTrieProvider: TrieCursorFactory + HashedCursorFactory,
+{
+    let hashed_cursor_factory =
+        HashedPostStateCursorFactory::new(state_trie_provider, overlay.state.as_ref());
+    let updates = if overlay.nodes.is_empty() {
+        StateRoot::new(state_trie_provider, hashed_cursor_factory)
+            .with_prefix_sets(prefixes)
+            .root_with_updates()
+    } else {
+        StateRoot::new(
+            InMemoryTrieCursorFactory::new(state_trie_provider, overlay.nodes.as_ref()),
+            hashed_cursor_factory,
+        )
+        .with_prefix_sets(prefixes)
+        .root_with_updates()
+    };
+    Ok(updates.map_err(ProviderError::other)?.1.into_sorted())
 }
 
 /// Rewinds `blocks` one block at a time, newest first.
@@ -720,15 +743,7 @@ where
 
     let prefixes = collected.state.construct_prefix_sets().freeze();
     Arc::make_mut(&mut overlay.state).extend_ref_and_sort(&collected.state);
-    let mut gap_trie_reverts = StateRoot::new(
-        InMemoryTrieCursorFactory::new(state_trie_provider, overlay.nodes.as_ref()),
-        HashedPostStateCursorFactory::new(state_trie_provider, overlay.state.as_ref()),
-    )
-    .with_prefix_sets(prefixes)
-    .root_with_updates()
-    .map_err(ProviderError::other)?
-    .1
-    .into_sorted();
+    let mut gap_trie_reverts = overlay_trie_updates(state_trie_provider, overlay, prefixes)?;
 
     if let Some(end_state) = end_state {
         let end_state_factory = HashedPostStateCursorFactory::new(state_trie_provider, &*end_state);
