@@ -40,7 +40,7 @@ use crate::{
 use jsonrpsee_core::{server::ResponseStream, RpcResult};
 use jsonrpsee_test_utils::{
     helpers::*,
-    mocks::{Id, StatusCode},
+    mocks::{Id, StatusCode, WebSocketTestClient},
     TimeoutFutureExt,
 };
 use jsonrpsee_types::{ErrorCode, ErrorObjectOwned};
@@ -1141,6 +1141,28 @@ async fn http_streaming_method_aborts_after_failure() {
     let error = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error"}}"#;
     let length = format!("content-length: {}\r\n", error.len());
     assert!(response.contains(&length) && response.ends_with(error), "{response}");
+
+    handle.stop().unwrap();
+    handle.stopped().with_default_timeout().await.unwrap();
+}
+
+#[tokio::test]
+async fn streamed_failure_is_an_error_in_batches_and_over_ws() {
+    init_logger();
+    let (addr, handle) = streaming_server(Arc::new(Notify::new())).await;
+    let error = r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error"}}"#;
+
+    // A batch entry and a WebSocket response are sent whole, so a failure past the bytes the
+    // server buffers is still an error.
+    let req = r#"[{"jsonrpc":"2.0","method":"stream_fails","id":1}]"#;
+    let response =
+        http_request(req.into(), to_http_uri(addr)).with_default_timeout().await.unwrap().unwrap();
+    assert_eq!(response.body, format!("[{error}]"));
+
+    let mut client = WebSocketTestClient::new(addr).with_default_timeout().await.unwrap().unwrap();
+    let req = r#"{"jsonrpc":"2.0","method":"stream_fails","id":1}"#;
+    let response = client.send_request_text(req).with_default_timeout().await.unwrap().unwrap();
+    assert_eq!(response, error);
 
     handle.stop().unwrap();
     handle.stopped().with_default_timeout().await.unwrap();
