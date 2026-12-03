@@ -471,6 +471,47 @@ async fn test_simulate_v1_withdrawals_limit() -> eyre::Result<()> {
     Ok(())
 }
 
+/// `eth_simulateV1` uses base fee overrides that a block can hold and rejects larger ones.
+#[tokio::test]
+async fn test_simulate_v1_base_fee_override_bounds() -> eyre::Result<()> {
+    let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
+    let provider = node.rpc_provider();
+
+    // Returns the base fee.
+    let base_fee = Address::with_last_byte(0x42);
+    let block = |fee: U256| {
+        SimBlock::default()
+            .with_state_overrides(StateOverride::from_iter([(
+                base_fee,
+                AccountOverride::default().with_code(bytes!("485f5260205ff3")),
+            )]))
+            .with_block_overrides(BlockOverrides { base_fee: Some(fee), ..Default::default() })
+            .call(TransactionRequest::default().to(base_fee))
+    };
+
+    let max = U256::from(u64::MAX);
+    let payload = SimulatePayload::default().extend(block(max));
+    let result: Vec<SimulatedBlock> =
+        provider.raw_request("eth_simulateV1".into(), (&payload, "latest")).await?;
+    assert_eq!(result[0].inner.header.base_fee_per_gas, Some(u64::MAX));
+    assert!(result[0].calls[0].status);
+    assert_eq!(U256::from_be_slice(&result[0].calls[0].return_data), max);
+
+    let mut payload = SimulatePayload::default().extend(block(max + U256::ONE));
+    for validation in [false, true] {
+        payload.validation = validation;
+        let err = provider
+            .raw_request::<_, Vec<SimulatedBlock>>("eth_simulateV1".into(), (&payload, "latest"))
+            .await
+            .unwrap_err();
+        let err = err.as_error_resp().expect("expected JSON-RPC error response");
+        assert_eq!(err.code, -32602);
+        assert_eq!(err.message, "baseFeePerGas override exceeds u64::MAX");
+    }
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_simulate_v1_explicit_gas_over_remaining_block_gas_errors() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();

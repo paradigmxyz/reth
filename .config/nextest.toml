@@ -284,7 +284,7 @@ not (
     test(=eth::core::tests::call_allowance_respects_rpc_gas_cap) or
     test(=eth::core::tests::call_converts_request_once_as_sent) or
     test(=eth::core::tests::call_many_methods_limit_calls_and_share_gas_cap) or
-    test(=eth::core::tests::call_preserves_block_number_and_saturates_fee_overrides) or
+    test(=eth::core::tests::call_preserves_block_number_and_fee_overrides) or
     test(=eth::core::tests::create_access_list_excludes_authorization_authorities) or
     test(=eth::core::tests::create_access_list_gas_includes_generated_list) or
     test(=eth::core::tests::create_access_list_permit_stays_with_blocking_task) or
