@@ -224,16 +224,16 @@ fn sort_proof_nodes(nodes: &mut [ProofTrieNode]) -> &mut [ProofTrieNode] {
 }
 
 /// Reject a non-branch record at an extension's child path before changing the arena.
-/// The remaining proof nodes must be sorted by path.
 /// A missing child is valid: its reference remains blinded until a later proof.
 fn validate_extension_child(
     node: &ProofTrieNode,
-    children: &[ProofTrieNode],
+    child: Option<&ProofTrieNode>,
 ) -> SparseTrieResult<()> {
     if let TrieNode::Extension(extension) = &node.node &&
-        let Ok(index) =
-            children.binary_search_by_key(&node.path.join(&extension.key), |child| child.path) &&
-        !matches!(children[index].node, TrieNode::Branch(_))
+        child.is_some_and(|child| {
+            child.path == node.path.join(&extension.key) &&
+                !matches!(child.node, TrieNode::Branch(_))
+        })
     {
         return Err(SparseTrieErrorKind::Reveal {
             path: node.path,
@@ -2610,7 +2610,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
             !nodes.is_empty() && nodes[0].path.is_empty(),
             "calculator root batch must contain the root at the empty path"
         );
-        validate_extension_child(&nodes[0], &nodes[1..])?;
+        validate_extension_child(&nodes[0], nodes.get(1))?;
         let extension_child = take_extension_child(nodes, 0);
         let root = mem::replace(&mut nodes[0], ProofTrieNode::empty());
         self.upper_arena[self.root] =
@@ -2641,7 +2641,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
         // Sort nodes lexicographically by path.
         let nodes = sort_proof_nodes(nodes);
         for (index, node) in nodes.iter().enumerate() {
-            validate_extension_child(node, &nodes[index + 1..])?;
+            validate_extension_child(node, nodes.get(index + 1))?;
         }
 
         let threshold = self.parallelism_thresholds.min_revealed_nodes;
