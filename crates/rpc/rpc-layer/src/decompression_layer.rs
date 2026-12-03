@@ -484,6 +484,7 @@ mod tests {
         assert_eq!(permits.available_permits(), 0);
 
         // A request queued behind the stalled one shares its deadline instead of waiting forever.
+        let start = tokio::time::Instant::now();
         let (queued_request, _) = build_pending_compressed_request("gzip");
         let mut queued_service = service.clone();
         let queued =
@@ -493,6 +494,7 @@ mod tests {
         tokio::time::advance(DECOMPRESSION_BODY_READ_TIMEOUT).await;
         assert_eq!(slow.await.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
         assert_eq!(queued.await.unwrap().status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(start.elapsed(), DECOMPRESSION_BODY_READ_TIMEOUT);
         assert_eq!(permits.available_permits(), 1);
 
         let mut fast_service = service;
