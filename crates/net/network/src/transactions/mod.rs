@@ -62,7 +62,7 @@ use alloy_rlp::Encodable;
 use constants::SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE;
 use futures::{stream::FuturesUnordered, Future, StreamExt};
 use reth_eth_wire::{
-    BroadcastPoolTransactions, Cells, EthNetworkPrimitives, EthVersion, GetCells,
+    BroadcastPoolTransactions, Cells, DisconnectReason, EthNetworkPrimitives, EthVersion, GetCells,
     GetPooledTransactions, LazyEncoded, LazyEncodedTransaction, NetworkPrimitives,
     NewPooledTransactionHashes, NewPooledTransactionHashes66, NewPooledTransactionHashes68,
     NewPooledTransactionHashes72, PooledTransactions, Transactions,
@@ -1715,9 +1715,11 @@ where
             }
             FetchEvent::AnnouncementMismatch { peer_id } => {
                 // The announced type and size let peers make us fetch what we didn't agree to,
-                // so a mismatch is a protocol violation.
+                // so a mismatch is a protocol violation. The session is closed here already, so
+                // announcements it sends before the disconnect lands are ignored.
+                self.on_peer_session_closed(&peer_id);
                 self.report_peer(peer_id, ReputationChangeKind::BadAnnouncement);
-                self.network.disconnect_peer(peer_id);
+                self.network.disconnect_peer_with_reason(peer_id, DisconnectReason::ProtocolBreach);
             }
         }
     }

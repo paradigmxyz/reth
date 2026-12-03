@@ -279,6 +279,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_contradicting_its_announcement_is_not_fetched_from_again() {
+        let txs = pooled_txs(2);
+        let mut harness = TxFetchHarness::new([PEER_A]).await;
+
+        let NewPooledTransactionHashes::Eth68(mut announcement) = tx_announcement(&txs[..1]) else {
+            unreachable!("the harness announces over eth/68")
+        };
+        // well beyond the size tolerance
+        announcement.sizes[0] += 1024;
+        harness.announce(PEER_A, NewPooledTransactionHashes::Eth68(announcement));
+        harness.poll_until_idle();
+        let request = harness.take_requests().pop().unwrap();
+        request.response.send(Ok(PooledTransactions(txs[..1].to_vec()))).unwrap();
+        harness.poll_until_idle();
+
+        // announcements the session sends before its disconnect lands are ignored
+        harness.announce(PEER_A, tx_announcement(&txs[1..]));
+        harness.poll_until_idle();
+        assert!(harness.take_requests().is_empty());
+        assert_eq!(harness.num_tracked_hashes(), 0);
+        assert!(harness.pool().get_all(txs.iter().map(|tx| *tx.tx_hash()).collect()).is_empty());
+    }
+
+    #[tokio::test]
     async fn responses_are_processed_across_polls() {
         // one request per peer, more than the manager processes per poll iteration
         let peers = (1..=64).map(peer).collect::<Vec<_>>();

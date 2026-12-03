@@ -82,7 +82,7 @@ use std::{
     task::{ready, Context, Poll},
 };
 use tokio::sync::{mpsc::error::TrySendError, oneshot};
-use tracing::trace;
+use tracing::{trace, warn};
 
 /// Maximum live entries inspected in a global fallback eviction search.
 const MAX_EVICTION_ATTEMPTS: usize = 8;
@@ -829,6 +829,9 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                 requested_set.extend(requested.iter().copied().zip(announced));
                 let unsolicited =
                     verify_response(&mut transactions, &requested_set, &mut delivered);
+                if unsolicited > 0 {
+                    self.metrics.unsolicited_transactions.increment(unsolicited as u64);
+                }
                 // A response that contradicts the announcement fails as a whole, so the hashes are
                 // retried with other candidates.
                 mismatched = contradicts_announcement(&transactions, &requested_set);
@@ -846,7 +849,11 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         self.scratch_delivered = delivered;
 
         if mismatched {
-            trace!(target: "net::tx",
+            // A response from a closed session must not retire the peer's current session.
+            if self.peer_keys.get(&peer_id) != Some(&key) {
+                return FetchEvent::FetchError { peer_id, error: RequestError::BadResponse }
+            }
+            warn!(target: "net::tx",
                 peer_id=format!("{peer_id:#}"),
                 "received transactions in `PooledTransactions` response that don't match their announced type or size"
             );
@@ -859,7 +866,6 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         match outcome {
             Ok((transactions, unsolicited)) => {
                 if unsolicited > 0 {
-                    self.metrics.unsolicited_transactions.increment(unsolicited as u64);
                     trace!(target: "net::tx",
                         peer_id=format!("{peer_id:#}"),
                         unsolicited,
@@ -1308,17 +1314,24 @@ impl TxEntry {
 #[derive(Debug, Clone, Copy)]
 struct Candidate {
     peer: PeerKey,
-    /// The size the peer announced for the transaction, 0 if unknown, with
-    /// [`Self::QUEUED`] set while the hash is in the peer's queue.
-    size_and_queued: u32,
-    // The transaction type the peer announced, if the announcement carried metadata.
-    tx_type: Option<u8>,
+    /// The announced type and size of the transaction, if the announcement carried them, with
+    /// [`Self::QUEUED`] set while the hash is in the peer's queue. See [`Self::TYPE_SHIFT`].
+    packed: u32,
 }
 
 impl Candidate {
-    /// Marks the hash as queued for the peer. Announced sizes are clamped below this bit, which
-    /// no transaction reaches, so a clamped size still mismatches.
+    /// Marks the hash as queued for the peer.
     const QUEUED: u32 = 1 << 31;
+
+    /// Marks that the announcement carried a type and size.
+    const ANNOUNCED: u32 = 1 << 30;
+
+    /// The announced type is stored above this bit and the size below it. Larger sizes are
+    /// clamped, and so are the sizes they are compared with.
+    const TYPE_SHIFT: u32 = 22;
+
+    /// The largest size that is stored as is.
+    const MAX_SIZE: usize = (1 << Self::TYPE_SHIFT) - 1;
 
     /// Bytes an announced size may be off by, to tolerate encoding differences between clients.
     const SIZE_TOLERANCE: usize = 8;
@@ -1326,44 +1339,66 @@ impl Candidate {
     /// A candidate that has the hash queued.
     const fn queued(peer: PeerKey, metadata: Option<TransactionMetadata>) -> Self {
         let mut candidate = Self::unqueued(peer, metadata);
-        candidate.size_and_queued |= Self::QUEUED;
+        candidate.packed |= Self::QUEUED;
         candidate
     }
 
     /// A candidate that doesn't have the hash queued.
     const fn unqueued(peer: PeerKey, metadata: Option<TransactionMetadata>) -> Self {
-        let mut candidate = Self { peer, size_and_queued: 0, tx_type: None };
+        let mut candidate = Self { peer, packed: 0 };
         candidate.set_metadata(metadata);
         candidate
     }
 
     const fn is_queued(&self) -> bool {
-        self.size_and_queued & Self::QUEUED != 0
+        self.packed & Self::QUEUED != 0
     }
 
     const fn set_queued(&mut self, queued: bool) {
         if queued {
-            self.size_and_queued |= Self::QUEUED;
+            self.packed |= Self::QUEUED;
         } else {
-            self.size_and_queued &= !Self::QUEUED;
+            self.packed &= !Self::QUEUED;
         }
     }
 
     const fn set_metadata(&mut self, metadata: Option<TransactionMetadata>) {
-        let (tx_type, size) = match metadata {
+        let announced = match metadata {
             Some(TransactionMetadata { tx_type, size }) => {
-                let max = !Self::QUEUED as usize;
-                (Some(tx_type), if size > max { max } else { size } as u32)
+                Self::ANNOUNCED |
+                    (tx_type as u32) << Self::TYPE_SHIFT |
+                    Self::clamp_size(size) as u32
             }
-            None => (None, 0),
+            None => 0,
         };
-        self.tx_type = tx_type;
-        self.size_and_queued = (self.size_and_queued & Self::QUEUED) | size;
+        self.packed = (self.packed & Self::QUEUED) | announced;
+    }
+
+    // Returns the announced type, if the announcement carried one.
+    const fn tx_type(&self) -> Option<u8> {
+        if self.packed & Self::ANNOUNCED == 0 {
+            None
+        } else {
+            Some((self.packed >> Self::TYPE_SHIFT) as u8)
+        }
+    }
+
+    // Returns the announced size, 0 if unknown.
+    const fn size(&self) -> usize {
+        (self.packed & Self::MAX_SIZE as u32) as usize
+    }
+
+    const fn clamp_size(size: usize) -> usize {
+        if size > Self::MAX_SIZE {
+            Self::MAX_SIZE
+        } else {
+            size
+        }
     }
 
     /// Returns the size to account for when packing the hash into a request to this peer.
     const fn request_size(&self) -> usize {
-        let size = (self.size_and_queued & !Self::QUEUED) as usize;
+        let size = self.size();
         if size == 0 {
             AVERAGE_BYTE_SIZE_TX_ENCODED
         } else if size > SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE {
@@ -1376,9 +1411,9 @@ impl Candidate {
     /// Returns `false` if `tx` differs from the announced type or size. eth/72 peers announce
     /// and serve blob transactions without their blobs, so both sizes are of the same encoding.
     fn matches<T: SignedTransaction>(&self, tx: &T) -> bool {
-        self.tx_type.is_none_or(|tx_type| {
-            let size = (self.size_and_queued & !Self::QUEUED) as usize;
-            tx_type == tx.ty() && size.abs_diff(tx.encode_2718_len()) <= Self::SIZE_TOLERANCE
+        self.tx_type().is_none_or(|tx_type| {
+            let size = Self::clamp_size(tx.encode_2718_len());
+            tx_type == tx.ty() && self.size().abs_diff(size) <= Self::SIZE_TOLERANCE
         })
     }
 }
@@ -2083,8 +2118,9 @@ mod tests {
         let txs = pooled_txs(1);
         let size = txs[0].encode_2718_len();
 
-        // sizes off by up to 8 bytes are tolerated
-        for announced in [size, size + 8, size - 8] {
+        // sizes off by up to the tolerance are accepted
+        for announced in [size, size + Candidate::SIZE_TOLERANCE, size - Candidate::SIZE_TOLERANCE]
+        {
             let mut rig = Rig::new();
             let peer_a = peer(1);
             rig.add_peer(peer_a);
@@ -2106,7 +2142,8 @@ mod tests {
         let txs = pooled_txs(1);
         let hash = *txs[0].tx_hash();
         let size = txs[0].encode_2718_len();
-        let wrong_size = TransactionMetadata { tx_type: 2, size: size + 9 };
+        let wrong_size =
+            TransactionMetadata { tx_type: 2, size: size + Candidate::SIZE_TOLERANCE + 1 };
         let wrong_type = TransactionMetadata { tx_type: 0, size };
 
         for metadata in [wrong_size, wrong_type] {
@@ -2134,32 +2171,62 @@ mod tests {
 
     #[test]
     fn response_is_checked_against_the_announcement_it_was_requested_with() {
-        let txs = pooled_txs(1);
-        let hash = *txs[0].tx_hash();
+        let txs = pooled_txs(2);
+        let hashes = hashes_of(&txs);
         let size = txs[0].encode_2718_len();
 
-        for disconnect in [true, false] {
+        for reconnect in [false, true] {
             let mut rig = Rig::new();
             let peer_a = peer(1);
             rig.add_peer(peer_a);
-            rig.announce_with_sizes(peer_a, [(hash, size + 9)]);
+            rig.announce_with_sizes(peer_a, [(hashes[0], size + Candidate::SIZE_TOLERANCE + 1)]);
             rig.dispatch();
             let (_, response) = rig.take_request(peer_a).unwrap();
-            response.send(Ok(PooledTransactions(txs.clone()))).unwrap();
+            response.send(Ok(PooledTransactions(txs[..1].to_vec()))).unwrap();
 
-            // the session closes, or the peer corrects its announcement, before the buffered
-            // response is processed
-            if disconnect {
+            // Before the buffered response is processed, the peer either corrects its
+            // announcement, or its session closes and a new one announces another hash.
+            if reconnect {
                 rig.fetcher.on_peer_disconnected(&peer_a);
+                rig.announce(peer_a, &hashes[1..]);
             } else {
-                rig.announce_with_sizes(peer_a, [(hash, size)]);
+                rig.announce_with_sizes(peer_a, [(hashes[0], size)]);
             }
+
             let event = rig.next_event().unwrap();
-            assert!(
-                matches!(event, FetchEvent::AnnouncementMismatch { peer_id } if peer_id == peer_a),
-                "disconnect: {disconnect}"
-            );
+            if reconnect {
+                // the stale response is rejected without retiring the new session
+                assert!(matches!(
+                    event,
+                    FetchEvent::FetchError { peer_id, error: RequestError::BadResponse }
+                        if peer_id == peer_a
+                ));
+                assert_eq!(rig.fetcher.queued_hashes(&peer_a), hashes[1..]);
+            } else {
+                assert!(matches!(
+                    event,
+                    FetchEvent::AnnouncementMismatch { peer_id } if peer_id == peer_a
+                ));
+            }
         }
+    }
+
+    #[test]
+    fn candidate_packs_announced_metadata_next_to_the_queued_bit() {
+        let key = PeerKey(0);
+        let metadata = TransactionMetadata { tx_type: 3, size: 131_072 };
+        let mut candidate = Candidate::queued(key, Some(metadata));
+        assert_eq!((candidate.tx_type(), candidate.size()), (Some(3), 131_072));
+        assert!(candidate.is_queued());
+
+        candidate.set_queued(false);
+        candidate.set_metadata(Some(TransactionMetadata { tx_type: 2, size: usize::MAX }));
+        assert_eq!((candidate.tx_type(), candidate.size()), (Some(2), Candidate::MAX_SIZE));
+        assert!(!candidate.is_queued());
+
+        candidate.set_metadata(None);
+        assert_eq!((candidate.tx_type(), candidate.size()), (None, 0));
+        assert_eq!(size_of::<Candidate>(), 8);
     }
 
     #[test]
@@ -2171,7 +2238,10 @@ mod tests {
         let hashes = hashes_of(&txs);
         rig.announce_with_sizes(
             peer_a,
-            [(hashes[0], txs[0].encode_2718_len() + 9), (hashes[1], txs[1].encode_2718_len())],
+            [
+                (hashes[0], txs[0].encode_2718_len() + Candidate::SIZE_TOLERANCE + 1),
+                (hashes[1], txs[1].encode_2718_len()),
+            ],
         );
         rig.dispatch_with_budget(1);
 
