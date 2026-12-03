@@ -12,12 +12,12 @@
 //! and `https://hoodi.era.nimbus.team/` for hoodi to keep the tests efficient.
 
 use reth_era::{
-    common::file_ops::{EraFileFormat, StreamReader, StreamWriter},
+    common::file_ops::{EraFileFormat, EraFileId, StreamReader, StreamWriter},
     era::{
         file::{EraFile, EraReader, EraWriter},
         types::{
             consensus::{CompressedBeaconState, CompressedSignedBeaconBlock},
-            group::{EraGroup, EraId},
+            group::EraGroup,
         },
     },
 };
@@ -35,6 +35,11 @@ async fn test_era_file_roundtrip(
     println!("\nTesting roundtrip for file: {filename}");
 
     let original_file = downloader.open_era_file(filename, network).await?;
+    let original_bytes = std::fs::read(downloader.download_file(filename, network).await?)?;
+
+    // The hash isn't derived on read, so only the era number can match the file name.
+    let era_number: u64 = filename.split('-').nth(1).expect("era number in file name").parse()?;
+    assert_eq!(original_file.id.era_number(), era_number, "{filename} read back as another era");
 
     if original_file.group.is_genesis() {
         println!("Genesis era detected, using special handling");
@@ -53,6 +58,7 @@ async fn test_era_file_roundtrip(
             let mut writer = EraWriter::new(&mut buffer);
             writer.write_file(&original_file)?;
         }
+        assert!(buffer == original_bytes, "{filename} should be byte-identical after rewrite");
 
         let reader = EraReader::new(Cursor::new(&buffer));
         let roundtrip_file = reader.read(network.to_string())?;
@@ -75,6 +81,7 @@ async fn test_era_file_roundtrip(
         let mut writer = EraWriter::new(&mut buffer);
         writer.write_file(&original_file)?;
     }
+    assert!(buffer == original_bytes, "{filename} should be byte-identical after rewrite");
 
     // Read back from buffer
     let reader = EraReader::new(Cursor::new(&buffer));
@@ -175,8 +182,7 @@ async fn test_era_file_roundtrip(
         )
     };
 
-    let (start_slot, slot_count) = new_group.slot_range();
-    let new_file = EraFile::new(new_group, EraId::new(network, start_slot, slot_count));
+    let new_file = EraFile::new(new_group, roundtrip_file.id);
 
     let mut reconstructed_buffer = Vec::new();
     {

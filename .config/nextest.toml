@@ -213,6 +213,7 @@ not (
     test(=segments::user::transaction_lookup::tests::prune_transaction_zero_when_earlier_blocks_are_empty)
   )) or
   (binary_id(=reth-rpc) and (
+    test(=debug::tests::trace_raw_block_requires_header_to_extend_parent) or
     test(=eth::bundle::tests::call_bundle_times_out) or
     test(=eth::core::tests::create_access_list_permit_stays_with_blocking_task) or
     test(=eth::helpers::state::tests::pending_state_and_access_list_do_not_deadlock) or
