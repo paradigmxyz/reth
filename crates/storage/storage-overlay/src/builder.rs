@@ -596,12 +596,13 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                 // are exact reverts down to the anchor's trie; without them they are the in-memory
                 // nodes up to Finish (or nothing when the trie is already at Finish), and the
                 // prefix sets cover every key that differs from the anchor.
+                let mut known_state_reverts = None;
                 let base_trie_updates = if trie_changesets {
                     let _guard = debug_span!(target: "storage::overlay", "retrieving_trie_reverts")
                         .entered();
                     let start = Instant::now();
-                    let accumulated_reverts =
-                        self.overlay_manager.changeset_cache().get_or_compute_range(
+                    let (accumulated_reverts, state_reverts) =
+                        self.overlay_manager.changeset_cache().get_or_compute_range_with_state(
                             provider,
                             revert_blocks.clone(),
                             state_trie_tip_block,
@@ -615,6 +616,7 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                             },
                         )?;
                     retrieve_trie_reverts_duration = start.elapsed();
+                    known_state_reverts = state_reverts;
                     accumulated_reverts
                 } else if state_trie_tip_block == finish_tip_block {
                     retrieve_trie_reverts_duration = Duration::ZERO;
@@ -652,7 +654,14 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                         debug_span!(target: "storage::overlay", "retrieving_hashed_state_reverts")
                             .entered();
                     let start = Instant::now();
-                    let res = HashedPostStateSorted::from_reverts(provider, revert_blocks)?;
+                    // Reuse the hashed state reverts accumulated while computing (or cached with)
+                    // the trie reverts of the same range instead of re-reading the changesets.
+                    let res = match known_state_reverts {
+                        Some(state) => state,
+                        None => {
+                            Arc::new(HashedPostStateSorted::from_reverts(provider, revert_blocks)?)
+                        }
+                    };
                     retrieve_hashed_state_reverts_duration = start.elapsed();
                     res
                 };
@@ -681,10 +690,10 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                 let hashed_state_updates = if hashed_state_reverts.is_empty() {
                     overlay_state
                 } else if !overlay_state.is_empty() {
-                    hashed_state_reverts.extend_ref_and_sort(&overlay_state);
-                    Arc::new(hashed_state_reverts)
+                    Arc::make_mut(&mut hashed_state_reverts).extend_ref_and_sort(&overlay_state);
+                    hashed_state_reverts
                 } else {
-                    Arc::new(hashed_state_reverts)
+                    hashed_state_reverts
                 };
 
                 // Without trie changesets the trie nodes still describe Finish, so every key whose

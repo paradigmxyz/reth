@@ -77,13 +77,52 @@ where
     Provider: ChangeSetReader + StorageChangeSetReader,
     StateTrieProvider: TrieCursorFactory + HashedCursorFactory,
 {
+    compute_range_trie_changesets_with_state(
+        provider,
+        state_trie_provider,
+        forward_updates,
+        range,
+        db_tip_block,
+        suffix_reverts,
+        None,
+    )
+    .map(|(reverts, _)| reverts)
+}
+
+/// Same as [`compute_range_trie_changesets_with_suffix`], additionally returning the hashed state
+/// reverts of `range` (equal to `HashedPostStateSorted::from_reverts(provider, range)`) when they
+/// are accumulated as a by-product, i.e. when `range` ends at `db_tip_block`.
+///
+/// `suffix_state_reverts`, when given with `suffix_reverts`, must be the hashed state reverts of
+/// `range.end() + 1..=db_tip_block`, as this function returns them for that range. They are used
+/// instead of reading and hashing the changesets of the blocks above `range`.
+///
+/// Callers that need both the trie and the hashed state reverts of a range can use this to avoid
+/// reading and hashing the changesets of the range twice.
+///
+/// # Errors
+///
+/// Same as [`compute_range_trie_changesets`].
+pub fn compute_range_trie_changesets_with_state<Provider, StateTrieProvider>(
+    provider: &Provider,
+    state_trie_provider: &StateTrieProvider,
+    forward_updates: &[(BlockNumber, Arc<TrieUpdatesSorted>)],
+    range: RangeInclusive<BlockNumber>,
+    db_tip_block: BlockNumber,
+    suffix_reverts: Option<&TrieUpdatesSorted>,
+    suffix_state_reverts: Option<&HashedPostStateSorted>,
+) -> Result<(TrieUpdatesSorted, Option<HashedPostStateSorted>), ProviderError>
+where
+    Provider: ChangeSetReader + StorageChangeSetReader,
+    StateTrieProvider: TrieCursorFactory + HashedCursorFactory,
+{
     debug_assert!(
         forward_updates.is_sorted_by(|(a, _), (b, _)| a < b),
         "forward updates must have strictly increasing block numbers"
     );
 
     if range.is_empty() {
-        return Ok(TrieUpdatesSorted::default())
+        return Ok((TrieUpdatesSorted::default(), None))
     }
 
     let start_block = *range.start();
@@ -105,15 +144,19 @@ where
     );
 
     let mut overlay = TrieInputSorted::default();
+    let rewound_from_tip = end_block == db_tip_block;
     // Rewind later blocks to reconstruct the trie at the end of the requested range.
     if end_block < db_tip_block {
         if let Some(suffix_reverts) = suffix_reverts {
             // The suffix reverts are exactly the trie nodes the rewind below would accumulate,
             // so only the hashed state needs to be reverted.
-            overlay.state = Arc::new(HashedPostStateSorted::from_reverts(
-                provider,
-                (end_block + 1)..=db_tip_block,
-            )?);
+            overlay.state = match suffix_state_reverts {
+                Some(suffix_state_reverts) => Arc::new(suffix_state_reverts.clone()),
+                None => Arc::new(HashedPostStateSorted::from_reverts(
+                    provider,
+                    (end_block + 1)..=db_tip_block,
+                )?),
+            };
             overlay.nodes = Arc::new(suffix_reverts.clone());
         } else {
             rewind_trie_range(
@@ -137,6 +180,10 @@ where
         &mut reverts,
     )?;
     let reverts = reverts.expect("revert collection is enabled");
+    // Rewinding directly from the tip, `overlay.state` holds exactly the hashed state reverts of
+    // the range: each older segment's reverts extend it, taking precedence over newer ones.
+    let state_reverts = rewound_from_tip
+        .then(|| Arc::try_unwrap(overlay.state).unwrap_or_else(|arc| (*arc).clone()));
 
     debug!(
         target: "trie::changesets",
@@ -147,7 +194,7 @@ where
         "Computed range trie changesets successfully"
     );
 
-    Ok(reverts)
+    Ok((reverts, state_reverts))
 }
 
 /// Rewinds the current state and trie views, accumulating changesets when `reverts` is `Some`.
