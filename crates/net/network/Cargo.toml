@@ -165,7 +165,6 @@ test-utils = [
     "dep:reth-evm-ethereum",
     "reth-evm-ethereum?/test-utils",
     "reth-tasks/test-utils",
-    "reth-concurrency/test-utils",
     "reth-stages-types/test-utils",
     "reth-trie/test-utils",
     "reth-evm/test-utils",

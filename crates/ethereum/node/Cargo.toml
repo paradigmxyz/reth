@@ -209,5 +209,4 @@ test-utils = [
     "reth-stages-api/test-utils",
     "reth-payload-builder/test-utils",
     "reth-chain-state/test-utils",
-    "reth-concurrency/test-utils",
 ]

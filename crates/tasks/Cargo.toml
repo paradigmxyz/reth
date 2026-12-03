@@ -42,5 +42,5 @@ reth-concurrency = { workspace = true, features = ["async-test"] }
 
 [features]
 rayon = ["dep:crossbeam-utils", "pin-project"]
-test-utils = ["reth-concurrency/test-utils"]
+test-utils = []
 fuzz = ["reth-concurrency/fuzz", "reth-concurrency/async-test", "dep:shuttle"]

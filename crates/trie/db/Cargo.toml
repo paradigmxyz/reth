@@ -65,7 +65,6 @@ serde = [
     "evm2/serde",
 ]
 test-utils = [
-    "reth-concurrency/test-utils",
     "reth-trie-common/test-utils",
     "reth-primitives-traits/test-utils",
     "reth-chainspec/test-utils",

@@ -141,5 +141,4 @@ test-utils = [
     "reth-ethereum-primitives?/test-utils",
     "reth-evm-ethereum/test-utils",
     "reth-tasks/test-utils",
-    "reth-concurrency/test-utils",
 ]

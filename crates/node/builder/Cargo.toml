@@ -159,7 +159,6 @@ test-utils = [
     "reth-node-ethereum/test-utils",
     "reth-primitives-traits/test-utils",
     "reth-tasks/test-utils",
-    "reth-concurrency/test-utils",
 ]
 trie-debug = [
     "reth-engine-tree/trie-debug",

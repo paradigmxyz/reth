@@ -56,5 +56,4 @@ test-utils = [
     "reth-concurrency/async",
     "reth-execution-cache/test-utils",
     "reth-trie-parallel/test-utils",
-    "reth-concurrency/test-utils",
 ]

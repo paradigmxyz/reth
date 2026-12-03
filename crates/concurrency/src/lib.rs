@@ -9,9 +9,9 @@
 #[cfg(all(feature = "fuzz", dst))]
 use parking_lot as _;
 #[cfg(all(feature = "fuzz", dst))]
+use quanta as _;
+#[cfg(all(feature = "fuzz", dst))]
 use rayon as _;
-#[cfg(all(feature = "fast-time", feature = "fuzz", dst))]
-use reth_primitives_traits as _;
 
 #[cfg(feature = "std")]
 use once_cell as _;

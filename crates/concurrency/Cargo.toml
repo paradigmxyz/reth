@@ -14,10 +14,8 @@ workspace = true
 [dependencies]
 once_cell.workspace = true
 
-# fast-time
-reth-primitives-traits = { workspace = true, optional = true }
-
 # std
+quanta = { workspace = true, optional = true }
 reth-concurrency-macros = { workspace = true, optional = true }
 crossbeam-channel = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
@@ -39,10 +37,10 @@ tokio = { workspace = true, optional = true, features = ["rt", "sync", "time", "
 tokio = { workspace = true, optional = true, features = ["rt-multi-thread"] }
 
 [features]
-default = ["std", "fast-time"]
+default = ["std"]
 std = [
     "dep:reth-concurrency-macros",
-    "reth-primitives-traits?/std",
+    "dep:quanta",
     "once_cell/std",
     "dep:crossbeam-channel",
     "dep:rayon",
@@ -58,9 +56,6 @@ fuzz = [
     "shuttle-parking_lot/shuttle",
     "shuttle-tokio?/shuttle",
 ]
-# Keep the chain-primitives clock adapter out of generic async host dependencies.
-fast-time = ["std", "dep:reth-primitives-traits"]
-test-utils = ["fast-time", "reth-primitives-traits/test-utils"]
 async = [
     "std",
     "dep:tokio",

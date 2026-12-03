@@ -120,7 +120,6 @@ test-utils = [
     "reth-evm-ethereum/test-utils",
     "reth-tasks/test-utils",
     "reth-transaction-pool/test-utils",
-    "reth-concurrency/test-utils",
 ]
 arbitrary = [
     "proptest",

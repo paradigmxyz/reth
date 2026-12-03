@@ -47,7 +47,6 @@ test-case.workspace = true
 [features]
 default = ["std"]
 test-utils = [
-    "reth-concurrency/test-utils",
     "reth-consensus/test-utils",
     "parking_lot",
     "reth-network-types/test-utils",
