@@ -608,6 +608,7 @@ where
         + StorageChangeSetReader
         + BlockNumReader,
 {
+    #[allow(clippy::clone_on_copy)]
     fn basic_account(&self, address: &Address) -> ProviderResult<Option<Account>> {
         let (overlay, historical_fallback) = self.execution_overlay()?;
         if let Some(account) = overlay.accounts().get(address) {
@@ -624,7 +625,7 @@ where
                     .accounts
                     .binary_search_by(|(key, _)| key.cmp(&hashed_address))
                 {
-                    Ok(index) => Ok(state_reverts.accounts[index].1),
+                    Ok(index) => Ok(state_reverts.accounts[index].1.clone()),
                     Err(_) => self.basic_account_from_db_hashed(address, hashed_address),
                 }
             }

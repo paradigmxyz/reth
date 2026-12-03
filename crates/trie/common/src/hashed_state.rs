@@ -1637,6 +1637,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::clone_on_copy)]
     fn test_sorted_construct_prefix_sets_matches_reference() {
         let key = |byte: u8| B256::with_last_byte(byte);
         let account = Some(Account { nonce: 1, ..Default::default() });
@@ -1647,7 +1648,7 @@ mod tests {
         let cases = [
             // Storage addresses before, between, equal to and after the accounts.
             HashedPostStateSorted::new(
-                vec![(key(3), account), (key(5), None), (key(7), account)],
+                vec![(key(3), account.clone()), (key(5), None), (key(7), account.clone())],
                 B256Map::from_iter([
                     (key(1), storage(&[1, 2])),
                     (key(4), storage(&[9])),
@@ -1662,10 +1663,13 @@ mod tests {
                 B256Map::from_iter([(key(2), storage(&[1])), (key(1), storage(&[2]))]),
             ),
             // Accounts only.
-            HashedPostStateSorted::new(vec![(key(1), None), (key(2), account)], B256Map::default()),
+            HashedPostStateSorted::new(
+                vec![(key(1), None), (key(2), account.clone())],
+                B256Map::default(),
+            ),
             // Accounts and slots out of order are still sorted and deduplicated on freeze.
             HashedPostStateSorted::new(
-                vec![(key(7), account), (key(3), None), (key(7), account)],
+                vec![(key(7), account.clone()), (key(3), None), (key(7), account)],
                 B256Map::from_iter([(key(3), storage(&[4, 1, 4])), (key(8), storage(&[2]))]),
             ),
             HashedPostStateSorted::default(),

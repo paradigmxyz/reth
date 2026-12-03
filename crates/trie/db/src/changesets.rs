@@ -1564,6 +1564,7 @@ mod tests {
     /// state and trie after the last one. Hashed keys are clustered around shared prefixes so that
     /// stored branch nodes appear and disappear between blocks. Accounts are created, updated,
     /// destroyed (wiping their storage), and destroyed and re-created in the same block.
+    #[allow(clippy::clone_on_copy)]
     fn write_history<Provider>(provider: &Provider, seed: u64, n_blocks: u64)
     where
         Provider: DBProvider<Tx: DbTxMut> + TrieWriter + StorageSettingsCache,
@@ -1632,7 +1633,7 @@ mod tests {
                 if old.info != new.info {
                     tx.put::<tables::AccountChangeSets>(
                         block,
-                        AccountBeforeTx { address: *address, info: old.info },
+                        AccountBeforeTx { address: *address, info: old.info.clone() },
                     )
                     .unwrap();
                 }
@@ -1656,8 +1657,8 @@ mod tests {
 
         for (address, account) in &state {
             let hashed_address = keccak256(address);
-            if let Some(info) = account.info {
-                tx.put::<tables::HashedAccounts>(hashed_address, info).unwrap();
+            if let Some(info) = &account.info {
+                tx.put::<tables::HashedAccounts>(hashed_address, info.clone()).unwrap();
             }
             for (slot, value) in &account.storage {
                 tx.put::<tables::HashedStorages>(
