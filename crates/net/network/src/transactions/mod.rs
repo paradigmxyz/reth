@@ -84,7 +84,10 @@ use reth_primitives_traits::{InMemorySize, SignedTransaction};
 use reth_tokio_util::EventStream;
 use reth_transaction_pool::{
     blobstore::BlobCellAvailability,
-    error::{PoolError, PoolErrorKind, PoolResult},
+    error::{
+        Eip4844PoolTransactionError, InvalidPoolTransactionError, PoolError, PoolErrorKind,
+        PoolResult,
+    },
     AddedTransactionOutcome, GetPooledTransactionLimit, PoolTransaction, PropagateKind,
     PropagatedTransactions, TransactionPool, ValidPoolTransaction,
 };
@@ -387,13 +390,11 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     pending_pool_imports_info: PendingPoolImportsInfo,
     /// Bad imports.
     bad_imports: LruCache<TxHash, FbBuildHasher<32>>,
-    /// Blob transactions whose cells passed the check and whose import is in flight while the
-    /// previous nonce of their sender wasn't pooled, with the peer that sent each body, so one the
-    /// pool turns away for a nonce gap can be retried.
+    /// Blob transactions whose sender's previous nonce wasn't pooled, kept while their import runs
+    /// so a nonce gap can be retried.
     importing_blob_txs: B256Map<VerifiedBlobTx<Pool::Transaction>>,
-    /// Blob transactions the pool turned away because the previous nonce of their sender was
-    /// missing, by sender and nonce, imported again once that nonce is. Checks finish in any
-    /// order, so a sender's next transaction can reach the pool first.
+    /// Blob transactions turned away for a nonce gap, by sender and nonce, imported again once the
+    /// previous nonce is, since cell checks finish in any order.
     nonce_gapped_blob_txs: LruMap<(Address, u64), VerifiedBlobTx<Pool::Transaction>>,
     /// All the connected peers.
     peers: HashMap<PeerId, PeerMetadata<N>, FbBuildHasher<64>>,
@@ -1614,9 +1615,12 @@ where
                 }
                 Err(err) => {
                     let importing = self.importing_blob_txs.remove(&err.hash);
+                    // A nonce too low has no previous nonce to wait for.
                     let nonce_gap = matches!(
                         &err.kind,
-                        PoolErrorKind::InvalidTransaction(err) if err.is_nonce_gap()
+                        PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Eip4844(
+                            Eip4844PoolTransactionError::Eip4844NonceGap
+                        ))
                     );
                     self.on_bad_import(err);
                     if nonce_gap && let Some((peer_id, tx)) = importing {
@@ -1825,7 +1829,7 @@ where
         // We don't expect this buffer to be large, since only pending transactions are
         // emitted here.
         let mut new_txs = Vec::new();
-        let maybe_more_pending_txns = match this.pending_transactions.poll_recv_many(
+        let mut maybe_more_pending_txns = match this.pending_transactions.poll_recv_many(
             cx,
             &mut new_txs,
             SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE,
@@ -1848,6 +1852,13 @@ where
             Poll::Pending => false,
         };
         if !new_txs.is_empty() {
+            // A previous nonce added outside this manager, e.g. over RPC, lets a blob transaction
+            // waiting for it through too. Its import needs another poll to register its waker.
+            let imports = this.pool_imports.len();
+            for hash in &new_txs {
+                this.import_next_nonce_gapped(*hash, None);
+            }
+            maybe_more_pending_txns |= this.pool_imports.len() > imports;
             this.on_new_pending_transactions(new_txs);
         }
 
@@ -2600,6 +2611,7 @@ mod tests {
         error::{RequestError, RequestResult},
         sync::{NetworkSyncUpdater, SyncState},
     };
+    use reth_primitives_traits::transaction::error::InvalidTransactionError;
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
@@ -3132,6 +3144,26 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn blob_tx_turned_away_for_a_nonce_gap_follows_a_previous_nonce_added_elsewhere() {
+        let (mut tx_manager, _network) = new_tx_manager().await;
+        let first = MockTransaction::eip4844();
+        let second = first.next();
+        import_verified(&mut tx_manager, second.clone()).await;
+        assert!(!tx_manager.nonce_gapped_blob_txs.is_empty());
+
+        // The previous nonce arrives over RPC, not through the manager's imports.
+        let pool = tx_manager.pool.clone();
+        let mut pending = pool.pending_transactions_listener();
+        tokio::spawn(tx_manager);
+        pool.add_external_transaction(first).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pending.recv().await.unwrap() != *second.hash() {}
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn blob_tx_turned_away_for_a_nonce_gap_retries_if_its_previous_nonce_arrived() {
         let (mut tx_manager, _network) = new_tx_manager().await;
         let first = MockTransaction::eip4844();
@@ -3157,6 +3189,45 @@ mod tests {
 
         tx_manager.import_verified_blob_transactions(vec![(PeerId::ZERO, second)]);
         assert!(tx_manager.importing_blob_txs.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blob_tx_with_a_nonce_too_low_is_not_kept_for_a_retry() {
+        let (mut tx_manager, _network) = new_tx_manager().await;
+        let second = MockTransaction::eip4844().next();
+        tx_manager.import_verified_blob_transactions(vec![(PeerId::ZERO, second.clone())]);
+        assert!(!tx_manager.importing_blob_txs.is_empty());
+
+        // Both nonces were mined while the cells of the second transaction were checked.
+        let err = PoolError::new(
+            *second.hash(),
+            InvalidPoolTransactionError::Consensus(InvalidTransactionError::NonceNotConsistent {
+                tx: second.nonce(),
+                state: second.nonce() + 1,
+            }),
+        );
+        tx_manager.on_batch_import_result(vec![Err(err)]);
+        assert!(tx_manager.importing_blob_txs.is_empty());
+        assert!(tx_manager.nonce_gapped_blob_txs.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blob_txs_checked_together_are_imported_in_nonce_order() {
+        let (mut tx_manager, _network) = new_tx_manager().await;
+        let first = MockTransaction::eip4844();
+        let second = first.next();
+
+        tx_manager.import_verified_blob_transactions(vec![
+            (PeerId::ZERO, second.clone()),
+            (PeerId::ZERO, first),
+        ]);
+        let results = tx_manager.pool_imports.next().await.unwrap();
+        assert!(results.iter().all(Result::is_ok));
+        tx_manager.on_batch_import_result(results);
+        // Neither a retry nor a kept copy is left behind.
+        assert!(tx_manager.pool_imports.is_empty());
+        assert!(tx_manager.importing_blob_txs.is_empty());
+        assert!(tx_manager.pool.contains(second.hash()));
     }
 
     #[tokio::test(flavor = "multi_thread")]
