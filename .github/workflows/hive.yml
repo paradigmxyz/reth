@@ -119,6 +119,8 @@ jobs:
             include:
               # failures tracked at https://github.com/paradigmxyz/reth/issues/14825
               - PingLargeRequestID
+          - sim: devp2p
+            limit: "^snap2$"
           - sim: ethereum/engine
             limit: engine-exchange-capabilities
           - sim: ethereum/engine
