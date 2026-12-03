@@ -987,7 +987,7 @@ fn hashed_storage_cursor_is_storage_empty() {
 // for 65+ blocks (triggers the collapse path).
 // ======================================================================
 
-#[test]
+#[reth_concurrency::test]
 fn state_root_via_layered_matches_merged_for_65_plus_layers() {
     use reth_trie::StateRoot;
 
@@ -1066,7 +1066,7 @@ fn state_root_via_layered_matches_merged_for_65_plus_layers() {
 }
 
 /// Also test with exactly 64 layers (no collapse path) to ensure consistency.
-#[test]
+#[reth_concurrency::test]
 fn state_root_via_layered_matches_merged_for_64_layers() {
     use reth_trie::StateRoot;
 

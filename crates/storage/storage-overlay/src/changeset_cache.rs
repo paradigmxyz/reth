@@ -2159,7 +2159,7 @@ mod tests {
         assert!(cache.get(&key_b).is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn get_or_compute_range_layers_rejects_past_finish() {
         // A cache hit whose end_block exceeds finish.number must return
         // InsufficientChangesets, not stale data.
