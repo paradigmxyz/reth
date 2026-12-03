@@ -2,7 +2,7 @@ use alloy_eips::{
     eip4895::{Withdrawal, Withdrawals, GWEI_TO_WEI},
     eip7825::MAX_TX_GAS_LIMIT_OSAKA,
 };
-use alloy_primitives::{address, b256, bytes, Address, U256};
+use alloy_primitives::{address, b256, bytes, Address, B256, U256};
 use alloy_provider::Provider;
 use alloy_rpc_types_eth::{
     simulate::{SimBlock, SimulatePayload, SimulatedBlock},
@@ -13,6 +13,9 @@ use reth_chainspec::{EthereumHardfork, ForkCondition};
 use reth_e2e_test_utils::{test_chain_spec_builder, E2ETestSetupExt};
 use reth_node_ethereum::EthereumNode;
 use std::sync::Arc;
+
+/// Versioned hash for the blob calls in these tests.
+const BLOB_HASH: B256 = b256!("0x0100000000000000000000000000000000000000000000000000000000000001");
 
 #[tokio::test]
 async fn test_simulate_v1_transfer_logs_across_amsterdam() -> eyre::Result<()> {
@@ -511,7 +514,6 @@ async fn test_simulate_v1_validation_error_codes() -> eyre::Result<()> {
             .max_priority_fee_per_gas(0)
             .nonce(5)
     };
-    let blob_hash = b256!("0x0100000000000000000000000000000000000000000000000000000000000001");
     let state_overrides = || {
         StateOverridesBuilder::default()
             .with_balance(from, U256::from(u64::MAX))
@@ -531,7 +533,7 @@ async fn test_simulate_v1_validation_error_codes() -> eyre::Result<()> {
         ),
         (
             "default blob fee too low",
-            TransactionRequest { blob_versioned_hashes: Some(vec![blob_hash]), ..tx() },
+            TransactionRequest { blob_versioned_hashes: Some(vec![BLOB_HASH]), ..tx() },
             -32003,
             "max fee per blob gas less than block blob gas fee",
         ),
@@ -633,9 +635,7 @@ async fn test_simulate_v1_blob_call_without_max_fee_per_blob_gas() -> eyre::Resu
     let from = address!("0xc000000000000000000000000000000000000000");
     let to = address!("0xc100000000000000000000000000000000000000");
     let tx = TransactionRequest {
-        blob_versioned_hashes: Some(vec![b256!(
-            "0x0100000000000000000000000000000000000000000000000000000000000001"
-        )]),
+        blob_versioned_hashes: Some(vec![BLOB_HASH]),
         ..TransactionRequest::default().from(from).to(to)
     };
     let state_overrides = StateOverride::from_iter([
@@ -643,9 +643,8 @@ async fn test_simulate_v1_blob_call_without_max_fee_per_blob_gas() -> eyre::Resu
         // ORIGIN BALANCE PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN
         (to, AccountOverride::default().with_code(bytes!("0x32315f5260205ff3"))),
     ]);
-    let payload = SimulatePayload::default()
-        .with_full_transactions()
-        .extend(SimBlock::default().with_state_overrides(state_overrides).call(tx));
+    let block = SimBlock::default().with_state_overrides(state_overrides).call(tx);
+    let payload = SimulatePayload::default().with_full_transactions().extend(block.clone());
 
     let result: Vec<SimulatedBlock> =
         provider.raw_request("eth_simulateV1".into(), (&payload, "latest")).await?;
@@ -656,6 +655,20 @@ async fn test_simulate_v1_blob_call_without_max_fee_per_blob_gas() -> eyre::Resu
     assert_eq!(tx.max_fee_per_blob_gas(), Some(0));
     // No blob fee is charged.
     assert_eq!(U256::from_be_slice(&result[0].calls[0].return_data), U256::from(u64::MAX));
+
+    // An explicit `blobBaseFee` override still applies without validation, so the default cap
+    // fails the blob fee cap check.
+    let payload = SimulatePayload::default().extend(block.with_block_overrides(BlockOverrides {
+        blob_base_fee: Some(U256::ONE),
+        ..Default::default()
+    }));
+    let err = provider
+        .raw_request::<_, Vec<SimulatedBlock>>("eth_simulateV1".into(), (&payload, "latest"))
+        .await
+        .unwrap_err();
+    let err = err.as_error_resp().expect("expected JSON-RPC error response");
+    assert_eq!(err.code, -32003);
+    assert_eq!(err.message, "max fee per blob gas less than block blob gas fee");
 
     Ok(())
 }
