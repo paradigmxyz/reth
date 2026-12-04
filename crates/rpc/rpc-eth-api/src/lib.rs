@@ -36,7 +36,7 @@ pub use reth_rpc_convert::*;
 pub use reth_rpc_eth_types::error::{
     AsEthApiError, FromEthApiError, FromEvmError, IntoEthApiError,
 };
-pub use reward_percentiles::RewardPercentiles;
+pub use reward_percentiles::BoundedRewardPercentiles;
 pub use types::{EthApiTypes, FullEthApiTypes, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction};
 
 use reth_trie_common as _;

@@ -1,68 +1,38 @@
-//! Bounded decoding of reward percentiles for `eth_feeHistory`.
+//! Bounded RPC input for `eth_feeHistory` reward percentiles.
 
 use reth_rpc_eth_types::EthApiError;
+use reth_rpc_server_types::constants::gas_oracle::MAX_REWARD_PERCENTILE_COUNT;
 use serde::{
     de::{Error as _, IgnoredAny, SeqAccess, Visitor},
     Deserialize, Deserializer, Serialize,
 };
-use serde_json::value::RawValue;
 use std::fmt;
 
-/// Reward percentiles decoded only after the configured count limit is known.
+/// Reward percentiles decoded with at most [`MAX_REWARD_PERCENTILE_COUNT`] values.
 ///
-/// RPC input borrows the raw JSON to avoid allocating an unbounded `Vec<f64>` before the
-/// handler can apply the gas oracle's limit. Serialization uses the ordinary array encoding.
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-pub enum RewardPercentiles<'a> {
-    /// Borrowed RPC input, retained until the handler applies its configured limit.
-    Raw(&'a RawValue),
-    /// Typed percentiles supplied by an internal caller.
-    Parsed(Vec<f64>),
-}
+/// This RPC decoding cap also applies when the gas oracle is configured to allow more values.
+/// Typed internal callers remain subject to the gas oracle's configured limit.
+#[derive(Clone, Debug, Serialize)]
+#[serde(transparent)]
+pub struct BoundedRewardPercentiles(pub Vec<f64>);
 
-impl From<Vec<f64>> for RewardPercentiles<'_> {
+impl From<Vec<f64>> for BoundedRewardPercentiles {
     fn from(percentiles: Vec<f64>) -> Self {
-        Self::Parsed(percentiles)
+        Self(percentiles)
     }
 }
 
-impl<'de> Deserialize<'de> for RewardPercentiles<'de> {
+impl<'de> Deserialize<'de> for BoundedRewardPercentiles {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        <&RawValue>::deserialize(deserializer).map(Self::Raw)
+        deserializer.deserialize_seq(RewardPercentilesVisitor)?.map_err(D::Error::custom)
     }
 }
 
-impl RewardPercentiles<'_> {
-    /// Returns the percentiles if their count is at most `max`.
-    ///
-    /// Malformed arrays and excessive counts return [`EthApiError::InvalidRewardPercentiles`].
-    /// The first excess value is skipped without allocating or decoding it as a number.
-    pub fn into_inner(self, max: u64) -> Result<Vec<f64>, EthApiError> {
-        match self {
-            Self::Raw(raw) => {
-                let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-                deserializer
-                    .deserialize_seq(RewardPercentilesVisitor { max })
-                    .map_err(|_| EthApiError::InvalidRewardPercentiles)
-            }
-            Self::Parsed(percentiles) => {
-                if percentiles.len() as u64 > max {
-                    return Err(EthApiError::InvalidRewardPercentiles)
-                }
-                Ok(percentiles)
-            }
-        }
-    }
-}
-
-/// Collects at most the configured number of percentiles, ignoring any excess values.
-struct RewardPercentilesVisitor {
-    max: u64,
-}
+/// Collects at most the RPC limit and skips excess elements without decoding them as numbers.
+struct RewardPercentilesVisitor;
 
 impl<'de> Visitor<'de> for RewardPercentilesVisitor {
-    type Value = Vec<f64>;
+    type Value = Result<BoundedRewardPercentiles, EthApiError>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("an array of reward percentiles")
@@ -70,72 +40,69 @@ impl<'de> Visitor<'de> for RewardPercentilesVisitor {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut percentiles = Vec::new();
-        while (percentiles.len() as u64) < self.max {
-            let Some(percentile) = seq.next_element::<f64>()? else { return Ok(percentiles) };
+        for _ in 0..MAX_REWARD_PERCENTILE_COUNT {
+            let Some(percentile) = seq.next_element()? else {
+                return Ok(Ok(BoundedRewardPercentiles(percentiles)))
+            };
             percentiles.push(percentile);
         }
 
-        // RawValue has already validated the entire array, so stop at the first excess value.
-        if seq.next_element::<IgnoredAny>()?.is_some() {
-            return Err(A::Error::custom(EthApiError::InvalidRewardPercentiles))
+        let mut exceeded = false;
+        while seq.next_element::<IgnoredAny>()?.is_some() {
+            exceeded = true;
         }
-        Ok(percentiles)
+        Ok(if exceeded {
+            Err(EthApiError::InvalidRewardPercentiles)
+        } else {
+            Ok(BoundedRewardPercentiles(percentiles))
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jsonrpsee_types::{
-        error::{ErrorObjectOwned, INVALID_PARAMS_CODE},
-        Params,
-    };
-    use reth_rpc_server_types::constants::gas_oracle::MAX_REWARD_PERCENTILE_COUNT;
-    use serde::de::value::{Error, SeqDeserializer};
-    use std::cell::Cell;
+    use jsonrpsee_types::{error::INVALID_PARAMS_CODE, Params};
 
     #[test]
-    fn borrows_rpc_input_and_preserves_serialization() {
-        let input = "[0, 50.5, 100]";
-        let parsed = serde_json::from_str::<RewardPercentiles<'_>>(input).unwrap();
-        let RewardPercentiles::Raw(raw) = &parsed else { panic!("input must be borrowed") };
-        assert_eq!(raw.get().as_ptr(), input.as_ptr());
+    fn preserves_values_and_serialization() {
+        let values = vec![0.0, 50.5, 100.0];
+        let input = serde_json::to_string(&values).unwrap();
+        let parsed = serde_json::from_str::<BoundedRewardPercentiles>(&input).unwrap();
+        assert_eq!(parsed.0, values);
         assert_eq!(serde_json::to_string(&parsed).unwrap(), input);
-        assert_eq!(parsed.into_inner(3).unwrap(), vec![0.0, 50.5, 100.0]);
-        let typed = RewardPercentiles::from(vec![0.0, 50.5, 100.0]);
-        assert_eq!(serde_json::to_string(&typed).unwrap(), "[0.0,50.5,100.0]");
-        assert_eq!(typed.into_inner(3).unwrap(), vec![0.0, 50.5, 100.0]);
+        assert_eq!(BoundedRewardPercentiles::from(values.clone()).0, values);
     }
 
     #[test]
-    fn honors_configured_limits_including_above_default() {
-        for max in [0, 1, MAX_REWARD_PERCENTILE_COUNT, MAX_REWARD_PERCENTILE_COUNT + 1] {
-            let values = vec![0.0; max as usize];
+    fn bounds_length() {
+        for count in [0, 1, MAX_REWARD_PERCENTILE_COUNT - 1, MAX_REWARD_PERCENTILE_COUNT] {
+            let values = vec![0.0; count as usize];
             let input = serde_json::to_string(&values).unwrap();
-            let parsed = serde_json::from_str::<RewardPercentiles<'_>>(&input).unwrap();
-            assert_eq!(parsed.into_inner(max).unwrap(), values);
-            assert_eq!(RewardPercentiles::from(values).into_inner(max).unwrap().len() as u64, max);
-
-            let input = serde_json::to_string(&vec![0.0; max as usize + 1]).unwrap();
-            let parsed = serde_json::from_str::<RewardPercentiles<'_>>(&input).unwrap();
-            let err: ErrorObjectOwned = parsed.into_inner(max).unwrap_err().into();
-            assert_eq!(err.code(), INVALID_PARAMS_CODE);
-            assert_eq!(err.message(), "invalid reward percentiles");
-            assert!(matches!(
-                RewardPercentiles::from(vec![0.0; max as usize + 1]).into_inner(max),
-                Err(EthApiError::InvalidRewardPercentiles)
-            ));
+            assert_eq!(serde_json::from_str::<BoundedRewardPercentiles>(&input).unwrap().0, values);
         }
+        let input =
+            serde_json::to_string(&vec![0.0; MAX_REWARD_PERCENTILE_COUNT as usize + 1]).unwrap();
+        let err = serde_json::from_str::<BoundedRewardPercentiles>(&input).unwrap_err();
+        assert_eq!(err.to_string(), "invalid reward percentiles");
+    }
+
+    #[test]
+    fn skips_excess_values_without_decoding_them() {
+        let input = format!(
+            "[{}null,{{\"nested\":[true,false]}}]",
+            "0,".repeat(MAX_REWARD_PERCENTILE_COUNT as usize)
+        );
+        let err = serde_json::from_str::<BoundedRewardPercentiles>(&input).unwrap_err();
+        assert_eq!(err.to_string(), "invalid reward percentiles");
     }
 
     #[test]
     fn rejects_malformed_percentiles() {
         for input in ["{}", "42", r#""text""#, "[null]", r#"["1"]"#, "[[0]]", "[1e400]"] {
-            let parsed = serde_json::from_str::<RewardPercentiles<'_>>(input).unwrap();
-            assert!(matches!(
-                parsed.into_inner(MAX_REWARD_PERCENTILE_COUNT),
-                Err(EthApiError::InvalidRewardPercentiles)
-            ));
+            let params = format!("[{input}]");
+            let err = Params::new(Some(&params)).one::<BoundedRewardPercentiles>().unwrap_err();
+            assert_eq!(err.code(), INVALID_PARAMS_CODE);
         }
     }
 
@@ -146,47 +113,20 @@ mod tests {
             let mut seq = params.sequence();
             seq.next::<&str>().unwrap();
             seq.next::<&str>().unwrap();
-            assert!(seq.optional_next::<RewardPercentiles<'_>>().unwrap().is_none());
+            assert!(seq.optional_next::<BoundedRewardPercentiles>().unwrap().is_none());
         }
         let params = Params::new(Some(r#"["0x1","latest",[]]"#));
         let mut seq = params.sequence();
         seq.next::<&str>().unwrap();
         seq.next::<&str>().unwrap();
-        let parsed = seq.optional_next::<RewardPercentiles<'_>>().unwrap().unwrap();
-        assert_eq!(parsed.into_inner(0).unwrap(), Vec::<f64>::new());
-    }
-
-    #[test]
-    fn rejects_large_rpc_array_without_collecting_it() {
-        let input = format!(r#"["0x1","latest",[{}0]]"#, "0,".repeat(1024 * 1024));
-        let params = Params::new(Some(&input));
-        let mut seq = params.sequence();
-        seq.next::<&str>().unwrap();
-        seq.next::<&str>().unwrap();
-        let parsed = seq.optional_next::<RewardPercentiles<'_>>().unwrap().unwrap();
-        assert!(matches!(
-            parsed.into_inner(MAX_REWARD_PERCENTILE_COUNT),
-            Err(EthApiError::InvalidRewardPercentiles)
-        ));
-    }
-
-    #[test]
-    fn stops_decoding_at_the_configured_limit() {
-        let consumed = Cell::new(0);
-        let values =
-            std::iter::repeat_n(0.0, 1_000_000).inspect(|_| consumed.set(consumed.get() + 1));
-        let err = SeqDeserializer::<_, Error>::new(values)
-            .deserialize_seq(RewardPercentilesVisitor { max: MAX_REWARD_PERCENTILE_COUNT })
-            .unwrap_err();
-        assert_eq!(err.to_string(), "invalid reward percentiles");
-        assert_eq!(consumed.get(), MAX_REWARD_PERCENTILE_COUNT + 1);
+        assert!(seq.optional_next::<BoundedRewardPercentiles>().unwrap().unwrap().0.is_empty());
     }
 
     #[test]
     fn rejects_invalid_json_after_the_count_limit() {
-        for tail in ["invalid]", "0] false"] {
+        for tail in ["invalid]", "0,]"] {
             let input = format!("[{}{tail}", "0,".repeat(MAX_REWARD_PERCENTILE_COUNT as usize));
-            let err = serde_json::from_str::<RewardPercentiles<'_>>(&input).unwrap_err();
+            let err = serde_json::from_str::<BoundedRewardPercentiles>(&input).unwrap_err();
             assert_eq!(err.classify(), serde_json::error::Category::Syntax);
         }
     }

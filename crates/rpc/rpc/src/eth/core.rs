@@ -2437,7 +2437,7 @@ mod tests {
 
     #[tokio::test]
     async fn fee_history_rpc_bounds_percentiles_with_configured_limit() {
-        for max in [0, 1, MAX_REWARD_PERCENTILE_COUNT + 1] {
+        for max in [0, 1, MAX_REWARD_PERCENTILE_COUNT, MAX_REWARD_PERCENTILE_COUNT + 1] {
             let provider = NoopProvider::<ChainSpec>::default();
             let api = EthApiBuilder::new(
                 provider.clone(),
@@ -2452,14 +2452,18 @@ mod tests {
             .build();
             let module = EthApiServer::into_rpc(api);
 
-            for count in [max, max + 1] {
+            for (block_count, count, invalid) in [
+                ("0x0", max.min(MAX_REWARD_PERCENTILE_COUNT), false),
+                ("0x1", max.min(MAX_REWARD_PERCENTILE_COUNT) + 1, true),
+                ("0x0", MAX_REWARD_PERCENTILE_COUNT + 1, true),
+            ] {
                 let request = serde_json::json!({
                     "jsonrpc": "2.0", "id": 1, "method": "eth_feeHistory",
-                    "params": ["0x0", "latest", vec![0.0; count as usize]],
+                    "params": [block_count, "latest", vec![0.0; count as usize]],
                 });
                 let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
                 let response = serde_json::from_str::<serde_json::Value>(&response).unwrap();
-                if count > max {
+                if invalid {
                     assert_eq!(
                         response["error"],
                         serde_json::json!({

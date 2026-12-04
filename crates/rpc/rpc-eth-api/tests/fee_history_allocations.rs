@@ -1,8 +1,7 @@
 //! Allocation regression for decoding oversized `eth_feeHistory` reward arrays.
 
-use jsonrpsee_types::Params;
-use reth_rpc_eth_api::RewardPercentiles;
-use reth_rpc_eth_types::{EthApiError, GasPriceOracleConfig};
+use jsonrpsee_types::{error::INVALID_PARAMS_CODE, Params};
+use reth_rpc_eth_api::BoundedRewardPercentiles;
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -51,7 +50,6 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 #[test]
 fn fee_history_decode_allocation_is_bounded() {
     let input = format!(r#"["0x1","latest",[{}0]]"#, "0,".repeat(512 * 1024));
-    let max = GasPriceOracleConfig::default().max_reward_percentile_count;
 
     ALLOCATED.store(0, Ordering::Relaxed);
     TRACK.store(true, Ordering::Relaxed);
@@ -60,11 +58,13 @@ fn fee_history_decode_allocation_is_bounded() {
         let mut seq = params.sequence();
         seq.next::<&str>().unwrap();
         seq.next::<&str>().unwrap();
-        seq.optional_next::<RewardPercentiles<'_>>().unwrap().unwrap().into_inner(max)
+        seq.optional_next::<BoundedRewardPercentiles>()
     };
     TRACK.store(false, Ordering::Relaxed);
 
-    assert!(matches!(result, Err(EthApiError::InvalidRewardPercentiles)));
+    let err = result.unwrap_err();
+    assert_eq!(err.code(), INVALID_PARAMS_CODE);
+    assert_eq!(err.message(), "invalid reward percentiles");
     let allocated = ALLOCATED.load(Ordering::Relaxed);
     assert!(allocated <= ALLOCATION_BUDGET, "decoder allocated {allocated} bytes");
 }
