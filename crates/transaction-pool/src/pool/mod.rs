@@ -1380,10 +1380,13 @@ where
     /// Inserts a blob transaction into the blob store
     fn insert_blob(&self, hash: TxHash, blob: PooledBlobSidecar) {
         debug!(target: "txpool", "[{:?}] storing blob sidecar", hash);
-        // A sampler's cells can't rebuild the blobs, so only they are stored.
-        let result = match blob.cells().filter(|cells| !cells.is_recoverable()) {
-            Some(cells) => self.blob_store.insert_cells(hash, cells.clone()),
-            None => self.blob_store.insert(hash, blob),
+        // Validation marks every cell available once it holds the blobs, so a sample with fewer
+        // stores only its cells.
+        let result = match blob.cells() {
+            Some(cells) if !blob.availability().is_full() => {
+                self.blob_store.insert_cells(hash, cells.clone())
+            }
+            _ => self.blob_store.insert(hash, blob),
         };
         if let Err(err) = result {
             warn!(target: "txpool", %err, "[{:?}] failed to insert blob", hash);
