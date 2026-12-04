@@ -8,7 +8,7 @@ use crate::engine_ssz_witness::{
     BuiltPayloadWithWitness, EngineSszWitness, PayloadStatusWithWitness,
 };
 use alloy_consensus::{Transaction, TxEnvelope};
-use alloy_eips::{eip2718::Eip2718Error, eip7685::Requests};
+use alloy_eips::eip7685::Requests;
 use alloy_primitives::{Bytes, B128, B256};
 use alloy_rpc_types_engine::{
     ssz_engine_types::{
@@ -26,7 +26,7 @@ use alloy_rpc_types_engine::{
     },
     CancunPayloadFields, ExecutionData, ExecutionPayload, ExecutionPayloadBodyV1,
     ExecutionPayloadFieldV2, ExecutionPayloadSidecar, ForkchoiceState, PayloadAttributes,
-    PayloadId, PayloadStatus, PayloadStatusEnum, PraguePayloadFields,
+    PayloadId, PayloadStatusEnum, PraguePayloadFields,
 };
 use futures::future::{BoxFuture, Either};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
@@ -34,7 +34,7 @@ use jsonrpsee::server::{HttpBody, HttpRequest, HttpResponse};
 use reth_chainspec::{EthereumHardfork, EthereumHardforks};
 use reth_engine_primitives::EngineApiValidator;
 use reth_ethereum_engine_primitives::{EthBuiltPayload, EthEngineTypes};
-use reth_payload_primitives::{EngineApiMessageVersion, PayloadOrAttributes};
+use reth_payload_primitives::EngineApiMessageVersion;
 use reth_primitives_traits::AlloyBlockHeader;
 use reth_provider::{BalProvider, BlockReader, StateProviderFactory};
 use reth_rpc::EngineApi;
@@ -238,13 +238,13 @@ pub enum EngineSszFork {
 }
 
 impl EngineSszFork {
-    const fn payloads_version(self) -> EngineApiMessageVersion {
+    const fn payloads_version(self) -> u8 {
         match self {
-            Self::Paris => EngineApiMessageVersion::V1,
-            Self::Shanghai => EngineApiMessageVersion::V2,
-            Self::Cancun => EngineApiMessageVersion::V3,
-            Self::Prague | Self::Osaka => EngineApiMessageVersion::V4,
-            Self::Amsterdam => EngineApiMessageVersion::V5,
+            Self::Paris => 1,
+            Self::Shanghai => 2,
+            Self::Cancun => 3,
+            Self::Prague | Self::Osaka => 4,
+            Self::Amsterdam => 5,
         }
     }
 
@@ -386,12 +386,12 @@ where
     }
 
     async fn new_payload(&self, fork: EngineSszFork, body: Bytes) -> HttpResponse {
-        let (payload, transaction_error) = match decode_new_payload_request(fork, &body) {
+        let payload = match decode_new_payload_request(fork, &body) {
             Ok(payload) => payload,
-            Err(err) => return payload_decode_error_response(err),
+            Err(err) => return err.into_response(ssz_response),
         };
 
-        match submit_payload(self, fork, payload, transaction_error).await {
+        match submit_payload(self, fork, payload).await {
             Ok(status) => ssz_response(status),
             Err(response) => response,
         }
@@ -406,19 +406,15 @@ where
         body: Bytes,
         witness_handler: Arc<dyn EngineSszWitness>,
     ) -> HttpResponse {
-        let (payload, transaction_error) =
-            match decode_new_payload_request(EngineSszFork::Amsterdam, &body) {
-                Ok(payload) => payload,
-                Err(err) => return payload_decode_error_response(err),
-            };
-        let status = match submit_payload(
-            self,
-            EngineSszFork::Amsterdam,
-            payload.clone(),
-            transaction_error,
-        )
-        .await
-        {
+        let payload = match decode_new_payload_request(EngineSszFork::Amsterdam, &body) {
+            Ok(payload) => payload,
+            Err(err) => {
+                return err.into_response(|status| {
+                    ssz_response(PayloadStatusWithWitness::new(status, None))
+                })
+            }
+        };
+        let status = match submit_payload(self, EngineSszFork::Amsterdam, payload.clone()).await {
             Ok(status) => status,
             Err(response) => return response,
         };
@@ -891,7 +887,6 @@ async fn submit_payload<Provider, Pool, Validator, ChainSpec>(
     engine_api: &EthEngineApi<Provider, Pool, Validator, ChainSpec>,
     fork: EngineSszFork,
     payload: ExecutionData,
-    transaction_error: Option<Eip2718Error>,
 ) -> Result<EngineSszPayloadStatus, HttpResponse>
 where
     Provider: BlockReader + StateProviderFactory + BalProvider + 'static,
@@ -899,32 +894,15 @@ where
     Validator: EngineApiValidator<EthEngineTypes>,
     ChainSpec: EthereumHardforks + Send + Sync + 'static,
 {
-    let version = fork.payloads_version();
-    let mut status = if let Some(error) = transaction_error {
-        // Preserve Engine request errors before returning a transaction validation verdict.
-        engine_api
-            .validator()
-            .validate_version_specific_fields(
-                version,
-                PayloadOrAttributes::<ExecutionData, PayloadAttributes>::from_execution_payload(
-                    &payload,
-                ),
-            )
-            .map_err(|error| engine_error_response(error.into()))?;
-        PayloadStatus::from_status(PayloadStatusEnum::Invalid {
-            validation_error: error.to_string(),
-        })
-    } else {
-        match version {
-            EngineApiMessageVersion::V1 => engine_api.new_payload_v1(payload).await,
-            EngineApiMessageVersion::V2 => engine_api.new_payload_v2(payload).await,
-            EngineApiMessageVersion::V3 => engine_api.new_payload_v3(payload).await,
-            EngineApiMessageVersion::V4 => engine_api.new_payload_v4(payload).await,
-            EngineApiMessageVersion::V5 => engine_api.new_payload_v5(payload).await,
-            _ => return Err(problem_response(STATUS_BAD_REQUEST, "unsupported-fork", None)),
-        }
-        .map_err(engine_error_response)?
-    };
+    let mut status = match fork.payloads_version() {
+        1 => engine_api.new_payload_v1(payload).await,
+        2 => engine_api.new_payload_v2(payload).await,
+        3 => engine_api.new_payload_v3(payload).await,
+        4 => engine_api.new_payload_v4(payload).await,
+        5 => engine_api.new_payload_v5(payload).await,
+        _ => return Err(problem_response(STATUS_BAD_REQUEST, "unsupported-fork", None)),
+    }
+    .map_err(engine_error_response)?;
     // The SSZ error string is bounded, truncate it rather than losing the INVALID verdict.
     if let PayloadStatusEnum::Invalid { validation_error } = &mut status.status {
         validation_error.truncate(validation_error.floor_char_boundary(MAX_ERROR_BYTES));
@@ -1127,8 +1105,46 @@ fn blob_response<T, E: std::fmt::Display>(
     }
 }
 
-fn payload_decode_error_response(error: ssz::DecodeError) -> HttpResponse {
-    problem_response(STATUS_BAD_REQUEST, "ssz-decode-error", Some(format!("{error:?}")))
+/// SSZ format errors are HTTP errors; transaction decoding failures invalidate the payload.
+#[derive(Debug)]
+enum PayloadDecodeError {
+    Ssz(ssz::DecodeError),
+    InvalidTransaction(alloy_eips::eip2718::Eip2718Error),
+}
+
+impl From<ssz::DecodeError> for PayloadDecodeError {
+    fn from(error: ssz::DecodeError) -> Self {
+        Self::Ssz(error)
+    }
+}
+
+impl PayloadDecodeError {
+    fn into_response(
+        self,
+        invalid_payload_response: impl FnOnce(EngineSszPayloadStatus) -> HttpResponse,
+    ) -> HttpResponse {
+        match self {
+            Self::Ssz(error) => {
+                problem_response(STATUS_BAD_REQUEST, "ssz-decode-error", Some(format!("{error:?}")))
+            }
+            Self::InvalidTransaction(error) => {
+                let mut validation_error = error.to_string();
+                validation_error.truncate(validation_error.floor_char_boundary(MAX_ERROR_BYTES));
+                match Bytes::from(validation_error.into_bytes()).try_into() {
+                    Ok(validation_error) => invalid_payload_response(EngineSszPayloadStatus {
+                        status: PayloadStatusKind::Invalid,
+                        latest_valid_hash: Optional::none(),
+                        validation_error: Optional::some(validation_error),
+                    }),
+                    Err(error) => problem_response(
+                        STATUS_INTERNAL_SERVER_ERROR,
+                        "internal",
+                        Some(error.to_string()),
+                    ),
+                }
+            }
+        }
+    }
 }
 
 fn check_ssz_bound(actual: usize, max: usize, field: &str) -> Result<(), ssz::DecodeError> {
@@ -1143,7 +1159,7 @@ fn check_ssz_bound(actual: usize, max: usize, field: &str) -> Result<(), ssz::De
 fn decode_new_payload_request(
     fork: EngineSszFork,
     body: &[u8],
-) -> Result<(ExecutionData, Option<Eip2718Error>), ssz::DecodeError> {
+) -> Result<ExecutionData, PayloadDecodeError> {
     let (payload, parent_root, requests): (ExecutionPayload, _, Option<Requests>) = match fork {
         EngineSszFork::Paris => {
             let envelope = ExecutionPayloadEnvelopeParis::from_ssz_bytes(body)?;
@@ -1204,10 +1220,7 @@ fn decode_new_payload_request(
         }
     }
 
-    let (versioned_hashes, transaction_error) = match calculate_versioned_hashes(&payload) {
-        Ok(hashes) => (hashes, None),
-        Err(error) => (Vec::new(), Some(error)),
-    };
+    let versioned_hashes = calculate_versioned_hashes(&payload)?;
     let sidecar = match parent_root {
         Some(parent_beacon_block_root) => {
             let cancun = CancunPayloadFields { parent_beacon_block_root, versioned_hashes };
@@ -1220,13 +1233,13 @@ fn decode_new_payload_request(
         }
         None => ExecutionPayloadSidecar::none(),
     };
-    Ok((ExecutionData::new(payload, sidecar), transaction_error))
+    Ok(ExecutionData::new(payload, sidecar))
 }
 
-fn calculate_versioned_hashes(payload: &ExecutionPayload) -> Result<Vec<B256>, Eip2718Error> {
+fn calculate_versioned_hashes(payload: &ExecutionPayload) -> Result<Vec<B256>, PayloadDecodeError> {
     let mut versioned_hashes = Vec::new();
     for transaction in payload.decoded_transactions::<TxEnvelope>() {
-        let transaction = transaction?;
+        let transaction = transaction.map_err(PayloadDecodeError::InvalidTransaction)?;
         if let Some(hashes) = transaction.blob_versioned_hashes() {
             versioned_hashes.extend_from_slice(hashes);
         }
@@ -1365,7 +1378,7 @@ mod tests {
             PayloadAttributesShanghai,
         },
         ClientCode, ClientVersionV1, ExecutionPayloadV1, ExecutionPayloadV2, ExecutionPayloadV3,
-        ForkchoiceUpdateError,
+        ForkchoiceUpdateError, PayloadStatus,
     };
     use reth_chainspec::{ChainSpecBuilder, ForkCondition, MAINNET};
     use reth_engine_primitives::{
@@ -1458,19 +1471,19 @@ mod tests {
         envelope.execution_requests = Requests::new(vec![Bytes::new(); 257]);
         assert!(matches!(
             decode_new_payload_request(EngineSszFork::Prague, &envelope.as_ssz_bytes()),
-            Err(ssz::DecodeError::BytesInvalid(_))
+            Err(PayloadDecodeError::Ssz(_))
         ));
         envelope.execution_requests = Requests::default();
         envelope.payload.payload_inner.withdrawals.push(Default::default());
         assert!(matches!(
             decode_new_payload_request(EngineSszFork::Prague, &envelope.as_ssz_bytes()),
-            Err(ssz::DecodeError::BytesInvalid(_))
+            Err(PayloadDecodeError::Ssz(_))
         ));
         envelope.payload.payload_inner.withdrawals.clear();
         envelope.payload.payload_inner.payload_inner.extra_data = vec![0; 33].into();
         assert!(matches!(
             decode_new_payload_request(EngineSszFork::Prague, &envelope.as_ssz_bytes()),
-            Err(ssz::DecodeError::BytesInvalid(_))
+            Err(PayloadDecodeError::Ssz(_))
         ));
         let shanghai = ExecutionPayloadEnvelopeShanghai {
             payload: ExecutionPayloadV2 {
@@ -1483,7 +1496,7 @@ mod tests {
         };
         assert!(matches!(
             decode_new_payload_request(EngineSszFork::Shanghai, &shanghai.as_ssz_bytes()),
-            Err(ssz::DecodeError::BytesInvalid(_))
+            Err(PayloadDecodeError::Ssz(_))
         ));
         let paris = ExecutionPayloadEnvelopeParis {
             payload: ExecutionPayloadV1 {
@@ -1496,7 +1509,7 @@ mod tests {
         };
         assert!(matches!(
             decode_new_payload_request(EngineSszFork::Paris, &paris.as_ssz_bytes()),
-            Err(ssz::DecodeError::BytesInvalid(_))
+            Err(PayloadDecodeError::Ssz(_))
         ));
     }
 

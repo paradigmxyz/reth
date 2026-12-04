@@ -80,11 +80,6 @@ impl<Provider, PayloadT: PayloadTypes, Pool, Validator, ChainSpec>
     pub fn client_version(&self) -> &ClientVersionV1 {
         &self.inner.client
     }
-
-    /// Returns the validator used by the Engine API handlers.
-    pub fn validator(&self) -> &Validator {
-        &self.inner.validator
-    }
 }
 
 impl<Provider, PayloadT, Pool, Validator, ChainSpec>
