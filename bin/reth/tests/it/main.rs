@@ -125,9 +125,10 @@ fn init_help() {
 fn init_applies_static_file_sizes() {
     let dir = tempfile::tempdir().unwrap();
     let datadir = dir.path().to_str().unwrap();
+    let prune_config = "[prune.segments]\nreceipts = { distance = 16384 }\n";
     fs::write(
         dir.path().join("reth.toml"),
-        "[static_files.blocks_per_file]\nheaders = 16384\nreceipts = 8192\n",
+        format!("{prune_config}[static_files.blocks_per_file]\nheaders = 16384\nreceipts = 8192\n"),
     )
     .unwrap();
 
@@ -148,6 +149,11 @@ fn init_applies_static_file_sizes() {
     assert!(files.join("static_file_headers_0_9999").is_file());
     assert!(files.join("static_file_receipts_0_8191").is_file());
     assert!(files.join("static_file_transactions_0_499999").is_file());
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("reth.toml"), prune_config).unwrap();
+    reth_ok(&["init", "--chain", "sepolia", "--datadir", dir.path().to_str().unwrap()]);
+    assert!(dir.path().join("static_files/static_file_receipts_0_4095").is_file());
 }
 
 #[test]
