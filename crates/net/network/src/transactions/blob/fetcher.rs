@@ -8,7 +8,8 @@
 //!
 //! As EIP-8070 allows, most transactions are only sampled: the node fetches the columns its
 //! consensus client custodies, which can't rebuild the blobs, and one extra column from a peer with
-//! every column, which is checked and then dropped.
+//! every column, which is checked and then dropped. A sample waits for two such peers, and is
+//! fetched in full if they don't announce it within two seconds.
 
 use super::{
     error::StoreError,
@@ -72,6 +73,10 @@ pub(super) const MAX_PROVIDERS_PER_TRANSACTION: usize = 16;
 
 /// Least peers announcing every column before a transaction is sampled, set by EIP-8070.
 const MIN_SAMPLE_PROVIDERS: usize = 2;
+
+/// How long a sample waits for [`MIN_SAMPLE_PROVIDERS`] peers with every column before it's
+/// fetched in full instead, as geth does.
+const SAMPLE_AVAILABILITY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long a peer has to answer a `GetCells` request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -453,9 +458,17 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     ) -> bool {
         let mut queued = false;
         let mut rng = rand::rng();
+        let now = Instant::now();
         for (&hash, pending) in &mut self.pending {
             if self.requests.len() >= MAX_INFLIGHT_REQUESTS {
                 break
+            }
+            // Fetching the data columns proves the blobs are available without those peers.
+            if matches!(pending.role, Role::Sampler { available: false, .. }) &&
+                now.duration_since(pending.created) >= SAMPLE_AVAILABILITY_TIMEOUT
+            {
+                pending.role = Role::Provider;
+                self.metrics.samples_fetched_in_full.increment(1);
             }
             // Cells are only requested once the body arrived, so a peer can't hold the fetcher
             // with cells of bodies it never sends, and their bytes are already held for them.
@@ -628,6 +641,8 @@ struct BlobFetcherMetrics {
     evicted: Counter,
     /// Transactions sampled rather than fetched in full.
     sampled: Counter,
+    /// Samples fetched in full after too few peers announced every column in time.
+    samples_fetched_in_full: Counter,
 }
 
 #[cfg(test)]
@@ -809,6 +824,29 @@ mod tests {
         // The extra column was checked, but only the custody columns are kept and announced.
         assert_eq!(tx.blob_cell_availability().unwrap().get(), custody);
         assert!(fetcher.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn sample_without_two_peers_with_every_column_is_fetched_in_full() {
+        let (tx, _) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let id = PeerId::random();
+        let (metadata, mut rx) = peer(id);
+        let peers = HashMap::from_iter([(id, metadata)]);
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        let mut cx = Context::from_waker(noop_waker_ref());
+        fetcher.announce(hash, id, BlobCellMask::ALL);
+        fetcher.pending.get_mut(&hash).unwrap().role =
+            sample_role(BlobCellMask::from_bits(0b1111 << 70));
+        assert!(fetcher.body(id, tx));
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        assert!(rx.try_recv().is_err());
+
+        // Past the wait, the only peer with every column is asked for the data columns.
+        fetcher.pending.get_mut(&hash).unwrap().created -= SAMPLE_AVAILABILITY_TIMEOUT;
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, _) = next_request(&mut rx);
+        assert_eq!(request.cell_mask(0).unwrap(), DATA_COLUMNS);
     }
 
     #[tokio::test]

@@ -11,6 +11,7 @@ use reth_transaction_pool::blobstore::DATA_COLUMNS;
 const MAX_SAMPLED_CUSTODY: usize = DATA_COLUMNS.count() - 1 - MAX_PROVIDERS_PER_TRANSACTION;
 
 /// Whether a transaction's cells are fetched in full or sampled, chosen when it's first announced.
+/// A sample that doesn't become available in time is fetched in full.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Role {
     /// Fetches the data columns, which hold the blobs.
