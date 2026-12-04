@@ -336,9 +336,9 @@ where
     }
 }
 
-/// Buffers committed chains and emits them once they are finalized and canonical.
-///
-/// Ends with an error when canonical notifications were missed, since a lost reorg can't be undone.
+// Buffers committed chains and emits them once they are finalized and canonical.
+//
+// Ends with an error when canonical notifications were missed, since a lost reorg can't be undone.
 async fn finalized_chain_notifications<N: NodePrimitives>(
     sink: SubscriptionSink,
     mut canon_stream: impl Stream<Item = Result<CanonStateNotification<N>, BroadcastStreamRecvError>>
@@ -395,7 +395,7 @@ async fn finalized_chain_notifications<N: NodePrimitives>(
     Ok(())
 }
 
-/// Committed chains waiting until they are finalized and canonical.
+// Committed chains waiting until they are finalized and canonical.
 #[derive(Debug, Default)]
 struct FinalizedChainBuffer<N: NodePrimitives> {
     // Undelivered chains in canonical order.
@@ -474,12 +474,12 @@ impl<N: NodePrimitives> FinalizedChainBuffer<N> {
     }
 }
 
-/// Blocks of a shared chain below and from a split point; empty sides are `None`.
+// Blocks of a shared chain below and from a split point; empty sides are `None`.
 type ChainHalves<N> = (Option<Arc<Chain<N>>>, Option<Arc<Chain<N>>>);
 
-/// Splits a shared chain into the blocks below `at` and from `at` onwards.
-///
-/// Clones the chain only when both sides are non-empty.
+// Splits a shared chain into the blocks below `at` and from `at` onwards.
+//
+// Clones the chain only when both sides are non-empty.
 fn split_chain<N: NodePrimitives>(chain: Arc<Chain<N>>, at: BlockNumber) -> ChainHalves<N> {
     if at <= chain.first().number() {
         return (None, Some(chain))
@@ -491,7 +491,7 @@ fn split_chain<N: NodePrimitives>(chain: Arc<Chain<N>>, at: BlockNumber) -> Chai
     (lower.map(Arc::new), higher.map(Arc::new))
 }
 
-/// Returns the first block of `chain` that is not canonical, or `None` if all of it is.
+// Returns the first block of `chain` that is not canonical, or `None` if all of it is.
 fn first_noncanonical_block<N: NodePrimitives>(
     provider: &impl BlockHashReader,
     chain: &Chain<N>,
@@ -508,9 +508,9 @@ fn first_noncanonical_block<N: NodePrimitives>(
     Ok(None)
 }
 
-/// Returns whether `block` is canonical.
-///
-/// Only asked at or below the finalized block, so a missing hash is a lookup error, not a fork.
+// Returns whether `block` is canonical.
+//
+// Only asked at or below the finalized block, so a missing hash is a lookup error, not a fork.
 fn is_canonical(provider: &impl BlockHashReader, block: NumHash) -> ProviderResult<bool> {
     let hash = provider
         .block_hash(block.number)?
