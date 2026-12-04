@@ -375,14 +375,18 @@ where
         self.pool.as_ref()
     }
 
-    /// Set a new request handler that's connected to the peer's network
+    /// Set a new request handler that's connected to the peer's network, serving cells from the
+    /// peer's pool if it has one.
     pub fn install_request_handler(&mut self)
     where
         C: BalProvider,
     {
         let (tx, rx) = channel(ETH_REQUEST_CHANNEL_CAPACITY);
         self.network.set_eth_request_handler(tx);
-        let request_handler = EthRequestHandler::new(self.client.clone(), rx);
+        let mut request_handler = EthRequestHandler::new(self.client.clone(), rx);
+        if let Some(pool) = &self.pool {
+            request_handler = request_handler.with_blob_store(pool.blob_store());
+        }
         self.request_handler = Some(request_handler);
     }
 
