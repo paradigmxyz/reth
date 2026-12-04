@@ -84,4 +84,5 @@ account-ext = [
     "evm2/account-ext",
     "reth-execution-types/account-ext",
     "reth-trie-common/account-ext",
+    "evm2-inspectors/account-ext",
 ]

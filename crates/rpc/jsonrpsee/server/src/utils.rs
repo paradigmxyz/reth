@@ -55,6 +55,10 @@ const BODY_CHUNK_SIZE: usize = 64 * 1024;
 /// Default for how long a connection may take to send its first request.
 pub(crate) const DEFAULT_FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default timeout for reading a request body after its head has arrived, matching the
+/// compressed-body read timeout.
+pub(crate) const DEFAULT_REQUEST_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long an accept loop pauses after `accept` fails for a reason that outlasts the attempt.
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
 

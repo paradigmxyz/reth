@@ -17,6 +17,9 @@ use tokio::{
 /// Downloaded index page filename
 const INDEX_HTML_FILE: &str = "index.html";
 
+/// Write buffer for archive downloads, batching small HTTP chunks into fewer file writes.
+const DOWNLOAD_WRITE_BUFFER_SIZE: usize = 64 * 1024;
+
 /// Accesses the network over HTTP.
 pub trait HttpClient {
     /// Makes an HTTP GET request to `url`. Returns a stream of response body bytes.
@@ -96,15 +99,17 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
             let mut actual_checksum: eyre::Result<_>;
             loop {
                 actual_checksum = async {
-                    let mut file = File::create(&tmp_path).await?;
+                    let file = File::create(&tmp_path).await?;
+                    let mut writer = io::BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_SIZE, file);
                     let mut stream = client.get(url.clone()).await?;
                     let mut hasher = Sha256::new();
 
                     while let Some(item) = stream.next().await.transpose()? {
-                        io::copy(&mut item.as_ref(), &mut file).await?;
+                        writer.write_all(&item).await?;
                         hasher.update(item);
                     }
 
+                    writer.flush().await?;
                     Ok(hasher.finalize().to_vec())
                 }
                 .await;
