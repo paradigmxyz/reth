@@ -570,8 +570,8 @@ impl FinalizedBlockTracker {
     }
 }
 
-/// Returns the finalized block number once both the provider's canonical chain and the pool head
-/// agree with the finalized marker, so no queued canonical event can still re-mine its blobs.
+// Returns the finalized block number once both the provider's canonical chain and the pool head
+// agree with the finalized marker, so no queued canonical event can still re-mine its blobs.
 fn finalized_block_number<Client>(
     client: &Client,
     pool_head: BlockHash,
@@ -585,8 +585,8 @@ where
     Ok(in_sync.then_some(finalized.number))
 }
 
-/// Transactions of reorged-out blocks that maintenance owns until they are reinserted into the
-/// pool, mined again, or their removed height is finalized.
+// Transactions of reorged-out blocks that maintenance owns until they are reinserted into the
+// pool, mined again, or their removed height is finalized.
 struct RevertedTransactions<T> {
     // Transactions awaiting reinsertion with their removed height, kept across transient errors.
     transactions: Vec<(BlockNumber, Recovered<T>)>,
