@@ -1,6 +1,5 @@
-use crate::{HttpBody, HttpRequest, HttpResponse, ServerConfig};
+use crate::ServerConfig;
 use hyper::StatusCode;
-use jsonrpsee_core::BoxError;
 use jsonrpsee_test_utils::{
     helpers::{http_request, ok_response, to_http_uri},
     mocks::{Id, WebSocketTestClient, WebSocketTestError},
