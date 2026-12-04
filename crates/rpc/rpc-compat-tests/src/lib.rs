@@ -18,7 +18,6 @@ mod config;
 mod matcher;
 mod report;
 mod runner;
-mod schema;
 mod script;
 
 pub use config::RunConfig;
@@ -41,7 +40,6 @@ pub async fn run(config: RunConfig) -> Result<()> {
     if tests.is_empty() {
         return Err(eyre!("fixture selection is empty"))
     }
-    let schemas = Arc::new(schema::SchemaCatalog::load(&config.fixture)?);
     if config.check {
         println!("Validated {} fixtures", tests.len());
         return Ok(())
@@ -64,7 +62,7 @@ pub async fn run(config: RunConfig) -> Result<()> {
             InitializeFromExecutionApis::new()
                 .with_fcu_json(fixture_tests.join("headfcu.json").to_string_lossy()),
         )
-        .with_action(runner::RunRpcCompatTests { config, tests, expected, schemas })
+        .with_action(runner::RunRpcCompatTests { config, tests, expected })
         .run::<EthereumNode>()
         .await
 }

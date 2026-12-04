@@ -1,9 +1,8 @@
 //! JSON-RPC envelope checks and fixture response comparison.
 
-use crate::schema::SchemaCatalog;
 use eyre::{eyre, Result};
+use reth_rpc_e2e_tests::rpc_compat::{compare_json_values, validate_rpc_result};
 use serde_json::Value;
-use similar::TextDiff;
 
 pub(crate) fn compare(
     actual: &Value,
@@ -11,7 +10,6 @@ pub(crate) fn compare(
     request: &Value,
     spec_only: bool,
     check_error_data: bool,
-    schemas: &SchemaCatalog,
 ) -> Result<()> {
     if !actual.is_object() || actual["jsonrpc"] != "2.0" || actual.get("id") != request.get("id") {
         return Err(eyre!("invalid JSON-RPC response envelope: {actual}"))
@@ -29,21 +27,13 @@ pub(crate) fn compare(
         expected.get("result").is_some() &&
         let Some(result) = actual.get("result")
     {
-        return schemas.validate(request["method"].as_str().unwrap_or_default(), result)
+        return validate_rpc_result(request, result)
     }
     let mut actual = actual.clone();
     let mut expected = expected.clone();
     normalize(&mut actual, request, check_error_data);
     normalize(&mut expected, request, check_error_data);
-    if actual == expected {
-        return Ok(())
-    }
-    let expected = serde_json::to_string_pretty(&expected)?;
-    let actual = serde_json::to_string_pretty(&actual)?;
-    Err(eyre!(
-        "{}",
-        TextDiff::from_lines(&expected, &actual).unified_diff().header("expected", "actual")
-    ))
+    compare_json_values(&actual, &expected, "response")
 }
 
 fn normalize(value: &mut Value, request: &Value, check_error_data: bool) {

@@ -1,19 +1,17 @@
 //! Runs fixture assertions using the `JavaScript` engine already used by Reth's tracers.
 
-use crate::schema::{self, SchemaCatalog};
 use boa_engine::{
     js_string, object::ObjectInitializer, property::Attribute, Context, JsNativeError, JsResult,
     JsValue, NativeFunction, Source,
 };
 use eyre::{eyre, Result};
+use reth_rpc_e2e_tests::rpc_compat::validate_trace_result;
 use serde_json::Value;
-use std::sync::Arc;
 
-pub(crate) fn evaluate(script: &str, messages: &Value, schemas: Arc<SchemaCatalog>) -> Result<()> {
+pub(crate) fn evaluate(script: &str, messages: &Value) -> Result<()> {
     let mut context = Context::default();
     context.runtime_limits_mut().set_loop_iteration_limit(1_000_000);
     context.runtime_limits_mut().set_recursion_limit(256);
-    context.insert_data(schemas);
     let result = (|| -> JsResult<()> {
         let messages = JsValue::from_json(messages, &mut context)?;
         context.register_global_property(js_string!("messages"), messages, Attribute::all())?;
@@ -47,14 +45,14 @@ fn validation(args: &[JsValue], context: &mut Context) -> JsResult<Result<()>> {
     let value = value
         .to_json(context)?
         .ok_or_else(|| JsNativeError::typ().with_message("value is not JSON"))?;
-    let schemas = context
-        .get_data::<Arc<SchemaCatalog>>()
-        .ok_or_else(|| JsNativeError::error().with_message("missing OpenRPC catalog"))?;
-    // Invalid references are script errors, including for isValid.
-    let validator = schemas
-        .reference(&reference)
-        .map_err(|error| JsNativeError::error().with_message(error.to_string()))?;
-    Ok(schema::validate(&validator, &value))
+    let result = validate_trace_result(&reference, &value);
+    // Unsupported references are script errors; isValid only returns false for decoding failures.
+    if let Err(error) = &result &&
+        !error.is::<serde_json::Error>()
+    {
+        return Err(JsNativeError::error().with_message(error.to_string()).into())
+    }
+    Ok(result)
 }
 
 fn validate(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
@@ -71,20 +69,11 @@ fn is_valid(_this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResul
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::collections::BTreeMap;
-
-    fn schemas() -> Arc<SchemaCatalog> {
-        Arc::new(SchemaCatalog::for_test(
-            json!({"quantity":{"type":"string","pattern":"^0x[0-9a-f]+$"}}),
-            BTreeMap::new(),
-        ))
-    }
 
     #[test]
     fn runs_assertions_and_openrpc_helpers() {
-        evaluate(r##"openrpc.validate("#/components/schemas/quantity", messages[0]); if (openrpc.isValid("#/components/schemas/quantity", 1)) throw Error("accepted integer");"##, &json!(["0x1"]), schemas()).unwrap();
-        let error = evaluate("throw Error(messages[0]);", &json!(["actual response"]), schemas())
-            .unwrap_err();
+        evaluate(r##"openrpc.validate("#/components/schemas/CallFrame", messages[0]); if (openrpc.isValid("#/components/schemas/CallFrame", {})) throw Error("accepted invalid frame");"##, &json!([{"type":"CALL", "from":"0x0000000000000000000000000000000000000000", "gas":"0x1", "gasUsed":"0x1", "input":"0x"}])).unwrap();
+        let error = evaluate("throw Error(messages[0]);", &json!(["actual response"])).unwrap_err();
         assert_eq!(
             error.to_string(),
             "fixture assertion: Error: actual response (unknown at :1:12)"
@@ -92,14 +81,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_schemas_and_bounds_loops() {
+    fn rejects_unsupported_types_and_bounds_loops() {
         assert_eq!(
-            evaluate("openrpc.isValid('#/components/schemas/missing', 1)", &json!([]), schemas())
+            evaluate("openrpc.isValid('#/components/schemas/missing', 1)", &json!([]))
                 .unwrap_err()
                 .to_string(),
-            "fixture assertion: Error: unknown OpenRPC reference \"#/components/schemas/missing\" (unknown at :1:16)"
+            "fixture assertion: Error: unsupported fixture type reference \"#/components/schemas/missing\" (unknown at :1:16)"
         );
-        let error = evaluate("while (true) {}", &json!([]), schemas()).unwrap_err();
+        let error = evaluate("while (true) {}", &json!([])).unwrap_err();
         assert_eq!(
             error.to_string(),
             "fixture assertion: RuntimeLimitError: reached the maximum number of iteration loops on this execution"

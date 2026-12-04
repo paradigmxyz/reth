@@ -28,14 +28,11 @@ clap = { workspace = true, features = ["derive"] }
 eyre.workspace = true
 futures-util.workspace = true
 glob.workspace = true
-jsonschema.workspace = true
-reqwest = { workspace = true, features = ["json"] }
+reqwest.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-similar.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 walkdir.workspace = true
-yaml_serde = { workspace = true, features = ["std"] }
 
 [[bin]]
 name = "reth-rpc-compat"

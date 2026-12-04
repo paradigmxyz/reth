@@ -14,15 +14,23 @@ workspace = true
 [dependencies]
 # reth
 reth-e2e-test-utils.workspace = true
+reth-rpc-api.workspace = true
+reth-rpc-eth-types.workspace = true
 
 # alloy
+alloy-eips = { workspace = true, features = ["serde"] }
+alloy-primitives = { workspace = true, features = ["serde"] }
 alloy-rpc-types-engine.workspace = true
+alloy-rpc-types-eth = { workspace = true, features = ["serde"] }
+alloy-rpc-types-trace.workspace = true
+alloy-rpc-types-txpool.workspace = true
 
 # async
 futures-util.workspace = true
 
 # misc
 eyre.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 

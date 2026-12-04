@@ -1,8 +1,10 @@
 # RPC compatibility tests
 
 Runs Execution APIs `.io` conversations against an embedded Reth node using the
-fixture genesis, chain, and forkchoice. OpenRPC schemas load directly from the
-checkout's YAML sources. Fixture JavaScript assertions run with Boa.
+fixture genesis, chain, and forkchoice. Responses use the shared RPC compatibility
+comparer. Variable results and fixture trace callbacks decode existing Reth/Alloy
+RPC types; they do not perform OpenRPC schema validation. Fixture JavaScript
+assertions run with Boa. Unsupported result types or callback references fail.
 
 From the workspace root, point the runner at an Execution APIs checkout:
 

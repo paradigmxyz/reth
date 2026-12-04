@@ -1,6 +1,14 @@
 //! RPC compatibility test actions for testing RPC methods against execution-apis test data.
 
+use alloy_eips::eip2930::AccessListResult;
+use alloy_primitives::{B256, U256};
 use alloy_rpc_types_engine::ForkchoiceUpdated;
+use alloy_rpc_types_eth::{Block, FeeHistory};
+use alloy_rpc_types_trace::{
+    common::TraceResult,
+    geth::{CallFrame, DefaultFrame},
+};
+use alloy_rpc_types_txpool::{TxpoolContent, TxpoolContentFrom, TxpoolStatus};
 use eyre::{eyre, Result};
 use futures_util::future::BoxFuture;
 use reth_e2e_test_utils::testsuite::{
@@ -8,6 +16,9 @@ use reth_e2e_test_utils::testsuite::{
     BlockInfo, Environment,
 };
 use reth_node_api::EngineTypes;
+use reth_rpc_api::TestingBuildBlockResponseV1;
+use reth_rpc_eth_types::EthCapabilities;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::path::Path;
 use tracing::{debug, info};
@@ -93,66 +104,6 @@ impl RunRpcCompatTests {
         Ok(RpcTestCase { name: String::new(), request, expected_response, spec_only })
     }
 
-    /// Compare JSON values with special handling for numbers and errors
-    /// Uses iterative approach to avoid stack overflow with deeply nested structures
-    fn compare_json_values(actual: &Value, expected: &Value, path: &str) -> Result<()> {
-        // Stack to hold work items: (actual, expected, path)
-        let mut work_stack = vec![(actual, expected, path.to_string())];
-
-        while let Some((actual, expected, current_path)) = work_stack.pop() {
-            match (actual, expected) {
-                // Number comparison: handle different representations
-                (Value::Number(a), Value::Number(b)) => {
-                    let a_f64 = a.as_f64().ok_or_else(|| eyre!("Invalid number"))?;
-                    let b_f64 = b.as_f64().ok_or_else(|| eyre!("Invalid number"))?;
-                    // Use a reasonable epsilon for floating point comparison
-                    const EPSILON: f64 = 1e-10;
-                    if (a_f64 - b_f64).abs() > EPSILON {
-                        return Err(eyre!("Number mismatch at {}: {} != {}", current_path, a, b));
-                    }
-                }
-                // Array comparison
-                (Value::Array(a), Value::Array(b)) => {
-                    if a.len() != b.len() {
-                        return Err(eyre!(
-                            "Array length mismatch at {}: {} != {}",
-                            current_path,
-                            a.len(),
-                            b.len()
-                        ));
-                    }
-                    // Add array elements to work stack in reverse order
-                    // so they are processed in correct order
-                    for (i, (av, bv)) in a.iter().zip(b.iter()).enumerate().rev() {
-                        work_stack.push((av, bv, format!("{current_path}[{i}]")));
-                    }
-                }
-                // Object comparison
-                (Value::Object(a), Value::Object(b)) => {
-                    // Check all keys in expected are present in actual
-                    for (key, expected_val) in b {
-                        if let Some(actual_val) = a.get(key) {
-                            work_stack.push((
-                                actual_val,
-                                expected_val,
-                                format!("{current_path}.{key}"),
-                            ));
-                        } else {
-                            return Err(eyre!("Missing key at {}.{}", current_path, key));
-                        }
-                    }
-                }
-                // Direct value comparison
-                (a, b) => {
-                    if a != b {
-                        return Err(eyre!("Value mismatch at {}: {:?} != {:?}", current_path, a, b));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Execute a single test case
     async fn execute_test_case<Engine: EngineTypes>(
         &self,
@@ -207,7 +158,11 @@ impl RunRpcCompatTests {
             (Some(expected), None) => {
                 // Expected success response
                 if let Some(actual) = actual_result {
-                    Self::compare_json_values(actual, expected, "result")?;
+                    if test_case.spec_only {
+                        validate_rpc_result(&test_case.request, actual)?;
+                    } else {
+                        compare_json_values(actual, expected, "result")?;
+                    }
                 } else if let Some(error) = actual_error {
                     return Err(eyre!("Expected success response but got error: {}", error));
                 } else {
@@ -218,7 +173,7 @@ impl RunRpcCompatTests {
                 let actual =
                     actual_error.ok_or_else(|| eyre!("Expected error response but got success"))?;
                 // Hive ignores error message wording, but the error code must match.
-                Self::compare_json_values(&actual["code"], &expected["code"], "error.code")?;
+                compare_json_values(&actual["code"], &expected["code"], "error.code")?;
                 debug!("Both responses are errors (expected behavior)");
             }
             _ => {
@@ -389,10 +344,125 @@ where
     }
 }
 
+/// Compares complete JSON values, preserving integer precision and reporting the differing path.
+/// Floating-point results retain the compatibility runner's absolute tolerance of 1e-10.
+/// Uses an iterative traversal to avoid overflowing the stack on deeply nested responses.
+pub fn compare_json_values(actual: &Value, expected: &Value, path: &str) -> Result<()> {
+    let mut work_stack = vec![(actual, expected, path.to_owned())];
+    while let Some((actual, expected, current_path)) = work_stack.pop() {
+        match (actual, expected) {
+            (Value::Number(a), Value::Number(b)) => {
+                let equal = if a.is_f64() && b.is_f64() {
+                    const EPSILON: f64 = 1e-10;
+                    let a = a.as_f64().ok_or_else(|| eyre!("Invalid number"))?;
+                    let b = b.as_f64().ok_or_else(|| eyre!("Invalid number"))?;
+                    (a - b).abs() <= EPSILON
+                } else {
+                    a == b
+                };
+                if !equal {
+                    return Err(eyre!("Number mismatch at {current_path}: {a} != {b}"))
+                }
+            }
+            (Value::Array(a), Value::Array(b)) => {
+                if a.len() != b.len() {
+                    return Err(eyre!(
+                        "Array length mismatch at {current_path}: {} != {}",
+                        a.len(),
+                        b.len()
+                    ))
+                }
+                for (index, (actual, expected)) in a.iter().zip(b).enumerate().rev() {
+                    work_stack.push((actual, expected, format!("{current_path}[{index}]")));
+                }
+            }
+            (Value::Object(a), Value::Object(b)) => {
+                for (key, expected) in b {
+                    let actual =
+                        a.get(key).ok_or_else(|| eyre!("Missing key at {current_path}.{key}"))?;
+                    work_stack.push((actual, expected, format!("{current_path}.{key}")));
+                }
+                for key in a.keys() {
+                    if !b.contains_key(key) {
+                        return Err(eyre!("Unexpected key at {current_path}.{key}"))
+                    }
+                }
+            }
+            (a, b) => {
+                if a != b {
+                    return Err(eyre!("Value mismatch at {current_path}: {a:?} != {b:?}"))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks a variable fixture result by deserializing its existing Reth or Alloy RPC type.
+/// This does not load `OpenRPC` schemas. Unknown methods and tracers return an error.
+pub fn validate_rpc_result(request: &Value, result: &Value) -> Result<()> {
+    let method = request["method"].as_str().ok_or_else(|| eyre!("Request missing method field"))?;
+    match method {
+        "eth_capabilities" => decode_result::<EthCapabilities>(result),
+        "eth_createAccessList" => decode_result::<AccessListResult>(result),
+        "eth_estimateGas" | "eth_gasPrice" | "eth_maxPriorityFeePerGas" => {
+            decode_result::<U256>(result)
+        }
+        "eth_feeHistory" => decode_result::<FeeHistory>(result),
+        "eth_getBlockByNumber" | "eth_getBlockByHash" => decode_result::<Option<Block>>(result),
+        "eth_sendRawTransaction" | "testing_commitBlockV1" => decode_result::<B256>(result),
+        "testing_buildBlockV1" => decode_result::<TestingBuildBlockResponseV1>(result),
+        "txpool_content" => decode_result::<TxpoolContent>(result),
+        "txpool_contentFrom" => decode_result::<TxpoolContentFrom>(result),
+        "txpool_status" => decode_result::<TxpoolStatus>(result),
+        "debug_traceCall" |
+        "debug_traceTransaction" |
+        "debug_traceBlockByNumber" |
+        "debug_traceBlockByHash" => {
+            let tracer = request["params"]
+                .as_array()
+                .and_then(|params| params.last())
+                .and_then(|config| config.get("tracer"))
+                .and_then(Value::as_str);
+            match (method.starts_with("debug_traceBlock"), tracer) {
+                (false, None) => decode_result::<DefaultFrame>(result),
+                (false, Some("callTracer")) => decode_result::<CallFrame>(result),
+                (true, None) => decode_result::<Vec<TraceResult<DefaultFrame, String>>>(result),
+                (true, Some("callTracer")) => {
+                    decode_result::<Vec<TraceResult<CallFrame, String>>>(result)
+                }
+                (_, Some(tracer)) => Err(eyre!("unsupported fixture tracer {tracer:?}")),
+            }
+        }
+        _ => Err(eyre!("no RPC result type registered for {method}")),
+    }
+}
+
+/// Decodes the fixture scripts' supported trace references using Alloy's trace response types.
+/// Unsupported references return an error instead of silently accepting the value.
+pub fn validate_trace_result(reference: &str, result: &Value) -> Result<()> {
+    match reference {
+        "#/components/schemas/CallFrame" => decode_result::<CallFrame>(result),
+        "#/components/schemas/CallTracerBlockEntry" => {
+            decode_result::<TraceResult<CallFrame, String>>(result)
+        }
+        "#/components/schemas/OpcodeTransactionTrace" => decode_result::<DefaultFrame>(result),
+        "#/components/schemas/OpcodeBlockTransactionTrace" => {
+            decode_result::<TraceResult<DefaultFrame, String>>(result)
+        }
+        _ => Err(eyre!("unsupported fixture type reference {reference:?}")),
+    }
+}
+
+fn decode_result<T: DeserializeOwned>(result: &Value) -> Result<()> {
+    T::deserialize(result)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{error::Category, json};
 
     #[test]
     fn test_compare_json_values_deeply_nested() {
@@ -408,7 +478,7 @@ mod tests {
         }
 
         // Should not panic with stack overflow
-        RunRpcCompatTests::compare_json_values(&nested, &expected, "root").unwrap();
+        compare_json_values(&nested, &expected, "root").unwrap();
     }
 
     #[test]
@@ -417,13 +487,13 @@ mod tests {
         let actual = json!([1, 2, 3, 4, 5]);
         let expected = json!([1, 2, 3, 4, 5]);
 
-        RunRpcCompatTests::compare_json_values(&actual, &expected, "root").unwrap();
+        compare_json_values(&actual, &expected, "root").unwrap();
 
         // Test array length mismatch
         let actual = json!([1, 2, 3]);
         let expected = json!([1, 2, 3, 4, 5]);
 
-        let result = RunRpcCompatTests::compare_json_values(&actual, &expected, "root");
+        let result = compare_json_values(&actual, &expected, "root");
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Array length mismatch"));
     }
@@ -434,13 +504,13 @@ mod tests {
         let actual = json!({"a": 1, "b": 2, "c": 3});
         let expected = json!({"a": 1, "b": 2, "c": 3});
 
-        RunRpcCompatTests::compare_json_values(&actual, &expected, "root").unwrap();
+        compare_json_values(&actual, &expected, "root").unwrap();
 
         // Test missing key
         let actual = json!({"a": 1, "b": 2});
         let expected = json!({"a": 1, "b": 2, "c": 3});
 
-        let result = RunRpcCompatTests::compare_json_values(&actual, &expected, "root");
+        let result = compare_json_values(&actual, &expected, "root");
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Missing key"));
     }
@@ -452,14 +522,91 @@ mod tests {
         let expected = json!({"value": 1.0});
 
         // Should be equal within epsilon (1e-10)
-        RunRpcCompatTests::compare_json_values(&actual, &expected, "root").unwrap();
+        compare_json_values(&actual, &expected, "root").unwrap();
 
         // Test significant difference
         let actual = json!({"value": 1.1});
         let expected = json!({"value": 1.0});
 
-        let result = RunRpcCompatTests::compare_json_values(&actual, &expected, "root");
+        let result = compare_json_values(&actual, &expected, "root");
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Number mismatch"));
+    }
+
+    #[test]
+    fn rejects_unexpected_fields_and_integer_precision_loss() {
+        assert_eq!(
+            compare_json_values(&json!({"a":1,"extra":null}), &json!({"a":1}), "root")
+                .unwrap_err()
+                .to_string(),
+            "Unexpected key at root.extra"
+        );
+        assert_eq!(
+            compare_json_values(&json!(9007199254740993_u64), &json!(9007199254740992_u64), "root")
+                .unwrap_err()
+                .to_string(),
+            "Number mismatch at root: 9007199254740993 != 9007199254740992"
+        );
+    }
+
+    #[test]
+    fn validates_variable_results_with_rpc_types() {
+        let request = json!({"method":"eth_maxPriorityFeePerGas"});
+        validate_rpc_result(&request, &json!("0x1")).unwrap();
+        validate_rpc_result(&request, &json!("0x2")).unwrap();
+        assert_eq!(
+            validate_rpc_result(&request, &json!(true))
+                .unwrap_err()
+                .downcast::<serde_json::Error>()
+                .unwrap()
+                .classify(),
+            Category::Data
+        );
+        assert_eq!(
+            validate_rpc_result(&json!({"method":"unsupported"}), &json!(null))
+                .unwrap_err()
+                .to_string(),
+            "no RPC result type registered for unsupported"
+        );
+        assert_eq!(
+            validate_rpc_result(
+                &json!({"method":"debug_traceCall","params":[{},{},{"tracer":"unknown"}]}),
+                &json!({})
+            )
+            .unwrap_err()
+            .to_string(),
+            "unsupported fixture tracer \"unknown\""
+        );
+    }
+
+    #[test]
+    fn validates_fixture_trace_callbacks_with_alloy_types() {
+        let call = json!({"type":"CALL","from":"0x0000000000000000000000000000000000000000","input":"0x","gas":"0x1","gasUsed":"0x1"});
+        let opcode = json!({"failed":false,"gas":1,"returnValue":"0x","structLogs":[]});
+        for (reference, result) in [
+            ("CallFrame", call.clone()),
+            ("OpcodeTransactionTrace", opcode.clone()),
+            ("CallTracerBlockEntry", json!({"result":call})),
+            ("OpcodeBlockTransactionTrace", json!({"result":opcode})),
+        ] {
+            validate_trace_result(&format!("#/components/schemas/{reference}"), &result).unwrap();
+        }
+        assert_eq!(
+            validate_trace_result(
+                "#/components/schemas/CallFrame",
+                &json!({"type":"CALL","from":"invalid","input":"0x"})
+            )
+            .unwrap_err()
+            .downcast::<serde_json::Error>()
+            .unwrap()
+            .classify(),
+            Category::Data
+        );
+        assert_eq!(
+            validate_trace_result("#/components/schemas/missing", &json!({}))
+                .unwrap_err()
+                .to_string(),
+            "unsupported fixture type reference \"#/components/schemas/missing\""
+        );
     }
 }

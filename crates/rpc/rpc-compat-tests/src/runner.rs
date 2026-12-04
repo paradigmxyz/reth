@@ -5,7 +5,6 @@ use crate::{
     config::RunConfig,
     matcher,
     report::{Outcome, Report, TestResult},
-    schema::SchemaCatalog,
     script,
 };
 use eyre::{eyre, Context, Result};
@@ -15,7 +14,6 @@ use reth_node_api::EngineTypes;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
-    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -24,7 +22,6 @@ pub(crate) struct RunRpcCompatTests {
     pub(crate) config: RunConfig,
     pub(crate) tests: Vec<RpcTestCase>,
     pub(crate) expected: BTreeSet<String>,
-    pub(crate) schemas: Arc<SchemaCatalog>,
 }
 
 impl<Engine: EngineTypes> Action<Engine> for RunRpcCompatTests {
@@ -38,9 +35,7 @@ impl<Engine: EngineTypes> Action<Engine> for RunRpcCompatTests {
             let mut results = Vec::new();
             for test in &self.tests {
                 let test_started = Instant::now();
-                let result =
-                    execute_test(&client, url.as_str(), test, &self.config, self.schemas.clone())
-                        .await;
+                let result = execute_test(&client, url.as_str(), test, &self.config).await;
                 // Transport and malformed-response failures must never be accepted by the baseline.
                 let (outcome, detail) = match result {
                     Err(error) => (Outcome::Fail, Some(format!("{error:#}"))),
@@ -98,7 +93,6 @@ async fn execute_test(
     url: &str,
     test: &RpcTestCase,
     config: &RunConfig,
-    schemas: Arc<SchemaCatalog>,
 ) -> Result<Option<String>> {
     let mut messages = Vec::new();
     let mut failures = Vec::new();
@@ -121,7 +115,6 @@ async fn execute_test(
             &exchange.request,
             test.spec_only || !test.script.is_empty(),
             config.check_error_data,
-            &schemas,
         ) {
             failures.push(format!("exchange {}: {error:#}", index + 1));
         }
@@ -131,10 +124,9 @@ async fn execute_test(
     if !test.script.is_empty() {
         // Boa is synchronous and thread-local; keep it off Tokio's executor threads.
         let source = test.script.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            script::evaluate(&source, &Value::Array(messages), schemas)
-        })
-        .await?;
+        let result =
+            tokio::task::spawn_blocking(move || script::evaluate(&source, &Value::Array(messages)))
+                .await?;
         if let Err(error) = result {
             failures.push(format!("{error:#}"));
         }
