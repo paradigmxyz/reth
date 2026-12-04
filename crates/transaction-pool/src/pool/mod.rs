@@ -2204,6 +2204,11 @@ mod tests {
             mask,
         )
         .unwrap();
+        let full = BlobTransactionSidecarVariant::Eip7594(BlobTransactionSidecarEip7594::new(
+            vec![Blob::repeat_byte(1)],
+            vec![Bytes48::repeat_byte(2)],
+            vec![Bytes48::repeat_byte(3); CELLS_PER_EXT_BLOB],
+        ));
         let body = TxEip4844 {
             max_fee_per_gas: MIN_PROTOCOL_BASE_FEE.into(),
             blob_versioned_hashes: cells.versioned_hashes().collect(),
@@ -2223,9 +2228,6 @@ mod tests {
             if fail_write {
                 reth_fs_util::remove_dir_all(path).unwrap();
             }
-            let mut tx = tx.clone();
-            let sidecar = PooledBlobSidecar::from_cells(cells.clone());
-            assert!(tx.set_blob_sidecar(sidecar.clone()));
             let pool = PoolInner::new(
                 OkValidator::default(),
                 CoinbaseTipOrdering::default(),
@@ -2233,18 +2235,28 @@ mod tests {
                 PoolConfig::default(),
             );
             let mut sidecars = pool.add_blob_sidecar_listener();
-            let added = pool.add_transactions(
-                TransactionOrigin::External,
-                [TransactionValidationOutcome::Valid {
-                    balance: *tx.cost(),
-                    state_nonce: 0,
-                    bytecode_hash: None,
-                    transaction: ValidTransaction::ValidWithSidecar { transaction: tx, sidecar },
-                    propagate: true,
-                    authorities: None,
-                }],
-            );
-            assert_eq!(added[0].as_ref().unwrap().hash, hash);
+            let add = |sidecar: PooledBlobSidecar| {
+                let mut tx = tx.clone();
+                assert!(tx.set_blob_sidecar(sidecar.clone()));
+                pool.add_transactions(
+                    TransactionOrigin::External,
+                    [TransactionValidationOutcome::Valid {
+                        balance: *tx.cost(),
+                        state_nonce: 0,
+                        bytecode_hash: None,
+                        transaction: ValidTransaction::ValidWithSidecar {
+                            transaction: tx,
+                            sidecar,
+                        },
+                        propagate: true,
+                        authorities: None,
+                    }],
+                )
+                .pop()
+                .unwrap()
+            };
+            let sample = PooledBlobSidecar::from_cells(cells.clone());
+            assert_eq!(add(sample.clone()).unwrap().hash, hash);
             let pooled = pool.get(&hash).unwrap();
             assert_eq!(pooled.transaction.encoded_length_eth72().is_some(), !fail_write);
             assert_eq!(
@@ -2258,69 +2270,18 @@ mod tests {
             );
             assert_eq!(blob_store.get(hash).unwrap(), None);
             assert!(matches!(sidecars.try_recv(), Err(TryRecvError::Empty)));
+            if fail_write {
+                continue
+            }
+
+            // A full sidecar replaces the sample, and a late write of the sample keeps it full.
+            let err = add(PooledBlobSidecar::from(full.clone())).unwrap_err();
+            assert!(matches!(err.kind, PoolErrorKind::AlreadyImported));
+            assert_eq!(blob_store.get(hash).unwrap(), Some(Arc::new(full.clone())));
+            assert!(pool.insert_blob(hash, sample));
+            assert!(pooled.transaction.blob_cell_availability().unwrap().is_full());
+            assert_eq!(blob_store.get(hash).unwrap(), Some(Arc::new(full.clone())));
         }
-    }
-
-    #[test]
-    fn full_sidecar_replaces_pooled_sample() {
-        let mask = BlobCellMask::from_bits(0b11);
-        let cells = BlobTransactionCellSidecar::new(
-            vec![Bytes48::repeat_byte(2)],
-            vec![Bytes48::repeat_byte(3); CELLS_PER_EXT_BLOB],
-            vec![Cell::repeat_byte(4); mask.count()],
-            mask,
-        )
-        .unwrap();
-        let full = BlobTransactionSidecarVariant::Eip7594(BlobTransactionSidecarEip7594::new(
-            vec![Blob::repeat_byte(1)],
-            vec![Bytes48::repeat_byte(2)],
-            vec![Bytes48::repeat_byte(3); CELLS_PER_EXT_BLOB],
-        ));
-        let body = TxEip4844 {
-            max_fee_per_gas: MIN_PROTOCOL_BASE_FEE.into(),
-            blob_versioned_hashes: cells.versioned_hashes().collect(),
-            ..Default::default()
-        };
-        let tx = TxEip4844WithSidecar { tx: body, sidecar: cells.without_blobs().into() }
-            .into_signed(Signature::test_signature());
-        let tx = EthPooledTransaction::from_pooled(Recovered::new_unchecked(
-            PooledTransactionVariant::Eip4844(tx),
-            Address::ZERO,
-        ));
-        let hash = *tx.hash();
-        let pool = PoolInner::new(
-            OkValidator::default(),
-            CoinbaseTipOrdering::default(),
-            InMemoryBlobStore::default(),
-            PoolConfig::default(),
-        );
-        let add = |sidecar: PooledBlobSidecar| {
-            let mut tx = tx.clone();
-            assert!(tx.set_blob_sidecar(sidecar.clone()));
-            pool.add_transactions(
-                TransactionOrigin::External,
-                [TransactionValidationOutcome::Valid {
-                    balance: *tx.cost(),
-                    state_nonce: 0,
-                    bytecode_hash: None,
-                    transaction: ValidTransaction::ValidWithSidecar { transaction: tx, sidecar },
-                    propagate: true,
-                    authorities: None,
-                }],
-            )
-            .pop()
-            .unwrap()
-        };
-
-        assert_eq!(add(PooledBlobSidecar::from_cells(cells)).unwrap().hash, hash);
-        assert_eq!(pool.blob_store().get(hash).unwrap(), None);
-        let pooled = pool.get(&hash).unwrap();
-        assert_eq!(pooled.transaction.blob_cell_availability().unwrap().get(), mask);
-
-        let err = add(PooledBlobSidecar::from(full.clone())).unwrap_err();
-        assert!(matches!(err.kind, PoolErrorKind::AlreadyImported));
-        assert_eq!(pool.blob_store().get(hash).unwrap(), Some(Arc::new(full)));
-        assert!(pooled.transaction.blob_cell_availability().unwrap().is_full());
     }
 
     #[test]
