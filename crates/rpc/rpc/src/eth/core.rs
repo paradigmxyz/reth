@@ -10,6 +10,7 @@ use alloy_network::Ethereum;
 use alloy_primitives::{Bytes, U256};
 use alloy_rpc_client::RpcClient;
 use derive_more::Deref;
+use jsonrpsee_types::error::SERVER_IS_BUSY_CODE;
 use reth_chainspec::{ChainSpec, ChainSpecProvider};
 use reth_evm_ethereum::EthEvmConfig;
 use reth_network_api::noop::NoopNetwork;
@@ -23,6 +24,7 @@ use reth_rpc_eth_types::{
     builder::config::PendingBlockKind, receipt::EthReceiptConverter, EthApiError, EthApiSettings,
     EthStateCache, FeeHistoryCache, GasPriceOracle, PendingBlock,
 };
+use reth_rpc_server_types::result::rpc_error_with_code;
 use reth_storage_api::{noop::NoopProvider, BlockReaderIdExt, ProviderHeader};
 use reth_tasks::{
     pool::{BlockingTaskGuard, BlockingTaskPool},
@@ -30,9 +32,9 @@ use reth_tasks::{
 };
 use reth_transaction_pool::{
     blobstore::BlobSidecarConverter, noop::NoopTransactionPool, AddedTransactionOutcome,
-    BatchTxProcessor, BatchTxRequest, TransactionPool,
+    BatchTxProcessor, BatchTxSender, TransactionPool,
 };
-use tokio::sync::{broadcast, mpsc, Mutex, Semaphore};
+use tokio::sync::{broadcast, mpsc::error::TrySendError, Mutex, Semaphore};
 
 const DEFAULT_BROADCAST_CAPACITY: usize = 2000;
 
@@ -253,8 +255,7 @@ pub struct EthApiInner<N: RpcNodeCore, Rpc: RpcConvert> {
     next_env_builder: Box<dyn PendingEnvBuilder<N::Evm>>,
 
     /// Transaction batch sender for batching tx insertions
-    tx_batch_sender:
-        mpsc::UnboundedSender<BatchTxRequest<<N::Pool as TransactionPool>::Transaction>>,
+    tx_batch_sender: BatchTxSender<<N::Pool as TransactionPool>::Transaction>,
 
     /// Blob sidecar converter
     blob_sidecar_converter: BlobSidecarConverter,
@@ -467,7 +468,7 @@ where
     #[inline]
     pub const fn tx_batch_sender(
         &self,
-    ) -> &mpsc::UnboundedSender<BatchTxRequest<<N::Pool as TransactionPool>::Transaction>> {
+    ) -> &BatchTxSender<<N::Pool as TransactionPool>::Transaction> {
         &self.tx_batch_sender
     }
 
@@ -481,9 +482,13 @@ where
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         let request = reth_transaction_pool::BatchTxRequest::new(origin, transaction, response_tx);
 
-        self.tx_batch_sender()
-            .send(request)
-            .map_err(|_| reth_rpc_eth_types::EthApiError::BatchTxSendError)?;
+        self.tx_batch_sender().send(request).map_err(|err| match err {
+            TrySendError::Full(_) => EthApiError::other(rpc_error_with_code(
+                SERVER_IS_BUSY_CODE,
+                "Transaction batcher capacity exceeded",
+            )),
+            TrySendError::Closed(_) => EthApiError::BatchTxSendError,
+        })?;
 
         Ok(response_rx.await??)
     }
@@ -2430,5 +2435,21 @@ mod tests {
             .unwrap()
             .is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn transaction_batcher_reports_capacity() {
+        let api = build_test_eth_api(MockEthProvider::default());
+        let err = api
+            .inner
+            .add_pool_transaction(
+                reth_transaction_pool::TransactionOrigin::Local,
+                MockTransaction::legacy().with_size(usize::MAX),
+            )
+            .await
+            .unwrap_err()
+            .into_rpc_err();
+        assert_eq!(err.code(), SERVER_IS_BUSY_CODE);
+        assert_eq!(err.message(), "Transaction batcher capacity exceeded");
     }
 }
