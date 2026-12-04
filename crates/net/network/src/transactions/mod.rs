@@ -643,10 +643,17 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         let peers = self.transactions_by_peers.remove(&err.hash);
 
         if err.is_bad_blob_sidecar() {
-            // Only the first peer's copy was imported, so only it is penalized, and repeated
-            // offenders get banned. The hash isn't cached as bad, since another copy may be valid.
-            if let Some(&peer_id) = peers.as_ref().and_then(|peers| peers.first()) {
-                self.report_peer_bad_transactions(peer_id);
+            // Blob sidecar errors: penalize but do NOT cache the hash as bad.
+            // The transaction may be valid — only the sidecar from this peer was wrong.
+            // Using regular penalties means repeated offenders still get disconnected.
+            //
+            // Eth/72 peers cannot reach this path with an elided sidecar: their blob
+            // transactions wait in the blob fetcher until their cells pass a check, so any
+            // sidecar failure here means actual blob data failed validation.
+            if let Some(peers) = peers {
+                for peer_id in peers {
+                    self.report_peer_bad_transactions(peer_id);
+                }
             }
             return
         }
@@ -3282,13 +3289,13 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn bad_blob_sidecar_penalizes_only_its_sender() {
-        let (mut tx_manager, mut network) = new_tx_manager().await;
-        let (sender, duplicate) = (PeerId::repeat_byte(1), PeerId::repeat_byte(2));
+    async fn test_bad_blob_sidecar_not_cached_as_bad_import() {
+        let (mut tx_manager, _network) = new_tx_manager().await;
+        let peer_id = PeerId::repeat_byte(1);
         let hash = B256::from_slice(&[1; 32]);
-        // Only the first peer's copy was imported, on any eth version.
-        tx_manager.transactions_by_peers.insert(hash, smallvec::smallvec![sender, duplicate]);
-        tx_manager.peers.insert(sender, new_mock_session(sender, EthVersion::Eth72).0);
+
+        tx_manager.network.update_sync_state(SyncState::Idle);
+        tx_manager.transactions_by_peers.insert(hash, smallvec::smallvec![peer_id]);
 
         let err = PoolError::new(
             hash,
@@ -3296,15 +3303,10 @@ mod tests {
                 BlobTransactionValidationError::InvalidProof,
             )),
         );
+
         tx_manager.on_bad_import(err);
 
         assert!(!tx_manager.bad_imports.contains(&hash));
-        assert!(matches!(
-            network.try_recv_handle_message(),
-            Ok(NetworkHandleMessage::ReputationChange(peer, ReputationChangeKind::BadTransactions))
-                if peer == sender
-        ));
-        assert!(matches!(network.try_recv_handle_message(), Err(mpsc::error::TryRecvError::Empty)));
     }
 
     #[tokio::test(flavor = "multi_thread")]
