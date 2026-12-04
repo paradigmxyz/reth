@@ -643,21 +643,13 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         let peers = self.transactions_by_peers.remove(&err.hash);
 
         if err.is_bad_blob_sidecar() {
-            // Blob sidecar errors: penalize but do NOT cache the hash as bad.
-            // The transaction may be valid — only the sidecar from this peer was wrong.
-            // Using regular penalties means repeated offenders still get disconnected.
-            //
-            // An eth/72 body's unfetched proofs may come from a sampler that relayed them
-            // unchecked, as EIP-8070 allows, so their failure isn't the sender's fault.
+            // Blob sidecar errors disconnect the sender without a ban, as geth does, since an
+            // eth/72 sampler may relay proofs it never checked. The hash isn't cached as bad.
             if let Some(peers) = peers {
                 for peer_id in peers {
-                    if !self
-                        .peers
-                        .get(&peer_id)
-                        .is_some_and(|peer| peer.version.is_eth72_or_newer())
-                    {
-                        self.report_peer_bad_transactions(peer_id);
-                    }
+                    self.metrics.reported_bad_transactions.increment(1);
+                    self.network
+                        .disconnect_peer_with_reason(peer_id, DisconnectReason::ProtocolBreach);
                 }
             }
             return
@@ -3318,10 +3310,11 @@ mod tests {
         tx_manager.on_bad_import(err);
 
         assert!(!tx_manager.bad_imports.contains(&hash));
-        // Reputation queries follow the penalties on the same channel. An eth/72 peer's body has
-        // no blobs, so a failed check isn't pinned on it.
-        assert!(tx_manager.network.reputation_by_id(peer_id).await.unwrap() < reputation);
-        assert_eq!(tx_manager.network.reputation_by_id(eth72_peer).await.unwrap(), reputation);
+        // Reputation queries follow the disconnects on the same channel. Senders lose no
+        // reputation, so they can reconnect.
+        for peer in [peer_id, eth72_peer] {
+            assert_eq!(tx_manager.network.reputation_by_id(peer).await.unwrap(), reputation);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
