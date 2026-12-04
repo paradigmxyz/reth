@@ -823,7 +823,11 @@ where
                     // is stripped from the transaction and not included in a block.
                     // check if the blob is in the store, if it's included we previously validated
                     // it and inserted it
-                    if self.blob_store.contains(*transaction.hash()).is_ok_and(|c| c) {
+                    if let Ok(Some(sidecar)) = self.blob_store.get(*transaction.hash()) {
+                        // Carry the sidecar through admission, so re-inserting it cancels a
+                        // queued deletion of the stored copy.
+                        maybe_blob_sidecar = Some(Arc::unwrap_or_clone(sidecar).into());
+                    } else if self.blob_store.contains(*transaction.hash()).is_ok_and(|c| c) {
                         // validated transaction is already in the store
                     } else {
                         self.validation_metrics.invalid_4844.increment(1);
@@ -1636,7 +1640,10 @@ mod tests {
         eip2718::{Decodable2718, Encodable2718},
         eip2930::{AccessList, AccessListItem},
         eip4844::{env_settings::EnvKzgSettings, Blob, BlobTransactionValidationError},
-        eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, Cell, CELLS_PER_EXT_BLOB},
+        eip7594::{
+            BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell,
+            CELLS_PER_EXT_BLOB,
+        },
         eip7702::Authorization,
     };
     use alloy_primitives::{hex, Address, Bytes, Signature, B256, U256};
@@ -2620,5 +2627,21 @@ mod tests {
             ))
         ));
         assert_eq!(availability.get(), data);
+    }
+
+    #[test]
+    fn missing_sidecar_is_carried_through_readmission() {
+        let consensus = TransactionBuilder::default().into_eip4844().try_into_recovered().unwrap();
+        let sidecar = BlobTransactionSidecarVariant::Eip4844(Default::default());
+        let mut tx = EthPooledTransaction::try_from_eip4844(consensus, sidecar.clone()).unwrap();
+        // Taking the sidecar leaves it missing, as for a transaction re-injected without one.
+        assert!(matches!(tx.take_blob(), EthBlobTransactionSidecar::Present(_)));
+        let store = InMemoryBlobStore::default();
+        store.insert(*tx.hash(), sidecar.clone().into()).unwrap();
+        let validator =
+            EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config()).build(store);
+
+        let carried = validator.validate_eip4844(&mut tx).unwrap().unwrap();
+        assert_eq!(&*carried, &sidecar);
     }
 }

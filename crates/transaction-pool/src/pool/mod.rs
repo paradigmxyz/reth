@@ -1397,6 +1397,18 @@ where
         let _ = self.blob_store.delete_all(txs);
     }
 
+    /// Deletes the sidecars of the given transactions that are not in the pool.
+    ///
+    /// The pool lock is held throughout, so a transaction admitted concurrently is either seen as
+    /// pooled or re-inserts its sidecar afterwards. Returns the number of deleted sidecars.
+    pub fn delete_unpooled_blobs(&self, mut txs: Vec<TxHash>) -> usize {
+        let pool = self.pool.read();
+        txs.retain(|hash| !pool.contains(hash));
+        let deleted = txs.len();
+        self.delete_blobs(txs);
+        deleted
+    }
+
     /// Cleans up the blob store
     pub fn cleanup_blobs(&self) {
         let stat = self.blob_store.cleanup();
