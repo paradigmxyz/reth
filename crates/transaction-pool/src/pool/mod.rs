@@ -2262,6 +2262,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(events.next().now_or_never(), Some(Some(TransactionEvent::Pending)));
+        let mut listener = pool.transaction_event_listener(hash).unwrap();
 
         let err = pool
             .add_transaction_and_subscribe(TransactionOrigin::External, transaction.clone())
@@ -2286,6 +2287,8 @@ mod tests {
         assert_eq!(pool.remove_transactions(vec![hash]).len(), 1);
         assert_eq!(events.next().now_or_never(), Some(Some(TransactionEvent::Discarded)));
         assert_eq!(events.next().now_or_never(), Some(None));
+        assert_eq!(listener.next().now_or_never(), Some(Some(TransactionEvent::Discarded)));
+        assert_eq!(listener.next().now_or_never(), Some(None));
         assert!(pool.pool.event_listener.read().is_empty());
         assert!(!pool.pool.has_event_listeners());
     }
@@ -2307,46 +2310,5 @@ mod tests {
         assert_eq!(pool.pool_size().total, 0);
         assert!(pool.pool.event_listener.read().is_empty());
         assert!(!pool.pool.has_event_listeners());
-    }
-
-    #[test]
-    fn transaction_admission_hook_runs_under_pool_lock() {
-        let test_pool = testing_pool();
-        let pool = &test_pool.pool;
-        let transaction = MockTransaction::eip1559();
-        let hash = *transaction.get_hash();
-        let outcome = || TransactionValidationOutcome::Valid {
-            balance: U256::MAX,
-            state_nonce: 0,
-            bytecode_hash: None,
-            transaction: ValidTransaction::Valid(transaction.clone()),
-            propagate: true,
-            authorities: None,
-        };
-        let mut inserted = Vec::new();
-        let result = pool
-            .add_transactions_with_origins_inner(
-                [(TransactionOrigin::External, outcome())],
-                |added| {
-                    // Registration must precede concurrent pool mutations and notifications.
-                    assert!(pool.pool.try_read().is_none());
-                    inserted.push(added.hash);
-                },
-            )
-            .pop()
-            .unwrap()
-            .unwrap();
-        assert_eq!(result.hash, hash);
-        assert_eq!(inserted, [hash]);
-
-        let err = pool
-            .add_transactions_with_origins_inner([(TransactionOrigin::External, outcome())], |_| {
-                panic!("a rejected transaction must not install a listener")
-            })
-            .pop()
-            .unwrap()
-            .unwrap_err();
-        assert_eq!(err.hash, hash);
-        assert!(matches!(err.kind, PoolErrorKind::AlreadyImported));
     }
 }

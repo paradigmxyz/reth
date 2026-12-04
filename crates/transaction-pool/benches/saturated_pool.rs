@@ -9,7 +9,6 @@ use reth_execution_types::ChangedAccount;
 use reth_primitives_traits::SealedBlock;
 use reth_transaction_pool::{
     blobstore::InMemoryBlobStore,
-    error::PoolErrorKind,
     noop::MockTransactionValidator,
     pool::PoolInner,
     test_utils::{MockOrdering, MockTransaction},
@@ -362,70 +361,6 @@ fn bench_canonical_state_change(c: &mut Criterion) {
     group.finish();
 }
 
-/// Benchmarks rejected duplicate submissions with live subscriptions for the same hash,
-/// and successful subscribed insertions. Transaction validation is excluded.
-fn bench_subscriptions(c: &mut Criterion) {
-    let mut group = c.benchmark_group("subscriptions");
-    group.sample_size(30);
-
-    for listeners in [0, 1, 1_024, 65_536] {
-        let pool = BenchPool::new(
-            MockTransactionValidator::default(),
-            MockOrdering::default(),
-            InMemoryBlobStore::default(),
-            PoolConfig::default(),
-        );
-        let tx = make_tx(Address::with_last_byte(1), 0, BASE_FEE as u128, 1);
-        let hash = *tx.get_hash();
-        pool.add_transactions(TransactionOrigin::External, [outcome(tx.clone(), 0)])
-            .pop()
-            .unwrap()
-            .unwrap();
-        let streams = (0..listeners)
-            .map(|_| pool.add_transaction_event_listener(hash).unwrap())
-            .collect::<Vec<_>>();
-        group.bench_with_input(
-            BenchmarkId::new("rejected_duplicate", listeners),
-            &listeners,
-            |b, _| {
-                b.iter(|| {
-                    let err = pool
-                        .add_transaction_and_subscribe(
-                            TransactionOrigin::External,
-                            outcome(tx.clone(), 0),
-                        )
-                        .unwrap_err();
-                    assert!(matches!(err.kind, PoolErrorKind::AlreadyImported));
-                });
-            },
-        );
-        drop(streams);
-    }
-
-    group.bench_function("accepted", |b| {
-        b.iter_batched(
-            || {
-                let pool = BenchPool::new(
-                    MockTransactionValidator::default(),
-                    MockOrdering::default(),
-                    InMemoryBlobStore::default(),
-                    PoolConfig::default(),
-                );
-                let tx = make_tx(Address::with_last_byte(1), 0, BASE_FEE as u128, 1);
-                (pool, tx)
-            },
-            |(pool, tx)| {
-                let stream = pool
-                    .add_transaction_and_subscribe(TransactionOrigin::External, outcome(tx, 0))
-                    .unwrap();
-                (pool, stream)
-            },
-            BatchSize::SmallInput,
-        );
-    });
-    group.finish();
-}
-
 /// Benchmarks a canonical state update that only raises the blob fee, against a pool at capacity
 /// that holds no blob transactions.
 fn bench_blob_fee_increase(c: &mut Criterion) {
@@ -459,7 +394,6 @@ criterion_group!(
     bench_blob_fee_increase,
     bench_canonical_state_change,
     bench_update_accounts,
-    bench_update_accounts_single_tx_senders,
-    bench_subscriptions
+    bench_update_accounts_single_tx_senders
 );
 criterion_main!(benches);
