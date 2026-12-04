@@ -200,7 +200,7 @@ fn import_multiple_files_after_lookup_checkpoint_rewind() {
         reth_ok(&command)
     };
     run("import", &["--storage.v2=true", prefix.to_str().unwrap()]);
-    // Reprocessing the first 28 transactions overwrites existing lookup entries.
+    // The next import re-indexes the first 28 transactions, which must not count as imported.
     run(
         "db",
         &["stage-checkpoints", "set", "--stage", "transaction-lookup", "--block-number", "0"],
