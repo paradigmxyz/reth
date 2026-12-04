@@ -24,15 +24,15 @@ impl From<Vec<f64>> for BoundedRewardPercentiles {
 
 impl<'de> Deserialize<'de> for BoundedRewardPercentiles {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_seq(RewardPercentilesVisitor)?.map_err(D::Error::custom)
+        deserializer.deserialize_seq(RewardPercentilesVisitor)
     }
 }
 
-/// Collects at most the RPC limit and skips excess elements without decoding them as numbers.
+/// Collects at most the RPC limit and rejects the first excess element.
 struct RewardPercentilesVisitor;
 
 impl<'de> Visitor<'de> for RewardPercentilesVisitor {
-    type Value = Result<BoundedRewardPercentiles, EthApiError>;
+    type Value = BoundedRewardPercentiles;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("an array of reward percentiles")
@@ -42,20 +42,15 @@ impl<'de> Visitor<'de> for RewardPercentilesVisitor {
         let mut percentiles = Vec::new();
         for _ in 0..MAX_REWARD_PERCENTILE_COUNT {
             let Some(percentile) = seq.next_element()? else {
-                return Ok(Ok(BoundedRewardPercentiles(percentiles)))
+                return Ok(BoundedRewardPercentiles(percentiles))
             };
             percentiles.push(percentile);
         }
 
-        let mut exceeded = false;
-        while seq.next_element::<IgnoredAny>()?.is_some() {
-            exceeded = true;
+        if seq.next_element::<IgnoredAny>()?.is_some() {
+            return Err(A::Error::custom(EthApiError::InvalidRewardPercentiles))
         }
-        Ok(if exceeded {
-            Err(EthApiError::InvalidRewardPercentiles)
-        } else {
-            Ok(BoundedRewardPercentiles(percentiles))
-        })
+        Ok(BoundedRewardPercentiles(percentiles))
     }
 }
 
@@ -63,6 +58,21 @@ impl<'de> Visitor<'de> for RewardPercentilesVisitor {
 mod tests {
     use super::*;
     use jsonrpsee_types::{error::INVALID_PARAMS_CODE, Params};
+    use serde::de::value::{Error, SeqDeserializer};
+    use std::cell::Cell;
+
+    #[test]
+    fn stops_at_first_excess_value() {
+        let consumed = Cell::new(0);
+        let values = (0..1000).map(|_| {
+            consumed.set(consumed.get() + 1);
+            0.0
+        });
+        let deserializer = SeqDeserializer::<_, Error>::new(values);
+        let err = BoundedRewardPercentiles::deserialize(deserializer).unwrap_err();
+        assert_eq!(err.to_string(), "invalid reward percentiles");
+        assert_eq!(consumed.get(), MAX_REWARD_PERCENTILE_COUNT as usize + 1);
+    }
 
     #[test]
     fn preserves_values_and_serialization() {
@@ -84,17 +94,20 @@ mod tests {
         let input =
             serde_json::to_string(&vec![0.0; MAX_REWARD_PERCENTILE_COUNT as usize + 1]).unwrap();
         let err = serde_json::from_str::<BoundedRewardPercentiles>(&input).unwrap_err();
-        assert_eq!(err.to_string(), "invalid reward percentiles");
+        assert_eq!(
+            err.to_string(),
+            format!("invalid reward percentiles at line 1 column {}", input.len())
+        );
     }
 
     #[test]
-    fn skips_excess_values_without_decoding_them() {
+    fn rejects_non_numeric_excess_value() {
         let input = format!(
             "[{}null,{{\"nested\":[true,false]}}]",
             "0,".repeat(MAX_REWARD_PERCENTILE_COUNT as usize)
         );
         let err = serde_json::from_str::<BoundedRewardPercentiles>(&input).unwrap_err();
-        assert_eq!(err.to_string(), "invalid reward percentiles");
+        assert_eq!(err.to_string(), "invalid reward percentiles at line 1 column 206");
     }
 
     #[test]
@@ -120,14 +133,5 @@ mod tests {
         seq.next::<&str>().unwrap();
         seq.next::<&str>().unwrap();
         assert!(seq.optional_next::<BoundedRewardPercentiles>().unwrap().unwrap().0.is_empty());
-    }
-
-    #[test]
-    fn rejects_invalid_json_after_the_count_limit() {
-        for tail in ["invalid]", "0,]"] {
-            let input = format!("[{}{tail}", "0,".repeat(MAX_REWARD_PERCENTILE_COUNT as usize));
-            let err = serde_json::from_str::<BoundedRewardPercentiles>(&input).unwrap_err();
-            assert_eq!(err.classify(), serde_json::error::Category::Syntax);
-        }
     }
 }

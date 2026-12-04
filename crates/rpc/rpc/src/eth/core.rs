@@ -2464,10 +2464,15 @@ mod tests {
                 let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
                 let response = serde_json::from_str::<serde_json::Value>(&response).unwrap();
                 if invalid {
+                    let message = if count > MAX_REWARD_PERCENTILE_COUNT {
+                        "invalid reward percentiles at line 1 column 405"
+                    } else {
+                        "invalid reward percentiles"
+                    };
                     assert_eq!(
                         response["error"],
                         serde_json::json!({
-                            "code": INVALID_PARAMS_CODE, "message": "invalid reward percentiles",
+                            "code": INVALID_PARAMS_CODE, "message": message,
                         })
                     );
                 } else {
@@ -2497,5 +2502,16 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[tokio::test]
+    async fn fee_history_rpc_rejects_malformed_json_past_percentile_limit() {
+        let module = EthApiServer::into_rpc(build_test_eth_api(NoopProvider::default()));
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"eth_feeHistory","params":["0x1","latest",[{}0,]]}}"#,
+            "0,".repeat(MAX_REWARD_PERCENTILE_COUNT as usize)
+        );
+        let err = module.raw_json_request(&request, 1).await.unwrap_err();
+        assert_eq!(err.classify(), serde_json::error::Category::Syntax);
     }
 }
