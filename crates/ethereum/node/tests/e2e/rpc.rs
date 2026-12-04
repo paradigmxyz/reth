@@ -371,8 +371,7 @@ async fn test_debug_trace_call_tracer_log_index() -> eyre::Result<()> {
     let cache = node.rpc.inner.eth_api().cache();
     for use_bal in [false, true] {
         if use_bal {
-            let _: BlockAccessList =
-                provider.raw_request("eth_getBlockAccessList".into(), (block_hash,)).await?;
+            assert!(provider.get_block_access_list(block_hash.into()).await?.is_some());
         }
         assert_eq!(
             cache.get_recovered_block_and_maybe_bal(block_hash).await?.unwrap().1.is_some(),

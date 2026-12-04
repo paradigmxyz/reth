@@ -185,7 +185,6 @@ where
                     ResponseBudget::new(&inspector, eth_api.eth_api_settings().max_response_size);
                 let mut inspector = inspector.with_limits(response.limit(trace_limits));
                 let mut executor = eth_api.block_executor(&block, &mut db, evm_env)?;
-                let mut next_log_index = 0;
                 while let Some((index, tx)) = transactions.next() {
                     if is_cancelled() {
                         return Err(EthApiError::InternalEthError.into())
@@ -219,9 +218,9 @@ where
                         // need to apply the state changes of this transaction before executing the
                         // next transaction
                         executor.commit_transaction(output).map_err(Eth::Error::from_evm_err)?;
-                        next_log_index +=
-                            executor.receipts().last().map_or(0, |receipt| receipt.logs().len());
-                        inspector.set_next_log_index(next_log_index);
+                        inspector.set_next_log_index(
+                            executor.receipts().iter().map(|receipt| receipt.logs().len()).sum(),
+                        );
                     }
                 }
 
@@ -264,7 +263,6 @@ where
                     }
                 };
                 let mut executor = eth_api.block_executor(&block, &mut db, evm_env)?;
-                let mut next_log_index = 0;
 
                 while let Some((index, tx)) = transactions.next() {
                     let tx_hash = *tx.tx_hash();
@@ -320,9 +318,9 @@ where
                             }));
                             break
                         }
-                        next_log_index +=
-                            executor.receipts().last().map_or(0, |receipt| receipt.logs().len());
-                        inspector.set_next_log_index(next_log_index);
+                        inspector.set_next_log_index(
+                            executor.receipts().iter().map(|receipt| receipt.logs().len()).sum(),
+                        );
                     }
                 }
 
@@ -514,6 +512,7 @@ where
         };
         let index = index as usize;
 
+        // Only these tracers can report call logs, a new tracer that does must be added here.
         let needs_log_index = matches!(
             opts.tracer,
             Some(GethDebugTracerType::BuiltInTracer(
@@ -525,7 +524,13 @@ where
         // On the BAL path, use receipts for block-level log indices or replay if they are missing.
         let mut next_log_index = 0;
         if needs_log_index && index > 0 && bal.is_some() {
-            if let Ok(Some(receipts)) = self.eth_api().cache().get_receipts(block.hash()).await {
+            if let Some(receipts) = self
+                .eth_api()
+                .cache()
+                .get_receipts(block.hash())
+                .await
+                .map_err(Eth::Error::from_eth_err)?
+            {
                 next_log_index =
                     receipts.iter().take(index).map(|receipt| receipt.logs().len()).sum();
             } else {
@@ -2547,9 +2552,8 @@ mod tests {
         // The BAL has the sender's nonce at the target. Make ordinary replay fail on the prefix
         // so successful traces demonstrate that they kept using the cached BAL.
         provider.add_account(sender, ExtendedAccount::new(1, U256::ZERO));
-        let noop = GethDebugTracingOptions::default().with_tracer(
-            alloy_rpc_types_trace::geth::GethDebugBuiltInTracerType::NoopTracer.into(),
-        );
+        let noop = GethDebugTracingOptions::default()
+            .with_tracer(GethDebugBuiltInTracerType::NoopTracer.into());
         let trace = debug.debug_trace_transaction(tx_hash, noop).await.unwrap();
         assert!(matches!(trace, DebugTrace::Geth(GethTrace::NoopTracer(_))));
         let trace = debug

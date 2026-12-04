@@ -251,15 +251,15 @@ pub trait Trace: LoadState<Error: FromEvmError<Self::Evm>> + Call {
     /// with [`BlockExecutor::set_block_access_index`]. Otherwise all transactions before the
     /// target transaction are replayed through the executor without inspection first.
     ///
-    /// The inspector is built right before the target runs, from the log count of the replayed
-    /// transactions (zero when a BAL is given).
+    /// `inspector_setup` is called right before the target runs, with the log count of the
+    /// replayed transactions (zero when a BAL is given).
     ///
     /// Returns [`EthApiError::InvalidParams`] if the block has no transaction at that index.
     fn inspect_transaction_in_block<I>(
         &self,
         block: &RecoveredBlock<BlockTy<Self::Primitives>>,
         db: &mut StateCacheDb,
-        inspector: impl FnOnce(usize) -> I,
+        inspector_setup: impl FnOnce(usize) -> I,
         target_tx_index: usize,
         bal: Option<&DecodedBal<Arc<EvmBal>>>,
     ) -> Result<InspectedTx<I, Self::Evm>, Self::Error>
@@ -295,7 +295,7 @@ pub trait Trace: LoadState<Error: FromEvmError<Self::Evm>> + Call {
             )?;
         }
         let inspector =
-            inspector(executor.receipts().iter().map(|receipt| receipt.logs().len()).sum());
+            inspector_setup(executor.receipts().iter().map(|receipt| receipt.logs().len()).sum());
         let (inspector, result) = executor
             .inspect_transaction_without_commit(target_tx, inspector)
             .map(|(inspector, output)| (inspector, output.into_result()))
