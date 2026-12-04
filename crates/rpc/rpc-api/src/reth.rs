@@ -58,6 +58,8 @@ pub trait RethApi {
     ///
     /// Buffers committed chain notifications and emits them once a new finalized block is received.
     /// Each notification contains all committed chain segments up to the finalized block.
+    /// Lost canonical notifications end the subscription with an error; clients must resynchronize
+    /// before resubscribing.
     #[subscription(
         name = "subscribeFinalizedChainNotifications",
         unsubscribe = "unsubscribeFinalizedChainNotifications",
