@@ -515,10 +515,8 @@ impl DecodedMultiProofV2 {
 
     /// Builds a `DecodedMultiProofV2` from a flat witness map (hash → RLP-encoded trie node).
     ///
-    /// This performs a BFS traversal starting from `state_root`, following hashed and inline
-    /// children and organizing decoded nodes into account and storage proof vectors. This is the
-    /// inverse of witness generation — it reconstructs the structured multiproof from the flat
-    /// format used in `ExecutionWitness`.
+    /// This performs a BFS traversal starting from `state_root`, following only hashed children
+    /// and organizing decoded nodes into account and storage proof vectors.
     pub fn from_witness(
         state_root: B256,
         witness: &B256Map<impl AsRef<[u8]>>,
@@ -532,8 +530,7 @@ impl DecodedMultiProofV2 {
     /// node hash.
     ///
     /// Same traversal as [`Self::from_witness`], for callers that build multiproofs at several
-    /// roots over one witness and decode each node once. Inline children are still decoded from
-    /// their parent.
+    /// roots over one witness and decode each node once.
     pub fn from_witness_decoded(
         state_root: B256,
         witness: &B256Map<TrieNode>,
@@ -545,7 +542,7 @@ impl DecodedMultiProofV2 {
     /// `node_by_hash`.
     ///
     /// `node_by_hash` returns the decoded node for a hash, `None` to leave that node blinded, or
-    /// an error that aborts the traversal. Inline children are decoded from their parent.
+    /// an error that aborts the traversal. Inline children are not traversed.
     pub fn from_witness_with(
         state_root: B256,
         mut node_by_hash: impl FnMut(&B256) -> Result<Option<TrieNode>, alloy_rlp::Error>,
@@ -563,15 +560,12 @@ impl DecodedMultiProofV2 {
                         return Err(alloy_rlp::Error::Custom("branch path exceeds 64 nibbles"));
                     }
                     for (idx, maybe_child) in branch.as_ref().children() {
-                        if let Some(child) = maybe_child {
+                        if let Some(hash) =
+                            maybe_child.and_then(alloy_trie::nodes::RlpNode::as_hash) &&
+                            let Some(child) = node_by_hash(&hash)?
+                        {
                             let mut child_path = path;
                             child_path.push_unchecked(idx);
-                            let child = if let Some(hash) = child.as_hash() {
-                                let Some(node) = node_by_hash(&hash)? else { continue };
-                                node
-                            } else {
-                                TrieNode::decode(&mut child.as_slice())?
-                            };
                             queue.push_back((child, child_path, maybe_account));
                         }
                     }
@@ -580,14 +574,11 @@ impl DecodedMultiProofV2 {
                     if path.len() + ext.key.len() > 64 {
                         return Err(alloy_rlp::Error::Custom("extension path exceeds 64 nibbles"));
                     }
-                    let mut child_path = path;
-                    child_path.extend(&ext.key);
-                    let child = if let Some(hash) = ext.child.as_hash() {
-                        node_by_hash(&hash)?
-                    } else {
-                        Some(TrieNode::decode(&mut ext.child.as_slice())?)
-                    };
-                    if let Some(child) = child {
+                    if let Some(hash) = ext.child.as_hash() &&
+                        let Some(child) = node_by_hash(&hash)?
+                    {
+                        let mut child_path = path;
+                        child_path.extend(&ext.key);
                         queue.push_back((child, child_path, maybe_account));
                     }
                 }
@@ -1449,62 +1440,6 @@ mod tests {
     }
 
     #[test]
-    fn witness_nodes_follow_inline_children() {
-        let leaf_key = Nibbles::from_nibbles([0]);
-        let leaf_0 =
-            alloy_rlp::encode(LeafNode::new(leaf_key, encode_fixed_size(&U256::ONE).to_vec()));
-        let leaf_1 =
-            alloy_rlp::encode(LeafNode::new(leaf_key, encode_fixed_size(&U256::from(2)).to_vec()));
-        assert!(leaf_0.len() < B256::len_bytes());
-        assert!(leaf_1.len() < B256::len_bytes());
-
-        let branch = alloy_rlp::encode(BranchNode::new(
-            vec![RlpNode::from_rlp(&leaf_0), RlpNode::from_rlp(&leaf_1)],
-            TrieMask::new(0b11),
-        ));
-        assert!(branch.len() < B256::len_bytes());
-
-        let extension_key = Nibbles::from_nibbles([0; 62]);
-        let storage_root_node =
-            alloy_rlp::encode(ExtensionNode::new(extension_key, RlpNode::from_rlp(&branch)));
-        let storage_root = keccak256(&storage_root_node);
-
-        let account_root_node = alloy_rlp::encode(LeafNode::new(
-            Nibbles::from_nibbles([0; 64]),
-            alloy_rlp::encode(TrieAccount { storage_root, ..Default::default() }),
-        ));
-        let state_root = keccak256(&account_root_node);
-        let witness = B256Map::from_iter([
-            (state_root, Bytes::from(account_root_node)),
-            (storage_root, Bytes::from(storage_root_node)),
-        ]);
-
-        let proof = DecodedMultiProofV2::from_witness(state_root, &witness).unwrap();
-        assert_eq!(
-            DecodedMultiProofV2::from_witness_decoded(state_root, &decode_witness(&witness)),
-            Ok(proof.clone())
-        );
-        let mut leaf_0_path = extension_key;
-        leaf_0_path.push_unchecked(0);
-        let mut leaf_1_path = extension_key;
-        leaf_1_path.push_unchecked(1);
-
-        assert_eq!(
-            proof.storage_proofs[&B256::ZERO].iter().map(|node| node.path).collect::<Vec<_>>(),
-            [leaf_0_path, leaf_1_path, extension_key, Nibbles::default()]
-        );
-
-        let nodes = &proof.storage_proofs[&B256::ZERO];
-        for (path, value) in [(leaf_0_path, 1), (leaf_1_path, 2)] {
-            let key = path.join(&leaf_key);
-            let encoded = encode_v2_proof_nodes(matching_v2_proof_nodes(nodes, &key));
-            assert_eq!(encoded, vec![witness[&storage_root].clone()]);
-            verify_proof(storage_root, key, Some(alloy_rlp::encode(U256::from(value))), &encoded)
-                .unwrap();
-        }
-    }
-
-    #[test]
     fn v2_proof_encoding_keeps_short_root() {
         let leaf = LeafNode::new(Nibbles::default(), vec![1]);
         let encoded = alloy_rlp::encode(&leaf);
@@ -1533,9 +1468,10 @@ mod tests {
             (&leaf, 63, "leaf path must contain 64 nibbles"),
             (&long_leaf, 64, "leaf path must contain 64 nibbles"),
         ] {
+            let hash = keccak256(child);
             let storage = alloy_rlp::encode(ExtensionNode::new(
                 Nibbles::from_nibbles(vec![0; depth]),
-                RlpNode::from_rlp(child),
+                RlpNode::word_rlp(&hash),
             ));
             let storage_root = keccak256(&storage);
             let account = alloy_rlp::encode(LeafNode::new(
@@ -1543,7 +1479,11 @@ mod tests {
                 alloy_rlp::encode(TrieAccount { storage_root, ..Default::default() }),
             ));
             let state_root = keccak256(&account);
-            let witness = B256Map::from_iter([(state_root, account), (storage_root, storage)]);
+            let witness = B256Map::from_iter([
+                (state_root, account),
+                (storage_root, storage),
+                (hash, child.clone()),
+            ]);
             assert_eq!(
                 DecodedMultiProofV2::from_witness(state_root, &witness),
                 Err(alloy_rlp::Error::Custom(expected)),
