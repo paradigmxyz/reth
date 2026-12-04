@@ -73,8 +73,8 @@ impl BlobCellAvailability {
 
     /// Returns a snapshot of the available cells.
     ///
-    /// The two words are loaded independently. Future writers must only add availability bits so
-    /// that a concurrent snapshot can understate availability but never overstate it.
+    /// The two words are loaded independently. After publication, writers only add bits so a
+    /// concurrent snapshot can understate availability but never overstate it.
     pub fn get(&self) -> BlobCellMask {
         let low = self.0[Self::LOW_WORD].load(Ordering::Relaxed) as u128;
         let high = self.0[Self::HIGH_WORD].load(Ordering::Relaxed) as u128;
@@ -88,8 +88,14 @@ impl BlobCellAvailability {
 
     /// Marks every cell as available, once the missing cells were rebuilt.
     pub fn set_full(&self) {
-        self.0[Self::LOW_WORD].store(u64::MAX, Ordering::Relaxed);
-        self.0[Self::HIGH_WORD].store(u64::MAX, Ordering::Relaxed);
+        self.set(BlobCellMask::ALL);
+    }
+
+    // Sets availability before pool publication or after storing cells.
+    pub(crate) fn set(&self, mask: BlobCellMask) {
+        let bits = mask.bits();
+        self.0[Self::LOW_WORD].store(bits as u64, Ordering::Relaxed);
+        self.0[Self::HIGH_WORD].store((bits >> 64) as u64, Ordering::Relaxed);
     }
 }
 
