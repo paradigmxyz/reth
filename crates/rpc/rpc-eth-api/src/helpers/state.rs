@@ -541,33 +541,42 @@ pub trait LoadState:
         Self: SpawnBlocking,
     {
         let address = request.as_ref().from;
-        self.spawn_blocking_io(move |this| {
-            let address = match address {
-                Some(address) => address,
-                None => return Err(SignError::NoAccount.into_eth_err()),
-            };
+        async move {
+            let permit = self
+                .acquire_owned_blocking_io()
+                .await
+                .map_err(|_| EthApiError::InternalEthError)?;
+            self.spawn_blocking_io(move |this| {
+                let _permit = permit;
+                let address = match address {
+                    Some(address) => address,
+                    None => return Err(SignError::NoAccount.into_eth_err()),
+                };
 
-            // first fetch the on chain nonce of the account
-            let mut next_nonce = this
-                .latest_state()?
-                .account_nonce(&address)
-                .map_err(Self::Error::from_eth_err)?
-                .unwrap_or_default();
+                // first fetch the on chain nonce of the account
+                let mut next_nonce = this
+                    .latest_state()?
+                    .account_nonce(&address)
+                    .map_err(Self::Error::from_eth_err)?
+                    .unwrap_or_default();
 
-            // Retrieve the highest consecutive transaction for the sender from the transaction pool
-            if let Some(highest_tx) =
-                this.pool().get_highest_consecutive_transaction_by_sender(address, next_nonce)
-            {
-                // Return the nonce of the highest consecutive transaction + 1
-                next_nonce = highest_tx.nonce().checked_add(1).ok_or_else(|| {
-                    Self::Error::from(EthApiError::InvalidTransaction(
-                        RpcInvalidTransactionError::NonceMaxValue,
-                    ))
-                })?;
-            }
+                // Retrieve the highest consecutive transaction for the sender from the transaction
+                // pool
+                if let Some(highest_tx) =
+                    this.pool().get_highest_consecutive_transaction_by_sender(address, next_nonce)
+                {
+                    // Return the nonce of the highest consecutive transaction + 1
+                    next_nonce = highest_tx.nonce().checked_add(1).ok_or_else(|| {
+                        Self::Error::from(EthApiError::InvalidTransaction(
+                            RpcInvalidTransactionError::NonceMaxValue,
+                        ))
+                    })?;
+                }
 
-            Ok(next_nonce)
-        })
+                Ok(next_nonce)
+            })
+            .await
+        }
     }
 
     /// Returns the number of transactions sent from an address at the given block identifier.
