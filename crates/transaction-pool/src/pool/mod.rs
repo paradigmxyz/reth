@@ -1430,6 +1430,9 @@ where
         if let Err(err) = &result {
             warn!(target: "txpool", %err, "[{:?}] failed to insert blob", hash);
             self.blob_store_metrics.blobstore_failed_inserts.increment(1);
+        } else if !self.pool.read().contains(&hash) {
+            // A late write cancels a queued deletion, so delete again if the tx left meanwhile.
+            self.delete_blob(hash);
         }
         self.update_blob_store_metrics();
         result.is_ok()
@@ -2278,9 +2281,15 @@ mod tests {
             let err = add(PooledBlobSidecar::from(full.clone())).unwrap_err();
             assert!(matches!(err.kind, PoolErrorKind::AlreadyImported));
             assert_eq!(blob_store.get(hash).unwrap(), Some(Arc::new(full.clone())));
-            assert!(pool.insert_blob(hash, sample));
+            assert!(pool.insert_blob(hash, sample.clone()));
             assert!(pooled.transaction.blob_cell_availability().unwrap().is_full());
             assert_eq!(blob_store.get(hash).unwrap(), Some(Arc::new(full.clone())));
+
+            // A late write after the tx left the pool doesn't keep its file.
+            pool.remove_transactions(vec![hash]);
+            assert!(pool.insert_blob(hash, sample));
+            blob_store.cleanup();
+            assert_eq!(blob_store.blobs_len(), 0);
         }
     }
 
