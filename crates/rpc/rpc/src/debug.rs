@@ -10,7 +10,10 @@ use alloy_rpc_types_eth::{
 };
 use alloy_rpc_types_trace::{
     common::TraceResult,
-    geth::{GethDebugTracingCallOptions, GethDebugTracingOptions},
+    geth::{
+        GethDebugBuiltInTracerType, GethDebugTracerType, GethDebugTracingCallOptions,
+        GethDebugTracingOptions,
+    },
 };
 use evm2::evm::StateChangeSource;
 use evm2_inspectors::tracing::{
@@ -513,10 +516,17 @@ where
         };
         let index = index as usize;
 
-        // Replay counts the preceding logs, so only the BAL path needs receipts. If they are
-        // unavailable, replay instead to keep block-level log indices.
+        let needs_log_index = matches!(
+            opts.tracer,
+            Some(GethDebugTracerType::BuiltInTracer(
+                GethDebugBuiltInTracerType::CallTracer |
+                    GethDebugBuiltInTracerType::Erc7562Tracer |
+                    GethDebugBuiltInTracerType::MuxTracer
+            ))
+        );
+        // On the BAL path, use receipts for block-level log indices or replay if they are missing.
         let mut next_log_index = 0;
-        if index > 0 && bal.is_some() {
+        if needs_log_index && index > 0 && bal.is_some() {
             if let Ok(Some(receipts)) = self.eth_api().cache().get_receipts(block.hash()).await {
                 next_log_index =
                     receipts.iter().take(index).map(|receipt| receipt.logs().len()).sum();
@@ -2483,6 +2493,7 @@ mod tests {
             ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("60006000a060006000a000")),
         );
         let key = generate_key(&mut generators::rng());
+        let sender = Address::from_raw_public_key(&key.public_key().serialize_uncompressed()[1..]);
         let transactions = (0..2)
             .map(|nonce| {
                 sign_tx_with_key_pair(
@@ -2505,7 +2516,7 @@ mod tests {
         );
         let evm_config = EthEvmConfig::new(provider.chain_spec());
         let api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
-            provider,
+            provider.clone(),
             testing_pool(),
             NoopNetwork::default(),
             evm_config,
@@ -2534,6 +2545,20 @@ mod tests {
             panic!("expected call trace")
         };
         assert_eq!(frame.logs.iter().map(|log| log.index.unwrap()).collect::<Vec<_>>(), [2, 3]);
+
+        // The BAL has the sender's nonce at the target. Make ordinary replay fail on the prefix
+        // so successful traces demonstrate that they kept using the cached BAL.
+        provider.add_account(sender, ExtendedAccount::new(1, U256::ZERO));
+        let noop = GethDebugTracingOptions::default().with_tracer(
+            alloy_rpc_types_trace::geth::GethDebugBuiltInTracerType::NoopTracer.into(),
+        );
+        let trace = debug.debug_trace_transaction(tx_hash, noop).await.unwrap();
+        assert!(matches!(trace, DebugTrace::Geth(GethTrace::NoopTracer(_))));
+        let trace = debug
+            .debug_trace_transaction(tx_hash, GethDebugTracingOptions::default())
+            .await
+            .unwrap();
+        assert!(matches!(trace, DebugTrace::RawDefault(_)));
     }
 
     #[tokio::test]
