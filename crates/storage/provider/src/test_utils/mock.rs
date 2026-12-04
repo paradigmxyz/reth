@@ -80,6 +80,8 @@ pub struct MockEthProvider<T: NodePrimitives = EthPrimitives, ChainSpec = reth_c
     next_chain_info: Arc<Mutex<Option<ChainInfo>>>,
     /// The engine's pending block, if any
     pending_block_num_hash: Arc<Mutex<Option<BlockNumHash>>>,
+    // The finalized block, if any.
+    finalized_block_num_hash: Arc<Mutex<Option<BlockNumHash>>>,
     /// Local BAL store handle
     pub bal_store: BalStoreHandle,
     /// Whether database provider creation succeeds.
@@ -139,6 +141,7 @@ where
             stage_checkpoints: self.stage_checkpoints.clone(),
             next_chain_info: self.next_chain_info.clone(),
             pending_block_num_hash: self.pending_block_num_hash.clone(),
+            finalized_block_num_hash: self.finalized_block_num_hash.clone(),
             bal_store: self.bal_store.clone(),
             database_provider_available: self.database_provider_available.clone(),
             snap_state_reads_fail: self.snap_state_reads_fail.clone(),
@@ -171,6 +174,7 @@ impl<T: NodePrimitives> MockEthProvider<T, reth_chainspec::ChainSpec> {
             stage_checkpoints: Default::default(),
             next_chain_info: Default::default(),
             pending_block_num_hash: Default::default(),
+            finalized_block_num_hash: Default::default(),
             bal_store: Default::default(),
             database_provider_available: Default::default(),
             snap_state_reads_fail: Default::default(),
@@ -337,6 +341,11 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
         *self.pending_block_num_hash.lock() = num_hash;
     }
 
+    /// Sets the finalized block marker without changing the stored blocks.
+    pub fn set_finalized_block_num_hash(&self, num_hash: Option<BlockNumHash>) {
+        *self.finalized_block_num_hash.lock() = num_hash;
+    }
+
     /// Add state root to local state root store
     pub fn add_state_root(&self, state_root: B256) {
         self.state_roots.lock().push(state_root);
@@ -360,6 +369,7 @@ impl<T: NodePrimitives, ChainSpec> MockEthProvider<T, ChainSpec> {
             stage_checkpoints: self.stage_checkpoints,
             next_chain_info: self.next_chain_info,
             pending_block_num_hash: self.pending_block_num_hash,
+            finalized_block_num_hash: self.finalized_block_num_hash,
             bal_store: self.bal_store,
             database_provider_available: self.database_provider_available,
             snap_state_reads_fail: self.snap_state_reads_fail,
@@ -944,7 +954,7 @@ impl<T: NodePrimitives, ChainSpec: EthChainSpec + 'static> BlockIdReader
     }
 
     fn finalized_block_num_hash(&self) -> ProviderResult<Option<alloy_eips::BlockNumHash>> {
-        Ok(None)
+        Ok(*self.finalized_block_num_hash.lock())
     }
 }
 

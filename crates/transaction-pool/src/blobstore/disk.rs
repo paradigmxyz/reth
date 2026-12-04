@@ -289,6 +289,8 @@ impl BlobStore for DiskFileBlobStore {
     }
 
     fn cleanup(&self) -> BlobStoreCleanupStat {
+        // Inserts cancel queued deletions under the same file lock.
+        let _lock = self.inner.file_lock.write();
         let txs_to_delete = std::mem::take(&mut *self.inner.txs_to_delete.write());
         let mut stat = BlobStoreCleanupStat::default();
         let mut subsize = 0;
@@ -675,6 +677,7 @@ impl DiskFileBlobStoreInner {
         {
             let _lock = self.file_lock.write();
             for (tx, path, data) in raw {
+                self.txs_to_delete.write().remove(&tx);
                 let replaced = match self.replace_cells(tx, &path, &data) {
                     Ok(replaced) => replaced,
                     Err(err) => {
@@ -886,6 +889,7 @@ impl DiskFileBlobStoreInner {
         let path = self.blob_disk_file(tx);
         {
             let _lock = self.file_lock.write();
+            self.txs_to_delete.write().remove(&tx);
             if self
                 .replace_cells(tx, &path, data)
                 .map_err(|e| DiskFileBlobStoreError::WriteFile(tx, path.clone(), e))?
@@ -1757,5 +1761,22 @@ mod tests {
             StoredSidecar::decode(&file_with(&kept.cells()[1..], &[])).err(),
             Some(alloy_rlp::Error::Custom("cell sidecar counts do not match"))
         );
+    }
+
+    #[test]
+    fn reinsertion_cancels_queued_sidecar_deletion() {
+        for batch in [false, true] {
+            let (store, _dir) = tmp_uncached_store();
+            let (hash, sidecar) = rng_blobs(1).pop().unwrap();
+            store.insert(hash, sidecar.clone().into()).unwrap();
+            store.delete(hash).unwrap();
+            if batch {
+                store.insert_all(vec![(hash, sidecar.into())]).unwrap();
+            } else {
+                store.insert(hash, sidecar.into()).unwrap();
+            }
+            assert_eq!(store.cleanup().delete_succeed, 0);
+            assert!(store.get(hash).unwrap().is_some());
+        }
     }
 }

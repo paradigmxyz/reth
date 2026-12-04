@@ -2,7 +2,7 @@
 
 use crate::{
     blobstore::{BlobStoreCanonTracker, BlobStoreUpdates},
-    error::PoolError,
+    error::{PoolError, PoolErrorKind},
     metrics::MaintainPoolMetrics,
     traits::{CanonicalStateUpdate, EthPoolTransaction, TransactionPool, TransactionPoolExt},
     BlockInfo, PoolTransaction, PoolUpdateKind, TransactionOrigin,
@@ -10,8 +10,8 @@ use crate::{
 use alloy_consensus::{transaction::TxHashRef, BlockHeader, Typed2718};
 use alloy_eips::{BlockNumberOrTag, Decodable2718};
 use alloy_primitives::{
-    map::{AddressSet, B256Set, HashSet},
-    Address, BlockHash, BlockNumber, Bytes,
+    map::{AddressSet, B256Map, B256Set, HashSet},
+    Address, BlockHash, BlockNumber, Bytes, TxHash,
 };
 use alloy_rlp::Encodable;
 use futures_util::{
@@ -20,12 +20,15 @@ use futures_util::{
 };
 use reth_chain_state::CanonStateNotification;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
-use reth_execution_types::ChangedAccount;
+use reth_execution_types::{Chain, ChangedAccount};
 use reth_fs_util::FsPathError;
 use reth_primitives_traits::{
-    transaction::signed::SignedTransaction, NodePrimitives, SealedHeader,
+    transaction::signed::SignedTransaction, NodePrimitives, Recovered, SealedHeader,
 };
-use reth_storage_api::{errors::provider::ProviderError, BlockReaderIdExt, StateProviderFactory};
+use reth_storage_api::{
+    errors::provider::{ProviderError, ProviderResult},
+    BlockReaderIdExt, StateProviderFactory, TransactionVariant,
+};
 use reth_tasks::Runtime;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -104,7 +107,7 @@ pub fn maintain_transaction_pool_future<N, Client, P, St>(
 where
     N: NodePrimitives,
     Client: StateProviderFactory
-        + BlockReaderIdExt<Header = N::BlockHeader>
+        + BlockReaderIdExt<Block = N::Block, Header = N::BlockHeader>
         + ChainSpecProvider<ChainSpec: EthChainSpec<Header = N::BlockHeader> + EthereumHardforks>
         + Clone
         + 'static,
@@ -130,7 +133,7 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
 ) where
     N: NodePrimitives,
     Client: StateProviderFactory
-        + BlockReaderIdExt<Header = N::BlockHeader>
+        + BlockReaderIdExt<Block = N::Block, Header = N::BlockHeader>
         + ChainSpecProvider<ChainSpec: EthChainSpec<Header = N::BlockHeader> + EthereumHardforks>
         + Clone
         + 'static,
@@ -182,6 +185,16 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
 
     // eviction interval for stale non local txs
     let mut stale_eviction_interval = time::interval(config.max_tx_lifetime);
+
+    // reorged-out transactions and sidecars, owned until reinserted, re-mined or finalized.
+    let mut reverted = RevertedTransactions { transactions: Vec::new(), blobs: B256Map::default() };
+
+    // a rewind whose retained head could not be loaded yet, superseded by any newer event.
+    let mut pending_rewind = None;
+
+    // retries failed rewinds and reinsertions without waiting for another canonical event.
+    let mut retry_interval = time::interval(Duration::from_secs(1));
+    retry_interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
     // toggle for the first notification
     let mut first_event = true;
@@ -240,15 +253,21 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
         }
 
         // check if we have a new finalized block
-        if let Some(finalized) =
-            last_finalized_block.update(client.finalized_block_number().ok().flatten())
-        {
-            if let BlobStoreUpdates::Finalized(blobs) =
+        let finalized = finalized_block_number(&client, pool_info.last_seen_block_hash)
+            .unwrap_or_else(|err| {
+                debug!(target: "txpool", %err, "failed to check finalized block");
+                None
+            });
+        if let Some(finalized) = last_finalized_block.update(finalized) {
+            let mut blobs = reverted.take_finalized(finalized);
+            if let BlobStoreUpdates::Finalized(mined) =
                 blob_store_tracker.on_finalized_block(finalized)
             {
-                metrics.inc_deleted_tracked_blobs(blobs.len());
-                // remove all finalized blobs from the blob store
-                pool.delete_blobs(blobs);
+                blobs.extend(mined);
+            }
+            if !blobs.is_empty() {
+                // remove all finalized blobs from the blob store, unless readmitted to the pool.
+                metrics.inc_deleted_tracked_blobs(pool.delete_unpooled_blobs(blobs));
             }
             // and also do periodic cleanup, deletions of replaced or evicted blobs are only queued
             // in the blob store until this runs, and queued blobs still count towards its length
@@ -272,11 +291,17 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 reloaded = Some(res);
             }
             ev = events.next() =>  {
-                 if ev.is_none() {
+                let Some(ev) = ev else {
                     // the stream ended, we are done
                     break;
+                };
+                // record reverted transactions once, before any fallible retained-head lookup.
+                if let CanonStateNotification::Reorg { old, .. } = &ev {
+                    reverted.on_reorg(old);
                 }
-                event = ev;
+                reverted.remove_mined(&ev.committed());
+                event = Some(ev);
+                pending_rewind = None;
                 // state may have advanced, so allow reloading dirty accounts again
                 wait_for_next_event = false;
                 // on receiving the first event on start up, mark the pool as drifted to explicitly
@@ -284,6 +309,12 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 if first_event {
                     maintained_state = MaintainedPoolState::Drifted;
                     first_event = false
+                }
+            }
+            _ = retry_interval.tick(), if pending_rewind.is_some() || reverted.is_retrying() => {
+                event = pending_rewind.take();
+                if event.is_none() {
+                    reverted.reinsert(&pool, &metrics).await;
                 }
             }
             _ = stale_eviction_interval.tick() => {
@@ -338,16 +369,31 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
         let Some(event) = event else { continue };
         match event {
             CanonStateNotification::Reorg { old, new } => {
-                let (old_blocks, old_state) = old.inner();
+                let fork_hash = old.first().parent_hash();
+                let mut retained_tip = None;
+                let new_tip = if new.is_empty() {
+                    // a pure rewind has no new blocks, so its tip is the retained fork block.
+                    match client.recovered_block(fork_hash.into(), TransactionVariant::WithHash) {
+                        Ok(Some(block)) => &*retained_tip.insert(block),
+                        result => {
+                            debug!(
+                                target: "txpool",
+                                ?fork_hash,
+                                ?result,
+                                "failed to load retained rewind tip"
+                            );
+                            pending_rewind = Some(CanonStateNotification::Reorg { old, new });
+                            continue
+                        }
+                    }
+                } else {
+                    new.tip()
+                };
+                let old_state = old.execution_outcome();
                 let (new_blocks, new_state) = new.inner();
-                let new_tip = new_blocks.tip();
-                let new_first = new_blocks.first();
-                let old_first = old_blocks.first();
 
                 // check if the reorg is not canonical with the pool's block
-                if !(old_first.parent_hash() == pool_info.last_seen_block_hash ||
-                    new_first.parent_hash() == pool_info.last_seen_block_hash)
-                {
+                if fork_hash != pool_info.last_seen_block_hash {
                     // the new block points to a higher block than the oldest block in the old chain
                     maintained_state = MaintainedPoolState::Drifted;
                 }
@@ -400,36 +446,6 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
 
                 // all transactions mined in the new chain
                 let mined_transactions = new_blocks.transaction_hashes_vec();
-                let new_mined_transactions =
-                    mined_transactions.iter().copied().collect::<B256Set>();
-
-                // update the pool then re-inject the pruned transactions
-                // find all transactions that were mined in the old chain but not in the new chain
-                let pruned_old_transactions = old_blocks
-                    .transactions_with_sender()
-                    .filter(|(_, tx)| !new_mined_transactions.contains(tx.tx_hash()))
-                    .filter_map(|(signer, tx)| {
-                        let tx = tx.clone().with_signer(*signer);
-                        if tx.is_eip4844() {
-                            // reorged blobs no longer include the blob, which is necessary for
-                            // validating the transaction. Even though the transaction could have
-                            // been validated previously, we still need the blob in order to
-                            // accurately set the transaction's
-                            // encoded-length which is propagated over the network.
-                            pool.get_blob(*tx.tx_hash())
-                                .ok()
-                                .flatten()
-                                .map(Arc::unwrap_or_clone)
-                                .and_then(|sidecar| {
-                                    <P as TransactionPool>::Transaction::try_from_eip4844(
-                                        tx, sidecar,
-                                    )
-                                })
-                        } else {
-                            <P as TransactionPool>::Transaction::try_from_consensus(tx).ok()
-                        }
-                    })
-                    .collect::<Vec<_>>();
 
                 // update the pool first
                 let update = CanonicalStateUpdate {
@@ -449,8 +465,7 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 // Note: we no longer know if the tx was local or external
                 // Because the transactions are not finalized, the corresponding blobs are still in
                 // blob store (if we previously received them from the network)
-                metrics.inc_reinserted_transactions(pruned_old_transactions.len());
-                let _ = pool.add_external_transactions(pruned_old_transactions).await;
+                reverted.reinsert(&pool, &metrics).await;
 
                 // keep track of new mined blob transactions
                 blob_store_tracker.add_new_chain_blocks(&new_blocks);
@@ -552,6 +567,105 @@ impl FinalizedBlockTracker {
             self.last_finalized_block = Some(finalized);
             finalized
         })
+    }
+}
+
+// Returns the finalized block number once both the provider's canonical chain and the pool head
+// agree with the finalized marker, so no queued canonical event can still re-mine its blobs.
+fn finalized_block_number<Client>(
+    client: &Client,
+    pool_head: BlockHash,
+) -> ProviderResult<Option<BlockNumber>>
+where
+    Client: BlockReaderIdExt,
+{
+    let Some(finalized) = client.finalized_block_num_hash()? else { return Ok(None) };
+    let in_sync = client.block_hash(finalized.number)? == Some(finalized.hash) &&
+        client.chain_info()?.best_hash == pool_head;
+    Ok(in_sync.then_some(finalized.number))
+}
+
+// Transactions of reorged-out blocks that maintenance owns until they are reinserted into the
+// pool, mined again, or their removed height is finalized.
+struct RevertedTransactions<T> {
+    // Transactions awaiting reinsertion with their removed height, kept across transient errors.
+    transactions: Vec<(BlockNumber, Recovered<T>)>,
+    // Removed height of each reverted blob transaction, whose sidecar is kept until it finalizes.
+    blobs: B256Map<BlockNumber>,
+}
+
+impl<T: SignedTransaction> RevertedTransactions<T> {
+    // Records the transactions of reorged-out blocks for reinsertion.
+    fn on_reorg<N: NodePrimitives<SignedTx = T>>(&mut self, old: &Chain<N>) {
+        for (number, block) in old.blocks() {
+            for tx in block.clone_transactions_recovered() {
+                if tx.is_eip4844() {
+                    self.blobs.insert(*tx.tx_hash(), *number);
+                }
+                self.transactions.push((*number, tx));
+            }
+        }
+    }
+
+    // Drops transactions mined again, whose sidecars the canonical blob tracker now owns.
+    fn remove_mined<N: NodePrimitives<SignedTx = T>>(&mut self, chain: &Chain<N>) {
+        if self.transactions.is_empty() && self.blobs.is_empty() {
+            return
+        }
+        let mined = chain.transaction_hashes().copied().collect::<B256Set>();
+        self.transactions.retain(|(_, tx)| !mined.contains(tx.tx_hash()));
+        self.blobs.retain(|hash, _| !mined.contains(hash));
+    }
+
+    // Reinserts the pending transactions, keeping those that failed with a transient error.
+    async fn reinsert<P>(&mut self, pool: &P, metrics: &MaintainPoolMetrics)
+    where
+        P: TransactionPool<Transaction: PoolTransaction<Consensus = T>>,
+    {
+        let transactions = self
+            .transactions
+            .iter()
+            .filter_map(|(_, tx)| {
+                let tx = tx.clone();
+                if tx.is_eip4844() {
+                    // reorged blobs no longer include the blob, which is necessary for
+                    // validating the transaction. Even though the transaction could have
+                    // been validated previously, we still need the blob in order to
+                    // accurately set the transaction's
+                    // encoded-length which is propagated over the network.
+                    pool.get_blob(*tx.tx_hash())
+                        .ok()
+                        .flatten()
+                        .map(Arc::unwrap_or_clone)
+                        .and_then(|sidecar| P::Transaction::try_from_eip4844(tx, sidecar))
+                } else {
+                    P::Transaction::try_from_consensus(tx).ok()
+                }
+            })
+            .collect::<Vec<_>>();
+        metrics.inc_reinserted_transactions(transactions.len());
+        let retry = pool
+            .add_external_transactions(transactions)
+            .await
+            .into_iter()
+            .filter_map(|result| match result {
+                Err(PoolError { hash, kind: PoolErrorKind::Other(_) }) => Some(hash),
+                _ => None,
+            })
+            .collect::<B256Set>();
+        self.transactions.retain(|(_, tx)| retry.contains(tx.tx_hash()));
+    }
+
+    // Returns whether transactions are waiting to retry reinsertion.
+    const fn is_retrying(&self) -> bool {
+        !self.transactions.is_empty()
+    }
+
+    // Releases the sidecars removed at or below the finalized height, and stops retrying their
+    // transactions so persistent errors cannot keep them forever.
+    fn take_finalized(&mut self, finalized: BlockNumber) -> Vec<TxHash> {
+        self.transactions.retain(|(number, _)| *number > finalized);
+        self.blobs.extract_if(|_, number| *number <= finalized).map(|(hash, _)| hash).collect()
     }
 }
 
@@ -793,22 +907,186 @@ pub async fn backup_local_transactions_task<P>(
 mod tests {
     use super::*;
     use crate::{
-        blobstore::InMemoryBlobStore,
-        error::{InvalidPoolTransactionError, PoolErrorKind},
-        test_utils::TransactionBuilder,
-        validate::EthTransactionValidatorBuilder,
+        blobstore::{BlobStore, InMemoryBlobStore},
+        error::InvalidPoolTransactionError,
+        noop::MockTransactionValidator,
+        test_utils::{MockOrdering, MockTransaction, TransactionBuilder},
+        validate::{
+            EthTransactionValidatorBuilder, TransactionValidationOutcome, TransactionValidator,
+        },
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin,
     };
     use alloy_consensus::Header;
-    use alloy_eips::{eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M, eip2718::Decodable2718};
+    use alloy_eips::{
+        eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M, eip2718::Decodable2718,
+        eip7594::BlobTransactionSidecarVariant,
+    };
     use alloy_primitives::{address, hex, B256, U256};
-    use reth_ethereum_primitives::{Block, PooledTransactionVariant};
+    use futures::channel::mpsc::{self, UnboundedSender};
+    use parking_lot::Mutex;
+    use reth_ethereum_primitives::{Block, PooledTransactionVariant, TransactionSigned};
     use reth_evm_ethereum::EthEvmConfig;
-    use reth_execution_types::Chain;
     use reth_fs_util as fs;
     use reth_primitives_traits::{RecoveredBlock, SealedBlock};
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_tasks::Runtime;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Outcome returned by `TestValidator`.
+    #[derive(Debug, Clone, Copy)]
+    enum Validation {
+        Valid,
+        Invalid,
+        Error,
+    }
+
+    // Mock validator whose outcome can change while maintenance runs.
+    #[derive(Debug, Clone)]
+    struct TestValidator(Arc<Mutex<Validation>>);
+
+    impl TransactionValidator for TestValidator {
+        type Transaction = MockTransaction;
+        type Block = Block;
+
+        async fn validate_transaction(
+            &self,
+            origin: TransactionOrigin,
+            transaction: MockTransaction,
+        ) -> TransactionValidationOutcome<MockTransaction> {
+            let validation = *self.0.lock();
+            match validation {
+                Validation::Valid => {
+                    MockTransactionValidator::default()
+                        .validate_transaction(origin, transaction)
+                        .await
+                }
+                Validation::Invalid => {
+                    MockTransactionValidator::return_invalid()
+                        .validate_transaction(origin, transaction)
+                        .await
+                }
+                Validation::Error => TransactionValidationOutcome::Error(
+                    *transaction.hash(),
+                    Box::new(ProviderError::UnsupportedProvider),
+                ),
+            }
+        }
+    }
+
+    // Runs pool maintenance over a channel of canonical events.
+    struct Harness {
+        provider: MockEthProvider,
+        pool: Pool<TestValidator, MockOrdering, InMemoryBlobStore>,
+        validation: Arc<Mutex<Validation>>,
+        events: UnboundedSender<CanonStateNotification>,
+        // Set once maintenance has consumed every sent event and waits for more.
+        idle: Arc<AtomicBool>,
+    }
+
+    impl Harness {
+        // Starts maintenance and waits until it has read the provider's initial state.
+        async fn new(provider: MockEthProvider, validation: Validation) -> Self {
+            let validation = Arc::new(Mutex::new(validation));
+            let pool = Pool::new(
+                TestValidator(validation.clone()),
+                MockOrdering::default(),
+                InMemoryBlobStore::default(),
+                Default::default(),
+            );
+            let (events, mut receiver) = mpsc::unbounded();
+            let idle = Arc::new(AtomicBool::new(false));
+            let stream_idle = idle.clone();
+            let stream = futures::stream::poll_fn(move |cx| {
+                let event = receiver.poll_next_unpin(cx);
+                stream_idle.store(event.is_pending(), Ordering::SeqCst);
+                event
+            });
+            tokio::spawn(maintain_transaction_pool(
+                provider.clone(),
+                pool.clone(),
+                stream,
+                Runtime::test(),
+                Default::default(),
+            ));
+            let harness = Self { provider, pool, validation, events, idle };
+            harness.wait_until(|h| h.idle.load(Ordering::SeqCst)).await;
+            harness
+        }
+
+        // Sends the events and waits until maintenance has handled all of them.
+        async fn send(&self, events: impl IntoIterator<Item = CanonStateNotification>) {
+            self.idle.store(false, Ordering::SeqCst);
+            for event in events {
+                self.events.unbounded_send(event).unwrap();
+            }
+            self.wait_until(|h| h.idle.load(Ordering::SeqCst)).await;
+        }
+
+        async fn wait_until(&self, condition: impl Fn(&Self) -> bool) {
+            time::timeout(Duration::from_secs(10), async {
+                while !condition(self) {
+                    time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        fn add_block(&self, block: &RecoveredBlock<Block>) {
+            self.provider.add_block(block.hash(), block.clone_block());
+        }
+
+        fn head(&self) -> BlockHash {
+            self.pool.block_info().last_seen_block_hash
+        }
+
+        fn has_sidecar(&self, hash: TxHash) -> bool {
+            self.pool.get_blob(hash).unwrap().is_some()
+        }
+    }
+
+    // Returns a blob transaction whose sidecar is in the pool's blob store.
+    fn blob_transaction(
+        pool: &Pool<TestValidator, MockOrdering, InMemoryBlobStore>,
+    ) -> Recovered<TransactionSigned> {
+        let tx = TransactionBuilder::default()
+            .max_fee_per_gas(1_000_000_000)
+            .into_eip4844()
+            .try_into_recovered()
+            .unwrap();
+        let sidecar = BlobTransactionSidecarVariant::Eip4844(Default::default());
+        pool.blob_store().insert(*tx.tx_hash(), sidecar.into()).unwrap();
+        tx
+    }
+
+    // Returns a block at `number` on top of `parent_hash`, with `salt` to tell siblings apart.
+    fn block(
+        number: BlockNumber,
+        parent_hash: B256,
+        salt: u8,
+        transactions: &[Recovered<TransactionSigned>],
+    ) -> RecoveredBlock<Block> {
+        RecoveredBlock::new_unhashed(
+            Block {
+                header: Header {
+                    number,
+                    parent_hash,
+                    gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
+                    extra_data: Bytes::copy_from_slice(&[salt]),
+                    ..Default::default()
+                },
+                body: alloy_consensus::BlockBody {
+                    transactions: transactions.iter().map(|tx| tx.inner().clone()).collect(),
+                    ..Default::default()
+                },
+            },
+            transactions.iter().map(|tx| tx.signer()).collect(),
+        )
+    }
+
+    fn chain(blocks: impl IntoIterator<Item = RecoveredBlock<Block>>) -> Arc<Chain> {
+        Arc::new(Chain::new(blocks, Default::default(), Default::default()))
+    }
 
     #[test]
     fn changed_acc_entry() {
@@ -977,5 +1255,125 @@ mod tests {
         let mut tracker = FinalizedBlockTracker::new(None);
         assert_eq!(tracker.update(None), None);
         assert_eq!(tracker.last_finalized_block, None);
+    }
+
+    #[tokio::test]
+    async fn reorg_retries_transient_failures_without_new_event() {
+        for (retained_available, superseded) in [(false, false), (false, true), (true, false)] {
+            let provider = MockEthProvider::default().with_genesis_block();
+            let validation = if retained_available { Validation::Error } else { Validation::Valid };
+            let h = Harness::new(provider.clone(), validation).await;
+            let tx = blob_transaction(&h.pool);
+            let hash = *tx.tx_hash();
+            let retained = block(1, provider.chain_spec.genesis_hash(), 0, &[]);
+            let removed = block(2, retained.hash(), 0, &[tx]);
+            // The provider has already moved past the queued rewind.
+            h.add_block(&block(3, removed.hash(), 0, &[]));
+            if retained_available {
+                h.add_block(&retained);
+            }
+
+            let old = chain([removed.clone()]);
+            h.send([
+                CanonStateNotification::Commit { new: old.clone() },
+                CanonStateNotification::Reorg { old, new: Default::default() },
+            ])
+            .await;
+            let expected_head = if retained_available { retained.hash() } else { removed.hash() };
+            assert_eq!(h.head(), expected_head);
+            assert!(h.pool.get(&hash).is_none());
+            assert!(h.has_sidecar(hash));
+
+            if superseded {
+                let replacement = block(2, retained.hash(), 1, &[]);
+                h.send([CanonStateNotification::Commit { new: chain([replacement.clone()]) }])
+                    .await;
+                h.wait_until(|h| h.pool.get(&hash).is_some()).await;
+                assert_eq!(h.head(), replacement.hash());
+            } else {
+                if retained_available {
+                    *h.validation.lock() = Validation::Valid;
+                } else {
+                    h.add_block(&retained);
+                }
+                h.wait_until(|h| h.head() == retained.hash() && h.pool.get(&hash).is_some()).await;
+            }
+            assert!(h.has_sidecar(hash));
+        }
+    }
+
+    #[tokio::test]
+    async fn reverted_sidecar_is_deleted_once_final_and_unowned() {
+        for (validation, remined, kept) in [
+            (Validation::Invalid, false, false),
+            (Validation::Valid, false, true),
+            (Validation::Invalid, true, true),
+        ] {
+            let provider = MockEthProvider::default().with_genesis_block();
+            let h = Harness::new(provider.clone(), validation).await;
+            let tx = blob_transaction(&h.pool);
+            let hash = *tx.tx_hash();
+            let parent = block(1, provider.chain_spec.genesis_hash(), 0, &[]);
+            let removed = block(2, parent.hash(), 0, std::slice::from_ref(&tx));
+            let replacement = block(2, parent.hash(), 1, &[]);
+            let remined_block = block(3, replacement.hash(), 0, &[tx]);
+            h.add_block(&parent);
+            h.add_block(&replacement);
+            let mut events = vec![
+                CanonStateNotification::Commit { new: chain([removed.clone()]) },
+                CanonStateNotification::Reorg {
+                    old: chain([removed]),
+                    new: chain([replacement.clone()]),
+                },
+            ];
+            if remined {
+                // The provider is ahead of the pool, which has yet to see the commit re-mining it.
+                h.add_block(&remined_block);
+                events.push(CanonStateNotification::Commit { new: chain([remined_block]) });
+            }
+
+            provider.set_finalized_block_num_hash(Some(replacement.num_hash()));
+            h.send(events).await;
+            h.pool.cleanup_blobs();
+            assert_eq!(h.has_sidecar(hash), kept);
+            assert_eq!(h.pool.get(&hash).is_some(), matches!(validation, Validation::Valid));
+        }
+    }
+
+    #[test]
+    fn finalized_reverted_transactions_stop_retrying() {
+        let blob = TransactionBuilder::default().into_eip4844().try_into_recovered().unwrap();
+        let tx = TransactionBuilder::default().into_eip1559().try_into_recovered().unwrap();
+        let first = block(2, B256::ZERO, 0, std::slice::from_ref(&blob));
+        let second = block(3, first.hash(), 0, &[tx]);
+        let mut reverted =
+            RevertedTransactions { transactions: Vec::new(), blobs: B256Map::default() };
+        reverted.on_reorg(&chain([first, second]));
+
+        assert_eq!(reverted.take_finalized(2), vec![*blob.tx_hash()]);
+        assert_eq!(
+            reverted.transactions.iter().map(|(number, _)| *number).collect::<Vec<_>>(),
+            [3]
+        );
+    }
+
+    #[test]
+    fn finalized_block_requires_canonical_marker_and_synced_pool() {
+        let provider = MockEthProvider::default().with_genesis_block();
+        let finalized = block(1, provider.chain_spec.genesis_hash(), 0, &[]);
+        let sibling = block(1, provider.chain_spec.genesis_hash(), 1, &[]);
+        let tip = block(2, finalized.hash(), 0, &[]);
+        provider.add_block(finalized.hash(), finalized.clone_block());
+        provider.add_block(tip.hash(), tip.clone_block());
+
+        for (marker, pool_head, expected) in [
+            (None, tip.hash(), None),
+            (Some(sibling.num_hash()), tip.hash(), None),
+            (Some(finalized.num_hash()), finalized.hash(), None),
+            (Some(finalized.num_hash()), tip.hash(), Some(1)),
+        ] {
+            provider.set_finalized_block_num_hash(marker);
+            assert_eq!(finalized_block_number(&provider, pool_head).unwrap(), expected);
+        }
     }
 }

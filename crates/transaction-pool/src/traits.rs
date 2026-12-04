@@ -825,6 +825,11 @@ pub trait TransactionPoolExt: TransactionPool {
     /// Deletes multiple blob sidecars from the blob store
     fn delete_blobs(&self, txs: Vec<B256>);
 
+    /// Deletes the sidecars of the given transactions that are not in the pool, atomically with
+    /// respect to pool admission, and returns how many were deleted. Pool maintenance releases
+    /// finalized sidecars through this, so it has no default that could leak or race them.
+    fn delete_unpooled_blobs(&self, txs: Vec<B256>) -> usize;
+
     /// Maintenance function to cleanup blobs that are no longer needed.
     fn cleanup_blobs(&self);
 }
