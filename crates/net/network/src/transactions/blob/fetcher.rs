@@ -325,12 +325,10 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         } else {
             // A full list swaps its peer with the fewest target columns it can be asked for for one
             // with more, so early peers with a few columns can't shut out one that has them all. A
-            // sample also needs a peer with every column, so it ranks above one with only the
-            // target.
+            // sample's extra column can only be asked from a peer with every column, which so ranks
+            // above one with only the custody columns.
             let role = pending.role;
-            let data = |mask: BlobCellMask| {
-                (role.requestable(mask).intersection(target).count(), mask == BlobCellMask::ALL)
-            };
+            let data = |mask: BlobCellMask| role.requestable(mask).intersection(target).count();
             if let Some(weakest) = providers
                 .iter_mut()
                 .min_by_key(|(_, announced)| data(*announced))
