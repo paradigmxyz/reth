@@ -125,16 +125,16 @@ const MAX_LOG_JSON_SIZE: usize = 436;
 /// ids of up to 90 bytes.
 const MAX_RESPONSE_ENVELOPE_SIZE: usize = 128;
 
-/// Maximum number of address and topic alternatives in a public log filter.
+/// Maximum number of values in the address set or any topic position of a public log filter.
 ///
 /// Bloom matching can visit every alternative for each header in the requested range.
-const MAX_LOG_FILTER_VALUES: usize = 1_000;
+const MAX_LOG_FILTER_VALUES_PER_SET: usize = 1_000;
 
 /// `Eth` filter RPC implementation.
 ///
 /// This type handles `eth_` rpc requests related to filters (`eth_getLogs`).
-/// `eth_getLogs` and `eth_newFilter` reject filters with more than 1,000 address and topic
-/// alternatives in total, counting distinct values within each set.
+/// `eth_getLogs` and `eth_newFilter` reject filters with more than 1,000 distinct addresses or
+/// more than 1,000 distinct alternatives in any topic position. Each set is checked independently.
 pub struct EthFilter<Eth: EthApiTypes> {
     /// All nested fields bundled together
     inner: Arc<EthFilterInner<Eth>>,
@@ -1529,8 +1529,8 @@ pub enum EthFilterError {
     /// The maximum number of active filters is reached.
     #[error("too many active filters, max {0}")]
     TooManyFilters(usize),
-    /// Query contains too many address and topic alternatives.
-    #[error("query exceeds max filter values {0}")]
+    /// Query contains too many addresses or too many alternatives in a topic position.
+    #[error("query exceeds max addresses or topics per search position {0}")]
     QueryExceedsMaxFilterValues(usize),
 }
 
@@ -1903,12 +1903,12 @@ impl<
     }
 }
 
-/// Bounds bloom matching before a public filter is scanned or retained for later polls.
+/// Bounds each address or topic set before a public filter is scanned or retained for later polls.
 fn ensure_filter_value_limit(filter: &Filter) -> Result<(), EthFilterError> {
-    let values =
-        filter.address.len() + filter.topics.iter().map(|topic| topic.len()).sum::<usize>();
-    if values > MAX_LOG_FILTER_VALUES {
-        return Err(EthFilterError::QueryExceedsMaxFilterValues(MAX_LOG_FILTER_VALUES))
+    if filter.address.len() > MAX_LOG_FILTER_VALUES_PER_SET ||
+        filter.topics.iter().any(|topic| topic.len() > MAX_LOG_FILTER_VALUES_PER_SET)
+    {
+        return Err(EthFilterError::QueryExceedsMaxFilterValues(MAX_LOG_FILTER_VALUES_PER_SET))
     }
     Ok(())
 }
@@ -4198,12 +4198,7 @@ mod tests {
             Filter::new().topic1(values.clone()),
             Filter::new().topic2(values.clone()),
             Filter::new().topic3(values.clone()),
-            Filter::new()
-                .address(addresses[..201].to_vec())
-                .event_signature(values[..200].to_vec())
-                .topic1(values[..200].to_vec())
-                .topic2(values[..200].to_vec())
-                .topic3(values[..200].to_vec()),
+            Filter::new().address(addresses[..1_000].to_vec()).event_signature(values.clone()),
         ];
 
         for filter in filters {
@@ -4214,11 +4209,17 @@ mod tests {
             .await
             .unwrap_err();
             assert_eq!(err.code(), LIMIT_EXCEEDED_CODE);
-            assert_eq!(err.message(), "query exceeds max filter values 1000");
+            assert_eq!(
+                err.message(),
+                "query exceeds max addresses or topics per search position 1000"
+            );
 
             let err = eth_filter.new_filter(filter).await.unwrap_err();
             assert_eq!(err.code(), LIMIT_EXCEEDED_CODE);
-            assert_eq!(err.message(), "query exceeds max filter values 1000");
+            assert_eq!(
+                err.message(),
+                "query exceeds max addresses or topics per search position 1000"
+            );
         }
         assert_eq!(eth_filter.active_filters().len().await, 0);
     }
@@ -4243,6 +4244,15 @@ mod tests {
             Filter::new().topic1(values.clone()),
             Filter::new().topic2(values.clone()),
             Filter::new().topic3(values.clone()),
+            Filter::new()
+                .address(addresses[..600].to_vec())
+                .event_signature(values[..600].to_vec()),
+            Filter::new()
+                .address(addresses.clone())
+                .event_signature(values.clone())
+                .topic1(values.clone())
+                .topic2(values.clone())
+                .topic3(values.clone()),
             Filter::new()
                 .address(addresses[..200].to_vec())
                 .event_signature(values[..200].to_vec())
@@ -4289,7 +4299,10 @@ mod tests {
                 .expect("oversized filters must not wait for a blocking IO permit")
                 .unwrap_err();
             assert_eq!(err.code(), LIMIT_EXCEEDED_CODE);
-            assert_eq!(err.message(), "query exceeds max filter values 1000");
+            assert_eq!(
+                err.message(),
+                "query exceeds max addresses or topics per search position 1000"
+            );
         }
     }
 
