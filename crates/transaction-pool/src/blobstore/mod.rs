@@ -91,7 +91,14 @@ impl BlobCellAvailability {
         self.set(BlobCellMask::ALL);
     }
 
-    // Sets availability before pool publication or after storing cells.
+    // Adds the cells in `mask`, keeping any a concurrent upgrade already published.
+    pub(crate) fn add(&self, mask: BlobCellMask) {
+        let bits = mask.bits();
+        self.0[Self::LOW_WORD].fetch_or(bits as u64, Ordering::Relaxed);
+        self.0[Self::HIGH_WORD].fetch_or((bits >> 64) as u64, Ordering::Relaxed);
+    }
+
+    // Replaces availability, before pool publication or to mark it full.
     pub(crate) fn set(&self, mask: BlobCellMask) {
         let bits = mask.bits();
         self.0[Self::LOW_WORD].store(bits as u64, Ordering::Relaxed);

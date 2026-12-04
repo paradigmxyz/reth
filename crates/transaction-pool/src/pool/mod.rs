@@ -812,8 +812,9 @@ where
         // Handle blob sidecar storage and notifications for EIP-4844 transactions
         if let Some(sidecar) = meta.blob_sidecar {
             let hash = *meta.added.hash();
-            // Listeners are sent blobs, which a sample lacks.
-            if sidecar.availability().is_full() {
+            // Listeners are sent blobs, which a sample lacks. The shared availability can't
+            // decide this, since a concurrent upgrade may already have made it full.
+            if sidecar.cells().is_none() {
                 self.on_new_blob_sidecar(&hash, &sidecar);
             }
             self.insert_blob(hash, sidecar);
@@ -1422,7 +1423,7 @@ where
                 let mask = cells.mask();
                 self.blob_store
                     .insert_cells(hash, Arc::unwrap_or_clone(cells))
-                    .inspect(|_| blob.availability().set(mask))
+                    .inspect(|_| blob.availability().add(mask))
             }
             None => self.blob_store.insert(hash, blob),
         };
