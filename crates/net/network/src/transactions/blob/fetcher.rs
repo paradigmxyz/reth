@@ -68,7 +68,7 @@ const MAX_INFLIGHT_REQUESTS_PER_PEER: usize = 4;
 const MAX_CONCURRENT_VERIFICATIONS: usize = 4;
 
 /// Most announcing peers kept per transaction to fetch its cells from.
-const MAX_PROVIDERS_PER_TRANSACTION: usize = 16;
+pub(super) const MAX_PROVIDERS_PER_TRANSACTION: usize = 16;
 
 /// Least peers announcing every column before a transaction is sampled, set by EIP-8070.
 const MIN_SAMPLE_PROVIDERS: usize = 2;
