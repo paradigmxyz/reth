@@ -22,6 +22,7 @@ use reth_eth_wire::{Cells, GetCells, NetworkPrimitives};
 use reth_metrics::{metrics::Counter, Metrics};
 use reth_network_api::PeerRequest;
 use reth_network_peers::PeerId;
+use reth_network_types::session::config::INITIAL_REQUEST_TIMEOUT;
 use reth_transaction_pool::{blobstore::DATA_COLUMNS, PoolTransaction};
 use std::{
     cmp::Reverse,
@@ -63,6 +64,10 @@ const MAX_PROVIDERS_PER_TRANSACTION: usize = 16;
 
 /// How long a peer has to answer a `GetCells` request.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a body fetched again has to arrive before the next provider is asked: as long as a
+/// session waits for one response.
+const REFETCH_TIMEOUT: Duration = INITIAL_REQUEST_TIMEOUT;
 
 /// How long a transaction waits for its body and cells before it's dropped.
 const PENDING_TTL: Duration = Duration::from_secs(120);
@@ -194,30 +199,34 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     }
 
     /// Takes the bodies to fetch again since they had no room, each with a provider to ask that has
-    /// room for it now. A body asked for holds its room until it arrives or its fetch expires.
-    pub(crate) fn refetches(&mut self) -> Vec<(PeerId, AnnouncedTransaction)> {
+    /// room for it now. A body asked for holds its room until it arrives, or until
+    /// [`REFETCH_TIMEOUT`] passes and it's asked from the next provider.
+    pub(crate) fn refetches(&mut self, now: Instant) -> Vec<(PeerId, AnnouncedTransaction)> {
         let mut refetches = Vec::new();
-        if !self.pending.values().any(|pending| pending.declined.is_some_and(|d| d.asked.is_none()))
+        if !self
+            .pending
+            .values()
+            .any(|pending| pending.declined.is_some_and(|declined| declined.asking(now).is_none()))
         {
             return refetches
         }
         let (mut bytes, mut bytes_by_peer) = (self.bytes, self.bytes_by_peer.clone());
         for declined in self.pending.values().filter_map(|pending| pending.declined) {
-            if let Some(peer) = declined.asked {
+            if let Some(peer) = declined.asking(now) {
                 bytes += declined.bytes;
                 *bytes_by_peer.entry(peer).or_default() += declined.bytes;
             }
         }
         for (&hash, pending) in &mut self.pending {
             if let Some(declined) = &mut pending.declined &&
-                declined.asked.is_none() &&
+                declined.asking(now).is_none() &&
                 bytes + declined.bytes <= MAX_BUFFERED_BYTES &&
-                let Some(peer) = pending.providers.iter().map(|(id, _)| *id).find(|id| {
+                let Some(peer) = declined.in_turn(&pending.providers).find(|id| {
                     bytes_by_peer.get(id).copied().unwrap_or_default() + declined.bytes <=
                         MAX_BUFFERED_BYTES_PER_PEER
                 })
             {
-                declined.asked = Some(peer);
+                declined.asked = Some((peer, now));
                 bytes += declined.bytes;
                 *bytes_by_peer.entry(peer).or_default() += declined.bytes;
                 let metadata = pending
@@ -252,7 +261,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             let could_finish = pending.can_finish();
             pending.providers.retain(|(id, _)| id != peer);
             if let Some(declined) = &mut pending.declined &&
-                declined.asked == Some(*peer)
+                declined.asked.is_some_and(|(id, _)| id == *peer)
             {
                 declined.asked = None;
             }
@@ -631,8 +640,28 @@ enum State {
 struct DeclinedBody {
     // The bytes it's charged, with its data columns' cells.
     bytes: usize,
-    // The provider it was asked from again, if any.
-    asked: Option<PeerId>,
+    // The provider it was last asked from again and when, if any.
+    asked: Option<(PeerId, Instant)>,
+}
+
+impl DeclinedBody {
+    // Returns the provider still expected to send the body at `now`, if any.
+    fn asking(&self, now: Instant) -> Option<PeerId> {
+        self.asked.filter(|(_, at)| now < *at + REFETCH_TIMEOUT).map(|(peer, _)| peer)
+    }
+
+    // Returns the `providers` in turn after the one last asked, so one that never sends the body
+    // is asked again only once the others were.
+    fn in_turn<'a>(
+        &self,
+        providers: &'a [(PeerId, BlobCellMask)],
+    ) -> impl Iterator<Item = PeerId> + use<'a> {
+        let start = self
+            .asked
+            .and_then(|(last, _)| providers.iter().position(|(id, _)| *id == last))
+            .map_or(0, |idx| idx + 1);
+        providers[start..].iter().chain(&providers[..start]).map(|(id, _)| *id)
+    }
 }
 
 /// Metrics of the eth/72 cell fetcher.
@@ -926,13 +955,16 @@ mod tests {
         assert!(fetcher.body(id, tx.clone()));
         assert_eq!(fetcher.pending[&hash].tx.bytes(), 0);
         assert_eq!(fetcher.bytes, MAX_BUFFERED_BYTES);
-        assert!(fetcher.refetches().is_empty());
+        assert!(fetcher.refetches(Instant::now()).is_empty());
 
         // Once there's room it's asked again with its announced size, only once until it arrives.
         fetcher.bytes = 0;
         let size = announcement.iter().next().unwrap().metadata;
-        assert_eq!(fetcher.refetches(), [(id, AnnouncedTransaction { hash, metadata: size })]);
-        assert!(fetcher.refetches().is_empty());
+        assert_eq!(
+            fetcher.refetches(Instant::now()),
+            [(id, AnnouncedTransaction { hash, metadata: size })]
+        );
+        assert!(fetcher.refetches(Instant::now()).is_empty());
         assert!(fetcher.body(id, tx));
         assert!(fetcher.pending[&hash].tx.bytes() > 0);
         assert_consistent(&fetcher);
@@ -948,12 +980,38 @@ mod tests {
         fetcher.announce(hash, id, BlobCellMask::ALL);
         assert!(fetcher.body(id, tx.clone()));
         assert_eq!(fetcher.pending[&hash].tx.bytes(), 0);
-        assert!(fetcher.refetches().is_empty());
+        assert!(fetcher.refetches(Instant::now()).is_empty());
         let other = PeerId::random();
         fetcher.announce(hash, other, BlobCellMask::ALL);
-        assert_eq!(fetcher.refetches(), [(other, AnnouncedTransaction { hash, metadata: None })]);
+        assert_eq!(
+            fetcher.refetches(Instant::now()),
+            [(other, AnnouncedTransaction { hash, metadata: None })]
+        );
         assert!(fetcher.body(other, tx));
         assert_eq!(fetcher.bytes_by_peer[&other], fetcher.pending[&hash].tx.bytes());
+    }
+
+    #[test]
+    fn body_not_sent_again_is_asked_from_the_next_provider() {
+        let (tx, _) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let (first, second) = (PeerId::random(), PeerId::random());
+        let mut fetcher = BlobFetcher::new();
+        fetcher.announce(hash, first, BlobCellMask::ALL);
+        fetcher.announce(hash, second, BlobCellMask::ALL);
+        fetcher.bytes = MAX_BUFFERED_BYTES;
+        assert!(fetcher.body(first, tx));
+        fetcher.bytes = 0;
+
+        // A provider that doesn't send the body holds it until the timeout, then the providers
+        // are asked in turn.
+        let refetch = |peer| [(peer, AnnouncedTransaction { hash, metadata: None })];
+        let now = Instant::now();
+        assert_eq!(fetcher.refetches(now), refetch(first));
+        let timeout = now + REFETCH_TIMEOUT;
+        assert!(fetcher.refetches(timeout - Duration::from_millis(1)).is_empty());
+        assert_eq!(fetcher.refetches(timeout), refetch(second));
+        assert_eq!(fetcher.refetches(timeout + REFETCH_TIMEOUT), refetch(first));
     }
 
     #[test]
