@@ -73,8 +73,8 @@ impl BlobCellAvailability {
 
     /// Returns a snapshot of the available cells.
     ///
-    /// The two words are loaded independently. Future writers must only add availability bits so
-    /// that a concurrent snapshot can understate availability but never overstate it.
+    /// The two words are loaded independently. After publication, writers only add bits so a
+    /// concurrent snapshot can understate availability but never overstate it.
     pub fn get(&self) -> BlobCellMask {
         let low = self.0[Self::LOW_WORD].load(Ordering::Relaxed) as u128;
         let high = self.0[Self::HIGH_WORD].load(Ordering::Relaxed) as u128;
@@ -88,8 +88,14 @@ impl BlobCellAvailability {
 
     /// Marks every cell as available, once the missing cells were rebuilt.
     pub fn set_full(&self) {
-        self.0[Self::LOW_WORD].store(u64::MAX, Ordering::Relaxed);
-        self.0[Self::HIGH_WORD].store(u64::MAX, Ordering::Relaxed);
+        self.set(BlobCellMask::ALL);
+    }
+
+    // Sets availability before pool publication or after storing cells.
+    pub(crate) fn set(&self, mask: BlobCellMask) {
+        let bits = mask.bits();
+        self.0[Self::LOW_WORD].store(bits as u64, Ordering::Relaxed);
+        self.0[Self::HIGH_WORD].store((bits >> 64) as u64, Ordering::Relaxed);
     }
 }
 
@@ -104,7 +110,7 @@ impl Eq for BlobCellAvailability {}
 /// A blob sidecar paired with its shared cell availability.
 ///
 /// A sidecar fetched as cells keeps them in [`Self::cells`] until validation turns them into a
-/// full sidecar.
+/// full sidecar, or keeps them as they are for a sampler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PooledBlobSidecar {
     sidecar: BlobTransactionSidecarVariant,
@@ -121,8 +127,8 @@ impl PooledBlobSidecar {
         Self { sidecar, availability, cells: None }
     }
 
-    /// Creates a sidecar from fetched cells. Validation rejects it unless they can rebuild the
-    /// blobs, and keeps the full sidecar they rebuild.
+    /// Creates a sidecar from fetched cells. Validation keeps the full sidecar they rebuild, or
+    /// keeps a sampler's cells as they are.
     pub fn from_cells(cells: BlobTransactionCellSidecar) -> Self {
         Self {
             sidecar: cells.without_blobs().into(),
@@ -154,6 +160,11 @@ impl PooledBlobSidecar {
     /// Returns the fetched cells, if this sidecar was created with [`Self::from_cells`].
     pub fn cells(&self) -> Option<&BlobTransactionCellSidecar> {
         self.cells.as_deref()
+    }
+
+    // Takes the fetched cells out, leaving none.
+    pub(crate) const fn take_cells(&mut self) -> Option<Arc<BlobTransactionCellSidecar>> {
+        self.cells.take()
     }
 
     // Replaces the fetched cells with the full sidecar they rebuild, which still needs validation.
@@ -191,9 +202,12 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
     /// Inserts multiple blob sidecars into the store
     fn insert_all(&self, txs: Vec<(B256, PooledBlobSidecar)>) -> Result<(), BlobStoreError>;
 
-    /// Inserts a validated sidecar that keeps only some cells, unless `tx` has a sidecar already.
+    /// Inserts a validated sidecar that keeps only some cells, preserving any full sidecar and
+    /// replacing an earlier sample for the same transaction.
     ///
     /// The default rebuilds the blobs and inserts the full sidecar, so it fails with too few cells.
+    /// A store meant to hold samples must override it, because a sample the store rejects stays
+    /// pooled but is never announced or included.
     fn insert_cells(
         &self,
         tx: B256,
