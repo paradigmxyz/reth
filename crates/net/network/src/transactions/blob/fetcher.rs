@@ -224,12 +224,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             // Only fetches whose coverage this peer's departure removes are dropped. Others keep
             // waiting for providers, as samplers announce only their custody columns. A complete
             // fetch keeps its slot until checked, since its check result removes it.
-            if could_finish && !pending.can_finish() {
-                if !pending.fetch_in_full() {
-                    dropped.push(hash);
-                    continue
-                }
-                self.metrics.samples_fetched_in_full.increment(1);
+            if could_finish && !pending.can_finish() && !pending.fetch_in_full(&self.metrics) {
+                dropped.push(hash);
+                continue
             }
             if pending.added_by == *peer &&
                 pending.state != State::Verifying &&
@@ -449,12 +446,8 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         if !progressed {
             pending.providers.retain(|(provider, _)| *provider != peer);
         }
-        if !pending.covers_target() {
-            if pending.fetch_in_full() {
-                self.metrics.samples_fetched_in_full.increment(1);
-            } else {
-                self.remove(&hash);
-            }
+        if !pending.covers_target() && !pending.fetch_in_full(&self.metrics) {
+            self.remove(&hash);
         }
     }
 
@@ -496,8 +489,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             if matches!(pending.role, Role::Sampler { available: false, .. }) &&
                 now.duration_since(pending.created) >= SAMPLE_AVAILABILITY_TIMEOUT
             {
-                pending.role = Role::Provider;
-                self.metrics.samples_fetched_in_full.increment(1);
+                pending.switch_to_full(&self.metrics);
             }
             // Entries past the in-flight `break` are skipped: a request in flight completes within
             // `REQUEST_TIMEOUT` and wakes the task, which runs this loop again.
@@ -629,7 +621,7 @@ impl<T: PoolTransaction> Pending<T> {
 
     // Turns a sample that can't finish into a full fetch if its data cells and providers cover
     // the data columns, dropping its other cells. Returns whether it did.
-    fn fetch_in_full(&mut self) -> bool {
+    fn fetch_in_full(&mut self, metrics: &BlobFetcherMetrics) -> bool {
         if !matches!(self.role, Role::Sampler { .. }) || self.state == State::Verifying {
             return false
         }
@@ -642,9 +634,15 @@ impl<T: PoolTransaction> Pending<T> {
         if !DATA_COLUMNS.is_subset_of(covered) {
             return false
         }
+        self.switch_to_full(metrics);
+        true
+    }
+
+    // Turns a sample into a full fetch, dropping its cells outside the data columns.
+    fn switch_to_full(&mut self, metrics: &BlobFetcherMetrics) {
         self.role = Role::Provider;
         self.tx.retain(DATA_COLUMNS);
-        true
+        metrics.samples_fetched_in_full.increment(1);
     }
 
     // Returns whether it's being checked, or its received columns and providers can still cover
@@ -695,7 +693,8 @@ struct BlobFetcherMetrics {
     evicted: Counter,
     /// Transactions sampled rather than fetched in full.
     sampled: Counter,
-    /// Samples fetched in full after too few peers announced every column in time.
+    /// Samples fetched in full after too few peers announced every column in time, or after
+    /// losing the providers they needed.
     samples_fetched_in_full: Counter,
 }
 
