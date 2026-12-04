@@ -778,7 +778,10 @@ where
         // Handle blob sidecar storage and notifications for EIP-4844 transactions
         if let Some(sidecar) = meta.blob_sidecar {
             let hash = *meta.added.hash();
-            self.on_new_blob_sidecar(&hash, &sidecar);
+            // Listeners are sent blobs, which a sample lacks.
+            if sidecar.availability().is_full() {
+                self.on_new_blob_sidecar(&hash, &sidecar);
+            }
             self.insert_blob(hash, sidecar);
         }
 
@@ -2167,6 +2170,7 @@ mod tests {
         let tx = MockTransaction::eip4844_with_sidecar(cells.without_blobs().into());
         let hash = *tx.get_hash();
         let test_pool = &TestPoolBuilder::default().pool;
+        let mut sidecars = test_pool.add_blob_sidecar_listener();
         test_pool.add_transactions(
             TransactionOrigin::External,
             [TransactionValidationOutcome::Valid {
@@ -2182,11 +2186,13 @@ mod tests {
             }],
         );
 
-        // The cells are served, while blob readers such as block building find no blobs.
+        // The cells are served, while blob readers such as block building and sidecar listeners
+        // find no blobs.
         let blob_store = test_pool.blob_store();
         assert!(blob_store.contains(hash).unwrap());
         assert_eq!(blob_store.get_cells(hash, mask).unwrap(), Some(cells.cells().to_vec()));
         assert_eq!(blob_store.get(hash).unwrap(), None);
+        assert!(matches!(sidecars.try_recv(), Err(TryRecvError::Empty)));
     }
 
     #[test]
