@@ -46,7 +46,7 @@ use reth_trie_db::{
     TrieTableAdapter,
 };
 use std::{
-    cell::{OnceCell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     fmt,
     marker::PhantomPinned,
     ops::Deref,
@@ -193,6 +193,8 @@ where
     state_trie_overlay: OnceCell<StateTrieOverlay>,
     state_trie_overlay_with_trie_changesets: OnceCell<StateTrieOverlay>,
     execution_overlay: OnceCell<CachedExecutionOverlay>,
+    /// Cached `(hashed_address, layer_bitmask)` for repeated multi-layer revert storage reads.
+    last_revert_storage_mask: Cell<Option<(B256, u64)>>,
     /// The `storage_v2` storage setting, read once when the provider is created. It selects the
     /// v2 trie tables and, as `use_hashed_state`, the hashed state tables, so reads do not take
     /// the factory's shared settings lock.
@@ -314,6 +316,7 @@ where
             state_trie_overlay: OnceCell::new(),
             state_trie_overlay_with_trie_changesets: OnceCell::new(),
             execution_overlay: OnceCell::new(),
+            last_revert_storage_mask: Cell::new(None),
             is_v2,
         }
     }
@@ -526,6 +529,7 @@ where
                     account_history_block_number,
                     storage_history_block_number,
                     state_reverts: OnceCell::new(),
+                    revert_layers: OnceCell::new(),
                 })
             })
             .transpose()?;
@@ -582,6 +586,36 @@ where
                 })?;
         Some(fallback.state_reverts.get_or_init(|| state_reverts))
     }
+
+    /// Returns cached layered hashed state reverts from the changeset cache, in oldest-to-newest
+    /// priority order. Each layer is one block's or sub-range's hashed state reverts, avoiding
+    /// the merge that `historical_state_reverts` returns. Returns `None` when the changeset
+    /// cache does not have all blocks cached.
+    fn historical_revert_layers<'a>(
+        &self,
+        fallback: &'a HistoricalFallback,
+    ) -> Option<&'a [Arc<HashedPostStateSorted>]>
+    where
+        Provider::Target: BlockNumReader,
+    {
+        fallback
+            .revert_layers
+            .get_or_init(|| {
+                self.overlay_builder.as_ref().and_then(|builder| {
+                    builder
+                        .overlay_manager()
+                        .changeset_cache()
+                        .get_cached_state_reverts_layered(
+                            self.provider(),
+                            fallback.block_number..=fallback.finish.number,
+                            fallback.finish,
+                        )
+                        .ok()
+                        .flatten()
+                })
+            })
+            .as_deref()
+    }
 }
 
 impl<Provider, N: NodePrimitives> Drop for OverlayStateProvider<Provider, N>
@@ -628,6 +662,16 @@ where
             return Ok(account)
         }
         if let Some(historical_fallback) = historical_fallback {
+            // Try layered reverts from the changeset cache first (avoids merging layers).
+            if let Some(layers) = self.historical_revert_layers(historical_fallback) {
+                let hashed_address = keccak256(address);
+                for layer in layers {
+                    if let Some(account) = lookup_b256_sorted(&layer.accounts, &hashed_address) {
+                        return Ok(*account);
+                    }
+                }
+                return self.basic_account_from_db_hashed(address, hashed_address);
+            }
             if let Some(state_reverts) = self.historical_state_reverts(historical_fallback) {
                 // An account changed since the fallback block has its value before the first
                 // change in the reverts, which the history lookup below would read from that
@@ -1014,6 +1058,98 @@ where
             return Ok(Some(value));
         }
         if let Some(historical_fallback) = historical_fallback {
+            // Try layered reverts from the changeset cache first (avoids merging layers).
+            if let Some(layers) = self.historical_revert_layers(historical_fallback) {
+                let hashed_address = keccak256(address);
+                let hashed_slot = keccak256(storage_key);
+                let mut reverted_val = None;
+                if layers.len() == 1 {
+                    if let Some(storage) = layers[0].storages.get(&hashed_address) {
+                        reverted_val =
+                            lookup_b256_sorted(&storage.storage_slots, &hashed_slot).copied();
+                    }
+                } else if layers.len() <= 64 {
+                    let mask = match self.last_revert_storage_mask.get() {
+                        Some((last_addr, m)) if last_addr == hashed_address => m,
+                        _ => {
+                            let mut m = 0u64;
+                            for (i, layer) in layers.iter().enumerate() {
+                                if layer.storages.contains_key(&hashed_address) {
+                                    m |= 1u64 << i;
+                                }
+                            }
+                            self.last_revert_storage_mask.set(Some((hashed_address, m)));
+                            m
+                        }
+                    };
+                    let mut m = mask;
+                    while m != 0 {
+                        let i = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        if let Some(storage) = layers[i].storages.get(&hashed_address) &&
+                            let Some(&val) =
+                                lookup_b256_sorted(&storage.storage_slots, &hashed_slot)
+                        {
+                            reverted_val = Some(val);
+                            break;
+                        }
+                    }
+                } else {
+                    for layer in layers {
+                        if let Some(storage) = layer.storages.get(&hashed_address) &&
+                            let Some(&val) =
+                                lookup_b256_sorted(&storage.storage_slots, &hashed_slot)
+                        {
+                            reverted_val = Some(val);
+                            break;
+                        }
+                    }
+                }
+                if let Some(val) = reverted_val {
+                    if !val.is_zero() {
+                        return Ok(Some(val));
+                    }
+                    // Pre-value is zero: consult history index solely to preserve exact `None`
+                    // (never written before this block) vs `Some(U256::ZERO)` semantics.
+                    return match self.provider().storage_history_info(
+                        address,
+                        storage_key,
+                        historical_fallback.block_number,
+                        historical_fallback.storage_history_block_number,
+                    )? {
+                        HistoryInfo::NotYetWritten => Ok(None),
+                        HistoryInfo::InChangeset(_) |
+                        HistoryInfo::InPlainState |
+                        HistoryInfo::MaybeInPlainState => Ok(Some(U256::ZERO)),
+                    };
+                }
+                // Not in any layer: read current DB, then consult history for zero semantics.
+                if let Some(val) =
+                    self.storage_from_db_hashed(address, storage_key, hashed_address, hashed_slot)?
+                {
+                    return Ok(Some(val));
+                }
+                return match self.provider().storage_history_info(
+                    address,
+                    storage_key,
+                    historical_fallback.block_number,
+                    historical_fallback.storage_history_block_number,
+                )? {
+                    HistoryInfo::NotYetWritten => Ok(None),
+                    HistoryInfo::InPlainState | HistoryInfo::MaybeInPlainState => {
+                        Ok(Some(U256::ZERO))
+                    }
+                    HistoryInfo::InChangeset(changeset_block_number) => self
+                        .provider()
+                        .get_storage_before_block(changeset_block_number, address, storage_key)?
+                        .ok_or_else(|| ProviderError::StorageChangesetNotFound {
+                            block_number: changeset_block_number,
+                            address,
+                            storage_key: Box::new(storage_key),
+                        })
+                        .map(|entry| Some(entry.value)),
+                };
+            }
             if let Some(state_reverts) = self.historical_state_reverts(historical_fallback) {
                 let hashed_address = keccak256(address);
                 let hashed_slot = keccak256(storage_key);
@@ -1271,6 +1407,91 @@ struct HistoricalFallback {
     storage_history_block_number: Option<BlockNumber>,
     /// Hashed state reverts of `block_number..=finish`, once found already computed.
     state_reverts: OnceCell<Arc<HashedPostStateSorted>>,
+    /// Cached layered hashed state reverts from the changeset cache, in oldest-to-newest
+    /// priority order. `None` means the changeset cache did not have all blocks cached.
+    revert_layers: OnceCell<Option<Arc<[Arc<HashedPostStateSorted>]>>>,
+}
+
+#[inline]
+const fn b256_prefix_u64(k: &B256) -> u64 {
+    u64::from_be_bytes([k.0[0], k.0[1], k.0[2], k.0[3], k.0[4], k.0[5], k.0[6], k.0[7]])
+}
+
+#[inline]
+fn cmp_b256_prefix(k: &B256, target: &B256, tp: u64) -> std::cmp::Ordering {
+    let kp = b256_prefix_u64(k);
+    if kp == tp {
+        k.cmp(target)
+    } else {
+        kp.cmp(&tp)
+    }
+}
+
+/// Interpolation-assisted binary search over a sorted `(B256, V)` slice.
+///
+/// Returns a reference to the value associated with `target`, or `None` if not found.
+/// Uses the first 8 bytes of each key to estimate the position, then refines with
+/// galloping and binary search.
+#[inline]
+fn lookup_b256_sorted<'a, V>(entries: &'a [(B256, V)], target: &B256) -> Option<&'a V> {
+    let len = entries.len();
+    if len == 0 {
+        return None;
+    }
+    let tp = b256_prefix_u64(target);
+    let mut lo = 0usize;
+    let mut hi = len;
+    if len >= 32 {
+        let est = ((((tp as u128) * (len as u128)) >> 64) as usize).min(len - 1);
+        match cmp_b256_prefix(&entries[est].0, target, tp) {
+            std::cmp::Ordering::Equal => return Some(&entries[est].1),
+            std::cmp::Ordering::Less => {
+                lo = est + 1;
+                let mut step = 64usize;
+                while lo < hi {
+                    let probe = lo.saturating_add(step).min(hi - 1);
+                    match cmp_b256_prefix(&entries[probe].0, target, tp) {
+                        std::cmp::Ordering::Equal => return Some(&entries[probe].1),
+                        std::cmp::Ordering::Less => {
+                            lo = probe + 1;
+                            step <<= 1;
+                        }
+                        std::cmp::Ordering::Greater => {
+                            hi = probe;
+                            break;
+                        }
+                    }
+                }
+            }
+            std::cmp::Ordering::Greater => {
+                hi = est;
+                let mut step = 64usize;
+                while lo < hi {
+                    let probe = hi.saturating_sub(step);
+                    match cmp_b256_prefix(&entries[probe].0, target, tp) {
+                        std::cmp::Ordering::Equal => return Some(&entries[probe].1),
+                        std::cmp::Ordering::Greater => {
+                            hi = probe;
+                            step <<= 1;
+                        }
+                        std::cmp::Ordering::Less => {
+                            lo = probe + 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        match cmp_b256_prefix(&entries[mid].0, target, tp) {
+            std::cmp::Ordering::Equal => return Some(&entries[mid].1),
+            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+        }
+    }
+    None
 }
 
 /// The result of a state root calculation: the root alone, or with its trie updates.
@@ -2083,5 +2304,267 @@ mod tests {
         assert_eq!(provider.basic_account(&address)?.map(|account| account.balance), Some(balance));
         assert_eq!(provider.storage(address, slot)?, Some(storage));
         Ok(())
+    }
+
+    /// Layered reverts from the changeset cache must produce the same reads as history indexes,
+    /// including accounts changed, deleted, untouched, and never written, storage slots with
+    /// nonzero, zero, and absent pre-values, and multi-block ranges where oldest wins.
+    #[reth_concurrency::test]
+    fn cached_revert_layers_match_history_index_reads() {
+        use crate::OverlayManager;
+
+        let account = |balance: u64| Account { balance: U256::from(balance), ..Default::default() };
+        let entry =
+            |slot: u8, value: u64| StorageEntry::new(B256::with_last_byte(slot), U256::from(value));
+        let addresses = (1..=5).map(Address::with_last_byte).collect::<Vec<_>>();
+        let slots: Vec<B256> = (1..=6).map(B256::with_last_byte).collect();
+
+        for pruned in [false, true] {
+            // Parent is block 1, blocks 2 and 3 are persisted and need reversion.
+            let (factory, blocks) = setup_frontiers(3, 3);
+            factory.set_storage_settings_cache(StorageSettings::v1());
+            let provider_rw = factory.provider_rw().unwrap();
+            let tx = provider_rw.tx_ref();
+
+            let account_history = |address: Address, history: &[u64]| {
+                tx.put::<tables::AccountsHistory>(
+                    ShardedKey { key: address, highest_block_number: u64::MAX },
+                    BlockNumberList::new(history.iter().copied()).unwrap(),
+                )
+                .unwrap();
+            };
+            let account_before = |block: u64, address: Address, info: Option<Account>| {
+                tx.put::<tables::AccountChangeSets>(block, AccountBeforeTx { address, info })
+                    .unwrap();
+            };
+            let [changed, created, unchanged, _never_written, destroyed] = addresses[..] else {
+                unreachable!()
+            };
+            // Changed in block 2, created in block 1.
+            account_history(changed, &[1, 2]);
+            account_before(1, changed, None);
+            account_before(2, changed, Some(account(1)));
+            tx.put::<tables::PlainAccountState>(changed, account(2)).unwrap();
+            // First written in block 3 (deleted → None pre-value).
+            account_history(created, &[3]);
+            account_before(3, created, None);
+            tx.put::<tables::PlainAccountState>(created, account(3)).unwrap();
+            // Last written before the range (untouched).
+            account_history(unchanged, &[1]);
+            account_before(1, unchanged, None);
+            tx.put::<tables::PlainAccountState>(unchanged, account(4)).unwrap();
+            // Destroyed in block 2.
+            account_history(destroyed, &[1, 2]);
+            account_before(1, destroyed, None);
+            account_before(2, destroyed, Some(account(5)));
+
+            let storage_history = |slot: u8, history: &[u64]| {
+                tx.put::<tables::StoragesHistory>(
+                    StorageShardedKey {
+                        address: changed,
+                        sharded_key: ShardedKey {
+                            key: B256::with_last_byte(slot),
+                            highest_block_number: u64::MAX,
+                        },
+                    },
+                    BlockNumberList::new(history.iter().copied()).unwrap(),
+                )
+                .unwrap();
+            };
+            let storage_before = |block: u64, slot: u8, value: u64| {
+                tx.put::<tables::StorageChangeSets>(
+                    BlockNumberAddress((block, changed)),
+                    entry(slot, value),
+                )
+                .unwrap();
+            };
+            // Slot 1: changed in block 2 from nonzero.
+            storage_history(1, &[1, 2]);
+            storage_before(1, 1, 0);
+            storage_before(2, 1, 7);
+            tx.put::<tables::PlainStorageState>(changed, entry(1, 8)).unwrap();
+            // Slot 2: first written in block 3, pre-value is zero.
+            storage_history(2, &[3]);
+            storage_before(3, 2, 0);
+            tx.put::<tables::PlainStorageState>(changed, entry(2, 9)).unwrap();
+            // Slot 3: cleared in block 1, written again in block 2 with pre-value zero.
+            storage_history(3, &[0, 1, 2]);
+            storage_before(0, 3, 0);
+            storage_before(1, 3, 6);
+            storage_before(2, 3, 0);
+            tx.put::<tables::PlainStorageState>(changed, entry(3, 10)).unwrap();
+            // Slot 4: last written before the range (falls back to DB).
+            storage_history(4, &[1]);
+            storage_before(1, 4, 0);
+            tx.put::<tables::PlainStorageState>(changed, entry(4, 11)).unwrap();
+            // Slot 5: written and cleared before the range.
+            storage_history(5, &[0, 1]);
+            storage_before(0, 5, 0);
+            storage_before(1, 5, 12);
+            // Slot 6: never written.
+
+            if pruned {
+                let checkpoint = PruneCheckpoint {
+                    block_number: Some(0),
+                    tx_number: None,
+                    prune_mode: PruneMode::Full,
+                };
+                for segment in [PruneSegment::AccountHistory, PruneSegment::StorageHistory] {
+                    provider_rw.save_prune_checkpoint(segment, checkpoint).unwrap();
+                }
+            }
+            provider_rw.commit().unwrap();
+
+            let manager = OverlayManager::default();
+            let parent_hash = blocks[1].recovered_block().hash();
+            let new_factory = || {
+                OverlayStateProviderFactory::<_, EthPrimitives>::new(
+                    factory.clone(),
+                    manager.overlay_builder(parent_hash),
+                )
+            };
+            type Reads = (Vec<Option<Account>>, Vec<Option<U256>>);
+            let read = |provider: &OverlayStateProvider<_, EthPrimitives>| -> Reads {
+                (
+                    addresses
+                        .iter()
+                        .map(|address| provider.basic_account(address).unwrap())
+                        .collect(),
+                    slots.iter().map(|slot| provider.storage(changed, *slot).unwrap()).collect(),
+                )
+            };
+            let has_revert_layers = |provider: &OverlayStateProvider<_, EthPrimitives>| {
+                let (_, fallback) = provider.execution_overlay().unwrap();
+                provider.historical_revert_layers(fallback.unwrap()).is_some()
+            };
+
+            // Get the expected values from history indexes (no reverts cached yet).
+            let provider = new_factory().database_provider_ro().unwrap();
+            assert!(!has_revert_layers(&provider));
+            let expected = read(&provider);
+            let zero_or_none = pruned.then_some(U256::ZERO);
+            assert_eq!(
+                expected,
+                (
+                    vec![Some(account(1)), None, Some(account(4)), None, Some(account(5))],
+                    vec![
+                        Some(U256::from(7)),
+                        zero_or_none,
+                        Some(U256::ZERO),
+                        Some(U256::from(11)),
+                        Some(U256::ZERO),
+                        zero_or_none,
+                    ]
+                ),
+                "pruned: {pruned}"
+            );
+
+            // Trigger state trie overlay computation with trie changesets to populate the
+            // changeset cache with per-block hashed state reverts.
+            new_factory().database_provider_ro().unwrap().state_trie_overlay(true).unwrap();
+
+            // Now reads should use layered reverts from the changeset cache and produce
+            // identical results.
+            let provider = new_factory().database_provider_ro().unwrap();
+            assert!(
+                has_revert_layers(&provider),
+                "pruned: {pruned}: changeset cache should have layered reverts"
+            );
+            assert_eq!(read(&provider), expected, "pruned: {pruned}: layered reads mismatch");
+        }
+    }
+
+    /// A cache miss on any block in the range falls back to the history index path.
+    #[reth_concurrency::test]
+    fn cached_revert_layers_cache_miss_falls_back() {
+        use crate::OverlayManager;
+
+        let (factory, blocks) = setup_frontiers(3, 3);
+        factory.set_storage_settings_cache(StorageSettings::v1());
+        let address = Address::with_last_byte(1);
+        let storage_key = B256::with_last_byte(2);
+        let account = Account { balance: U256::from(42), ..Default::default() };
+        let storage = U256::from(42);
+
+        let provider_rw = factory.provider_rw().unwrap();
+        let tx = provider_rw.tx_ref();
+        tx.put::<tables::AccountsHistory>(
+            ShardedKey { key: address, highest_block_number: u64::MAX },
+            BlockNumberList::new([2]).unwrap(),
+        )
+        .unwrap();
+        tx.put::<tables::AccountChangeSets>(2, AccountBeforeTx { address, info: Some(account) })
+            .unwrap();
+        tx.put::<tables::PlainAccountState>(
+            address,
+            Account { balance: U256::from(100), ..Default::default() },
+        )
+        .unwrap();
+        tx.put::<tables::StoragesHistory>(
+            StorageShardedKey {
+                address,
+                sharded_key: ShardedKey { key: storage_key, highest_block_number: u64::MAX },
+            },
+            BlockNumberList::new([2]).unwrap(),
+        )
+        .unwrap();
+        tx.put::<tables::StorageChangeSets>(
+            BlockNumberAddress((2, address)),
+            StorageEntry::new(storage_key, storage),
+        )
+        .unwrap();
+        tx.put::<tables::PlainStorageState>(
+            address,
+            StorageEntry::new(storage_key, U256::from(100)),
+        )
+        .unwrap();
+        provider_rw.commit().unwrap();
+
+        let manager = OverlayManager::default();
+        let parent_hash = blocks[1].recovered_block().hash();
+        // Don't populate the changeset cache (no state_trie_overlay call), so layered reverts
+        // are not available.
+        let provider = OverlayStateProviderFactory::<_, EthPrimitives>::new(
+            factory,
+            manager.overlay_builder(parent_hash),
+        )
+        .database_provider_ro()
+        .unwrap();
+
+        let (_, fallback) = provider.execution_overlay().unwrap();
+        assert!(
+            provider.historical_revert_layers(fallback.unwrap()).is_none(),
+            "should be None when changeset cache is empty"
+        );
+        // Should still produce correct results via history index fallback.
+        assert_eq!(provider.basic_account(&address).unwrap(), Some(account));
+        assert_eq!(provider.storage(address, storage_key).unwrap(), Some(storage));
+    }
+
+    #[test]
+    fn lookup_b256_sorted_finds_values() {
+        trait TapMut {
+            fn tap_mut(self, f: impl FnOnce(&mut Self)) -> Self;
+        }
+        impl<T> TapMut for T {
+            fn tap_mut(mut self, f: impl FnOnce(&mut Self)) -> Self {
+                f(&mut self);
+                self
+            }
+        }
+
+        let entries: Vec<(B256, u64)> = (0..100u8)
+            .map(|i| (keccak256([i]), i as u64))
+            .collect::<Vec<_>>()
+            .tap_mut(|v| v.sort_by_key(|(k, _)| *k));
+
+        // Every inserted key is found.
+        for (key, value) in &entries {
+            assert_eq!(lookup_b256_sorted(&entries, key), Some(value), "key {key} not found");
+        }
+        // A key not in the list is not found.
+        assert!(lookup_b256_sorted(&entries, &keccak256([200u8])).is_none());
+        // Empty slice.
+        assert!(lookup_b256_sorted::<u64>(&[], &B256::ZERO).is_none());
     }
 }
