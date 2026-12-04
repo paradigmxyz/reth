@@ -270,9 +270,6 @@ not (
     test(=segments::user::transaction_lookup::tests::prune_transaction_zero_when_earlier_blocks_are_empty)
   )) or
   (binary_id(=reth-rpc) and (
-    test(=debug::tests::struct_logs_halt_past_byte_limit) or
-    test(=debug::tests::struct_logs_share_response_size_limit) or
-    test(=debug::tests::trace_raw_block_requires_header_to_extend_parent) or
     test(=debug::tests::witness_preserves_parent_storage_and_code_reads) or
     test(=eth::bundle::tests::call_bundle_counts_fees_after_coinbase_selfdestruct) or
     test(=eth::bundle::tests::call_bundle_rejects_fee_cap_below_base_fee_before_london) or
@@ -284,7 +281,7 @@ not (
     test(=eth::core::tests::call_allowance_respects_rpc_gas_cap) or
     test(=eth::core::tests::call_converts_request_once_as_sent) or
     test(=eth::core::tests::call_many_methods_limit_calls_and_share_gas_cap) or
-    test(=eth::core::tests::call_preserves_block_number_and_saturates_fee_overrides) or
+    test(=eth::core::tests::call_preserves_block_number_and_fee_overrides) or
     test(=eth::core::tests::create_access_list_excludes_authorization_authorities) or
     test(=eth::core::tests::create_access_list_gas_includes_generated_list) or
     test(=eth::core::tests::create_access_list_permit_stays_with_blocking_task) or
