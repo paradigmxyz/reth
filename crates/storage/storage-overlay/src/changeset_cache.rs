@@ -212,6 +212,80 @@ impl ChangesetCache {
         self.inner.read().state_entries.get(&key).cloned()
     }
 
+    /// Returns cached hashed state reverts covering `range` in oldest-to-newest priority order
+    /// (index 0 = highest priority, i.e., state before `range.start()`), if every block in
+    /// `range` has cached hashed state reverts. Never computes on a miss and never updates
+    /// trie-entry hit/miss metrics.
+    pub(crate) fn get_cached_state_reverts_layered<P: BlockNumReader>(
+        &self,
+        provider: &P,
+        range: RangeInclusive<BlockNumber>,
+        finish: BlockNumHash,
+    ) -> ProviderResult<Option<Arc<[Arc<HashedPostStateSorted>]>>> {
+        let start_block = *range.start();
+        let end_block = *range.end();
+        if start_block > end_block {
+            return Ok(Some(Arc::from(Vec::new())));
+        }
+        if end_block > finish.number {
+            return Ok(None);
+        }
+
+        let end_block_hash = if end_block == finish.number {
+            finish.hash
+        } else {
+            let Some(h) = provider.block_hash(end_block)? else {
+                return Ok(None);
+            };
+            h
+        };
+        let range_key = ChangesetRangeKey::new(start_block, end_block, end_block_hash);
+
+        let inner = self.inner.read();
+        if let Some(state) = inner.get_state(&range_key) {
+            let layers = if state.is_empty() { Vec::new() } else { vec![state] };
+            return Ok(Some(Arc::from(layers)));
+        }
+
+        let num_blocks = end_block.saturating_sub(start_block).saturating_add(1) as usize;
+        let mut layers = Vec::with_capacity(num_blocks);
+        let (prefix_end, suffix) = if start_block < end_block {
+            inner.find_widest_state_suffix(start_block, end_block, end_block_hash)
+        } else {
+            None
+        }
+        .map_or((end_block, None), |(suffix_start, state)| (suffix_start - 1, Some(state)));
+
+        // Layers are collected newest first: the suffix covers the blocks after `prefix_end`.
+        if let Some(suffix_state) = suffix &&
+            !suffix_state.is_empty()
+        {
+            layers.push(suffix_state);
+        }
+
+        for block_number in (start_block..=prefix_end).rev() {
+            let block_hash = if block_number == end_block {
+                end_block_hash
+            } else {
+                let Some(h) = provider.block_hash(block_number)? else {
+                    return Ok(None);
+                };
+                h
+            };
+            let block_key = ChangesetRangeKey::single(block_number, block_hash);
+            let Some(state) = inner.get_state(&block_key) else {
+                return Ok(None);
+            };
+            if !state.is_empty() {
+                layers.push(state);
+            }
+        }
+
+        // Reverts give precedence to older values, so reverse to oldest-to-newest.
+        layers.reverse();
+        Ok(Some(Arc::from(layers)))
+    }
+
     /// Gets changesets from cache, or computes them on-the-fly if missing.
     ///
     /// This is the primary API for retrieving changesets. It checks the cache first, then falls
@@ -921,6 +995,31 @@ impl ChangesetCacheInner {
         self.entries.get(key).cloned()
     }
 
+    /// Returns the cached hashed state reverts for `key`, without counting a hit or miss.
+    fn get_state(&self, key: &ChangesetRangeKey) -> Option<Arc<HashedPostStateSorted>> {
+        self.state_entries.get(key).cloned()
+    }
+
+    /// Finds the widest cached suffix range with hashed state reverts, without updating metrics.
+    fn find_widest_state_suffix(
+        &self,
+        start_block: BlockNumber,
+        end_block: BlockNumber,
+        end_block_hash: B256,
+    ) -> Option<(BlockNumber, Arc<HashedPostStateSorted>)> {
+        for (&suffix_start, keys) in self.range_starts.range((start_block + 1)..=end_block) {
+            for key in keys {
+                if key.end_block == end_block &&
+                    key.end_block_hash == end_block_hash &&
+                    let Some(state) = self.state_entries.get(key)
+                {
+                    return Some((suffix_start, Arc::clone(state)));
+                }
+            }
+        }
+        None
+    }
+
     fn insert(&mut self, key: ChangesetRangeKey, changesets: Arc<TrieUpdatesSorted>) {
         debug!(
             target: "trie::changeset_cache",
@@ -1604,6 +1703,53 @@ mod tests {
             reth_trie_db::compute_range_trie_changesets(&*provider, &at_first, &[], 1..=1, 1)
                 .unwrap();
         assert_eq!(first, at_first);
+    }
+
+    #[reth_concurrency::test]
+    fn cached_state_reverts_layered_puts_older_blocks_first() {
+        let factory = create_test_provider_factory();
+        seed_headers(&factory, 3);
+        let provider = factory.provider().unwrap();
+        let block_hash = |n: u8| B256::with_last_byte(n);
+        let hashed_address = keccak256(Address::with_last_byte(1));
+        let state = |balance: u64| {
+            Arc::new(HashedPostStateSorted::new(
+                vec![(hashed_address, Some(test_account(balance)))],
+                B256Map::default(),
+            ))
+        };
+
+        // Block 1 is cached alone and blocks 2..=3 as one range, so the range is the suffix.
+        let cache = ChangesetCache::new();
+        let older = state(1);
+        let suffix = state(2);
+        {
+            let mut inner = cache.inner.write();
+            inner.insert_with_state(
+                ChangesetRangeKey::single(1, block_hash(1)),
+                create_test_changesets(),
+                Some(Arc::clone(&older)),
+            );
+            inner.insert_with_state(
+                ChangesetRangeKey::new(2, 3, block_hash(3)),
+                create_test_changesets(),
+                Some(Arc::clone(&suffix)),
+            );
+        }
+
+        let layers = cache
+            .get_cached_state_reverts_layered(&provider, 1..=3, BlockNumHash::new(3, block_hash(3)))
+            .unwrap()
+            .expect("all blocks are cached");
+        assert_eq!(layers.len(), 2);
+        assert!(Arc::ptr_eq(&layers[0], &older), "the oldest block must have priority");
+        assert!(Arc::ptr_eq(&layers[1], &suffix));
+
+        // A block missing from the cache yields no layers.
+        assert!(cache
+            .get_cached_state_reverts_layered(&provider, 0..=3, BlockNumHash::new(3, block_hash(3)))
+            .unwrap()
+            .is_none());
     }
 
     #[reth_concurrency::test]
