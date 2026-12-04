@@ -151,7 +151,13 @@ impl ExecInput {
             let end_block_body = provider
                 .block_body_indices(end_block_number)?
                 .ok_or(ProviderError::BlockBodyIndicesNotFound(end_block_number))?;
-            (end_block_number, false, end_block_body.next_tx_num())
+            let next_tx_num = end_block_body.next_tx_num();
+            if next_tx_num == target_block_body.next_tx_num() {
+                // No transactions are left for another range, so this one runs to the target.
+                (target_block, true, next_tx_num)
+            } else {
+                (end_block_number, false, next_tx_num)
+            }
         };
 
         let tx_range = first_tx_num..next_tx_num;

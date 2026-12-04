@@ -349,6 +349,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execute_chunk_holding_last_transaction() {
+        let mut rng = generators::rng();
+        let runner = TransactionLookupTestRunner { chunk_size: 1, ..Default::default() };
+        let input = ExecInput { target: Some(5), checkpoint: None };
+
+        // Block 3 holds both transactions, so the first chunk already ends with the last one.
+        let blocks = (0..=input.target())
+            .map(|number| {
+                let tx_count = Some(if number == 3 { 2 } else { 0 });
+                random_block(&mut rng, number, BlockParams { tx_count, ..Default::default() })
+            })
+            .collect::<Vec<_>>();
+        runner
+            .db
+            .insert_blocks(blocks.iter(), StorageKind::Static)
+            .expect("failed to insert blocks");
+
+        let result = runner.execute(input).await.unwrap();
+        assert_matches!(
+            result,
+            Ok(ExecOutput { checkpoint, done: true }) if checkpoint.block_number == input.target()
+        );
+
+        let provider = runner.db.factory.provider().unwrap();
+        for (tx_id, transaction) in blocks[3].body().transactions.iter().enumerate() {
+            assert_eq!(
+                provider.transaction_id(*transaction.tx_hash()).unwrap(),
+                Some(tx_id as u64)
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn execute_pruned_transaction_lookup() {
         let (previous_stage, prune_target, stage_progress) = (500, 400, 100);
         let mut rng = generators::rng();
