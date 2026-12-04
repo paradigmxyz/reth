@@ -44,12 +44,12 @@ pub(super) fn update_model(model: &mut Model, change: &Change) {
 }
 
 fn encoded(account: &ModelAccount, storage_root: B256) -> Vec<u8> {
-    alloy_rlp::encode(TrieAccount {
-        nonce: account.nonce,
-        balance: account.balance,
+    alloy_rlp::encode(TrieAccount::new(
+        account.nonce,
+        account.balance,
         storage_root,
-        code_hash: KECCAK256_EMPTY,
-    })
+        KECCAK256_EMPTY,
+    ))
 }
 
 fn state_root(model: &Model) -> B256 {

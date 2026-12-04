@@ -1,7 +1,7 @@
 //! Deterministic, in-memory differential sparse-trie workload in serial and parallel modes.
 //!
 //! Run with `cargo run -p reth-trie-sparse --example sparse_trie_differential -- 0 1 2`.
-//! A local two-thread Rayon pool is joined before `run` returns; no global pool or I/O is used.
+//! A local two-worker compute pool is joined before `run` returns; no global pool or I/O is used.
 
 use alloy_primitives::{map::B256Map, B256, U256};
 use alloy_rlp::encode_fixed_size;
@@ -1323,81 +1323,97 @@ pub fn run(seed: u64) -> Result<String, DifferentialFailure> {
 ///
 /// Invalid shapes fail before target execution. A bounded local pool is created after worker
 /// fork and dropped after all target tasks join; the process-global Rayon pool is never used.
+/// With `fuzz` and `--cfg dst`, this enters a simulation and must not be called inside another one.
 pub fn run_input(input: &Input) -> Result<String, DifferentialFailure> {
     input.validate().map_err(|details| DifferentialFailure {
         signature: "sparse-trie/invalid-input".into(),
         details: details.into(),
     })?;
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(2)
-        .build_scoped(
-            |thread| thread.run(),
-            |pool| {
-                pool.install(|| {
-                    let seed = input.fixture_seed;
-                    let mut baseline = None;
-                    let mut counts = BTreeMap::<_, u64>::new();
-                    let mut features = BTreeSet::new();
-                    for parallel in [false, true] {
-                        let mode = if parallel { "parallel" } else { "sequential" };
-                        let arena = exercise(input, || {
-                            ArenaParallelSparseTrie::default().with_parallelism_thresholds(
-                                ArenaParallelismThresholds {
-                                    min_dirty_leaves: if parallel { 0 } else { u64::MAX },
-                                    min_revealed_nodes: if parallel { 0 } else { usize::MAX },
-                                    min_updates: if parallel { 0 } else { usize::MAX },
-                                    min_leaves_for_prune: if parallel { 0 } else { u64::MAX },
-                                },
-                            )
-                        })
-                        .map_err(|mut failure| {
-                            failure.details = format!("seed={seed}; backend=arena; mode={mode}; {}", failure.details);
-                            failure
-                        })?;
-                        let persistent = exercise(input, || {
-                            PersistentArenaParallelSparseTrie::default().with_parallelism_thresholds(
-                                PersistentArenaParallelismThresholds {
-                                    min_dirty_leaves: if parallel { 0 } else { u64::MAX },
-                                    min_revealed_nodes: if parallel { 0 } else { usize::MAX },
-                                    min_updates: if parallel { 0 } else { usize::MAX },
-                                    min_leaves_for_prune: if parallel { 0 } else { u64::MAX },
-                                },
-                            )
-                        })
-                        .map_err(|mut failure| {
-                            failure.details = format!("seed={seed}; backend=persistent; mode={mode}; {}", failure.details);
-                            failure
-                        })?;
-                        for (backend, evidence) in [("arena", arena), ("persistent", persistent)] {
-                            if let Some(expected) = &baseline {
-                                compare_evidence(&evidence, expected).map_err(|mut failure| {
-                                    failure.details = format!("seed={seed}; backend={backend}; mode={mode}; {}", failure.details);
-                                    failure
-                                })?;
-                            }
-                            for (&operation, &count) in &evidence.operations {
-                                *counts.entry(operation).or_default() += count;
-                            }
-                            if baseline.is_none() {
-                                features = evidence.features.clone();
-                                baseline = Some(evidence);
-                            } else {
-                                features.retain(|name| evidence.features.contains(name));
-                            }
-                        }
-                    }
-                    features.extend(["parallel_paths", "sequential_paths"]);
-                    let operations = counts
-                        .iter()
-                        .map(|(name, count)| format!("\"{name}\":{count}"))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let features = features.iter().map(|name| format!("\"{name}\"")).collect::<Vec<_>>().join(",");
-                    Ok(format!("{{\"seed\":{seed},\"operations\":{{{operations}}},\"features\":[{features}],\"backends\":2,\"execution_modes\":2,\"worker_threads\":2,\"rounds_per_backend\":16}}"))
-                })
-            },
-        )
-        .expect("local differential workload pool")
+    #[cfg(all(feature = "fuzz", dst))]
+    let input = input.clone();
+    let execute = move || {
+        #[cfg(all(feature = "fuzz", dst))]
+        let input = &input;
+        let seed = input.fixture_seed;
+        let mut baseline = None;
+        let mut counts = BTreeMap::<_, u64>::new();
+        let mut features = BTreeSet::new();
+        for parallel in [false, true] {
+            let mode = if parallel { "parallel" } else { "sequential" };
+            let arena = exercise(input, || {
+                ArenaParallelSparseTrie::default().with_parallelism_thresholds(
+                    ArenaParallelismThresholds {
+                        min_dirty_leaves: if parallel { 0 } else { u64::MAX },
+                        min_revealed_nodes: if parallel { 0 } else { usize::MAX },
+                        min_updates: if parallel { 0 } else { usize::MAX },
+                        min_leaves_for_prune: if parallel { 0 } else { u64::MAX },
+                    },
+                )
+            })
+            .map_err(|mut failure| {
+                failure.details =
+                    format!("seed={seed}; backend=arena; mode={mode}; {}", failure.details);
+                failure
+            })?;
+            let persistent = exercise(input, || {
+                PersistentArenaParallelSparseTrie::default().with_parallelism_thresholds(
+                    PersistentArenaParallelismThresholds {
+                        min_dirty_leaves: if parallel { 0 } else { u64::MAX },
+                        min_revealed_nodes: if parallel { 0 } else { usize::MAX },
+                        min_updates: if parallel { 0 } else { usize::MAX },
+                        min_leaves_for_prune: if parallel { 0 } else { u64::MAX },
+                    },
+                )
+            })
+            .map_err(|mut failure| {
+                failure.details =
+                    format!("seed={seed}; backend=persistent; mode={mode}; {}", failure.details);
+                failure
+            })?;
+            for (backend, evidence) in [("arena", arena), ("persistent", persistent)] {
+                if let Some(expected) = &baseline {
+                    compare_evidence(&evidence, expected).map_err(|mut failure| {
+                        failure.details = format!(
+                            "seed={seed}; backend={backend}; mode={mode}; {}",
+                            failure.details
+                        );
+                        failure
+                    })?;
+                }
+                for (&operation, &count) in &evidence.operations {
+                    *counts.entry(operation).or_default() += count;
+                }
+                if baseline.is_none() {
+                    features = evidence.features.clone();
+                    baseline = Some(evidence);
+                } else {
+                    features.retain(|name| evidence.features.contains(name));
+                }
+            }
+        }
+        features.extend(["parallel_paths", "sequential_paths"]);
+        let operations = counts
+            .iter()
+            .map(|(name, count)| format!("\"{name}\":{count}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let features =
+            features.iter().map(|name| format!("\"{name}\"")).collect::<Vec<_>>().join(",");
+        Ok(format!("{{\"seed\":{seed},\"operations\":{{{operations}}},\"features\":[{features}],\"backends\":2,\"execution_modes\":2,\"worker_threads\":2,\"rounds_per_backend\":16}}"))
+    };
+    let builder = rayon::ThreadPoolBuilder::new().num_threads(2);
+    #[cfg(all(feature = "fuzz", dst))]
+    {
+        reth_concurrency::sync::Runtime::new().run(move || {
+            builder.build().expect("local differential workload pool").install(execute)
+        })
+    }
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    {
+        builder
+            .build_scoped(|thread| thread.run(), |pool| pool.install(execute))
+            .expect("local differential workload pool")
+    }
 }
 
 fn compare_evidence(actual: &Evidence, expected: &Evidence) -> Result<(), DifferentialFailure> {

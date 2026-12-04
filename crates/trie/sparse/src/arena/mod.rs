@@ -245,7 +245,10 @@ pub(super) fn validate_extension_child(
 }
 
 /// Takes an adjacent branch proof when it accompanies an extension.
-pub(super) fn take_extension_child(nodes: &mut [ProofTrieNode], index: usize) -> Option<ProofTrieNode> {
+pub(super) fn take_extension_child(
+    nodes: &mut [ProofTrieNode],
+    index: usize,
+) -> Option<ProofTrieNode> {
     let TrieNode::Extension(extension) = &nodes[index].node else { return None };
     nodes
         .get(index + 1)
