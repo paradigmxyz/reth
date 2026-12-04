@@ -1771,6 +1771,18 @@ mod tests {
 
             release.send(()).unwrap();
             blocker.await.unwrap().unwrap();
+            let result =
+                EthApiServer::create_access_list(&api, request.clone(), None, None).await.unwrap();
+            assert_eq!(
+                result,
+                AccessListResult {
+                    access_list: Default::default(),
+                    gas_used: U256::from(21_000),
+                    error: None
+                }
+            );
+            // The permit must be free again, or the estimate below would wait without spawning.
+            assert_eq!(api.blocking_io_task_guard().available_permits(), 1);
 
             let (release, blocked) = std::sync::mpsc::channel::<()>();
             let blocker = tokio::task::spawn_blocking(move || blocked.recv());
@@ -1787,17 +1799,8 @@ mod tests {
             release.send(()).unwrap();
             blocker.await.unwrap().unwrap();
             let estimated =
-                EthApiServer::estimate_gas(&api, request.clone(), None, None, None).await.unwrap();
+                EthApiServer::estimate_gas(&api, request, None, None, None).await.unwrap();
             assert_eq!(estimated, U256::from(21_000));
-            let result = EthApiServer::create_access_list(&api, request, None, None).await.unwrap();
-            assert_eq!(
-                result,
-                AccessListResult {
-                    access_list: Default::default(),
-                    gas_used: U256::from(21_000),
-                    error: None
-                }
-            );
         });
     }
 
