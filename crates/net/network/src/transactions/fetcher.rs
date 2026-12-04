@@ -70,7 +70,7 @@ use alloy_primitives::{
 use futures::{stream::FuturesUnordered, Future, FutureExt, Stream, StreamExt};
 use reth_eth_wire::{EthVersion, GetPooledTransactions, PooledTransactions};
 use reth_eth_wire_types::{EthNetworkPrimitives, NetworkPrimitives};
-use reth_network_api::{PeerRequest, PeerRequestSender};
+use reth_network_api::PeerRequest;
 use reth_network_p2p::error::{RequestError, RequestResult};
 use reth_network_peers::PeerId;
 use reth_primitives_traits::SignedTransaction;
@@ -115,7 +115,7 @@ pub struct TransactionFetcher<N: NetworkPrimitives = EthNetworkPrimitives> {
     /// Idle peers with queued hashes, in the order they became ready.
     ready: VecDeque<PeerKey>,
     /// All inflight `GetPooledTransactions` requests.
-    inflight: FuturesUnordered<InflightRequest<N::PooledTransaction, PeerRequest<N>>>,
+    inflight: FuturesUnordered<InflightRequest<N::PooledTransaction>>,
     /// Number of tracked hashes that are part of an inflight request.
     num_fetching: usize,
     // Reused when verifying responses, so no maps are allocated per response.
@@ -406,7 +406,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                     self.inflight.push(InflightRequest {
                         peer: key,
                         request_id,
-                        session: session.request_tx().clone(),
+                        peer_id,
                         version: session.version(),
                         client_version: session.client_version.clone(),
                         hashes,
@@ -800,19 +800,18 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
     /// Processes a resolved request and returns the corresponding event.
     fn on_resolved(
         &mut self,
-        resolved: ResolvedRequest<N::PooledTransaction, PeerRequest<N>>,
-    ) -> FetchEvent<N::PooledTransaction, PeerRequest<N>> {
+        resolved: ResolvedRequest<N::PooledTransaction>,
+    ) -> FetchEvent<N::PooledTransaction> {
         let ResolvedRequest {
             peer: key,
             request_id,
-            session,
+            peer_id,
             version,
             client_version,
             hashes: requested,
             announced,
             result,
         } = resolved;
-        let peer_id = *session.peer_id();
 
         if let Some(peer) = self.peers.get_mut(&key) {
             peer.inflight = peer.inflight.saturating_sub(1);
@@ -849,7 +848,6 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                     self.metrics.fetched_transactions.increment(transactions.len() as u64);
                     FetchEvent::TransactionsFetched {
                         peer_id,
-                        session,
                         version,
                         client_version,
                         transactions,
@@ -902,7 +900,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         &mut self,
         key: PeerKey,
         peer_id: PeerId,
-    ) -> FetchEvent<N::PooledTransaction, PeerRequest<N>> {
+    ) -> FetchEvent<N::PooledTransaction> {
         // A response from a closed session must not retire the peer's current session.
         if self.peer_keys.get(&peer_id) != Some(&key) {
             return FetchEvent::FetchError { peer_id, error: RequestError::BadResponse }
@@ -1190,7 +1188,7 @@ impl<N: NetworkPrimitives> Default for TransactionFetcher<N> {
 }
 
 impl<N: NetworkPrimitives> Stream for TransactionFetcher<N> {
-    type Item = FetchEvent<N::PooledTransaction, PeerRequest<N>>;
+    type Item = FetchEvent<N::PooledTransaction>;
 
     /// Advances all inflight requests and yields the next resolved request as an event.
     ///
@@ -1207,13 +1205,11 @@ impl<N: NetworkPrimitives> Stream for TransactionFetcher<N> {
 
 /// Represents possible events from fetching transactions.
 #[derive(Debug)]
-pub enum FetchEvent<T = PooledTransaction, R = PeerRequest> {
+pub enum FetchEvent<T = PooledTransaction> {
     /// Triggered when transactions are successfully fetched.
     TransactionsFetched {
         /// The ID of the peer from which transactions were fetched.
         peer_id: PeerId,
-        /// The request channel of the session that served the response.
-        session: PeerRequestSender<R>,
         /// The negotiated protocol of the session that served the response.
         version: EthVersion,
         /// The client version of the session that served the response.
@@ -1444,10 +1440,10 @@ impl PeerState {
 
 /// An inflight `GetPooledTransactions` request.
 #[derive(Debug)]
-struct InflightRequest<T, R> {
+struct InflightRequest<T> {
     peer: PeerKey,
     request_id: u64,
-    session: PeerRequestSender<R>,
+    peer_id: PeerId,
     version: EthVersion,
     client_version: Arc<str>,
     /// The requested hashes, in request order.
@@ -1458,8 +1454,8 @@ struct InflightRequest<T, R> {
     response: oneshot::Receiver<RequestResult<PooledTransactions<T>>>,
 }
 
-impl<T, R> Future for InflightRequest<T, R> {
-    type Output = ResolvedRequest<T, R>;
+impl<T> Future for InflightRequest<T> {
+    type Output = ResolvedRequest<T>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -1468,7 +1464,7 @@ impl<T, R> Future for InflightRequest<T, R> {
         Poll::Ready(ResolvedRequest {
             peer: this.peer,
             request_id: this.request_id,
-            session: this.session.clone(),
+            peer_id: this.peer_id,
             version: this.version,
             client_version: this.client_version.clone(),
             hashes: std::mem::take(&mut this.hashes),
@@ -1480,10 +1476,10 @@ impl<T, R> Future for InflightRequest<T, R> {
 
 /// A resolved `GetPooledTransactions` request.
 #[derive(Debug)]
-struct ResolvedRequest<T, R> {
+struct ResolvedRequest<T> {
     peer: PeerKey,
     request_id: u64,
-    session: PeerRequestSender<R>,
+    peer_id: PeerId,
     version: EthVersion,
     client_version: Arc<str>,
     hashes: Vec<TxHash>,
@@ -1749,13 +1745,12 @@ mod tests {
         assert_eq!(requested, hashes);
         response.send(Ok(PooledTransactions(txs.clone()))).unwrap();
 
-        let FetchEvent::TransactionsFetched { peer_id, session, transactions, report_peer, .. } =
+        let FetchEvent::TransactionsFetched { peer_id, transactions, report_peer, .. } =
             rig.next_event().unwrap()
         else {
             panic!("expected fetched transactions")
         };
         assert_eq!(peer_id, peer_a);
-        assert!(session.to_session_tx.same_channel(&rig.peers[&peer_a].request_tx().to_session_tx));
         assert_eq!(transactions.len(), 2);
         assert!(!report_peer);
 

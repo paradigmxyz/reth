@@ -113,7 +113,7 @@ pub type PoolImportFuture =
 
 /// A blob transaction whose cells passed the check, with the peer that sent its body. Boxed, as
 /// pool transactions needn't be `Unpin`.
-type VerifiedBlobTx<T, R> = (PeerRequestSender<R>, Box<T>);
+type VerifiedBlobTx<T> = (PeerId, Box<T>);
 
 /// Api to interact with [`TransactionsManager`] task.
 ///
@@ -367,7 +367,7 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     /// Transaction fetcher to handle inflight and missing transaction requests.
     transaction_fetcher: TransactionFetcher<N>,
     /// Fetches the cells of blob transactions whose bodies eth/72 peers send without blobs.
-    blob_fetcher: BlobFetcher<Pool::Transaction, PeerRequest<N>>,
+    blob_fetcher: BlobFetcher<Pool::Transaction>,
     /// All currently pending transactions grouped by peers.
     ///
     /// This way we can track incoming transactions and prevent multiple pool imports for the same
@@ -393,11 +393,10 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     bad_imports: LruCache<TxHash, FbBuildHasher<32>>,
     /// Blob transactions whose sender's previous nonce wasn't pooled, kept while their import runs
     /// so a nonce gap can be retried.
-    importing_blob_txs: B256Map<VerifiedBlobTx<Pool::Transaction, PeerRequest<N>>>,
+    importing_blob_txs: B256Map<VerifiedBlobTx<Pool::Transaction>>,
     /// Blob transactions turned away for a nonce gap, by sender and nonce, imported again once the
     /// previous nonce is, since cell checks finish in any order.
-    nonce_gapped_blob_txs:
-        LruMap<(Address, u64), VerifiedBlobTx<Pool::Transaction, PeerRequest<N>>>,
+    nonce_gapped_blob_txs: LruMap<(Address, u64), VerifiedBlobTx<Pool::Transaction>>,
     /// All the connected peers.
     peers: HashMap<PeerId, PeerMetadata<N>, FbBuildHasher<64>>,
     /// Send half for the command channel.
@@ -1421,7 +1420,7 @@ where
         &mut self,
         peer_id: PeerId,
         transactions: PooledTransactions<N::PooledTransaction>,
-        source: TransactionSource<PeerRequest<N>>,
+        source: TransactionSource,
     ) {
         // If the node is pipeline syncing, ignore transactions
         if self.network.is_initially_syncing() {
@@ -1431,16 +1430,16 @@ where
             return
         }
 
-        let is_broadcast = source.is_broadcast();
-        let (version, client_version, session) = match source {
+        let (version, client_version) = match &source {
             TransactionSource::Broadcast => {
                 let Some(peer) = self.peers.get(&peer_id) else { return };
-                (peer.version(), peer.client_version.clone(), None)
+                (peer.version(), peer.client_version.clone())
             }
-            TransactionSource::Response { version, client_version, session } => {
-                (version, client_version, Some(session))
+            TransactionSource::Response { version, client_version } => {
+                (*version, client_version.clone())
             }
         };
+        let is_broadcast = source.is_broadcast();
         let mut transactions = transactions.0;
 
         // Fetched batches may exceed the soft limit: their request size is bounded, and the
@@ -1552,9 +1551,7 @@ where
         // wait in the blob fetcher for their cells, which then hands them back for the import.
         if version.is_eth72_or_newer() {
             for tx in new_txs.extract_if(.., |tx| tx.is_eip4844()) {
-                if let Some(session) = &session {
-                    has_bad_transactions |= !self.blob_fetcher.body(session.clone(), tx);
-                }
+                has_bad_transactions |= !self.blob_fetcher.body(peer_id, tx);
             }
         }
 
@@ -1650,8 +1647,8 @@ where
                         ))
                     );
                     self.on_bad_import(err);
-                    if nonce_gap && let Some((session, tx)) = importing {
-                        self.on_blob_nonce_gap(session, tx);
+                    if nonce_gap && let Some((peer_id, tx)) = importing {
+                        self.on_blob_nonce_gap(peer_id, tx);
                     }
                 }
             }
@@ -1660,16 +1657,12 @@ where
 
     /// Keeps a verified blob transaction the pool turned away for a nonce gap until the previous
     /// nonce of its sender is imported, or imports it again if that nonce arrived since.
-    fn on_blob_nonce_gap(
-        &mut self,
-        session: PeerRequestSender<PeerRequest<N>>,
-        tx: Box<Pool::Transaction>,
-    ) {
+    fn on_blob_nonce_gap(&mut self, peer_id: PeerId, tx: Box<Pool::Transaction>) {
         let (sender, nonce) = (tx.sender(), tx.nonce());
         if nonce > 0 && self.pool.get_transaction_by_sender_and_nonce(sender, nonce - 1).is_some() {
-            self.import_verified_blob_transactions(vec![(session, *tx)]);
+            self.import_verified_blob_transactions(vec![(peer_id, *tx)]);
         } else {
-            self.nonce_gapped_blob_txs.insert((sender, nonce), (session, tx));
+            self.nonce_gapped_blob_txs.insert((sender, nonce), (peer_id, tx));
         }
     }
 
@@ -1678,7 +1671,7 @@ where
     fn import_next_nonce_gapped(
         &mut self,
         hash: TxHash,
-        imported: Option<VerifiedBlobTx<Pool::Transaction, PeerRequest<N>>>,
+        imported: Option<VerifiedBlobTx<Pool::Transaction>>,
     ) {
         if self.nonce_gapped_blob_txs.is_empty() {
             return
@@ -1689,29 +1682,26 @@ where
         else {
             return
         };
-        if let Some((session, tx)) = self.nonce_gapped_blob_txs.remove(&(sender, nonce + 1)) {
-            self.import_verified_blob_transactions(vec![(session, *tx)]);
+        if let Some((peer_id, tx)) = self.nonce_gapped_blob_txs.remove(&(sender, nonce + 1)) {
+            self.import_verified_blob_transactions(vec![(peer_id, *tx)]);
         }
     }
 
     /// Queues the blob transactions whose cells passed their check, each with the peer that sent
     /// its body, skipping those with an import already in flight.
-    fn import_verified_blob_transactions(
-        &mut self,
-        verified: Vec<(PeerRequestSender<PeerRequest<N>>, Pool::Transaction)>,
-    ) {
+    fn import_verified_blob_transactions(&mut self, verified: Vec<(PeerId, Pool::Transaction)>) {
         let mut txs = Vec::with_capacity(verified.len());
-        for (session, tx) in verified {
+        for (peer_id, tx) in verified {
             // An import of the same transaction already in flight decides it, as in
             // `import_transactions`, so each import keeps its own peer.
             if let Entry::Vacant(entry) = self.transactions_by_peers.entry(*tx.hash()) {
-                entry.insert(smallvec::smallvec![*session.peer_id()]);
+                entry.insert(smallvec::smallvec![peer_id]);
                 // Only a transaction whose previous nonce isn't pooled yet can hit a nonce gap.
                 let (sender, nonce) = (tx.sender(), tx.nonce());
                 if nonce > 0 &&
                     self.pool.get_transaction_by_sender_and_nonce(sender, nonce - 1).is_none()
                 {
-                    self.importing_blob_txs.insert(*tx.hash(), (session, Box::new(tx.clone())));
+                    self.importing_blob_txs.insert(*tx.hash(), (peer_id, Box::new(tx.clone())));
                 }
                 txs.push(tx);
             }
@@ -1722,11 +1712,10 @@ where
     }
 
     /// Processes a [`FetchEvent`].
-    fn on_fetch_event(&mut self, fetch_event: FetchEvent<N::PooledTransaction, PeerRequest<N>>) {
+    fn on_fetch_event(&mut self, fetch_event: FetchEvent<N::PooledTransaction>) {
         match fetch_event {
             FetchEvent::TransactionsFetched {
                 peer_id,
-                session,
                 transactions,
                 report_peer,
                 version,
@@ -1735,7 +1724,7 @@ where
                 self.import_transactions(
                     peer_id,
                     transactions,
-                    TransactionSource::Response { version, client_version, session },
+                    TransactionSource::Response { version, client_version },
                 );
                 if report_peer {
                     self.report_peer(peer_id, ReputationChangeKind::BadTransactions);
@@ -2413,7 +2402,7 @@ fn can_serve_blobs(cell_mask: Option<BlobCellMask>) -> bool {
 
 /// How we received the transactions.
 #[derive(Debug)]
-enum TransactionSource<R> {
+enum TransactionSource {
     /// Transactions were broadcast to us via [`Transactions`] message.
     Broadcast,
     /// Transactions were sent as the response to a `GetPooledTransactions` request issued by us.
@@ -2421,13 +2410,12 @@ enum TransactionSource<R> {
         /// Session metadata remains available after the responding peer disconnects.
         version: EthVersion,
         client_version: Arc<str>,
-        session: PeerRequestSender<R>,
     },
 }
 
 // === impl TransactionSource ===
 
-impl<R> TransactionSource<R> {
+impl TransactionSource {
     /// Whether the transaction were sent as broadcast.
     const fn is_broadcast(&self) -> bool {
         matches!(self, Self::Broadcast)
@@ -2631,7 +2619,7 @@ impl<N: NetworkPrimitives> InMemorySize for NetworkTransactionEvent<N> {
 
 #[cfg(test)]
 mod tests {
-    use super::{blob::mock_session_sender, *};
+    use super::*;
     use crate::{
         test_utils::{
             transactions::{buffer_hash_to_tx_fetcher, new_mock_session, new_tx_manager},
@@ -2690,7 +2678,7 @@ mod tests {
 
     // Imports the verified blob transaction `tx` and handles the pool's result.
     async fn import_verified(tx_manager: &mut TransactionsManager<TestPool>, tx: MockTransaction) {
-        tx_manager.import_verified_blob_transactions(vec![(mock_session_sender(PeerId::ZERO), tx)]);
+        tx_manager.import_verified_blob_transactions(vec![(PeerId::ZERO, tx)]);
         let results = tx_manager.pool_imports.next().await.unwrap();
         tx_manager.on_batch_import_result(results);
     }
@@ -3232,10 +3220,7 @@ mod tests {
         let first = MockTransaction::eip4844();
         let second = first.next();
 
-        tx_manager.import_verified_blob_transactions(vec![(
-            mock_session_sender(PeerId::ZERO),
-            second.clone(),
-        )]);
+        tx_manager.import_verified_blob_transactions(vec![(PeerId::ZERO, second.clone())]);
         let results = tx_manager.pool_imports.next().await.unwrap();
         // The previous nonce was imported before the result of the second one was handled.
         tx_manager.pool.add_external_transaction(first).await.unwrap();
@@ -3253,8 +3238,7 @@ mod tests {
         let second = first.next();
         tx_manager.pool.add_external_transaction(first).await.unwrap();
 
-        tx_manager
-            .import_verified_blob_transactions(vec![(mock_session_sender(PeerId::ZERO), second)]);
+        tx_manager.import_verified_blob_transactions(vec![(PeerId::ZERO, second)]);
         assert!(tx_manager.importing_blob_txs.is_empty());
     }
 
@@ -3262,10 +3246,7 @@ mod tests {
     async fn blob_tx_with_a_nonce_too_low_is_not_kept_for_a_retry() {
         let (mut tx_manager, _network) = new_tx_manager().await;
         let second = MockTransaction::eip4844().next();
-        tx_manager.import_verified_blob_transactions(vec![(
-            mock_session_sender(PeerId::ZERO),
-            second.clone(),
-        )]);
+        tx_manager.import_verified_blob_transactions(vec![(PeerId::ZERO, second.clone())]);
         assert!(!tx_manager.importing_blob_txs.is_empty());
 
         // Both nonces were mined while the cells of the second transaction were checked.
@@ -3288,8 +3269,8 @@ mod tests {
         let second = first.next();
 
         tx_manager.import_verified_blob_transactions(vec![
-            (mock_session_sender(PeerId::ZERO), second.clone()),
-            (mock_session_sender(PeerId::ZERO), first),
+            (PeerId::ZERO, second.clone()),
+            (PeerId::ZERO, first),
         ]);
         let results = tx_manager.pool_imports.next().await.unwrap();
         assert!(results.iter().all(Result::is_ok));
