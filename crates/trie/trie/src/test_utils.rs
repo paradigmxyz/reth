@@ -231,9 +231,9 @@ impl TrieTestHarness {
         self.root_nodes().pop().expect("root_nodes should contain the root")
     }
 
-    /// Obtains the root and, for an extension root, its separate child branch with masks.
+    /// Obtains the root without retaining descendant proofs.
     ///
-    /// Nodes are ordered children before parents, with the root last, including for an empty trie.
+    /// Returns a single root node, even for an empty trie.
     pub fn root_nodes(&self) -> Vec<ProofTrieNode> {
         let trie_cursor = self
             .trie_cursor_factory

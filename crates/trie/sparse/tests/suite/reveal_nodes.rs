@@ -392,7 +392,7 @@ pub(super) fn test_insert_then_reveal_does_not_overwrite_branch<T: SparseTrie>(
 ///
 /// When root is an extension that crosses the upper/lower boundary, a boundary node path can be
 /// reachable even if there is no explicit upper branch at `path[..UPPER_TRIE_MAX_DEPTH - 1]`.
-/// The calculator root batch reveals the boundary branch with its extension; revealing its
+/// A target beneath the extension reveals the boundary branch with its extension; revealing its
 /// leaves later should not skip them because the upper parent branch is absent.
 pub(super) fn test_reveal_boundary_node_with_missing_upper_parent_branch<T: SparseTrie>(
     new_trie: fn() -> T,
@@ -400,7 +400,8 @@ pub(super) fn test_reveal_boundary_node_with_missing_upper_parent_branch<T: Spar
     let key_a = B256::right_padding_from(&[0x12, 0x00]);
     let key_b = B256::right_padding_from(&[0x12, 0x10]);
     let harness = SuiteTestHarness::new([(key_a, U256::ONE), (key_b, U256::from(2))].into());
-    let mut root_nodes = harness.root_nodes();
+    let (mut root_nodes, _) =
+        harness.proof_v2(&mut [ProofV2Target::new(B256::right_padding_from(&[0x12, 0xf0]))]);
     assert_eq!(root_nodes.len(), 2);
     let branch = &root_nodes[0];
     assert_eq!(branch.path, Nibbles::from_nibbles([1, 2]));

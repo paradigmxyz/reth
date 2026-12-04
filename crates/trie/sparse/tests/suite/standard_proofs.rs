@@ -36,16 +36,14 @@ fn extension_branch_pair_preserves_updates<T: SparseTrie>(
     let harness = SuiteTestHarness::new(storage);
     let key = B256::right_padding_from(&[0x12, 0x40]);
     let mut partial = (new_trie)();
-    let mut nodes = if nonroot {
+    let (mut nodes, _) =
+        harness.proof_v2(&mut [ProofV2Target::new(B256::right_padding_from(&[0x12, 0x30]))]);
+    if nonroot {
         partial.set_root(&mut harness.root_nodes(), true).unwrap();
-        let (mut proof, _) = harness.proof_v2(&mut [ProofV2Target::new(key)]);
-        proof.retain(|node| !node.path.is_empty());
-        proof
-    } else {
-        harness.root_nodes()
-    };
+        nodes.retain(|node| !node.path.is_empty());
+    }
 
-    // An absence target diverging inside the extension still retains its separate branch.
+    // An absence target beneath the extension retains its separate branch.
     assert_eq!(nodes.len(), 2);
     let branch = nodes.iter().find(|node| matches!(node.node, TrieNode::Branch(_))).unwrap();
     assert_eq!(branch.path, Nibbles::from_nibbles([1, 2, 3]));
