@@ -93,6 +93,34 @@ pub async fn import_blocks_from_file<N>(
 where
     N: ProviderNodeTypes,
 {
+    import_file_with_tx_count(
+        path,
+        &import_config,
+        provider_factory,
+        config,
+        executor,
+        consensus,
+        runtime,
+        &mut None,
+    )
+    .await
+}
+
+/// Imports one file, reusing the last exact index count when the caller owns consecutive imports.
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn import_file_with_tx_count<N>(
+    path: &Path,
+    import_config: &ImportConfig,
+    provider_factory: ProviderFactory<N>,
+    config: &Config,
+    executor: impl ConfigureEvm<Primitives = N::Primitives> + 'static,
+    consensus: Arc<impl FullConsensus<N::Primitives> + 'static>,
+    runtime: reth_tasks::Runtime,
+    previous_tx_count: &mut Option<usize>,
+) -> eyre::Result<ImportResult>
+where
+    N: ProviderNodeTypes,
+{
     if import_config.no_state {
         info!(target: "reth::import", "Disabled stages requiring state");
     }
@@ -109,7 +137,9 @@ where
 
     let provider = provider_factory.provider()?;
     let init_blocks = provider.tx_ref().entries::<tables::HeaderNumbers>()?;
-    let init_txns = if provider_factory.cached_storage_settings().storage_v2 {
+    let init_txns = if let Some(count) = previous_tx_count.take() {
+        count
+    } else if provider_factory.cached_storage_settings().storage_v2 {
         provider_factory.rocksdb_provider().iter::<tables::TransactionHashNumbers>()?.count()
     } else {
         provider.tx_ref().entries::<tables::TransactionHashNumbers>()?
@@ -238,6 +268,7 @@ where
     } else {
         provider.tx_ref().entries::<tables::TransactionHashNumbers>()?
     };
+    *previous_tx_count = Some(current_txns);
     let total_imported_txns = current_txns - init_txns;
 
     let result = ImportResult {

@@ -1,7 +1,7 @@
 //! Command that initializes the node by importing a chain from a file.
 use crate::{
     common::{AccessRights, CliNodeComponents, CliNodeTypes, Environment, EnvironmentArgs},
-    import_core::{import_blocks_from_file, ImportConfig},
+    import_core::{import_file_with_tx_count, ImportConfig},
 };
 use clap::Parser;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
@@ -76,18 +76,22 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> ImportComm
         let mut total_decoded_blocks = 0;
         let mut total_decoded_txns = 0;
 
+        // The CLI holds the database write lock across all files.
+        let mut previous_tx_count = None;
+
         // Import each file sequentially
         for (index, path) in self.paths.iter().enumerate() {
             info!(target: "reth::cli", "Importing file {} of {}: {}", index + 1, self.paths.len(), path.display());
 
-            let result = import_blocks_from_file(
+            let result = import_file_with_tx_count(
                 path,
-                import_config.clone(),
+                &import_config,
                 provider_factory.clone(),
                 &config,
                 executor.clone(),
                 consensus.clone(),
                 runtime.clone(),
+                &mut previous_tx_count,
             )
             .await?;
 
