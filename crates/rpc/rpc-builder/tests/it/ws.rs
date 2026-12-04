@@ -1,51 +1,34 @@
 #![allow(unreachable_pub)]
 //! `WebSocket` subscription tests for `eth_subscribe` / `eth_unsubscribe`
+#![cfg(not(all(feature = "fuzz", dst)))]
 
-#[cfg(not(all(feature = "fuzz", dst)))]
 use crate::utils::{launch_ws, test_address, test_rpc_builder};
-#[cfg(not(all(feature = "fuzz", dst)))]
 use alloy_provider::{Provider, ProviderBuilder};
-#[cfg(not(all(feature = "fuzz", dst)))]
 use jsonrpsee::server::ServerConfigBuilder;
-#[cfg(not(all(feature = "fuzz", dst)))]
 use jsonrpsee_test_utils::mocks::WebSocketTestClient;
-#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_consensus::noop::NoopConsensus;
-#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_db_common::init::init_genesis;
-#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_evm_ethereum::EthEvmConfig;
-#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_network_api::noop::NoopNetwork;
-#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_provider::{
     providers::BlockchainProvider,
     test_utils::{create_test_provider_factory, NoopProvider},
 };
-#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_rpc_builder::{
     RpcModuleBuilder, RpcServerConfig, RpcServerHandle, TransportRpcModuleConfig,
 };
-#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_rpc_server_types::{RethRpcModule, RpcModuleSelection};
-#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_tasks::Runtime;
-#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_tokio_util::EventSender;
-#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_transaction_pool::{
     test_utils::{TestPool, TestPoolBuilder},
     PoolTransaction, TransactionOrigin, TransactionPool,
 };
-#[cfg(not(all(feature = "fuzz", dst)))]
 use serde_json::{json, Value};
-#[cfg(not(all(feature = "fuzz", dst)))]
 use std::time::Duration;
-#[cfg(not(all(feature = "fuzz", dst)))]
 use tokio::time::Instant;
 
 /// Helper to launch a WS server with the Eth module.
-#[cfg(not(all(feature = "fuzz", dst)))]
 async fn launch_ws_eth() -> RpcServerHandle {
     launch_ws(vec![reth_rpc_server_types::RethRpcModule::Eth]).await
 }
@@ -56,7 +39,6 @@ async fn launch_ws_eth() -> RpcServerHandle {
 /// `NoopProvider` drops the sender immediately, which ends canonical state streams right away.
 /// With a live sender, subscription tasks block on the stream the same way they do on a running
 /// node.
-#[cfg(not(all(feature = "fuzz", dst)))]
 async fn launch_ws_eth_with_canon_state(max_subscriptions_per_connection: u32) -> RpcServerHandle {
     let factory = create_test_provider_factory();
     init_genesis(&factory).unwrap();
@@ -81,12 +63,10 @@ async fn launch_ws_eth_with_canon_state(max_subscriptions_per_connection: u32) -
 }
 
 /// Returns a provider connected to the handle's WS endpoint.
-#[cfg(not(all(feature = "fuzz", dst)))]
 async fn ws_provider(handle: &RpcServerHandle) -> impl Provider {
     ProviderBuilder::new().connect_client(handle.ws_client().await.unwrap())
 }
 
-#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_eth_subscribe_all_supported_kinds_accept() {
     reth_tracing::init_test_tracing();
@@ -133,7 +113,6 @@ async fn test_eth_subscribe_all_supported_kinds_accept() {
     }
 }
 
-#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_eth_subscribe_syncing_delivers_initial_status() {
     reth_tracing::init_test_tracing();
@@ -154,7 +133,6 @@ async fn test_eth_subscribe_syncing_delivers_initial_status() {
     provider.unsubscribe(*sub.local_id()).await.unwrap();
 }
 
-#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_eth_subscribe_invalid_kind_rejected() {
     reth_tracing::init_test_tracing();
@@ -167,7 +145,6 @@ async fn test_eth_subscribe_invalid_kind_rejected() {
     assert!(result.is_err(), "invalid subscription kind must be rejected");
 }
 
-#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_eth_subscribe_invalid_params_rejected() {
     let handle = launch_ws_eth().await;
@@ -200,7 +177,6 @@ async fn test_eth_subscribe_invalid_params_rejected() {
     assert!(response["result"].is_string(), "{response}");
 }
 
-#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_eth_subscribe_server_survives_client_disconnect() {
     reth_tracing::init_test_tracing();
@@ -220,7 +196,6 @@ async fn test_eth_subscribe_server_survives_client_disconnect() {
     provider2.unsubscribe(*sub.local_id()).await.unwrap();
 }
 
-#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_eth_subscribe_not_available_over_http() {
     reth_tracing::init_test_tracing();
@@ -239,7 +214,6 @@ async fn test_eth_subscribe_not_available_over_http() {
     assert!(handle.ws_client().await.is_none(), "WS should not be available on HTTP-only server");
 }
 
-#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_eth_subscribe_pending_transactions_receives_tx() {
     reth_tracing::init_test_tracing();
@@ -289,7 +263,6 @@ async fn test_eth_subscribe_pending_transactions_receives_tx() {
     provider.unsubscribe(*sub.local_id()).await.unwrap();
 }
 
-#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_eth_subscribe_syncing_releases_permit_on_unsubscribe() {
     reth_tracing::init_test_tracing();
@@ -328,7 +301,6 @@ async fn test_eth_subscribe_syncing_releases_permit_on_unsubscribe() {
 }
 
 /// Sends a call over a raw `WebSocket` connection and returns its response object.
-#[cfg(not(all(feature = "fuzz", dst)))]
 async fn ws_call(client: &mut WebSocketTestClient, method: &str, params: Value) -> Value {
     let request =
         serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
@@ -342,7 +314,6 @@ async fn ws_call(client: &mut WebSocketTestClient, method: &str, params: Value) 
     serde_json::from_str(&response).unwrap()
 }
 
-#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_eth_subscribe_syncing_task_exits_on_disconnect() {
     reth_tracing::init_test_tracing();

@@ -1,15 +1,11 @@
 //! various serde test
+#![cfg(not(all(feature = "fuzz", dst)))]
 
-#[cfg(not(all(feature = "fuzz", dst)))]
 use crate::utils::launch_http;
-#[cfg(not(all(feature = "fuzz", dst)))]
 use alloy_primitives::U256;
-#[cfg(not(all(feature = "fuzz", dst)))]
 use reth_rpc_server_types::RethRpcModule;
-#[cfg(not(all(feature = "fuzz", dst)))]
 use serde_json::value::RawValue;
 
-#[cfg(not(all(feature = "fuzz", dst)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn test_eth_balance_serde() {
     let handle = launch_http(vec![RethRpcModule::Eth]).await;
