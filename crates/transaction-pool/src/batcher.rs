@@ -510,7 +510,7 @@ mod tests {
 
     #[test]
     fn blob_admission_charges_retained_sidecars() {
-        let (_processor, sender) =
+        let (processor, sender) =
             BatchTxProcessor::new(NoopTransactionPool::<EthPooledTransaction>::default(), 1);
         let mut responses = Vec::new();
         let mut point_at_infinity = Bytes48::default();
@@ -564,5 +564,8 @@ mod tests {
                 responses.push(response_rx);
             }
         }
+        drop(responses);
+        drop(processor);
+        assert_eq!(sender.transaction_bytes.available_permits(), SubPoolLimit::default().max_size);
     }
 }
