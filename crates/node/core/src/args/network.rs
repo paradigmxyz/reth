@@ -36,7 +36,7 @@ use reth_network::{
             tx_manager::{
                 DEFAULT_MAX_BYTE_SIZE_PENDING_POOL_IMPORTS, DEFAULT_MAX_COUNT_PENDING_POOL_IMPORTS,
                 DEFAULT_MAX_COUNT_TRANSACTIONS_SEEN_BY_PEER,
-                DEFAULT_TX_MANAGER_CHANNEL_MEMORY_LIMIT_BYTES, MIN_BLOB_FULL_FETCH_PERCENT,
+                DEFAULT_TX_MANAGER_CHANNEL_MEMORY_LIMIT_BYTES, MIN_BLOB_FETCH_PROBABILITY,
             },
         },
         TransactionFetcherConfig, TransactionPropagationMode, TransactionsManagerConfig,
@@ -377,15 +377,16 @@ pub struct NetworkArgs {
     #[arg(long = "tx-channel-memory-limit", value_name = "BYTES", default_value_t = DefaultNetworkArgs::get_global().tx_channel_memory_limit_bytes, verbatim_doc_comment)]
     pub tx_channel_memory_limit_bytes: usize,
 
-    /// Percent of eth/72 blob transactions whose blobs are fetched in full. The rest are only
-    /// sampled at the columns the consensus client custodies. EIP-8070 sets the minimum of 15.
+    /// Probability, in percent, of fetching an eth/72 blob transaction's full blobs. Otherwise
+    /// only the columns the consensus client custodies are sampled. EIP-8070 sets the minimum of
+    /// 15.
     #[arg(
-        long = "tx-blob-full-fetch-percent",
+        long = "tx-blob-fetch-probability",
         value_name = "PERCENT",
-        default_value_t = MIN_BLOB_FULL_FETCH_PERCENT,
-        value_parser = clap::value_parser!(u8).range(MIN_BLOB_FULL_FETCH_PERCENT as i64..=100)
+        default_value_t = MIN_BLOB_FETCH_PROBABILITY,
+        value_parser = clap::value_parser!(u8).range(i64::from(MIN_BLOB_FETCH_PROBABILITY)..=100)
     )]
-    pub blob_full_fetch_percent: u8,
+    pub blob_fetch_probability: u8,
 
     /// Name of network interface used to communicate with peers.
     ///
@@ -550,7 +551,7 @@ impl NetworkArgs {
             propagation_mode: self.propagation_mode,
             ingress_policy: self.tx_ingress_policy,
             tx_channel_memory_limit_bytes: self.tx_channel_memory_limit_bytes,
-            blob_full_fetch_percent: self.blob_full_fetch_percent,
+            blob_fetch_probability: self.blob_fetch_probability,
         }
     }
 
@@ -764,7 +765,7 @@ impl Default for NetworkArgs {
             max_seen_tx_history,
             max_capacity_cache_txns_pending_fetch,
             tx_channel_memory_limit_bytes,
-            blob_full_fetch_percent: MIN_BLOB_FULL_FETCH_PERCENT,
+            blob_fetch_probability: MIN_BLOB_FETCH_PROBABILITY,
             net_if: None,
             tx_propagation_policy,
             tx_ingress_policy,
@@ -1275,21 +1276,18 @@ mod tests {
     }
 
     #[test]
-    fn parse_blob_full_fetch_percent() {
+    fn parse_blob_fetch_probability() {
         let args = CommandParser::<NetworkArgs>::parse_from(["reth"]).args;
-        assert_eq!(args.transactions_manager_config().blob_full_fetch_percent, 15);
-        let args = CommandParser::<NetworkArgs>::parse_from([
-            "reth",
-            "--tx-blob-full-fetch-percent",
-            "40",
-        ])
-        .args;
-        assert_eq!(args.transactions_manager_config().blob_full_fetch_percent, 40);
+        assert_eq!(args.transactions_manager_config().blob_fetch_probability, 15);
+        let args =
+            CommandParser::<NetworkArgs>::parse_from(["reth", "--tx-blob-fetch-probability", "40"])
+                .args;
+        assert_eq!(args.transactions_manager_config().blob_fetch_probability, 40);
         // EIP-8070 sets the minimum.
         for percent in ["14", "101"] {
             assert!(CommandParser::<NetworkArgs>::try_parse_from([
                 "reth",
-                "--tx-blob-full-fetch-percent",
+                "--tx-blob-fetch-probability",
                 percent
             ])
             .is_err());
