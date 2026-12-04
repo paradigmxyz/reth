@@ -884,6 +884,96 @@ mod tests {
         assert!(fetcher.pending.is_empty());
     }
 
+    // Announces `hash` from `peer` with every column until the fetcher draws it as a sample, which
+    // it does at least 85% of the time, so 64 draws fail with a probability of about 1e-53.
+    fn announce_sample(fetcher: &mut BlobFetcher<EthPooledTransaction>, hash: B256, peer: PeerId) {
+        for _ in 0..64 {
+            fetcher.announce(hash, peer, BlobCellMask::ALL);
+            if matches!(fetcher.pending[&hash].role, Role::Sampler { .. }) {
+                return
+            }
+            fetcher.remove(&hash);
+        }
+        panic!("not drawn as a sample")
+    }
+
+    #[tokio::test]
+    async fn sample_from_the_custody_handle_asks_for_one_extra_column() {
+        let (tx, cells) = blob_tx_without_blobs(2);
+        let hash = *tx.hash();
+        let (first, second) = (PeerId::random(), PeerId::random());
+        let (first_metadata, mut first_rx) = peer(first);
+        let (second_metadata, _second_rx) = peer(second);
+        let peers = HashMap::from_iter([(first, first_metadata), (second, second_metadata)]);
+        let custody = BlobCellMask::from_bits(0b1111 << 70);
+        let handle = CellCustody::default();
+        handle.set(custody);
+        let mut fetcher = BlobFetcher::new(handle, MIN_BLOB_FETCH_PROBABILITY);
+        let mut cx = Context::from_waker(noop_waker_ref());
+        announce_sample(&mut fetcher, hash, first);
+        fetcher.announce(hash, second, BlobCellMask::ALL);
+        let Role::Sampler { custody: sampled, extra, available: true } =
+            fetcher.pending[&hash].role
+        else {
+            panic!("expected an available sample")
+        };
+        assert_eq!(sampled, custody);
+        assert_eq!(extra.count(), 1);
+        assert_eq!(extra.intersection(custody).count(), 0);
+
+        // The extra column drawn with the role is asked together with the custody columns.
+        assert!(fetcher.body(first, tx));
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut first_rx);
+        assert_eq!(request.cell_mask(0).unwrap(), custody.union(extra));
+
+        // A short reply leaves custody columns missing, which a peer with every column is asked
+        // for with another extra column, outside the custody and the columns held.
+        let held = custody.first(1).union(extra);
+        response.send(Ok(reply(hash, &cells, held))).unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, _) = next_request(&mut first_rx);
+        let requested = request.cell_mask(0).unwrap();
+        let missing = custody.difference(held);
+        assert!(missing.is_subset_of(requested));
+        let added = requested.difference(missing);
+        assert_eq!(added.count(), 1);
+        assert_eq!(added.intersection(custody.union(held)).count(), 0);
+    }
+
+    #[tokio::test]
+    async fn sample_that_loses_its_coverage_is_fetched_in_full() {
+        let (tx, _) = blob_tx_without_blobs(2);
+        let hash = *tx.hash();
+        let (full, low) = (PeerId::random(), PeerId::random());
+        let (full_metadata, mut full_rx) = peer(full);
+        let (low_metadata, mut low_rx) = peer(low);
+        let peers = HashMap::from_iter([(full, full_metadata), (low, low_metadata)]);
+        let handle = CellCustody::default();
+        handle.set(BlobCellMask::from_bits(0b1111 << 70));
+        let mut fetcher = BlobFetcher::new(handle, MIN_BLOB_FETCH_PROBABILITY);
+        let mut cx = Context::from_waker(noop_waker_ref());
+        announce_sample(&mut fetcher, hash, full);
+        fetcher.announce(hash, low, BlobCellMask::ALL);
+        // Once available, the sample stays so when `low` narrows its announcement to the data
+        // columns, which can't serve the custody columns but cover the data columns on their own.
+        fetcher.announce(hash, low, DATA_COLUMNS);
+        assert!(matches!(fetcher.pending[&hash].role, Role::Sampler { available: true, .. }));
+        assert!(fetcher.body(full, tx));
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut full_rx);
+        assert_eq!(request.cell_mask(0).unwrap(), fetcher.pending[&hash].role.target());
+
+        // Without a reply from `full`, only `low` is left, and the sample isn't dropped.
+        response.send(Ok(Cells { cell_mask: request.cell_mask, ..Default::default() })).unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        assert!(fetcher.pending.contains_key(&hash));
+        assert_eq!(fetcher.pending[&hash].role, Role::Provider);
+        assert_eq!(fetcher.pending[&hash].providers, [(low, DATA_COLUMNS)]);
+        let (request, _) = next_request(&mut low_rx);
+        assert_eq!(request.cell_mask(0).unwrap(), DATA_COLUMNS);
+    }
+
     #[tokio::test]
     async fn sample_without_two_peers_with_every_column_is_fetched_in_full() {
         let (tx, _) = blob_tx_without_blobs(1);
