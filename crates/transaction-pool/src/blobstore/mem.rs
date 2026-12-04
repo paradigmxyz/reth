@@ -146,13 +146,11 @@ impl InMemoryBlobStoreInner {
         self.rebuilt.get_or_rebuild(*tx, &cells)
     }
 
-    // Capture both maps before a promotion can move cells into the full store.
+    // Holds `store` while reading `cells`, so a promotion between the two maps is not missed.
     fn snapshot(&self) -> BlobStoreSnapshot {
         let store = self.store.read();
         let sidecars = store.values().cloned().collect();
         let cells = self.cells.read().iter().map(|(tx, cells)| (*tx, Arc::clone(cells))).collect();
-        // Follow the writer lock order and retain store until both maps are captured.
-        drop(store);
         (sidecars, cells)
     }
 
