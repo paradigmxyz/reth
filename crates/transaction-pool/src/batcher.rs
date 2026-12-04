@@ -194,8 +194,10 @@ impl<T: PoolTransaction> BatchTxSender<T> {
             return Err(mpsc::error::TrySendError::Closed(request))
         }
 
-        // Encoded size includes blob sidecars that may be excluded from the pool's memory estimate.
-        let size = request.pool_tx.size().max(request.pool_tx.encoded_length());
+        let size = request.pool_tx.admission_size();
+        if size > Semaphore::MAX_PERMITS {
+            return Err(mpsc::error::TrySendError::Full(request))
+        }
         let Ok(size) = u32::try_from(size) else {
             return Err(mpsc::error::TrySendError::Full(request))
         };
@@ -215,12 +217,23 @@ mod tests {
     use super::*;
     use crate::{
         blobstore::InMemoryBlobStore,
-        noop::MockTransactionValidator,
+        noop::{MockTransactionValidator, NoopTransactionPool},
         test_utils::{testing_pool, MockOrdering, MockTransaction},
         validate::TransactionValidationTaskExecutor,
-        Pool,
+        EthPooledTransaction, Pool,
     };
+    use alloy_consensus::{SignableTransaction, TxEip4844, TxEip4844WithSidecar};
+    use alloy_eips::{
+        eip2718::Encodable2718,
+        eip4844::{Blob, BlobTransactionSidecar, Bytes48},
+        eip7594::{
+            BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, CELLS_PER_EXT_BLOB,
+        },
+    };
+    use alloy_primitives::Signature;
     use futures::stream::{FuturesUnordered, StreamExt};
+    use reth_ethereum_primitives::PooledTransactionVariant;
+    use reth_primitives_traits::InMemorySize;
     use std::time::Duration;
     use tokio::time::timeout;
 
@@ -418,7 +431,7 @@ mod tests {
                     )
                 };
 
-                for size in [max_bytes + 1, usize::MAX] {
+                for size in [max_bytes + 1, Semaphore::MAX_PERMITS + 1, usize::MAX] {
                     let mut oversized = request();
                     oversized.pool_tx.set_size(size);
                     assert!(matches!(
@@ -491,6 +504,64 @@ mod tests {
                     Err(mpsc::error::TrySendError::Closed(_))
                 ));
                 worker.abort();
+            }
+        }
+    }
+
+    #[test]
+    fn blob_admission_charges_retained_sidecars() {
+        let (_processor, sender) =
+            BatchTxProcessor::new(NoopTransactionPool::<EthPooledTransaction>::default(), 1);
+        let mut responses = Vec::new();
+        let mut point_at_infinity = Bytes48::default();
+        point_at_infinity[0] = 0xc0;
+        for eip7594 in [true, false] {
+            for (blobs, commitments) in [(0, 159), (0, 160), (0, 4096), (1, 1), (2, 0)] {
+                let proofs = if blobs == commitments {
+                    commitments * if eip7594 { CELLS_PER_EXT_BLOB } else { 1 }
+                } else {
+                    0
+                };
+                let sidecar = BlobTransactionSidecar::new(
+                    vec![Blob::default(); blobs],
+                    vec![point_at_infinity; commitments],
+                    vec![point_at_infinity; proofs],
+                );
+                let sidecar = if eip7594 {
+                    BlobTransactionSidecarVariant::Eip7594(BlobTransactionSidecarEip7594::new(
+                        sidecar.blobs,
+                        sidecar.commitments,
+                        sidecar.proofs,
+                    ))
+                } else {
+                    BlobTransactionSidecarVariant::Eip4844(sidecar)
+                };
+                let tx = TxEip4844WithSidecar {
+                    tx: TxEip4844 {
+                        blob_versioned_hashes: if blobs == commitments {
+                            sidecar.versioned_hashes().collect()
+                        } else {
+                            Vec::new()
+                        },
+                        ..Default::default()
+                    },
+                    sidecar,
+                };
+                let raw =
+                    PooledTransactionVariant::Eip4844(tx.into_signed(Signature::test_signature()))
+                        .encoded_2718();
+                // Use the same raw decoding and signature recovery as RPC admission. Malformed
+                // independent lists must reserve only their retained data before validation.
+                let transaction = EthPooledTransaction::recover_raw_transaction(&raw).unwrap();
+                let retained =
+                    transaction.size() + transaction.blob_sidecar().unwrap().sidecar().size();
+                let before = sender.transaction_bytes.available_permits();
+                let (response_tx, response_rx) = oneshot::channel();
+                sender
+                    .send(BatchTxRequest::new(TransactionOrigin::Local, transaction, response_tx))
+                    .unwrap();
+                assert_eq!(before - sender.transaction_bytes.available_permits(), retained);
+                responses.push(response_rx);
             }
         }
     }
