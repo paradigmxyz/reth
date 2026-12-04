@@ -156,6 +156,11 @@ impl PooledBlobSidecar {
         self.cells.as_deref()
     }
 
+    // Takes the fetched cells out, leaving none.
+    pub(crate) const fn take_cells(&mut self) -> Option<Arc<BlobTransactionCellSidecar>> {
+        self.cells.take()
+    }
+
     // Replaces the fetched cells with the full sidecar they rebuild, which still needs validation.
     pub(crate) fn set_full_sidecar(&mut self, sidecar: BlobTransactionSidecarEip7594) {
         self.sidecar = BlobTransactionSidecarVariant::Eip7594(sidecar);
