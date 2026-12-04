@@ -806,7 +806,9 @@ mod tests {
         let id = PeerId::random();
         let (metadata, mut rx) = peer(id);
         let peers = HashMap::from_iter([(id, metadata)]);
-        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        // A probability below the floor, which reth.toml doesn't check, is raised to it.
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), 0);
+        assert_eq!(fetcher.fetch_probability, MIN_BLOB_FETCH_PROBABILITY);
         let mut cx = Context::from_waker(noop_waker_ref());
 
         // Without every data column the blobs need a slow recovery, so nothing is requested.
