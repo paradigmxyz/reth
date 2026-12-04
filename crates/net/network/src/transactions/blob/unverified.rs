@@ -51,6 +51,20 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         self.mask
     }
 
+    /// Returns the columns of the replies that lie entirely within `keep`.
+    pub(super) fn columns_within(&self, keep: BlobCellMask) -> BlobCellMask {
+        self.replies
+            .iter()
+            .filter(|reply| reply.mask.is_subset_of(keep))
+            .fold(BlobCellMask::default(), |mask, reply| mask.union(reply.mask))
+    }
+
+    /// Drops the replies with columns outside `keep`, so those columns can be asked again.
+    pub(super) fn retain(&mut self, keep: BlobCellMask) {
+        self.replies.retain(|reply| reply.mask.is_subset_of(keep));
+        self.mask = self.columns_within(keep);
+    }
+
     /// Returns the blob count of the stored body, or `None` before the body arrives.
     pub(super) fn blobs(&self) -> Option<usize> {
         self.body.as_ref().and_then(|(_, tx)| tx.blob_versioned_hashes()).map(<[_]>::len)
