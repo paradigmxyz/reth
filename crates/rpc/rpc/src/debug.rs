@@ -1,4 +1,4 @@
-use alloy_consensus::{transaction::TxHashRef, BlockHeader, Sealable};
+use alloy_consensus::{transaction::TxHashRef, BlockHeader, Sealable, TxReceipt};
 use alloy_eips::{eip2718::Encodable2718, BlockId, BlockNumberOrTag};
 use alloy_genesis::ChainConfig;
 use alloy_primitives::{bytes, hex::decode, uint, Address, Bytes, B256, U256, U64};
@@ -10,7 +10,10 @@ use alloy_rpc_types_eth::{
 };
 use alloy_rpc_types_trace::{
     common::TraceResult,
-    geth::{GethDebugTracingCallOptions, GethDebugTracingOptions},
+    geth::{
+        GethDebugBuiltInTracerType, GethDebugTracerType, GethDebugTracingCallOptions,
+        GethDebugTracingOptions,
+    },
 };
 use evm2::evm::StateChangeSource;
 use evm2_inspectors::tracing::{
@@ -37,10 +40,10 @@ use reth_primitives_traits::{
 use reth_rpc_api::DebugApiServer;
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
-    helpers::{EthTransactions, TraceExt},
+    helpers::{EthTransactions, InspectedTx, TraceExt},
     AsEthApiError, BoundedCallMany, FromEthApiError, FromEvmError, RpcConvert, RpcNodeCore,
 };
-use reth_rpc_eth_types::{utils::CallManyBudget, EthApiError, StateCacheDb};
+use reth_rpc_eth_types::{utils::CallManyBudget, EthApiError, StateCacheDb, TransactionSource};
 use reth_rpc_server_types::{result::internal_rpc_err, ToRpcResult};
 use reth_storage_api::{
     BlockIdReader, BlockReaderIdExt, HashedPostStateProvider, HeaderProvider, ProviderBlock,
@@ -60,9 +63,7 @@ use tokio::sync::{AcquireError, OwnedSemaphorePermit};
 use tokio_stream::StreamExt;
 
 #[cfg(feature = "js-tracer")]
-use alloy_rpc_types_trace::geth::{
-    GethDebugBuiltInTracerType, GethDebugTracerConfig, GethDebugTracerType,
-};
+use alloy_rpc_types_trace::geth::GethDebugTracerConfig;
 #[cfg(feature = "js-tracer")]
 use evm2_inspectors::tracing::js::JsInspectorInterrupt;
 #[cfg(feature = "js-tracer")]
@@ -217,6 +218,9 @@ where
                         // need to apply the state changes of this transaction before executing the
                         // next transaction
                         executor.commit_transaction(output).map_err(Eth::Error::from_evm_err)?;
+                        inspector.set_next_log_index(
+                            executor.receipts().iter().map(|receipt| receipt.logs().len()).sum(),
+                        );
                     }
                 }
 
@@ -314,6 +318,9 @@ where
                             }));
                             break
                         }
+                        inspector.set_next_log_index(
+                            executor.receipts().iter().map(|receipt| receipt.logs().len()).sum(),
+                        );
                     }
                 }
 
@@ -498,40 +505,62 @@ where
         tx_hash: B256,
         opts: GethDebugTracingOptions,
     ) -> Result<DebugTrace, Eth::Error> {
-        let (transaction, block, bal) =
-            match self.eth_api().transaction_and_block_and_maybe_bal(tx_hash).await? {
-                None => return Err(EthApiError::TracingTransactionNotFound.into()),
-                Some(res) => res,
-            };
+        let Some((TransactionSource::Block { transaction: tx, index, .. }, block, mut bal)) =
+            self.eth_api().transaction_and_block_and_maybe_bal(tx_hash).await?
+        else {
+            return Err(EthApiError::TracingTransactionNotFound.into())
+        };
+        let index = index as usize;
+
+        // Only these tracers can report call logs, a new tracer that does must be added here.
+        let needs_log_index = matches!(
+            opts.tracer,
+            Some(GethDebugTracerType::BuiltInTracer(
+                GethDebugBuiltInTracerType::CallTracer |
+                    GethDebugBuiltInTracerType::Erc7562Tracer |
+                    GethDebugBuiltInTracerType::MuxTracer
+            ))
+        );
+        // On the BAL path, use receipts for block-level log indices or replay if they are missing.
+        let mut next_log_index = 0;
+        if needs_log_index && index > 0 && bal.is_some() {
+            if let Some(receipts) = self
+                .eth_api()
+                .cache()
+                .get_receipts(block.hash())
+                .await
+                .map_err(Eth::Error::from_eth_err)?
+            {
+                next_log_index =
+                    receipts.iter().take(index).map(|receipt| receipt.logs().len()).sum();
+            } else {
+                bal = None;
+            }
+        }
 
         let interrupt = JsTraceInterrupt::new(&opts)?;
         let tracer_interrupt = interrupt.clone();
         let trace = self.eth_api().spawn_with_state_at_block(
             block.parent_hash(),
             move |eth_api, mut db| {
-                // configure env for the target transaction
-                let (tx, tx_info) = transaction.split();
-                let tx_hash = *tx.tx_hash();
-
-                // index should always be available because `transaction_and_block` only
-                // returns transactions included in a block
-                let index =
-                    tx_info.index.expect("transaction_and_block only returns block transactions")
-                        as usize;
-
                 let inspector = new_debug_inspector(opts).map_err(Eth::Error::from_eth_err)?;
                 let limits =
                     ResponseBudget::new(&inspector, eth_api.eth_api_settings().max_response_size)
                         .limit(eth_api.trace_limits());
-                let inspector = tracer_interrupt.attach(inspector.with_limits(limits));
+                let mut inspector = tracer_interrupt.attach(inspector.with_limits(limits));
+                // configure env for the target transaction
                 let tx_env = eth_api.evm_config().tx_env(tx);
-                let (mut inspector, res, evm_env) = eth_api.inspect_transaction_in_block(
-                    &block,
-                    &mut db,
-                    inspector,
-                    index,
-                    bal.as_deref(),
-                )?;
+                let InspectedTx { mut inspector, result, evm_env } = eth_api
+                    .inspect_transaction_in_block(
+                        &block,
+                        &mut db,
+                        |replayed_logs| {
+                            inspector.set_next_log_index(next_log_index + replayed_logs);
+                            inspector
+                        },
+                        index,
+                        bal.as_deref(),
+                    )?;
                 let trace = inspector
                     .get_trace(
                         Some(TransactionContext {
@@ -541,7 +570,7 @@ where
                         }),
                         &tx_env,
                         evm_env.block_env(),
-                        &res,
+                        &result,
                         &mut db,
                     )
                     .map_err(Eth::Error::from_eth_err)?;
@@ -1950,7 +1979,7 @@ mod tests {
     use alloy_genesis::{Genesis, GenesisAccount};
     use alloy_primitives::{bytes, keccak256, TxKind, U256};
     use alloy_rpc_types_eth::TransactionRequest;
-    use alloy_rpc_types_trace::geth::GethTrace;
+    use alloy_rpc_types_trace::geth::{CallConfig, GethTrace};
     use evm2::{bytecode::Bytecode, evm::AccountInfo};
     use evm2_inspectors::tracing::RawDefaultFrame;
     use jsonrpsee::{types::ErrorCode, RpcModule};
@@ -1965,7 +1994,11 @@ mod tests {
         create_test_provider_factory, create_test_provider_factory_with_chain_spec,
         ExtendedAccount, MockEthProvider, NoopProvider,
     };
-    use reth_rpc_eth_api::{node::RpcNodeCoreAdapter, EthApiServer};
+    use reth_rpc_eth_api::{
+        helpers::GetBlockAccessList,
+        node::{RpcNodeCoreAdapter, RpcNodeCoreExt},
+        EthApiServer,
+    };
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
     use reth_transaction_pool::test_utils::{testing_pool, TestPool};
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
@@ -2452,6 +2485,82 @@ mod tests {
 
         assert_eq!(storage.storage[&hashed_old_slot], U256::ZERO);
         assert_eq!(storage.storage[&hashed_new_slot], new_value);
+    }
+
+    #[reth_concurrency::test]
+    async fn debug_trace_transaction_counts_pruned_logs() {
+        let provider = MockEthProvider::default();
+        let target = Address::with_last_byte(0x42);
+        provider.add_account(
+            target,
+            ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("60006000a060006000a000")),
+        );
+        let key = generate_key(&mut generators::rng());
+        let sender = Address::from_raw_public_key(&key.public_key().serialize_uncompressed()[1..]);
+        let transactions = (0..2)
+            .map(|nonce| {
+                sign_tx_with_key_pair(
+                    key,
+                    Transaction::Legacy(TxLegacy {
+                        nonce,
+                        gas_limit: 100_000,
+                        to: TxKind::Call(target),
+                        ..Default::default()
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        let tx_hash = *transactions[1].tx_hash();
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        let block_hash = header.hash_slow();
+        provider.add_block(
+            block_hash,
+            Block { header, body: BlockBody { transactions, ..Default::default() } },
+        );
+        let evm_config = EthEvmConfig::new(provider.chain_spec());
+        let api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            evm_config,
+        )
+        .modify_eth_state_cache_config(|config| config.cache_computed_bals = true)
+        .build();
+        assert!(!api.get_block_access_list(block_hash.into()).await.unwrap().unwrap().is_empty());
+        let (_, cached_bal) =
+            api.cache().get_recovered_block_and_maybe_bal(block_hash).await.unwrap().unwrap();
+        assert!(cached_bal.is_some());
+        assert!(api.cache().get_receipts(block_hash).await.unwrap().is_none());
+        let debug = DebugApi::new(
+            api,
+            BlockingTaskGuard::new(1),
+            &Runtime::test(),
+            futures::stream::empty(),
+        );
+        let trace = debug
+            .debug_trace_transaction(
+                tx_hash,
+                GethDebugTracingOptions::call_tracer(CallConfig::default().with_log()),
+            )
+            .await
+            .unwrap();
+        let DebugTrace::Geth(GethTrace::CallTracer(frame)) = trace else {
+            panic!("expected call trace")
+        };
+        assert_eq!(frame.logs.iter().map(|log| log.index.unwrap()).collect::<Vec<_>>(), [2, 3]);
+
+        // The BAL has the sender's nonce at the target. Make ordinary replay fail on the prefix
+        // so successful traces demonstrate that they kept using the cached BAL.
+        provider.add_account(sender, ExtendedAccount::new(1, U256::ZERO));
+        let noop = GethDebugTracingOptions::default()
+            .with_tracer(GethDebugBuiltInTracerType::NoopTracer.into());
+        let trace = debug.debug_trace_transaction(tx_hash, noop).await.unwrap();
+        assert!(matches!(trace, DebugTrace::Geth(GethTrace::NoopTracer(_))));
+        let trace = debug
+            .debug_trace_transaction(tx_hash, GethDebugTracingOptions::default())
+            .await
+            .unwrap();
+        assert!(matches!(trace, DebugTrace::RawDefault(_)));
     }
 
     #[reth_concurrency::test]

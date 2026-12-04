@@ -110,7 +110,7 @@ impl Eq for BlobCellAvailability {}
 /// A blob sidecar paired with its shared cell availability.
 ///
 /// A sidecar fetched as cells keeps them in [`Self::cells`] until validation turns them into a
-/// full sidecar.
+/// full sidecar, or keeps them as they are for a sampler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PooledBlobSidecar {
     sidecar: BlobTransactionSidecarVariant,
@@ -206,6 +206,8 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
     /// replacing an earlier sample for the same transaction.
     ///
     /// The default rebuilds the blobs and inserts the full sidecar, so it fails with too few cells.
+    /// A store meant to hold samples must override it, because a sample the store rejects stays
+    /// pooled but is never announced or included.
     fn insert_cells(
         &self,
         tx: B256,
