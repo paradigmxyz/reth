@@ -131,14 +131,7 @@ impl<T: PoolTransaction> PoolEventBroadcast<T> {
     pub fn subscribe(&mut self, tx_hash: TxHash) -> TransactionEvents {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 
-        match self.broadcasters_by_hash.entry(tx_hash) {
-            Entry::Occupied(mut entry) => {
-                entry.get_mut().senders.push(tx);
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(PoolEventBroadcaster { senders: vec![tx] });
-            }
-        };
+        self.subscribe_with_sender(tx_hash, tx);
         TransactionEvents { hash: tx_hash, events: rx }
     }
 
@@ -218,12 +211,18 @@ impl<T: PoolTransaction> PoolEventBroadcast<T> {
         );
     }
 
-    /// Removes closed subscriptions for a hash, removing its entry if no listeners remain.
-    pub(super) fn prune_closed(&mut self, hash: &TxHash) {
-        if let Entry::Occupied(mut entry) = self.broadcasters_by_hash.entry(*hash) {
-            entry.get_mut().senders.retain(|sender| !sender.is_closed());
-            if entry.get().is_empty() {
-                entry.remove();
+    /// Registers an existing channel for the given transaction hash.
+    pub(super) fn subscribe_with_sender(
+        &mut self,
+        tx_hash: TxHash,
+        sender: UnboundedSender<TransactionEvent>,
+    ) {
+        match self.broadcasters_by_hash.entry(tx_hash) {
+            Entry::Occupied(mut entry) => {
+                entry.get_mut().senders.push(sender);
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(PoolEventBroadcaster { senders: vec![sender] });
             }
         }
     }
@@ -388,36 +387,75 @@ impl TransactionListenerKind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_utils::MockTransaction;
+    use crate::{
+        error::PoolErrorKind,
+        test_utils::{testing_pool, MockTransaction},
+        TransactionOrigin, TransactionPool,
+    };
     use futures_util::{FutureExt, StreamExt};
+    use std::time::Duration;
 
     #[test]
-    fn prune_closed_preserves_active_subscriptions() {
+    fn subscription_registration_preserves_active_subscriptions() {
         let mut broadcaster = PoolEventBroadcast::<MockTransaction>::default();
         let hash = B256::ZERO;
         let other_hash = B256::repeat_byte(1);
-        broadcaster.prune_closed(&hash);
-        assert!(broadcaster.is_empty());
-
         let mut active = broadcaster.subscribe(hash);
-        let closed = [broadcaster.subscribe(hash), broadcaster.subscribe(hash)];
+        let (sender, receiver) = mpsc::unbounded_channel();
+        broadcaster.subscribe_with_sender(hash, sender);
+        let mut registered = TransactionEvents::new(hash, receiver);
         let mut other = broadcaster.subscribe(other_hash);
-        drop(closed);
-        broadcaster.prune_closed(&hash);
-        assert_eq!(broadcaster.broadcasters_by_hash[&hash].senders.len(), 1);
-        assert_eq!(broadcaster.broadcasters_by_hash.len(), 2);
-        assert!(active.next().now_or_never().is_none());
+        assert_eq!(broadcaster.broadcasters_by_hash[&hash].senders.len(), 2);
+
         broadcaster.pending(&hash, None);
         assert_eq!(active.next().now_or_never(), Some(Some(TransactionEvent::Pending)));
+        assert_eq!(registered.next().now_or_never(), Some(Some(TransactionEvent::Pending)));
+        assert!(other.next().now_or_never().is_none());
 
+        drop(registered);
+        broadcaster.pending(&hash, None);
+        assert_eq!(active.next().now_or_never(), Some(Some(TransactionEvent::Pending)));
+        assert_eq!(broadcaster.broadcasters_by_hash[&hash].senders.len(), 1);
         drop(active);
-        broadcaster.prune_closed(&hash);
+        broadcaster.discarded(&hash);
         assert!(!broadcaster.broadcasters_by_hash.contains_key(&hash));
         broadcaster.pending(&other_hash, None);
         assert_eq!(other.next().now_or_never(), Some(Some(TransactionEvent::Pending)));
+    }
 
-        drop(other);
-        broadcaster.prune_closed(&other_hash);
-        assert!(broadcaster.is_empty());
+    #[tokio::test]
+    async fn rejected_subscriptions_preserve_same_hash_fanout() {
+        let pool = testing_pool();
+        let transaction = MockTransaction::eip1559();
+        let hash = *transaction.get_hash();
+        pool.add_transaction(TransactionOrigin::External, transaction.clone()).await.unwrap();
+        let mut streams =
+            (0..1_024).map(|_| pool.transaction_event_listener(hash).unwrap()).collect::<Vec<_>>();
+
+        for _ in 0..32 {
+            let err = pool
+                .add_transaction_and_subscribe(TransactionOrigin::External, transaction.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(err.hash, hash);
+            assert!(matches!(err.kind, PoolErrorKind::AlreadyImported));
+            assert_eq!(
+                pool.pool.event_listener.read().broadcasters_by_hash[&hash].senders.len(),
+                streams.len()
+            );
+        }
+        for stream in &mut streams {
+            assert!(stream.next().now_or_never().is_none());
+        }
+        assert_eq!(pool.remove_transactions(vec![hash]).len(), 1);
+        // Receiving all events can exhaust Tokio's cooperative budget, so allow the task to yield.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            for stream in &mut streams {
+                assert_eq!(stream.next().await, Some(TransactionEvent::Discarded));
+                assert_eq!(stream.next().await, None);
+            }
+        })
+        .await
+        .unwrap();
     }
 }
