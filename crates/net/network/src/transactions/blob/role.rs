@@ -6,8 +6,8 @@ use alloy_eips::eip7594::BlobCellMask;
 use rand::Rng;
 use reth_transaction_pool::blobstore::DATA_COLUMNS;
 
-/// Most custody columns sampled. Larger custody is fetched in full, so the target and an extra
-/// column for a retry to each provider fit in the data columns the body is charged for.
+// Most custody columns sampled, so a retry to each provider still fits an extra column in the
+// data columns the body is charged for.
 const MAX_SAMPLED_CUSTODY: usize = DATA_COLUMNS.count() - 1 - MAX_PROVIDERS_PER_TRANSACTION;
 
 /// Whether a transaction's cells are fetched in full or sampled, chosen when it's first announced.
@@ -49,10 +49,8 @@ impl Role {
         }
     }
 
-    /// Returns `requested` with a random column outside the custody and the `held` ones when a
-    /// sample asks a peer that `announced` every column for custody cells alone, since EIP-8070
-    /// wants one in each such request. None is added past the data columns the body was charged
-    /// for.
+    /// Adds a random column outside the custody and `held` to a sample's custody-only request to a
+    /// peer with every column, as EIP-8070 asks, unless it exceeds the charged data columns.
     pub(super) fn with_extra(
         self,
         requested: BlobCellMask,
@@ -75,9 +73,8 @@ impl Role {
     }
 }
 
-/// Returns the role of a new transaction with the `custody` columns: a provider with
-/// `fetch_probability` percent, or always with no custody or more than [`MAX_SAMPLED_CUSTODY`]
-/// columns, and otherwise a sampler with one random extra column.
+/// Returns a provider with `fetch_probability` percent, or for no custody or more than
+/// [`MAX_SAMPLED_CUSTODY`] columns, and otherwise a sampler with one random extra column.
 pub(super) fn fetch_role(custody: BlobCellMask, fetch_probability: u8, rng: &mut impl Rng) -> Role {
     if custody.count() == 0 ||
         custody.count() > MAX_SAMPLED_CUSTODY ||

@@ -71,11 +71,11 @@ const MAX_CONCURRENT_VERIFICATIONS: usize = 4;
 /// Most announcing peers kept per transaction to fetch its cells from.
 pub(super) const MAX_PROVIDERS_PER_TRANSACTION: usize = 16;
 
-/// Least peers announcing every column before a transaction is sampled, set by EIP-8070.
+// Least peers announcing every column before a transaction is sampled, set by EIP-8070.
 const MIN_SAMPLE_PROVIDERS: usize = 2;
 
-/// How long a sample waits for [`MIN_SAMPLE_PROVIDERS`] peers with every column before it's
-/// fetched in full instead, as geth does.
+// How long a sample waits for enough peers with every column before it's fetched in full, as
+// geth does.
 const SAMPLE_AVAILABILITY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long a peer has to answer a `GetCells` request.
@@ -324,9 +324,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             providers.push((peer, mask));
         } else {
             // A full list swaps its peer with the fewest target columns it can be asked for for one
-            // with more, so early peers with a few columns can't shut out one that has them all. A
-            // sample's extra column can only be asked from a peer with every column, which so ranks
-            // above one with only the custody columns.
+            // with more, so peers with every column outrank samplers for a sample's extra column.
             let role = pending.role;
             let data = |mask: BlobCellMask| role.requestable(mask).intersection(target).count();
             if let Some(weakest) = providers
@@ -420,9 +418,8 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         } else {
             false
         };
-        // A failed reply, or one with only a retry's extra column, leaves the missing columns to
-        // the other providers, while a peer that sent target columns keeps its place, so the rest
-        // isn't asked from a peer that could poison it.
+        // A peer that sent no target columns is dropped, while one that did keeps its place, so
+        // the rest isn't asked from a peer that could poison it.
         if !progressed {
             pending.providers.retain(|(provider, _)| *provider != peer);
         }
@@ -596,9 +593,8 @@ impl<T: PoolTransaction> Pending<T> {
         self.state == State::Verifying || self.covers_target()
     }
 
-    // Returns whether the received columns and those the providers can be asked for cover the
-    // target. A sample first waits for [`MIN_SAMPLE_PROVIDERS`] peers with every column, so other
-    // samplers alone, which can hide the blobs, never start it.
+    // Returns whether the received columns and the providers cover the target. A sample first
+    // needs enough peers with every column, so samplers, which can hide the blobs, never start it.
     fn covers_target(&self) -> bool {
         let target = self.role.target();
         if target.is_subset_of(self.tx.columns()) {
@@ -1283,9 +1279,8 @@ mod tests {
         fetcher.drop_peer(&id);
         assert_eq!(next_transactions(&mut fetcher, &Peers::default()).await.len(), 1);
 
-        // So does a sample whose providers with every column leave: the first once its extra
-        // column is still missing, which only the remaining one is asked for, and the second once
-        // it's complete.
+        // So does a sample whose providers with every column leave: the first while its extra
+        // column is missing, which only the second is then asked for, and the second once complete.
         let (tx, cells) = blob_tx_without_blobs(2);
         let hash = *tx.hash();
         let (sampler, first, second) = (PeerId::random(), PeerId::random(), PeerId::random());

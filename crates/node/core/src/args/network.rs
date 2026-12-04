@@ -377,9 +377,8 @@ pub struct NetworkArgs {
     #[arg(long = "tx-channel-memory-limit", value_name = "BYTES", default_value_t = DefaultNetworkArgs::get_global().tx_channel_memory_limit_bytes, verbatim_doc_comment)]
     pub tx_channel_memory_limit_bytes: usize,
 
-    /// Probability, in percent, of fetching an eth/72 blob transaction's full blobs. Otherwise
-    /// only the columns the consensus client custodies are sampled. EIP-8070 sets the minimum of
-    /// 15.
+    /// Probability, in percent, of fetching an eth/72 blob transaction in full instead of sampling
+    /// the consensus client's custody columns, at least EIP-8070's minimum of 15.
     #[arg(
         long = "tx-blob-fetch-probability",
         value_name = "PERCENT",
