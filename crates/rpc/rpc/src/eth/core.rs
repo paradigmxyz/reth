@@ -2446,7 +2446,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn simulate_roots_include_system_changes_in_filler_blocks() {
         let overridden = Address::repeat_byte(0xbb);
         let genesis = Genesis::default()
