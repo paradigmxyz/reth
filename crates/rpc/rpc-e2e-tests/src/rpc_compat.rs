@@ -18,8 +18,8 @@ use reth_e2e_test_utils::testsuite::{
 use reth_node_api::EngineTypes;
 use reth_rpc_api::TestingBuildBlockResponseV1;
 use reth_rpc_eth_types::EthCapabilities;
-use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::{Number, Value};
 use std::path::Path;
 use tracing::{debug, info};
 
@@ -158,11 +158,7 @@ impl RunRpcCompatTests {
             (Some(expected), None) => {
                 // Expected success response
                 if let Some(actual) = actual_result {
-                    if test_case.spec_only {
-                        validate_rpc_result(&test_case.request, actual)?;
-                    } else {
-                        compare_json_values(actual, expected, "result")?;
-                    }
+                    compare_json_values(actual, expected, "result")?;
                 } else if let Some(error) = actual_error {
                     return Err(eyre!("Expected success response but got error: {}", error));
                 } else {
@@ -344,23 +340,24 @@ where
     }
 }
 
-/// Compares complete JSON values, preserving integer precision and reporting the differing path.
+/// Compares JSON values, allowing extra object fields for the legacy compatibility action.
 /// Floating-point results retain the compatibility runner's absolute tolerance of 1e-10.
 /// Uses an iterative traversal to avoid overflowing the stack on deeply nested responses.
 pub fn compare_json_values(actual: &Value, expected: &Value, path: &str) -> Result<()> {
+    compare_values(actual, expected, path, false)
+}
+
+/// Compares complete JSON values, including object keys, while preserving integer precision.
+pub fn compare_json_values_exact(actual: &Value, expected: &Value, path: &str) -> Result<()> {
+    compare_values(actual, expected, path, true)
+}
+
+fn compare_values(actual: &Value, expected: &Value, path: &str, exact: bool) -> Result<()> {
     let mut work_stack = vec![(actual, expected, path.to_owned())];
     while let Some((actual, expected, current_path)) = work_stack.pop() {
         match (actual, expected) {
             (Value::Number(a), Value::Number(b)) => {
-                let equal = if a.is_f64() && b.is_f64() {
-                    const EPSILON: f64 = 1e-10;
-                    let a = a.as_f64().ok_or_else(|| eyre!("Invalid number"))?;
-                    let b = b.as_f64().ok_or_else(|| eyre!("Invalid number"))?;
-                    (a - b).abs() <= EPSILON
-                } else {
-                    a == b
-                };
-                if !equal {
+                if !numbers_equal(a, b) {
                     return Err(eyre!("Number mismatch at {current_path}: {a} != {b}"))
                 }
             }
@@ -383,7 +380,7 @@ pub fn compare_json_values(actual: &Value, expected: &Value, path: &str) -> Resu
                     work_stack.push((actual, expected, format!("{current_path}.{key}")));
                 }
                 for key in a.keys() {
-                    if !b.contains_key(key) {
+                    if exact && !b.contains_key(key) {
                         return Err(eyre!("Unexpected key at {current_path}.{key}"))
                     }
                 }
@@ -398,6 +395,29 @@ pub fn compare_json_values(actual: &Value, expected: &Value, path: &str) -> Resu
     Ok(())
 }
 
+fn numbers_equal(a: &Number, b: &Number) -> bool {
+    if a == b {
+        return true
+    }
+    let mixed = match (a.as_i128(), b.as_i128()) {
+        (Some(integer), None) if b.is_f64() => Some((integer, b)),
+        (None, Some(integer)) if a.is_f64() => Some((integer, a)),
+        _ => None,
+    };
+    // Integers within the double's mantissa range convert without losing precision.
+    const MAX_EXACT_INTEGER: u128 = 1 << 53;
+    if a.is_f64() && b.is_f64() ||
+        mixed.is_some_and(|(integer, _)| integer.unsigned_abs() <= MAX_EXACT_INTEGER)
+    {
+        return a.as_f64().zip(b.as_f64()).is_some_and(|(a, b)| (a - b).abs() <= 1e-10)
+    }
+    mixed.is_some_and(|(integer, float)| {
+        float.as_f64().is_some_and(|float| {
+            float.fract() == 0.0 && format!("{float:.0}").parse::<i128>() == Ok(integer)
+        })
+    })
+}
+
 /// Checks a variable fixture result by deserializing its existing Reth or Alloy RPC type.
 /// This does not load `OpenRPC` schemas. Unknown methods and tracers return an error.
 pub fn validate_rpc_result(request: &Value, result: &Value) -> Result<()> {
@@ -406,7 +426,14 @@ pub fn validate_rpc_result(request: &Value, result: &Value) -> Result<()> {
         "eth_capabilities" => decode_result::<EthCapabilities>(result),
         "eth_createAccessList" => decode_result::<AccessListResult>(result),
         "eth_estimateGas" | "eth_gasPrice" | "eth_maxPriorityFeePerGas" => {
-            decode_result::<U256>(result)
+            let quantity = U256::deserialize(result)?;
+            if serde_json::to_value(quantity)? != *result {
+                return Err(<serde_json::Error as serde::de::Error>::custom(
+                    "non-canonical RPC quantity",
+                )
+                .into())
+            }
+            Ok(())
         }
         "eth_feeHistory" => decode_result::<FeeHistory>(result),
         "eth_getBlockByNumber" | "eth_getBlockByHash" => decode_result::<Option<Block>>(result),
@@ -427,10 +454,8 @@ pub fn validate_rpc_result(request: &Value, result: &Value) -> Result<()> {
             match (method.starts_with("debug_traceBlock"), tracer) {
                 (false, None) => decode_result::<DefaultFrame>(result),
                 (false, Some("callTracer")) => decode_result::<CallFrame>(result),
-                (true, None) => decode_result::<Vec<TraceResult<DefaultFrame, String>>>(result),
-                (true, Some("callTracer")) => {
-                    decode_result::<Vec<TraceResult<CallFrame, String>>>(result)
-                }
+                (true, None) => decode_block_traces::<DefaultFrame>(result),
+                (true, Some("callTracer")) => decode_block_traces::<CallFrame>(result),
                 (_, Some(tracer)) => Err(eyre!("unsupported fixture tracer {tracer:?}")),
             }
         }
@@ -443,12 +468,10 @@ pub fn validate_rpc_result(request: &Value, result: &Value) -> Result<()> {
 pub fn validate_trace_result(reference: &str, result: &Value) -> Result<()> {
     match reference {
         "#/components/schemas/CallFrame" => decode_result::<CallFrame>(result),
-        "#/components/schemas/CallTracerBlockEntry" => {
-            decode_result::<TraceResult<CallFrame, String>>(result)
-        }
+        "#/components/schemas/CallTracerBlockEntry" => decode_block_trace::<CallFrame>(result),
         "#/components/schemas/OpcodeTransactionTrace" => decode_result::<DefaultFrame>(result),
         "#/components/schemas/OpcodeBlockTransactionTrace" => {
-            decode_result::<TraceResult<DefaultFrame, String>>(result)
+            decode_block_trace::<DefaultFrame>(result)
         }
         _ => Err(eyre!("unsupported fixture type reference {reference:?}")),
     }
@@ -456,6 +479,26 @@ pub fn validate_trace_result(reference: &str, result: &Value) -> Result<()> {
 
 fn decode_result<T: DeserializeOwned>(result: &Value) -> Result<()> {
     T::deserialize(result)?;
+    Ok(())
+}
+
+fn decode_block_trace<T: DeserializeOwned>(result: &Value) -> Result<()> {
+    let trace = TraceResult::<T, String>::deserialize(result)?;
+    if trace.tx_hash().is_none() {
+        return Err(
+            <serde_json::Error as serde::de::Error>::custom("block trace is missing txHash").into()
+        )
+    }
+    Ok(())
+}
+
+fn decode_block_traces<T: DeserializeOwned>(result: &Value) -> Result<()> {
+    let entries = result.as_array().ok_or_else(|| {
+        <serde_json::Error as serde::de::Error>::custom("expected a block trace array")
+    })?;
+    for entry in entries {
+        decode_block_trace::<T>(entry)?;
+    }
     Ok(())
 }
 
@@ -513,6 +556,13 @@ mod tests {
         let result = compare_json_values(&actual, &expected, "root");
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Missing key"));
+        let actual = json!({"a":1,"extra":null});
+        let expected = json!({"a":1});
+        compare_json_values(&actual, &expected, "root").unwrap();
+        assert_eq!(
+            compare_json_values_exact(&actual, &expected, "root").unwrap_err().to_string(),
+            "Unexpected key at root.extra"
+        );
     }
 
     #[test]
@@ -531,15 +581,18 @@ mod tests {
         let result = compare_json_values(&actual, &expected, "root");
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Number mismatch"));
-    }
-
-    #[test]
-    fn rejects_unexpected_fields_and_integer_precision_loss() {
+        for (a, b) in [
+            (json!(1), json!(1.0)),
+            (json!(1.0), json!(1)),
+            (json!(9007199254740992_u64), json!(9007199254740992.0)),
+        ] {
+            compare_json_values(&a, &b, "root").unwrap();
+        }
         assert_eq!(
-            compare_json_values(&json!({"a":1,"extra":null}), &json!({"a":1}), "root")
+            compare_json_values(&json!(9007199254740993_u64), &json!(9007199254740992.0), "root")
                 .unwrap_err()
                 .to_string(),
-            "Unexpected key at root.extra"
+            "Number mismatch at root: 9007199254740993 != 9007199254740992.0"
         );
         assert_eq!(
             compare_json_values(&json!(9007199254740993_u64), &json!(9007199254740992_u64), "root")
@@ -554,14 +607,16 @@ mod tests {
         let request = json!({"method":"eth_maxPriorityFeePerGas"});
         validate_rpc_result(&request, &json!("0x1")).unwrap();
         validate_rpc_result(&request, &json!("0x2")).unwrap();
-        assert_eq!(
-            validate_rpc_result(&request, &json!(true))
-                .unwrap_err()
-                .downcast::<serde_json::Error>()
-                .unwrap()
-                .classify(),
-            Category::Data
-        );
+        for value in [json!(true), json!(1), json!("1"), json!("0x01")] {
+            assert_eq!(
+                validate_rpc_result(&request, &value)
+                    .unwrap_err()
+                    .downcast::<serde_json::Error>()
+                    .unwrap()
+                    .classify(),
+                Category::Data
+            );
+        }
         assert_eq!(
             validate_rpc_result(&json!({"method":"unsupported"}), &json!(null))
                 .unwrap_err()
@@ -586,10 +641,21 @@ mod tests {
         for (reference, result) in [
             ("CallFrame", call.clone()),
             ("OpcodeTransactionTrace", opcode.clone()),
-            ("CallTracerBlockEntry", json!({"result":call})),
-            ("OpcodeBlockTransactionTrace", json!({"result":opcode})),
+            ("CallTracerBlockEntry", json!({"txHash":B256::ZERO,"result":call})),
+            ("OpcodeBlockTransactionTrace", json!({"txHash":B256::ZERO,"result":opcode})),
         ] {
             validate_trace_result(&format!("#/components/schemas/{reference}"), &result).unwrap();
+        }
+        for reference in ["CallTracerBlockEntry", "OpcodeBlockTransactionTrace"] {
+            assert_eq!(
+                validate_trace_result(
+                    &format!("#/components/schemas/{reference}"),
+                    &json!({"error":"failed"})
+                )
+                .unwrap_err()
+                .to_string(),
+                "block trace is missing txHash"
+            );
         }
         assert_eq!(
             validate_trace_result(

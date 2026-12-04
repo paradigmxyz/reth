@@ -3,14 +3,17 @@
 use clap::Args;
 use eyre::{eyre, Result};
 use glob::Pattern;
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{collections::BTreeSet, io, path::PathBuf};
 
 /// Fixture selection, comparison policy, and report destinations.
 #[derive(Debug, Args)]
 pub struct RunConfig {
-    /// Execution APIs checkout containing tests/ and src/.
+    /// Execution APIs checkout containing tests/.
     #[arg(long)]
     pub fixture: PathBuf,
+    /// Checked-out fixture commit, recorded in reports (does not select a revision).
+    #[arg(long, value_parser = parse_revision)]
+    pub fixture_revision: Option<String>,
     /// Validate the fixtures and policy without starting a node.
     #[arg(long)]
     pub check: bool,
@@ -38,6 +41,16 @@ pub struct RunConfig {
     /// `JUnit` XML report destination.
     #[arg(long, default_value = "target/rpc-compat/junit.xml")]
     pub report_junit: PathBuf,
+}
+
+fn parse_revision(value: &str) -> io::Result<String> {
+    if !matches!(value.len(), 40 | 64) || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "fixture revision must be a full hexadecimal commit ID",
+        ))
+    }
+    Ok(value.to_owned())
 }
 
 impl RunConfig {
@@ -83,5 +96,10 @@ mod tests {
             expected_failures("eth_call/test\neth_call/test", &ids).unwrap_err().to_string(),
             "duplicate expected-failure ID \"eth_call/test\""
         );
+        assert_eq!(parse_revision(&"a".repeat(40)).unwrap(), "a".repeat(40));
+        assert_eq!(parse_revision(&"b".repeat(64)).unwrap(), "b".repeat(64));
+        for revision in ["main", "", &"g".repeat(40)] {
+            assert_eq!(parse_revision(revision).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        }
     }
 }

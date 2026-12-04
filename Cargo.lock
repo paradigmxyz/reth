@@ -10394,6 +10394,7 @@ dependencies = [
  "reth-tracing",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "walkdir",
 ]

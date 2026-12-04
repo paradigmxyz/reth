@@ -23,7 +23,7 @@ defaults:
 permissions: {}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -61,7 +61,7 @@ jobs:
           prefix-key: v1-rust-rpc-compat
           cache-bin: false
           cache-on-failure: true
-      - run: cargo test --locked --profile hivetests -p reth-rpc-compat-tests --lib
+      - run: cargo test --locked --profile hivetests -p reth-rpc-compat-tests -p reth-rpc-e2e-tests --lib
       - run: cargo build --locked --profile hivetests -p reth-rpc-compat-tests
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -86,6 +86,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Checkout execution APIs fixtures
+        id: fixtures
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ inputs.fixture_repository || 'ethereum/execution-apis' }}
@@ -99,11 +100,11 @@ jobs:
         id: suite
         env:
           EXPECTED_FAILURES: crates/rpc/rpc-compat-tests/expected-failures.txt
+          FIXTURE_REVISION: ${{ steps.fixtures.outputs.commit }}
         run: |
-          git -C execution-apis rev-parse HEAD | tee execution-apis/fixture-revision.txt
           chmod +x reth-rpc-compat
-          ./reth-rpc-compat --fixture execution-apis --expected-failures "$EXPECTED_FAILURES" --check
-          ./reth-rpc-compat --fixture execution-apis --expected-failures "$EXPECTED_FAILURES"
+          ./reth-rpc-compat --fixture execution-apis --fixture-revision "$FIXTURE_REVISION" --expected-failures "$EXPECTED_FAILURES" --check
+          ./reth-rpc-compat --fixture execution-apis --fixture-revision "$FIXTURE_REVISION" --expected-failures "$EXPECTED_FAILURES"
       - name: Upload reports
         if: ${{ !cancelled() && steps.suite.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

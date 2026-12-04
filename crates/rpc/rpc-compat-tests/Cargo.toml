@@ -34,6 +34,10 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 walkdir.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+
 [[bin]]
 name = "reth-rpc-compat"
 path = "src/main.rs"

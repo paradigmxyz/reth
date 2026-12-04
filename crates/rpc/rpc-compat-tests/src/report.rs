@@ -74,9 +74,25 @@ fn write(path: &Path, contents: &str) -> Result<()> {
 
 fn escape(value: &str) -> String {
     value
+        .chars()
+        .filter(|ch| matches!(ch, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'))
+        .collect::<String>()
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escapes_markup_and_removes_invalid_xml_characters() {
+        assert_eq!(
+            escape("<&>\"'\0\u{1b}\u{fffe}\u{ffff}\t\n\rλ😀"),
+            "&lt;&amp;&gt;&quot;&apos;\t\n\rλ😀"
+        );
+    }
 }
