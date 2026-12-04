@@ -2208,21 +2208,19 @@ mod tests {
                 .with_gas_limit(100_000)
                 .with_gas_price(0),
         );
-        let third = SimBlock {
-            block_overrides: Some(BlockOverrides {
+        let third = SimBlock::default()
+            .with_block_overrides(BlockOverrides {
                 number: Some(U256::from(5)),
                 ..Default::default()
-            }),
-            ..Default::default()
-        }
-        .call(
-            TransactionRequest::default()
-                .with_from(sender)
-                .with_to(contract)
-                .with_nonce(1)
-                .with_gas_limit(100_000)
-                .with_gas_price(0),
-        );
+            })
+            .call(
+                TransactionRequest::default()
+                    .with_from(sender)
+                    .with_to(contract)
+                    .with_nonce(1)
+                    .with_gas_limit(100_000)
+                    .with_gas_price(0),
+            );
         let blocks = EthCall::simulate_v1(
             &api,
             SimulatePayload {
@@ -2478,20 +2476,14 @@ mod tests {
                 &api,
                 SimulatePayload {
                     block_state_calls: vec![
-                        SimBlock {
-                            state_overrides: Some(StateOverride::from_iter([(
-                                overridden,
-                                AccountOverride::default().with_balance(U256::ONE),
-                            )])),
+                        SimBlock::default().with_state_overrides(StateOverride::from_iter([(
+                            overridden,
+                            AccountOverride::default().with_balance(U256::ONE),
+                        )])),
+                        SimBlock::default().with_block_overrides(BlockOverrides {
+                            number: Some(U256::from(8)),
                             ..Default::default()
-                        },
-                        SimBlock {
-                            block_overrides: Some(BlockOverrides {
-                                number: Some(U256::from(8)),
-                                ..Default::default()
-                            }),
-                            ..Default::default()
-                        },
+                        }),
                     ],
                     ..Default::default()
                 },

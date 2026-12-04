@@ -1150,13 +1150,14 @@ mod tests {
         assert!(matches!(err, EthApiError::Other(_)));
     }
 
-    /// Hashing each block's changes once gives the same state as hashing the cumulative bundle
-    /// again after every block, without reading the parent storage of destroyed accounts again.
+    /// Accumulate overrides incrementally, reading parent storage once and reusing trie nodes
+    /// between roots.
     #[reth_concurrency::test]
-    fn simulated_state_reads_parent_storage_once() {
+    fn simulated_state_accumulates_changes_incrementally() {
         let wiped = Address::with_last_byte(1);
         let emptied = Address::with_last_byte(2);
         let created = Address::with_last_byte(3);
+        let recreated = Address::with_last_byte(4);
         let slot = |n: u64| B256::from(U256::from(n));
         let slots = |range: std::ops::Range<u64>| {
             range.map(|n| (slot(n), slot(n + 1000))).collect::<Vec<_>>()
@@ -1164,7 +1165,7 @@ mod tests {
 
         let mut db = InMemoryDB::default();
         let mut provider = CountingProvider::default();
-        for (address, count) in [(wiped, 100), (emptied, 10)] {
+        for (address, count) in [(wiped, 100), (emptied, 10), (recreated, 0)] {
             db.insert_account_info(
                 &address,
                 AccountInfo { balance: U256::from(5), ..Default::default() },
@@ -1215,6 +1216,7 @@ mod tests {
                 wiped,
                 AccountOverride::default().with_state_diff([(slot(3), slot(11))]),
             )]),
+            StateOverride::default(),
         ];
 
         let mut simulated = SimulatedState::default();
@@ -1227,9 +1229,28 @@ mod tests {
             // Parent storage is read only when an account existing in the parent is first
             // destroyed.
             let reads = provider.reads.swap(0, Ordering::Relaxed);
-            assert_eq!(reads, [110, 0, 0, 0, 0][index], "block {index}");
+            assert_eq!(reads, [110, 0, 0, 0, 0, 0][index], "block {index}");
             let scans = provider.scans.swap(0, Ordering::Relaxed);
-            assert_eq!(scans, [2, 0, 0, 0, 0][index], "block {index}");
+            assert_eq!(scans, [2, 0, 0, 0, 0, 0][index], "block {index}");
+
+            simulated.state_root_with_updates(&provider).unwrap();
+            let inputs = provider.root_inputs.borrow();
+            let input = &inputs[index];
+            let mut prefixes = input.prefix_sets.clone().freeze().account_prefix_set;
+            assert_eq!(prefixes.len(), changes.state.len(), "block {index}");
+            for address in changes.state.keys() {
+                assert!(prefixes.contains(&Nibbles::unpack(keccak256(address))));
+            }
+            assert_eq!(
+                input.nodes.account_nodes_ref(),
+                (1..=index)
+                    .map(|n| (Nibbles::from_nibbles([n as u8]), None))
+                    .collect::<Vec<_>>()
+                    .as_slice()
+            );
+            if changes.state.is_empty() {
+                assert!(Arc::ptr_eq(&inputs[index - 1].state, &input.state));
+            }
 
             cumulative.extend(changes);
             let expected = provider.hashed_post_state(&cumulative).unwrap();
@@ -1237,7 +1258,7 @@ mod tests {
             provider.scans.store(0, Ordering::Relaxed);
             assert_eq!(simulated.hashed_state().accounts, expected.accounts, "block {index}");
             assert_eq!(
-                HashedPostState::from(simulated.trie_input.state.as_ref().clone()),
+                HashedPostState::from(input.state.as_ref().clone()),
                 *simulated.hashed_state(),
                 "block {index}"
             );
@@ -1247,69 +1268,13 @@ mod tests {
                 "block {index}"
             );
         }
-    }
 
-    #[reth_concurrency::test]
-    fn simulated_state_reuses_nodes_and_invalidates_only_block_changes() {
-        let provider = CountingProvider::default();
-        let mut db = CacheDB::new(InMemoryDB::default());
-        let mut simulated = SimulatedState::default();
-        let changed = Address::with_last_byte(1);
-        for overrides in [
-            (1..=128)
-                .map(|index| {
-                    (
-                        Address::with_last_byte(index),
-                        AccountOverride::default().with_balance(U256::ONE),
-                    )
-                })
-                .collect(),
-            StateOverride::from_iter([(
-                changed,
-                AccountOverride::default().with_balance(U256::from(2)),
-            )]),
-            StateOverride::default(),
-        ] {
-            let mut changes = BundleState::default();
-            apply_state_overrides_with_state(overrides, &mut db, Some(&mut changes)).unwrap();
-            simulated.extend(&provider, &changes).unwrap();
-            simulated.state_root_with_updates(&provider).unwrap();
-        }
-
-        let inputs = provider.root_inputs.borrow();
-        assert_eq!(inputs[0].prefix_sets.account_prefix_set.len(), 128);
-        assert!(inputs[0].nodes.is_empty());
-        assert_eq!(inputs[1].prefix_sets.account_prefix_set.len(), 1);
-        assert_eq!(
-            inputs[1].prefix_sets.account_prefix_set.iter().next(),
-            Some(&Nibbles::unpack(keccak256(changed)))
-        );
-        assert_eq!(inputs[1].nodes.account_nodes_ref(), &[(Nibbles::from_nibbles([1]), None)]);
-        assert!(inputs[2].prefix_sets.is_empty());
-        assert_eq!(
-            inputs[2].nodes.account_nodes_ref(),
-            &[(Nibbles::from_nibbles([1]), None), (Nibbles::from_nibbles([2]), None)]
-        );
-        assert_eq!(inputs[2].state.accounts.len(), 128);
-        assert!(Arc::ptr_eq(&inputs[1].state, &inputs[2].state));
-        assert_eq!(
-            HashedPostState::from(inputs[2].state.as_ref().clone()),
-            *simulated.hashed_state()
-        );
-    }
-
-    #[reth_concurrency::test]
-    fn simulated_state_recreation_clears_pending_destruction() {
-        let address = Address::with_last_byte(1);
-        let provider = CountingProvider::default();
-        let mut db = CacheDB::new(InMemoryDB::default());
-        db.insert_account_info(&address, AccountInfo { balance: U256::ONE, ..Default::default() });
-        let mut simulated = SimulatedState::default();
+        // Destroy and recreate before calculating a root, so destruction must be cleared.
         for balance in [U256::ZERO, U256::from(2)] {
             let mut changes = BundleState::default();
             apply_state_overrides_with_state(
                 StateOverride::from_iter([(
-                    address,
+                    recreated,
                     AccountOverride::default().with_balance(balance),
                 )]),
                 &mut db,
@@ -1318,13 +1283,15 @@ mod tests {
             .unwrap();
             simulated.extend(&provider, &changes).unwrap();
             assert_eq!(
-                simulated.trie_input.prefix_sets.destroyed_accounts.contains(&keccak256(address)),
+                simulated.trie_input.prefix_sets.destroyed_accounts.contains(&keccak256(recreated)),
                 balance.is_zero()
             );
         }
         simulated.state_root_with_updates(&provider).unwrap();
         let inputs = provider.root_inputs.borrow();
-        assert!(inputs[0].prefix_sets.destroyed_accounts.is_empty());
-        assert_eq!(inputs[0].state.accounts[0].1.as_ref().unwrap().balance, U256::from(2));
+        let input = inputs.last().unwrap();
+        assert!(input.prefix_sets.destroyed_accounts.is_empty());
+        let state = HashedPostState::from(input.state.as_ref().clone());
+        assert_eq!(state.accounts[&keccak256(recreated)].as_ref().unwrap().balance, U256::from(2));
     }
 }
