@@ -121,6 +121,8 @@ pub(crate) struct BlobFetcher<T> {
     // Wakes the task when the earliest sample still waiting for providers is due to be fetched in
     // full. Created on first use, since a `Sleep` needs a Tokio runtime.
     sample_timer: Option<Pin<Box<Sleep>>>,
+    // The custody last added to the pending samples.
+    last_custody: BlobCellMask,
     // The columns the consensus client custodies, which a sampled transaction fetches.
     custody: CellCustody,
     // Probability, in percent, of fetching a transaction in full rather than sampling it.
@@ -152,6 +154,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             verifications: Default::default(),
             last_expiry: Instant::now(),
             sample_timer: None,
+            last_custody: custody.get(),
             custody,
             fetch_probability: fetch_probability.max(MIN_BLOB_FETCH_PROBABILITY),
             refetch_timer: None,
@@ -377,6 +380,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         }
 
         self.expire_if_due(Instant::now());
+        self.add_custody_columns();
 
         let mut queued = self.queue_verifications();
         let (sent, sample_deadline) = self.send_requests(peers);
@@ -548,6 +552,39 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             pending.providers.retain(|(provider, _)| *provider != peer);
         }
         if !pending.covers_target() && !pending.fetch_in_full(&self.metrics) {
+            self.remove(&hash);
+        }
+    }
+
+    // Adds the columns the consensus client started to custody to the pending samples, which then
+    // fetch them, as EIP-8070 asks. A sample being checked is imported with the columns it had.
+    fn add_custody_columns(&mut self) {
+        let custody = self.custody.get();
+        if custody == self.last_custody {
+            return
+        }
+        self.last_custody = custody;
+        let mut rng = rand::rng();
+        let mut dropped = Vec::new();
+        for (&hash, pending) in &mut self.pending {
+            if pending.state == State::Verifying {
+                continue
+            }
+            match pending.role.add_custody(custody, &mut rng) {
+                Role::Provider if pending.role != Role::Provider => {
+                    pending.switch_to_full(&self.metrics)
+                }
+                role => pending.role = role,
+            }
+            // Providers of the old columns may not hold the new ones.
+            if matches!(pending.role, Role::Sampler { available: true, .. }) &&
+                !pending.covers_target() &&
+                !pending.fetch_in_full(&self.metrics)
+            {
+                dropped.push(hash);
+            }
+        }
+        for hash in dropped {
             self.remove(&hash);
         }
     }
@@ -826,8 +863,8 @@ struct BlobFetcherMetrics {
     evicted: Counter,
     /// Transactions sampled rather than fetched in full.
     sampled: Counter,
-    /// Samples fetched in full after too few peers announced every column in time, or after
-    /// losing the providers they needed.
+    /// Samples fetched in full after too few peers announced every column in time, after losing
+    /// the providers they needed, or once the custody grew past the columns a sample fetches.
     samples_fetched_in_full: Counter,
     /// Bodies fetched again after arriving without room.
     refetched: Counter,
@@ -1118,6 +1155,73 @@ mod tests {
         assert_eq!(fetcher.pending[&hash].providers, [(low, DATA_COLUMNS)]);
         let (request, _) = next_request(&mut low_rx);
         assert_eq!(request.cell_mask(0).unwrap(), DATA_COLUMNS);
+    }
+
+    #[tokio::test]
+    async fn sample_fetches_the_columns_custody_gains() {
+        let (tx, _) = blob_tx_without_blobs(2);
+        let hash = *tx.hash();
+        let (first, second) = (PeerId::random(), PeerId::random());
+        let (first_metadata, mut first_rx) = peer(first);
+        let (second_metadata, _second_rx) = peer(second);
+        let peers = HashMap::from_iter([(first, first_metadata), (second, second_metadata)]);
+        let custody = BlobCellMask::from_bits(0b1111 << 70);
+        let handle = CellCustody::default();
+        handle.set(custody);
+        let mut fetcher = BlobFetcher::new(handle.clone(), MIN_BLOB_FETCH_PROBABILITY);
+        let mut cx = Context::from_waker(noop_waker_ref());
+        announce_sample(&mut fetcher, hash, first);
+        fetcher.announce(hash, second, BlobCellMask::ALL);
+        assert!(fetcher.body(first, tx));
+
+        // The gained columns are asked with the sample's own.
+        let gained = custody.union(BlobCellMask::from_bits(0b11 << 80));
+        handle.set(gained);
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let Role::Sampler { custody: sampled, extra, .. } = fetcher.pending[&hash].role else {
+            panic!("expected a sample")
+        };
+        assert_eq!(sampled, gained);
+        let (request, _) = next_request(&mut first_rx);
+        assert_eq!(request.cell_mask(0).unwrap(), sampled.union(extra));
+
+        // A sample being checked keeps its columns, and one past the sampled custody bound is
+        // fetched in full.
+        fetcher.pending.get_mut(&hash).unwrap().state = State::Verifying;
+        handle.set(BlobCellMask::ALL);
+        fetcher.add_custody_columns();
+        assert_eq!(fetcher.pending[&hash].role.target(), sampled.union(extra));
+        fetcher.pending.get_mut(&hash).unwrap().state = State::Idle;
+        handle.set(BlobCellMask::ALL.first(64));
+        fetcher.add_custody_columns();
+        assert_eq!(fetcher.pending[&hash].role, Role::Provider);
+
+        // A sample whose providers lack the gained columns is fetched in full if they hold the
+        // data columns, and dropped otherwise.
+        let holder = PeerId::random();
+        for (blobs, holds) in [(3, custody), (4, custody.union(DATA_COLUMNS))] {
+            let (tx, cells) = blob_tx_without_blobs(blobs);
+            let hash = *tx.hash();
+            let extra = BlobCellMask::from_bits(1);
+            handle.set(custody);
+            fetcher.add_custody_columns();
+            fetcher.announce(hash, holder, holds);
+            fetcher.pending.get_mut(&hash).unwrap().role =
+                Role::Sampler { custody, extra, available: true };
+            assert!(fetcher.body(holder, tx));
+            fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(1, extra);
+            fetcher.on_response(hash, holder, 1, Some(reply(hash, &cells, extra)));
+            assert!(fetcher.pending[&hash].covers_target());
+
+            handle.set(gained);
+            fetcher.add_custody_columns();
+            if holds == custody {
+                assert!(!fetcher.pending.contains_key(&hash));
+            } else {
+                assert_eq!(fetcher.pending[&hash].role, Role::Provider);
+            }
+        }
+        assert_consistent(&fetcher);
     }
 
     #[tokio::test]

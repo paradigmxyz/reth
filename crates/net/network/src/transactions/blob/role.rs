@@ -71,6 +71,20 @@ impl Role {
             .nth(rng.random_range(0..others.count()))
             .map_or(requested, |extra| requested.union(BlobCellMask::from_bits(1 << extra)))
     }
+
+    /// Returns the role once the custody gains `custody`: a sample adds those columns to its own
+    /// and redraws its extra column if they cover it, or is fetched in full past
+    /// [`MAX_SAMPLED_CUSTODY`] columns. A provider stays one.
+    pub(super) fn add_custody(self, custody: BlobCellMask, rng: &mut impl Rng) -> Self {
+        let Self::Sampler { custody: sampled, extra, available } = self else { return self };
+        let custody = sampled.union(custody);
+        if custody.count() > MAX_SAMPLED_CUSTODY {
+            return Self::Provider
+        }
+        let extra =
+            if extra.is_subset_of(custody) { draw_extra(custody, rng) } else { Some(extra) };
+        extra.map_or(Self::Provider, |extra| Self::Sampler { custody, extra, available })
+    }
 }
 
 /// Returns a provider with `fetch_probability` percent, or for no custody or more than
@@ -82,15 +96,20 @@ pub(super) fn fetch_role(custody: BlobCellMask, fetch_probability: u8, rng: &mut
     {
         return Role::Provider
     }
+    draw_extra(custody, rng).map_or(Role::Provider, |extra| Role::Sampler {
+        custody,
+        extra,
+        available: false,
+    })
+}
+
+// Draws a random column outside `custody`, if any.
+fn draw_extra(custody: BlobCellMask, rng: &mut impl Rng) -> Option<BlobCellMask> {
     let others = BlobCellMask::ALL.difference(custody);
-    others.selected_indices().nth(rng.random_range(0..others.count())).map_or(
-        Role::Provider,
-        |extra| Role::Sampler {
-            custody,
-            extra: BlobCellMask::from_bits(1 << extra),
-            available: false,
-        },
-    )
+    others
+        .selected_indices()
+        .nth(rng.random_range(0..others.count()))
+        .map(|extra| BlobCellMask::from_bits(1 << extra))
 }
 
 #[cfg(test)]
@@ -142,5 +161,35 @@ mod tests {
         // Nor once they would exceed the data columns the body was charged for.
         let filled = BlobCellMask::ALL.first(DATA_COLUMNS.count() - requested.count());
         assert_eq!(role.with_extra(requested, BlobCellMask::ALL, filled, &mut rng), requested);
+    }
+
+    #[test]
+    fn samples_add_new_custody_columns() {
+        let mut rng = StdRng::seed_from_u64(1);
+        let custody = BlobCellMask::from_bits(0b1111 << 70);
+        let role = Role::Sampler { custody, extra: BlobCellMask::from_bits(1), available: true };
+        // New columns join the sample's own, and narrowing removes none.
+        let added = BlobCellMask::from_bits(0b11 << 80);
+        assert_eq!(
+            role.add_custody(added, &mut rng),
+            Role::Sampler {
+                custody: custody.union(added),
+                extra: BlobCellMask::from_bits(1),
+                available: true
+            }
+        );
+        assert_eq!(role.add_custody(BlobCellMask::default(), &mut rng), role);
+        // An extra column the custody gains is redrawn outside it.
+        let Role::Sampler { custody: sampled, extra, available: true } =
+            role.add_custody(BlobCellMask::from_bits(1), &mut rng)
+        else {
+            panic!("expected a sample")
+        };
+        assert_eq!(sampled, custody.union(BlobCellMask::from_bits(1)));
+        assert_eq!((extra.count(), extra.intersection(sampled).count()), (1, 0));
+        // Past the sampled custody bound it's fetched in full, and a provider stays one.
+        let past = BlobCellMask::ALL.first(MAX_SAMPLED_CUSTODY + 1);
+        assert_eq!(role.add_custody(past, &mut rng), Role::Provider);
+        assert_eq!(Role::Provider.add_custody(custody, &mut rng), Role::Provider);
     }
 }
