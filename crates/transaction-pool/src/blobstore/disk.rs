@@ -805,6 +805,10 @@ impl DiskFileBlobStoreInner {
         if let Some(blob) = self.blob_cache.lock().get(&tx) {
             return Ok(Some(blob.clone()))
         }
+        // A sample can't rebuild its blobs, so the payload builder's lookups skip its file.
+        if self.cell_sidecars.read().get(&tx).is_some_and(|cells| !cells.recoverable) {
+            return Ok(None)
+        }
 
         Ok(self.read_one(tx)?.and_then(|stored| self.full_sidecar(tx, stored)))
     }
@@ -1256,6 +1260,17 @@ mod tests {
         assert_eq!(store.get_cells(hash, new_mask).unwrap(), Some(expected));
         assert_eq!(store.blobs_len(), 1);
         assert_eq!(store.data_size_hint(), Some(expected_size));
+    }
+
+    #[test]
+    fn disk_get_skips_sample_files() {
+        let (store, _dir) = tmp_store();
+        let tx = TxHash::random();
+        store.insert_cells(tx, subset(BlobCellMask::from_bits(1))).unwrap();
+        // A read would fail to decode the file.
+        fs::write(store.inner.blob_disk_file(tx), b"garbage").unwrap();
+
+        assert_eq!(store.get(tx).unwrap(), None);
     }
 
     #[test]
