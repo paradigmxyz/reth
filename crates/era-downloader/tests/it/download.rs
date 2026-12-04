@@ -42,7 +42,8 @@ async fn test_getting_file_after_fetching_file_list(url: &str) {
     let actual_count = client.files_count().await;
     assert_eq!(actual_count, expected_count);
 
-    client.download_to_file(url).await.unwrap();
+    let path = client.download_to_file(url).await.unwrap();
+    assert_eq!(reth_fs_util::read(path).unwrap(), crate::ERA1_MAINNET_0);
 
     let expected_count = 1;
     let actual_count = client.files_count().await;

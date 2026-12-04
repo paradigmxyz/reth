@@ -1190,6 +1190,11 @@ where
             return Err(EngineApiError::BlobRequestTooLarge { len: versioned_hashes.len() })
         }
 
+        // Spec requires returning `null` if syncing.
+        if (*self.inner.is_syncing)() {
+            return Ok(None)
+        }
+
         self.inner
             .tx_pool
             .get_blobs_for_versioned_hashes_v2(&versioned_hashes)
@@ -1264,6 +1269,11 @@ where
         let start = Instant::now();
         let res = Self::get_blobs_v2(self, versioned_hashes);
         self.inner.metrics.latency.get_blobs_v2.record(start.elapsed());
+
+        // A `null` answer while syncing says nothing about the blob pool, which was not queried.
+        if matches!(res, Ok(None)) && (*self.inner.is_syncing)() {
+            return res
+        }
 
         if let Ok(blobs) = &res {
             let blobs_found = blobs.iter().flatten().count();
@@ -1948,6 +1958,36 @@ mod tests {
         (handle, api)
     }
 
+    /// Builds an Osaka engine API whose network reports syncing.
+    fn setup_syncing_engine_api<Pool>(
+        tx_pool: Pool,
+    ) -> EngineApi<Arc<MockEthProvider>, EthEngineTypes, Pool, EthereumEngineValidator, ChainSpec>
+    where
+        Pool: TransactionPool + 'static,
+    {
+        let chain_spec: Arc<ChainSpec> =
+            Arc::new(ChainSpecBuilder::mainnet().osaka_activated().build());
+        let (to_engine, _engine_rx) = unbounded_channel::<BeaconEngineMessage<EthEngineTypes>>();
+        EngineApi::new(
+            Arc::new(MockEthProvider::default()),
+            chain_spec.clone(),
+            ConsensusEngineHandle::new(to_engine),
+            spawn_test_payload_service::<EthEngineTypes>().into(),
+            tx_pool,
+            Runtime::test(),
+            ClientVersionV1 {
+                code: ClientCode::RH,
+                name: "Reth".to_string(),
+                version: "v0.0.0-test".to_string(),
+                commit: "test".to_string(),
+            },
+            EngineCapabilities::default(),
+            EthereumEngineValidator::new(chain_spec),
+            false,
+            TestNetworkInfo { syncing: true },
+        )
+    }
+
     #[tokio::test]
     async fn engine_client_version_v1() {
         let client = ClientVersionV1 {
@@ -2529,31 +2569,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_blobs_v3_returns_null_when_syncing() {
-        let chain_spec: Arc<ChainSpec> =
-            Arc::new(ChainSpecBuilder::mainnet().osaka_activated().build());
-        let provider = Arc::new(MockEthProvider::default());
-        let payload_store = spawn_test_payload_service::<EthEngineTypes>();
-        let (to_engine, _engine_rx) = unbounded_channel::<BeaconEngineMessage<EthEngineTypes>>();
+    async fn get_blobs_v2_returns_null_when_syncing() {
+        let api = setup_syncing_engine_api(reth_transaction_pool::test_utils::testing_pool());
 
-        let api = EngineApi::new(
-            provider,
-            chain_spec.clone(),
-            ConsensusEngineHandle::new(to_engine),
-            payload_store.into(),
-            NoopTransactionPool::default(),
-            Runtime::test(),
-            ClientVersionV1 {
-                code: ClientCode::RH,
-                name: "Reth".to_string(),
-                version: "v0.0.0-test".to_string(),
-                commit: "test".to_string(),
-            },
-            EngineCapabilities::default(),
-            EthereumEngineValidator::new(chain_spec),
-            false,
-            TestNetworkInfo { syncing: true },
-        );
+        // The pool answers an empty request with an empty list, so only the syncing check
+        // makes the answer `null`.
+        let res = api.get_blobs_v2_metered(vec![]);
+        assert_matches!(res, Ok(None));
+    }
+
+    #[tokio::test]
+    async fn get_blobs_v3_returns_null_when_syncing() {
+        let api = setup_syncing_engine_api(NoopTransactionPool::default());
 
         let res = api.get_blobs_v3_metered(vec![B256::ZERO]);
         assert_matches!(res, Ok(None));
@@ -2561,30 +2588,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_blobs_v4_returns_null_when_syncing() {
-        let chain_spec: Arc<ChainSpec> =
-            Arc::new(ChainSpecBuilder::mainnet().osaka_activated().build());
-        let provider = Arc::new(MockEthProvider::default());
-        let payload_store = spawn_test_payload_service::<EthEngineTypes>();
-        let (to_engine, _engine_rx) = unbounded_channel::<BeaconEngineMessage<EthEngineTypes>>();
-
-        let api = EngineApi::new(
-            provider,
-            chain_spec.clone(),
-            ConsensusEngineHandle::new(to_engine),
-            payload_store.into(),
-            NoopTransactionPool::default(),
-            Runtime::test(),
-            ClientVersionV1 {
-                code: ClientCode::RH,
-                name: "Reth".to_string(),
-                version: "v0.0.0-test".to_string(),
-                commit: "test".to_string(),
-            },
-            EngineCapabilities::default(),
-            EthereumEngineValidator::new(chain_spec),
-            false,
-            TestNetworkInfo { syncing: true },
-        );
+        let api = setup_syncing_engine_api(NoopTransactionPool::default());
 
         let res = api.get_blobs_v4_metered(vec![B256::ZERO], B128::from(1u128.to_le_bytes()));
         assert_matches!(res, Ok(None));

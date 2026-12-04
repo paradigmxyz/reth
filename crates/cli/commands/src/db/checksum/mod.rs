@@ -462,24 +462,35 @@ fn checksum_change_based_segment<H: Hasher>(
     let ChangeBasedChecksumInput { segment, block_range_start, start_block, end_block, offsets } =
         input;
     let is_storage = segment.is_storage_change_sets();
-    let mut reached_limit = false;
+    let rows = cursor.jar().rows() as u64;
+    let mut seek_to = None;
+    let unexpected_eof = || {
+        eyre::eyre!(
+            "Unexpected EOF while checksumming {} static file at range starting {}",
+            segment,
+            block_range_start
+        )
+    };
 
     for (offset_index, offset) in offsets.iter().enumerate() {
         let block_number = block_range_start + offset_index as u64;
-        let include = block_number >= start_block && block_number <= end_block;
+        if block_number < start_block || block_number > end_block {
+            // Defer the seek until the first selected row, including across empty blocks.
+            let next = seek_to
+                .unwrap_or_else(|| cursor.row_index())
+                .checked_add(offset.num_changes())
+                .filter(|&end| end <= rows)
+                .ok_or_else(unexpected_eof)?;
+            seek_to = Some(next);
+            continue;
+        }
 
         for _ in 0..offset.num_changes() {
-            let row = cursor.next_row()?.ok_or_else(|| {
-                eyre::eyre!(
-                    "Unexpected EOF while checksumming {} static file at range starting {}",
-                    segment,
-                    block_range_start
-                )
-            })?;
-
-            if !include {
-                continue;
+            let row = match seek_to.take() {
+                Some(index) => cursor.row_by_number(usize::try_from(index)?)?,
+                None => cursor.next_row()?,
             }
+            .ok_or_else(unexpected_eof)?;
 
             // Reconstruct MDBX key/value write boundaries. foldhash rotates
             // its accumulator by `len` on each write(), so boundaries must
@@ -498,17 +509,12 @@ fn checksum_change_based_segment<H: Hasher>(
             };
 
             if done {
-                reached_limit = true;
-                break;
+                return Ok(true);
             }
-        }
-
-        if reached_limit {
-            break;
         }
     }
 
-    if !reached_limit && cursor.next_row()?.is_some() {
+    if seek_to.unwrap_or_else(|| cursor.row_index()) != rows {
         return Err(eyre::eyre!(
             "Changeset offsets do not cover all rows for {} at range starting {}",
             segment,
@@ -516,7 +522,7 @@ fn checksum_change_based_segment<H: Hasher>(
         ));
     }
 
-    Ok(reached_limit)
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -526,7 +532,7 @@ mod tests {
     use alloy_primitives::Address;
     use reth_db::test_utils::create_test_rw_db;
     use reth_db_api::{
-        models::{CompactU256, StoredBlockBodyIndices},
+        models::{AccountBeforeTx, CompactU256, StoredBlockBodyIndices},
         table::Compress,
         transaction::DbTxMut,
     };
@@ -713,5 +719,77 @@ mod tests {
             checksum(5, 6).unwrap_err().downcast_ref::<ProviderError>(),
             Some(ProviderError::BlockBodyIndicesNotFound(6))
         ));
+    }
+
+    #[test]
+    fn checksum_changeset_rows_by_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = test_files(&dir, 3);
+        let db = create_test_rw_db();
+        let segment = StaticFileSegment::AccountChangeSets;
+        let change = |id| AccountBeforeTx { address: Address::repeat_byte(id), info: None };
+        let mut writer = files.get_writer(0, segment).unwrap();
+        for (block, ids) in (0..).zip([0..2, 2..2, 2..4, 4..6, 6..7]) {
+            writer.append_account_changeset(ids.map(change).collect(), block).unwrap();
+        }
+        writer.commit().unwrap();
+        drop(writer);
+
+        for (start, end, limit, ids) in
+            [(1, 1, None, 2..2), (2, 3, None, 2..6), (2, 3, Some(3), 2..5)]
+        {
+            let mut expected = checksum_hasher();
+            for id in ids.clone() {
+                let block = if id < 4 { 2u64 } else { 3u64 };
+                expected.write(&block.to_be_bytes());
+                expected.write(&change(id).compress());
+            }
+            assert_eq!(
+                checksum_static_file(&files, &db, segment, Some(start), Some(end), limit).unwrap(),
+                (expected.finish(), ids.len())
+            );
+        }
+    }
+
+    #[test]
+    fn checksum_skipped_changeset_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = test_files(&dir, 3);
+        let segment = StaticFileSegment::StorageChangeSets;
+        let mut writer = files.get_writer(0, segment).unwrap();
+        writer.append_storage_changeset(vec![Default::default()], 0).unwrap();
+        writer.append_storage_changeset(vec![], 1).unwrap();
+        writer.append_storage_changeset(vec![Default::default()], 2).unwrap();
+        writer.commit().unwrap();
+        drop(writer);
+
+        let jar = files.get_segment_provider_for_block(segment, 1, None).unwrap();
+        let mut offsets = jar.read_changeset_offsets().unwrap().unwrap();
+        let checksum_empty_block = |offsets: &[ChangesetOffset]| {
+            let mut cursor = jar.cursor()?;
+            let input = ChangeBasedChecksumInput {
+                segment,
+                block_range_start: 0,
+                start_block: 1,
+                end_block: 1,
+                offsets,
+            };
+            let mut checksummer = Checksummer::new(checksum_hasher(), usize::MAX);
+            checksum_change_based_segment(&mut checksummer, input, &mut cursor)?;
+            Ok::<_, eyre::Report>(cursor.row_index())
+        };
+
+        // An empty selection should leave the data cursor at its starting position.
+        assert_eq!(checksum_empty_block(&offsets).unwrap(), 0);
+        offsets[2] = ChangesetOffset::new(1, 0);
+        assert_eq!(
+            checksum_empty_block(&offsets).unwrap_err().to_string(),
+            "Changeset offsets do not cover all rows for StorageChangeSets at range starting 0"
+        );
+        offsets[2] = ChangesetOffset::new(1, 2);
+        assert_eq!(
+            checksum_empty_block(&offsets).unwrap_err().to_string(),
+            "Unexpected EOF while checksumming StorageChangeSets static file at range starting 0"
+        );
     }
 }

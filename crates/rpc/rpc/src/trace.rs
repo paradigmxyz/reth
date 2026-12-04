@@ -29,7 +29,7 @@ use reth_rpc_api::{TraceAddressIndex, TraceApiServer};
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
     helpers::{LoadTransaction, RequestTraceBudget, Trace, TraceExt},
-    CallManyRequest, FromEthApiError, RpcNodeCore,
+    BoundedCallMany, FromEthApiError, RpcNodeCore,
 };
 use reth_rpc_eth_types::{
     cache::db::apply_block_overrides, error::EthApiError, utils::CallManyBudget, EthConfig,
@@ -758,18 +758,15 @@ where
     /// Handler for `trace_callMany`
     async fn trace_call_many(
         &self,
-        calls: CallManyRequest<Vec<(RpcTxReq<Eth::NetworkTypes>, HashSet<TraceType>)>>,
+        calls: BoundedCallMany<Vec<(RpcTxReq<Eth::NetworkTypes>, HashSet<TraceType>)>>,
         block_id: Option<BlockId>,
         state_overrides: Option<StateOverride>,
         block_overrides: Option<Box<BlockOverrides>>,
     ) -> RpcResult<Vec<TraceResults>> {
-        // Decoding is bounded by the call limit, so malformed input is rejected without waiting
-        // for a tracing permit.
-        let calls = calls.into_inner()?;
         let _permit = self.acquire_trace_permit().await;
         Self::trace_call_many(
             self,
-            calls,
+            calls.0,
             block_id,
             EvmOverrides::new(state_overrides, block_overrides),
         )

@@ -6,6 +6,7 @@ use jsonrpsee_core::{
     middleware::RpcServiceT,
     BoxError,
 };
+use std::time::Duration;
 
 /// Returns true if the `content_type` header indicates a valid JSON message.
 ///
@@ -31,6 +32,7 @@ pub async fn call_with_service<S, B>(
     request: HttpRequest<B>,
     batch_config: BatchRequestConfig,
     max_request_size: u32,
+    request_body_read_timeout: Option<Duration>,
     rpc_service: &S,
 ) -> HttpResponse
 where
@@ -44,18 +46,34 @@ where
         Method::POST if is_json(request.headers().get(hyper::header::CONTENT_TYPE)) => {
             let (parts, body) = request.into_parts();
 
-            let (body, is_single) = match read_body(&parts.headers, body, max_request_size).await {
-                Ok(r) => r,
-                Err(HttpError::TooLarge) => return response::too_large(max_request_size),
-                Err(HttpError::Malformed) => return response::malformed(),
-                Err(HttpError::Stream(e)) => {
+            // Bound how long reading the request body may take, like the response write and the
+            // compressed-body read.
+            let read = read_body(&parts.headers, body, max_request_size);
+            let read = async {
+                match request_body_read_timeout {
+                    Some(timeout) => tokio::time::timeout(timeout, read).await,
+                    None => Ok(read.await),
+                }
+            };
+            let (body, is_single) = match read.await {
+                Ok(Ok(r)) => r,
+                Ok(Err(HttpError::TooLarge)) => return response::too_large(max_request_size),
+                Ok(Err(HttpError::Malformed)) => return response::malformed(),
+                Ok(Err(HttpError::Stream(e))) => {
                     tracing::warn!(target: LOG_TARGET, "Internal error reading request body: {}", e);
                     return response::internal_error();
                 }
+                Err(_elapsed) => return response::request_timeout(),
             };
 
-            let rp = handle_rpc_call(&body, is_single, batch_config, max_request_size, rpc_service)
-                .await;
+            let mut rp =
+                handle_rpc_call(&body, is_single, batch_config, max_request_size, rpc_service)
+                    .await;
+            // HTTP/1.0 has no chunked encoding, so the client couldn't tell an aborted stream
+            // from a complete response.
+            if parts.version < hyper::Version::HTTP_11 {
+                rp = rp.buffer().await;
+            }
 
             // If the response is empty it means that it was a notification or empty batch.
             // For HTTP these are just ACK:ed with a empty body.
@@ -69,7 +87,10 @@ where
 
 /// HTTP response helpers.
 pub mod response {
-    use jsonrpsee_core::server::MethodResponse;
+    use futures_util::StreamExt;
+    use http_body::Frame;
+    use http_body_util::StreamBody;
+    use jsonrpsee_core::server::{MethodResponse, ResponseBody};
     use jsonrpsee_types::{
         error::{reject_too_big_request, ErrorCode},
         ErrorObjectOwned, Id, Response, ResponsePayload,
@@ -107,6 +128,15 @@ pub mod response {
         from_template(hyper::StatusCode::PAYLOAD_TOO_LARGE, error, JSON)
     }
 
+    /// Create a 408 response for a request body that did not finish arriving in time.
+    pub fn request_timeout() -> HttpResponse {
+        from_template(
+            hyper::StatusCode::REQUEST_TIMEOUT,
+            "Request body was not received in time\n",
+            TEXT,
+        )
+    }
+
     /// Create a json response for empty or malformed requests (400)
     pub fn malformed() -> HttpResponse {
         let rp = Response::new(ResponsePayload::<()>::error(ErrorCode::ParseError), Id::Null);
@@ -131,8 +161,21 @@ pub mod response {
     }
 
     /// Create a response from a method response.
+    ///
+    /// A streamed response is sent in parts as they are produced.
+    /// If it fails after it started, the body ends with an error, so hyper aborts the response
+    /// instead of completing it with truncated JSON.
     pub fn from_method_response(rp: MethodResponse) -> HttpResponse {
-        let body = rp.into_json();
+        let body = match rp.into_body() {
+            ResponseBody::Json(json) => HttpBody::from(json),
+            ResponseBody::Stream(stream) => HttpBody::new(StreamBody::new(stream.map(|part| {
+                part.map(Frame::data).inspect_err(|err| {
+                    // Not `LOG_TARGET`: reth turns `jsonrpsee-server` off by default, and the
+                    // client only sees the connection drop.
+                    tracing::warn!(target: "rpc", code = err.code(), "Aborting streamed response");
+                })
+            }))),
+        };
         from_template(hyper::StatusCode::OK, body, JSON)
     }
 

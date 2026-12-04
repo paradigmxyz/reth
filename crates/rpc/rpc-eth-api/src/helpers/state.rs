@@ -186,9 +186,8 @@ pub trait EthState: LoadState + SpawnBlocking {
             self.spawn_blocking_io_with_state(block_id, move |_, state| {
                 let _permit = permit;
                 let storage_keys = keys.iter().map(|key| key.as_b256()).collect::<Vec<_>>();
-                let proof = state
-                    .proof(Default::default(), address, &storage_keys)
-                    .map_err(Self::Error::from_eth_err)?;
+                let proof =
+                    state.proof(address, &storage_keys).map_err(Self::Error::from_eth_err)?;
                 Ok(proof.into_eip1186_response_with(keys, true))
             })
             .await

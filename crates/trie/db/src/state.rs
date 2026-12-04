@@ -9,8 +9,7 @@ use reth_storage_api::{ChangeSetReader, DBProvider, StorageChangeSetReader, Stor
 use reth_storage_errors::provider::ProviderError;
 use reth_trie::{
     hashed_cursor::HashedPostStateCursorFactory, trie_cursor::InMemoryTrieCursorFactory,
-    updates::TrieUpdates, HashedPostStateSorted, HashedStorageSorted, StateRoot, StateRootProgress,
-    TrieInputSorted,
+    updates::TrieUpdates, HashedPostStateSorted, HashedStorageSorted, StateRoot, TrieInputSorted,
 };
 use std::{collections::HashSet, ops::RangeInclusive};
 use tracing::{debug, instrument};
@@ -35,20 +34,6 @@ pub trait DatabaseStateRoot<'a, TX>: Sized {
     ) -> Result<Self, StateRootError>;
 
     /// Computes the state root of the trie with the changed account and storage prefixes and
-    /// existing trie nodes.
-    ///
-    /// # Returns
-    ///
-    /// The updated state root.
-    fn incremental_root(
-        provider: &'a (impl ChangeSetReader
-                 + StorageChangeSetReader
-                 + StorageSettingsCache
-                 + DBProvider<Tx = TX>),
-        range: RangeInclusive<BlockNumber>,
-    ) -> Result<B256, StateRootError>;
-
-    /// Computes the state root of the trie with the changed account and storage prefixes and
     /// existing trie nodes collecting updates in the process.
     ///
     /// Ignores the threshold.
@@ -63,20 +48,6 @@ pub trait DatabaseStateRoot<'a, TX>: Sized {
                  + DBProvider<Tx = TX>),
         range: RangeInclusive<BlockNumber>,
     ) -> Result<(B256, TrieUpdates), StateRootError>;
-
-    /// Computes the state root of the trie with the changed account and storage prefixes and
-    /// existing trie nodes collecting updates in the process.
-    ///
-    /// # Returns
-    ///
-    /// The intermediate progress of state root computation.
-    fn incremental_root_with_progress(
-        provider: &'a (impl ChangeSetReader
-                 + StorageChangeSetReader
-                 + StorageSettingsCache
-                 + DBProvider<Tx = TX>),
-        range: RangeInclusive<BlockNumber>,
-    ) -> Result<StateRootProgress, StateRootError>;
 
     /// Calculate the state root for this [`HashedPostStateSorted`].
     /// Internally, this method retrieves prefixsets and uses them
@@ -167,17 +138,6 @@ impl<'a, TX: DbTx, A: crate::TrieTableAdapter> DatabaseStateRoot<'a, TX>
         Ok(Self::from_tx(provider.tx_ref()).with_prefix_sets(loaded_prefix_sets))
     }
 
-    fn incremental_root(
-        provider: &'a (impl ChangeSetReader
-                 + StorageChangeSetReader
-                 + StorageSettingsCache
-                 + DBProvider<Tx = TX>),
-        range: RangeInclusive<BlockNumber>,
-    ) -> Result<B256, StateRootError> {
-        debug!(target: "trie::loader", ?range, "incremental state root");
-        Self::incremental_root_calculator(provider, range)?.root()
-    }
-
     fn incremental_root_with_updates(
         provider: &'a (impl ChangeSetReader
                  + StorageChangeSetReader
@@ -187,17 +147,6 @@ impl<'a, TX: DbTx, A: crate::TrieTableAdapter> DatabaseStateRoot<'a, TX>
     ) -> Result<(B256, TrieUpdates), StateRootError> {
         debug!(target: "trie::loader", ?range, "incremental state root");
         Self::incremental_root_calculator(provider, range)?.root_with_updates()
-    }
-
-    fn incremental_root_with_progress(
-        provider: &'a (impl ChangeSetReader
-                 + StorageChangeSetReader
-                 + StorageSettingsCache
-                 + DBProvider<Tx = TX>),
-        range: RangeInclusive<BlockNumber>,
-    ) -> Result<StateRootProgress, StateRootError> {
-        debug!(target: "trie::loader", ?range, "incremental state root with progress");
-        Self::incremental_root_calculator(provider, range)?.root_with_progress()
     }
 
     fn overlay_root(
