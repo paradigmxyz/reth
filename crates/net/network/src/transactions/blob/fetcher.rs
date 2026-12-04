@@ -408,17 +408,19 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         // The session checked the reply against the request, so it only holds requested columns
         // with whole cells per blob, which the body's bytes already cover. EIP-8070 lets a peer
         // leave columns out under load, so a short reply has the rest requested.
-        let stored = if let Some(Cells { cells, cell_mask, .. }) = response &&
+        let progressed = if let Some(Cells { cells, cell_mask, .. }) = response &&
             let Some(cells) = cells.into_iter().next()
         {
             let mask = cell_mask.mask_at(0).map(BlobCellMask::new).unwrap_or_default();
-            pending.tx.cells(mask, cells).is_ok()
+            pending.tx.cells(mask, cells).is_ok() &&
+                mask.intersection(pending.role.target()).count() > 0
         } else {
             false
         };
-        // A failed reply leaves the missing columns to the other providers, while a peer that made
-        // progress keeps its place, so the rest isn't asked from a peer that could poison it.
-        if !stored {
+        // A failed reply, or one with only a retry's extra column, leaves the missing columns to
+        // the other providers, while a peer that sent target columns keeps its place, so the rest
+        // isn't asked from a peer that could poison it.
+        if !progressed {
             pending.providers.retain(|(provider, _)| *provider != peer);
         }
         if !pending.covers_target() {
@@ -826,6 +828,28 @@ mod tests {
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         assert!(fetcher.pending.is_empty());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn reply_with_only_an_extra_column_loses_its_place() {
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let (first, second) = (PeerId::random(), PeerId::random());
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        fetcher.announce(hash, first, BlobCellMask::ALL);
+        fetcher.pending.get_mut(&hash).unwrap().role =
+            sample_role(BlobCellMask::from_bits(0b11 << 70));
+        fetcher.announce(hash, second, BlobCellMask::ALL);
+        assert!(fetcher.body(first, tx));
+        // A retry's extra column alone brings nothing missing, so the other provider is asked next.
+        fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(0);
+        fetcher.on_response(
+            hash,
+            first,
+            0,
+            Some(reply(hash, &cells, BlobCellMask::from_bits(1 << 2))),
+        );
+        assert_eq!(fetcher.pending[&hash].providers, [(second, BlobCellMask::ALL)]);
     }
 
     #[tokio::test]
