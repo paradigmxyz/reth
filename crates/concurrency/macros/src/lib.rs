@@ -7,9 +7,13 @@ use syn::{parse_macro_input, spanned::Spanned, Error, ItemFn};
 /// Marks a test that runs inside `reth_concurrency::sync::Runtime::run`.
 ///
 /// Expands to a `#[test]` whose body moves into a `Runtime::run` closure, so the test runs
-/// inline by default and under simulation with the `fuzz` feature. Other attributes, such as
-/// `#[should_panic]`, are kept. Inside `proptest!`, it replaces `#[test]` and runs every case,
-/// including input generation, in one runtime.
+/// inline by default and under simulation with both the `fuzz` feature and `--cfg dst`. Other
+/// attributes, such as `#[should_panic]`, are kept. Inside `proptest!`, it replaces `#[test]` and
+/// runs every case, including input generation, in one runtime.
+///
+/// Async tests require the `async-test` feature. They run on current-thread Tokio natively.
+/// In simulation their future and blocking workers run under Shuttle. See
+/// `reth_concurrency::sync::Runtime::run_async` for supported wakeups.
 #[proc_macro_attribute]
 pub fn test(args: TokenStream, item: TokenStream) -> TokenStream {
     if !args.is_empty() {
@@ -19,15 +23,7 @@ pub fn test(args: TokenStream, item: TokenStream) -> TokenStream {
             .into();
     }
 
-    let ItemFn { attrs, vis, sig, block } = parse_macro_input!(item as ItemFn);
-    if let Some(asyncness) = sig.asyncness {
-        return Error::new(
-            asyncness.span(),
-            "`reth_concurrency::test` does not support async tests",
-        )
-        .to_compile_error()
-        .into();
-    }
+    let ItemFn { attrs, vis, mut sig, block } = parse_macro_input!(item as ItemFn);
     if !sig.inputs.is_empty() {
         return Error::new(
             sig.inputs.span(),
@@ -37,11 +33,17 @@ pub fn test(args: TokenStream, item: TokenStream) -> TokenStream {
         .into();
     }
 
+    let body = if sig.asyncness.take().is_some() {
+        quote!(::reth_concurrency::sync::Runtime::new().run_async(move || async move #block))
+    } else {
+        quote!(::reth_concurrency::sync::Runtime::new().run(move || #block))
+    };
+
     quote! {
         #[::core::prelude::v1::test]
         #(#attrs)*
         #vis #sig {
-            ::reth_concurrency::sync::Runtime::new().run(move || #block)
+            #body
         }
     }
     .into()

@@ -36,6 +36,9 @@ use std::mem;
 /// hint provides a value.
 const SIMULATE_FALLBACK_TIMESTAMP_INCREMENT: u64 = 12;
 
+/// Maximum length of a block's withdrawals override in the execution-apis withdrawals schema.
+const MAX_WITHDRAWALS_PER_PAYLOAD: usize = 16;
+
 /// Error code for execution reverted in `eth_simulateV1`.
 ///
 /// Consistent with `eth_call` revert error code.
@@ -157,6 +160,8 @@ impl ToRpcError for EthSimulateError {
 /// Walks the provided block-state calls in order and:
 /// - validates that each block number and timestamp strictly increases relative to the parent and
 ///   prior simulated block;
+/// - rejects withdrawals overrides longer than the per-block limit;
+/// - rejects base fee overrides above `u64::MAX`, which a block header cannot hold;
 /// - inserts empty filler blocks for every gap in block numbers, so a request like `[block at
 ///   number N + k]` over a parent at `N` expands to `k - 1` empty blocks followed by the requested
 ///   one (per the execution-apis spec: "If the block number is increased more than `1` compared to
@@ -190,6 +195,23 @@ where
 
     for mut block in blocks {
         let overrides = block.block_overrides.get_or_insert_with(BlockOverrides::default);
+
+        if let Some(withdrawals) = &overrides.withdrawals &&
+            withdrawals.len() > MAX_WITHDRAWALS_PER_PAYLOAD
+        {
+            return Err(EthApiError::InvalidParams(format!(
+                "withdrawals count {} exceeds limit {MAX_WITHDRAWALS_PER_PAYLOAD}",
+                withdrawals.len()
+            )))
+        }
+
+        // The block header stores the base fee as `u64`, so a larger override is rejected instead
+        // of being clamped.
+        if overrides.base_fee.is_some_and(|base_fee| base_fee > U256::from(u64::MAX)) {
+            return Err(EthApiError::InvalidParams(
+                "baseFeePerGas override exceeds u64::MAX".to_string(),
+            ))
+        }
 
         // Default block number to prev + 1 if not specified.
         let target_number = if let Some(n) = overrides.number {
@@ -273,12 +295,15 @@ pub fn apply_precompile_overrides(
     state_overrides: &StateOverride,
     evm: &mut impl RethEvm,
 ) -> Result<(), EthSimulateError> {
-    let moves: Vec<_> = state_overrides
+    let mut moves: Vec<_> = state_overrides
         .iter()
         .filter_map(|(source, account_override)| {
             account_override.move_precompile_to.map(|dest| (*source, dest))
         })
         .collect();
+    // `StateOverride` iterates in a randomly seeded order. Apply moves in ascending source order so
+    // the result is deterministic and the higher source wins at a shared destination.
+    moves.sort_unstable_by_key(|(source, _)| *source);
     if moves.is_empty() {
         return Ok(())
     }
@@ -515,6 +540,10 @@ where
     T: RpcConvert<Primitives: NodePrimitives<SignedTx = Tx>>,
     F: FnMut(&Address) -> Result<Option<evm2::evm::AccountInfo>, EthApiError>,
 {
+    if tx.as_ref().has_conflicting_fee_fields() {
+        return Err(EthApiError::ConflictingFeeFieldsInRequest)
+    }
+
     // If we're missing any fields we try to fill nonce, gas and
     // gas price.
     let tx_type = tx.as_ref().output_tx_type();
@@ -555,7 +584,9 @@ where
     // Per the eth_simulateV1 spec, unspecified fee fields default to 0 (not the block base fee),
     // matching geth's `CallDefaults` behavior. This lets simulation behave like a free-gas
     // `eth_call` when validation is off, and surfaces "max fee per gas less than block base fee"
-    // errors when validation is on with a real base fee.
+    // errors when validation is on with a real base fee. `complete_4844` needs a sidecar and
+    // `maxFeePerBlobGas`, so a blob call missing either is never buildable and takes this branch.
+    // Simulate blob calls usually have no sidecar.
     let _ = block_base_fee_per_gas;
     if tx.as_ref().output_tx_type_checked().is_none() {
         if tx_type.is_legacy() || tx_type.is_eip2930() {
@@ -563,11 +594,17 @@ where
                 tx.as_mut().set_gas_price(0);
             }
         } else {
+            // A `gasPrice` can only reach this branch in an EIP-4844 or EIP-7702 request, where it
+            // sets both fee caps.
+            let fee = tx.as_ref().gas_price().unwrap_or_default();
             if tx.as_ref().max_fee_per_gas().is_none() {
-                tx.as_mut().set_max_fee_per_gas(0);
+                tx.as_mut().set_max_fee_per_gas(fee);
             }
             if tx.as_ref().max_priority_fee_per_gas().is_none() {
-                tx.as_mut().set_max_priority_fee_per_gas(0);
+                tx.as_mut().set_max_priority_fee_per_gas(fee);
+            }
+            if tx_type.is_eip4844() {
+                tx.as_mut().max_fee_per_blob_gas.get_or_insert(0);
             }
         }
     }
@@ -745,16 +782,15 @@ mod tests {
     use evm2::{
         ethereum::ethereum_tx_registry,
         evm::{AccountInfo, CacheDB, EmptyDB, InMemoryDB},
+        precompiles::PrecompileId,
         BaseEvmTypes, Evm, Precompiles, SpecId,
     };
+    use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
     use reth_evm::BundleState;
     use reth_primitives_traits::SealedHeader;
     use reth_storage_api::HashedPostStateProvider;
     use reth_trie_common::{HashedPostState, KeccakKeyHasher};
-    use std::{
-        collections::BTreeMap,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use std::collections::BTreeMap;
 
     fn test_evm() -> Evm<'static, BaseEvmTypes> {
         Evm::new(
@@ -887,6 +923,28 @@ mod tests {
         let precompiles = evm.precompiles_as::<Precompiles>().unwrap().as_map();
         assert!(!precompiles.contains(&source));
         assert!(precompiles.contains(&dest));
+    }
+
+    #[test]
+    fn precompiles_moved_to_same_destination_resolve_to_higher_source() {
+        let dest = address!("0000000000000000000000000000000000001111");
+
+        // Every `StateOverride` gets a new random hasher seed, so repeat to cover both orders.
+        for _ in 0..64 {
+            let mut state_overrides = StateOverride::default();
+            for source in [Address::with_last_byte(2), Address::with_last_byte(4)] {
+                state_overrides.insert(
+                    source,
+                    AccountOverride { move_precompile_to: Some(dest), ..Default::default() },
+                );
+            }
+            let mut evm = test_evm();
+
+            apply_precompile_overrides(&state_overrides, &mut evm).unwrap();
+
+            let precompiles = evm.precompiles_as::<Precompiles>().unwrap().as_map();
+            assert_eq!(precompiles.get(&dest).unwrap().id(), &PrecompileId::Identity);
+        }
     }
 
     #[test]

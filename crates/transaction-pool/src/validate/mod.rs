@@ -407,6 +407,9 @@ impl<T: PoolTransaction> ValidPoolTransaction<T> {
     }
 
     /// Whether the transaction originated locally.
+    ///
+    /// This only checks the origin. The pool's local transaction policy is
+    /// [`LocalTransactionConfig::is_local`](crate::LocalTransactionConfig::is_local).
     pub const fn is_local(&self) -> bool {
         self.origin.is_local()
     }

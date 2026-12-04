@@ -69,7 +69,13 @@ async fn test_local_rpc_tests_compat() -> Result<()> {
         )
         .with_action(MakeCanonical::new())
         .with_action(RunRpcCompatTests::new(
-            vec!["eth_getLogs".to_string(), "eth_syncing".to_string()],
+            vec![
+                "eth_getLogs".to_string(),
+                "eth_syncing".to_string(),
+                "eth_call".to_string(),
+                "eth_estimateGas".to_string(),
+                "eth_createAccessList".to_string(),
+            ],
             test_data_path.to_string_lossy(),
         ));
 
