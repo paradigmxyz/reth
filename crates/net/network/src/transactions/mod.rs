@@ -46,6 +46,7 @@ use crate::{
     cache::{LruCache, LruMap},
     duration_metered_exec, metered_poll_nested_stream_with_budget,
     metrics::{AnnouncedTxTypesMetrics, TransactionsManagerMetrics},
+    network::NetworkHandleMessage,
     transactions::config::{StrictEthAnnouncementFilter, TransactionPropagationKind},
     NetworkHandle, TxTypesCounter,
 };
@@ -62,7 +63,7 @@ use alloy_rlp::Encodable;
 use constants::SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE;
 use futures::{stream::FuturesUnordered, Future, StreamExt};
 use reth_eth_wire::{
-    BroadcastPoolTransactions, Cells, EthNetworkPrimitives, EthVersion, GetCells,
+    BroadcastPoolTransactions, Cells, DisconnectReason, EthNetworkPrimitives, EthVersion, GetCells,
     GetPooledTransactions, LazyEncoded, LazyEncodedTransaction, NetworkPrimitives,
     NewPooledTransactionHashes, NewPooledTransactionHashes66, NewPooledTransactionHashes68,
     NewPooledTransactionHashes72, PooledTransactions, Transactions,
@@ -196,7 +197,7 @@ impl<N: NetworkPrimitives> TransactionsHandle<N> {
     /// Manually propagate the given transactions to all peers.
     ///
     /// It's up to the [`TransactionsManager`] whether the transactions are sent as hashes or in
-    /// full.
+    /// full. Blob announcements require a propagatable pool entry.
     pub fn broadcast_transactions(
         &self,
         transactions: impl IntoIterator<Item = N::BroadcastedTransaction>,
@@ -731,6 +732,17 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
 
             return
         };
+        // A session only decodes announcements of its own version, so another format was queued
+        // by an earlier session of the peer and must not be checked against this one.
+        if !msg.is_valid_for_version(peer.version) {
+            trace!(
+                peer_id = format!("{peer_id:#}"),
+                msg_version = ?msg.version(),
+                version = ?peer.version,
+                "discarding announcement from an earlier session"
+            );
+            return
+        }
         let client = peer.client_version.clone();
 
         if msg.is_empty() {
@@ -1221,7 +1233,19 @@ where
                 }
             }
             TransactionsCommand::PropagateTransactions(txs) => self.propagate_all(txs),
-            TransactionsCommand::BroadcastTransactions(txs) => {
+            TransactionsCommand::BroadcastTransactions(mut txs) => {
+                // Use the pooled sizes and only announce blobs the pool allows peers to fetch.
+                let blob_txs = txs
+                    .extract_if(.., |tx| tx.tx_type() == EIP4844_TX_TYPE_ID)
+                    .map(|tx| *tx.tx_hash())
+                    .collect();
+                txs.extend(
+                    self.pool
+                        .get_all(blob_txs)
+                        .into_iter()
+                        .filter(|tx| tx.propagate)
+                        .map(PropagateTransaction::pool_tx),
+                );
                 let propagated = self.propagate_transactions(txs, PropagationMode::Forced);
                 self.pool.on_propagated(propagated);
             }
@@ -1713,6 +1737,17 @@ where
             FetchEvent::EmptyResponse { peer_id } => {
                 trace!(target: "net::tx", ?peer_id, "peer returned empty response");
             }
+            FetchEvent::AnnouncementMismatch { peer_id } => {
+                let Some(peer) = self.peers.get(&peer_id) else { return };
+                let requests = peer.request_tx().clone();
+                // Remove the session from transaction tracking before the transport disconnects.
+                self.on_peer_session_closed(&peer_id);
+                self.report_peer(peer_id, ReputationChangeKind::BadAnnouncement);
+                self.network.send_message(NetworkHandleMessage::DisconnectSession(
+                    requests,
+                    DisconnectReason::ProtocolBreach,
+                ));
+            }
         }
     }
 }
@@ -1972,7 +2007,8 @@ impl PropagateTransaction {
             is_broadcastable_in_full,
             propagation_size,
             propagation_size_without_blobs: (!transaction.is_eip4844()).then_some(propagation_size),
-            cell_mask: None,
+            // Without its sidecar a blob transaction can't be served, so it's never announced.
+            cell_mask: transaction.is_eip4844().then(BlobCellMask::default),
             transaction: LazyEncoded::new(transaction),
         }
     }
@@ -2601,6 +2637,7 @@ mod tests {
         SignableTransaction, TxEip1559, TxEip4844, TxLegacy,
     };
     use alloy_eips::{
+        eip1559::MIN_PROTOCOL_BASE_FEE,
         eip2718::Encodable2718,
         eip4844::{Blob, BlobTransactionSidecar, BlobTransactionValidationError, Bytes48},
         eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB},
@@ -2619,7 +2656,7 @@ mod tests {
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
-        blobstore::InMemoryBlobStore,
+        blobstore::{BlobStore, InMemoryBlobStore},
         error::{Eip4844PoolTransactionError, InvalidPoolTransactionError, PoolError},
         identifier::SenderIdentifiers,
         test_utils::{
@@ -2727,7 +2764,9 @@ mod tests {
         assert_eq!(request.0, [accepted, later]);
     }
 
-    async fn new_eth_tx_manager() -> (
+    async fn new_eth_tx_manager(
+        validator: OkValidator<EthPooledTransaction>,
+    ) -> (
         TransactionsManager<EthTestPool, EthNetworkPrimitives>,
         NetworkManager<EthNetworkPrimitives>,
     ) {
@@ -2740,7 +2779,7 @@ mod tests {
             .build(client);
 
         let pool = Pool::new(
-            OkValidator::default(),
+            validator,
             CoinbaseTipOrdering::default(),
             InMemoryBlobStore::default(),
             Default::default(),
@@ -2972,6 +3011,18 @@ mod tests {
         tx_manager.peers.insert(peer_id_1, peer_1);
 
         assert!(pool.is_empty());
+
+        // An announcement in another version's format comes from an earlier session and is
+        // dropped.
+        tx_manager.on_network_tx_event(NetworkTransactionEvent::IncomingPooledTransactionHashes {
+            peer_id: peer_id_1,
+            msg: NewPooledTransactionHashes::Eth68(NewPooledTransactionHashes68 {
+                types: vec![0],
+                sizes: vec![txs[0].encode_2718_len()],
+                hashes: txs_hashes.clone(),
+            }),
+        });
+        assert_eq!(tx_manager.transaction_fetcher.num_hashes(), 0);
 
         tx_manager.on_network_tx_event(NetworkTransactionEvent::IncomingPooledTransactionHashes {
             peer_id: peer_id_1,
@@ -3811,7 +3862,7 @@ mod tests {
     async fn test_propagate_full() {
         reth_tracing::init_test_tracing();
 
-        let (mut tx_manager, network) = new_eth_tx_manager().await;
+        let (mut tx_manager, network) = new_eth_tx_manager(OkValidator::default()).await;
         let peer_id = PeerId::random();
 
         // ensure not syncing
@@ -3865,6 +3916,59 @@ mod tests {
         assert!(propagated.is_empty());
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn broadcast_announces_blob_transactions_from_the_pool() {
+        let sidecar = BlobTransactionSidecarEip7594::new(
+            vec![Blob::default()],
+            vec![Bytes48::ZERO],
+            vec![Bytes48::ZERO; CELLS_PER_EXT_BLOB],
+        );
+        let tx = TxEip4844 {
+            max_fee_per_gas: MIN_PROTOCOL_BASE_FEE.into(),
+            gas_limit: MIN_TRANSACTION_GAS,
+            blob_versioned_hashes: sidecar.versioned_hashes().collect(),
+            ..Default::default()
+        };
+        let tx = TxEip4844WithSidecar { tx, sidecar: sidecar.into() }
+            .into_signed(Signature::test_signature());
+        let pooled = EthPooledTransaction::from_pooled(Recovered::new_unchecked(
+            PooledTransactionVariant::Eip4844(tx),
+            Address::ZERO,
+        ));
+        let unpooled = TransactionGenerator::new(rand::rng()).gen_eip4844_pooled();
+        for propagate in [true, false] {
+            let validator = OkValidator::default().set_propagate_transactions(propagate);
+            let (mut tx_manager, network) = new_eth_tx_manager(validator).await;
+            network.handle().update_sync_state(SyncState::Idle);
+            let peer_id = PeerId::random();
+            let (peer, _rx) = new_mock_session(peer_id, EthVersion::Eth72);
+            tx_manager.peers.insert(peer_id, peer);
+            tx_manager.pool.add_external_transaction(pooled.clone()).await.unwrap();
+            tx_manager
+                .pool
+                .blob_store()
+                .insert(*pooled.hash(), pooled.blob_sidecar().unwrap().clone())
+                .unwrap();
+
+            let txs = [&pooled, &unpooled]
+                .map(|tx| PropagateTransaction::new(tx.clone_into_consensus().into_inner()));
+            assert!(!txs[0].can_announce_to(EthVersion::Eth72));
+            tx_manager.on_command(TransactionsCommand::BroadcastTransactions(txs.into()));
+            let seen = &tx_manager.peers[&peer_id].seen_transactions;
+            assert_eq!(seen.contains(pooled.hash()), propagate);
+            assert!(!seen.contains(unpooled.hash()));
+
+            let (response, mut received) = oneshot::channel();
+            tx_manager.on_get_pooled_transactions(
+                peer_id,
+                GetPooledTransactions(vec![*pooled.hash()]),
+                response,
+            );
+            let served = received.try_recv().unwrap().unwrap();
+            assert_eq!(served.first().map(|tx| tx.tx_hash()), propagate.then_some(pooled.hash()));
+        }
+    }
+
     #[test]
     fn test_eth72_hashes_without_a_cell_sidecar() {
         let mut tx_gen = TransactionGenerator::new(rand::rng());
@@ -3906,7 +4010,7 @@ mod tests {
     async fn test_truncated_hash_announcement_not_marked_seen() {
         reth_tracing::init_test_tracing();
 
-        let (mut tx_manager, network) = new_eth_tx_manager().await;
+        let (mut tx_manager, network) = new_eth_tx_manager(OkValidator::default()).await;
         // all peers receive hash announcements only
         tx_manager.config.propagation_mode = TransactionPropagationMode::Max(0);
 
@@ -3943,7 +4047,7 @@ mod tests {
     async fn test_propagate_pending_txs_while_initially_syncing() {
         reth_tracing::init_test_tracing();
 
-        let (mut tx_manager, network) = new_eth_tx_manager().await;
+        let (mut tx_manager, network) = new_eth_tx_manager(OkValidator::default()).await;
         let peer_id = PeerId::random();
 
         // Keep the node in initial sync mode.
