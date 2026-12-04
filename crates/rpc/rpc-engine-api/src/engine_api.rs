@@ -1153,13 +1153,14 @@ where
     }
 
     /// Metered version of `get_blobs_v1`.
-    pub fn get_blobs_v1_metered(
+    pub async fn get_blobs_v1_metered(
         &self,
         versioned_hashes: Vec<B256>,
     ) -> EngineApiResult<Vec<Option<BlobAndProofV1>>> {
         let hashes_len = versioned_hashes.len();
         let start = Instant::now();
-        let res = Self::get_blobs_v1(self, versioned_hashes);
+        let res =
+            self.on_blocking_task(move |this| Self::get_blobs_v1(this, versioned_hashes)).await;
         self.inner.metrics.latency.get_blobs_v1.record(start.elapsed());
 
         if let Ok(blobs) = &res {
@@ -1261,14 +1262,20 @@ where
     }
 
     /// Metered version of `get_blobs_v2`.
-    pub fn get_blobs_v2_metered(
+    pub async fn get_blobs_v2_metered(
         &self,
         versioned_hashes: Vec<B256>,
     ) -> EngineApiResult<Option<Vec<BlobAndProofV2>>> {
         let hashes_len = versioned_hashes.len();
         let start = Instant::now();
-        let res = Self::get_blobs_v2(self, versioned_hashes);
+        let res =
+            self.on_blocking_task(move |this| Self::get_blobs_v2(this, versioned_hashes)).await;
         self.inner.metrics.latency.get_blobs_v2.record(start.elapsed());
+
+        // A `null` answer while syncing says nothing about the blob pool, which was not queried.
+        if matches!(res, Ok(None)) && (*self.inner.is_syncing)() {
+            return res
+        }
 
         if let Ok(blobs) = &res {
             let blobs_found = blobs.iter().flatten().count();
@@ -1297,13 +1304,14 @@ where
     }
 
     /// Metered version of `get_blobs_v3`.
-    pub fn get_blobs_v3_metered(
+    pub async fn get_blobs_v3_metered(
         &self,
         versioned_hashes: Vec<B256>,
     ) -> EngineApiResult<Option<Vec<Option<BlobAndProofV2>>>> {
         let hashes_len = versioned_hashes.len();
         let start = Instant::now();
-        let res = Self::get_blobs_v3(self, versioned_hashes);
+        let res =
+            self.on_blocking_task(move |this| Self::get_blobs_v3(this, versioned_hashes)).await;
         self.inner.metrics.latency.get_blobs_v3.record(start.elapsed());
 
         if let Ok(Some(blobs)) = &res {
@@ -1318,14 +1326,18 @@ where
     }
 
     /// Metered version of `get_blobs_v4`.
-    pub fn get_blobs_v4_metered(
+    pub async fn get_blobs_v4_metered(
         &self,
         versioned_hashes: Vec<B256>,
         indices_bitarray: B128,
     ) -> EngineApiResult<Option<Vec<Option<BlobCellsAndProofsV1>>>> {
         let hashes_len = versioned_hashes.len();
         let start = Instant::now();
-        let res = Self::get_blobs_v4(self, versioned_hashes, indices_bitarray);
+        let res = self
+            .on_blocking_task(move |this| {
+                Self::get_blobs_v4(this, versioned_hashes, indices_bitarray)
+            })
+            .await;
         self.inner.metrics.latency.get_blobs_v4.record(start.elapsed());
 
         if let Ok(Some(blobs)) = &res {
@@ -1337,6 +1349,19 @@ where
         }
 
         res
+    }
+
+    // Runs `f` on a blocking task, since blob reads hit the disk store and may compute cells.
+    async fn on_blocking_task<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Self) -> EngineApiResult<R> + Send + 'static,
+    ) -> EngineApiResult<R> {
+        let (tx, rx) = oneshot::channel();
+        let this = Self { inner: self.inner.clone() };
+        self.inner.task_spawner.spawn_blocking_task(async move {
+            tx.send(f(&this)).ok();
+        });
+        rx.await.map_err(|err| EngineApiError::Internal(Box::new(err)))?
     }
 }
 
@@ -1746,7 +1771,7 @@ where
         versioned_hashes: Vec<B256>,
     ) -> RpcResult<Vec<Option<BlobAndProofV1>>> {
         trace!(target: "rpc::engine", "Serving engine_getBlobsV1");
-        Ok(self.get_blobs_v1_metered(versioned_hashes)?)
+        Ok(self.get_blobs_v1_metered(versioned_hashes).await?)
     }
 
     async fn get_blobs_v2(
@@ -1754,7 +1779,7 @@ where
         versioned_hashes: Vec<B256>,
     ) -> RpcResult<Option<Vec<BlobAndProofV2>>> {
         trace!(target: "rpc::engine", "Serving engine_getBlobsV2");
-        Ok(self.get_blobs_v2_metered(versioned_hashes)?)
+        Ok(self.get_blobs_v2_metered(versioned_hashes).await?)
     }
 
     async fn get_blobs_v3(
@@ -1762,7 +1787,7 @@ where
         versioned_hashes: Vec<B256>,
     ) -> RpcResult<Option<Vec<Option<BlobAndProofV2>>>> {
         trace!(target: "rpc::engine", "Serving engine_getBlobsV3");
-        Ok(self.get_blobs_v3_metered(versioned_hashes)?)
+        Ok(self.get_blobs_v3_metered(versioned_hashes).await?)
     }
 
     async fn get_blobs_v4(
@@ -1771,7 +1796,7 @@ where
         indices_bitarray: B128,
     ) -> RpcResult<Option<Vec<Option<BlobCellsAndProofsV1>>>> {
         trace!(target: "rpc::engine", "Serving engine_getBlobsV4");
-        Ok(self.get_blobs_v4_metered(versioned_hashes, indices_bitarray)?)
+        Ok(self.get_blobs_v4_metered(versioned_hashes, indices_bitarray).await?)
     }
 }
 
@@ -2569,7 +2594,7 @@ mod tests {
 
         // The pool answers an empty request with an empty list, so only the syncing check
         // makes the answer `null`.
-        let res = api.get_blobs_v2_metered(vec![]);
+        let res = api.get_blobs_v2_metered(vec![]).await;
         assert_matches!(res, Ok(None));
     }
 
@@ -2577,7 +2602,7 @@ mod tests {
     async fn get_blobs_v3_returns_null_when_syncing() {
         let api = setup_syncing_engine_api(NoopTransactionPool::default());
 
-        let res = api.get_blobs_v3_metered(vec![B256::ZERO]);
+        let res = api.get_blobs_v3_metered(vec![B256::ZERO]).await;
         assert_matches!(res, Ok(None));
     }
 
@@ -2585,7 +2610,7 @@ mod tests {
     async fn get_blobs_v4_returns_null_when_syncing() {
         let api = setup_syncing_engine_api(NoopTransactionPool::default());
 
-        let res = api.get_blobs_v4_metered(vec![B256::ZERO], B128::from(1u128.to_le_bytes()));
+        let res = api.get_blobs_v4_metered(vec![B256::ZERO], B128::from(1u128.to_le_bytes())).await;
         assert_matches!(res, Ok(None));
     }
 

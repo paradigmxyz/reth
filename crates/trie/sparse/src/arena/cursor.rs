@@ -1,6 +1,6 @@
 use super::{
-    branch_child_idx::BranchChildIdx, ArenaSparseNode, ArenaSparseNodeState, BranchChild, Index,
-    NodeArena,
+    branch_child_idx::BranchChildIdx, ArenaSparseNode, ArenaSparseNodeState, BranchChild,
+    ExtensionChild, Index, NodeArena,
 };
 use reth_trie_common::Nibbles;
 use smallvec::SmallVec;
@@ -44,6 +44,12 @@ pub(super) enum SeekResult {
         branch_idx: Index,
         /// Dense index of the blinded child inside the parent branch's children array.
         dense_child_idx: BranchChildIdx,
+    },
+    /// The stack head is an extension whose backing branch is blinded, and the target lies at or
+    /// below the extension's logical branch path.
+    BlindedExtension {
+        /// Logical path length of the blinded backing branch (head path plus extension key).
+        logical_len: u8,
     },
     /// The target path diverges from the stack head's extension or leaf key.
     Diverged,
@@ -116,12 +122,27 @@ fn nibbles_match_at(full_path: &Nibbles, start: usize, key: &Nibbles) -> bool {
     full_path.slice_unchecked(start, start + klen) == *key
 }
 
+/// Returns whether an arena node's own state, or for a subtrie its root's state, is dirty.
+/// An extension is also dirty when its revealed backing branch is.
+fn node_is_dirty(arena: &NodeArena, node: &ArenaSparseNode) -> bool {
+    match node {
+        ArenaSparseNode::Extension { child, state, .. } => {
+            matches!(state, ArenaSparseNodeState::Dirty) ||
+                child.revealed_index().is_some_and(|child| {
+                    matches!(arena[child].state_ref(), Some(ArenaSparseNodeState::Dirty))
+                })
+        }
+        ArenaSparseNode::Subtrie(s) => node_is_dirty(&s.arena, &s.arena[s.root]),
+        node => matches!(node.state_ref(), Some(ArenaSparseNodeState::Dirty)),
+    }
+}
+
 /// Returns the branch node represented by an arena node.
 #[inline]
 pub(super) fn branch_idx(arena: &NodeArena, idx: Index) -> Option<Index> {
     match &arena[idx] {
         ArenaSparseNode::Branch(_) => Some(idx),
-        ArenaSparseNode::Extension { child, .. } => Some(*child),
+        ArenaSparseNode::Extension { child, .. } => child.revealed_index(),
         _ => None,
     }
 }
@@ -278,19 +299,7 @@ impl ArenaCursor {
                 );
             }
             if !marked_dirty && let Some(parent) = self.stack.last() {
-                let child_is_dirty = match node {
-                    ArenaSparseNode::Branch(b) => matches!(b.state, ArenaSparseNodeState::Dirty),
-                    ArenaSparseNode::Extension { child, .. } => {
-                        matches!(arena[*child].state_ref(), Some(ArenaSparseNodeState::Dirty))
-                    }
-                    ArenaSparseNode::Leaf { state, .. } => {
-                        matches!(state, ArenaSparseNodeState::Dirty)
-                    }
-                    ArenaSparseNode::Subtrie(_) => {
-                        matches!(node.state_ref(), Some(ArenaSparseNodeState::Dirty))
-                    }
-                    _ => false,
-                };
+                let child_is_dirty = node_is_dirty(arena, node);
                 if child_is_dirty {
                     let parent_branch_idx = branch_idx(arena, parent.index)
                         .expect("parent must be a branch or extension");
@@ -311,6 +320,10 @@ impl ArenaCursor {
                 self.dirty_mask |= parent_bit;
                 let parent_branch_idx =
                     branch_idx(arena, parent.index).expect("parent must be a branch or extension");
+                // An extension caches its own RLP, separately from its backing branch.
+                if parent_branch_idx != parent.index {
+                    *arena[parent.index].state_mut() = ArenaSparseNodeState::Dirty;
+                }
                 *arena[parent_branch_idx].state_mut() = ArenaSparseNodeState::Dirty;
             }
         }
@@ -322,18 +335,7 @@ impl ArenaCursor {
     /// node may have been dirtied out-of-band, such as a restored parallel subtrie).
     pub(super) fn pop_checking_dirty(&mut self, arena: &mut NodeArena) -> ArenaCursorStackEntry {
         let head_idx = self.head_entry().index;
-        let is_dirty = match &arena[head_idx] {
-            ArenaSparseNode::Branch(b) => matches!(b.state, ArenaSparseNodeState::Dirty),
-            ArenaSparseNode::Extension { child, .. } => {
-                matches!(arena[*child].state_ref(), Some(ArenaSparseNodeState::Dirty))
-            }
-            ArenaSparseNode::Leaf { state, .. } => matches!(state, ArenaSparseNodeState::Dirty),
-            node @ ArenaSparseNode::Subtrie(_) => {
-                matches!(node.state_ref(), Some(ArenaSparseNodeState::Dirty))
-            }
-            _ => false,
-        };
-        if is_dirty {
+        if node_is_dirty(arena, &arena[head_idx]) {
             self.mark_head_dirty();
         }
         self.pop(arena)
@@ -549,12 +551,24 @@ impl ArenaCursor {
                     };
                 }
                 ArenaSparseNode::Branch(b) => (head_idx, b, None),
-                ArenaSparseNode::Extension { key, child } => {
+                ArenaSparseNode::Extension { key, child, .. } => {
+                    let logical_len = head_path_len + key.len();
+                    // Paths inside or diverging from the extension key prove exclusion. The
+                    // exact logical path may instead name its blinded backing branch.
+                    if full_len < logical_len || !nibbles_match_at(full_path, head_path_len, key) {
+                        return SeekResult::Diverged;
+                    }
+                    let child = match child {
+                        ExtensionChild::Revealed(child) => *child,
+                        ExtensionChild::Blinded(_) => {
+                            return SeekResult::BlindedExtension { logical_len: logical_len as u8 }
+                        }
+                    };
                     let b = match &nodes[child.get()] {
                         ArenaSparseNode::Branch(b) => b,
                         other => panic!("extension child must be Branch, got {other:?}"),
                     };
-                    (*child, b, Some(key))
+                    (child, b, Some(key))
                 }
                 ArenaSparseNode::Subtrie(_) => {
                     return SeekResult::RevealedSubtrie;
@@ -563,9 +577,9 @@ impl ArenaCursor {
             };
 
             let logical_len = if let Some(short_key) = short_key {
+                // The key prefix was matched above; the target names the branch itself.
                 let logical_len = head_path_len + short_key.len();
-                if full_len <= logical_len || !nibbles_match_at(full_path, head_path_len, short_key)
-                {
+                if full_len == logical_len {
                     return SeekResult::Diverged;
                 }
                 logical_len

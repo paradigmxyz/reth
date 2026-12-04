@@ -14,7 +14,9 @@ use branch_child_idx::BranchChildIdx;
 use cursor::{branch_idx, ArenaCursor, SeekResult};
 use keccak_batch::{encode_extension_rlp, KeccakBatcher};
 use node_arena::{BranchChild, Index, NodeArena};
-use nodes::{ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState, BranchChildren};
+use nodes::{
+    ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState, BranchChildren, ExtensionChild,
+};
 
 use crate::{
     LeafLookup, LeafLookupError, LeafUpdate, SparseTrie, SparseTrieUpdates, TrieNodeEpoch,
@@ -76,8 +78,8 @@ fn coverage_branch_masks(
 }
 
 /// Observes a proof target at emission, before any mutation changes its logical parent.
-/// A blinded root has no revealed parent shape. Collapse proof parents contain only the
-/// current child and its blinded sibling, so they cannot have any taken sibling to resolve.
+/// A blinded root or opaque backing branch has no revealed parent shape. Collapse parents contain
+/// only the current child and its blinded sibling, so they have no taken sibling to resolve.
 #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
 fn observe_proof_target(
     arena: &NodeArena,
@@ -85,13 +87,24 @@ fn observe_proof_target(
     target_path: &Nibbles,
     taken: &[(Index, Box<ArenaSparseSubtrie>, core::ops::Range<usize>)],
 ) {
-    if let Some((parent_idx, depth)) = parent {
+    if let Some((parent_idx, depth)) = parent &&
+        branch_idx(arena, parent_idx).is_some()
+    {
         let branch = branch_data(arena, parent_idx);
+        let target = target_path.get_unchecked(depth);
+        // An opaque extension's backing branch has no revealed immediate branch neighborhood.
+        if let Some(child_idx) = BranchChildIdx::new(branch.state_mask, target) &&
+            let Some(idx) = branch.children[child_idx].revealed_index() &&
+            has_blinded_branch(arena, idx)
+        {
+            observe_blind_root_proof_target();
+            return;
+        }
         let (revealed, leaf) = coverage_branch_masks(arena, branch, taken);
         sparse_guidance::observe_proof_target(
             depth,
             true,
-            target_path.get_unchecked(depth),
+            target,
             branch.state_mask.get(),
             revealed,
             leaf,
@@ -101,7 +114,7 @@ fn observe_proof_target(
     }
 }
 
-/// Observes a proof request for a blind root, which has no revealed parent shape.
+/// Observes a proof request without a revealed immediate branch neighborhood.
 #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
 pub(crate) fn observe_blind_root_proof_target() {
     sparse_guidance::observe_proof_target(0, false, 0, 0, 0, 0);
@@ -118,25 +131,90 @@ fn branch_data_mut(arena: &mut NodeArena, idx: Index) -> &mut ArenaSparseNodeBra
     arena[idx].branch_mut()
 }
 
-/// Returns the cached or dirty state for a node, following extension and subtrie roots.
+/// Returns the cached or dirty state for a node, following subtrie roots.
 fn node_state_ref(arena: &NodeArena, idx: Index) -> Option<&ArenaSparseNodeState> {
     match &arena[idx] {
-        ArenaSparseNode::Extension { child, .. } => node_state_ref(arena, *child),
         ArenaSparseNode::Subtrie(subtrie) => node_state_ref(&subtrie.arena, subtrie.root),
         node => node.state_ref(),
     }
+}
+
+/// Returns mutable cached or dirty state for a branch, extension, leaf, or empty root node.
+fn node_state_mut(arena: &mut NodeArena, idx: Index) -> &mut ArenaSparseNodeState {
+    arena[idx].state_mut()
 }
 
 /// Returns whether a node should contribute a bit in its parent's tree mask.
 fn node_tree_mask_bit(arena: &NodeArena, idx: Index) -> bool {
     match &arena[idx] {
         ArenaSparseNode::Branch(branch) => !branch.branch_masks.is_empty(),
-        ArenaSparseNode::Extension { child, .. } => {
+        ArenaSparseNode::Extension { child: ExtensionChild::Revealed(child), .. } => {
             !arena[*child].branch_ref().branch_masks.is_empty()
         }
         ArenaSparseNode::Subtrie(subtrie) => node_tree_mask_bit(&subtrie.arena, subtrie.root),
         _ => false,
     }
+}
+
+/// Returns whether an extension (possibly a subtrie root) has a blinded backing branch.
+fn has_blinded_branch(arena: &NodeArena, idx: Index) -> bool {
+    match &arena[idx] {
+        ArenaSparseNode::Extension { child, .. } => matches!(child, ExtensionChild::Blinded(_)),
+        ArenaSparseNode::Subtrie(s) => has_blinded_branch(&s.arena, s.root),
+        _ => false,
+    }
+}
+
+/// A blinded backing branch has no known logical parent branch. Start its proof at the
+/// extension, using the extension's parent rather than claiming the hidden branch is revealed.
+fn blinded_proof_parent(arena: &NodeArena, cursor: &ArenaCursor) -> ProofV2TargetParent {
+    if has_blinded_branch(arena, cursor.head().expect("cursor is non-empty").index) {
+        cursor
+            .head_path_len()
+            .checked_sub(1)
+            .map_or(ProofV2TargetParent::NONE, ProofV2TargetParent::new)
+    } else {
+        ProofV2TargetParent::new(cursor.head_logical_branch_path_len(arena))
+    }
+}
+
+/// Structural changes need the backing branch's persistence masks before moving an extension.
+fn split_needs_proof(
+    arena: &NodeArena,
+    cursor: &ArenaCursor,
+    result: &SeekResult,
+    update: &LeafUpdate,
+) -> bool {
+    matches!(result, SeekResult::Diverged) &&
+        matches!(update, LeafUpdate::Changed(value) if !value.is_empty()) &&
+        has_blinded_branch(arena, cursor.head().expect("cursor is non-empty").index)
+}
+
+/// A surviving extension also needs its backing masks before a branch can collapse onto it.
+fn child_needs_collapse_proof(arena: &NodeArena, child: BranchChild) -> bool {
+    child.revealed_index().is_none_or(|idx| has_blinded_branch(arena, idx))
+}
+
+/// Select a key below an opaque extension rather than an exclusion target diverging from it.
+fn extend_blinded_branch_path(arena: &NodeArena, child: BranchChild, path: &mut Nibbles) {
+    if let Some(idx) = child.revealed_index() {
+        match &arena[idx] {
+            ArenaSparseNode::Extension { key, .. } => path.extend(key),
+            ArenaSparseNode::Subtrie(s) => {
+                if let Some(key) = s.arena[s.root].extension_key() {
+                    path.extend(key);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Returns whether `child` is the branch proof of extension proof `node`, which calculator
+/// batches may omit to leave the extension's backing branch blinded.
+fn is_extension_child_proof(node: &ProofTrieNode, child: &ProofTrieNode) -> bool {
+    let TrieNode::Extension(extension) = &node.node else { return false };
+    matches!(child.node, TrieNode::Branch(_)) && child.path == node.path.join(&extension.key)
 }
 
 /// Compares two `B256` keys in big-endian byte order using a fast 64-bit prefix comparison.
@@ -509,16 +587,16 @@ fn sort_proof_nodes(nodes: &mut [ProofTrieNode]) -> &mut [ProofTrieNode] {
     &mut nodes[..len]
 }
 
-/// Proof calculator v2 emits each retained extension together with its branch child.
-/// Reject incomplete pairs before taking subtries or changing the arena.
+/// Reject a non-branch record at an extension's child path before changing the arena.
+/// A missing child is valid: its reference remains blinded until a later proof.
 fn validate_extension_child(
     node: &ProofTrieNode,
     child: Option<&ProofTrieNode>,
 ) -> SparseTrieResult<()> {
     if let TrieNode::Extension(extension) = &node.node &&
-        !child.is_some_and(|child| {
+        child.is_some_and(|child| {
             child.path == node.path.join(&extension.key) &&
-                matches!(child.node, TrieNode::Branch(_))
+                !matches!(child.node, TrieNode::Branch(_))
         })
     {
         return Err(SparseTrieErrorKind::Reveal {
@@ -530,10 +608,11 @@ fn validate_extension_child(
     Ok(())
 }
 
-/// Takes the adjacent branch of a validated extension pair. Sorted calculator proofs have no
-/// intermediate node between an extension and its branch.
+/// Takes an adjacent branch proof when it accompanies an extension.
 fn take_extension_child(nodes: &mut [ProofTrieNode], index: usize) -> Option<ProofTrieNode> {
-    matches!(nodes[index].node, TrieNode::Extension(_))
+    nodes
+        .get(index + 1)
+        .is_some_and(|child| is_extension_child_proof(&nodes[index], child))
         .then(|| mem::replace(&mut nodes[index + 1], ProofTrieNode::empty()))
 }
 
@@ -562,20 +641,12 @@ fn free_pruned_subtree(arena: &mut NodeArena, root_idx: Index) -> (RlpNode, usiz
             }
             rlp_node
         }
-        ArenaSparseNode::Extension { child, .. } => {
-            pruned_nodes += 1;
-            let ArenaSparseNode::Branch(b) = arena.remove(child).expect("extension child exists")
-            else {
-                panic!("extension child must be Branch");
-            };
-            let ArenaSparseNodeState::Cached { rlp_node, .. } = b.state else {
+        ArenaSparseNode::Extension { child, state, .. } => {
+            let ArenaSparseNodeState::Cached { rlp_node, .. } = state else {
                 panic!("prune must run after hashing");
             };
-            for c in &b.children {
-                match c.revealed_index() {
-                    Some(ci) => stack.push(ci),
-                    None => arena.free_blinded(*c),
-                }
+            if let ExtensionChild::Revealed(child) = child {
+                stack.push(child);
             }
             rlp_node
         }
@@ -587,7 +658,11 @@ fn free_pruned_subtree(arena: &mut NodeArena, root_idx: Index) -> (RlpNode, usiz
         pruned_nodes += 1;
         match node {
             ArenaSparseNode::Leaf { .. } => pruned_leaves += 1,
-            ArenaSparseNode::Extension { child, .. } => stack.push(child),
+            ArenaSparseNode::Extension { child, .. } => {
+                if let ExtensionChild::Revealed(child) = child {
+                    stack.push(child);
+                }
+            }
             ArenaSparseNode::Branch(b) => {
                 for c in &b.children {
                     match c.revealed_index() {
@@ -618,13 +693,13 @@ fn compact_arena(arena: &mut NodeArena, root: &mut Index) {
     while next < new_arena.len() {
         let new_idx = Index::new(next);
         next += 1;
-        if let ArenaSparseNode::Extension { child, .. } = new_arena[new_idx] {
+        if let Some(child) = new_arena[new_idx].extension_child() {
             let child_node = arena.drain_node(child);
             let new_child_idx = new_arena.insert(child_node);
             let ArenaSparseNode::Extension { child, .. } = &mut new_arena[new_idx] else {
                 unreachable!()
             };
-            *child = new_child_idx;
+            *child = ExtensionChild::Revealed(new_child_idx);
             continue;
         }
 
@@ -807,14 +882,11 @@ impl ArenaSparseSubtrie {
                             };
                             (epoch, Some(old_child_idx))
                         }
-                        ArenaSparseNode::Extension { child: ext_branch, .. } => {
-                            let ext_branch = *ext_branch;
-                            let ArenaSparseNodeState::Cached { epoch, .. } =
-                                self.arena[ext_branch].branch_ref().state
-                            else {
+                        ArenaSparseNode::Extension { child: ext_branch, state, .. } => {
+                            let ArenaSparseNodeState::Cached { epoch, .. } = *state else {
                                 panic!("prune must run after hashing");
                             };
-                            (epoch, Some(ext_branch))
+                            (epoch, ext_branch.revealed_index())
                         }
                         other => panic!("unexpected node during subtrie prune: {other:?}"),
                     };
@@ -880,6 +952,61 @@ impl ArenaSparseSubtrie {
             let key = sorted_updates[idx].0;
             let full_path = Nibbles::unpack_array(&key.0);
             let find_result = self.buffers.cursor.seek(&mut self.arena, &full_path);
+
+            // Splitting an extension with a blinded backing branch needs the branch's masks.
+            if split_needs_proof(
+                &self.arena,
+                &self.buffers.cursor,
+                &find_result,
+                &sorted_updates[idx].1,
+            ) {
+                let proof_key = ArenaParallelSparseTrie::nibbles_to_padded_b256(
+                    &self.buffers.cursor.head_logical_branch_path(&self.arena),
+                );
+                #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+                observe_proof_target(
+                    &self.arena,
+                    self.buffers.cursor.head().map(|entry| (entry.index, 0)),
+                    &full_path,
+                    &[],
+                );
+                self.required_proofs.push((
+                    idx,
+                    ArenaRequiredProof {
+                        key: proof_key,
+                        parent: blinded_proof_parent(&self.arena, &self.buffers.cursor),
+                    },
+                ));
+                idx += 1;
+                continue;
+            }
+
+            // Every update below an extension's blinded backing branch needs a proof.
+            if let SeekResult::BlindedExtension { logical_len } = find_result {
+                let parent = blinded_proof_parent(&self.arena, &self.buffers.cursor);
+                let prefix_nibbles = logical_len as usize;
+                loop {
+                    let cur_key = sorted_updates[idx].0;
+                    #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+                    {
+                        let cur_full = Nibbles::unpack_array(&cur_key.0);
+                        observe_proof_target(
+                            &self.arena,
+                            self.buffers.cursor.head().map(|entry| (entry.index, 0)),
+                            &cur_full,
+                            &[],
+                        );
+                    }
+                    self.required_proofs.push((idx, ArenaRequiredProof { key: cur_key, parent }));
+                    idx += 1;
+                    if idx >= sorted_updates.len() ||
+                        !b256_shares_nibble_prefix(&key, &sorted_updates[idx].0, prefix_nibbles)
+                    {
+                        break;
+                    }
+                }
+                continue;
+            }
 
             // If the path hits a blinded node, request a proof regardless of update type.
             if let SeekResult::Blinded { logical_len, .. } = find_result {
@@ -977,8 +1104,22 @@ impl ArenaSparseSubtrie {
         while node_idx < nodes.len() {
             let find_result =
                 self.buffers.cursor.seek_for_reveal(&self.arena, &nodes[node_idx].path);
-            if let SeekResult::Blinded { logical_len, branch_idx, dense_child_idx } = find_result {
-                let is_ext = matches!(nodes[node_idx].node, TrieNode::Extension(_));
+            if let SeekResult::BlindedExtension { logical_len } = find_result {
+                if nodes[node_idx].path.len() == logical_len as usize {
+                    let ext_idx = self.buffers.cursor.head().expect("cursor is non-empty").index;
+                    ArenaParallelSparseTrie::reveal_extension_branch(
+                        &mut self.arena,
+                        ext_idx,
+                        &mut nodes[node_idx],
+                    );
+                }
+                node_idx += 1;
+            } else if let SeekResult::Blinded { logical_len, branch_idx, dense_child_idx } =
+                find_result
+            {
+                let is_ext = nodes
+                    .get(node_idx + 1)
+                    .is_some_and(|child| is_extension_child_proof(&nodes[node_idx], child));
                 let next_idx = node_idx + 1 + usize::from(is_ext);
                 let child_idx = if is_ext {
                     let (left, right) = nodes.split_at_mut(node_idx + 1);
@@ -1050,8 +1191,23 @@ impl ArenaSparseSubtrie {
             let cur_idx = entry.idx as usize;
             let find_result =
                 self.buffers.cursor.seek_for_reveal(&self.arena, &nodes[cur_idx].path);
-            if let SeekResult::Blinded { logical_len, branch_idx, dense_child_idx } = find_result {
-                let is_ext = entry.is_ext();
+            if let SeekResult::BlindedExtension { logical_len } = find_result {
+                if nodes[cur_idx].path.len() == logical_len as usize {
+                    let ext_idx = self.buffers.cursor.head().expect("cursor is non-empty").index;
+                    ArenaParallelSparseTrie::reveal_extension_branch(
+                        &mut self.arena,
+                        ext_idx,
+                        &mut nodes[cur_idx],
+                    );
+                }
+                pos += 1;
+            } else if let SeekResult::Blinded { logical_len, branch_idx, dense_child_idx } =
+                find_result
+            {
+                let is_ext = entry.is_ext() &&
+                    order.get(pos + 1).is_some_and(|child| {
+                        is_extension_child_proof(&nodes[cur_idx], &nodes[child.idx as usize])
+                    });
                 let next_pos = pos + 1 + usize::from(is_ext);
                 let child_idx = if is_ext {
                     let ext_idx = order[pos + 1].idx as usize;
@@ -1368,6 +1524,7 @@ impl ArenaParallelSparseTrie {
         self.recycle_subtrie_from_idx(subtrie_idx);
 
         trace!(target: TRACE_TARGET, "Unwrapping empty subtrie, removing child slot");
+        *node_state_mut(&mut self.upper_arena, parent_idx) = ArenaSparseNodeState::Dirty;
         let parent_branch = branch_data_mut(&mut self.upper_arena, parent_idx);
         let child_idx = BranchChildIdx::new(parent_branch.state_mask, child_nibble)
             .expect("child nibble not found in parent state_mask");
@@ -1456,6 +1613,7 @@ impl ArenaParallelSparseTrie {
                     self.upper_arena.remove(branch_child_idx);
                 }
                 let parent_idx = cursor.head().expect("cursor is non-empty").index;
+                *node_state_mut(&mut self.upper_arena, parent_idx) = ArenaSparseNodeState::Dirty;
                 let parent_branch = branch_data_mut(&mut self.upper_arena, parent_idx);
                 let child_idx = BranchChildIdx::new(parent_branch.state_mask, branch_nibble)
                     .expect("child nibble not found in parent state_mask");
@@ -1492,6 +1650,8 @@ impl ArenaParallelSparseTrie {
 
             if is_empty_subtrie {
                 self.recycle_subtrie_from_idx(child_idx);
+                *node_state_mut(&mut self.upper_arena, branch_node_idx) =
+                    ArenaSparseNodeState::Dirty;
                 let branch = branch_data_mut(&mut self.upper_arena, branch_node_idx);
                 branch.children.remove(0);
                 branch.unset_child_bit(remaining_nibble);
@@ -1655,6 +1815,23 @@ impl ArenaParallelSparseTrie {
             branch_idx: Index,
             logical_path: Nibbles,
             was_dirty: bool,
+            /// Whether the branch or its wrapping extension was modified in this epoch.
+            bump_epoch: bool,
+        }
+
+        /// Returns the epoch of an extension re-encoded over an unchanged backing branch.
+        /// A deferred collapse can change the key while the backing branch stays cached or
+        /// opaque, and the branch epoch may include changes to descendants since removed.
+        fn extension_epoch(
+            state: &ArenaSparseNodeState,
+            branch_epoch: TrieNodeEpoch,
+            new_epoch: TrieNodeEpoch,
+        ) -> TrieNodeEpoch {
+            if matches!(state, ArenaSparseNodeState::Dirty) {
+                branch_epoch.max(new_epoch)
+            } else {
+                branch_epoch
+            }
         }
 
         struct DfsFrame {
@@ -1669,6 +1846,9 @@ impl ArenaParallelSparseTrie {
         debug_assert!(targets.len() <= u16::MAX as usize);
 
         let mut pending_leaves: SmallVec<[HashTag; 32]> = SmallVec::new();
+        // Uncached extensions over a cached or blinded backing branch, with the branch's RLP.
+        // They depend on no other pending node, so they are hashed alongside the leaves.
+        let mut pending_direct_exts: SmallVec<[(HashTag, RlpNode); 8]> = SmallVec::new();
         let mut raw_branches: SmallVec<[(u8, PendingBranch); 64]> = SmallVec::new();
         let mut dfs_stack: SmallVec<[DfsFrame; 32]> = SmallVec::new();
         let mut level_counts = [0usize; 65];
@@ -1715,12 +1895,38 @@ impl ArenaParallelSparseTrie {
                     }
                     (root, b.state_mask.get(), None)
                 }
-                ArenaSparseNode::Extension { key, child } => {
-                    let b = arena[*child].branch_ref();
-                    if matches!(b.state, ArenaSparseNodeState::Cached { .. }) {
+                ArenaSparseNode::Extension { key, child, state } => {
+                    let cached_branch = match child {
+                        ExtensionChild::Blinded(rlp_node) => {
+                            Some((rlp_node, TrieNodeEpoch::UNMODIFIED))
+                        }
+                        ExtensionChild::Revealed(child) => {
+                            match &arena[*child].branch_ref().state {
+                                ArenaSparseNodeState::Cached { rlp_node, epoch } => {
+                                    Some((rlp_node, *epoch))
+                                }
+                                _ => None,
+                            }
+                        }
+                    };
+                    if let Some((branch_rlp, branch_epoch)) = cached_branch {
+                        if !matches!(state, ArenaSparseNodeState::Cached { .. }) {
+                            pending_direct_exts.push((
+                                HashTag {
+                                    target_idx,
+                                    is_extension: true,
+                                    node_idx: root,
+                                    branch_idx: root,
+                                    epoch: extension_epoch(state, branch_epoch, new_epoch),
+                                },
+                                branch_rlp.clone(),
+                            ));
+                        }
                         continue;
                     }
-                    (*child, b.state_mask.get(), Some(*key))
+                    let child =
+                        child.revealed_index().expect("uncached backing branch is revealed");
+                    (child, arena[child].branch_ref().state_mask.get(), Some(*key))
                 }
                 ArenaSparseNode::Subtrie(_) |
                 ArenaSparseNode::TakenSubtrie |
@@ -1809,12 +2015,48 @@ impl ArenaParallelSparseTrie {
                                 break;
                             }
                         }
-                        ArenaSparseNode::Extension { key, child: ext_branch_idx } => {
+                        ArenaSparseNode::Extension { key, child: ext_child, state: ext_state } => {
+                            let ext_branch_idx = match ext_child {
+                                ExtensionChild::Revealed(idx) => idx,
+                                ExtensionChild::Blinded(rlp_node) => {
+                                    // A blinded backing branch's reference is known and clean.
+                                    if !matches!(ext_state, ArenaSparseNodeState::Cached { .. }) {
+                                        pending_direct_exts.push((
+                                            HashTag {
+                                                target_idx,
+                                                is_extension: true,
+                                                node_idx: child_idx,
+                                                branch_idx: child_idx,
+                                                epoch: extension_epoch(
+                                                    ext_state,
+                                                    TrieNodeEpoch::UNMODIFIED,
+                                                    new_epoch,
+                                                ),
+                                            },
+                                            rlp_node.clone(),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                            };
                             let cb = match &nodes[ext_branch_idx.get()] {
                                 ArenaSparseNode::Branch(b) => b,
                                 other => panic!("extension child must be Branch, got {other:?}"),
                             };
-                            if !matches!(cb.state, ArenaSparseNodeState::Cached { .. }) {
+                            if let ArenaSparseNodeState::Cached { rlp_node, epoch } = &cb.state {
+                                if !matches!(ext_state, ArenaSparseNodeState::Cached { .. }) {
+                                    pending_direct_exts.push((
+                                        HashTag {
+                                            target_idx,
+                                            is_extension: true,
+                                            node_idx: child_idx,
+                                            branch_idx: child_idx,
+                                            epoch: extension_epoch(ext_state, *epoch, new_epoch),
+                                        },
+                                        rlp_node.clone(),
+                                    ));
+                                }
+                            } else {
                                 let parent_len = frame.logical_path_len;
                                 let child_len = parent_len + 1 + key.len() as u8;
                                 let child_mask = cb.state_mask.get();
@@ -1854,6 +2096,12 @@ impl ArenaParallelSparseTrie {
                     if was_dirty {
                         dirty_branch_count += 1;
                     }
+                    let bump_epoch = was_dirty ||
+                        (finished.node_idx != finished.branch_idx &&
+                            matches!(
+                                nodes[finished.node_idx.get()].state_ref(),
+                                Some(ArenaSparseNodeState::Dirty)
+                            ));
                     let logical_path = if record_updates && was_dirty {
                         cur_path.slice_unchecked(0, finished.logical_path_len as usize)
                     } else {
@@ -1872,6 +2120,7 @@ impl ArenaParallelSparseTrie {
                             branch_idx: finished.branch_idx,
                             logical_path,
                             was_dirty,
+                            bump_epoch,
                         },
                     ));
                     if let Some(parent) = dfs_stack.last_mut() {
@@ -1884,11 +2133,34 @@ impl ArenaParallelSparseTrie {
             }
         }
 
-        if pending_leaves.is_empty() && raw_branches.is_empty() {
+        if pending_leaves.is_empty() && pending_direct_exts.is_empty() && raw_branches.is_empty() {
             return;
         }
 
         let mut batcher = KeccakBatcher::<HashTag>::new();
+        let mut ext_buf = [0u8; 80];
+
+        // Phase 1a: Encode extensions whose backing branch is cached or blinded. Their hashes are
+        // flushed with the leaves below, before any pending branch reads them.
+        for (ext_tag, branch_rlp_node) in pending_direct_exts.drain(..) {
+            let ext_rlp = {
+                let key = targets[ext_tag.target_idx as usize].arena[ext_tag.node_idx]
+                    .extension_key()
+                    .expect("extension node must have extension key");
+                encode_extension_rlp(key, branch_rlp_node.as_slice(), &mut ext_buf)
+            };
+            if ext_rlp.len() < 32 {
+                let rlp_node = RlpNode::from_raw(ext_rlp).expect("ext rlp < 32");
+                *targets[ext_tag.target_idx as usize].arena[ext_tag.node_idx].state_mut() =
+                    ArenaSparseNodeState::Cached { rlp_node, epoch: ext_tag.epoch };
+            } else {
+                batcher.push(ext_rlp, ext_tag, &mut |done, hash| {
+                    let rlp_node = RlpNode::word_rlp(&hash);
+                    *targets[done.target_idx as usize].arena[done.node_idx].state_mut() =
+                        ArenaSparseNodeState::Cached { rlp_node, epoch: done.epoch };
+                });
+            }
+        }
 
         // Phase 1: Batch-hash all uncached leaves across all targets.
         if !pending_leaves.is_empty() {
@@ -1923,12 +2195,12 @@ impl ArenaParallelSparseTrie {
                     }
                 }
             }
-            batcher.flush(&mut |done, hash| {
-                let rlp_node = RlpNode::word_rlp(&hash);
-                *targets[done.target_idx as usize].arena.nodes_slice_mut()[done.node_idx.get()]
-                    .state_mut() = ArenaSparseNodeState::Cached { rlp_node, epoch: done.epoch };
-            });
         }
+        batcher.flush(&mut |done, hash| {
+            let rlp_node = RlpNode::word_rlp(&hash);
+            *targets[done.target_idx as usize].arena.nodes_slice_mut()[done.node_idx.get()]
+                .state_mut() = ArenaSparseNodeState::Cached { rlp_node, epoch: done.epoch };
+        });
 
         if raw_branches.is_empty() {
             return;
@@ -1981,7 +2253,6 @@ impl ArenaParallelSparseTrie {
         // Phase 2: Hash branches bottom-up level by level, then any wrapping extensions.
         let mut pending_exts: SmallVec<[(HashTag, RlpNode); 16]> = SmallVec::new();
         let mut branch_buf = [0u8; 560];
-        let mut ext_buf = [0u8; 80];
         const EMPTY_RLP_U64: u64 = 0x8080_8080_8080_8080;
 
         for h in 0..=max_height {
@@ -2006,7 +2277,7 @@ impl ArenaParallelSparseTrie {
 
                     let mut pos = 3usize;
                     let mut node_epoch =
-                        if pb.was_dirty { new_epoch } else { TrieNodeEpoch::UNMODIFIED };
+                        if pb.bump_epoch { new_epoch } else { TrieNodeEpoch::UNMODIFIED };
                     let mut hash_mask_bits = 0u16;
                     let mut tree_mask_bits = 0u16;
                     let mut compact_hashes = [MaybeUninit::<B256>::uninit(); 16];
@@ -2073,26 +2344,28 @@ impl ArenaParallelSparseTrie {
                                         !child_b.branch_masks.is_empty(),
                                     )
                                 }
-                                ArenaSparseNode::Extension { child: ext_child, .. } => {
-                                    let child_b = match &nodes[ext_child.get()] {
-                                        ArenaSparseNode::Branch(b) => b,
-                                        other => {
-                                            panic!("extension child must be Branch, got {other:?}")
+                                ArenaSparseNode::Extension { child: ext_child, state, .. } => {
+                                    let ArenaSparseNodeState::Cached { rlp_node, epoch } = state
+                                    else {
+                                        panic!("extension must be cached after lower level");
+                                    };
+                                    let tree_bit = match ext_child {
+                                        ExtensionChild::Revealed(ext_child) => {
+                                            match &nodes[ext_child.get()] {
+                                                ArenaSparseNode::Branch(b) => {
+                                                    !b.branch_masks.is_empty()
+                                                }
+                                                other => panic!(
+                                                    "extension child must be Branch, got {other:?}"
+                                                ),
+                                            }
+                                        }
+                                        // An opaque backing branch keeps its persisted tree bit.
+                                        ExtensionChild::Blinded(_) => {
+                                            prev_branch_masks.tree_mask.is_bit_set(nibble)
                                         }
                                     };
-                                    let ArenaSparseNodeState::Cached { rlp_node, epoch } =
-                                        &child_b.state
-                                    else {
-                                        panic!(
-                                            "extension branch child must be cached after lower level"
-                                        );
-                                    };
-                                    (
-                                        rlp_node.as_slice(),
-                                        *epoch,
-                                        false,
-                                        !child_b.branch_masks.is_empty(),
-                                    )
+                                    (rlp_node.as_slice(), *epoch, false, tree_bit)
                                 }
                                 ArenaSparseNode::Subtrie(subtrie) => {
                                     let Some(ArenaSparseNodeState::Cached { rlp_node, epoch }) =
@@ -2100,11 +2373,17 @@ impl ArenaParallelSparseTrie {
                                     else {
                                         panic!("subtrie root must be cached");
                                     };
+                                    let tree_bit =
+                                        if has_blinded_branch(&subtrie.arena, subtrie.root) {
+                                            prev_branch_masks.tree_mask.is_bit_set(nibble)
+                                        } else {
+                                            node_tree_mask_bit(&subtrie.arena, subtrie.root)
+                                        };
                                     (
                                         rlp_node.as_slice(),
                                         *epoch,
                                         subtrie.arena[subtrie.root].hash_mask_bit(),
-                                        node_tree_mask_bit(&subtrie.arena, subtrie.root),
+                                        tree_bit,
                                     )
                                 }
                                 ArenaSparseNode::TakenSubtrie |
@@ -2252,9 +2531,15 @@ impl ArenaParallelSparseTrie {
                     branch_idx: pb.branch_idx,
                     epoch: node_epoch,
                 };
+                // A backing branch caches its own RLP; its wrapping extension is encoded after.
                 if branch_rlp.len() < 32 {
                     let rlp_node = RlpNode::from_raw(branch_rlp).expect("branch rlp < 32");
                     if tag.is_extension {
+                        targets[tag.target_idx as usize].arena[tag.branch_idx].branch_mut().state =
+                            ArenaSparseNodeState::Cached {
+                                rlp_node: rlp_node.clone(),
+                                epoch: tag.epoch,
+                            };
                         pending_exts.push((tag, rlp_node));
                     } else {
                         targets[tag.target_idx as usize].arena[tag.branch_idx].branch_mut().state =
@@ -2264,6 +2549,12 @@ impl ArenaParallelSparseTrie {
                     batcher.push(branch_rlp, tag, &mut |done, hash| {
                         let rlp_node = RlpNode::word_rlp(&hash);
                         if done.is_extension {
+                            targets[done.target_idx as usize].arena[done.branch_idx]
+                                .branch_mut()
+                                .state = ArenaSparseNodeState::Cached {
+                                rlp_node: rlp_node.clone(),
+                                epoch: done.epoch,
+                            };
                             pending_exts.push((done, rlp_node));
                         } else {
                             targets[done.target_idx as usize].arena[done.branch_idx]
@@ -2278,6 +2569,11 @@ impl ArenaParallelSparseTrie {
             batcher.flush(&mut |done, hash| {
                 let rlp_node = RlpNode::word_rlp(&hash);
                 if done.is_extension {
+                    targets[done.target_idx as usize].arena[done.branch_idx].branch_mut().state =
+                        ArenaSparseNodeState::Cached {
+                            rlp_node: rlp_node.clone(),
+                            epoch: done.epoch,
+                        };
                     pending_exts.push((done, rlp_node));
                 } else {
                     targets[done.target_idx as usize].arena[done.branch_idx].branch_mut().state =
@@ -2295,23 +2591,19 @@ impl ArenaParallelSparseTrie {
                     };
                     if ext_rlp.len() < 32 {
                         let rlp_node = RlpNode::from_raw(ext_rlp).expect("ext rlp < 32");
-                        targets[ext_tag.target_idx as usize].arena[ext_tag.branch_idx]
-                            .branch_mut()
-                            .state =
+                        *targets[ext_tag.target_idx as usize].arena[ext_tag.node_idx].state_mut() =
                             ArenaSparseNodeState::Cached { rlp_node, epoch: ext_tag.epoch };
                     } else {
                         batcher.push(ext_rlp, ext_tag, &mut |done, hash| {
                             let rlp_node = RlpNode::word_rlp(&hash);
-                            targets[done.target_idx as usize].arena[done.branch_idx]
-                                .branch_mut()
-                                .state =
+                            *targets[done.target_idx as usize].arena[done.node_idx].state_mut() =
                                 ArenaSparseNodeState::Cached { rlp_node, epoch: done.epoch };
                         });
                     }
                 }
                 batcher.flush(&mut |done, hash| {
                     let rlp_node = RlpNode::word_rlp(&hash);
-                    targets[done.target_idx as usize].arena[done.branch_idx].branch_mut().state =
+                    *targets[done.target_idx as usize].arena[done.node_idx].state_mut() =
                         ArenaSparseNodeState::Cached { rlp_node, epoch: done.epoch };
                 });
             }
@@ -2335,14 +2627,14 @@ impl ArenaParallelSparseTrie {
                     let remaining = full_path.slice_unchecked(path_offset, full_path.len());
                     return (remaining == *key).then_some(value);
                 }
-                ArenaSparseNode::Extension { key, child } => {
+                ArenaSparseNode::Extension { key, child, .. } => {
                     let logical_end = path_offset + key.len();
                     if full_path.len() <= logical_end ||
                         full_path.slice_unchecked(path_offset, logical_end) != *key
                     {
                         return None;
                     }
-                    current = *child;
+                    current = child.revealed_index()?;
                     path_offset = logical_end;
                 }
                 ArenaSparseNode::Branch(b) => {
@@ -2400,14 +2692,24 @@ impl ArenaParallelSparseTrie {
                     }
                     return Ok(LeafLookup::Exists);
                 }
-                ArenaSparseNode::Extension { key, child } => {
+                ArenaSparseNode::Extension { key, child, .. } => {
                     let logical_end = path_offset + key.len();
                     if full_path.len() <= logical_end ||
                         full_path.slice(path_offset..logical_end) != *key
                     {
                         return Ok(LeafLookup::NonExistent);
                     }
-                    current = *child;
+                    match child {
+                        ExtensionChild::Revealed(index) => current = *index,
+                        ExtensionChild::Blinded(rlp_node) => {
+                            return Err(LeafLookupError::BlindedNode {
+                                path: full_path.slice(..logical_end),
+                                hash: rlp_node
+                                    .as_hash()
+                                    .unwrap_or_else(|| keccak256(rlp_node.as_slice())),
+                            })
+                        }
+                    }
                     path_offset = logical_end;
                 }
                 ArenaSparseNode::Branch(b) => {
@@ -2500,14 +2802,17 @@ impl ArenaParallelSparseTrie {
                 };
                 was_clean
             }
-            ArenaSparseNode::Extension { child, .. } => {
+            ArenaSparseNode::Extension { child: ExtensionChild::Revealed(child), .. } => {
                 if old_child_suffix.is_empty() {
                     let branch = arena.remove(child).expect("extension child exists");
                     arena[old_child_idx] = branch;
                     *arena[old_child_idx].state_mut() = ArenaSparseNodeState::Dirty;
                 } else {
-                    arena[old_child_idx] =
-                        ArenaSparseNode::Extension { key: old_child_suffix, child };
+                    arena[old_child_idx] = ArenaSparseNode::Extension {
+                        key: old_child_suffix,
+                        child: ExtensionChild::Revealed(child),
+                        state: ArenaSparseNodeState::Dirty,
+                    };
                     *arena[child].state_mut() = ArenaSparseNodeState::Dirty;
                 }
                 // Branches don't contribute to num_dirty_leaves.
@@ -2547,7 +2852,11 @@ impl ArenaParallelSparseTrie {
         let new_branch_idx = if short_key.is_empty() {
             branch_child_idx
         } else {
-            arena.insert(ArenaSparseNode::Extension { key: short_key, child: branch_child_idx })
+            arena.insert(ArenaSparseNode::Extension {
+                key: short_key,
+                child: ExtensionChild::Revealed(branch_child_idx),
+                state: ArenaSparseNodeState::Dirty,
+            })
         };
 
         cursor.replace_head_index(arena, root, new_branch_idx);
@@ -2582,7 +2891,7 @@ impl ArenaParallelSparseTrie {
         let head = cursor.head().expect("cursor is non-empty");
 
         match find_result {
-            SeekResult::Blinded { .. } => {
+            SeekResult::Blinded { .. } | SeekResult::BlindedExtension { .. } => {
                 unreachable!("Blinded case must be handled by caller")
             }
             SeekResult::EmptyRoot => {
@@ -2655,6 +2964,7 @@ impl ArenaParallelSparseTrie {
                     value: mem::take(value),
                 });
 
+                *node_state_mut(arena, head_idx) = ArenaSparseNodeState::Dirty;
                 let branch = branch_data_mut(arena, head_idx);
                 branch.set_child(child_nibble, BranchChild::revealed(new_leaf));
                 cursor.mark_head_dirty();
@@ -2699,7 +3009,9 @@ impl ArenaParallelSparseTrie {
         updates: &mut Option<SparseTrieUpdates>,
     ) -> (RemoveLeafResult, SubtrieCounterDeltas) {
         match find_result {
-            SeekResult::Blinded { .. } | SeekResult::RevealedSubtrie => {
+            SeekResult::Blinded { .. } |
+            SeekResult::BlindedExtension { .. } |
+            SeekResult::RevealedSubtrie => {
                 unreachable!("Blinded/RevealedSubtrie must be handled by caller")
             }
             SeekResult::EmptyRoot | SeekResult::Diverged | SeekResult::NoChild { .. } => {
@@ -2724,20 +3036,29 @@ impl ArenaParallelSparseTrie {
                     let parent_branch = branch_data(arena, parent_idx);
 
                     if parent_branch.state_mask.count_bits() == 2 &&
-                        parent_branch.sibling_child(child_nibble).is_blinded()
+                        child_needs_collapse_proof(
+                            arena,
+                            parent_branch.sibling_child(child_nibble),
+                        )
                     {
                         let sibling_nibble = parent_branch
                             .state_mask
                             .iter()
                             .find(|&n| n != child_nibble)
                             .expect("branch has two children");
+                        let parent_logical_len = cursor.parent_logical_branch_path(arena).len();
                         let mut sibling_path = cursor.parent_logical_branch_path(arena);
                         sibling_path.push_unchecked(sibling_nibble);
+                        extend_blinded_branch_path(
+                            arena,
+                            parent_branch.sibling_child(child_nibble),
+                            &mut sibling_path,
+                        );
                         trace!(target: TRACE_TARGET, ?full_path, ?sibling_path, "Removal would collapse branch onto blinded sibling, requesting proof");
                         #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
                         observe_proof_target(
                             arena,
-                            Some((parent_idx, sibling_path.len() - 1)),
+                            Some((parent_idx, parent_logical_len)),
                             &sibling_path,
                             &[],
                         );
@@ -2745,12 +3066,7 @@ impl ArenaParallelSparseTrie {
                             RemoveLeafResult::NeedsProof {
                                 key,
                                 proof_key: Self::nibbles_to_padded_b256(&sibling_path),
-                                parent: ProofV2TargetParent::new(
-                                    sibling_path
-                                        .len()
-                                        .checked_sub(1)
-                                        .expect("sibling path has a child nibble"),
-                                ),
+                                parent: ProofV2TargetParent::new(parent_logical_len),
                             },
                             SubtrieCounterDeltas::default(),
                         );
@@ -2788,6 +3104,7 @@ impl ArenaParallelSparseTrie {
 
                 // Remove the leaf from the arena and from the parent's children.
                 arena.remove(head_idx);
+                *node_state_mut(arena, parent_idx) = ArenaSparseNodeState::Dirty;
                 let parent_branch = branch_data_mut(arena, parent_idx);
                 parent_branch.remove_child(child_nibble);
                 cursor.mark_head_dirty();
@@ -2853,7 +3170,7 @@ impl ArenaParallelSparseTrie {
             return None;
         }
 
-        if !parent_branch.sibling_child(child_nibble).is_blinded() {
+        if !child_needs_collapse_proof(arena, parent_branch.sibling_child(child_nibble)) {
             return None;
         }
 
@@ -2862,21 +3179,25 @@ impl ArenaParallelSparseTrie {
             .iter()
             .find(|&n| n != child_nibble)
             .expect("branch has two children");
+        let parent_logical_len = cursor.parent_logical_branch_path(arena).len();
         let mut sibling_path = cursor.parent_logical_branch_path(arena);
         sibling_path.push_unchecked(sibling_nibble);
+        extend_blinded_branch_path(
+            arena,
+            parent_branch.sibling_child(child_nibble),
+            &mut sibling_path,
+        );
 
         #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
         observe_proof_target(
             arena,
-            Some((parent_entry.index, sibling_path.len() - 1)),
+            Some((parent_entry.index, parent_logical_len)),
             &sibling_path,
             &[],
         );
         Some(ArenaRequiredProof {
             key: Self::nibbles_to_padded_b256(&sibling_path),
-            parent: ProofV2TargetParent::new(
-                sibling_path.len().checked_sub(1).expect("sibling path has a child nibble"),
-            ),
+            parent: ProofV2TargetParent::new(parent_logical_len),
         })
     }
 
@@ -2955,18 +3276,27 @@ impl ArenaParallelSparseTrie {
                 };
                 (child_idx, was_clean)
             }
-            ArenaSparseNode::Extension { key, child } => {
+            ArenaSparseNode::Extension { key, child, .. } => {
                 let mut new_key = prefix;
                 new_key.extend(&key);
-                arena[child_idx] = ArenaSparseNode::Extension { key: new_key, child };
-                *arena[child].state_mut() = ArenaSparseNodeState::Dirty;
+                if let Some(index) = child.revealed_index() {
+                    *arena[index].state_mut() = ArenaSparseNodeState::Dirty;
+                }
+                arena[child_idx] = ArenaSparseNode::Extension {
+                    key: new_key,
+                    child,
+                    state: ArenaSparseNodeState::Dirty,
+                };
                 (child_idx, false)
             }
             ArenaSparseNode::Branch(branch) => {
                 let new_branch_idx = arena.insert(ArenaSparseNode::Branch(branch));
                 *arena[new_branch_idx].state_mut() = ArenaSparseNodeState::Dirty;
-                arena[child_idx] =
-                    ArenaSparseNode::Extension { key: prefix, child: new_branch_idx };
+                arena[child_idx] = ArenaSparseNode::Extension {
+                    key: prefix,
+                    child: ExtensionChild::Revealed(new_branch_idx),
+                    state: ArenaSparseNodeState::Dirty,
+                };
                 (child_idx, false)
             }
             ArenaSparseNode::Subtrie(mut subtrie) => {
@@ -2977,14 +3307,24 @@ impl ArenaParallelSparseTrie {
                 match root_node {
                     ArenaSparseNode::Branch(branch) => {
                         let child = subtrie.arena.insert(ArenaSparseNode::Branch(branch));
-                        subtrie.arena[root] = ArenaSparseNode::Extension { key: prefix, child };
+                        subtrie.arena[root] = ArenaSparseNode::Extension {
+                            key: prefix,
+                            child: ExtensionChild::Revealed(child),
+                            state: ArenaSparseNodeState::Dirty,
+                        };
                         *subtrie.arena[child].state_mut() = ArenaSparseNodeState::Dirty;
                     }
-                    ArenaSparseNode::Extension { key, child } => {
+                    ArenaSparseNode::Extension { key, child, .. } => {
                         let mut new_key = prefix;
                         new_key.extend(&key);
-                        subtrie.arena[root] = ArenaSparseNode::Extension { key: new_key, child };
-                        *subtrie.arena[child].state_mut() = ArenaSparseNodeState::Dirty;
+                        if let Some(index) = child.revealed_index() {
+                            *subtrie.arena[index].state_mut() = ArenaSparseNodeState::Dirty;
+                        }
+                        subtrie.arena[root] = ArenaSparseNode::Extension {
+                            key: new_key,
+                            child,
+                            state: ArenaSparseNodeState::Dirty,
+                        };
                     }
                     ArenaSparseNode::Leaf { key, value, state } => {
                         let mut new_key = prefix;
@@ -3040,7 +3380,9 @@ impl ArenaParallelSparseTrie {
                 }
                 (leaves, dirty)
             }
-            ArenaSparseNode::Extension { child, .. } => Self::count_leaves_and_dirty(arena, *child),
+            ArenaSparseNode::Extension { child: ExtensionChild::Revealed(child), .. } => {
+                Self::count_leaves_and_dirty(arena, *child)
+            }
             _ => (0, 0),
         }
     }
@@ -3116,7 +3458,7 @@ impl ArenaParallelSparseTrie {
     /// table. `node` must already be detached from `src`.
     fn migrate_children(dst: &mut NodeArena, src: &mut NodeArena, node: &mut ArenaSparseNode) {
         match node {
-            ArenaSparseNode::Extension { child, .. } => {
+            ArenaSparseNode::Extension { child: ExtensionChild::Revealed(child), .. } => {
                 *child = Self::migrate_nodes(dst, src, *child, None);
             }
             ArenaSparseNode::Branch(branch) => {
@@ -3210,21 +3552,12 @@ impl ArenaParallelSparseTrie {
                 }
                 rlp_node
             }
-            ArenaSparseNode::Extension { child, .. } => {
-                pruned += 1;
-                let ArenaSparseNode::Branch(b) =
-                    self.upper_arena.remove(child).expect("extension child exists")
-                else {
-                    panic!("extension child must be Branch");
-                };
-                let ArenaSparseNodeState::Cached { rlp_node, .. } = b.state else {
+            ArenaSparseNode::Extension { child, state, .. } => {
+                let ArenaSparseNodeState::Cached { rlp_node, .. } = state else {
                     panic!("prune must run after hashing");
                 };
-                for c in &b.children {
-                    match c.revealed_index() {
-                        Some(ci) => stack.push(ci),
-                        None => self.upper_arena.free_blinded(*c),
-                    }
+                if let ExtensionChild::Revealed(child) = child {
+                    stack.push(child);
                 }
                 rlp_node
             }
@@ -3241,7 +3574,9 @@ impl ArenaParallelSparseTrie {
                 ArenaSparseNode::Leaf { .. } => pruned += 1,
                 ArenaSparseNode::Extension { child, .. } => {
                     pruned += 1;
-                    stack.push(child);
+                    if let ExtensionChild::Revealed(child) = child {
+                        stack.push(child);
+                    }
                 }
                 ArenaSparseNode::Branch(b) => {
                     pruned += 1;
@@ -3257,6 +3592,29 @@ impl ArenaParallelSparseTrie {
         }
 
         (rlp_node, pruned)
+    }
+
+    /// Hydrates the blinded backing branch of the extension at `ext_idx` from a branch proof at
+    /// the extension's logical branch path. The branch is cached with the reference the extension
+    /// already holds, so hydration does not change the extension's cached RLP or epoch.
+    fn reveal_extension_branch(arena: &mut NodeArena, ext_idx: Index, node: &mut ProofTrieNode) {
+        if !matches!(node.node, TrieNode::Branch(_)) {
+            return;
+        }
+        let ArenaSparseNode::Extension { child: ExtensionChild::Blinded(rlp_node), .. } =
+            &arena[ext_idx]
+        else {
+            return;
+        };
+        trace!(target: TRACE_TARGET, path = ?node.path, ?rlp_node, "Revealing extension branch");
+        let state = ArenaSparseNodeState::Cached {
+            rlp_node: rlp_node.clone(),
+            epoch: TrieNodeEpoch::UNMODIFIED,
+        };
+        let branch = ArenaSparseNode::from_proof_node_in_place(arena, node, None, state);
+        let child_idx = arena.insert(branch);
+        let ArenaSparseNode::Extension { child, .. } = &mut arena[ext_idx] else { unreachable!() };
+        *child = ExtensionChild::Revealed(child_idx);
     }
 
     /// Reveals a single blinded proof node using the pre-located parent branch and dense child
@@ -3315,7 +3673,7 @@ impl ArenaParallelSparseTrie {
             return;
         }
         match &arena[idx] {
-            ArenaSparseNode::Extension { child, .. } => {
+            ArenaSparseNode::Extension { child: ExtensionChild::Revealed(child), .. } => {
                 Self::collect_reachable_nodes(arena, *child, reachable);
             }
             ArenaSparseNode::Branch(b) => {
@@ -3456,10 +3814,24 @@ impl SparseTrie for ArenaParallelSparseTrie {
             let find_result = cursor.seek_for_reveal(&self.upper_arena, &nodes[cur_idx].path);
 
             match find_result {
+                SeekResult::BlindedExtension { logical_len } => {
+                    if nodes[cur_idx].path.len() == logical_len as usize {
+                        let ext_idx = cursor.head().expect("cursor is non-empty").index;
+                        Self::reveal_extension_branch(
+                            &mut self.upper_arena,
+                            ext_idx,
+                            &mut nodes[cur_idx],
+                        );
+                    }
+                    pos += 1;
+                }
                 SeekResult::Blinded { logical_len, branch_idx, dense_child_idx } => {
                     // Save the proof node's path before reveal_node consumes it.
                     let child_path = nodes[cur_idx].path;
-                    let is_ext = entry.is_ext();
+                    let is_ext = entry.is_ext() &&
+                        order.get(pos + 1).is_some_and(|child| {
+                            is_extension_child_proof(&nodes[cur_idx], &nodes[child.idx as usize])
+                        });
                     let next_pos = pos + 1 + usize::from(is_ext);
                     let child_idx = if is_ext {
                         let ext_idx = order[pos + 1].idx as usize;
@@ -3906,17 +4278,16 @@ impl SparseTrie for ArenaParallelSparseTrie {
                             Action::Descend(child_idx)
                         }
                     }
-                    ArenaSparseNode::Extension { child: ext_b, .. } => {
-                        let ext_b = *ext_b;
-                        let ArenaSparseNodeState::Cached { epoch, .. } =
-                            self.upper_arena[ext_b].branch_ref().state
-                        else {
+                    ArenaSparseNode::Extension { child: ext_b, state, .. } => {
+                        let ArenaSparseNodeState::Cached { epoch, .. } = *state else {
                             panic!("prune must run after hashing");
                         };
                         if epoch.should_prune(prune_before) {
                             Action::Prune
-                        } else {
+                        } else if let Some(ext_b) = ext_b.revealed_index() {
                             Action::Descend(ext_b)
+                        } else {
+                            Action::Keep
                         }
                     }
                     other => panic!("unexpected upper node in prune: {other:?}"),
@@ -4027,7 +4398,61 @@ impl SparseTrie for ArenaParallelSparseTrie {
 
             let find_result = cursor.seek(&mut self.upper_arena, &full_path);
 
+            // Splitting an extension with a blinded backing branch needs the branch's masks.
+            if split_needs_proof(&self.upper_arena, &cursor, &find_result, &sorted[update_idx].1) {
+                let parent = blinded_proof_parent(&self.upper_arena, &cursor);
+                let proof_key = Self::nibbles_to_padded_b256(
+                    &cursor.head_logical_branch_path(&self.upper_arena),
+                );
+                trace!(target: TRACE_TARGET, ?key, ?parent, "Update splits opaque extension, requesting proof");
+                #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+                observe_proof_target(
+                    &self.upper_arena,
+                    cursor.head().map(|entry| (entry.index, 0)),
+                    &full_path,
+                    &taken,
+                );
+                proof_required_fn(proof_key, parent);
+                let update = mem::replace(&mut sorted[update_idx].1, LeafUpdate::Touched);
+                updates.insert(key, update);
+                update_idx += 1;
+                continue;
+            }
+
             match find_result {
+                // Below an extension's blinded backing branch — request proofs for every update
+                // under that branch regardless of update type.
+                SeekResult::BlindedExtension { logical_len } => {
+                    let parent = blinded_proof_parent(&self.upper_arena, &cursor);
+                    let prefix_nibbles = logical_len as usize;
+                    loop {
+                        let cur_key = sorted[update_idx].0;
+                        #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+                        {
+                            let cur_full = Nibbles::unpack_array(&cur_key.0);
+                            observe_proof_target(
+                                &self.upper_arena,
+                                cursor.head().map(|entry| (entry.index, 0)),
+                                &cur_full,
+                                &taken,
+                            );
+                        }
+                        proof_required_fn(cur_key, parent);
+                        let update = mem::replace(&mut sorted[update_idx].1, LeafUpdate::Touched);
+                        updates.insert(cur_key, update);
+                        update_idx += 1;
+                        if update_idx >= sorted.len() ||
+                            !b256_shares_nibble_prefix(
+                                &key,
+                                &sorted[update_idx].0,
+                                prefix_nibbles,
+                            )
+                        {
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 // Blinded — request a proof regardless of update type.
                 SeekResult::Blinded { logical_len, .. } => {
                     let logical_len = logical_len as usize;
@@ -4107,8 +4532,10 @@ impl SparseTrie for ArenaParallelSparseTrie {
                             .filter(|(_, u)| u.is_changed())
                             .all(|(_, u)| matches!(u, LeafUpdate::Changed(v) if v.is_empty()));
 
+                    // Keep opaque extension roots visible to sibling collapse proof checks.
                     if (num_subtrie_updates >= threshold || parallelize_distributed_updates) &&
-                        !might_empty_subtrie
+                        !might_empty_subtrie &&
+                        !has_blinded_branch(&self.upper_arena, child_idx)
                     {
                         // Take subtrie for parallel update.
                         trace!(target: TRACE_TARGET, ?subtrie_root_path, num_subtrie_updates, "Taking subtrie for parallel update");
