@@ -287,7 +287,7 @@ mod tests {
     use reth_trie_sparse::{RevealableSparseTrie, SparseTrie, TrieNodeEpoch};
     use std::collections::BTreeMap;
 
-    #[test]
+    #[reth_concurrency::test]
     fn empty_storage_targets_retain_only_extension_root() {
         let harness = TrieTestHarness::new(BTreeMap::from([
             (B256::right_padding_from(&[0x34, 0x30]), U256::ONE),
