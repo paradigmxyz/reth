@@ -3,10 +3,10 @@ mod cursor;
 mod node_arena;
 mod nodes;
 
-// Require a custom cfg as well as `fuzz`: ordinary `--all-features` Clippy, udeps, doctests
-// and private docs must not instantiate the 28,674-function coverage bank. Enable explicitly
-// with `RUSTFLAGS="--cfg reth_sparse_trie_coverage"` and `--features fuzz`.
-#[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+// Require an explicit cfg: ordinary `--all-features` Clippy, udeps, doctests and private
+// docs must not instantiate the 28,674-function coverage bank. Enable explicitly with
+// `RUSTFLAGS="--cfg reth_sparse_trie_coverage"`; the `fuzz` feature is not required.
+#[cfg(reth_sparse_trie_coverage)]
 mod sparse_guidance;
 
 use branch_child_idx::{BranchChildIdx, BranchChildIter};
@@ -40,7 +40,7 @@ const UPPER_TRIE_MAX_DEPTH: usize = 2;
 
 /// Reads revealed and leaf masks from live handles, including lower-subtrie roots.
 /// Taken update subtries have not been mutated yet, so their roots retain the observed shape.
-#[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+#[cfg(reth_sparse_trie_coverage)]
 fn coverage_branch_masks(
     arena: &NodeArena,
     branch: &ArenaSparseNodeBranch,
@@ -73,7 +73,7 @@ fn coverage_branch_masks(
 /// Observes a proof target at emission, before any mutation changes its logical parent.
 /// A blinded root or opaque backing branch has no revealed parent shape. Collapse parents contain
 /// only the current child and its blinded sibling, so they have no taken sibling to resolve.
-#[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+#[cfg(reth_sparse_trie_coverage)]
 fn observe_proof_target(
     arena: &NodeArena,
     parent: Option<(Index, usize)>,
@@ -108,7 +108,7 @@ fn observe_proof_target(
 }
 
 /// Observes a proof request without a revealed immediate branch neighborhood.
-#[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+#[cfg(reth_sparse_trie_coverage)]
 pub(crate) fn observe_blind_root_proof_target() {
     sparse_guidance::observe_proof_target(0, false, 0, 0, 0, 0);
 }
@@ -205,7 +205,7 @@ fn extend_blinded_branch_path(arena: &NodeArena, child: BranchChild, path: &mut 
 
 /// Sorts and compacts proof batches, which may combine overlapping calculator outputs.
 /// All records for a path describe the same node; keep any supplied persistence masks.
-fn sort_proof_nodes(nodes: &mut [ProofTrieNode]) -> &mut [ProofTrieNode] {
+pub(super) fn sort_proof_nodes(nodes: &mut [ProofTrieNode]) -> &mut [ProofTrieNode] {
     nodes.sort_unstable_by_key(|node| node.path);
     let mut len = 0;
     for index in 0..nodes.len() {
@@ -225,7 +225,7 @@ fn sort_proof_nodes(nodes: &mut [ProofTrieNode]) -> &mut [ProofTrieNode] {
 
 /// Reject a non-branch record at an extension's child path before changing the arena.
 /// A missing child is valid: its reference remains blinded until a later proof.
-fn validate_extension_child(
+pub(super) fn validate_extension_child(
     node: &ProofTrieNode,
     child: Option<&ProofTrieNode>,
 ) -> SparseTrieResult<()> {
@@ -245,7 +245,7 @@ fn validate_extension_child(
 }
 
 /// Takes an adjacent branch proof when it accompanies an extension.
-fn take_extension_child(nodes: &mut [ProofTrieNode], index: usize) -> Option<ProofTrieNode> {
+pub(super) fn take_extension_child(nodes: &mut [ProofTrieNode], index: usize) -> Option<ProofTrieNode> {
     let TrieNode::Extension(extension) = &nodes[index].node else { return None };
     nodes
         .get(index + 1)
@@ -615,9 +615,9 @@ impl ArenaSparseSubtrie {
                 } else {
                     key
                 };
-                #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+                #[cfg(reth_sparse_trie_coverage)]
                 let logical_len = self.buffers.cursor.head_logical_branch_path_len(&self.arena);
-                #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+                #[cfg(reth_sparse_trie_coverage)]
                 observe_proof_target(
                     &self.arena,
                     self.buffers.cursor.head().map(|entry| (entry.index, logical_len)),
@@ -1961,7 +1961,7 @@ impl ArenaParallelSparseTrie {
                             &mut sibling_path,
                         );
                         trace!(target: TRACE_TARGET, ?full_path, ?sibling_path, "Removal would collapse branch onto blinded sibling, requesting proof");
-                        #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+                        #[cfg(reth_sparse_trie_coverage)]
                         observe_proof_target(
                             arena,
                             Some((parent_idx, cursor.parent_logical_branch_path(arena).len())),
@@ -2098,7 +2098,7 @@ impl ArenaParallelSparseTrie {
             &mut sibling_path,
         );
 
-        #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+        #[cfg(reth_sparse_trie_coverage)]
         observe_proof_target(
             arena,
             Some((parent_entry.index, cursor.parent_logical_branch_path(arena).len())),
@@ -3111,7 +3111,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
             match find_result {
                 // Blinded — request a proof regardless of update type.
                 SeekResult::Blinded => {
-                    #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+                    #[cfg(reth_sparse_trie_coverage)]
                     let logical_len = cursor.head_logical_branch_path_len(&self.upper_arena);
                     let parent = blinded_proof_parent(&self.upper_arena, &cursor);
                     let proof_key = if needs_split_proof {
@@ -3122,7 +3122,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
                         key
                     };
                     trace!(target: TRACE_TARGET, ?key, ?parent, "Update hit blinded node, requesting proof");
-                    #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
+                    #[cfg(reth_sparse_trie_coverage)]
                     observe_proof_target(
                         &self.upper_arena,
                         cursor.head().map(|entry| (entry.index, logical_len)),

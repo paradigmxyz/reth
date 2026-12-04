@@ -616,3 +616,99 @@ pub(super) fn test_standalone_extension_parallel_collapse_requires_proof<T: Spar
         }
     }
 }
+
+/// Hydration and structural changes in a snapshot leave its opaque source and siblings intact.
+pub(super) fn test_standalone_extension_snapshot_isolation<T: SparseTrie + Clone>(
+    new_trie: fn() -> T,
+) {
+    for depth in [0, 1, 2, 3, 4, 62] {
+        for cached in [false, true] {
+            let first = B256::ZERO;
+            let second = B256::with_last_byte(1);
+            let mut storage = BTreeMap::from([(first, U256::ONE), (second, U256::from(2))]);
+            for ancestor in 0..depth {
+                let mut key = [0; 32];
+                key[ancestor / 2] = if ancestor % 2 == 0 { 0x90 } else { 0x09 };
+                storage.insert(B256::from(key), U256::from(3));
+            }
+            let harness = SuiteTestHarness::new(storage);
+            let (mut full, _) = harness.proof_v2(&mut [ProofV2Target::new(first)]);
+            let mut partial =
+                full.iter().filter(|node| node.path.len() <= depth).cloned().collect::<Vec<_>>();
+            let mut source = (new_trie)();
+            source.set_root(&mut partial, true).unwrap();
+            source.reveal_nodes(&mut partial).unwrap();
+            if cached {
+                assert_eq!(source.root(epoch(1)), harness.original_root());
+            }
+            let mut sibling = source.snapshot();
+            let mut fork = source.snapshot();
+            fork.reveal_nodes(&mut full.clone()).unwrap();
+            assert_eq!(fork.is_root_cached(), cached);
+            assert_eq!(source.is_root_cached(), cached);
+            assert_eq!(source.get_leaf_value(&Nibbles::unpack(first)), None);
+            assert_eq!(sibling.get_leaf_value(&Nibbles::unpack(first)), None);
+            assert_eq!(fork.find_leaf(&Nibbles::unpack(first), None), Ok(LeafLookup::Exists));
+            let changes = BTreeMap::from([(first, U256::from(9)), (second, U256::ZERO)]);
+            harness.reveal_and_update(&mut fork, &mut SuiteTestHarness::leaf_updates(&changes));
+            let mut reference = harness.init_trie_fully_revealed(true, new_trie);
+            harness
+                .reveal_and_update(&mut reference, &mut SuiteTestHarness::leaf_updates(&changes));
+            assert_eq!(fork.root(epoch(2)), reference.root(epoch(2)));
+            assert_eq!(fork.take_updates(), reference.take_updates());
+            assert_eq!(source.root(epoch(3)), harness.original_root());
+            assert_eq!(sibling.root(epoch(3)), harness.original_root());
+            assert_eq!(source.take_updates(), SparseTrieUpdates::default());
+            assert_eq!(sibling.take_updates(), SparseTrieUpdates::default());
+            // A nested snapshot remains usable after both the source and its mutated parent drop.
+            let mut survivor = fork.snapshot();
+            source.clear();
+            drop(source);
+            drop(fork);
+            sibling.reveal_nodes(&mut full).unwrap();
+            assert_eq!(sibling.find_leaf(&Nibbles::unpack(first), None), Ok(LeafLookup::Exists));
+            assert_eq!(sibling.root(epoch(4)), harness.original_root());
+            survivor.prune(epoch(3));
+            assert_eq!(survivor.root(epoch(4)), harness.get_root_with_updates(&changes).0);
+        }
+    }
+}
+
+/// A pending opaque subtrie cannot hide missing masks when its upper sibling is removed.
+pub(super) fn test_standalone_extension_pending_subtrie_collapse<T: SparseTrie>(
+    new_trie: fn() -> T,
+) {
+    let first = B256::right_padding_from(&[0x10, 0x12]);
+    let second = B256::right_padding_from(&[0x10, 0x13]);
+    let sibling = B256::right_padding_from(&[0x11]);
+    let harness = SuiteTestHarness::new(BTreeMap::from([
+        (first, U256::ONE),
+        (second, U256::from(2)),
+        (sibling, U256::from(3)),
+    ]));
+    let (full, _) = harness.proof_v2(&mut [ProofV2Target::new(first), ProofV2Target::new(sibling)]);
+    let mut partial = full.iter().filter(|node| node.path.len() <= 2).cloned().collect::<Vec<_>>();
+    let mut trie = (new_trie)();
+    trie.set_root(&mut partial, true).unwrap();
+    trie.reveal_nodes(&mut partial).unwrap();
+    assert_eq!(trie.root(epoch(1)), harness.original_root());
+    let changes = BTreeMap::from([(first, U256::from(9)), (sibling, U256::ZERO)]);
+    let mut pending = SuiteTestHarness::leaf_updates(&changes);
+    let mut targets = Vec::new();
+    trie.update_leaves(&mut pending, |key, parent| {
+        targets.push(ProofV2Target::new(key).with_parent(parent))
+    })
+    .unwrap();
+    assert_eq!(pending.len(), 2, "both operations need the opaque backing branch");
+    assert_eq!(trie.root(epoch(2)), harness.original_root());
+    assert_eq!(trie.root_epoch(), Some(TrieNodeEpoch::UNMODIFIED));
+    assert_eq!(trie.take_updates(), SparseTrieUpdates::default());
+    let (mut proof, _) = harness.proof_v2(&mut targets);
+    trie.reveal_nodes(&mut proof).unwrap();
+    harness.reveal_and_update(&mut trie, &mut pending);
+    assert!(pending.is_empty());
+    let mut reference = harness.init_trie_fully_revealed(true, new_trie);
+    harness.reveal_and_update(&mut reference, &mut SuiteTestHarness::leaf_updates(&changes));
+    assert_eq!(trie.root(epoch(3)), reference.root(epoch(3)));
+    assert_eq!(trie.take_updates(), reference.take_updates());
+}
