@@ -87,13 +87,6 @@ mod tests {
     use std::{future::Future, sync::Arc};
     use tokio::sync::{Mutex, Semaphore};
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use alloy_rpc_types_eth::TransactionRequest;
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use reth_rpc_eth_api::helpers::EthCall;
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use std::time::Duration;
-
     fn noop_eth_api() -> EthApi<
         RpcNodeCoreAdapter<NoopProvider, TestPool, NoopNetwork, EthEvmConfig>,
         EthRpcConverter<ChainSpec>,
@@ -233,6 +226,10 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn pending_state_and_access_list_do_not_deadlock() {
+        use alloy_rpc_types_eth::TransactionRequest;
+        use reth_rpc_eth_api::helpers::EthCall;
+        use std::time::Duration;
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(1)

@@ -645,13 +645,6 @@ mod tests {
     use std::{future::pending, time::Duration};
     use tokio::sync::mpsc;
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use std::pin::pin;
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use tokio::runtime::Builder;
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use tokio::runtime::Handle;
-
     type TestProvider = BlockchainProvider<MockNodeTypesWithDB>;
 
     /// How long a test waits for a notification or a feed to change.
@@ -955,6 +948,9 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn subscriptions_receive_the_first_block_after_acknowledgement() {
+        use std::pin::pin;
+        use tokio::runtime::{Builder, Handle};
+
         let rpc = Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
         let forward = Builder::new_current_thread().enable_all().build().unwrap();
         let (pubsub, mut writer) = forward.block_on(async {

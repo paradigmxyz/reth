@@ -1216,9 +1216,6 @@ mod tests {
     use super::*;
     use test_case::test_case;
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use futures_util::future;
-
     const CALL: &str = r#"{"jsonrpc":"2.0","method":"m","params":[1],"id":1}"#;
 
     const NOTIFICATION: &str = r#"{"jsonrpc":"2.0","method":"m"}"#;
@@ -1237,6 +1234,8 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     async fn try_accept_conn_observes_stop_before_a_waiting_connection() {
+        use futures_util::future;
+
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 

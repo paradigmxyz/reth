@@ -215,9 +215,6 @@ mod tests {
     };
     use std::{cell::Cell, rc::Rc};
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use std::sync::Barrier;
-
     #[reth_concurrency::test]
     fn preserves_order() {
         let input: Vec<u64> = (0..1000).collect();
@@ -246,6 +243,8 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[reth_concurrency::test]
     fn slow_early_items_still_delivered_in_order() {
+        use std::sync::Barrier;
+
         let barrier = Barrier::new(2);
         let n = 64usize;
         let input: Vec<usize> = (0..n).collect();
@@ -413,6 +412,8 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[reth_concurrency::test]
     fn concurrent_panic_and_drop_no_leak() {
+        use std::sync::Barrier;
+
         // Ensure items produced before a panic are all dropped.
         static DROP_COUNT: AtomicUsize = AtomicUsize::new(0);
         static PRODUCED: AtomicUsize = AtomicUsize::new(0);

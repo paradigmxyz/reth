@@ -1261,11 +1261,6 @@ mod tests {
     use reth_concurrency::sync::mpsc;
     use tokio::sync::oneshot;
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use crate::test_utils;
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use std::future;
-
     #[test]
     fn test_runtime_config_default() {
         let config = RuntimeConfig::default();
@@ -1413,6 +1408,8 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn last_runtime_clone_can_drop_on_its_worker() {
+        use crate::test_utils;
+
         test_utils::run(|| {
             let runtime = RuntimeBuilder::new(Runtime::test_config()).build().unwrap();
             let task_runtime = runtime.clone();
@@ -1432,6 +1429,9 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn shutdown_with_live_runtime_clones() {
+        use crate::test_utils;
+        use std::future;
+
         test_utils::run(|| {
             let runtime = RuntimeBuilder::new(Runtime::test_config()).build().unwrap();
             let retained = runtime.clone();
@@ -1459,6 +1459,8 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn shutdown_preserves_external_runtime() {
+        use crate::test_utils;
+
         test_utils::run(|| {
             let runtime = RuntimeBuilder::new(
                 Runtime::test_config().with_tokio(TokioConfig::existing_handle(Handle::current())),
