@@ -1545,8 +1545,7 @@ impl From<EthFilterError> for jsonrpsee::types::error::ErrorObject<'static> {
             err @ EthFilterError::InternalError => {
                 rpc_error_with_code(jsonrpsee::types::error::INTERNAL_ERROR_CODE, err.to_string())
             }
-            err @ (EthFilterError::TooManyFilters(_) |
-            EthFilterError::QueryExceedsMaxFilterValues(_)) => {
+            err @ EthFilterError::TooManyFilters(_) => {
                 rpc_error_with_code(LIMIT_EXCEEDED_CODE, err.to_string())
             }
             EthFilterError::EthAPIError(err) => err.into(),
@@ -1555,6 +1554,7 @@ impl From<EthFilterError> for jsonrpsee::types::error::ErrorObject<'static> {
             }
             err @ (EthFilterError::InvalidBlockRangeParams |
             EthFilterError::QueryExceedsMaxBlocks(_) |
+            EthFilterError::QueryExceedsMaxFilterValues(_) |
             EthFilterError::QueryExceedsMaxResults { .. } |
             EthFilterError::QueryExceedsMaxResponseSize { .. } |
             EthFilterError::BlockRangeExceedsHead { .. }) => {
@@ -4208,14 +4208,14 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert_eq!(err.code(), LIMIT_EXCEEDED_CODE);
+            assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
             assert_eq!(
                 err.message(),
                 "query exceeds max addresses or topics per search position 1000"
             );
 
             let err = eth_filter.new_filter(filter).await.unwrap_err();
-            assert_eq!(err.code(), LIMIT_EXCEEDED_CODE);
+            assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
             assert_eq!(
                 err.message(),
                 "query exceeds max addresses or topics per search position 1000"
@@ -4298,7 +4298,7 @@ mod tests {
                 .await
                 .expect("oversized filters must not wait for a blocking IO permit")
                 .unwrap_err();
-            assert_eq!(err.code(), LIMIT_EXCEEDED_CODE);
+            assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
             assert_eq!(
                 err.message(),
                 "query exceeds max addresses or topics per search position 1000"
