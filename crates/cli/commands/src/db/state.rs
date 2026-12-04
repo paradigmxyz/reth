@@ -8,15 +8,21 @@ use reth_concurrency::sync::{
 use reth_db_api::{
     cursor::{DbCursorRO, DbDupCursorRO},
     database::Database,
+    models::storage_sharded_key::StorageShardedKey,
     tables,
     transaction::DbTx,
 };
 use reth_db_common::DbTool;
 use reth_provider::{
     providers::{BlockchainProvider, ProviderNodeTypes},
-    StaticFileProviderFactory,
+    PruneCheckpointReader, RocksDBProviderFactory, StaticFileProviderFactory,
 };
-use reth_storage_api::{BlockNumReader, StateProvider, StateProviderFactory, StorageSettingsCache};
+use reth_prune_types::PruneSegment;
+use reth_stages_types::StageId;
+use reth_storage_api::{
+    BlockNumReader, StageCheckpointReader, StateProvider, StateProviderFactory,
+    StorageSettingsCache,
+};
 use reth_tasks::spawn_scoped_thread;
 use std::collections::BTreeSet;
 use tracing::info;
@@ -143,19 +149,17 @@ impl Command {
         // Get account info at that block
         let account = provider.basic_account(&address)?;
 
-        // Check storage settings to determine where history is stored
-        let storage_settings = tool.provider_factory.cached_storage_settings();
-        let history_in_rocksdb = storage_settings.storage_v2;
-
-        // For historical queries, enumerate keys from history indices only
-        // (not PlainStorageState, which reflects current state)
-        let mut storage_keys = BTreeSet::new();
-
-        if history_in_rocksdb {
-            self.collect_staticfile_storage_keys(tool, address, &mut storage_keys)?;
+        let storage_keys = if let Some(keys) = indexed_storage_keys(tool, address)? {
+            keys
         } else {
-            self.collect_mdbx_storage_keys_parallel(tool, address, &mut storage_keys)?;
-        }
+            let mut keys = BTreeSet::new();
+            if tool.provider_factory.cached_storage_settings().storage_v2 {
+                self.collect_staticfile_storage_keys(tool, address, &mut keys)?;
+            } else {
+                self.collect_mdbx_storage_keys_parallel(tool, address, &mut keys)?;
+            }
+            keys
+        };
 
         info!(
             target: "reth::cli",
@@ -458,10 +462,62 @@ pub enum OutputFormat {
     Csv,
 }
 
+/// Returns the address's candidate slots, or `None` if discovery needs the changesets.
+fn indexed_storage_keys<N: ProviderNodeTypes>(
+    tool: &DbTool<N>,
+    address: Address,
+) -> eyre::Result<Option<BTreeSet<B256>>> {
+    let provider = tool.provider_factory.provider()?;
+    let tip = provider.best_block_number()?;
+    // The changeset scan covers the whole chain, even for a query near genesis.
+    if tip == 0 ||
+        provider
+            .get_stage_checkpoint(StageId::IndexStorageHistory)?
+            .is_none_or(|checkpoint| checkpoint.block_number != tip) ||
+        provider.get_prune_checkpoint(PruneSegment::StorageHistory)?.is_some()
+    {
+        return Ok(None);
+    }
+
+    let start = StorageShardedKey::new(address, B256::ZERO, 0);
+    let mut keys = BTreeSet::new();
+    if provider.cached_storage_settings().storage_v2 {
+        let rocksdb = provider.rocksdb_provider();
+        // The secondary may have been opened before the MDBX checkpoint was committed.
+        rocksdb.try_catch_up_with_primary()?;
+        // A restored database can have a checkpoint but an empty index.
+        if rocksdb.first::<tables::StoragesHistory>()?.is_none() {
+            return Ok(None);
+        }
+        for row in rocksdb.iter_from::<tables::StoragesHistory>(start)? {
+            let (key, _) = row?;
+            if key.address != address {
+                break;
+            }
+            keys.insert(key.sharded_key.key);
+        }
+    } else {
+        if provider.tx_ref().entries::<tables::StoragesHistory>()? == 0 {
+            return Ok(None);
+        }
+        let mut cursor = provider.tx_ref().cursor_read::<tables::StoragesHistory>()?;
+        let end = StorageShardedKey::last(address, B256::repeat_byte(0xff));
+        for row in cursor.walk_range(start..=end)? {
+            keys.insert(row?.0.sharded_key.key);
+        }
+    }
+    Ok(Some(keys))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloy_primitives::address;
+    use reth_db_api::transaction::DbTxMut;
+    use reth_provider::{test_utils::create_test_provider_factory, StageCheckpointWriter};
+    use reth_prune_types::PruneCheckpoint;
+    use reth_stages_types::StageCheckpoint;
+    use reth_storage_api::{PruneCheckpointWriter, StorageSettings};
 
     #[test]
     fn parse_state_args() {
@@ -481,5 +537,60 @@ mod tests {
         let cmd = Command::try_parse_from(["state", "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"])
             .unwrap();
         assert_eq!(cmd.block, None);
+    }
+
+    #[test]
+    fn indexed_slots_require_complete_history() -> eyre::Result<()> {
+        for settings in [StorageSettings::v1(), StorageSettings::v2()] {
+            let factory = create_test_provider_factory();
+            factory.set_storage_settings_cache(settings);
+            let tool = DbTool::new(factory.clone())?;
+            let address = Address::with_last_byte(1);
+            let other = Address::with_last_byte(2);
+            let last = B256::repeat_byte(0xff);
+
+            let rw = factory.provider_rw()?;
+            rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(2))?;
+            rw.save_stage_checkpoint(StageId::IndexStorageHistory, StageCheckpoint::new(2))?;
+            rw.commit()?;
+            assert_eq!(indexed_storage_keys(&tool, address)?, None);
+
+            let rw = factory.provider_rw()?;
+            for (owner, slot, boundary, block) in [
+                (address, B256::ZERO, 0, 0),
+                (address, B256::ZERO, u64::MAX, 1),
+                (address, last, u64::MAX, 2),
+                (other, B256::with_last_byte(1), u64::MAX, 1),
+            ] {
+                let key = StorageShardedKey::new(owner, slot, boundary);
+                let list = tables::BlockNumberList::new([block])?;
+                if settings.storage_v2 {
+                    rw.rocksdb_provider().put::<tables::StoragesHistory>(key, &list)?;
+                } else {
+                    rw.tx_ref().put::<tables::StoragesHistory>(key, list)?;
+                }
+            }
+            rw.commit()?;
+            assert_eq!(
+                indexed_storage_keys(&tool, address)?,
+                Some(BTreeSet::from([B256::ZERO, last]))
+            );
+            assert_eq!(indexed_storage_keys(&tool, Address::ZERO)?, Some(BTreeSet::new()));
+
+            let rw = factory.provider_rw()?;
+            rw.save_stage_checkpoint(StageId::IndexStorageHistory, StageCheckpoint::new(1))?;
+            rw.commit()?;
+            assert_eq!(indexed_storage_keys(&tool, address)?, None);
+
+            let rw = factory.provider_rw()?;
+            rw.save_stage_checkpoint(StageId::IndexStorageHistory, StageCheckpoint::new(2))?;
+            rw.save_prune_checkpoint(
+                PruneSegment::StorageHistory,
+                PruneCheckpoint::pruned_through(0),
+            )?;
+            rw.commit()?;
+            assert_eq!(indexed_storage_keys(&tool, address)?, None);
+        }
+        Ok(())
     }
 }
