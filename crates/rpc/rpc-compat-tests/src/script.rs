@@ -183,10 +183,7 @@ mod tests {
         assert_eq!(evaluate(r##"openrpc.validate("#/components/schemas/CallFrame", messages[0]); if (openrpc.isValid("#/components/schemas/CallFrame", {})) throw Error("accepted invalid frame");"##, &json!([{"type":"CALL", "from":"0x0000000000000000000000000000000000000000", "gas":"0x1", "gasUsed":"0x1", "input":"0x"}])).unwrap(), None);
         let error =
             evaluate("throw Error(messages[0]);", &json!(["actual response"])).unwrap().unwrap();
-        assert_eq!(
-            error,
-            "fixture assertion: Error: actual response (unknown at :1:12)"
-        );
+        assert_eq!(error, "fixture assertion: Error: actual response (unknown at :1:12)");
     }
 
     #[test]
