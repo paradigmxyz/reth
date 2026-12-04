@@ -7,11 +7,35 @@ use rand::distr::Uniform;
 use reth_transaction_pool::{
     error::PoolErrorKind,
     test_utils::{
-        MockFeeRange, MockTransactionDistribution, MockTransactionRatio, TestPool, TestPoolBuilder,
+        MockFeeRange, MockTransaction, MockTransactionDistribution, MockTransactionRatio, TestPool,
+        TestPoolBuilder,
     },
-    AddedTransactionOutcome, BlockInfo, PoolConfig, SubPoolLimit, TransactionOrigin,
-    TransactionPool, TransactionPoolExt,
+    AddedTransactionOutcome, BlockInfo, LocalTransactionConfig, PoolConfig, PoolTransaction,
+    SubPoolLimit, TransactionOrigin, TransactionPool, TransactionPoolExt,
 };
+
+// Returns a pool whose pending subpool holds at most 20 transactions.
+fn pending_limited_pool(local_transactions_config: LocalTransactionConfig) -> TestPool {
+    let config = PoolConfig {
+        pending_limit: SubPoolLimit { max_txs: 20, max_size: usize::MAX },
+        local_transactions_config,
+        ..Default::default()
+    };
+    let pool: TestPool = TestPoolBuilder::default().with_config(config).into();
+    pool.set_block_info(BlockInfo {
+        block_gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M,
+        last_seen_block_hash: B256::ZERO,
+        last_seen_block_number: 0,
+        pending_basefee: 10,
+        pending_blob_fee: None,
+    });
+    pool
+}
+
+// Returns a pending transaction from a new sender that pays the given tip.
+fn pending_tx(tip: u128) -> MockTransaction {
+    MockTransaction::eip1559().with_max_fee(1_000_000).with_priority_fee(tip)
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn only_blobs_eviction() {
@@ -353,4 +377,52 @@ async fn nonce_gaps_eviction() {
             assert!(!pool.is_exceeded());
         }
     }
+}
+
+// <https://github.com/paradigmxyz/reth/issues/28876>
+#[tokio::test(flavor = "multi_thread")]
+async fn no_exemptions_evicts_local_pending_transactions_by_tip() {
+    let pool =
+        pending_limited_pool(LocalTransactionConfig { no_exemptions: true, ..Default::default() });
+
+    let peer_txs = (0..5).map(|_| pending_tx(50)).collect::<Vec<_>>();
+    for tx in &peer_txs {
+        pool.add_transaction(TransactionOrigin::External, tx.clone()).await.unwrap();
+    }
+    // Low tip local transactions fill the pending subpool. They are evicted first because local
+    // transactions have no exemptions.
+    for _ in 0..20 {
+        if let Err(err) = pool.add_transaction(TransactionOrigin::Local, pending_tx(1)).await {
+            assert!(matches!(err.kind, PoolErrorKind::DiscardedOnInsert), "{err}");
+        }
+    }
+
+    assert_eq!(pool.pending_transactions().len(), 20);
+    for tx in &peer_txs {
+        assert!(pool.contains(tx.get_hash()));
+    }
+    let new_peer_tx = pending_tx(1_000);
+    pool.add_transaction(TransactionOrigin::External, new_peer_tx.clone()).await.unwrap();
+    assert!(pool.contains(new_peer_tx.get_hash()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_address_survives_pending_eviction() {
+    let local_tx = pending_tx(1);
+    let pool = pending_limited_pool(LocalTransactionConfig {
+        local_addresses: std::iter::once(local_tx.sender()).collect(),
+        ..Default::default()
+    });
+
+    // The transaction of a local address is kept even if it arrives from a peer with the lowest
+    // tip.
+    pool.add_transaction(TransactionOrigin::External, local_tx.clone()).await.unwrap();
+    for _ in 0..20 {
+        if let Err(err) = pool.add_transaction(TransactionOrigin::External, pending_tx(50)).await {
+            assert!(matches!(err.kind, PoolErrorKind::DiscardedOnInsert), "{err}");
+        }
+    }
+
+    assert_eq!(pool.pending_transactions().len(), 20);
+    assert!(pool.contains(local_tx.get_hash()));
 }

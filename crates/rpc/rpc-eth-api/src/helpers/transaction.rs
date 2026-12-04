@@ -15,7 +15,7 @@ use alloy_dyn_abi::TypedData;
 use alloy_eip7928::bal::DecodedBal;
 use alloy_eips::{eip2718::Encodable2718, BlockId};
 use alloy_network::{TransactionBuilder, TransactionBuilder4844};
-use alloy_primitives::{Address, Bytes, TxHash, TxKind, B256, U256};
+use alloy_primitives::{Address, Bytes, TxHash, B256, U256};
 use alloy_rpc_types_eth::{state::EvmOverrides, TransactionInfo, TransactionRequest};
 use evm2::evm::Bal as EvmBal;
 use futures::{Future, StreamExt};
@@ -564,11 +564,16 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                     let header =
                         self.provider().latest_header().map_err(Self::Error::from_eth_err)?;
                     let base_fee = header.and_then(|h| h.base_fee_per_gas()).unwrap_or_default();
-                    request.as_mut().set_max_fee_per_gas(base_fee as u128 * 2 + tip);
+                    request.as_mut().set_max_fee_per_gas(default_fee_cap(base_fee, tip)?);
                 }
             }
 
             if request.as_ref().gas_limit().is_none() {
+                // Taken after the nonce lock, so requests queued on that lock hold no permit.
+                let _permit = self
+                    .acquire_owned_blocking_io()
+                    .await
+                    .map_err(|_| EthApiError::InternalEthError)?;
                 let estimated_gas = self
                     .estimate_gas_at(request.clone(), BlockId::pending(), EvmOverrides::default())
                     .await?;
@@ -667,21 +672,10 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                     let header =
                         self.provider().latest_header().map_err(Self::Error::from_eth_err)?;
                     let base_fee = header.and_then(|h| h.base_fee_per_gas()).unwrap_or_default();
-                    // Use `2 * base_fee` as headroom, matching go-ethereum's
-                    // `setLondonFeeDefaults`, so the transaction does not
-                    // become invalid if the base fee rises before it is
-                    // included. This does not increase the effective price the sender pays:
-                    // `max_fee_per_gas` is only an upper bound and the sender still pays
-                    // `base_fee + min(tip, max_fee_per_gas - base_fee)`.
-                    let max_fee = (u128::from(base_fee) * 2).checked_add(tip).ok_or_else(|| {
-                        EthApiError::InvalidParams("maxFeePerGas overflow".into())
-                    })?;
-                    request.as_mut().set_max_fee_per_gas(max_fee);
+                    request.as_mut().set_max_fee_per_gas(default_fee_cap(base_fee, tip)?);
                 }
             }
 
-            // An absent RPC destination denotes contract creation, but builders require a kind.
-            request.as_mut().to.get_or_insert(TxKind::Create);
             let tx = self.converter().build_simulate_v1_transaction(request)?;
 
             let raw = tx.encoded_2718().into();
@@ -996,4 +990,11 @@ const fn ensure_no_conflicting_fee_fields(request: &TransactionRequest) -> EthRe
         return Err(EthApiError::ConflictingFeeFieldsInRequest)
     }
     Ok(())
+}
+
+/// Matches Geth's default fee cap, leaving room for the base fee to rise before inclusion.
+fn default_fee_cap(base_fee: u64, tip: u128) -> EthResult<u128> {
+    (2 * u128::from(base_fee))
+        .checked_add(tip)
+        .ok_or_else(|| EthApiError::InvalidParams("maxFeePerGas overflow".into()))
 }

@@ -58,8 +58,10 @@ tokio.workspace = true
 auto_impl.workspace = true
 dyn-clone.workspace = true
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true, features = ["raw_value"] }
 tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [features]
 js-tracer = ["evm2-inspectors/js-tracer", "reth-rpc-eth-types/js-tracer"]
