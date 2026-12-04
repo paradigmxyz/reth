@@ -786,6 +786,8 @@ impl SimulatedState {
     ///
     /// Retains the resulting trie nodes for the next block and clears the changed prefixes, so
     /// unchanged accounts do not have to be rooted again in subsequent blocks.
+    /// On failure, rebuilds invalidations from the accumulated state so the calculation can be
+    /// retried.
     pub fn state_root_with_updates(
         &mut self,
         provider: &impl StateRootProvider,
@@ -795,7 +797,11 @@ impl SimulatedState {
             Arc::clone(&self.trie_input.state),
             mem::take(&mut self.trie_input.prefix_sets),
         );
-        let (root, updates) = provider.state_root_from_nodes_with_updates(input)?;
+        let (root, updates) =
+            provider.state_root_from_nodes_with_updates(input).inspect_err(|_| {
+                // Rebuild only on failure to avoid cloning prefix sets for every successful root.
+                self.trie_input.prefix_sets = self.hashed.construct_prefix_sets();
+            })?;
         Arc::make_mut(&mut self.trie_input.nodes).extend_ref_and_sort(&updates.clone_into_sorted());
         Ok((root, updates))
     }
@@ -850,6 +856,7 @@ mod tests {
         scans: AtomicUsize,
         reads: AtomicUsize,
         root_inputs: RefCell<Vec<TrieInputSorted>>,
+        fail_root: bool,
     }
 
     impl CountingProvider {
@@ -905,6 +912,9 @@ mod tests {
             &self,
             input: TrieInputSorted,
         ) -> ProviderResult<(B256, TrieUpdates)> {
+            if self.fail_root {
+                return Err(ProviderError::UnsupportedProvider)
+            }
             let mut inputs = self.root_inputs.borrow_mut();
             inputs.push(input);
             // Each calculation removes a distinct node, so later inputs must retain all removals.
@@ -1270,6 +1280,7 @@ mod tests {
         }
 
         // Destroy and recreate before calculating a root, so destruction must be cleared.
+        let failing_provider = CountingProvider { fail_root: true, ..Default::default() };
         for balance in [U256::ZERO, U256::from(2)] {
             let mut changes = BundleState::default();
             apply_state_overrides_with_state(
@@ -1286,11 +1297,20 @@ mod tests {
                 simulated.trie_input.prefix_sets.destroyed_accounts.contains(&keccak256(recreated)),
                 balance.is_zero()
             );
+            assert!(matches!(
+                simulated.state_root_with_updates(&failing_provider),
+                Err(ProviderError::UnsupportedProvider)
+            ));
+            assert_eq!(
+                simulated.trie_input.prefix_sets,
+                simulated.hashed_state().construct_prefix_sets()
+            );
         }
         simulated.state_root_with_updates(&provider).unwrap();
         let inputs = provider.root_inputs.borrow();
         let input = inputs.last().unwrap();
-        assert!(input.prefix_sets.destroyed_accounts.is_empty());
+        assert_eq!(input.prefix_sets, simulated.hashed_state().construct_prefix_sets());
+        assert!(simulated.trie_input.prefix_sets.is_empty());
         let state = HashedPostState::from(input.state.as_ref().clone());
         assert_eq!(state.accounts[&keccak256(recreated)].as_ref().unwrap().balance, U256::from(2));
     }
