@@ -109,6 +109,8 @@ mod tests {
         for custody in [BlobCellMask::default(), BlobCellMask::ALL.first(MAX_SAMPLED_CUSTODY + 1)] {
             assert_eq!(fetch_role(custody, MIN_BLOB_FETCH_PROBABILITY, &mut rng), Role::Provider);
         }
+        let largest = BlobCellMask::ALL.first(MAX_SAMPLED_CUSTODY);
+        assert!(matches!(fetch_role(largest, 0, &mut rng), Role::Sampler { .. }));
 
         let custody = BlobCellMask::from_bits(0b1111 << 70);
         let mut full = 0;
@@ -140,5 +142,8 @@ mod tests {
         assert_eq!(role.with_extra(requested, custody, held, &mut rng), requested);
         let with_extra = requested.union(BlobCellMask::from_bits(1));
         assert_eq!(role.with_extra(with_extra, BlobCellMask::ALL, custody, &mut rng), with_extra);
+        // Nor once they would exceed the data columns the body was charged for.
+        let filled = BlobCellMask::ALL.first(DATA_COLUMNS.count() - requested.count());
+        assert_eq!(role.with_extra(requested, BlobCellMask::ALL, filled, &mut rng), requested);
     }
 }
