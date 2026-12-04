@@ -646,9 +646,8 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             // The transaction may be valid — only the sidecar from this peer was wrong.
             // Using regular penalties means repeated offenders still get disconnected.
             //
-            // An eth/72 body has no blobs, and the cell fetcher only checked the proofs of the
-            // cells it fetched. The others may come from a sampler that relayed them unchecked,
-            // as EIP-8070 allows, so their failure isn't the sender's fault.
+            // An eth/72 body's unfetched proofs may come from a sampler that relayed them
+            // unchecked, as EIP-8070 allows, so their failure isn't the sender's fault.
             if let Some(peers) = peers {
                 for peer_id in peers {
                     if !self
