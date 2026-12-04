@@ -212,6 +212,13 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
         &self.handle
     }
 
+    #[cfg(test)]
+    pub(crate) fn try_recv_handle_message(
+        &mut self,
+    ) -> Result<NetworkHandleMessage<N>, mpsc::error::TryRecvError> {
+        self.from_handle_rx.as_mut().try_recv()
+    }
+
     /// Returns the secret key used for authenticating sessions.
     pub const fn secret_key(&self) -> SecretKey {
         self.swarm.sessions().secret_key()

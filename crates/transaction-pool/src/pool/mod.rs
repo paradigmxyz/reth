@@ -1392,18 +1392,23 @@ where
         let result = match blob.take_cells() {
             Some(cells) => {
                 let mask = cells.mask();
-                self.blob_store
-                    .insert_cells(hash, Arc::unwrap_or_clone(cells))
-                    .inspect(|_| blob.availability().set(mask))
+                self.blob_store.insert_cells(hash, Arc::unwrap_or_clone(cells)).inspect(|_| {
+                    blob.availability().set(mask);
+                    // A sample written after its tx left would stay, so it is deleted again. The
+                    // pool lock is held so that a re-admission stores its own sample afterwards.
+                    // A full sidecar is kept instead: a mined tx needs it until its block is
+                    // finalized.
+                    let pool = self.pool.read();
+                    if !pool.contains(&hash) {
+                        self.delete_blob(hash);
+                    }
+                })
             }
             None => self.blob_store.insert(hash, blob),
         };
         if let Err(err) = &result {
             warn!(target: "txpool", %err, "[{:?}] failed to insert blob", hash);
             self.blob_store_metrics.blobstore_failed_inserts.increment(1);
-        } else if !self.pool.read().contains(&hash) {
-            // A late write cancels a queued deletion, so delete again if the tx left meanwhile.
-            self.delete_blob(hash);
         }
         self.update_blob_store_metrics();
     }
@@ -2245,9 +2250,25 @@ mod tests {
             // A late write after the tx left the pool doesn't keep its file.
             pool.remove_transactions(vec![hash]);
             pool.insert_blob(hash, sample);
-            blob_store.cleanup();
+            assert_eq!(blob_store.cleanup().delete_succeed, 1);
             assert_eq!(blob_store.blobs_len(), 0);
         }
+    }
+
+    #[test]
+    fn late_full_sidecar_write_is_kept() {
+        let sidecar = BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar::new(
+            vec![Blob::repeat_byte(1)],
+            vec![Bytes48::repeat_byte(2)],
+            vec![Bytes48::repeat_byte(3)],
+        ));
+        let pool = &TestPoolBuilder::default().pool;
+        let hash = TxHash::random();
+
+        // The tx isn't pooled, as when it is mined while its sidecar is being written.
+        pool.insert_blob(hash, sidecar.clone().into());
+
+        assert_eq!(pool.blob_store().get(hash).unwrap(), Some(Arc::new(sidecar)));
     }
 
     #[test]

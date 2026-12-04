@@ -643,23 +643,16 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         let peers = self.transactions_by_peers.remove(&err.hash);
 
         if err.is_bad_blob_sidecar() {
-            // Blob sidecar errors: penalize but do NOT cache the hash as bad.
-            // The transaction may be valid — only the sidecar from this peer was wrong.
-            // Using regular penalties means repeated offenders still get disconnected.
+            // Only the first peer's copy was imported, so only it is penalized, and repeated
+            // offenders get banned. The hash isn't cached as bad, since another copy may be valid.
             //
             // An eth/72 body has no blobs, and the cell fetcher only checked the proofs of the
             // cells it fetched. The others may come from a sampler that relayed them unchecked,
             // as EIP-8070 allows, so their failure isn't the sender's fault.
-            if let Some(peers) = peers {
-                for peer_id in peers {
-                    if !self
-                        .peers
-                        .get(&peer_id)
-                        .is_some_and(|peer| peer.version.is_eth72_or_newer())
-                    {
-                        self.report_peer_bad_transactions(peer_id);
-                    }
-                }
+            if let Some(&peer_id) = peers.as_ref().and_then(|peers| peers.first()) &&
+                !self.peers.get(&peer_id).is_some_and(|peer| peer.version.is_eth72_or_newer())
+            {
+                self.report_peer_bad_transactions(peer_id);
             }
             return
         }
@@ -866,7 +859,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         }
 
         // eth/72 peers announce the cells they keep of each blob transaction.
-        self.blob_fetcher.on_announcement(peer_id, &announcement);
+        self.blob_fetcher.on_announcement(peer_id, &mut announcement);
 
         trace!(target: "net::tx::propagation",
             peer_id=format!("{peer_id:#}"),
@@ -1849,6 +1842,10 @@ where
         {
             this.import_verified_blob_transactions(verified);
         }
+        // Bodies that had no room in the cell fetcher are fetched again once they have.
+        for (peer_id, tx) in this.blob_fetcher.poll_refetches(cx) {
+            this.transaction_fetcher.on_announcement(peer_id, [tx]);
+        }
 
         // Remember whether response polling stopped at capacity so imports completing below
         // can trigger another poll even if the waiting response has not registered a waker yet.
@@ -2823,15 +2820,15 @@ mod tests {
             hashes: vec![hash],
             cell_mask: Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
         });
-        let announcement =
-            TransactionAnnouncement::from_message(&msg, &mut B256Set::default()).unwrap();
         let mut cx = Context::from_waker(noop_waker_ref());
 
         // A transaction is fetched in full 15% of the time, which repeating the announcement
         // draws again, so 64 draws all fetching in full has a probability of about 1e-53.
         for _ in 0..64 {
             for peer in [first, second] {
-                manager.blob_fetcher.on_announcement(peer, &announcement);
+                let mut announcement =
+                    TransactionAnnouncement::from_message(&msg, &mut B256Set::default()).unwrap();
+                manager.blob_fetcher.on_announcement(peer, &mut announcement);
             }
             assert!(manager.blob_fetcher.body(first, tx.clone()));
             assert!(manager.blob_fetcher.poll(&mut cx, &manager.peers).is_pending());
@@ -3341,33 +3338,36 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_bad_blob_sidecar_not_cached_as_bad_import() {
-        let (mut tx_manager, network) = new_tx_manager().await;
-        tokio::spawn(network);
-        let (peer_id, eth72_peer) = (PeerId::repeat_byte(1), PeerId::repeat_byte(2));
+        let (mut tx_manager, mut network) = new_tx_manager().await;
+        let (sender, duplicate) = (PeerId::repeat_byte(1), PeerId::repeat_byte(2));
         let hash = B256::from_slice(&[1; 32]);
+        tx_manager.transactions_by_peers.insert(hash, smallvec::smallvec![sender, duplicate]);
 
-        tx_manager.network.update_sync_state(SyncState::Idle);
-        for (peer, version) in [(peer_id, EthVersion::Eth71), (eth72_peer, EthVersion::Eth72)] {
-            tx_manager.network.add_peer(peer, SocketAddr::from((Ipv4Addr::LOCALHOST, 30303)));
-            tx_manager.peers.insert(peer, new_mock_session(peer, version).0);
-        }
-        let reputation = tx_manager.network.reputation_by_id(peer_id).await.unwrap();
-        tx_manager.transactions_by_peers.insert(hash, smallvec::smallvec![peer_id, eth72_peer]);
-
-        let err = PoolError::new(
-            hash,
-            InvalidPoolTransactionError::Eip4844(Eip4844PoolTransactionError::InvalidEip4844Blob(
-                BlobTransactionValidationError::InvalidProof,
-            )),
-        );
-
-        tx_manager.on_bad_import(err);
+        let err = || {
+            PoolError::new(
+                hash,
+                InvalidPoolTransactionError::Eip4844(
+                    Eip4844PoolTransactionError::InvalidEip4844Blob(
+                        BlobTransactionValidationError::InvalidProof,
+                    ),
+                ),
+            )
+        };
+        tx_manager.on_bad_import(err());
 
         assert!(!tx_manager.bad_imports.contains(&hash));
-        // Reputation queries follow the penalties on the same channel. An eth/72 peer's body has
-        // no blobs, so a failed check isn't pinned on it.
-        assert!(tx_manager.network.reputation_by_id(peer_id).await.unwrap() < reputation);
-        assert_eq!(tx_manager.network.reputation_by_id(eth72_peer).await.unwrap(), reputation);
+        assert!(matches!(
+            network.try_recv_handle_message(),
+            Ok(NetworkHandleMessage::ReputationChange(peer, ReputationChangeKind::BadTransactions))
+                if peer == sender
+        ));
+        assert!(matches!(network.try_recv_handle_message(), Err(mpsc::error::TryRecvError::Empty)));
+
+        // An eth/72 sender's body has no blobs, so a failed check isn't pinned on it.
+        tx_manager.peers.insert(sender, new_mock_session(sender, EthVersion::Eth72).0);
+        tx_manager.transactions_by_peers.insert(hash, smallvec::smallvec![sender]);
+        tx_manager.on_bad_import(err());
+        assert!(matches!(network.try_recv_handle_message(), Err(mpsc::error::TryRecvError::Empty)));
     }
 
     #[tokio::test(flavor = "multi_thread")]
