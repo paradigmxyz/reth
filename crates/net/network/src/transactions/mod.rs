@@ -646,12 +646,10 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             // Only the first peer's copy was imported, so only it is penalized, and repeated
             // offenders get banned. The hash isn't cached as bad, since another copy may be valid.
             //
-            // An eth/72 body has no blobs, and the cell fetcher only checked the proofs of the
-            // cells it fetched. The others may come from a sampler that relayed them unchecked,
-            // as EIP-8070 allows, so their failure isn't the sender's fault.
-            if let Some(&peer_id) = peers.as_ref().and_then(|peers| peers.first()) &&
-                !self.peers.get(&peer_id).is_some_and(|peer| peer.version.is_eth72_or_newer())
-            {
+            // Eth/72 peers cannot reach this path with an elided sidecar: their blob
+            // transactions wait in the blob fetcher until their cells pass a check, so any
+            // sidecar failure here means actual blob data failed validation.
+            if let Some(&peer_id) = peers.as_ref().and_then(|peers| peers.first()) {
                 self.report_peer_bad_transactions(peer_id);
             }
             return
@@ -3343,17 +3341,13 @@ mod tests {
         let hash = B256::from_slice(&[1; 32]);
         tx_manager.transactions_by_peers.insert(hash, smallvec::smallvec![sender, duplicate]);
 
-        let err = || {
-            PoolError::new(
-                hash,
-                InvalidPoolTransactionError::Eip4844(
-                    Eip4844PoolTransactionError::InvalidEip4844Blob(
-                        BlobTransactionValidationError::InvalidProof,
-                    ),
-                ),
-            )
-        };
-        tx_manager.on_bad_import(err());
+        let err = PoolError::new(
+            hash,
+            InvalidPoolTransactionError::Eip4844(Eip4844PoolTransactionError::InvalidEip4844Blob(
+                BlobTransactionValidationError::InvalidProof,
+            )),
+        );
+        tx_manager.on_bad_import(err);
 
         assert!(!tx_manager.bad_imports.contains(&hash));
         assert!(matches!(
@@ -3361,12 +3355,6 @@ mod tests {
             Ok(NetworkHandleMessage::ReputationChange(peer, ReputationChangeKind::BadTransactions))
                 if peer == sender
         ));
-        assert!(matches!(network.try_recv_handle_message(), Err(mpsc::error::TryRecvError::Empty)));
-
-        // An eth/72 sender's body has no blobs, so a failed check isn't pinned on it.
-        tx_manager.peers.insert(sender, new_mock_session(sender, EthVersion::Eth72).0);
-        tx_manager.transactions_by_peers.insert(hash, smallvec::smallvec![sender]);
-        tx_manager.on_bad_import(err());
         assert!(matches!(network.try_recv_handle_message(), Err(mpsc::error::TryRecvError::Empty)));
     }
 
