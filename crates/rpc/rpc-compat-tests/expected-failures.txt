@@ -1,0 +1,22 @@
+# Pre-Byzantium receipts expose status instead of the post-state root.
+debug_getRawReceipts/get-block-hash
+debug_getRawReceipts/get-block-n
+eth_getBlockReceipts/get-block-receipts-by-hash
+eth_getBlockReceipts/get-block-receipts-n
+eth_getTransactionReceipt/get-legacy-contract
+eth_getTransactionReceipt/get-legacy-input
+eth_getTransactionReceipt/get-legacy-receipt
+
+# Raw transaction lookup accepts a hash without the required 0x prefix.
+debug_getRawTransaction/get-invalid-hash
+
+# Call tracer log indices are transaction-local instead of block-global.
+debug_traceBlockByNumber/calltracer-block-with-log
+debug_traceTransaction/calltracer-with-log-index
+
+# Simulation accepts unsupported block override fields.
+eth_simulateV1/ethSimulate-difficulty-override-after-merge-32602
+eth_simulateV1/ethSimulate-unknown-block-override-key-32602
+
+# Simulation does not replace precompile code with the supplied override.
+eth_simulateV1/ethSimulate-override-precompile-code-without-move
