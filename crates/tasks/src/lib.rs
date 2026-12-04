@@ -74,21 +74,12 @@ mod test_utils {
     )]
     use std::sync::Mutex;
 
-    #[cfg(all(feature = "rayon", not(all(feature = "fuzz", dst))))]
-    use futures_util::FutureExt;
-    #[cfg(all(feature = "rayon", not(all(feature = "fuzz", dst))))]
-    use reth_concurrency::sync::thread;
     #[cfg(feature = "rayon")]
     #[allow(
         clippy::disallowed_types,
         reason = "Host watchdog bounds stalled simulations independently of virtual time."
     )]
     use std::future::Future;
-    #[cfg(all(feature = "rayon", not(all(feature = "fuzz", dst))))]
-    use std::{
-        pin::pin,
-        time::{Duration, Instant},
-    };
 
     #[cfg_attr(
         all(feature = "fuzz", dst),
@@ -131,6 +122,13 @@ mod test_utils {
         }
         #[cfg(not(all(feature = "fuzz", dst)))]
         {
+            use futures_util::FutureExt;
+            use reth_concurrency::sync::thread;
+            use std::{
+                pin::pin,
+                time::{Duration, Instant},
+            };
+
             let mut future = pin!(future);
             // A native watchdog bounds Tokio work even while this runnable poller stalls virtual
             // time.
