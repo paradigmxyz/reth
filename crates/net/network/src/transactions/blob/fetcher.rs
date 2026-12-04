@@ -32,7 +32,7 @@ use reth_eth_wire::{Cells, GetCells, NetworkPrimitives};
 use reth_metrics::{metrics::Counter, Metrics};
 use reth_network_api::{CellCustody, PeerRequest};
 use reth_network_peers::PeerId;
-use reth_transaction_pool::PoolTransaction;
+use reth_transaction_pool::{blobstore::DATA_COLUMNS, PoolTransaction};
 use std::{
     cmp::Reverse,
     pin::Pin,
@@ -221,8 +221,13 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             // waiting for providers, as samplers announce only their custody columns. A complete
             // fetch keeps its slot until checked, since its check result removes it.
             if could_finish && !pending.can_finish() {
-                dropped.push(hash);
-            } else if pending.added_by == *peer &&
+                if !pending.fetch_in_full() {
+                    dropped.push(hash);
+                    continue
+                }
+                self.metrics.samples_fetched_in_full.increment(1);
+            }
+            if pending.added_by == *peer &&
                 pending.state != State::Verifying &&
                 !pending.tx.is_ready(pending.role.target())
             {
@@ -413,8 +418,12 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             let Some(cells) = cells.into_iter().next()
         {
             let mask = cell_mask.mask_at(0).map(BlobCellMask::new).unwrap_or_default();
-            pending.tx.cells(mask, cells).is_ok() &&
-                mask.intersection(pending.role.target()).count() > 0
+            let stored = pending.tx.cells(mask, cells).is_ok();
+            // A sample fetched in full drops cells asked before, to stay within the data columns.
+            if pending.role == Role::Provider {
+                pending.tx.retain(DATA_COLUMNS);
+            }
+            stored && mask.intersection(pending.role.target()).count() > 0
         } else {
             false
         };
@@ -424,7 +433,11 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             pending.providers.retain(|(provider, _)| *provider != peer);
         }
         if !pending.covers_target() {
-            self.remove(&hash);
+            if pending.fetch_in_full() {
+                self.metrics.samples_fetched_in_full.increment(1);
+            } else {
+                self.remove(&hash);
+            }
         }
     }
 
@@ -587,6 +600,26 @@ impl<T: PoolTransaction> Pending<T> {
         })
     }
 
+    // Turns a sample that can't finish into a full fetch if its data cells and providers cover
+    // the data columns, dropping its other cells. Returns whether it did.
+    fn fetch_in_full(&mut self) -> bool {
+        if !matches!(self.role, Role::Sampler { .. }) || self.state == State::Verifying {
+            return false
+        }
+        let covered = self
+            .providers
+            .iter()
+            .fold(self.tx.columns_within(DATA_COLUMNS), |mask, (_, announced)| {
+                mask.union(*announced)
+            });
+        if !DATA_COLUMNS.is_subset_of(covered) {
+            return false
+        }
+        self.role = Role::Provider;
+        self.tx.retain(DATA_COLUMNS);
+        true
+    }
+
     // Returns whether it's being checked, or its received columns and providers can still cover
     // the target, which a complete fetch always does.
     fn can_finish(&self) -> bool {
@@ -651,10 +684,8 @@ mod tests {
     use reth_network_p2p::error::RequestResult;
     use reth_primitives_traits::SignerRecoverable;
     use reth_transaction_pool::{
-        blobstore::{BlobTransactionCellSidecar, DATA_COLUMNS},
-        test_utils::blob_tx_without_blobs,
-        validate::DEFAULT_MAX_TX_INPUT_BYTES,
-        EthPooledTransaction,
+        blobstore::BlobTransactionCellSidecar, test_utils::blob_tx_without_blobs,
+        validate::DEFAULT_MAX_TX_INPUT_BYTES, EthPooledTransaction,
     };
     use tokio::sync::mpsc;
 
@@ -842,6 +873,37 @@ mod tests {
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, _) = next_request(&mut rx);
         assert_eq!(request.cell_mask(0).unwrap(), DATA_COLUMNS);
+
+        // So is an available sample whose peers with every column leave, if the others hold the
+        // data columns, dropping its custody cells. Without them it's dropped.
+        let custody = BlobCellMask::from_bits(0b1111 << 70);
+        let low = BlobCellMask::ALL.first(32);
+        let (full, low_peer, high_peer) = (PeerId::random(), PeerId::random(), PeerId::random());
+        for high in [None, Some(DATA_COLUMNS.difference(low))] {
+            let (tx, cells) = blob_tx_without_blobs(2);
+            let hash = *tx.hash();
+            fetcher.announce(hash, low_peer, low);
+            if let Some(high) = high {
+                fetcher.announce(hash, high_peer, high);
+            }
+            fetcher.announce(hash, full, BlobCellMask::ALL);
+            let pending = fetcher.pending.get_mut(&hash).unwrap();
+            pending.role =
+                Role::Sampler { custody, extra: BlobCellMask::from_bits(1), available: true };
+            assert!(fetcher.body(low_peer, tx));
+            fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(1);
+            fetcher.on_response(hash, full, 1, Some(reply(hash, &cells, custody)));
+            fetcher.drop_peer(&full);
+            let Some(high) = high else {
+                assert!(!fetcher.pending.contains_key(&hash));
+                continue
+            };
+            let pending = &fetcher.pending[&hash];
+            assert_eq!(pending.role, Role::Provider);
+            assert_eq!(pending.tx.columns(), BlobCellMask::default());
+            let candidates = pending.candidates(&mut rand::rng()).collect::<Vec<_>>();
+            assert_eq!(candidates, [(low_peer, low), (high_peer, high)]);
+        }
     }
 
     #[tokio::test]
