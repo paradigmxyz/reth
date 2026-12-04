@@ -1316,7 +1316,7 @@ mod tests {
             let parent = block(1, provider.chain_spec.genesis_hash(), 0, &[]);
             let removed = block(2, parent.hash(), 0, std::slice::from_ref(&tx));
             let replacement = block(2, parent.hash(), 1, &[]);
-            let remining = block(3, replacement.hash(), 0, &[tx]);
+            let remined_block = block(3, replacement.hash(), 0, &[tx]);
             h.add_block(&parent);
             h.add_block(&replacement);
             let mut events = vec![
@@ -1328,8 +1328,8 @@ mod tests {
             ];
             if remined {
                 // The provider is ahead of the pool, which has yet to see the commit re-mining it.
-                h.add_block(&remining);
-                events.push(CanonStateNotification::Commit { new: chain([remining]) });
+                h.add_block(&remined_block);
+                events.push(CanonStateNotification::Commit { new: chain([remined_block]) });
             }
 
             provider.set_finalized_block_num_hash(Some(replacement.num_hash()));
