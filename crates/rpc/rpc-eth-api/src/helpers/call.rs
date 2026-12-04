@@ -995,6 +995,24 @@ pub trait Call:
         if request.as_ref().blob_versioned_hashes.is_some() && !blob_fee_priced {
             evm_env.block_env_mut().blob_basefee = U256::ZERO;
         }
+        // lower the basefee to 0 to avoid breaking EVM invariants (basefee < gasprice): <https://github.com/ethereum/go-ethereum/blob/355228b011ef9a85ebc0f21e7196f892038d49f0/internal/ethapi/api.go#L700-L704>
+        // This happens before the request is converted, so a call that prices only its blobs gets
+        // a zero execution fee cap and is funded for its blob fee alone, as in geth.
+        if gas_price == 0 {
+            evm_env.block_env_mut().basefee = U256::ZERO;
+            // An unpriced call pays no fees, including additional ones such as the opstack
+            // operator fee: <https://github.com/paradigmxyz/reth/issues/18470>. It keeps the
+            // caller's actual balance without topping up the account, and its upfront cost is
+            // only its value, so a sender that can't cover the value is rejected, as in geth. A
+            // call pricing its gas or its blobs is funded and charged like a transaction.
+            if !blob_fee_priced {
+                evm_env
+                    .version_mut()
+                    .features
+                    .remove(evm2::EvmFeatures::FEE_CHARGE | evm2::EvmFeatures::BALANCE_TOP_UP);
+            }
+        }
+
         // Convert the request once, as sent, and apply every gas limit cap to the prepared env:
         // converting again with a changed gas limit could change the recovered caller or fee payer
         // when the signature commits to the gas limit.
@@ -1011,22 +1029,6 @@ pub trait Call:
         } else {
             // cap request's gas limit to call gas limit
             tx_env.inner_mut().set_gas_limit(self.call_gas_limit());
-        }
-
-        // lower the basefee to 0 to avoid breaking EVM invariants (basefee < gasprice): <https://github.com/ethereum/go-ethereum/blob/355228b011ef9a85ebc0f21e7196f892038d49f0/internal/ethapi/api.go#L700-L704>
-        if gas_price == 0 {
-            evm_env.block_env_mut().basefee = U256::ZERO;
-            // An unpriced call pays no fees, including additional ones such as the opstack
-            // operator fee: <https://github.com/paradigmxyz/reth/issues/18470>. It keeps the
-            // caller's actual balance without topping up the account, and its upfront cost is
-            // only its value, so a sender that can't cover the value is rejected, as in geth. A
-            // call pricing its gas or its blobs is funded and charged like a transaction.
-            if !blob_fee_priced {
-                evm_env
-                    .version_mut()
-                    .features
-                    .remove(evm2::EvmFeatures::FEE_CHARGE | evm2::EvmFeatures::BALANCE_TOP_UP);
-            }
         }
 
         if requested_gas.is_none() {

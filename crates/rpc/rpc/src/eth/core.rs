@@ -1611,6 +1611,7 @@ mod tests {
                 header: Header {
                     number: 1,
                     gas_limit: 30_000_000,
+                    base_fee_per_gas: Some(1),
                     excess_blob_gas: Some(0),
                     ..Default::default()
                 },
@@ -1618,11 +1619,12 @@ mod tests {
             },
         );
         let api = build_test_eth_api(provider);
-        let call = |execution_fee, max_fee_per_blob_gas, balance: u64| {
+        // `None` omits both execution fee fields.
+        let call = |execution_fee: Option<u128>, max_fee_per_blob_gas, balance: u64| {
             let request = TransactionRequest {
                 gas: Some(30_000),
-                max_fee_per_gas: Some(execution_fee),
-                max_priority_fee_per_gas: Some(execution_fee),
+                max_fee_per_gas: execution_fee,
+                max_priority_fee_per_gas: execution_fee,
                 max_fee_per_blob_gas,
                 blob_versioned_hashes: Some(vec![B256::repeat_byte(1)]),
                 ..TransactionRequest::default().with_from(sender).with_to(contract)
@@ -1642,7 +1644,7 @@ mod tests {
 
         // A priced blob fee is funded and charged at the blob base fee of 1, even when execution
         // is free.
-        let err = call(0, Some(1), 0).await.unwrap_err();
+        let err = call(Some(0), Some(1), 0).await.unwrap_err();
         assert!(
             matches!(
                 err,
@@ -1652,13 +1654,20 @@ mod tests {
             ),
             "{err:?}"
         );
-        assert_eq!(words(call(0, Some(1), 131_072).await.unwrap()), (U256::from(1), U256::ZERO));
+        // Execution is free whether its fees are zero or omitted, so the sender funds only the blob
+        // fee, not the gas at the block base fee.
+        for execution_fee in [Some(0), None] {
+            assert_eq!(
+                words(call(execution_fee, Some(1), 131_072).await.unwrap()),
+                (U256::from(1), U256::ZERO)
+            );
+        }
 
         // An omitted or zero blob fee cap runs at a zero blob base fee and pays no blob fee, even
         // when execution is priced.
         for max_fee_per_blob_gas in [None, Some(0)] {
             assert_eq!(
-                words(call(1, max_fee_per_blob_gas, 30_000).await.unwrap()),
+                words(call(Some(1), max_fee_per_blob_gas, 30_000).await.unwrap()),
                 (U256::ZERO, U256::ZERO)
             );
         }
