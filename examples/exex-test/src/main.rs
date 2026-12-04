@@ -122,7 +122,7 @@ async fn run_exex_test() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::main]
+#[reth_concurrency::main]
 async fn main() -> eyre::Result<()> {
     println!("Starting ExEx test example");
     run_exex_test().await

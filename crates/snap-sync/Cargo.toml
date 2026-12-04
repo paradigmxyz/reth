@@ -47,6 +47,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 alloy-consensus.workspace = true
 alloy-rlp.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }
@@ -57,4 +58,16 @@ reth-evm-ethereum = { workspace = true, features = ["std"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-stages.workspace = true
 reth-stages-api.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[features]
+fuzz = [
+    "reth-downloaders/fuzz",
+    "reth-tasks/fuzz",
+    "reth-trie-common/fuzz",
+    "reth-concurrency/fuzz",
+    "reth-evm/fuzz",
+    "reth-evm-ethereum/fuzz",
+    "reth-provider/fuzz",
+    "reth-stages/fuzz",
+    "reth-stages-api/fuzz",
+]

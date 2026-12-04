@@ -92,7 +92,6 @@ use alloy_primitives::{
     map::{AddressSet, B256Set},
     Address, TxHash, B256,
 };
-use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use reth_eth_wire_types::HandleMempoolData;
 use reth_execution_types::ChangedAccount;
 
@@ -101,6 +100,7 @@ use alloy_eips::{
     eip7594::{BlobSidecarEncoding, BlobTransactionSidecarVariant},
     Typed2718,
 };
+use reth_concurrency::sync::parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use reth_primitives_traits::Recovered;
 use rustc_hash::FxHashMap;
 use std::{
@@ -1816,7 +1816,7 @@ mod tests {
         nonces
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn all_transactions_by_sender_across_reclassification() {
         let pool = testing_pool();
         let sender = Address::with_last_byte(1);

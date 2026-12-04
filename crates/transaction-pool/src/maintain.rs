@@ -20,6 +20,7 @@ use futures_util::{
 };
 use reth_chain_state::CanonStateNotification;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
+use reth_concurrency::_async::time;
 use reth_execution_types::ChangedAccount;
 use reth_fs_util::FsPathError;
 use reth_primitives_traits::{
@@ -33,11 +34,9 @@ use std::{
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
-use tokio::{
-    sync::oneshot,
-    time::{self, Duration},
-};
+use tokio::sync::oneshot;
 use tracing::{debug, error, info, trace, warn};
 
 /// Maximum amount of time non-executable transaction are queued.
@@ -267,7 +266,7 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
 
         // select of account reloads and new canonical state updates which should arrive at the rate
         // of the block time
-        tokio::select! {
+        reth_concurrency::_async::select! {
             res = &mut reload_accounts_fut =>  {
                 reloaded = Some(res);
             }
@@ -821,7 +820,7 @@ mod tests {
     const EXTENSION: &str = "json";
     const FILENAME: &str = "test_transactions_backup";
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_save_local_txs_backup() {
         let temp_dir = tempfile::tempdir().unwrap();
         let transactions_path = temp_dir.path().join(FILENAME).with_extension(EXTENSION);
@@ -869,7 +868,7 @@ mod tests {
         temp_dir.close().unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn deep_commit_refreshes_validator_head() {
         // mainnet genesis has a 5,000 gas limit, which the validator picks up from the latest
         // header

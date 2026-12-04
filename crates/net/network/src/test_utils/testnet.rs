@@ -18,6 +18,7 @@ use alloy_eips::eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M;
 use futures::{FutureExt, StreamExt};
 use pin_project::pin_project;
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks, Hardforks};
+use reth_concurrency::_async::task::JoinHandle;
 use reth_eth_wire::{
     protocol::Protocol, DisconnectReason, EthNetworkPrimitives, HelloMessageWithProtocols,
 };
@@ -49,10 +50,7 @@ use std::{
     pin::Pin,
     task::{Context, Poll},
 };
-use tokio::{
-    sync::{mpsc::channel, oneshot},
-    task::JoinHandle,
-};
+use tokio::sync::{mpsc::channel, oneshot};
 
 /// A test network consisting of multiple peers.
 pub struct Testnet<C, Pool: TransactionPool> {
@@ -209,8 +207,8 @@ where
         let (terminate, rx) = oneshot::channel::<oneshot::Sender<Self>>();
         let peers = self.peers.iter().map(Peer::peer_handle).collect();
         let mut net = self;
-        let handle = tokio::task::spawn(async move {
-            let tx = tokio::select! {
+        let handle = reth_concurrency::_async::task::spawn(async move {
+            let tx = reth_concurrency::_async::select! {
                 _ = &mut net => None,
                 tx = rx => tx.ok(),
             };

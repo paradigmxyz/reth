@@ -104,7 +104,10 @@ impl BodiesClient for TestBodiesClient {
             }
 
             if should_delay {
-                tokio::time::sleep(Duration::from_millis((hashes[0][0] % 100) as u64)).await;
+                reth_concurrency::_async::time::sleep(Duration::from_millis(
+                    (hashes[0][0] % 100) as u64,
+                ))
+                .await;
             }
 
             let bodies = &mut *bodies.lock().await;

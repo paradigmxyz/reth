@@ -452,12 +452,13 @@ mod tests {
         RpcModule,
     };
     use reth_chainspec::ChainSpec;
+    use reth_concurrency::_async::time::timeout;
     use reth_ethereum_primitives::{Block, EthPrimitives};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_provider::test_utils::MockEthProvider;
     use reth_trie::bundle_state::{AccountRevert, BundleAccount};
     use tempfile::TempDir;
-    use tokio::{sync::Notify, time::timeout};
+    use tokio::sync::Notify;
 
     use reth_testing_utils::generators::{self, random_block, random_eoa_accounts, BlockParams};
     use std::collections::HashSet;
@@ -570,7 +571,7 @@ mod tests {
         (hook, output_directory, temp_dir)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_handle_witness_operations_file_creation() {
         let (hook, output_dir, _temp_dir) = create_test_hook();
         let witness = ExecutionWitness {
@@ -781,7 +782,7 @@ mod tests {
         bundle_state
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_on_invalid_block_runs_in_background_and_skips_while_busy() {
         let (mut hook, output_dir, _temp_dir) = create_test_hook();
         let (client, server, requested, respond) = healthy_node_server().await;
@@ -812,7 +813,7 @@ mod tests {
         timeout(Duration::from_secs(10), server.stopped()).await.unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_on_invalid_block_releases_capacity_after_error() {
         let (mut hook, output_dir, _temp_dir) = create_test_hook();
         let (parent, block) = invalid_block_fixture(2);
@@ -831,7 +832,7 @@ mod tests {
             .exists());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_on_invalid_block_cancels_rpc_on_shutdown() {
         let (mut hook, output_dir, _temp_dir) = create_test_hook();
         let (client, server, requested, respond) = healthy_node_server().await;
@@ -915,7 +916,7 @@ mod tests {
         assert!(unrelated.exists());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_on_invalid_block_prunes_old_output() {
         let (hook, output_dir, _temp_dir) = create_test_hook();
         let old_blocks = (0..MAX_RETAINED_BLOCKS as u64)

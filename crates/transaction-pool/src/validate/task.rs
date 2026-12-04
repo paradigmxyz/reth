@@ -355,7 +355,7 @@ mod tests {
     use metrics::atomics::AtomicU64;
     use std::sync::atomic::Ordering;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn validation_send_metrics_track_cancellation_and_completion() {
         for close_channel in [false, true] {
             let (mut sender, task) = ValidationTask::new();
@@ -389,11 +389,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn cloned_workers_validate_while_another_job_is_blocked() {
         let (sender, task) = ValidationTask::new();
-        let first_worker = tokio::spawn(task.clone().run());
-        let second_worker = tokio::spawn(task.run());
+        let first_worker = reth_concurrency::_async::spawn(task.clone().run());
+        let second_worker = reth_concurrency::_async::spawn(task.run());
         let (started_tx, started_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         sender
@@ -414,7 +414,7 @@ mod tests {
             }))
             .await
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(1), completed_rx)
+        reth_concurrency::_async::time::timeout(std::time::Duration::from_secs(1), completed_rx)
             .await
             .expect("second worker cannot dequeue while first validation holds receiver lock")
             .unwrap();
@@ -422,7 +422,7 @@ mod tests {
         release_tx.send(()).unwrap();
         drop(sender);
         // Closing the bounded channel still shuts every worker down cleanly.
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        reth_concurrency::_async::time::timeout(std::time::Duration::from_secs(1), async {
             first_worker.await.unwrap();
             second_worker.await.unwrap();
         })
@@ -453,21 +453,21 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn executor_new_spawns_and_validates_single() {
         let validator = NoopValidator;
         let (executor, task) = TransactionValidationTaskExecutor::new(validator);
-        tokio::spawn(task.run());
+        reth_concurrency::_async::spawn(task.run());
         let tx = MockTransaction::legacy();
         let out = executor.validate_transaction(TransactionOrigin::External, tx).await;
         assert!(out.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn executor_new_spawns_and_validates_batch() {
         let validator = NoopValidator;
         let (executor, task) = TransactionValidationTaskExecutor::new(validator);
-        tokio::spawn(task.run());
+        reth_concurrency::_async::spawn(task.run());
         let txs = vec![
             (TransactionOrigin::External, MockTransaction::legacy()),
             (TransactionOrigin::Local, MockTransaction::legacy()),
@@ -477,10 +477,10 @@ mod tests {
         assert!(out.iter().all(|o| o.is_valid()));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn cloned_executors_share_bounded_queue() {
         let (executor, task) = TransactionValidationTaskExecutor::new(NoopValidator);
-        let mut submissions = tokio::task::JoinSet::new();
+        let mut submissions = reth_concurrency::_async::task::JoinSet::new();
 
         let first_executor = executor.clone();
         let mut first_submission = Box::pin(async move {
@@ -524,9 +524,9 @@ mod tests {
             });
         }
 
-        let first_worker = tokio::spawn(task.clone().run());
-        let second_worker = tokio::spawn(task.run());
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let first_worker = reth_concurrency::_async::spawn(task.clone().run());
+        let second_worker = reth_concurrency::_async::spawn(task.run());
+        reth_concurrency::_async::time::timeout(std::time::Duration::from_secs(5), async {
             while let Some(result) = submissions.join_next().await {
                 result.unwrap();
             }
@@ -538,14 +538,14 @@ mod tests {
         .expect("concurrent producers and workers must drain and shut down");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn configured_workers_have_bounded_handoff_capacity() {
         let runtime = Runtime::test();
         for (additional_tasks, expected_capacity) in [(0, 2), (1, 4), (8, 18)] {
             let executor =
                 TransactionValidationTaskExecutor::spawn(NoopValidator, &runtime, additional_tasks);
             assert_eq!(executor.to_validation_task.tx.max_capacity(), expected_capacity);
-            let outcome = tokio::time::timeout(
+            let outcome = reth_concurrency::_async::time::timeout(
                 std::time::Duration::from_secs(5),
                 executor.validate_transaction(TransactionOrigin::Local, MockTransaction::legacy()),
             )
@@ -589,10 +589,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn executor_forwards_same_origin_batches() {
         let (executor, task) = TransactionValidationTaskExecutor::new(SameOriginBatchValidator);
-        tokio::spawn(task.run());
+        reth_concurrency::_async::spawn(task.run());
 
         let transactions = vec![MockTransaction::legacy(), MockTransaction::eip1559()];
         let expected_hashes = transactions.iter().map(|tx| *tx.hash()).collect::<Vec<_>>();

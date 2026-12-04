@@ -1,24 +1,23 @@
 //! Startup tests
+#![cfg(not(all(feature = "fuzz", dst)))]
 
+use crate::utils::{
+    launch_http, launch_http_ws_same_port, launch_ws, test_address, test_rpc_builder,
+};
 use alloy_rpc_types_engine::Claims;
 use http::header::ACCESS_CONTROL_ALLOW_ORIGIN;
-use reth_rpc_layer::JwtSecret;
-use std::{
-    collections::{HashMap, HashSet},
-    io,
-    time::{SystemTime, UNIX_EPOCH},
-};
-
 use jsonrpsee::Methods;
 use reth_rpc_builder::{
     error::{RpcError, ServerKind, WsHttpSamePortError},
     RpcServerConfig, TransportRpcModuleConfig,
 };
+use reth_rpc_layer::JwtSecret;
 use reth_rpc_server_types::RethRpcModule;
 use reth_tokio_util::EventSender;
-
-use crate::utils::{
-    launch_http, launch_http_ws_same_port, launch_ws, test_address, test_rpc_builder,
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 fn is_addr_in_use_kind(err: &RpcError, kind: ServerKind) -> bool {

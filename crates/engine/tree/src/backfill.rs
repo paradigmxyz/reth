@@ -341,7 +341,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pipeline_started_and_finished() {
         const TOTAL_BLOCKS: usize = 10;
         const PIPELINE_DONE_AFTER: u64 = 5;
@@ -372,7 +372,7 @@ mod tests {
         });
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn target_updates_do_not_start_the_pipeline() {
         let TestHarness { mut pipeline_sync, tip } = TestHarness::new(10, 5);
 

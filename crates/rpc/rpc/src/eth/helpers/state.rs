@@ -52,15 +52,13 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::eth::helpers::types::EthRpcConverter;
-
     use super::*;
+    use crate::eth::helpers::types::EthRpcConverter;
     use alloy_eips::BlockId;
     use alloy_primitives::{
         map::{AddressMap, B256Map},
         Address, StorageKey, StorageValue, B256, U256,
     };
-    use alloy_rpc_types_eth::TransactionRequest;
     use alloy_serde::JsonStorageKey;
     use reth_chainspec::ChainSpec;
     use reth_ethereum_primitives::Block;
@@ -71,7 +69,7 @@ mod tests {
         ChainSpecProvider,
     };
     use reth_rpc_eth_api::{
-        helpers::{pending_block::PendingEnvBuilder, EthCall, EthState, SpawnBlocking},
+        helpers::{pending_block::PendingEnvBuilder, EthState, SpawnBlocking},
         node::{RpcNodeCoreAdapter, RpcNodeCoreExt},
         EthApiTypes,
     };
@@ -86,7 +84,7 @@ mod tests {
         test_utils::{testing_pool, MockTransaction, TestPool},
         TransactionOrigin, TransactionPool,
     };
-    use std::{future::Future, sync::Arc, time::Duration};
+    use std::{future::Future, sync::Arc};
     use tokio::sync::{Mutex, Semaphore};
 
     fn noop_eth_api() -> EthApi<
@@ -198,7 +196,7 @@ mod tests {
     }
 
     #[cfg(feature = "account-ext")]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_get_account_extension() {
         let address = Address::random();
         let extension = reth_primitives_traits::AccountExtension::copy_from_slice(&[0x01]);
@@ -225,8 +223,13 @@ mod tests {
         assert!(serde_json::to_value(missing).unwrap().get("extension").is_none());
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn pending_state_and_access_list_do_not_deadlock() {
+        use alloy_rpc_types_eth::TransactionRequest;
+        use reth_rpc_eth_api::helpers::EthCall;
+        use std::time::Duration;
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(1)
@@ -361,7 +364,7 @@ mod tests {
 
     impl EthState for CustomPendingState {}
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pending_state_reads_use_existing_override() {
         let address = Address::random();
         let chain = AddressMap::from_iter([(address, ExtendedAccount::new(0, U256::from(1337)))]);

@@ -524,6 +524,7 @@ modular-bitfield = "0.13.1"
 notify = { version = "8.0.0", default-features = false, features = ["macos_fsevent"] }
 nybbles = { version = "0.4.8", default-features = false }
 once_cell = { version = "1.19", default-features = false, features = ["critical-section"] }
+quanta = { version = "0.13", default-features = false }
 parking_lot = "0.12"
 paste = "1.0"
 rand = "0.9"
@@ -532,6 +533,7 @@ rpds = "1.2"
 shuttle = { git = "https://github.com/awslabs/shuttle", rev = "dd6df3cf67a79f2d0a278ef6f121cce5d508251c" }
 shuttle-sync = { git = "https://github.com/awslabs/shuttle", rev = "dd6df3cf67a79f2d0a278ef6f121cce5d508251c", default-features = false }
 shuttle-parking_lot = { git = "https://github.com/awslabs/shuttle", rev = "dd6df3cf67a79f2d0a278ef6f121cce5d508251c", default-features = false }
+shuttle-tokio = { git = "https://github.com/awslabs/shuttle", rev = "dd6df3cf67a79f2d0a278ef6f121cce5d508251c", default-features = false }
 thread-priority = "3.0.0"
 rustc-hash = { version = "2.0", default-features = false }
 serde = { version = "1.0", default-features = false }

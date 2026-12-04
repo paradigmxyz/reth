@@ -545,7 +545,7 @@ mod tests {
     use alloy_rpc_types_eth::{
         simulate::{SimBlock, SimulatePayload},
         state::{AccountOverride, EvmOverrides, StateOverride},
-        AccessListResult, BlockOverrides, Bundle, TransactionRequest,
+        BlockOverrides, Bundle, TransactionRequest,
     };
     use alloy_rpc_types_trace::{parity::TraceType, tracerequest::TraceCallRequest};
     use evm2::{evm::CacheDB, AccountInfo};
@@ -651,7 +651,7 @@ mod tests {
             Ok(())
         });
         // drop the request while its blocking task is running
-        tokio::select! {
+        reth_concurrency::_async::select! {
             _ = request => panic!("blocking task completed before the request was dropped"),
             _ = started_rx => {}
         }
@@ -660,7 +660,7 @@ mod tests {
         assert!(cancelled_rx.await.unwrap());
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn pending_block_build_stops_when_cancelled() {
         let provider = MockEthProvider::default();
         let parent =
@@ -680,7 +680,7 @@ mod tests {
         assert!(matches!(err, EthApiError::InternalEthError));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_transaction_by_sender_and_nonce_without_sender_transaction_returns_none() {
         let provider = MockEthProvider::default();
         let sender = Address::random();
@@ -704,7 +704,7 @@ mod tests {
         assert!(transaction.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_transaction_by_sender_and_nonce_missing_block_returns_error() {
         use reth_rpc_eth_types::EthApiError;
 
@@ -721,7 +721,7 @@ mod tests {
         assert!(matches!(error, EthApiError::HeaderNotFound(id) if id == 1.into()));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_transaction_by_sender_and_nonce_returns_matching_transaction() {
         let provider = MockEthProvider::default();
         let tx = TransactionSigned::new_unhashed(
@@ -750,7 +750,7 @@ mod tests {
         assert_eq!(transaction.inner.signer(), sender);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_eth_api_settings() {
         use evm2_inspectors::tracing::{TraceLimitBehavior, TraceLimits};
         use reth_rpc_eth_api::{
@@ -968,7 +968,7 @@ mod tests {
     }
 
     /// Invalid block range
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_fee_history_empty() {
         let response = <EthApi<_, _> as EthApiServer<_, _, _, _, _, _>>::fee_history(
             &build_test_eth_api(NoopProvider::default()),
@@ -982,7 +982,7 @@ mod tests {
         assert_eq!(error_object.code(), INVALID_PARAMS_CODE);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     /// Invalid block range (request is before genesis)
     async fn test_fee_history_invalid_block_range_before_genesis() {
         let block_count = 10;
@@ -1005,7 +1005,7 @@ mod tests {
         assert_eq!(error_object.code(), INVALID_PARAMS_CODE);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     /// Invalid block range (request is in the future)
     async fn test_fee_history_invalid_block_range_in_future() {
         let block_count = 10;
@@ -1028,7 +1028,7 @@ mod tests {
         assert_eq!(error_object.code(), INVALID_PARAMS_CODE);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_call_many_maps_provider_block_lookup_error_with_eth_api_conversion() {
         let eth_api = build_test_eth_api(MockEthProvider::default());
         let bundles = vec![Bundle {
@@ -1056,7 +1056,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_call_many_keeps_header_not_found_when_block_hash_absent() {
         let eth_api = build_test_eth_api(NoopProvider::default());
         let bundles = vec![Bundle {
@@ -1081,7 +1081,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn call_many_methods_limit_calls_and_share_gas_cap() {
         let provider = MockEthProvider::default();
         let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
@@ -1188,7 +1188,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     /// Requesting no block should result in a default response
     async fn test_fee_history_no_block_requested() {
         let block_count = 10;
@@ -1213,7 +1213,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     /// Requesting a single block should return 1 block (+ base fee for the next block over)
     async fn test_fee_history_single_block() {
         let block_count = 10;
@@ -1248,7 +1248,7 @@ mod tests {
     }
 
     /// Requesting all blocks should be ok
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_fee_history_all_blocks() {
         let block_count = 10;
         let newest_block = 1337;
@@ -1285,7 +1285,7 @@ mod tests {
     }
 
     /// Requesting more blocks than exist since a nonzero genesis returns the blocks since genesis
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_fee_history_clamps_to_nonzero_genesis() {
         let genesis_block = 500_010;
         let block_count = 37;
@@ -1305,7 +1305,7 @@ mod tests {
         assert_eq!(fee_history.gas_used_ratio, gas_used_ratios);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn call_allowance_respects_rpc_gas_cap() {
         use reth_tasks::pool::BlockingTaskGuard;
 
@@ -1393,7 +1393,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn call_converts_request_once_as_sent() {
         static CONVERTED_GAS: std::sync::Mutex<Vec<Option<u64>>> =
             std::sync::Mutex::new(Vec::new());
@@ -1474,7 +1474,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn execution_errors_distinguish_reverts_from_failed_calls() {
         for stop in [
             evm2::interpreter::InstrStop::OutOfFunds,
@@ -1514,7 +1514,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn estimate_gas_respects_rpc_gas_cap() {
         const LOW_GAS_CAP: u64 = 50_000;
         const HIGH_GAS_CAP: u64 = 200_000;
@@ -1581,7 +1581,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn estimate_gas_fee_free_retries_and_transfer() {
         let sender = Address::repeat_byte(0x11);
         let target = Address::repeat_byte(0xaa);
@@ -1652,7 +1652,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn estimate_gas_transfer_respects_rpc_gas_cap() {
         let provider = MockEthProvider::default();
         provider.add_block(
@@ -1719,8 +1719,11 @@ mod tests {
 
     /// `eth_createAccessList` takes a blocking IO permit before it spawns its blocking task and
     /// moves it into that task, so dropping the request does not free the permit.
+    #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn create_access_list_permit_stays_with_blocking_task() {
+        use alloy_rpc_types_eth::AccessListResult;
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .max_blocking_threads(1)
             .enable_all()
@@ -1784,7 +1787,7 @@ mod tests {
 
     /// A dropped `eth_getBlockAccessList` request stops its replay at the next transaction, so the
     /// replay does not finish and cache its result.
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[expect(clippy::await_holding_lock, reason = "the held lock stalls the replay")]
     async fn block_access_list_replay_stops_when_cancelled() {
         let provider = MockEthProvider::default();
@@ -1840,7 +1843,7 @@ mod tests {
         // The replay clones the provider for its parent state once its task has started, so
         // dropping the request after that cancels a running replay. Other clones held by the
         // API's background tasks are only dropped, so the lowest count seen is the baseline.
-        tokio::time::timeout(Duration::from_secs(5), async {
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
             let mut providers = Arc::strong_count(&provider.accounts);
             loop {
                 assert!(futures::poll!(&mut request).is_pending());
@@ -1870,7 +1873,7 @@ mod tests {
         assert!(api.cache().get_bal(block_hash).await.unwrap().is_some());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn header_responses_omit_size_while_blocks_keep_it() {
         let provider = MockEthProvider::default();
         let block = Block {
@@ -1895,7 +1898,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn simulate_preserves_state_between_blocks() {
         let sender = Address::repeat_byte(0x11);
         let contract = Address::repeat_byte(0xaa);
@@ -1971,7 +1974,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn call_preserves_block_number_and_fee_overrides() {
         let contract = Address::repeat_byte(0xaa);
         let sender = Address::repeat_byte(0x11);
@@ -2026,7 +2029,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn create_access_list_gas_includes_generated_list() {
         let provider = MockEthProvider::default()
             .with_chain_spec(ChainSpecBuilder::mainnet().berlin_activated().build());
@@ -2078,7 +2081,7 @@ mod tests {
         assert_eq!(repeated, result);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn create_access_list_excludes_authorization_authorities() {
         let provider = MockEthProvider::default()
             .with_chain_spec(ChainSpecBuilder::mainnet().prague_activated().build());
@@ -2133,7 +2136,7 @@ mod tests {
         assert!(result.access_list.0.is_empty(), "{:?}", result.access_list);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn simulate_roots_include_overrides_across_blocks() {
         let sender = Address::repeat_byte(0x11);
         let contract = Address::repeat_byte(0xaa);
@@ -2258,7 +2261,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn blob_call_allowance_reserves_maximum_fee() {
         let sender = Address::repeat_byte(0x11);
         let provider = MockEthProvider::default()
@@ -2301,7 +2304,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn lookups_by_tx_hash_match_block_lookups() {
         let chain_spec = Arc::new(ChainSpecBuilder::mainnet().genesis(Genesis::default()).build());
         let mut rng = generators::rng();

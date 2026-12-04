@@ -69,6 +69,7 @@ rocksdb.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-db = { workspace = true, features = ["test-utils"] }
 reth-primitives-traits = { workspace = true, features = ["arbitrary", "test-utils"] }
 reth-chain-state = { workspace = true, features = ["test-utils"] }
@@ -81,8 +82,6 @@ evm2.workspace = true
 tempfile.workspace = true
 assert_matches.workspace = true
 rand.workspace = true
-
-tokio = { workspace = true, features = ["sync", "macros", "rt-multi-thread"] }
 
 [features]
 fuzz = [
@@ -109,7 +108,6 @@ test-utils = [
     "reth-prune-types/test-utils",
     "reth-stages-types/test-utils",
     "reth-tasks/test-utils",
-    "reth-concurrency/test-utils",
     "dep:tokio",
 ]
 account-ext = [

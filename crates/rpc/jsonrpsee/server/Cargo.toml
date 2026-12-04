@@ -10,6 +10,7 @@ homepage.workspace = true
 repository.workspace = true
 
 [lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(dst)'] }
 rust_2024_compatibility = { level = "warn", priority = -1 }
 missing_docs = "warn"
 missing_debug_implementations = "warn"
@@ -20,6 +21,7 @@ manual_async_fn = "allow"
 result_large_err = "allow"
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 futures-util = { workspace = true, features = ["sink", "async-await-macro", "std"] }
 http = { workspace = true }
 http-body = { version = "1" }
@@ -40,8 +42,12 @@ tower = { workspace = true, features = ["util"] }
 tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 jsonrpsee-test-utils = { path = "../test-utils" }
 test-case.workspace = true
 tokio = { workspace = true, features = ["test-util", "io-util"] }
 tower = { workspace = true, features = ["limit", "timeout"] }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+
+[features]
+fuzz = ["reth-concurrency/fuzz", "jsonrpsee-core/fuzz", "jsonrpsee-test-utils/fuzz"]

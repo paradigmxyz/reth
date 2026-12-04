@@ -9,9 +9,12 @@
 #[cfg(all(feature = "fuzz", dst))]
 use parking_lot as _;
 #[cfg(all(feature = "fuzz", dst))]
-use rayon as _;
+use quanta as _;
 #[cfg(all(feature = "fuzz", dst))]
-use reth_primitives_traits as _;
+use rayon as _;
+
+#[cfg(feature = "std")]
+use once_cell as _;
 
 #[cfg(all(feature = "fuzz", not(dst)))]
 use {either as _, shuttle as _, shuttle_parking_lot as _, shuttle_sync as _};
@@ -22,3 +25,17 @@ pub mod sync;
 /// feature.
 #[cfg(feature = "std")]
 pub use reth_concurrency_macros::test;
+
+/// Runs an async entrypoint in the selected runtime. Requires `async`.
+#[cfg(feature = "async")]
+pub use reth_concurrency_macros::main;
+
+/// Async scheduling and time selected for Tokio or deterministic execution.
+#[cfg(feature = "async")]
+pub mod _async;
+
+#[cfg(feature = "std")]
+pub use sync::Runtime;
+
+#[cfg(all(feature = "async", not(all(feature = "fuzz", dst))))]
+use {futures_util as _, shuttle_tokio as _};

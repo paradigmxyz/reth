@@ -87,7 +87,7 @@ fn invalid_params(message: &str) -> String {
     format!(r#"{{"jsonrpc":"2.0","id":0,"error":{{"code":-32602,"message":"{message}"}}}}"#)
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn decodes_positional_params() {
     let module = Api.into_rpc();
 
@@ -109,7 +109,7 @@ async fn decodes_positional_params() {
     assert_eq!(call(&module, "test_count", Some("[0]")).await, result("[]"));
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn rejects_invalid_params() {
     let module = Api.into_rpc();
 
@@ -136,7 +136,7 @@ async fn rejects_invalid_params() {
     );
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn runs_blocking_and_default_methods() {
     let module = Api.into_rpc();
 

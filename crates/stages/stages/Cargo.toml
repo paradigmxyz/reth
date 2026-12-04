@@ -69,6 +69,7 @@ reqwest.workspace = true
 eyre.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 # reth
 reth-chainspec.workspace = true
 reth-db = { workspace = true, features = ["test-utils", "mdbx"] }
@@ -92,7 +93,6 @@ alloy-primitives = { workspace = true, features = ["getrandom", "rand"] }
 reth-db-common.workspace = true
 reth-tracing.workspace = true
 
-tokio = { workspace = true, features = ["rt", "sync", "macros"] }
 assert_matches.workspace = true
 rand.workspace = true
 paste.workspace = true
@@ -100,6 +100,10 @@ tempfile.workspace = true
 
 [features]
 fuzz = [
+    "reth-era-downloader/fuzz",
+    "reth-era-utils/fuzz",
+    "reth-exex/fuzz",
+    "reth-stages-api/fuzz",
     "reth-storage-overlay/fuzz",
     "reth-trie/fuzz",
     "reth-tasks/fuzz",
@@ -115,6 +119,7 @@ fuzz = [
     "reth-prune/fuzz",
 ]
 test-utils = [
+    "reth-concurrency/async",
     "reth-network-p2p/test-utils",
     "reth-db/test-utils",
     "reth-provider/test-utils",
@@ -136,5 +141,4 @@ test-utils = [
     "reth-ethereum-primitives?/test-utils",
     "reth-evm-ethereum/test-utils",
     "reth-tasks/test-utils",
-    "reth-concurrency/test-utils",
 ]

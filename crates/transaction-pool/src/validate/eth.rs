@@ -1809,7 +1809,7 @@ mod tests {
     }
 
     // <https://github.com/paradigmxyz/reth/issues/5178>
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn validate_transaction() {
         let transaction = get_transaction();
 
@@ -1946,7 +1946,7 @@ mod tests {
     }
 
     // <https://github.com/paradigmxyz/reth/issues/8550>
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_gas_limit_too_high() {
         let transaction = get_transaction();
 
@@ -1980,7 +1980,7 @@ mod tests {
         assert!(tx.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_fee_cap_exceeded() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2017,7 +2017,7 @@ mod tests {
         assert!(tx.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_fee_cap_exceeded_with_no_exemptions() {
         let sender = Address::repeat_byte(1);
         let tx = alloy_consensus::TxEip1559 {
@@ -2050,7 +2050,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_zero_fee_cap() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2068,7 +2068,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_normal_fee_cap() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2086,7 +2086,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_max_tx_gas_limit_exceeded() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2118,7 +2118,7 @@ mod tests {
         assert!(tx.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_max_tx_gas_limit_disabled() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2136,7 +2136,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_max_tx_gas_limit_within_limit() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2182,7 +2182,7 @@ mod tests {
         builder.build(blob_store)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_priority_fee_lower_than_configured_minimum() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2228,7 +2228,7 @@ mod tests {
         assert!(tx.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_priority_fee_equal_to_minimum() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2241,7 +2241,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_priority_fee_above_minimum() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2257,7 +2257,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_minimum_priority_fee_disabled() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2268,7 +2268,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn priority_fee_validation_applies_to_private_transactions() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2293,7 +2293,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_local_config_exempts_private_transactions() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2356,7 +2356,7 @@ mod tests {
         (txs, provider)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_gas_price_lower_than_configured_minimum() {
         let gas_price = 1_000_000_000;
         let minimum_priority_fee = gas_price + 1;
@@ -2385,7 +2385,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_gas_price_at_or_above_minimum() {
         let gas_price = 1_000_000_000;
         let (txs, provider) = setup_gas_price_txs(gas_price);
@@ -2404,7 +2404,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_gas_price_with_minimum_priority_fee_disabled() {
         let (txs, provider) = setup_gas_price_txs(1);
         let validator = create_validator_with_minimum_fee(provider, None, None);
@@ -2466,7 +2466,7 @@ mod tests {
         assert!(is_oversized(&large));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_with_disabled_balance_check() {
         let transaction = get_transaction();
         let provider = mock_provider();

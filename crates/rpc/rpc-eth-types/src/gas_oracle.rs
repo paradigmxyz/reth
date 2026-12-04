@@ -429,11 +429,11 @@ mod tests {
     use crate::EthStateCacheConfig;
     use alloy_consensus::{Header, TxLegacy};
     use alloy_primitives::{Address, Signature};
+    use reth_concurrency::_async::time::timeout;
     use reth_ethereum_primitives::{Block, BlockBody, EthPrimitives, TransactionSigned};
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
     use std::time::Duration;
-    use tokio::time::timeout;
 
     fn test_oracle() -> GasPriceOracle<NoopProvider> {
         let cache = EthStateCache::<EthPrimitives>::spawn_with(
@@ -444,7 +444,7 @@ mod tests {
         GasPriceOracle::new(NoopProvider::default(), GasPriceOracleConfig::default(), cache)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn cached_price_for_head_does_not_wait_for_lock() {
         let oracle = test_oracle();
 
@@ -464,7 +464,7 @@ mod tests {
         assert_eq!(suggested.unwrap().unwrap(), price);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn stale_price_requires_latest_header() {
         let oracle = test_oracle();
 
@@ -504,7 +504,7 @@ mod tests {
         )
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn samples_lowest_eligible_tips_with_duplicates() {
         let sender = Address::with_last_byte(1);
         let txs = [
@@ -521,14 +521,14 @@ mod tests {
         assert_eq!(sample_block_tips(&block, Some(2)).unwrap(), [2, 5, 5].map(U256::from));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn samples_gas_prices_before_london() {
         let sender = Address::with_last_byte(1);
         let block = block_with_gas_prices(None, &[(sender, 12), (sender, 7)]);
         assert_eq!(sample_block_tips(&block, None).unwrap(), [7, 12].map(U256::from));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn fee_cap_below_base_fee_only_errors_for_eligible_transactions() {
         let sender = Address::with_last_byte(1);
         let mut txs = [(sender, 13), (sender, 12), (sender, 11), (sender, 9)];

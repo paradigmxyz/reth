@@ -9,6 +9,10 @@ use alloy_eips::BlockHashOrNumber;
 use alloy_primitives::{map::B256Set, Bytes, B256};
 use alloy_rlp::{length_of_length, Encodable};
 use futures::StreamExt;
+use reth_concurrency::_async::{
+    task::JoinHandle,
+    time::{sleep_until, Instant, Sleep},
+};
 use reth_eth_wire::{
     message::MAX_MESSAGE_SIZE,
     snap::{
@@ -39,11 +43,7 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{
-    sync::{mpsc::Receiver, oneshot},
-    task::JoinHandle,
-    time::{sleep_until, Instant, Sleep},
-};
+use tokio::sync::{mpsc::Receiver, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, Span};
 
@@ -670,7 +670,7 @@ fn boundary_proof_keys<T>(origin: B256, last: Option<&(B256, T)>) -> Vec<B256> {
 
 /// An endless future.
 ///
-/// This should be spawned or used as part of `tokio::select!`.
+/// This should be spawned or used as part of `reth_concurrency::_async::select!`.
 impl<C, N> Future for EthRequestHandler<C, N>
 where
     N: NetworkPrimitives,
@@ -815,7 +815,7 @@ impl StateRangeRequests {
         let IncomingStateRangeRequest { peer_id, request, response, .. } = incoming;
         let client = client.clone();
         let span = Span::current();
-        let task = tokio::task::spawn_blocking(move || {
+        let task = reth_concurrency::_async::task::spawn_blocking(move || {
             let _guard = span.enter();
             let empty = request.empty_response();
             let result = request.serve(&client).unwrap_or_else(|error| {
@@ -1317,7 +1317,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_cells_request_limits_blob_store_lookups() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let get_cells_calls = Arc::new(AtomicUsize::new(0));
@@ -1342,7 +1342,7 @@ mod tests {
 
     #[test_case(B128::ZERO, 0; "empty_mask")]
     #[test_case(B128::from(1u128.to_le_bytes()), 1; "duplicate_hashes")]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_cells_request_skips_work_that_adds_no_cells(mask: B128, lookups: usize) {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let get_cells_calls = Arc::new(AtomicUsize::new(0));
@@ -1364,7 +1364,7 @@ mod tests {
         assert_eq!(get_cells_calls.load(Ordering::Relaxed), lookups);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_cells_request_limits_served_blobs() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let get_cells_calls = Arc::new(AtomicUsize::new(0));
@@ -1399,7 +1399,7 @@ mod tests {
     #[test_case(63)]
     #[test_case(64)]
     #[test_case(127)]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_cells_request_uses_little_endian_wire_mask(index: u32) {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let numeric_mask = 1u128 << index;
@@ -1427,7 +1427,7 @@ mod tests {
         assert_eq!(Cells::decode(&mut encoded.as_slice()).unwrap(), cells);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn indexed_cells_rebuilds_table_after_omissions() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let hashes = (0..5).map(B256::repeat_byte).collect::<Vec<_>>();
@@ -1460,7 +1460,7 @@ mod tests {
         assert_eq!(cells.validate_response(&request), Ok(()));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn indexed_empty_response_preserves_form() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx);
@@ -1484,7 +1484,7 @@ mod tests {
 
     #[test_case(1; "invalid_identifier")]
     #[test_case(0; "uniform_indexed_request")]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_indexed_request_performs_no_lookups(id: u8) {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1504,7 +1504,7 @@ mod tests {
 
     #[test_case(false)]
     #[test_case(true)]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn cells_forms_share_response_limit(indexed: bool) {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1539,7 +1539,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_node_data_responds_with_empty_payload() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx);
@@ -1596,7 +1596,7 @@ mod tests {
         }),
         SnapResponse::ByteCodes(ByteCodesMessage { request_id: 3, codes: Vec::new() }); "bytecodes"
     )]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_requests_return_empty_responses_on_provider_errors(
         request: SnapProtocolMessage,
         expected: SnapResponse,
@@ -1611,7 +1611,7 @@ mod tests {
         assert_eq!(rx.await.unwrap(), Ok(expected));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unavailable_snap_state_returns_empty_response() {
         let provider = MockEthProvider::default();
         let mut handler = snap_handler(provider.clone());
@@ -1657,7 +1657,7 @@ mod tests {
         })
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn busy_state_range_request_waits_for_a_slot() {
         let provider = MockEthProvider::default();
         let mut handler = snap_handler(provider.clone());
@@ -1666,7 +1666,7 @@ mod tests {
         let (release, released) = oneshot::channel::<()>();
         handler.state_range_requests.tasks.push((
             peer_id,
-            tokio::spawn(async move {
+            reth_concurrency::_async::spawn(async move {
                 let _ = released.await;
             }),
         ));
@@ -1678,7 +1678,7 @@ mod tests {
             handler
                 .state_range_requests
                 .tasks
-                .push((peer, tokio::spawn(futures::future::pending())));
+                .push((peer, reth_concurrency::_async::spawn(futures::future::pending())));
         }
         // A peer whose request keeps running is queued first, and must be passed over.
         let (response, mut passed_over) = oneshot::channel();
@@ -1696,7 +1696,7 @@ mod tests {
         let wait = Duration::from_secs(5);
         let started = Instant::now();
         let mut served = None;
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             wait,
             std::future::poll_fn(|cx| {
                 state_range_requests.poll(cx, client, metrics);
@@ -1722,15 +1722,15 @@ mod tests {
         assert_eq!(passed_over.try_recv(), Err(oneshot::error::TryRecvError::Empty));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn stale_queued_state_range_requests_are_not_served() {
         let provider = MockEthProvider::default();
         let mut handler = snap_handler(provider.clone());
         for byte in 0..MAX_CONCURRENT_STATE_RANGE_REQUESTS as u8 {
-            handler
-                .state_range_requests
-                .tasks
-                .push((PeerId::repeat_byte(byte), tokio::spawn(futures::future::pending())));
+            handler.state_range_requests.tasks.push((
+                PeerId::repeat_byte(byte),
+                reth_concurrency::_async::spawn(futures::future::pending()),
+            ));
         }
         // One peer goes away while its request is queued.
         let (response, gone) = oneshot::channel();
@@ -1754,7 +1754,7 @@ mod tests {
         let EthRequestHandler { state_range_requests, client, metrics, .. } = &mut handler;
         let wait = Duration::from_secs(5);
         let started = Instant::now();
-        let answer = tokio::time::timeout(
+        let answer = reth_concurrency::_async::time::timeout(
             wait,
             std::future::poll_fn(|cx| {
                 state_range_requests.poll(cx, client, metrics);
@@ -1770,7 +1770,7 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn incoming_state_range_request_sees_slots_freed_since_the_last_poll() {
         let provider = MockEthProvider::default();
         let (incoming_tx, incoming_rx) = mpsc::channel(1);
@@ -1778,16 +1778,16 @@ mod tests {
         handler.incoming_requests = ReceiverStream::new(incoming_rx);
         // The peer's task finished after the last poll, and it has another request queued.
         let peer_id = PeerId::default();
-        let finished = tokio::spawn(async {});
+        let finished = reth_concurrency::_async::spawn(async {});
         while !finished.is_finished() {
             tokio::task::yield_now().await;
         }
         handler.state_range_requests.tasks.push((peer_id, finished));
         for byte in 1..MAX_CONCURRENT_STATE_RANGE_REQUESTS as u8 {
-            handler
-                .state_range_requests
-                .tasks
-                .push((PeerId::repeat_byte(byte), tokio::spawn(futures::future::pending())));
+            handler.state_range_requests.tasks.push((
+                PeerId::repeat_byte(byte),
+                reth_concurrency::_async::spawn(futures::future::pending()),
+            ));
         }
         let (response, _queued) = oneshot::channel();
         handler.on_snap_request(peer_id, account_range_request(), response);
@@ -1803,7 +1803,7 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
             std::future::poll_fn(|cx| {
                 let _ = Pin::new(&mut handler).poll(cx);
@@ -1819,15 +1819,15 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 2);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn overflowing_state_range_requests_return_empty_responses() {
         let provider = MockEthProvider::default();
         let mut handler = snap_handler(provider.clone());
         for byte in 0..MAX_CONCURRENT_STATE_RANGE_REQUESTS as u8 {
-            handler
-                .state_range_requests
-                .tasks
-                .push((PeerId::repeat_byte(byte), tokio::spawn(futures::future::pending())));
+            handler.state_range_requests.tasks.push((
+                PeerId::repeat_byte(byte),
+                reth_concurrency::_async::spawn(futures::future::pending()),
+            ));
         }
         let queued_peer = |index: usize| PeerId::repeat_byte(0x80 + index as u8);
         let (response, queued) = oneshot::channel();
@@ -1856,7 +1856,7 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn state_range_request_from_gone_peer_is_dropped() {
         let mut handler = snap_handler(MockEthProvider::default());
         let (response, rx) = oneshot::channel();
@@ -1867,7 +1867,7 @@ mod tests {
         assert!(handler.state_range_requests.tasks.is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn finished_state_range_request_frees_its_peer_slot() {
         let mut handler = snap_handler(MockEthProvider::default());
         let (response, rx) = oneshot::channel();
@@ -1876,7 +1876,7 @@ mod tests {
 
         assert_eq!(handler.state_range_requests.tasks.len(), 1);
         rx.await.unwrap().unwrap();
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
             std::future::poll_fn(|cx| {
                 let _ = Pin::new(&mut handler).poll(cx);
@@ -1891,7 +1891,7 @@ mod tests {
         .expect("finished state range task must free its peer slot");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_requests_return_empty_responses_on_inconsistent_provider_results() {
         let missing_storage_root = MockEthProvider::default();
         missing_storage_root
@@ -1953,7 +1953,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[allow(clippy::needless_update)]
     async fn snap_account_range_response_encodes_accounts_and_proof() {
         let provider = MockEthProvider::default();
@@ -2023,7 +2023,7 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_account_range_response_skips_proof_for_exhausted_zero_origin_range() {
         let provider = MockEthProvider::default();
         let hash = B256::repeat_byte(0x01);
@@ -2059,7 +2059,7 @@ mod tests {
         assert!(proof.is_empty(), "a zero-origin, exhausted range must not carry a boundary proof");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_storage_range_response_encodes_values_and_proof() {
         let provider = MockEthProvider::default();
         let first_hash = B256::repeat_byte(0x01);
@@ -2102,7 +2102,7 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_storage_ranges_only_bound_the_first_account() {
         let provider = MockEthProvider::default();
         provider.push_snap_storage_range(Vec::new(), RangeEnd::Exhausted);
@@ -2145,7 +2145,7 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_byte_codes_response_preserves_found_code_order() {
         let provider = MockEthProvider::default();
         let code = Bytes::from_static(&[0x60, 0x00]);
@@ -2182,7 +2182,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_storage_ranges_limit_account_lookups() {
         let provider = MockEthProvider::default();
         for _ in 0..=MAX_STORAGE_RANGE_ACCOUNTS_SERVE {
@@ -2215,7 +2215,7 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_storage_range_proves_finite_limit_from_zero_origin() {
         let provider = MockEthProvider::default();
         let hash = B256::repeat_byte(0x01);
@@ -2250,7 +2250,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_storage_ranges_are_entirely_empty_when_an_account_is_missing() {
         let provider = MockEthProvider::default();
         provider.push_missing_snap_storage_account();
@@ -2330,7 +2330,7 @@ mod tests {
         rx.await.unwrap().unwrap()
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn receipts70_serves_block_over_soft_limit_complete() {
         let provider = MockEthProvider::default();
         // The block crosses the soft limit but fits within the message, so it is served whole.
@@ -2346,7 +2346,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn receipts70_serves_last_block_over_soft_limit_complete() {
         let provider = MockEthProvider::default();
         let first = vec![receipt_with_data(1024); 160];
@@ -2364,7 +2364,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn receipts70_omits_block_whose_first_receipt_overflows_the_message() {
         let provider = MockEthProvider::default();
         let first = vec![receipt_with_data(SOFT_RESPONSE_LIMIT - 1024)];
@@ -2379,7 +2379,7 @@ mod tests {
         assert_eq!(resp, Receipts70 { last_block_incomplete: false, receipts: vec![first] });
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn receipts70_serves_partial_block_over_message_limit() {
         let provider = MockEthProvider::default();
         // Together the receipts overflow the 10 MiB message, so the block is split across
@@ -2405,7 +2405,7 @@ mod tests {
     #[test_case(1, 0; "continuation receipt at hard limit")]
     #[test_case(0, 1; "first receipt framing exceeds hard limit")]
     #[test_case(1, 1; "continuation receipt framing exceeds hard limit")]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn receipts70_enforces_framed_response_limit(first_receipt_index: u64, excess: usize) {
         // Measure the actual wire encoding with the largest request ID. At these sizes, changing
         // the log data length does not change the width of any RLP length prefix.

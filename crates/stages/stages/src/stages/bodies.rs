@@ -278,7 +278,7 @@ mod tests {
     stage_test_suite_ext!(BodyTestRunner, body);
 
     /// Checks that the stage downloads at most `batch_size` blocks.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn partial_body_download() {
         let (stage_progress, previous_stage) = (1, 200);
 
@@ -317,7 +317,7 @@ mod tests {
     }
 
     /// Same as [`partial_body_download`] except the `batch_size` is not hit.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn full_body_download() {
         let (stage_progress, previous_stage) = (1, 20);
 
@@ -356,7 +356,7 @@ mod tests {
     }
 
     /// Same as [`full_body_download`] except we have made progress before
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn sync_from_previous_progress() {
         let (stage_progress, previous_stage) = (1, 21);
 
@@ -417,7 +417,7 @@ mod tests {
     }
 
     /// Checks that the stage unwinds correctly, even if a transaction in a block is missing.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unwind_missing_tx() {
         let (stage_progress, previous_stage) = (1, 20);
 

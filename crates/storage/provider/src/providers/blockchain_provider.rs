@@ -1944,7 +1944,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_canon_state_subscriptions() -> eyre::Result<()> {
         let (factory, in_memory_state_writer) =
             create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());

@@ -12,7 +12,7 @@ use eyre::WrapErr;
 use reth_chainspec::{EthChainSpec, EthereumHardforks, Hardforks};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_cli_util::cancellation::CancellationToken;
-use reth_concurrency::sync::thread;
+use reth_concurrency::{_async::task::JoinSet, sync::thread};
 use reth_consensus::FullConsensus;
 use reth_evm::{database::StateProviderDatabase, execute::Executor, ConfigureEvm};
 use reth_node_core::args::JitArgs;
@@ -32,7 +32,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{sync::mpsc, task::JoinSet};
+use tokio::sync::mpsc;
 use tracing::*;
 
 /// `reth re-execute` command
@@ -322,10 +322,10 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + Hardforks + EthereumHardforks>
         let mut last_logged_time = Instant::now();
         let mut invalid_blocks = Vec::new();
 
-        let mut interval = tokio::time::interval(Duration::from_secs(10));
+        let mut interval = reth_concurrency::_async::time::interval(Duration::from_secs(10));
 
         loop {
-            tokio::select! {
+            reth_concurrency::_async::select! {
                 Some((block_number, gas_used)) = stats_rx.recv() => {
                     total_executed_blocks += 1;
                     total_executed_gas += gas_used;

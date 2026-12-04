@@ -11,6 +11,7 @@ use alloy_primitives::map::{hash_map::Entry, FbBuildHasher, HashMap, HashSet};
 use futures::StreamExt;
 
 use rand::Rng;
+use reth_concurrency::_async::time::{self, Instant, Interval, Sleep};
 use reth_eth_wire::{
     errors::{EthStreamError, P2PHandshakeError, P2PStreamError},
     DisconnectReason,
@@ -38,10 +39,7 @@ use std::{
     time::Duration,
 };
 use thiserror::Error;
-use tokio::{
-    sync::mpsc,
-    time::{Instant, Interval, Sleep},
-};
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{trace, warn};
 
@@ -221,14 +219,14 @@ impl PeersManager {
             trusted_peer_ids,
             trusted_peers_resolver: TrustedPeersResolver::new(
                 trusted_nodes,
-                tokio::time::interval(trusted_nodes_resolution_interval), // 1 hour
+                time::interval(trusted_nodes_resolution_interval), // 1 hour
             ),
             manager_tx,
             handle_rx: UnboundedReceiverStream::new(handle_rx),
             queued_actions: Default::default(),
             reputation_weights,
-            refill_slots_interval: tokio::time::interval(refill_slots_interval),
-            release_interval: tokio::time::interval_at(now + unban_interval, unban_interval),
+            refill_slots_interval: time::interval(refill_slots_interval),
+            release_interval: time::interval_at(now + unban_interval, unban_interval),
             connection_info: ConnectionInfo::new(connection_info),
             ban_list,
             incoming_ip_throttle: LruMap::new(MAX_INCOMING_IP_THROTTLE_ENTRIES),
@@ -243,7 +241,7 @@ impl PeersManager {
             ip_filter,
             enforce_enr_fork_id,
             peer_rotation_sleep: peer_rotation_interval
-                .map(|mean| Box::pin(tokio::time::sleep(jitter_rotation_interval(mean)))),
+                .map(|mean| Box::pin(time::sleep(jitter_rotation_interval(mean)))),
             peer_rotation_mean: peer_rotation_interval,
         }
     }
@@ -1514,9 +1512,7 @@ impl PeersManager {
                 if let Some((mean, sleep)) =
                     self.peer_rotation_mean.zip(self.peer_rotation_sleep.as_mut())
                 {
-                    sleep
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + jitter_rotation_interval(mean));
+                    sleep.as_mut().reset(time::Instant::now() + jitter_rotation_interval(mean));
                 }
             }
 
@@ -1801,7 +1797,7 @@ mod tests {
         peers.poll(&mut Context::from_waker(Waker::noop()))
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_insert() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -1827,7 +1823,7 @@ mod tests {
         assert_eq!(record.udp_addr(), socket_addr);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_insert_udp() {
         let peer = PeerId::random();
         let tcp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -1854,7 +1850,7 @@ mod tests {
         assert_eq!(record.udp_addr(), udp_addr);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ban() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -1876,7 +1872,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_unban() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -1913,7 +1909,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_admin_ban_removes_peer_and_bans_indefinitely() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -1935,7 +1931,7 @@ mod tests {
         assert!(unbanned_peers.is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_admin_ban_does_not_override_trusted_peer() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -1949,7 +1945,7 @@ mod tests {
         assert!(peers.queued_actions.is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_admin_unban_resets_reputation() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -1970,7 +1966,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_backoff_on_busy() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -2014,7 +2010,7 @@ mod tests {
         assert!(peers.backed_off_peers.contains_key(&peer));
         assert!(peers.peers.get(&peer).unwrap().is_backed_off());
 
-        tokio::time::sleep(peers.backoff_durations.low).await;
+        time::sleep(peers.backoff_durations.low).await;
 
         match event!(peers) {
             PeerAction::Connect { peer_id, .. } => {
@@ -2027,7 +2023,7 @@ mod tests {
         assert!(!peers.peers.get(&peer).unwrap().is_backed_off());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_backoff_on_no_response() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -2073,7 +2069,7 @@ mod tests {
         assert!(peers.backed_off_peers.contains_key(&peer));
         assert!(peers.peers.get(&peer).unwrap().is_backed_off());
 
-        tokio::time::sleep(backoff_durations.high).await;
+        time::sleep(backoff_durations.high).await;
 
         match event!(peers) {
             PeerAction::Connect { peer_id, .. } => {
@@ -2086,7 +2082,7 @@ mod tests {
         assert!(!peers.peers.get(&peer).unwrap().is_backed_off());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_low_backoff() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -2103,7 +2099,7 @@ mod tests {
         assert!(backoff_timestamp <= expected);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_multiple_backoff_calculations() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -2132,7 +2128,7 @@ mod tests {
         assert!(backoff_time.duration_since(now) > backoff_duration);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ban_on_active_drop() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -2188,7 +2184,7 @@ mod tests {
         assert!(!peers.peers.contains_key(&peer));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_remove_on_max_backoff_count() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -2241,7 +2237,7 @@ mod tests {
         assert!(!peers.peers.contains_key(&peer));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_remove_disconnecting_peer_on_active_drop() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -2264,7 +2260,7 @@ mod tests {
         assert_eq!(peers.connection_info.num_outbound, 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_keep_banned_static_peer_on_active_drop() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -2288,7 +2284,7 @@ mod tests {
         assert_eq!(peers.connection_info.num_outbound, 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ban_on_pending_drop() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -2344,7 +2340,7 @@ mod tests {
         assert!(!peers.peers.contains_key(&peer));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_internally_closed_incoming() {
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
         let mut peers = PeersManager::default();
@@ -2355,7 +2351,7 @@ mod tests {
         assert_eq!(peers.connection_info.num_pending_in, 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_reject_incoming_at_pending_capacity() {
         let mut peers = PeersManager::default();
 
@@ -2372,7 +2368,7 @@ mod tests {
         assert!(peers.on_incoming_pending_session(socket_addr.ip()).is_err());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_reject_incoming_at_pending_capacity_trusted_peers() {
         let mut peers = PeersManager::new(PeersConfig::test().with_max_inbound(2));
         let trusted = PeerId::random();
@@ -2459,7 +2455,7 @@ mod tests {
         assert!(peers.on_incoming_pending_session(socket_addr.ip()).is_ok());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_closed_incoming() {
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
         let mut peers = PeersManager::default();
@@ -2470,7 +2466,7 @@ mod tests {
         assert_eq!(peers.connection_info.num_pending_in, 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_dropped_incoming() {
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 0, 1, 2)), 8008);
         let ban_duration = Duration::from_millis(500);
@@ -2496,7 +2492,7 @@ mod tests {
         assert!(peers.on_incoming_pending_session(socket_addr.ip()).is_err());
 
         // unbanned after timeout
-        tokio::time::sleep(ban_duration).await;
+        time::sleep(ban_duration).await;
 
         poll_fn(|cx| {
             let _ = peers.poll(cx);
@@ -2508,7 +2504,7 @@ mod tests {
         assert!(peers.on_incoming_pending_session(socket_addr.ip()).is_ok());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_reputation_change_connected() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -2552,7 +2548,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn retain_trusted_status() {
         let _socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 99)), 8008);
         let trusted = PeerId::random();
@@ -2568,7 +2564,7 @@ mod tests {
         assert!(peers.peers.get(&trusted).unwrap().is_trusted());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn accept_incoming_trusted_unknown_peer_address() {
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 99)), 8008);
         let mut peers = PeersManager::new(PeersConfig::test().with_max_inbound(2));
@@ -2633,7 +2629,7 @@ mod tests {
         assert_eq!(peer.state, PeerConnectionState::In);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_already_connected() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -2667,7 +2663,7 @@ mod tests {
         assert_eq!(peers.connection_info.num_inbound, 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_reputation_change_trusted_peer() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -2719,7 +2715,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_reputation_management() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -2734,7 +2730,7 @@ mod tests {
         assert_eq!(peers.get_reputation(&peer), Some(0));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_remove_discovered_active() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -2784,7 +2780,7 @@ mod tests {
         assert!(!peers.peers.contains_key(&peer));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_fatal_outgoing_connection_error_trusted() {
         let peer = PeerId::random();
         let config = PeersConfig::test()
@@ -2831,7 +2827,7 @@ mod tests {
         assert!(peers.peers.contains_key(&peer));
 
         // await for the ban to expire
-        tokio::time::sleep(peers.backoff_durations.medium).await;
+        time::sleep(peers.backoff_durations.medium).await;
 
         match event!(peers) {
             PeerAction::Connect { peer_id, remote_addr } => {
@@ -2842,7 +2838,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_outgoing_connection_error() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -2877,7 +2873,7 @@ mod tests {
         assert_eq!(peers.num_outbound_connections(), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_outgoing_connection_gracefully_closed() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -2909,7 +2905,7 @@ mod tests {
         assert_eq!(peers.connection_info.num_pending_out, 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_discovery_ban_list() {
         let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2));
         let socket_addr = SocketAddr::new(ip, 8008);
@@ -2921,7 +2917,7 @@ mod tests {
         assert!(peer_manager.peers.is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_on_pending_ban_list() {
         let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2));
         let socket_addr = SocketAddr::new(ip, 8008);
@@ -2941,7 +2937,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_on_active_inbound_ban_list() {
         let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2));
         let socket_addr = SocketAddr::new(ip, 8008);
@@ -3009,7 +3005,7 @@ mod tests {
         assert_eq!(info.num_outbound, 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_trusted_peers_are_prioritized() {
         let trusted_peer = PeerId::random();
         let trusted_sock = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -3047,7 +3043,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_trusted_peers_bypass_outbound_capacity() {
         let mut peers = PeersManager::new(PeersConfig::test().with_max_outbound(1));
 
@@ -3096,7 +3092,7 @@ mod tests {
         assert!(peers.peers[&other_peer].state.is_idle());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_connect_trusted_nodes_only() {
         let trusted_peer = PeerId::random();
         let trusted_sock = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -3134,7 +3130,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_incoming_with_trusted_nodes_only() {
         let trusted_peer = PeerId::random();
         let config = PeersConfig::test()
@@ -3172,7 +3168,7 @@ mod tests {
         assert!(!peers.peers.contains_key(&basic_peer));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_incoming_without_trusted_nodes_only() {
         let trusted_peer = PeerId::random();
         let config = PeersConfig::test()
@@ -3199,7 +3195,7 @@ mod tests {
         assert!(peers.peers.contains_key(&basic_peer));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_incoming_at_capacity() {
         let mut config = PeersConfig::test();
         config.connection_info.max_inbound = 1;
@@ -3218,7 +3214,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_incoming_rate_limit() {
         for max_inbound in [0, 1] {
             let config = PeersConfig {
@@ -3237,7 +3233,7 @@ mod tests {
             );
 
             peers.release_interval.reset_immediately();
-            tokio::time::sleep(peers.incoming_ip_throttle_duration).await;
+            time::sleep(peers.incoming_ip_throttle_duration).await;
 
             // await unban
             poll_fn(|cx| loop {
@@ -3256,7 +3252,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_incoming_throttle_capacity() {
         for max_inbound in [0, 1] {
             let mut peers = PeersManager::new(PeersConfig::test().with_max_inbound(max_inbound));
@@ -3291,7 +3287,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_tick() {
         let ip = IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2));
         let socket_addr = SocketAddr::new(ip, 8008);
@@ -3326,7 +3322,7 @@ mod tests {
         assert_eq!(peer_manager.peers.get_mut(&peer_id).unwrap().reputation, DEFAULT_REPUTATION);
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn test_tick_keeps_time_below_a_second() {
         let mut peer_manager = PeersManager::new(PeersConfig::test());
         let peer_id = PeerId::random();
@@ -3336,22 +3332,22 @@ mod tests {
         peer.state = PeerConnectionState::Out;
         peer.reputation = DEFAULT_REPUTATION - 3;
 
-        tokio::time::advance(Duration::from_millis(600)).await;
+        time::advance(Duration::from_millis(600)).await;
         peer_manager.tick();
         assert_eq!(peer_manager.get_reputation(&peer_id), Some(DEFAULT_REPUTATION - 3));
 
         // both ticks together cover one second, 200 ms are left
-        tokio::time::advance(Duration::from_millis(600)).await;
+        time::advance(Duration::from_millis(600)).await;
         peer_manager.tick();
         assert_eq!(peer_manager.get_reputation(&peer_id), Some(DEFAULT_REPUTATION - 2));
 
         // the 200 ms left complete the next second
-        tokio::time::advance(Duration::from_millis(800)).await;
+        time::advance(Duration::from_millis(800)).await;
         peer_manager.tick();
         assert_eq!(peer_manager.get_reputation(&peer_id), Some(DEFAULT_REPUTATION - 1));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_remove_incoming_after_disconnect() {
         let peer_id = PeerId::random();
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8009);
@@ -3367,7 +3363,7 @@ mod tests {
         assert!(!peers.peers.contains_key(&peer_id))
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_repeated_remove_while_disconnecting_releases_slot() {
         let peer_id = PeerId::random();
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8009);
@@ -3390,7 +3386,7 @@ mod tests {
         assert!(!peers.peers.contains_key(&peer_id));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_keep_incoming_after_disconnect_if_discovered() {
         let peer_id = PeerId::random();
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8009);
@@ -3412,7 +3408,7 @@ mod tests {
         assert!(!peer.remove_after_disconnect);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_peer_reconnect_after_graceful_close_respects_throttle() {
         let throttle_duration = Duration::from_millis(100);
         let config =
@@ -3461,7 +3457,7 @@ mod tests {
         assert!(peers.peers.get(&peer_id).unwrap().backed_off);
 
         // Sleep for the throttle duration
-        tokio::time::sleep(throttle_duration).await;
+        time::sleep(throttle_duration).await;
 
         // After throttle duration, event! will poll until we get a Connect action
         match event!(peers) {
@@ -3474,7 +3470,7 @@ mod tests {
         assert!(!peers.peers.get(&peer_id).unwrap().backed_off);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_backed_off_peer_can_accept_incoming_connection() {
         let throttle_duration = Duration::from_millis(100);
         let config =
@@ -3536,7 +3532,7 @@ mod tests {
         assert_eq!(peers.peers.get(&peer_id).unwrap().state, PeerConnectionState::In);
 
         // After throttle duration, the backoff should be cleared
-        tokio::time::sleep(throttle_duration).await;
+        time::sleep(throttle_duration).await;
 
         poll_fn(|cx| {
             let _ = peers.poll(cx);
@@ -3552,7 +3548,7 @@ mod tests {
         assert_eq!(peers.peers.get(&peer_id).unwrap().state, PeerConnectionState::In);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_incoming_outgoing_already_connected() {
         let peer_id = PeerId::random();
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8009);
@@ -3580,7 +3576,7 @@ mod tests {
         assert_eq!(peers.connection_info.num_outbound, 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_already_connected_incoming_outgoing_connection_error() {
         let peer_id = PeerId::random();
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8009);
@@ -3613,7 +3609,7 @@ mod tests {
         assert_eq!(peers.connection_info.num_outbound, 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_max_concurrent_dials() {
         let config = PeersConfig::default();
         let mut peer_manager = PeersManager::new(config);
@@ -3632,7 +3628,7 @@ mod tests {
         assert_eq!(dials, peer_manager.connection_info.config.max_concurrent_outbound_dials);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_max_num_of_pending_dials() {
         let config = PeersConfig::default();
         let mut peer_manager = PeersManager::new(config);
@@ -3690,7 +3686,7 @@ mod tests {
         assert_eq!(peer_manager.connection_info.num_pending_out, 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_connect() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -3718,7 +3714,7 @@ mod tests {
         assert_eq!(record.udp_addr(), socket_addr);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_incoming_connection_from_banned() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -3807,7 +3803,7 @@ mod tests {
         assert_eq!(peers.connection_info.num_inbound, 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_add_pending_connect() {
         let peer = PeerId::random();
         let socket_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
@@ -3817,7 +3813,7 @@ mod tests {
         assert_eq!(peers.connection_info.num_pending_out, 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_dns_updates_peer_address() {
         let peer_id = PeerId::random();
         let initial_socket = SocketAddr::new("1.1.1.1".parse::<IpAddr>().unwrap(), 8008);
@@ -3832,9 +3828,7 @@ mod tests {
 
         let config = PeersConfig::test().with_trusted_nodes(vec![trusted.clone()]);
         let mut manager = PeersManager::new(config);
-        manager
-            .trusted_peers_resolver
-            .set_interval(tokio::time::interval(Duration::from_millis(1)));
+        manager.trusted_peers_resolver.set_interval(time::interval(Duration::from_millis(1)));
 
         manager.peers.insert(
             peer_id,
@@ -3846,14 +3840,14 @@ mod tests {
             if manager.peers.get(&peer_id).unwrap().addr.tcp().ip() == updated_ip {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            time::sleep(Duration::from_millis(10)).await;
         }
 
         let updated_peer = manager.peers.get(&peer_id).unwrap();
         assert_eq!(updated_peer.addr.tcp().ip(), updated_ip);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ip_filter_blocks_inbound_connection() {
         use std::net::IpAddr;
 
@@ -3871,7 +3865,7 @@ mod tests {
         assert!(peers.on_incoming_pending_session(disallowed_ip).is_err());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ip_filter_blocks_outbound_connection() {
         use std::net::SocketAddr;
 
@@ -3894,7 +3888,7 @@ mod tests {
         assert!(!peers.peers.contains_key(&peer_id2));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ip_filter_ipv6() {
         use std::net::IpAddr;
 
@@ -3912,7 +3906,7 @@ mod tests {
         assert!(peers.on_incoming_pending_session(disallowed_ip).is_err());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ip_filter_multiple_ranges() {
         use std::net::IpAddr;
 
@@ -3932,7 +3926,7 @@ mod tests {
         assert!(peers.on_incoming_pending_session(disallowed_ip).is_err());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ip_filter_no_restriction() {
         use std::net::IpAddr;
 
@@ -3950,7 +3944,7 @@ mod tests {
         assert!(peers.on_incoming_pending_session(ip3).is_ok());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ip_filter_skips_configured_peers() {
         let allowed = NodeRecord::new("192.168.1.1:30303".parse().unwrap(), PeerId::random());
         let trusted = NodeRecord::new("10.0.0.1:30303".parse().unwrap(), PeerId::random());
@@ -3986,7 +3980,7 @@ mod tests {
         assert_eq!(peers.peers[&trusted.id].addr.tcp(), resolved.tcp_addr());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_best_unconnected_prefers_fork_id_as_tiebreaker() {
         let mut peers = PeersManager::default();
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8008);
@@ -4005,7 +3999,7 @@ mod tests {
         assert_eq!(best_id, with_fork, "fork_id should break tie when reputation is equal");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_add_trusted_peer_node_resolves_absent_peer() {
         let peer_id = PeerId::random();
         let trusted = TrustedPeer {
@@ -4035,7 +4029,7 @@ mod tests {
         assert_eq!(peer.addr.tcp().ip(), "10.0.0.1".parse::<IpAddr>().unwrap());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_configured_trusted_peer_resolves_after_startup_failure() {
         let peer_id = PeerId::random();
         let trusted = TrustedPeer::new(Host::Domain("example.invalid".into()), 30303, peer_id);
@@ -4049,7 +4043,7 @@ mod tests {
         assert_eq!(peer.addr.tcp(), addr);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_unresolved_trusted_peer_promotes_persisted_entry() {
         let peer_id = PeerId::random();
         let trusted = TrustedPeer::new(Host::Domain("example.invalid".into()), 30303, peer_id);
@@ -4065,7 +4059,7 @@ mod tests {
         assert!(manager.peers.get(&peer_id).unwrap().is_trusted());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_unresolved_trusted_peer_inbound_then_resolved() {
         let peer_id = PeerId::random();
         let trusted = TrustedPeer::new(Host::Domain("example.invalid".into()), 30303, peer_id);
@@ -4086,7 +4080,7 @@ mod tests {
         assert_eq!(peer.addr.tcp(), addr);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_removed_trusted_peer_ignores_late_resolution() {
         let peer_id = PeerId::random();
         let trusted = TrustedPeer {
@@ -4112,7 +4106,7 @@ mod tests {
         assert!(!manager.trusted_peer_ids.contains(&peer_id));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_resolution_promotes_basic_trusted_peer() {
         let peer_id = PeerId::random();
         let trusted = TrustedPeer {
@@ -4131,7 +4125,7 @@ mod tests {
         assert!(manager.peers[&peer_id].is_trusted());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_rotation_disconnects_eligible_peer() {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 2)), 8008);
         let peer = PeerId::random();
@@ -4158,7 +4152,7 @@ mod tests {
             std::time::Instant::now() - Duration::from_secs(11 * 60),
         );
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
 
         match event!(peers) {
             PeerAction::Disconnect { peer_id, reason } => {
@@ -4169,7 +4163,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_rotation_then_remove_uses_active_session_removal() {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 7)), 8008);
         let peer = PeerId::random();
@@ -4195,7 +4189,7 @@ mod tests {
             std::time::Instant::now() - Duration::from_secs(11 * 60),
         );
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
 
         match event!(peers) {
             PeerAction::Disconnect { peer_id, reason } => {
@@ -4230,7 +4224,7 @@ mod tests {
         assert!(!peers.peers.contains_key(&peer));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_rotation_skips_trusted_peers() {
         let _addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 3)), 8008);
         let peer = PeerId::random();
@@ -4258,7 +4252,7 @@ mod tests {
             std::time::Instant::now() - Duration::from_secs(11 * 60),
         );
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
 
         poll_fn(|cx| {
             assert!(peers.poll(cx).is_pending(), "trusted peer must not be rotated");
@@ -4267,7 +4261,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_rotation_skips_recently_connected_peers() {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 4)), 8008);
         let peer = PeerId::random();
@@ -4288,7 +4282,7 @@ mod tests {
         }
         peers.on_active_outgoing_established(peer);
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
 
         poll_fn(|cx| {
             assert!(peers.poll(cx).is_pending(), "recently connected peer must not be rotated");
@@ -4297,7 +4291,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_rotation_skips_when_slots_available() {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 5)), 8008);
         let peer = PeerId::random();
@@ -4323,7 +4317,7 @@ mod tests {
             std::time::Instant::now() - Duration::from_secs(11 * 60),
         );
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
 
         poll_fn(|cx| {
             assert!(
@@ -4335,7 +4329,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_rotation_disconnects_inbound_peer() {
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 1, 6)), 8008);
         let peer = PeerId::random();
@@ -4359,7 +4353,7 @@ mod tests {
             std::time::Instant::now() - Duration::from_secs(11 * 60),
         );
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        time::sleep(Duration::from_millis(100)).await;
 
         match event!(peers) {
             PeerAction::Disconnect { peer_id, reason } => {
@@ -4372,7 +4366,7 @@ mod tests {
 
     // Ensures explicitly added peers are dialed right away, while discovered peers wait for the
     // next refill tick.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_requested_peer_is_dialed_before_refill_tick() {
         let mut peers = PeersManager::new(PeersConfig {
             refill_slots_interval: Duration::from_secs(60),
@@ -4407,7 +4401,7 @@ mod tests {
         assert_eq!(dialed, expected);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_revoke_trust_independent_of_peer_kind() {
         for kind in [None, Some(PeerKind::Basic), Some(PeerKind::Static), Some(PeerKind::Trusted)] {
             let mut peers = PeersManager::new(PeersConfig::test());
@@ -4433,7 +4427,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_persisted_trust_controls_inbound_admission() {
         for kind in [PeerKind::Basic, PeerKind::Static, PeerKind::Trusted] {
             for trusted_only in [false, true] {
@@ -4465,7 +4459,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_filtered_persisted_peer_does_not_restore_trust() {
         let peer_id = PeerId::random();
         let mut config = PeersConfig::test();
@@ -4480,7 +4474,7 @@ mod tests {
         assert!(!peers.trusted_peer_ids.contains(&peer_id));
         assert!(!peers.peers.contains_key(&peer_id));
     }
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_pending_dials_reserve_outbound_capacity() {
         for max_outbound in [0, 1, 3] {
             let mut peers = PeersManager::new(PeersConfig::test().with_max_outbound(max_outbound));
@@ -4509,7 +4503,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_surplus_outbound_completion() {
         for kind in [PeerKind::Basic, PeerKind::Trusted, PeerKind::Static] {
             let mut peers = PeersManager::new(PeersConfig::test().with_max_outbound(0));
@@ -4536,7 +4530,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_surplus_outbound_preserves_id_trusted_peers() {
         for hostname in [false, true] {
             let mut peers = PeersManager::new(PeersConfig::test().with_max_outbound(0));
@@ -4567,7 +4561,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_pending_outbound_cleanup_preserves_incoming_session() {
         let mut peers = PeersManager::new(PeersConfig::test());
         let peer_id = PeerId::random();
@@ -4585,7 +4579,7 @@ mod tests {
         assert_eq!(peers.num_pending_outbound_connections(), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_inbound_capacity_preserves_pending_outbound_and_trusted_exemption() {
         for trusted in [false, true] {
             let mut peers = PeersManager::new(PeersConfig::test().with_max_inbound(0));
@@ -4601,7 +4595,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_incoming_without_inbound_slots_admits_up_to_trusted_count() {
         let mut peers = PeersManager::new(PeersConfig::test().with_max_inbound(0));
         // The cap is `max(trusted_peer_ids.len(), max_inbound)` and also counts trusted ids
@@ -4622,7 +4616,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_unauthenticated_outbound_errors_do_not_ban_identity() {
         for error in [
             PendingSessionHandshakeError::Timeout,
@@ -4673,7 +4667,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_unattributable_backoff_respects_maximum() {
         let mut config = PeersConfig::test();
         config.backoff_durations.low = Duration::from_secs(60);
@@ -4696,7 +4690,7 @@ mod tests {
         assert_eq!(peers.peers[&peer_id].severe_backoff_counter, 3);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_unauthenticated_dial_failures_escalate_backoff() {
         let mut config = PeersConfig::test();
         config.backoff_durations.low = Duration::from_secs(10);
@@ -4794,7 +4788,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_dns_trusted_ids_bypass_outbound_capacity() {
         for register_first in [false, true] {
             let mut peers = PeersManager::new(PeersConfig::test().with_max_outbound(0));
@@ -4819,7 +4813,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_trusted_bypass_respects_shared_dial_limit() {
         let mut peers = PeersManager::new(
             PeersConfig::test().with_max_outbound(1).with_max_concurrent_dials(1),
@@ -4845,7 +4839,7 @@ mod tests {
         assert_eq!(peers.connection_info.num_outbound, 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ip_filter_preserves_trust_on_rediscovery() {
         for persisted in [false, true] {
             let blocked = NodeRecord::new("10.0.0.1:30303".parse().unwrap(), PeerId::random());
@@ -4881,7 +4875,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ip_filter_preserves_trust_with_startup_fallback() {
         for persisted_trust in [false, true] {
             for persisted_fallback in [false, true] {
@@ -4911,7 +4905,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_ip_filter_startup_ipv6_and_allowed_metadata() {
         for kind in [PeerKind::Basic, PeerKind::Static, PeerKind::Trusted] {
             let allowed = NodeRecord::new("[2001:db8::1]:30303".parse().unwrap(), PeerId::random());
@@ -4949,7 +4943,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_temporary_peer_removed_after_dropped_session() {
         let mut peers = PeersManager::new(PeersConfig::test());
         let inbound = PeerId::random();
@@ -4979,7 +4973,7 @@ mod tests {
         assert!(persisted(&peers, trusted));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_peer_added_as_static_is_kept() {
         let mut peers = PeersManager::new(PeersConfig::test());
         let addr = PeerAddr::from_tcp("5.6.7.8:30303".parse().unwrap());
@@ -5010,7 +5004,7 @@ mod tests {
         assert!(!peers.peers.contains_key(&inbound));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_skipped_persisted_peers_reserve_no_capacity() {
         let rows = 10_000;
         let mut config = PeersConfig::test();
@@ -5030,7 +5024,7 @@ mod tests {
         assert!(peers.peers.capacity() < rows);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_peer_removed_while_dialed() {
         let mut peers = PeersManager::new(PeersConfig::test());
         let addr = "5.6.7.8:30303".parse::<SocketAddr>().unwrap();

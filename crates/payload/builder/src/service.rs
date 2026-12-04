@@ -687,33 +687,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn payload_builder_lease_is_held_until_resolve_finishes() {
-        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
-            let (service, handle) = test_payload_service::<EthEngineTypes>();
-            let service = tokio::spawn(service);
-            let dropped = Arc::new(AtomicBool::new(false));
-            let lease = PayloadBuilderLease::new(DropProbe(Arc::clone(&dropped)));
-            let input = BuildNewPayload {
-                attributes: EthPayloadAttributes {
-                    timestamp: 1,
-                    prev_randao: B256::ZERO,
-                    suggested_fee_recipient: Address::ZERO,
-                    withdrawals: None,
-                    parent_beacon_block_root: None,
-                    slot_number: None,
-                    ..Default::default()
-                },
-                parent_hash: B256::ZERO,
-                resources: PayloadBuilderResources::default().with_lease(lease),
-            };
+    #[reth_concurrency::test]
+    async fn payload_builder_lease_is_held_until_resolve_finishes() {
+        let (service, handle) = test_payload_service::<EthEngineTypes>();
+        let service = reth_concurrency::_async::spawn(service);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let lease = PayloadBuilderLease::new(DropProbe(Arc::clone(&dropped)));
+        let input = BuildNewPayload {
+            attributes: EthPayloadAttributes {
+                timestamp: 1,
+                prev_randao: B256::ZERO,
+                suggested_fee_recipient: Address::ZERO,
+                withdrawals: None,
+                parent_beacon_block_root: None,
+                slot_number: None,
+                ..Default::default()
+            },
+            parent_hash: B256::ZERO,
+            resources: PayloadBuilderResources::default().with_lease(lease),
+        };
 
-            let id = handle.send_new_payload(input).await.unwrap().unwrap();
-            assert!(!dropped.load(Ordering::Acquire));
+        let id = handle.send_new_payload(input).await.unwrap().unwrap();
+        assert!(!dropped.load(Ordering::Acquire));
 
-            handle.resolve_kind(id, PayloadKind::Earliest).await.unwrap().unwrap();
-            assert!(dropped.load(Ordering::Acquire));
-            service.abort();
-        });
+        handle.resolve_kind(id, PayloadKind::Earliest).await.unwrap().unwrap();
+        assert!(dropped.load(Ordering::Acquire));
+        service.abort();
+        let _ = service.await;
     }
 }

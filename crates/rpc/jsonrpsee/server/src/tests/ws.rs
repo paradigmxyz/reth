@@ -26,7 +26,7 @@
 
 use crate::{RegisterMethodError, RpcModule};
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn register_methods_works() {
     let mut module = RpcModule::new(());
     assert!(module.register_method("say_hello", |_, _| "lo").is_ok());
@@ -53,7 +53,7 @@ async fn register_methods_works() {
     );
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn register_same_subscribe_unsubscribe_is_err() {
     let mut module = RpcModule::new(());
     assert!(matches!(
@@ -67,7 +67,7 @@ async fn register_same_subscribe_unsubscribe_is_err() {
     ));
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_register_modules() {
     let cx = String::new();
     let mut mod1 = RpcModule::new(cx);

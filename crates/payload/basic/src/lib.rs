@@ -14,6 +14,7 @@ use alloy_primitives::{B256, U256};
 use futures_core::ready;
 use futures_util::FutureExt;
 use reth_chain_state::CanonStateNotification;
+use reth_concurrency::_async::time::{Interval, Sleep};
 use reth_evm::cached::CachedReads;
 use reth_execution_cache::SavedCache;
 use reth_payload_builder::{
@@ -35,10 +36,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{
-    sync::{oneshot, Semaphore},
-    time::{Interval, Sleep},
-};
+use tokio::sync::{oneshot, Semaphore};
 use tracing::{debug, debug_span, trace, warn, Span};
 
 mod better_payload_emitter;
@@ -114,11 +112,11 @@ impl<Client, Builder> BasicPayloadJobGenerator<Client, Builder> {
         self.config.deadline + duration_until_timestamp
     }
 
-    /// Returns the [Instant](tokio::time::Instant) at which the job should be terminated because it
+    /// Returns the [Instant](reth_concurrency::_async::time::Instant) at which the job should be terminated because it
     /// is considered timed out.
     #[inline]
-    fn job_deadline(&self, unix_timestamp: u64) -> tokio::time::Instant {
-        tokio::time::Instant::now() + self.max_job_duration(unix_timestamp)
+    fn job_deadline(&self, unix_timestamp: u64) -> reth_concurrency::_async::time::Instant {
+        reth_concurrency::_async::time::Instant::now() + self.max_job_duration(unix_timestamp)
     }
 
     /// Returns a reference to the tasks type
@@ -186,15 +184,15 @@ where
             .with_parent_block_info(parent_block_info);
 
         let until = self.job_deadline(config.attributes.timestamp());
-        let deadline = Box::pin(tokio::time::sleep_until(until));
+        let deadline = Box::pin(reth_concurrency::_async::time::sleep_until(until));
 
         let mut job = BasicPayloadJob {
             config,
             executor: self.executor.clone(),
             deadline,
             // The first build is spawned below, so the first tick is due one interval later.
-            interval: tokio::time::interval_at(
-                tokio::time::Instant::now() + self.config.interval,
+            interval: reth_concurrency::_async::time::interval_at(
+                reth_concurrency::_async::time::Instant::now() + self.config.interval,
                 self.config.interval,
             ),
             best_payload: PayloadState::Missing,
@@ -1104,7 +1102,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn second_build_waits_one_interval() {
         let client = MockEthProvider::default();
         let parent = Header::default();
@@ -1127,7 +1125,9 @@ mod tests {
         let mut job = generator.new_payload_job(input, PayloadId::new([0; 8])).unwrap();
 
         // The first build ends well within the timeout; the next one must wait for the interval.
-        assert!(tokio::time::timeout(Duration::from_millis(200), &mut job).await.is_err());
+        assert!(reth_concurrency::_async::time::timeout(Duration::from_millis(200), &mut job)
+            .await
+            .is_err());
         assert_eq!(builder.0.load(Ordering::SeqCst), 1);
         assert!(job.pending_block.is_none());
     }

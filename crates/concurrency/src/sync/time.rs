@@ -12,8 +12,9 @@ pub use std::time::{Duration, SystemTimeError};
 #[cfg(all(feature = "fuzz", dst))]
 pub use self::Instant as FastInstant;
 
+/// Uses Quanta's native monotonic clock outside simulation.
 #[cfg(not(all(feature = "fuzz", dst)))]
-pub use reth_primitives_traits::FastInstant;
+pub use quanta::Instant as FastInstant;
 #[cfg(not(all(feature = "fuzz", dst)))]
 pub use std::time::{Instant, SystemTime, UNIX_EPOCH};
 

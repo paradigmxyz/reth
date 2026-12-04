@@ -21,10 +21,11 @@ use enr::{discv4_id_to_discv5_id, EnrCombinedKeyWrapper};
 use futures::future::join_all;
 use itertools::Itertools;
 use rand::{Rng, RngCore};
+use reth_concurrency::_async::task;
 use reth_ethereum_forks::{EnrForkIdEntry, ForkId};
 use reth_network_peers::{NodeRecord, PeerId};
 use secp256k1::SecretKey;
-use tokio::{sync::mpsc, task};
+use tokio::sync::mpsc;
 use tracing::{debug, error, trace};
 
 pub mod config;
@@ -641,7 +642,7 @@ pub fn spawn_populate_kbuckets_bg(
                 lookup(target, &discv5_handle, &metrics).await;
             }
 
-            tokio::time::sleep(pulse_lookup_interval).await;
+            reth_concurrency::_async::time::sleep(pulse_lookup_interval).await;
         }
 
         // initiate regular lookups to populate kbuckets
@@ -671,7 +672,7 @@ pub fn spawn_populate_kbuckets_bg(
                 kbucket_index = MAX_KBUCKET_INDEX
             }
 
-            tokio::time::sleep(lookup_interval).await;
+            reth_concurrency::_async::time::sleep(lookup_interval).await;
         }
     });
 }
@@ -815,14 +816,14 @@ mod test {
                 }
                 Err(err) if Instant::now() < deadline => {
                     trace!(target: "net::discv5::test", %port, %err, "waiting for discv5 port release");
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    reth_concurrency::_async::time::sleep(Duration::from_millis(10)).await;
                 }
                 Err(err) => panic!("discv5 did not release port {port} before timeout: {err}"),
             }
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn discv5_releases_port_on_drop() {
         reth_tracing::init_test_tracing();
 
@@ -840,7 +841,7 @@ mod test {
         assert!(restarted.is_ok(), "discv5 failed to rebind dropped port: {restarted:?}");
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn discv5() {
         reth_tracing::init_test_tracing();
 

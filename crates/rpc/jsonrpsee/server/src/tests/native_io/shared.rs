@@ -1,5 +1,6 @@
-use crate::ServerConfig;
+use crate::{HttpBody, HttpRequest, HttpResponse, ServerConfig};
 use hyper::StatusCode;
+use jsonrpsee_core::BoxError;
 use jsonrpsee_test_utils::{
     helpers::{http_request, ok_response, to_http_uri},
     mocks::{Id, WebSocketTestClient, WebSocketTestError},
@@ -376,4 +377,19 @@ async fn request_body_read_timeout_does_not_cut_complete_request() {
         http_request(req.into(), to_http_uri(addr)).with_default_timeout().await.unwrap().unwrap();
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(response.body, ok_response("hello".to_string().into(), Id::Num(1)));
+}
+
+// Hyper's header-read timeout still uses its native Tokio timer.
+#[tokio::test(start_paused = true)]
+async fn serve_closes_connection_with_incomplete_header() {
+    let (mut client, io) = tokio::io::duplex(1024);
+    client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+    let service = tower::service_fn(|_: HttpRequest<hyper::body::Incoming>| async {
+        Ok::<_, BoxError>(HttpResponse::new(HttpBody::empty()))
+    });
+
+    let served = crate::serve_with_graceful_shutdown(io, service, std::future::pending::<()>())
+        .with_timeout(Duration::from_secs(60))
+        .await;
+    assert!(served.is_ok(), "connection whose request header never completed was kept open");
 }

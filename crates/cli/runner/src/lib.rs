@@ -1,4 +1,4 @@
-//! A tokio based CLI runner.
+//! A CLI runner using the selected async primitives.
 
 #![doc(
     html_logo_url = "https://raw.githubusercontent.com/paradigmxyz/reth/main/assets/reth-docs.png",
@@ -10,14 +10,16 @@
 
 //! Entrypoint for running commands.
 
+use reth_concurrency::{
+    _async::task::JoinHandle,
+    sync::{mpsc, thread},
+};
 use reth_tasks::{PanickedTaskError, TaskExecutor};
 use std::{
     future::Future,
     pin::{pin, Pin},
-    sync::mpsc,
     time::Duration,
 };
-use tokio::task::JoinHandle;
 use tracing::{debug, error, info};
 
 /// Executes CLI commands.
@@ -125,7 +127,7 @@ impl CliRunner {
 
     /// Executes a command in a blocking context with access to `CliContext`.
     ///
-    /// See [`Runtime::spawn_blocking`](tokio::runtime::Runtime::spawn_blocking).
+    /// See [`Runtime::spawn_blocking`](reth_concurrency::_async::runtime::Runtime::spawn_blocking).
     pub fn run_blocking_command_until_exit<F, E>(
         self,
         command: impl FnOnce(CliContext) -> F + Send + 'static,
@@ -197,7 +199,7 @@ impl CliRunner {
     /// Executes a regular future as a spawned blocking task until completion or until external
     /// signal received.
     ///
-    /// See [`Runtime::spawn_blocking`](tokio::runtime::Runtime::spawn_blocking).
+    /// See [`Runtime::spawn_blocking`](reth_concurrency::_async::runtime::Runtime::spawn_blocking).
     pub fn run_blocking_until_ctrl_c<F, E>(self, fut: F) -> Result<(), E>
     where
         F: Future<Output = Result<(), E>> + Send + 'static,
@@ -301,7 +303,7 @@ where
     E: Send + Sync + From<reth_tasks::PanickedTaskError> + 'static,
 {
     let fut = pin!(fut);
-    tokio::select! {
+    reth_concurrency::_async::select! {
         task_manager_result = task_manager_handle => {
             if let Ok(Err(panicked_error)) = task_manager_result {
                 return Err(panicked_error.into());
@@ -344,7 +346,7 @@ where
         let ctrl_c = pin!(ctrl_c);
         let fut = pin!(fut);
 
-        tokio::select! {
+        reth_concurrency::_async::select! {
             _ = ctrl_c => {
                 info!(target: "reth::cli", "Received ctrl-c");
             },
@@ -360,7 +362,7 @@ where
         let ctrl_c = pin!(ctrl_c);
         let fut = pin!(fut);
 
-        tokio::select! {
+        reth_concurrency::_async::select! {
             _ = ctrl_c => {
                 info!(target: "reth::cli", "Received ctrl-c");
             },
@@ -377,10 +379,10 @@ const DEFAULT_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Shut down the given [`Runtime`](reth_tasks::Runtime), and wait for it if `wait` is set.
 ///
 /// Shuts down the owned tokio runtime even if tasks retain clones of the shared handle.
-/// Pool teardown can block, so it runs on a separate thread.
+/// Pool teardown can block, so it runs on a separate thread, selected logically in DST.
 fn runtime_shutdown(rt: reth_tasks::Runtime, wait: bool) {
     let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
+    thread::Builder::new()
         .name("rt-shutdown".to_string())
         .spawn(move || {
             rt.shutdown_timeout(DEFAULT_RUNTIME_SHUTDOWN_TIMEOUT);
@@ -433,7 +435,7 @@ mod tests {
                 assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
                 sigterm.recv().await;
                 // Give a runner that handles SIGTERM the chance to drop this command.
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                reth_concurrency::_async::time::sleep(Duration::from_millis(100)).await;
                 ran_after_signal = true;
                 Ok(())
             });

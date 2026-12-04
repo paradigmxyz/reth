@@ -252,7 +252,8 @@ impl<T: PoolTransaction> AllPoolEventsBroadcaster<T> {
 
 /// All Sender half(s) of the event channels for a specific transaction.
 ///
-/// This mimics [`tokio::sync::broadcast`] but uses separate channels and is unbounded.
+/// This mimics [`tokio::sync::broadcast`] but uses separate channels and is
+/// unbounded.
 #[derive(Default, Debug)]
 struct PoolEventBroadcaster {
     /// Corresponding sender half(s) for event listener channel

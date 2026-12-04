@@ -15,8 +15,8 @@ use jsonrpsee::{
     types::ErrorObject,
     PendingSubscriptionSink, SubscriptionSink,
 };
-use parking_lot::Mutex;
 use reth_chain_state::CanonStateSubscriptions;
+use reth_concurrency::sync::parking_lot::Mutex;
 use reth_network_api::NetworkInfo;
 use reth_rpc_convert::RpcHeader;
 use reth_rpc_eth_api::{
@@ -185,7 +185,7 @@ where
                 loop {
                     // Sends only happen when the sync status changes, so a failed send cannot be
                     // relied on to detect a closed subscription.
-                    tokio::select! {
+                    reth_concurrency::_async::select! {
                         _ = accepted_sink.closed() => break,
                         maybe_event = canon_state.next() => {
                             if maybe_event.is_none() {
@@ -287,7 +287,7 @@ where
         self.inner.subscription_task_spawner.spawn_task(async move {
             // Canceling the forwarder must also cancel an acknowledgement waiting for room.
             let sink = async {
-                let sink = tokio::select! {
+                let sink = reth_concurrency::_async::select! {
                     biased;
                     _ = accepted.closed() => return Err(PendingSubscriptionAcceptError),
                     sink = pending.accept() => sink?,
@@ -331,7 +331,7 @@ where
 {
     let Ok(sink) = sink.await else { return Ok(()) };
     loop {
-        tokio::select! {
+        reth_concurrency::_async::select! {
             _ = sink.closed() => {
                 // connection dropped
                 break Ok(())
@@ -382,7 +382,7 @@ async fn pipe_from_shared(
     };
     // Also watched while a send waits for room, so an unsubscribed task drops its receiver and the
     // feed can stop.
-    tokio::select! {
+    reth_concurrency::_async::select! {
         _ = sink.closed() => {}
         _ = forward => {}
     }
@@ -519,7 +519,7 @@ impl SharedFeed {
         // The listener is attached. Poll its items in the spawned task, outside the feed lock.
         tokio::task::yield_now().await;
         loop {
-            tokio::select! {
+            reth_concurrency::_async::select! {
                 _ = sender.closed() => {
                     if self.stop_if_unused(&sender) {
                         break
@@ -544,7 +544,7 @@ impl SharedFeed {
             }
             // A source that stays ready, like the blocks of one canonical update, never makes the
             // loop wait, so this lets the subscribers run before a whole burst is broadcast.
-            tokio::task::consume_budget().await;
+            reth_concurrency::_async::task::consume_budget().await;
         }
         debug!(target: "rpc", "shared subscription feed stopped");
     }
@@ -623,6 +623,7 @@ mod tests {
     };
     use reth_chain_state::{CanonStateNotification, CanonicalInMemoryStateWriter};
     use reth_chainspec::{ChainSpecProvider, MAINNET};
+    use reth_concurrency::sync::{mpsc::channel, thread};
     use reth_db_common::init::init_genesis;
     use reth_ethereum_primitives::Receipt;
     use reth_evm_ethereum::EthEvmConfig;
@@ -641,11 +642,8 @@ mod tests {
         TransactionOrigin,
     };
     use serde_json::Value;
-    use std::{future::pending, pin::pin, sync::mpsc::channel, thread, time::Duration};
-    use tokio::{
-        runtime::{Builder, Handle},
-        sync::mpsc,
-    };
+    use std::{future::pending, time::Duration};
+    use tokio::sync::mpsc;
 
     type TestProvider = BlockchainProvider<MockNodeTypesWithDB>;
 
@@ -740,7 +738,10 @@ mod tests {
     }
 
     async fn next_notification(notifications: &mut mpsc::Receiver<String>) -> String {
-        tokio::time::timeout(TIMEOUT, notifications.recv()).await.unwrap().unwrap()
+        reth_concurrency::_async::time::timeout(TIMEOUT, notifications.recv())
+            .await
+            .unwrap()
+            .unwrap()
     }
 
     /// The notification as subscription tasks built it before results were shared: serialized
@@ -760,7 +761,7 @@ mod tests {
 
     /// Waits until each feed has a running producer with the given number of subscribers.
     async fn wait_for_producers(feeds: &[(&SharedFeed, usize)]) {
-        tokio::time::timeout(TIMEOUT, async {
+        reth_concurrency::_async::time::timeout(TIMEOUT, async {
             while !feeds.iter().all(|(feed, count)| feed_subscribers(feed) == Some(*count)) {
                 tokio::task::yield_now().await;
             }
@@ -771,7 +772,7 @@ mod tests {
 
     /// Waits until the producer behind `sender` has exited.
     async fn wait_until_stopped(sender: &broadcast::WeakSender<SharedResult>) {
-        tokio::time::timeout(TIMEOUT, async {
+        reth_concurrency::_async::time::timeout(TIMEOUT, async {
             while sender.upgrade().is_some() {
                 tokio::task::yield_now().await;
             }
@@ -780,7 +781,7 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn shared_notifications_match_serialized_notifications() {
         let (provider, mut canonical_in_memory_state_writer) = test_provider();
         let pool = testing_pool();
@@ -855,7 +856,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn receipt_subscription_preserves_transaction_hashes() {
         let hash = TxHash::repeat_byte(1);
         let params =
@@ -869,7 +870,7 @@ mod tests {
         assert_eq!(filter.transaction_hashes, Some(vec![hash]));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn shared_feed_runs_only_while_subscribed() {
         let (provider, mut canonical_in_memory_state_writer) = test_provider();
         let pubsub = test_pubsub(provider.clone(), testing_pool());
@@ -915,7 +916,7 @@ mod tests {
         next_notification(&mut third).await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn lagging_subscriber_skips_oldest_notifications() {
         const BLOCKS: u64 = PER_BLOCK_FEED_CAPACITY as u64 + 64;
 
@@ -944,8 +945,12 @@ mod tests {
         assert!(received.is_sorted_by(|a, b| a < b), "{received:?}");
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn subscriptions_receive_the_first_block_after_acknowledgement() {
+        use std::pin::pin;
+        use tokio::runtime::{Builder, Handle};
+
         let rpc = Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
         let forward = Builder::new_current_thread().enable_all().build().unwrap();
         let (pubsub, mut writer) = forward.block_on(async {
@@ -994,7 +999,7 @@ mod tests {
         });
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unsubscribing_while_a_send_waits_stops_the_feed() {
         let (provider, mut canonical_in_memory_state_writer) = test_provider();
         let pubsub = test_pubsub(provider.clone(), testing_pool());
@@ -1013,7 +1018,7 @@ mod tests {
         wait_until_stopped(&producer).await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn producer_yields_while_its_source_stays_ready() {
         // More than the feed holds, all ready at once.
         const ITEMS: usize = 4 * PER_BLOCK_FEED_CAPACITY;
@@ -1024,14 +1029,17 @@ mod tests {
 
         // The subscriber gets to read during the burst, so it skips nothing.
         for _ in 0..ITEMS {
-            tokio::time::timeout(TIMEOUT, results.recv()).await.unwrap().unwrap();
+            reth_concurrency::_async::time::timeout(TIMEOUT, results.recv())
+                .await
+                .unwrap()
+                .unwrap();
         }
         // The end of the source ends the feed.
         assert!(matches!(results.recv().await, Err(RecvError::Closed)));
         assert!(pubsub.inner.feeds.new_heads.sender.lock().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn joining_subscriber_waits_for_source_startup() {
         let feed = &SharedFeed::new(1);
         let (started, starting) = channel();
@@ -1053,32 +1061,35 @@ mod tests {
         });
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn direct_subscription_waits_for_acknowledgement_before_polling() {
         let stream = stream::iter([42]).inspect(|_| panic!("polled before acknowledgement"));
         assert!(pipe_from_stream(pending(), stream).now_or_never().is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn canceled_subscription_startup_answers_in_process_request() {
         let pubsub = test_pubsub(test_provider().0, testing_pool());
         let runtime = &pubsub.inner.subscription_task_spawner;
         runtime.graceful_shutdown();
-        tokio::time::timeout(TIMEOUT, runtime.on_shutdown_signal().clone()).await.unwrap();
+        reth_concurrency::_async::time::timeout(TIMEOUT, runtime.on_shutdown_signal().clone())
+            .await
+            .unwrap();
 
         let module = pubsub.into_rpc();
         let request = r#"{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}"#;
-        let (response, _) = tokio::time::timeout(TIMEOUT, module.raw_json_request(request, 1))
-            .await
-            .unwrap()
-            .unwrap();
+        let (response, _) =
+            reth_concurrency::_async::time::timeout(TIMEOUT, module.raw_json_request(request, 1))
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(
             response,
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error"}}"#
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn canceled_subscriptions_cannot_send_blocked_ack() {
         let pubsub = test_pubsub(test_provider().0, testing_pool());
         let module = pubsub.clone().into_rpc();
@@ -1107,15 +1118,21 @@ mod tests {
         drop(canceled);
         wait_until_stopped(&producer).await;
         drop(full);
-        assert_eq!(tokio::time::timeout(TIMEOUT, messages.recv()).await.unwrap(), None);
+        assert_eq!(
+            reth_concurrency::_async::time::timeout(TIMEOUT, messages.recv()).await.unwrap(),
+            None
+        );
 
         let (active, producer, full, mut messages) = start(2).await;
         pubsub.inner.subscription_task_spawner.graceful_shutdown();
         wait_until_stopped(&producer).await;
         drop(full);
 
-        let response = tokio::time::timeout(TIMEOUT, active).await.unwrap();
+        let response = reth_concurrency::_async::time::timeout(TIMEOUT, active).await.unwrap();
         assert_eq!(response.as_error_code(), Some(ErrorCode::InternalError.code()));
-        assert_eq!(tokio::time::timeout(TIMEOUT, messages.recv()).await.unwrap(), None);
+        assert_eq!(
+            reth_concurrency::_async::time::timeout(TIMEOUT, messages.recv()).await.unwrap(),
+            None
+        );
     }
 }

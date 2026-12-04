@@ -30,14 +30,12 @@ slow-timeout = { period = "1m", terminate-after = 5 }
 # --workspace --features fuzz,reth-tasks/rayon --profile dst.
 # Ethereum fixtures keep their dedicated native job.
 [profile.dst]
-# These native harnesses access simulated primitives outside Runtime::run. Keep
-# compatible sibling tests by naming individual failures in mixed binaries.
-# Whole binaries are excluded only where every non-ignored test needs adaptation.
-# Existing source-level DST ignores still apply.
+# Async harnesses needing only selected primitives use the facade. Remaining
+# harnesses still need runtime adaptation or exercise native runtimes, I/O, or CPU
+# wall-clock timing that the facade does not virtualize. Keep compatible siblings
+# by naming individual failures; source-level DST ignores still apply.
 default-filter = '''
 not (
-  (binary_id(=reth-basic-payload-builder) and
-    test(=tests::second_build_waits_one_interval)) or
   (binary_id(=reth-cli-commands) and (
     test(=db::migrate_v2::tests::migrates_changesets_of_aligned_genesis_chain) or
     test(=db::migrate_v2::tests::migrates_changesets_of_unaligned_genesis_chain) or
@@ -97,52 +95,12 @@ not (
   (binary_id(=reth-ethereum-cli) and (
     test(=interface::tests::parse_env_filter_directives)
   )) or
-  (binary_id(=reth-execution-cache) and (
-    test(=cached_state::tests::test_get_storage_empty) or
-    test(=cached_state::tests::test_get_storage_populated) or
-    test(=cached_state::tests::test_insert_state_destroyed_account_no_original_info_removes_only_account) or
-    test(=cached_state::tests::test_insert_state_destroyed_account_with_code_clears_cache) or
-    test(=cached_state::tests::test_insert_state_destroyed_account_without_code_removes_only_account) or
-    test(=cached_state::tests::test_insert_state_destroyed_uncached_account_keeps_size_zero) or
-    test(=cached_state::tests::test_insert_state_recreated_account_updates_cached_storage)
-  )) or
   (binary_id(=reth-exex) and (
     test(=backfill::job::tests::test_backfill) or
     test(=backfill::job::tests::test_backfill_batch_state_provider_parity) or
     test(=backfill::job::tests::test_backfill_state_provider_parity) or
     test(=backfill::job::tests::test_backfill_with_batch_threshold) or
-    test(=backfill::job::tests::test_single_block_backfill) or
-    test(=backfill::stream::tests::test_batch) or
-    test(=backfill::stream::tests::test_batch_parallel_range_advance) or
-    test(=backfill::stream::tests::test_single_blocks) or
-    test(=manager::tests::exex_handle_new) or
-    test(=manager::tests::test_deadlock_manager_wakes_after_buffer_clears) or
-    test(=manager::tests::test_exex_wal) or
-    test(=manager::tests::test_ignores_finished_height_sent_before_revert_received) or
-    test(=manager::tests::test_notification_if_finished_height_gt_chain_tip) or
-    test(=manager::tests::test_sends_chain_reorged_notification) or
-    test(=manager::tests::test_sends_chain_reverted_notification) or
-    test(=manager::tests::test_sends_commit_on_other_branch_below_finished_height) or
-    test(=notifications::tests::catch_up_with_head_after_pause_backfills_missed_blocks) or
-    test(=notifications::tests::exex_notifications_acknowledge_reverts_dropped_on_reconfiguration) or
-    test(=notifications::tests::exex_notifications_backfill_drains_channel) or
-    test(=notifications::tests::exex_notifications_behind_head_canonical) or
-    test(=notifications::tests::exex_notifications_commit_after_revert_buffered_during_backfill) or
-    test(=notifications::tests::exex_notifications_commit_buffered_after_revert_during_backfill) or
-    test(=notifications::tests::exex_notifications_deliver_reorg_past_head) or
-    test(=notifications::tests::exex_notifications_deliver_reorg_to_non_canonical_chain) or
-    test(=notifications::tests::exex_notifications_deliver_revert_below_non_canonical_head) or
-    test(=notifications::tests::exex_notifications_deliver_revert_of_head_ancestors) or
-    test(=notifications::tests::exex_notifications_deliver_reverts_of_delivered_blocks) or
-    test(=notifications::tests::exex_notifications_same_head_canonical) or
-    test(=notifications::tests::exex_notifications_same_head_commit_after_revert) or
-    test(=notifications::tests::exex_notifications_same_head_non_canonical) or
-    test(=notifications::tests::exex_notifications_same_head_reorg_above_head) or
-    test(=notifications::tests::exex_notifications_same_head_reorg_at_head) or
-    test(=notifications::tests::exex_notifications_same_head_skips_reorg_to_head) or
-    test(=notifications::tests::exex_notifications_skip_backlog_applied_by_backfill) or
-    test(=notifications::tests::exex_notifications_skip_reverts_behind_restored_head) or
-    test(=notifications::tests::test_notifications_ahead_of_head)
+    test(=backfill::job::tests::test_single_block_backfill)
   )) or
   binary_id(=reth-exex-test-utils) or
   (binary_id(=reth-invalid-block-hooks) and (
@@ -155,21 +113,6 @@ not (
     test(=snap::storage_range_empty_window_returns_boundary_slot) or
     test(=snap::storage_range_roundtrip_carries_rlp_values_and_proof) or
     test(=snap::storage_ranges_multi_account_bounds_only_first_account)
-  )) or
-  (binary_id(=reth-node-builder) and (
-    test(=rpc::tests::bal_prewarming_startup_range_and_native_stop)
-  )) or
-  (binary_id(=reth-node-ethereum) and (
-    test(=snap::handoff::tests::a_handoff_accepts_the_state_with_its_publish) or
-    test(=snap::handoff::tests::a_publish_interrupted_before_its_checkpoints_resumes_at_startup) or
-    test(=snap::handoff::tests::a_rejected_publish_keeps_the_static_files) or
-    test(=snap::handoff::tests::a_resume_cut_short_resumes_again) or
-    test(=snap::handoff::tests::a_root_mismatch_abandons_the_attempt_before_publishing) or
-    test(=snap::run::tests::a_moved_target_syncs_headers_before_the_handoff) or
-    test(=snap::run::tests::a_reorg_during_the_rebuild_syncs_headers_again_without_a_handoff) or
-    test(=snap::run::tests::a_root_mismatch_starts_a_new_attempt_instead_of_failing) or
-    test(=snap::run::tests::repeated_root_mismatches_fail_the_run) or
-    test(=snap::tests::node_shutdown_keeps_committed_progress)
   )) or
   binary_id(=reth-node-ethereum::e2e) or
   (binary_id(=reth-node-ethereum::it) and (
@@ -270,60 +213,10 @@ not (
     test(=segments::user::transaction_lookup::tests::prune_transaction_zero_when_earlier_blocks_are_empty)
   )) or
   (binary_id(=reth-rpc) and (
-    test(=debug::tests::witness_preserves_parent_storage_and_code_reads) or
-    test(=eth::bundle::tests::call_bundle_counts_fees_after_coinbase_selfdestruct) or
-    test(=eth::bundle::tests::call_bundle_rejects_fee_cap_below_base_fee_before_london) or
-    test(=eth::bundle::tests::call_bundle_shares_gas_limit_and_takes_blocking_io_permit) or
     test(=eth::bundle::tests::call_bundle_times_out) or
-    test(=eth::bundle::tests::call_bundle_uses_next_block_base_fee) or
-    test(=eth::bundle::tests::call_bundle_uses_separate_gas_pools_after_amsterdam) or
-    test(=eth::core::tests::block_access_list_replay_stops_when_cancelled) or
-    test(=eth::core::tests::call_allowance_respects_rpc_gas_cap) or
-    test(=eth::core::tests::call_converts_request_once_as_sent) or
-    test(=eth::core::tests::call_many_methods_limit_calls_and_share_gas_cap) or
-    test(=eth::core::tests::call_preserves_block_number_and_fee_overrides) or
-    test(=eth::core::tests::create_access_list_excludes_authorization_authorities) or
-    test(=eth::core::tests::create_access_list_gas_includes_generated_list) or
     test(=eth::core::tests::create_access_list_permit_stays_with_blocking_task) or
-    test(=eth::core::tests::estimate_gas_fee_free_retries_and_transfer) or
-    test(=eth::core::tests::estimate_gas_respects_rpc_gas_cap) or
-    test(=eth::core::tests::estimate_gas_transfer_respects_rpc_gas_cap) or
-    test(=eth::core::tests::lookups_by_tx_hash_match_block_lookups) or
-    test(=eth::core::tests::pending_block_build_stops_when_cancelled) or
-    test(=eth::core::tests::simulate_preserves_state_between_blocks) or
-    test(=eth::core::tests::simulate_roots_include_overrides_across_blocks) or
-    test(=eth::core::tests::test_transaction_by_sender_and_nonce_missing_block_returns_error) or
-    test(=eth::core::tests::test_transaction_by_sender_and_nonce_returns_matching_transaction) or
-    test(=eth::core::tests::test_transaction_by_sender_and_nonce_without_sender_transaction_returns_none) or
     test(=eth::helpers::state::tests::pending_state_and_access_list_do_not_deadlock) or
-    test(=eth::helpers::state::tests::pending_state_reads_use_existing_override) or
-    test(=eth::pubsub::tests::canceled_subscription_startup_answers_in_process_request) or
-    test(=eth::pubsub::tests::canceled_subscriptions_cannot_send_blocked_ack) or
-    test(=eth::pubsub::tests::lagging_subscriber_skips_oldest_notifications) or
-    test(=eth::pubsub::tests::new_producer_misses_nothing_published_before_it_runs) or
-    test(=eth::pubsub::tests::producer_yields_while_its_source_stays_ready) or
-    test(=eth::pubsub::tests::shared_feed_runs_only_while_subscribed) or
-    test(=eth::pubsub::tests::shared_notifications_match_serialized_notifications) or
-    test(=eth::pubsub::tests::subscriptions_receive_the_first_block_after_acknowledgement) or
-    test(=eth::pubsub::tests::unsubscribing_while_a_send_waits_stops_the_feed) or
-    test(=eth::sim_bundle::tests::sim_bundle_caps_gas_at_call_gas_limit) or
-    test(=eth::sim_bundle::tests::sim_bundle_charges_payout_per_refund_config) or
-    test(=eth::sim_bundle::tests::sim_bundle_uses_next_block_env_and_overrides) or
-    test(=otterscan::tests::trace_methods_wait_for_tracing_permit) or
-    test(=otterscan::tests::unknown_transactions_and_unimplemented_history_remain_distinct) or
-    test(=reth::tests::balance_changes_ignore_account_existence) or
-    test(=trace::tests::genesis_block_has_no_reward_trace) or
-    test(=trace::tests::replay_block_shares_byte_limit) or
-    test(=trace::tests::replay_block_vmtrace_includes_root_and_callcode_bytecode) or
-    test(=trace::tests::replay_missing_transaction_returns_null) or
-    test(=trace::tests::replay_transaction_includes_transaction_hash) or
-    test(=trace::tests::trace_call_many_applies_overrides) or
-    test(=trace::tests::trace_call_many_created_account_ignores_seeded_storage) or
-    test(=trace::tests::trace_call_many_defaults_to_latest) or
-    test(=trace::tests::trace_call_many_shares_byte_limit) or
-    test(=trace::tests::trace_filter_defaults_to_latest) or
-    test(=trace::tests::trace_get_selects_tree_paths) or
-    test(=trace::tests::vm_trace_halts_past_byte_limit)
+    test(=eth::pubsub::tests::subscriptions_receive_the_first_block_after_acknowledgement)
   )) or
   (binary_id(=reth-rpc-builder::it) and (
     test(=http::test_call_debug_functions_http) or
@@ -351,18 +244,6 @@ not (
   )) or
   (binary_id(=reth-rpc-e2e-tests::e2e_testsuite) and (
     test(=test_local_rpc_tests_compat)
-  )) or
-  (binary_id(=reth-snap-sync) and (
-    test(=bootstrap::tests::a_field_only_the_orphaned_branch_changed_is_fetched_again) or
-    test(=bootstrap::tests::a_field_the_new_branch_changes_too_needs_no_repair) or
-    test(=bootstrap::tests::a_handed_off_pivot_reorged_before_verification_restarts_the_attempt) or
-    test(=bootstrap::tests::a_lagging_pivot_advances_before_more_ranges_download) or
-    test(=bootstrap::tests::a_second_reorg_repairs_what_the_first_new_branch_changed) or
-    test(=verify::tests::a_rebuild_for_an_earlier_attempt_is_not_trusted) or
-    test(=verify::tests::an_interrupted_rebuild_is_not_verified) or
-    test(=verify::tests::complete_state_is_verified_once_the_merkle_stage_reaches_the_pivot) or
-    test(=verify::tests::corrupted_state_never_reaches_the_pivot) or
-    test(=verify::tests::moving_the_pivot_after_the_hand_off_requires_a_new_one)
   )) or
   (binary_id(=reth-stages) and (
     test(=stages::execution::tests::execution_checkpoint_precedes) or
@@ -401,9 +282,6 @@ not (
   binary_id(=reth-stages::preimage) or
   (binary_id(=reth-storage-overlay) and (
     test(=provider::tests::historical_reads_during_genesis_pruning)
-  )) or
-  (binary_id(=reth-transaction-pool) and (
-    test(=maintain::tests::test_save_local_txs_backup)
   )) or
   (binary_id(=reth-trie) and (
     test(=proof_v2::multiproof_calculator::tests::empty_storage_targets_non_extension_roots) or

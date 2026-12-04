@@ -12,6 +12,7 @@ description = "Ethereum peer discovery V5"
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-chainspec.workspace = true
 reth-ethereum-forks.workspace = true
@@ -42,7 +43,11 @@ itertools.workspace = true
 metrics.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-tracing.workspace = true
 alloy-primitives = { workspace = true, features = ["rand"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 secp256k1 = { workspace = true, features = ["std", "rand"] }
+
+[features]
+fuzz = ["reth-concurrency/fuzz"]

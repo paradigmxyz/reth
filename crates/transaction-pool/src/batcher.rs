@@ -122,7 +122,7 @@ where
             if !this.buf.is_empty() {
                 let batch = std::mem::take(this.buf);
                 let pool = this.pool.clone();
-                tokio::spawn(
+                reth_concurrency::_async::spawn(
                     async move {
                         Self::process_batch(&pool, batch).await;
                     }
@@ -144,10 +144,10 @@ mod tests {
     use super::*;
     use crate::test_utils::{testing_pool, MockTransaction};
     use futures::stream::{FuturesUnordered, StreamExt};
+    use reth_concurrency::_async::time::timeout;
     use std::time::Duration;
-    use tokio::time::timeout;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_process_batch() {
         let pool = testing_pool();
 
@@ -173,7 +173,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_process_batch_mixed_origins() {
         let pool = testing_pool();
 
@@ -203,13 +203,13 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_batch_processor() {
         let pool = testing_pool();
         let (processor, request_tx) = BatchTxProcessor::new(pool.clone(), 1000);
 
         // Spawn the processor
-        let handle = tokio::spawn(processor);
+        let handle = reth_concurrency::_async::spawn(processor);
 
         let mut responses = Vec::new();
 
@@ -223,7 +223,7 @@ mod tests {
             responses.push(response_rx);
         }
 
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        reth_concurrency::_async::time::sleep(Duration::from_millis(10)).await;
 
         for rx in responses {
             let result = timeout(Duration::from_millis(10), rx)
@@ -237,13 +237,13 @@ mod tests {
         handle.abort();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_add_transaction() {
         let pool = testing_pool();
         let (processor, request_tx) = BatchTxProcessor::new(pool.clone(), 1000);
 
         // Spawn the processor
-        let handle = tokio::spawn(processor);
+        let handle = reth_concurrency::_async::spawn(processor);
 
         let mut results = Vec::new();
         for i in 0..10 {
@@ -264,14 +264,14 @@ mod tests {
         handle.abort();
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_max_batch_size() {
         let pool = testing_pool();
         let max_batch_size = 10;
         let (processor, request_tx) = BatchTxProcessor::new(pool.clone(), max_batch_size);
 
         // Spawn batch processor with threshold
-        let handle = tokio::spawn(processor);
+        let handle = reth_concurrency::_async::spawn(processor);
 
         let mut futures = FuturesUnordered::new();
         for i in 0..max_batch_size {

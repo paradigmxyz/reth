@@ -417,7 +417,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn present_and_omitted_entries_keep_their_positions() {
         let entries = vec![Some(bal()), None, Some(bal())];
         let headers = headers(&entries);
@@ -454,7 +454,7 @@ mod tests {
         assert!(client.reported().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_complete_response_needs_no_follow_up() {
         let entries = vec![Some(bal()), Some(bal())];
         let headers = headers(&entries);
@@ -468,7 +468,7 @@ mod tests {
         assert_eq!(verified.follow_up(2), None);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_truncated_response_leaves_the_rest_of_the_request_unanswered() {
         let entries = vec![Some(bal()), Some(bal()), Some(bal())];
         let headers = headers(&entries);
@@ -486,7 +486,7 @@ mod tests {
         assert!(client.reported().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn an_empty_or_complete_response_holding_no_lists_is_unavailable() {
         let headers = headers(&[Some(bal()), Some(bal())]);
         let peer = PeerId::random();
@@ -503,7 +503,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_truncated_response_after_an_omission_stays_resumable() {
         let headers = headers(&[Some(bal()), Some(bal())]);
         let peer = PeerId::random();
@@ -525,7 +525,7 @@ mod tests {
         assert!(client.reported().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn an_invalid_list_is_reported_and_retried() {
         let entries = vec![Some(bal())];
         let headers = headers(&entries);
@@ -543,7 +543,7 @@ mod tests {
         assert_eq!(*client.priorities(), [Priority::Normal, Priority::High]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_list_that_misses_its_header_hash_is_rejected() {
         // The header carries a hash this list cannot hash to.
         let headers = vec![SealedHeader::new(
@@ -562,7 +562,7 @@ mod tests {
         assert_eq!(client.reported().len(), usize::from(MAX_RETRIES) + 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn dropping_an_entry_instead_of_omitting_it_in_place_is_rejected() {
         // The peer holds no list for the first block and drops the slot rather than sending
         // `None`, so the second block's list lands on the first block's hash.
@@ -579,7 +579,7 @@ mod tests {
         assert_eq!(client.reported().len(), usize::from(MAX_RETRIES) + 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn malformed_wrong_id_and_oversized_responses_are_rejected() {
         let headers = headers(&[Some(bal())]);
         let peer = PeerId::random();
@@ -603,7 +603,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn a_wrong_response_type_exhausts_the_retry_budget() {
         let headers = headers(&[Some(bal())]);
         let peers = [PeerId::random(), PeerId::random(), PeerId::random()];

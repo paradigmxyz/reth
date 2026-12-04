@@ -530,7 +530,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn file_list_refresh_updates_clones_and_preserves_lazy_errors() {
         let folder = tempfile::tempdir().unwrap();
         let http = ListingClient::default();
@@ -587,7 +587,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn changing_archive_type_uses_a_separate_file_list() {
         let folder = tempfile::tempdir().unwrap();
         let http = ListingClient::default();
@@ -613,7 +613,7 @@ mod tests {
         assert_eq!(client.expected_checksum(0).await.unwrap(), vec![0]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn lookups_without_fetch_use_existing_sidecars() {
         let folder = tempfile::tempdir().unwrap();
         reth_fs_util::write(folder.path().join("index"), b"first\nsecond-longer-name\n").unwrap();
@@ -636,7 +636,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn concurrent_refreshes_do_not_interleave_sidecars() {
         let folder = tempfile::tempdir().unwrap();
         let http = ListingClient::default();

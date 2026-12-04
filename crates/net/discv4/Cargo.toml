@@ -12,6 +12,7 @@ description = "Ethereum network discovery"
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-net-banlist.workspace = true
 reth-ethereum-forks.workspace = true
@@ -39,6 +40,7 @@ serde = { workspace = true, optional = true }
 itertools.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 secp256k1 = { workspace = true, features = ["rand"] }
 criterion.workspace = true
 assert_matches.workspace = true

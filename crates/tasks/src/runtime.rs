@@ -17,14 +17,20 @@ use futures_util::{
     future::{select, BoxFuture},
     Future, FutureExt, TryFutureExt,
 };
-use reth_concurrency::sync::{
-    atomic::{AtomicUsize, Ordering},
-    parking_lot, thread,
-    time::{Duration, Instant},
-    Mutex,
+use reth_concurrency::{
+    _async::{
+        runtime::{Handle, Runtime as TokioRuntime},
+        task::JoinHandle,
+    },
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        parking_lot, thread,
+        time::{Duration, Instant},
+        Mutex,
+    },
 };
 use std::{num::NonZeroUsize, pin::pin, sync::Arc};
-use tokio::{runtime::Handle, sync::mpsc::UnboundedSender, task::JoinHandle};
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, error, Span};
 use tracing_futures::Instrument;
 
@@ -35,11 +41,6 @@ use reth_concurrency::sync::{
     rayon::{ThreadPool, ThreadPoolBuildError, ThreadPoolBuilder},
     thread::available_parallelism,
 };
-
-#[cfg(all(feature = "fuzz", dst))]
-use reth_concurrency::sync::runtime;
-
-use tokio::runtime::Runtime as TokioRuntime;
 
 /// Default thread keep-alive duration for the tokio runtime.
 pub const DEFAULT_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(15);
@@ -249,6 +250,13 @@ pub struct RuntimeConfig {
 
 impl RuntimeConfig {
     /// Set the tokio configuration.
+    #[cfg_attr(
+        all(feature = "fuzz", dst),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "replacing a native Tokio handle requires running its destructor"
+        )
+    )]
     pub fn with_tokio(mut self, tokio: TokioConfig) -> Self {
         self.tokio = tokio;
         self
@@ -349,6 +357,7 @@ impl Drop for RuntimeInner {
     fn drop(&mut self) {
         // The last handle can belong to an async task, including one running on this runtime.
         // Without explicit shutdown, let blocking tasks finish in the background in that case.
+        #[cfg(not(all(feature = "fuzz", dst)))]
         if Handle::try_current().is_ok() &&
             let Some(runtime) = self.tokio_runtime.get_mut().unwrap().take()
         {
@@ -469,13 +478,17 @@ impl Runtime {
 impl Runtime {
     /// Creates a lightweight [`Runtime`] for tests with minimal thread pools.
     ///
-    /// If called from within a tokio runtime (e.g. `#[tokio::test]`), attaches to the existing
-    /// handle to avoid shutdown panics when the test runtime is dropped.
+    /// If called from within a tokio runtime (e.g. `#[reth_concurrency::test]`), attaches to the
+    /// existing handle to avoid shutdown panics when the test runtime is dropped.
     pub fn test() -> Self {
+        #[cfg(not(all(feature = "fuzz", dst)))]
         let config = match Handle::try_current() {
             Ok(handle) => Self::test_config().with_tokio(TokioConfig::existing_handle(handle)),
             Err(_) => Self::test_config(),
         };
+        #[cfg(all(feature = "fuzz", dst))]
+        let config =
+            Self::test_config().with_tokio(TokioConfig::existing_handle(Handle::current()));
         RuntimeBuilder::new(config).build().expect("failed to build test Runtime")
     }
 
@@ -527,8 +540,13 @@ impl Runtime {
         match task_kind {
             TaskKind::Default => spawn_async(&self.0.handle, fut),
             TaskKind::Blocking => {
-                let handle = self.0.handle.clone();
-                self.0.handle.spawn_blocking(move || handle.block_on(fut))
+                #[cfg(not(all(feature = "fuzz", dst)))]
+                {
+                    let handle = self.0.handle.clone();
+                    self.0.handle.spawn_blocking(move || handle.block_on(fut))
+                }
+                #[cfg(all(feature = "fuzz", dst))]
+                reth_concurrency::_async::spawn(fut)
             }
         }
     }
@@ -586,14 +604,6 @@ impl Runtime {
     /// Spawns a shutdown-aware blocking task whose result is delivered separately. An async
     /// simulation polls it on an independent Shuttle task. Otherwise it uses the blocking pool.
     pub fn spawn_blocking_task_detached(&self, fut: impl Future<Output = ()> + Send + 'static) {
-        #[cfg(all(feature = "fuzz", dst))]
-        if runtime::Runtime::local_services(self.handle()).is_some() {
-            // The blocking pool keeps a worker's panic in its join handle. A Shuttle task that
-            // unwinds fails the execution, so the panic is caught here instead.
-            let task = self.regular_task(fut.boxed(), &TaskKind::Blocking);
-            drop(shuttle::future::spawn(std::panic::AssertUnwindSafe(task).catch_unwind()));
-            return;
-        }
         self.spawn_blocking_task(fut);
     }
 
@@ -606,7 +616,12 @@ impl Runtime {
     {
         // Erases the closure type so tokio's blocking task machinery is instantiated once per `R`
         // instead of once per closure.
-        self.0.handle.spawn_blocking(Box::new(func) as Box<dyn FnOnce() -> R + Send>)
+        #[cfg(not(all(feature = "fuzz", dst)))]
+        {
+            self.0.handle.spawn_blocking(Box::new(func) as Box<dyn FnOnce() -> R + Send>)
+        }
+        #[cfg(all(feature = "fuzz", dst))]
+        reth_concurrency::_async::spawn_blocking(Box::new(func) as Box<dyn FnOnce() -> R + Send>)
     }
 
     /// Spawns a blocking closure onto the runtime.
@@ -811,7 +826,8 @@ impl Runtime {
     /// The given future resolves as soon as the [`Shutdown`] signal is received.
     ///
     /// If this task panics, the [`TaskManager`] is notified. The thread is native outside DST;
-    /// under `fuzz` plus `--cfg dst`, Tokio futures are not driven by the synchronous scheduler.
+    /// under `fuzz` plus `--cfg dst`, the future runs on a logical thread using selected
+    /// primitives.
     pub fn spawn_critical_os_thread<F>(
         &self,
         thread_name: &'static str,
@@ -831,6 +847,7 @@ impl Runtime {
         fut: BoxFuture<'static, ()>,
     ) -> thread::JoinHandle<()> {
         self.0.metrics.inc_critical_tasks();
+        #[cfg(not(all(feature = "fuzz", dst)))]
         let handle = self.0.handle.clone();
         let panicked_tasks_tx = self.0.task_events_tx.clone();
         let on_shutdown = self.0.on_shutdown.clone();
@@ -855,8 +872,13 @@ impl Runtime {
         thread::Builder::new()
             .name(thread_name.to_string())
             .spawn(move || {
-                let _guard = handle.enter();
-                handle.block_on(task);
+                #[cfg(not(all(feature = "fuzz", dst)))]
+                {
+                    let _guard = handle.enter();
+                    handle.block_on(task);
+                }
+                #[cfg(all(feature = "fuzz", dst))]
+                shuttle::future::block_on(task);
             })
             .unwrap_or_else(|e| panic!("failed to spawn critical OS thread {thread_name:?}: {e}"))
     }
@@ -875,7 +897,7 @@ impl Runtime {
     ///     // await the shutdown signal
     ///     let guard = shutdown.await;
     ///     // do work before exiting the program
-    ///     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    ///     reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(1)).await;
     ///     // allow graceful shutdown
     ///     drop(guard);
     /// });
@@ -930,7 +952,7 @@ impl Runtime {
     ///     // await the shutdown signal
     ///     let guard = shutdown.await;
     ///     // do work before exiting the program
-    ///     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    ///     reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(1)).await;
     ///     // allow graceful shutdown
     ///     drop(guard);
     /// });
@@ -983,11 +1005,23 @@ impl Runtime {
     /// Shuts down the owned tokio runtime for all clones, waiting at most `timeout` for blocking
     /// tasks. Externally supplied runtimes are left running.
     ///
-    /// Panics if called from an async context while an owned runtime remains.
+    /// Natively, panics if called from an async context while an owned runtime remains.
+    /// In DST, waits for graceful tasks and releases the runtime view; the outer execution
+    /// retains ownership of the scheduler.
     pub fn shutdown_timeout(self, timeout: Duration) {
-        let runtime = self.0.tokio_runtime.lock().unwrap().take();
-        if let Some(runtime) = runtime {
-            runtime.shutdown_timeout(timeout);
+        #[cfg(not(all(feature = "fuzz", dst)))]
+        {
+            let runtime = self.0.tokio_runtime.lock().unwrap().take();
+            if let Some(runtime) = runtime {
+                runtime.shutdown_timeout(timeout);
+            }
+        }
+        // DST runtimes are views, not independently owned schedulers. Graceful tasks must
+        // finish before the outer execution returns.
+        #[cfg(all(feature = "fuzz", dst))]
+        {
+            self.graceful_shutdown_with_timeout(timeout);
+            self.0.tokio_runtime.lock().unwrap().take();
         }
     }
 
@@ -1032,15 +1066,20 @@ impl RuntimeBuilder {
 
         let (owned_runtime, handle) = match &config.tokio {
             TokioConfig::Owned { worker_threads, thread_keep_alive, thread_name } => {
-                let mut builder = tokio::runtime::Builder::new_multi_thread();
-                builder
-                    .enable_all()
-                    .thread_keep_alive(*thread_keep_alive)
-                    .thread_name(*thread_name);
-
-                if let Some(threads) = worker_threads {
-                    builder.worker_threads(*threads);
+                let mut builder = reth_concurrency::_async::runtime::Builder::new_multi_thread();
+                #[cfg(not(all(feature = "fuzz", dst)))]
+                {
+                    builder
+                        .enable_all()
+                        .thread_keep_alive(*thread_keep_alive)
+                        .thread_name(*thread_name);
+                    if let Some(threads) = worker_threads {
+                        builder.worker_threads(*threads);
+                    }
                 }
+                // The outer deterministic execution owns scheduling, not a native worker pool.
+                #[cfg(all(feature = "fuzz", dst))]
+                let _ = (worker_threads, thread_keep_alive, thread_name);
 
                 let runtime = builder.build()?;
                 let h = runtime.handle().clone();
@@ -1205,11 +1244,15 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    #[cfg(all(feature = "fuzz", dst))]
-    if let Some(services) = runtime::Runtime::local_services(handle) {
-        return services.spawn_local(future);
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    {
+        handle.spawn(future)
     }
-    handle.spawn(future)
+    #[cfg(all(feature = "fuzz", dst))]
+    {
+        let _ = handle;
+        reth_concurrency::_async::spawn(future)
+    }
 }
 
 #[cfg(test)]
@@ -1217,11 +1260,6 @@ mod tests {
     use super::*;
     use reth_concurrency::sync::mpsc;
     use tokio::sync::oneshot;
-
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use crate::test_utils;
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use std::future;
 
     #[test]
     fn test_runtime_config_default() {
@@ -1243,7 +1281,7 @@ mod tests {
         assert!(matches!(config.tokio, TokioConfig::Owned { worker_threads: Some(2), .. }));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn cpu_cores_override_preserves_existing_tokio_runtime() {
         let runtime = TokioRuntime::new().unwrap();
         let config = RuntimeConfig::default()
@@ -1260,6 +1298,7 @@ mod tests {
         )
         .build()
         .unwrap();
+        #[cfg(not(all(feature = "fuzz", dst)))]
         assert_eq!(runtime.handle().metrics().num_workers(), 5);
         assert_eq!(runtime.cpu_pool().current_num_threads(), 5);
         assert_eq!(
@@ -1289,7 +1328,7 @@ mod tests {
         assert_eq!(config.rayon.default_thread_count(), 2);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_runtime_config_existing_handle() {
         let rt = TokioRuntime::new().unwrap();
         let config =
@@ -1369,6 +1408,8 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn last_runtime_clone_can_drop_on_its_worker() {
+        use crate::test_utils;
+
         test_utils::run(|| {
             let runtime = RuntimeBuilder::new(Runtime::test_config()).build().unwrap();
             let task_runtime = runtime.clone();
@@ -1388,6 +1429,9 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn shutdown_with_live_runtime_clones() {
+        use crate::test_utils;
+        use std::future;
+
         test_utils::run(|| {
             let runtime = RuntimeBuilder::new(Runtime::test_config()).build().unwrap();
             let retained = runtime.clone();
@@ -1415,6 +1459,8 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn shutdown_preserves_external_runtime() {
+        use crate::test_utils;
+
         test_utils::run(|| {
             let runtime = RuntimeBuilder::new(
                 Runtime::test_config().with_tokio(TokioConfig::existing_handle(Handle::current())),

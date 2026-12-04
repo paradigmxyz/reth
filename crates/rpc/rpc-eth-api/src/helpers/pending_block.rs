@@ -587,7 +587,7 @@ mod tests {
     use alloy_primitives::B256;
     use reth_primitives_traits::SealedHeader;
 
-    #[test]
+    #[reth_concurrency::test]
     fn pending_env_defaults_parent_beacon_root() {
         let mut header = Header::default();
         let beacon_root = B256::repeat_byte(0x42);
@@ -599,7 +599,7 @@ mod tests {
         assert_eq!(attrs.parent_beacon_block_root, Some(B256::ZERO));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn pending_env_does_not_copy_parent_extra_data() {
         let header = Header { extra_data: b"builder".into(), ..Default::default() };
         let sealed = SealedHeader::new(header, B256::ZERO);
@@ -609,7 +609,7 @@ mod tests {
         assert!(attrs.extra_data.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn pending_env_applies_parent_beacon_root_override() {
         let header = Header { parent_beacon_block_root: Some(B256::ZERO), ..Default::default() };
         let sealed = SealedHeader::new(header, B256::ZERO);
@@ -622,7 +622,7 @@ mod tests {
         assert_eq!(attrs.parent_beacon_block_root, Some(beacon_root));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn pending_env_ignores_parent_beacon_root_override_before_fork() {
         let sealed = SealedHeader::new(Header::default(), B256::ZERO);
         let beacon_root = B256::repeat_byte(0x42);
@@ -634,7 +634,7 @@ mod tests {
         assert_eq!(attrs.parent_beacon_block_root, None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn pending_env_increments_parent_slot_number() {
         let header = Header { slot_number: Some(7), ..Default::default() };
         let sealed = SealedHeader::new(header, B256::ZERO);

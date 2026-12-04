@@ -41,7 +41,7 @@ const ENGINE_V1_BLOBS_ROUTE: &str = "/engine/v1/blobs/v1";
 const ENGINE_CAPABILITIES_ROUTE: &str = "/engine/v1/capabilities";
 const ENGINE_IDENTITY_ROUTE: &str = "/engine/v1/identity";
 
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg(unix)]
 async fn can_run_eth_node_with_auth_engine_api_over_ipc() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -60,7 +60,7 @@ async fn can_run_eth_node_with_auth_engine_api_over_ipc() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 #[cfg(unix)]
 async fn test_failed_run_eth_node_with_no_auth_engine_api_over_ipc_opts() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -74,7 +74,7 @@ async fn test_failed_run_eth_node_with_no_auth_engine_api_over_ipc_opts() -> eyr
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_graceful_shutdown() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -102,7 +102,7 @@ async fn test_engine_graceful_shutdown() -> eyre::Result<()> {
         .shutdown()
         .expect("shutdown should return receiver");
 
-    tokio::time::timeout(std::time::Duration::from_secs(2), done_rx)
+    reth_concurrency::_async::time::timeout(std::time::Duration::from_secs(2), done_rx)
         .await
         .expect("shutdown timed out")
         .expect("shutdown completion channel should not be closed");
@@ -117,7 +117,7 @@ async fn test_engine_graceful_shutdown() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_testing_build_block_v1_osaka() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -170,7 +170,7 @@ async fn test_testing_build_block_v1_osaka() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_ssz_proxy_can_mine_block() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -354,7 +354,7 @@ async fn test_engine_ssz_proxy_can_mine_block() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_ssz_proxy_blob_revisions() -> eyre::Result<()> {
     let (mut node, _) =
         EthereumNode::test_setup_for(EthereumHardfork::Osaka).build_single().await?;
@@ -430,7 +430,7 @@ async fn test_engine_ssz_proxy_blob_revisions() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_ssz_proxy_v4_sparse_blob_cells() -> eyre::Result<()> {
     let (mut node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Osaka)
         .with_rpc_modifier(|rpc| rpc.with_force_blob_sidecar_upcasting())
@@ -467,7 +467,7 @@ async fn test_engine_ssz_proxy_v4_sparse_blob_cells() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_ssz_proxy_returns_canonical_witness() -> eyre::Result<()> {
     let chain_spec = test_chain_spec(EthereumHardfork::Amsterdam);
     let genesis_hash = chain_spec.genesis_hash();
@@ -522,7 +522,7 @@ async fn test_engine_ssz_proxy_returns_canonical_witness() -> eyre::Result<()> {
 ///
 /// The test validates that all blocks are successfully built and their state roots are
 /// accepted by the engine (newPayload returns VALID).
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_share_sparse_trie_with_payload_builder() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -555,7 +555,7 @@ async fn test_share_sparse_trie_with_payload_builder() -> eyre::Result<()> {
 /// Note: Trie structure reuse is currently disabled due to pruning creating blinded
 /// nodes. The preserved trie's allocations are still reused to reduce memory overhead,
 /// but the trie is cleared between blocks.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_sparse_trie_reuse_across_blocks() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -581,7 +581,7 @@ async fn test_sparse_trie_reuse_across_blocks() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_ssz_request_validation() -> eyre::Result<()> {
     let chain = test_chain_spec(EthereumHardfork::Prague);
     let (node, _) = EthereumNode::test_setup(1, chain.clone()).build_single().await?;
@@ -681,7 +681,7 @@ async fn test_engine_ssz_request_validation() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_ssz_custom_engine_and_middleware() -> eyre::Result<()> {
     let requests = Arc::new(AtomicUsize::new(0));
     let observed = requests.clone();
@@ -716,7 +716,7 @@ async fn test_engine_ssz_custom_engine_and_middleware() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_ssz_witness_requires_provider_parent_state() -> eyre::Result<()> {
     let (mut nodes, _) =
         EthereumNode::test_setup_for(EthereumHardfork::Amsterdam).with_num_nodes(2).build().await?;
@@ -758,7 +758,7 @@ async fn test_engine_ssz_witness_requires_provider_parent_state() -> eyre::Resul
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_ssz_proxy_returns_built_payload_with_witness() -> eyre::Result<()> {
     let chain_spec = test_chain_spec(EthereumHardfork::Amsterdam);
     let genesis_hash = chain_spec.genesis_hash();

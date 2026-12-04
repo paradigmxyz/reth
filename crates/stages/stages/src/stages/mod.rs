@@ -82,7 +82,7 @@ mod tests {
     };
     use std::{io::Write, sync::Arc};
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[ignore]
     async fn test_prune() {
         let test_db = TestStageDB::default();

@@ -20,6 +20,13 @@ use std::{
     thread_local,
 };
 
+#[cfg(feature = "async")]
+use futures_util::future::{BoxFuture, Shared};
+#[cfg(feature = "async")]
+use shuttle_tokio::task::AbortHandle;
+#[cfg(feature = "async")]
+use std::task::Waker;
+
 // Provider and EVM workloads need more than Shuttle's 60 KiB default coroutine stack.
 const DEFAULT_STACK_SIZE: usize = 8 * 1024 * 1024;
 
@@ -66,10 +73,15 @@ impl Waiter {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct Timer(u64);
 
 impl Timer {
-    pub(crate) fn new(deadline: Instant, waiter: Waiter) -> Self {
+    pub(super) fn new(deadline: Instant, waiter: Waiter) -> Self {
+        Self::register(deadline, TimerNotification::Blocking(waiter))
+    }
+
+    fn register(deadline: Instant, notification: TimerNotification) -> Self {
         let (id, driver) = with_clock(|clock| {
             assert!(
                 !clock.stopped,
@@ -77,7 +89,7 @@ impl Timer {
             );
             let id = clock.next_timer;
             clock.next_timer += 1;
-            clock.timers.push(TimerEntry { id, deadline, waiter });
+            clock.timers.push(TimerEntry { id, deadline, notification });
             (id, clock.driver.clone())
         });
         if let Some(driver) = driver {
@@ -85,11 +97,35 @@ impl Timer {
         }
         Self(id)
     }
+
+    #[cfg(feature = "async")]
+    pub(crate) fn new_async(deadline: Instant, waker: Waker) -> Self {
+        Self::register(deadline, TimerNotification::Async(waker))
+    }
+
+    #[cfg(feature = "async")]
+    pub(crate) fn set_waker(&self, waker: Waker) {
+        // Drop the previous waker outside the clock borrow: RawWaker callbacks may reenter it.
+        let mut notification = TimerNotification::Async(waker);
+        with_clock(|clock| {
+            if let Some(timer) = clock.timers.iter_mut().find(|timer| timer.id == self.0) {
+                std::mem::swap(&mut timer.notification, &mut notification);
+            }
+        });
+        drop(notification);
+    }
 }
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        with_clock(|clock| clock.timers.retain(|timer| timer.id != self.0));
+        let removed = with_clock(|clock| {
+            clock
+                .timers
+                .iter()
+                .position(|timer| timer.id == self.0)
+                .map(|index| clock.timers.remove(index))
+        });
+        drop(removed);
     }
 }
 
@@ -100,7 +136,14 @@ struct Clock {
     next_timer: u64,
     driver: Option<thread::Thread>,
     stopped: bool,
-    waking_timers: bool,
+    // Notifications may yield, so concurrent explicit advance batches must each hold a freeze.
+    waking_timers: usize,
+    #[cfg(feature = "async-test")]
+    time_paused: bool,
+    #[cfg(feature = "async")]
+    async_tasks: Vec<AsyncTask>,
+    #[cfg(feature = "async")]
+    async_stopping: bool,
     pools: HashMap<usize, Slots>,
     // Construct before user tasks: Shuttle's lazy-static Once can spuriously poison on unwind.
     rendezvous_selection: Rc<super::Mutex<()>>,
@@ -116,13 +159,29 @@ pub(super) struct Slots {
 struct TimerEntry {
     id: u64,
     deadline: Instant,
-    waiter: Waiter,
+    notification: TimerNotification,
+}
+
+enum TimerNotification {
+    Blocking(Waiter),
+    #[cfg(feature = "async")]
+    Async(Waker),
+}
+
+impl TimerNotification {
+    fn notify(self) {
+        match self {
+            Self::Blocking(waiter) => waiter.notify(),
+            #[cfg(feature = "async")]
+            Self::Async(waker) => waker.wake(),
+        }
+    }
 }
 
 struct DriverState {
     stopped: bool,
     pending: bool,
-    ready: Vec<Waiter>,
+    ready: Vec<TimerNotification>,
 }
 
 struct ClockScheduler {
@@ -147,7 +206,7 @@ impl Scheduler for ClockScheduler {
         assert!(!runnable.is_empty(), "simulated workload deadlocked without a pending timer");
         let tasks = &runnable;
         let mut clock = self.clock.borrow_mut();
-        if !clock.waking_timers &&
+        if clock.waking_timers == 0 &&
             tasks.len() == 1 &&
             clock
                 .driver
@@ -208,6 +267,8 @@ where
             .take()
             .expect("one execution");
         let value = work();
+        #[cfg(feature = "async")]
+        shuttle::future::block_on(shutdown_async_tasks());
         with_clock(|clock| {
             assert!(
                 clock.timers.is_empty(),
@@ -235,27 +296,13 @@ fn drive_clock() {
     with_clock(|clock| clock.driver = Some(thread::current()));
     loop {
         let state = with_clock(|clock| {
-            let mut ready = Vec::new();
-            clock.timers.retain(|timer| {
-                if timer.deadline.0 <= clock.now {
-                    ready.push(timer.waiter.clone());
-                    false
-                } else {
-                    true
-                }
-            });
-            // A notification schedules before making its waiter runnable. Keep the clock frozen
-            // until every due waiter has actually been notified.
-            clock.waking_timers = !ready.is_empty();
+            let ready = clock.take_due_timers();
             DriverState { stopped: clock.stopped, pending: !clock.timers.is_empty(), ready }
         });
+        notify_timers(state.ready);
         if state.stopped {
             return;
         }
-        for waiter in state.ready {
-            waiter.notify();
-        }
-        with_clock(|clock| clock.waking_timers = false);
         if state.pending {
             thread::yield_now();
         } else {
@@ -277,4 +324,108 @@ pub(super) fn with_pool_slots<T>(id: usize, threads: usize, f: impl FnOnce(&mut 
 /// Clones the execution's arbiter before locking so no clock borrow spans a scheduling point.
 pub(super) fn rendezvous_selection() -> Rc<super::Mutex<()>> {
     with_clock(|clock| clock.rendezvous_selection.clone())
+}
+
+impl Clock {
+    fn take_due_timers(&mut self) -> Vec<TimerNotification> {
+        let now = self.now;
+        let ready = self
+            .timers
+            .extract_if(.., |timer| timer.deadline.0 <= now)
+            .map(|timer| timer.notification)
+            .collect::<Vec<_>>();
+        // A notification can schedule before its waiter is runnable. Freeze auto-advancement
+        // until this entire batch has been delivered, including across reentrant clock access.
+        self.waking_timers += 1;
+        ready
+    }
+}
+
+fn notify_timers(ready: Vec<TimerNotification>) {
+    for notification in ready {
+        notification.notify();
+    }
+    with_clock(|clock| clock.waking_timers -= 1);
+}
+
+#[cfg(feature = "async-test")]
+pub(crate) fn set_start_paused(paused: bool) {
+    with_clock(|clock| clock.time_paused = paused);
+}
+
+#[cfg(feature = "async-test")]
+pub(crate) fn pause_time() {
+    with_clock(|clock| {
+        assert!(!clock.time_paused, "time is already frozen");
+        clock.time_paused = true;
+    });
+}
+
+#[cfg(feature = "async-test")]
+pub(crate) fn advance_time(duration: std::time::Duration) {
+    let ready = with_clock(|clock| {
+        assert!(clock.time_paused, "time is not frozen");
+        assert!(!clock.stopped, "cannot advance time after the workload returned");
+        clock.now = clock
+            .now
+            .checked_add(duration.as_nanos() as i128)
+            .expect("overflow when advancing virtual time");
+        clock.take_due_timers()
+    });
+    // RawWaker callbacks and blocking notifications may access the clock or yield. Never
+    // invoke either while holding the clock's RefCell borrow.
+    notify_timers(ready);
+}
+
+/// Reports whether this host thread has an active reth deterministic execution.
+#[cfg(feature = "async")]
+pub(crate) fn is_running() -> bool {
+    CLOCK.with(|slot| slot.borrow().is_some())
+}
+
+#[cfg(feature = "async")]
+struct AsyncTask {
+    abort: AbortHandle,
+    completion: Shared<BoxFuture<'static, ()>>,
+}
+
+#[cfg(feature = "async")]
+pub(crate) fn async_shutting_down() -> bool {
+    with_clock(|clock| clock.async_stopping)
+}
+
+#[cfg(feature = "async")]
+pub(crate) fn register_async_task(abort: AbortHandle, completion: Shared<BoxFuture<'static, ()>>) {
+    // Do not retain every completed task for the lifetime of a long workload.
+    // Dropping their results may run user code, so release them after the clock borrow.
+    let completed = with_clock(|clock| {
+        let completed =
+            clock.async_tasks.extract_if(.., |task| task.abort.is_finished()).collect::<Vec<_>>();
+        clock.async_tasks.push(AsyncTask { abort, completion });
+        completed
+    });
+    drop(completed);
+}
+
+#[cfg(feature = "async")]
+async fn shutdown_async_tasks() {
+    with_clock(|clock| clock.async_stopping = true);
+    loop {
+        let tasks = with_clock(|clock| std::mem::take(&mut clock.async_tasks));
+        if tasks.is_empty() {
+            break;
+        }
+        for task in &tasks {
+            if !task.abort.is_finished() {
+                task.abort.abort();
+            }
+        }
+        for task in tasks {
+            // Await Shuttle's actual join, which publishes only after dropping the
+            // future and task locals. Polling is_finished in a yield loop would keep
+            // this task runnable and prevent virtual time advancing for blocking jobs.
+            task.completion.await;
+        }
+        // Future, result and task-local destructors may have registered new tasks.
+    }
 }

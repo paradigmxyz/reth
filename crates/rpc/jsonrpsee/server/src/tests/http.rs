@@ -26,7 +26,7 @@
 
 use crate::{RegisterMethodError, RpcModule};
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_register_modules() {
     let cx = String::new();
     let mut mod1 = RpcModule::new(cx);

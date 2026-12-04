@@ -51,7 +51,7 @@ where
             let read = read_body(&parts.headers, body, max_request_size);
             let read = async {
                 match request_body_read_timeout {
-                    Some(timeout) => tokio::time::timeout(timeout, read).await,
+                    Some(timeout) => reth_concurrency::_async::time::timeout(timeout, read).await,
                     None => Ok(read.await),
                 }
             };

@@ -51,7 +51,7 @@ reth-rpc-layer.workspace = true
 reth-stages.workspace = true
 reth-static-file.workspace = true
 reth-storage-overlay = { workspace = true, features = ["rayon"] }
-reth-concurrency = { workspace = true, features = ["std"] }
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-tasks = { workspace = true, features = ["rayon"] }
 reth-tokio-util.workspace = true
 reth-tracing = { workspace = true, features = ["std"] }
@@ -89,6 +89,7 @@ reqwest.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 tempfile.workspace = true
 reth-ethereum-engine-primitives.workspace = true
 reth-payload-builder = { workspace = true, features = ["test-utils"] }
@@ -97,6 +98,41 @@ reth-provider = { workspace = true, features = ["test-utils"] }
 reth-evm-ethereum = { workspace = true, features = ["test-utils"] }
 
 [features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-basic-payload-builder/fuzz",
+    "reth-chain-state/fuzz",
+    "reth-consensus-debug-client/fuzz",
+    "reth-db/fuzz",
+    "reth-downloaders/fuzz",
+    "reth-engine-local/fuzz",
+    "reth-engine-tree/fuzz",
+    "reth-evm/fuzz",
+    "reth-evm-ethereum/fuzz",
+    "reth-exex/fuzz",
+    "reth-invalid-block-hooks/fuzz",
+    "reth-network/fuzz",
+    "reth-node-core/fuzz",
+    "reth-node-ethereum/fuzz",
+    "reth-node-ethstats/fuzz",
+    "reth-node-events/fuzz",
+    "reth-node-metrics/fuzz",
+    "reth-payload-builder/fuzz",
+    "reth-provider/fuzz",
+    "reth-prune/fuzz",
+    "reth-rpc/fuzz",
+    "reth-rpc-builder/fuzz",
+    "reth-rpc-engine-api/fuzz",
+    "reth-rpc-eth-api/fuzz",
+    "reth-rpc-eth-types/fuzz",
+    "reth-rpc-layer/fuzz",
+    "reth-stages/fuzz",
+    "reth-static-file/fuzz",
+    "reth-storage-overlay/fuzz",
+    "reth-tasks/fuzz",
+    "reth-tokio-util/fuzz",
+    "reth-transaction-pool/fuzz",
+]
 default = []
 js-tracer = [
     "reth-rpc/js-tracer",
@@ -123,7 +159,6 @@ test-utils = [
     "reth-node-ethereum/test-utils",
     "reth-primitives-traits/test-utils",
     "reth-tasks/test-utils",
-    "reth-concurrency/test-utils",
 ]
 trie-debug = [
     "reth-engine-tree/trie-debug",

@@ -6,6 +6,7 @@ use crate::{
 };
 use enr::Enr;
 use futures::{FutureExt, StreamExt};
+use reth_concurrency::_async::task::JoinHandle;
 use reth_discv4::{DiscoveryUpdate, Discv4, Discv4Config};
 use reth_discv5::{DiscoveredPeer, Discv5};
 use reth_dns_discovery::{
@@ -26,7 +27,7 @@ use std::{
     task::{ready, Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::{net::UdpSocket, sync::mpsc, task::JoinHandle};
+use tokio::{net::UdpSocket, sync::mpsc};
 use tokio_stream::{wrappers::ReceiverStream, Stream};
 use tracing::{debug, trace};
 
@@ -64,7 +65,14 @@ pub struct Discovery {
     discv5_updates: Option<ReceiverStream<discv5::Event>>,
     /// Background task that, in shared-port mode, drains `UnrecognizedFrame`s from discv5 and
     /// feeds them into the discv4 ingress so packets advance without polling `Discovery`.
-    _discv5_forwarder: Option<JoinHandle<()>>,
+    #[cfg_attr(
+        all(feature = "fuzz", dst),
+        expect(
+            clippy::disallowed_types,
+            reason = "The discv5 UDP relay runs on the native service runtime, outside DST."
+        )
+    )]
+    _discv5_forwarder: Option<tokio::task::JoinHandle<()>>,
     /// Handler to interact with the DNS discovery service
     _dns_discovery: Option<DnsDiscoveryHandle>,
     /// Updates from the DNS discovery service.
@@ -87,6 +95,14 @@ impl Discovery {
     /// resolves its advertised external IP without waiting for peer votes. When ENR updates are
     /// disabled or discv5 checks inbound connectivity, only explicit `extip` or `extaddr` settings
     /// are applied.
+    #[cfg_attr(
+        all(feature = "fuzz", dst),
+        expect(
+            clippy::disallowed_methods,
+            clippy::disallowed_types,
+            reason = "The pre-existing discv5 UDP relay belongs to the native external service, not DST."
+        )
+    )]
     pub async fn new(
         tcp_addr: SocketAddr,
         discovery_v4_addr: SocketAddr,
@@ -572,7 +588,7 @@ mod tests {
         time::Duration,
     };
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_discovery_setup() {
         let (secret_key, _) = secp256k1::generate_keypair(&mut rand::rng());
         let discovery_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
@@ -635,7 +651,7 @@ mod tests {
         .expect("should start discv5")
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn discv5_only_advertises_resolved_external_ip() {
         let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
         let udp_port = socket.local_addr().unwrap().port();
@@ -653,7 +669,7 @@ mod tests {
         let discv5 = discovery.discv5().unwrap();
         assert!(discv5.local_enr().ip4().is_none());
 
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
             futures::future::poll_fn(|cx| {
                 let _ = discovery.poll(cx);
@@ -686,7 +702,7 @@ mod tests {
         assert_eq!(discv5.node_record().unwrap(), NodeRecord { udp_port: 30310, ..record });
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn discv5_only_respects_enr_update_policy() {
         for (enr_update, auto_nat_listen_duration) in
             [(false, None), (true, Some(Duration::from_secs(300)))]
@@ -737,7 +753,7 @@ mod tests {
         assert_eq!(enr.tcp4(), Some(advertised_addr.port()));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn discv5_and_discv4_same_pk() {
         reth_tracing::init_test_tracing();
 
@@ -848,7 +864,7 @@ mod tests {
         .expect("should start with shared port")
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_shared_port_setup() {
         reth_tracing::init_test_tracing();
 
@@ -860,7 +876,7 @@ mod tests {
         assert!(node.discv5.is_some(), "discv5 should be running");
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_shared_port_discv5_discovery() {
         reth_tracing::init_test_tracing();
 
@@ -889,10 +905,10 @@ mod tests {
         // Drive both nodes concurrently to collect them.
         let mut event_1 = None;
         let mut event_2 = None;
-        let timeout = tokio::time::sleep(std::time::Duration::from_secs(5));
+        let timeout = reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(5));
         tokio::pin!(timeout);
         loop {
-            tokio::select! {
+            reth_concurrency::_async::select! {
                 ev = node_1.next(), if event_1.is_none() => {
                     event_1 = ev;
                 }
@@ -920,7 +936,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_shared_port_discv4_discovery() {
         reth_tracing::init_test_tracing();
 
@@ -958,7 +974,7 @@ mod tests {
     /// Verifies that shared-port mode binds correctly when discv5 is configured for dual-stack.
     /// On Linux this exercises the IPv6 V6ONLY path: without it, the IPv4 sibling would clash
     /// with the IPv6 socket bound to the same port.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_shared_port_dual_stack() {
         reth_tracing::init_test_tracing();
 
@@ -998,7 +1014,7 @@ mod tests {
 
     /// A discv4 ping over the opposite family must complete the endpoint proof: the sibling
     /// socket bound for discv5's dual-stack listen config is discv4's secondary-family egress.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_shared_port_dual_stack_answers_opposite_family_discv4() {
         reth_tracing::init_test_tracing();
 
@@ -1072,7 +1088,7 @@ mod tests {
         probe_service.spawn();
 
         // The bootnode only becomes `Added` once its pong arrives over the secondary socket.
-        let added = tokio::time::timeout(Duration::from_secs(5), async {
+        let added = reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
             while let Some(update) = updates.next().await {
                 if let DiscoveryUpdate::Added(record) = update &&
                     record.id == node_id
@@ -1099,7 +1115,7 @@ mod tests {
             });
             let (packet, _) = ping.encode(&secret_key);
             socket.send_to(&packet, node.udp_addr()).await.unwrap();
-            let ping = tokio::time::timeout(Duration::from_secs(5), async {
+            let ping = reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
                 let mut buf = [0u8; 1280];
                 loop {
                     let (len, _) = socket.recv_from(&mut buf).await.unwrap();

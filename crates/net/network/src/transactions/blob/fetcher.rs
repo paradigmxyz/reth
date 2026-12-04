@@ -435,7 +435,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             pending.state = State::Requested(id);
             queued = true;
             self.requests.push(Box::pin(async move {
-                let response = tokio::time::timeout(REQUEST_TIMEOUT, rx)
+                let response = reth_concurrency::_async::time::timeout(REQUEST_TIMEOUT, rx)
                     .await
                     .ok()
                     .and_then(Result::ok)
@@ -452,7 +452,8 @@ async fn verify<T: PoolTransaction + 'static>(
     hash: B256,
     tx: UnverifiedBlobTx<T>,
 ) -> (B256, Option<(PeerId, T)>) {
-    let result = tokio::task::spawn_blocking(move || tx.verify()).await.ok().flatten();
+    let result =
+        reth_concurrency::_async::task::spawn_blocking(move || tx.verify()).await.ok().flatten();
     (hash, result)
 }
 
@@ -620,7 +621,7 @@ mod tests {
         fetcher: &mut BlobFetcher<EthPooledTransaction>,
         peers: &Peers,
     ) -> Vec<(PeerId, EthPooledTransaction)> {
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(10),
             std::future::poll_fn(|cx| fetcher.poll(cx, peers)),
         )
@@ -630,7 +631,7 @@ mod tests {
 
     // Polls until the pending checks finish, expecting no transaction to pass.
     async fn drain_checks(fetcher: &mut BlobFetcher<EthPooledTransaction>, peers: &Peers) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        reth_concurrency::_async::time::timeout(Duration::from_secs(10), async {
             while !fetcher.verifications.is_empty() {
                 assert!(std::future::poll_fn(|cx| Poll::Ready(fetcher.poll(cx, peers)))
                     .await
@@ -660,7 +661,7 @@ mod tests {
         assert_eq!(fetcher.requests_by_peer.values().sum::<usize>(), fetcher.requests.len());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fetches_the_cells_needed_to_rebuild_the_blobs() {
         let (tx, cells) = blob_tx_without_blobs(2);
         let hash = *tx.hash();
@@ -691,7 +692,7 @@ mod tests {
         assert!(fetcher.pending.is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn empty_reply_without_another_provider_drops_the_transaction() {
         let (tx, _) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
@@ -710,7 +711,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn empty_reply_falls_back_to_another_peer() {
         let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
@@ -733,7 +734,7 @@ mod tests {
         assert_eq!(tx.blob_cell_availability().unwrap().get(), DATA_COLUMNS);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn short_reply_requests_the_rest() {
         let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
@@ -761,7 +762,7 @@ mod tests {
         assert_eq!(tx.blob_cell_availability().unwrap().get(), DATA_COLUMNS);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_cells_drop_the_transaction() {
         let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
@@ -783,7 +784,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn checks_that_finish_together_are_returned_together() {
         let txs = [blob_tx_without_blobs(1).0, blob_tx_without_blobs(2).0];
         let id = PeerId::random();
@@ -918,7 +919,7 @@ mod tests {
         assert_consistent(&fetcher);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn stale_reply_does_not_advance_a_newer_fetch() {
         let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
@@ -1063,7 +1064,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn complete_transaction_outlives_its_last_provider() {
         let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
@@ -1078,7 +1079,7 @@ mod tests {
         assert_eq!(next_transactions(&mut fetcher, &Peers::default()).await.len(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn stored_body_gets_its_cells_in_a_full_buffer() {
         let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
