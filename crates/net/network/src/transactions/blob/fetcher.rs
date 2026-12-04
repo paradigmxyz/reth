@@ -8,7 +8,7 @@
 
 use super::{error::StoreError, unverified::UnverifiedBlobTx};
 use crate::transactions::{
-    announcement::{AnnouncedTransaction, TransactionAnnouncement, TransactionMetadata},
+    announcement::{AnnouncedTransaction, TransactionAnnouncement},
     PeerMetadata,
 };
 use alloy_consensus::constants::EIP4844_TX_TYPE_ID;
@@ -135,16 +135,8 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         let Some(mask) = announcement.cell_mask() else { return };
         let mask = BlobCellMask::new(mask);
         announcement.retain(|tx| {
-            let Some(metadata) =
-                tx.metadata.filter(|metadata| metadata.tx_type == EIP4844_TX_TYPE_ID)
-            else {
-                return true
-            };
-            let announced = self.announce(tx.hash, peer, mask);
-            if announced && let Some(pending) = self.pending.get_mut(&tx.hash) {
-                pending.size.get_or_insert(metadata.size);
-            }
-            announced
+            !tx.metadata.is_some_and(|metadata| metadata.tx_type == EIP4844_TX_TYPE_ID) ||
+                self.announce(tx.hash, peer, mask)
         });
     }
 
@@ -229,10 +221,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 declined.asked = Some((peer, now));
                 bytes += declined.bytes;
                 *bytes_by_peer.entry(peer).or_default() += declined.bytes;
-                let metadata = pending
-                    .size
-                    .map(|size| TransactionMetadata { tx_type: EIP4844_TX_TYPE_ID, size });
-                refetches.push((peer, AnnouncedTransaction { hash, metadata }));
+                // Another provider's announced size could get this one disconnected, while the
+                // hash already binds the body.
+                refetches.push((peer, AnnouncedTransaction { hash, metadata: None }));
             }
         }
         self.metrics.refetched.increment(refetches.len() as u64);
@@ -568,8 +559,6 @@ struct Pending<T> {
     state: State,
     // Its body and cells, taken out for the check.
     tx: UnverifiedBlobTx<T>,
-    // Its encoded size as first announced, to ask for its body again.
-    size: Option<usize>,
     // Its body, if it arrived without room and has to be fetched again.
     declined: Option<DeclinedBody>,
 }
@@ -582,7 +571,6 @@ impl<T: PoolTransaction> Pending<T> {
             providers: Vec::new(),
             state: State::Idle,
             tx: UnverifiedBlobTx::default(),
-            size: None,
             declined: None,
         }
     }
@@ -957,12 +945,12 @@ mod tests {
         assert_eq!(fetcher.bytes, MAX_BUFFERED_BYTES);
         assert!(fetcher.refetches(Instant::now()).is_empty());
 
-        // Once there's room it's asked again with its announced size, only once until it arrives.
+        // Once there's room it's asked again without its announced size, only once until it
+        // arrives.
         fetcher.bytes = 0;
-        let size = announcement.iter().next().unwrap().metadata;
         assert_eq!(
             fetcher.refetches(Instant::now()),
-            [(id, AnnouncedTransaction { hash, metadata: size })]
+            [(id, AnnouncedTransaction { hash, metadata: None })]
         );
         assert!(fetcher.refetches(Instant::now()).is_empty());
         assert!(fetcher.body(id, tx));
