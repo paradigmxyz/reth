@@ -436,13 +436,14 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             if pending.role == Role::Provider {
                 pending.tx.retain(DATA_COLUMNS);
             }
-            stored && mask.intersection(asked).count() > 0
+            stored &&
+                (mask.intersection(asked).count() > 0 ||
+                    mask.intersection(pending.role.target()).count() > 0)
         } else {
             false
         };
-        // A peer that sent none of the target columns it was asked for isn't asked again, while one
-        // that did keeps its place, even if the target changed since. The cells either sent are
-        // still checked with the rest.
+        // A peer that sent none of the target columns it was asked for, nor any the target needs
+        // now, isn't asked again. The cells either sent are still checked with the rest.
         if !progressed {
             pending.providers.retain(|(provider, _)| *provider != peer);
         }
@@ -934,20 +935,23 @@ mod tests {
             assert_eq!(candidates, [(low_peer, low), (high_peer, high)]);
         }
 
-        // A custody reply in flight when its sample switches still keeps its peer's place.
-        let (tx, cells) = blob_tx_without_blobs(3);
-        let hash = *tx.hash();
-        let holder = PeerId::random();
-        fetcher.announce(hash, holder, custody.union(DATA_COLUMNS));
-        fetcher.announce(hash, full, BlobCellMask::ALL);
-        fetcher.pending.get_mut(&hash).unwrap().role =
-            Role::Sampler { custody, extra: BlobCellMask::from_bits(1), available: true };
-        assert!(fetcher.body(holder, tx));
-        fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(2, custody);
-        fetcher.drop_peer(&full);
-        assert_eq!(fetcher.pending[&hash].role, Role::Provider);
-        fetcher.on_response(hash, holder, 2, Some(reply(hash, &cells, custody)));
-        assert_eq!(fetcher.pending[&hash].providers, [(holder, custody.union(DATA_COLUMNS))]);
+        // A reply in flight when its sample switches keeps its peer's place if it holds custody
+        // cells, or only a data column added as the request's extra one.
+        for (blobs, sent) in [(3, custody), (4, BlobCellMask::from_bits(1 << 5))] {
+            let (tx, cells) = blob_tx_without_blobs(blobs);
+            let hash = *tx.hash();
+            let holder = PeerId::random();
+            fetcher.announce(hash, holder, custody.union(DATA_COLUMNS));
+            fetcher.announce(hash, full, BlobCellMask::ALL);
+            fetcher.pending.get_mut(&hash).unwrap().role =
+                Role::Sampler { custody, extra: BlobCellMask::from_bits(1), available: true };
+            assert!(fetcher.body(holder, tx));
+            fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(2, custody);
+            fetcher.drop_peer(&full);
+            assert_eq!(fetcher.pending[&hash].role, Role::Provider);
+            fetcher.on_response(hash, holder, 2, Some(reply(hash, &cells, sent)));
+            assert_eq!(fetcher.pending[&hash].providers, [(holder, custody.union(DATA_COLUMNS))]);
+        }
     }
 
     #[tokio::test]
