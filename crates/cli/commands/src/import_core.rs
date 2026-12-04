@@ -230,11 +230,8 @@ where
     let total_imported_blocks = provider.tx_ref().entries::<tables::HeaderNumbers>()? - init_blocks;
     // A transaction counts as imported once the lookup stage has indexed its block. Saturates
     // because a lookup checkpoint behind the initial tip means nothing new was indexed.
-    let indexed_block = provider
-        .get_stage_checkpoint(StageId::TransactionLookup)?
-        .unwrap_or_default()
-        .block_number
-        .min(provider_factory.last_block_number()?);
+    let indexed_block =
+        provider.get_stage_checkpoint(StageId::TransactionLookup)?.unwrap_or_default().block_number;
     let total_imported_txns =
         usize::try_from(next_tx_num_after(&provider, indexed_block)?.saturating_sub(init_txns))?;
 
