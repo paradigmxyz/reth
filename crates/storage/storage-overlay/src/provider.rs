@@ -667,7 +667,8 @@ where
                 let hashed_address = keccak256(address);
                 for layer in layers {
                     if let Some(account) = lookup_b256_sorted(&layer.accounts, &hashed_address) {
-                        return Ok(*account);
+                        #[allow(clippy::clone_on_copy)]
+                        return Ok(account.clone());
                     }
                 }
                 return self.basic_account_from_db_hashed(address, hashed_address);
@@ -2476,6 +2477,7 @@ mod tests {
 
     /// A cache miss on any block in the range falls back to the history index path.
     #[reth_concurrency::test]
+    #[allow(clippy::clone_on_copy)]
     fn cached_revert_layers_cache_miss_falls_back() {
         use crate::OverlayManager;
 
@@ -2493,8 +2495,11 @@ mod tests {
             BlockNumberList::new([2]).unwrap(),
         )
         .unwrap();
-        tx.put::<tables::AccountChangeSets>(2, AccountBeforeTx { address, info: Some(account) })
-            .unwrap();
+        tx.put::<tables::AccountChangeSets>(
+            2,
+            AccountBeforeTx { address, info: Some(account.clone()) },
+        )
+        .unwrap();
         tx.put::<tables::PlainAccountState>(
             address,
             Account { balance: U256::from(100), ..Default::default() },
@@ -2524,12 +2529,12 @@ mod tests {
         let parent_hash = blocks[1].recovered_block().hash();
         // Don't populate the changeset cache (no state_trie_overlay call), so layered reverts
         // are not available.
-        let provider = OverlayStateProviderFactory::<_, EthPrimitives>::new(
+        // Keep the factory alive for the whole test, since it owns the test's static files.
+        let state_provider_factory = OverlayStateProviderFactory::<_, EthPrimitives>::new(
             factory,
             manager.overlay_builder(parent_hash),
-        )
-        .database_provider_ro()
-        .unwrap();
+        );
+        let provider = state_provider_factory.database_provider_ro().unwrap();
 
         let (_, fallback) = provider.execution_overlay().unwrap();
         assert!(
@@ -2541,7 +2546,7 @@ mod tests {
         assert_eq!(provider.storage(address, storage_key).unwrap(), Some(storage));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn lookup_b256_sorted_finds_values() {
         trait TapMut {
             fn tap_mut(self, f: impl FnOnce(&mut Self)) -> Self;
