@@ -118,7 +118,7 @@ pub struct TransactionFetcher<N: NetworkPrimitives = EthNetworkPrimitives> {
     inflight: FuturesUnordered<InflightRequest<N::PooledTransaction>>,
     /// Number of tracked hashes that are part of an inflight request.
     num_fetching: usize,
-    /// Reused when verifying responses, so no maps are allocated per response.
+    // Reused when verifying responses, so no maps are allocated per response.
     scratch_requested: B256Map<Candidate>,
     /// Reused when verifying responses, so no sets are allocated per response.
     scratch_delivered: B256Set,
@@ -697,8 +697,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
     /// `max_hashes` hashes or the expected response size reaches the configured soft limit. A
     /// transaction that on its own exceeds the size limit is requested alone.
     ///
-    /// The returned hashes are marked as being fetched by the peer, and returned with what the
-    /// peer announced for each of them.
+    /// The returned hashes are marked as fetched by the peer, with what it announced for each.
     fn pack_request(
         &mut self,
         key: PeerKey,
@@ -870,10 +869,8 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         }
     }
 
-    /// Filters a response down to the requested transactions and records them in `delivered`.
-    ///
-    /// A response that contradicts what the peer announced fails as a whole, so nothing is
-    /// recorded as delivered and the hashes are retried with other candidates.
+    // Filters a response down to the requested transactions and records them in `delivered`. One
+    // contradicting its announcement records nothing, so its hashes are retried with others.
     fn check_response(
         &mut self,
         transactions: &mut PooledTransactions<N::PooledTransaction>,
@@ -898,7 +895,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         ResponseCheck { unsolicited, mismatched }
     }
 
-    /// Retires the responding session from fetch scheduling if it is still tracked.
+    // Retires the responding session from fetch scheduling if it is still tracked.
     fn on_announcement_mismatch(
         &mut self,
         key: PeerKey,
@@ -1234,9 +1231,8 @@ pub enum FetchEvent<T = PooledTransaction> {
         /// The ID of the sender.
         peer_id: PeerId,
     },
-    /// The response held a transaction whose type or size differs from what the peer announced.
-    ///
-    /// None of the response is imported, and the requested hashes are retried with other peers.
+    /// The response held a transaction whose type or size differs from what the peer announced,
+    /// so none of it is imported and the requested hashes are retried with other peers.
     AnnouncementMismatch {
         /// The ID of the peer that sent the response.
         peer_id: PeerId,
@@ -1334,16 +1330,16 @@ impl TxEntry {
 #[derive(Debug, Clone, Copy)]
 struct Candidate {
     peer: PeerKey,
-    /// The exact announced transaction size, or zero if the announcement carried no metadata.
+    // The exact announced transaction size, or zero if the announcement carried no metadata.
     size: usize,
-    /// The announced transaction type, if the announcement carried metadata.
+    // The announced transaction type, if the announcement carried metadata.
     tx_type: Option<u8>,
-    /// Whether the hash is in the peer's queue.
+    // Whether the hash is in the peer's queue.
     queued: bool,
 }
 
 impl Candidate {
-    /// Bytes an announced size may be off by, to tolerate encoding differences between clients.
+    // Bytes an announced size may be off by, to tolerate encoding differences between clients.
     const SIZE_TOLERANCE: usize = 8;
 
     /// A candidate that has the hash queued.
@@ -1383,8 +1379,8 @@ impl Candidate {
         }
     }
 
-    /// Returns `false` if `tx` differs from the announced type or size. eth/72 peers announce
-    /// and serve blob transactions without their blobs, so both sizes are of the same encoding.
+    // Returns `false` if `tx` differs from the announced type or size. eth/72 peers announce and
+    // serve blob transactions without their blobs, so both sizes are of the same encoding.
     fn matches<T: SignedTransaction>(&self, tx: &T) -> bool {
         self.tx_type.is_none_or(|tx_type| {
             tx_type == tx.ty() && self.size.abs_diff(tx.encode_2718_len()) <= Self::SIZE_TOLERANCE
@@ -1490,7 +1486,7 @@ struct ResolvedRequest<T> {
     result: RequestResult<PooledTransactions<T>>,
 }
 
-/// What [`TransactionFetcher::check_response`] found in a response.
+// What `TransactionFetcher::check_response` found in a response.
 #[derive(Debug, Clone, Copy)]
 struct ResponseCheck {
     // Number of transactions that weren't requested and were dropped.
@@ -1520,7 +1516,7 @@ fn verify_response<T: SignedTransaction>(
     unsolicited
 }
 
-/// Returns `true` if a requested transaction differs from the type or size its peer announced.
+// Returns `true` if a requested transaction differs from the type or size its peer announced.
 fn contradicts_announcement<T: SignedTransaction>(
     transactions: &PooledTransactions<T>,
     requested: &B256Map<Candidate>,

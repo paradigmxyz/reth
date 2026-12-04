@@ -197,8 +197,7 @@ impl<N: NetworkPrimitives> TransactionsHandle<N> {
     /// Manually propagate the given transactions to all peers.
     ///
     /// It's up to the [`TransactionsManager`] whether the transactions are sent as hashes or in
-    /// full. Blob transactions are only announced if they're in the pool, which serves their
-    /// sidecar.
+    /// full. Blob transactions are only announced if they're in the pool.
     pub fn broadcast_transactions(
         &self,
         transactions: impl IntoIterator<Item = N::BroadcastedTransaction>,
