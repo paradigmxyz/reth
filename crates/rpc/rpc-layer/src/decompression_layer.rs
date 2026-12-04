@@ -207,17 +207,22 @@ where
             .get(http::header::CONTENT_ENCODING)
             .is_some_and(|encoding| encoding.as_bytes() != b"identity")
         {
-            // Reject before `tower_http` allocates a decoder for the body.
-            let Ok(pending) = self.pending_decompressions.clone().try_acquire_owned() else {
-                return Box::pin(async {
-                    Ok(err_response(StatusCode::TOO_MANY_REQUESTS, "Too many requests"))
-                });
-            };
             let content_length = req
                 .headers()
                 .get(http::header::CONTENT_LENGTH)
                 .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse().ok());
+                .and_then(|value| value.parse::<u64>().ok());
+            // Reject before `tower_http` allocates a decoder for the body, keeping the 413 an
+            // oversized body would get anyway.
+            let Ok(pending) = self.pending_decompressions.clone().try_acquire_owned() else {
+                let response = if content_length.is_some_and(|len| len > self.max_body_size as u64)
+                {
+                    err_response(StatusCode::PAYLOAD_TOO_LARGE, "Payload Too Large")
+                } else {
+                    err_response(StatusCode::TOO_MANY_REQUESTS, "Too many requests")
+                };
+                return Box::pin(async { Ok(response) });
+            };
             req.extensions_mut()
                 .insert(CompressedBody { content_length, _pending: Arc::new(pending) });
 
@@ -526,6 +531,12 @@ mod tests {
         let request = build_compressed_request("gzip", compress_gzip(TEST_DATA.as_bytes()));
         let response = service.call(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // An oversized declared length still gets 413 while saturated.
+        let mut request = build_compressed_request("gzip", compress_gzip(TEST_DATA.as_bytes()));
+        request.headers_mut().insert(http::header::CONTENT_LENGTH, (DEFAULT_MAX_SIZE + 1).into());
+        let response = service.call(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
         // Uncompressed requests do not take a pending slot.
         let response = service.call(HttpRequest::new(HttpBody::from(TEST_DATA))).await.unwrap();
