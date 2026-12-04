@@ -1306,6 +1306,7 @@ mod tests {
         for tx in [tx, other] {
             assert_eq!(store.get(tx).unwrap().as_deref(), Some(&full));
         }
+        assert_eq!(store.blobs_len(), 2);
     }
 
     #[test]
