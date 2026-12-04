@@ -66,7 +66,7 @@
 //!    category (2.) and become pending.
 
 use crate::{
-    blobstore::{BlobCellAvailability, BlobStore, PooledBlobSidecar},
+    blobstore::{BlobStore, PooledBlobSidecar},
     error::{PoolError, PoolErrorKind, PoolResult},
     identifier::{SenderId, SenderIdentifiers, TransactionId},
     metrics::BlobStoreMetrics,
@@ -602,9 +602,6 @@ where
     /// Returns the outcome and optionally metadata to be processed after the pool lock is
     /// released.
     ///
-    /// A full sidecar for a transaction pooled as a sample is pushed to `upgrades` with the
-    /// sample's availability, to be stored after the pool lock is released.
-    ///
     /// Note: this is only used internally by [`Self::add_transactions()`], all new transaction(s)
     /// come in through that function, either as a batch or `std::iter::once`.
     fn add_transaction(
@@ -613,7 +610,6 @@ where
         origin: TransactionOrigin,
         tx: TransactionValidationOutcome<T::Transaction>,
         timestamp: Instant,
-        upgrades: &mut Vec<(TxHash, PooledBlobSidecar, BlobCellAvailability)>,
     ) -> (PoolResult<AddedTransactionOutcome>, Option<AddedTransactionMeta<T::Transaction>>) {
         match tx {
             TransactionValidationOutcome::Valid {
@@ -650,22 +646,7 @@ where
 
                 let added = match pool.add_transaction(tx, balance, state_nonce, bytecode_hash) {
                     Ok(added) => added,
-                    Err(err) => {
-                        if matches!(err.kind, PoolErrorKind::AlreadyImported) &&
-                            let Some(sidecar) = blob_sidecar &&
-                            sidecar.cells().is_none() &&
-                            sidecar.availability().is_full() &&
-                            let Some(sample) = pool
-                                .get(&err.hash)
-                                .and_then(|pooled| {
-                                    pooled.transaction.blob_cell_availability().cloned()
-                                })
-                                .filter(|availability| !availability.is_full())
-                        {
-                            upgrades.push((err.hash, sidecar, sample));
-                        }
-                        return (Err(err), None)
-                    }
+                    Err(err) => return (Err(err), None),
                 };
                 // Hide samples from announcements until their cells have been stored.
                 if let Some(sidecar) = &blob_sidecar &&
@@ -730,7 +711,6 @@ where
     ) -> Vec<PoolResult<AddedTransactionOutcome>> {
         let transactions = transactions.into_iter();
         let mut added_metas = Vec::with_capacity(transactions.size_hint().0);
-        let mut upgrades = Vec::new();
 
         // Collect results and metadata while holding the pool write lock
         let (mut results, added_metas, discarded) = {
@@ -739,8 +719,7 @@ where
 
             let results = transactions
                 .map(|(origin, tx)| {
-                    let (result, meta) =
-                        self.add_transaction(&mut pool, origin, tx, timestamp, &mut upgrades);
+                    let (result, meta) = self.add_transaction(&mut pool, origin, tx, timestamp);
 
                     // Only collect metadata for successful insertions
                     if result.is_ok() &&
@@ -767,13 +746,6 @@ where
 
         for meta in added_metas {
             self.on_added_transaction(meta);
-        }
-
-        for (hash, sidecar, sample) in upgrades {
-            self.on_new_blob_sidecar(&hash, &sidecar);
-            if self.insert_blob(hash, sidecar) {
-                sample.set_full();
-            }
         }
 
         if !discarded.is_empty() {
@@ -812,8 +784,7 @@ where
         // Handle blob sidecar storage and notifications for EIP-4844 transactions
         if let Some(sidecar) = meta.blob_sidecar {
             let hash = *meta.added.hash();
-            // Listeners are sent blobs, which a sample lacks. The shared availability can't
-            // decide this, since a concurrent upgrade may already have made it full.
+            // Listeners are sent blobs, which a sample lacks.
             if sidecar.cells().is_none() {
                 self.on_new_blob_sidecar(&hash, &sidecar);
             }
@@ -1415,15 +1386,15 @@ where
         self.pool.read().is_exceeded()
     }
 
-    /// Inserts a blob transaction into the blob store, returning whether it was stored.
-    fn insert_blob(&self, hash: TxHash, mut blob: PooledBlobSidecar) -> bool {
+    /// Inserts a blob transaction into the blob store
+    fn insert_blob(&self, hash: TxHash, mut blob: PooledBlobSidecar) {
         debug!(target: "txpool", "[{:?}] storing blob sidecar", hash);
         let result = match blob.take_cells() {
             Some(cells) => {
                 let mask = cells.mask();
                 self.blob_store
                     .insert_cells(hash, Arc::unwrap_or_clone(cells))
-                    .inspect(|_| blob.availability().add(mask))
+                    .inspect(|_| blob.availability().set(mask))
             }
             None => self.blob_store.insert(hash, blob),
         };
@@ -1435,7 +1406,6 @@ where
             self.delete_blob(hash);
         }
         self.update_blob_store_metrics();
-        result.is_ok()
     }
 
     /// Delete a blob from the blob store
@@ -2207,11 +2177,6 @@ mod tests {
             mask,
         )
         .unwrap();
-        let full = BlobTransactionSidecarVariant::Eip7594(BlobTransactionSidecarEip7594::new(
-            vec![Blob::repeat_byte(1)],
-            vec![Bytes48::repeat_byte(2)],
-            vec![Bytes48::repeat_byte(3); CELLS_PER_EXT_BLOB],
-        ));
         let body = TxEip4844 {
             max_fee_per_gas: MIN_PROTOCOL_BASE_FEE.into(),
             blob_versioned_hashes: cells.versioned_hashes().collect(),
@@ -2277,17 +2242,9 @@ mod tests {
                 continue
             }
 
-            // A full sidecar replaces the sample, and a late write of the sample keeps it full.
-            let err = add(PooledBlobSidecar::from(full.clone())).unwrap_err();
-            assert!(matches!(err.kind, PoolErrorKind::AlreadyImported));
-            assert_eq!(blob_store.get(hash).unwrap(), Some(Arc::new(full.clone())));
-            assert!(pool.insert_blob(hash, sample.clone()));
-            assert!(pooled.transaction.blob_cell_availability().unwrap().is_full());
-            assert_eq!(blob_store.get(hash).unwrap(), Some(Arc::new(full.clone())));
-
             // A late write after the tx left the pool doesn't keep its file.
             pool.remove_transactions(vec![hash]);
-            assert!(pool.insert_blob(hash, sample));
+            pool.insert_blob(hash, sample);
             blob_store.cleanup();
             assert_eq!(blob_store.blobs_len(), 0);
         }
