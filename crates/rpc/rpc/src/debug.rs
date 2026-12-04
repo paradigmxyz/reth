@@ -2000,7 +2000,7 @@ mod tests {
     use reth_transaction_pool::test_utils::{testing_pool, TestPool};
     use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_call_out_of_range_block_error() {
         let eth_api = EthApi::<_, EthRpcConverter<ChainSpec>>::builder(
             NoopProvider::default(),
@@ -2038,7 +2038,7 @@ mod tests {
         assert_eq!(err.code(), -32001);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn struct_logs_halt_past_byte_limit() {
         let provider = MockEthProvider::default();
         let target = Address::with_last_byte(0x42);
@@ -2084,7 +2084,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn struct_logs_share_response_size_limit() {
         let provider = MockEthProvider::default();
         let target = Address::with_last_byte(0x42);
@@ -2232,7 +2232,7 @@ mod tests {
         Block { header, body: Default::default() }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_raw_block_requires_header_to_extend_parent() {
         let max_increase = 30_000_000 + 30_000_000 / GAS_LIMIT_BOUND_DIVISOR;
         for (gas_cap, block, expected) in [
@@ -2280,7 +2280,7 @@ mod tests {
         assert!(result.await.unwrap().is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_bad_block_requires_header_to_extend_parent() {
         let block = SealedBlock::seal_slow(header_test_block(|h| h.gas_limit = u64::MAX));
         let hash = block.hash();
@@ -2561,7 +2561,7 @@ mod tests {
         assert!(matches!(trace, DebugTrace::RawDefault(_)));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn send_trace_matches_serialized_traces() {
         let frame = |gas_used| {
             DebugTrace::RawDefault(RawDefaultFrame {

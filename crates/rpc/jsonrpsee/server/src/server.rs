@@ -45,7 +45,7 @@ use crate::{
     utils::{
         accept_error_backoff, deserialize_notification, no_request_within, NotifyOnRequest,
         PermitBody, WriteTimeoutIo, DEFAULT_FIRST_REQUEST_TIMEOUT, DEFAULT_PING_INTERVAL,
-        DEFAULT_WRITE_TIMEOUT,
+        DEFAULT_REQUEST_BODY_READ_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
     },
     HttpBody, HttpRequest, HttpResponse, LOG_TARGET,
 };
@@ -232,6 +232,8 @@ pub struct ServerConfig {
     /// Timeout for writing a single message to a WebSocket connection and for a stalled HTTP
     /// response write.
     pub(crate) write_timeout: Duration,
+    /// Timeout for reading a request body after its head has arrived. `None` disables the timeout.
+    pub(crate) request_body_read_timeout: Option<Duration>,
     /// Interval at which WebSocket connections are pinged. A connection that completes neither a
     /// message nor a pong within twice this interval is closed.
     pub(crate) ping_interval: Duration,
@@ -308,6 +310,7 @@ impl Default for ServerConfigBuilder {
             id_provider: Arc::new(RandomIntegerIdProvider),
             first_request_timeout: Some(DEFAULT_FIRST_REQUEST_TIMEOUT),
             write_timeout: DEFAULT_WRITE_TIMEOUT,
+            request_body_read_timeout: Some(DEFAULT_REQUEST_BODY_READ_TIMEOUT),
             ping_interval: DEFAULT_PING_INTERVAL,
         })
     }
@@ -454,6 +457,19 @@ impl ServerConfigBuilder {
     /// Default is 10 seconds.
     pub fn set_write_timeout(mut self, write_timeout: Duration) -> Self {
         self.0.write_timeout = write_timeout;
+        self
+    }
+
+    /// Configure how long reading a request body may take after its head has arrived, before the
+    /// request is answered with `408 Request Timeout`. Bodies already collected by HTTP
+    /// middleware, such as a decompression layer, are not covered. `None` disables the timeout.
+    ///
+    /// Default is 30 seconds.
+    pub fn set_request_body_read_timeout(
+        mut self,
+        request_body_read_timeout: Option<Duration>,
+    ) -> Self {
+        self.0.request_body_read_timeout = request_body_read_timeout;
         self
     }
 
@@ -822,6 +838,7 @@ where
             let max_response_size = this.server_cfg.max_response_body_size;
             let max_request_size = this.server_cfg.max_request_body_size;
             let batch_config = this.server_cfg.batch_requests_config;
+            let request_body_read_timeout = this.server_cfg.request_body_read_timeout;
 
             let rpc_service = this
                 .http_rpc_service
@@ -835,9 +852,14 @@ where
                 .clone();
 
             Box::pin(async move {
-                let rp =
-                    http::call_with_service(request, batch_config, max_request_size, &*rpc_service)
-                        .await;
+                let rp = http::call_with_service(
+                    request,
+                    batch_config,
+                    max_request_size,
+                    request_body_read_timeout,
+                    &*rpc_service,
+                )
+                .await;
                 // NOTE: The `conn guard` must be held until the response body is written (or
                 // dropped) to respect the `max_connections` limit, because hyper writes the body
                 // after this future completes.
