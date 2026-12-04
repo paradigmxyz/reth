@@ -593,9 +593,6 @@ mod tests {
     use reth_transaction_pool::test_utils::{testing_pool, MockTransaction, TestPool};
     use std::time::Duration;
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use alloy_rpc_types_eth::AccessListResult;
-
     type FakeEthApi<P = MockEthProvider> = EthApi<
         RpcNodeCoreAdapter<P, TestPool, NoopNetwork, EthEvmConfig>,
         EthRpcConverter<ChainSpec>,
@@ -1725,6 +1722,8 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn create_access_list_permit_stays_with_blocking_task() {
+        use alloy_rpc_types_eth::AccessListResult;
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .max_blocking_threads(1)
             .enable_all()
