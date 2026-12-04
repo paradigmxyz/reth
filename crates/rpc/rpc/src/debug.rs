@@ -1,7 +1,7 @@
 use alloy_consensus::{transaction::TxHashRef, BlockHeader, Sealable, TxReceipt};
 use alloy_eips::{eip2718::Encodable2718, BlockId, BlockNumberOrTag};
 use alloy_genesis::ChainConfig;
-use alloy_primitives::{hex::decode, uint, Address, Bytes, B256, U256, U64};
+use alloy_primitives::{bytes, hex::decode, uint, Address, Bytes, B256, U256, U64};
 use alloy_rlp::{Decodable, Encodable};
 use alloy_rpc_types::BlockTransactionsKind;
 use alloy_rpc_types_debug::ExecutionWitness;
@@ -17,7 +17,9 @@ use evm2_inspectors::tracing::{
     DebugInspector, DebugInspectorError, DebugTrace, StructLogMode, TraceLimits, TransactionContext,
 };
 use futures::Stream;
-use jsonrpsee::{core::RpcResult, PendingSubscriptionSink, SubscriptionMessage};
+use jsonrpsee::{
+    core::RpcResult, PendingSubscriptionSink, ResponseSink, ResponseStream, SubscriptionMessage,
+};
 use parking_lot::RwLock;
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
 use reth_consensus::ConsensusError;
@@ -52,7 +54,8 @@ use reth_trie_common::{
     HashedStorage,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use serde_json::value::RawValue;
+use std::{collections::VecDeque, io, sync::Arc, time::Duration};
 use tokio::sync::{AcquireError, OwnedSemaphorePermit};
 use tokio_stream::StreamExt;
 
@@ -138,10 +141,37 @@ where
         opts: GethDebugTracingOptions,
         permit: Option<OwnedSemaphorePermit>,
     ) -> Result<Vec<TraceResult<DebugTrace, String>>, Eth::Error> {
+        let results = Vec::with_capacity(block.body().transactions().len());
+        self.trace_block_with(block, evm_env, opts, permit, results, |results, result| {
+            results.push(result);
+            Ok(())
+        })
+        .await
+    }
+
+    /// Same as [`Self::trace_block`], but passes the result of each transaction to `push`, in block
+    /// order, as soon as the transaction is traced, and returns `results` after the last one.
+    ///
+    /// `push` runs on the tracing thread, so it may block. An error from `push` stops the trace
+    /// and is returned.
+    async fn trace_block_with<T, F>(
+        &self,
+        block: Arc<RecoveredBlock<ProviderBlock<Eth::Provider>>>,
+        evm_env: EvmEnvFor<Eth::Evm>,
+        opts: GethDebugTracingOptions,
+        permit: Option<OwnedSemaphorePermit>,
+        mut results: T,
+        mut push: F,
+    ) -> Result<T, Eth::Error>
+    where
+        T: Send + 'static,
+        F: FnMut(&mut T, TraceResult<DebugTrace, String>) -> Result<(), Eth::Error>
+            + Send
+            + 'static,
+    {
         self.eth_api()
             .spawn_with_state_at_block(block.parent_hash(), move |eth_api, mut db| {
                 let _permit = permit;
-                let mut results = Vec::with_capacity(block.body().transactions().len());
 
                 eth_api.apply_pre_execution_changes(&block, &mut db)?;
 
@@ -181,7 +211,7 @@ where
                         .map_err(Eth::Error::from_eth_err)?;
                     response.charge(&inspector);
 
-                    results.push(TraceResult::Success { result, tx_hash: Some(tx_hash) });
+                    push(&mut results, TraceResult::Success { result, tx_hash: Some(tx_hash) })?;
                     if transactions.peek().is_some() {
                         inspector.fuse().map_err(Eth::Error::from_eth_err)?;
                         inspector.set_limits(response.limit(trace_limits));
@@ -413,6 +443,48 @@ where
         block_id: BlockId,
         opts: GethDebugTracingOptions,
     ) -> Result<Vec<TraceResult<DebugTrace, String>>, Eth::Error> {
+        let (block, evm_env) = self.block_to_trace(block_id).await?;
+        self.trace_block(block, evm_env, opts, None).await
+    }
+
+    /// Same as [`Self::debug_trace_block`], but sends the JSON-RPC result in parts: the list
+    /// opens with the trace of the first transaction and every other trace follows as soon as its
+    /// transaction is traced.
+    ///
+    /// The tracing permit is acquired before the block is looked up and held until the last
+    /// transaction is traced, which doesn't wait for the client to read the parts. Dropping the
+    /// stream cancels the replay before its next transaction.
+    pub async fn debug_trace_block_stream(
+        &self,
+        block_id: BlockId,
+        opts: GethDebugTracingOptions,
+    ) -> Result<ResponseStream, Eth::Error> {
+        let permit = self.acquire_trace_permit().await.ok();
+        let (block, evm_env) = self.block_to_trace(block_id).await?;
+        let this = self.clone();
+        Ok(ResponseStream::new(move |tx| async move {
+            let parts = tx.clone();
+            let first = this
+                .trace_block_with(block, evm_env, opts, permit, true, move |first, result| {
+                    let prefix: &[u8] = if std::mem::take(first) { b"[" } else { b"," };
+                    // If the response was dropped or exceeds the size limit, the client gets
+                    // that instead of this error.
+                    send_trace(&parts, prefix, result).map_err(|err| {
+                        Eth::Error::from_eth_err(EthApiError::Internal(RethError::other(err)))
+                    })
+                })
+                .await?;
+            let end: &'static [u8] = if first { b"[]" } else { b"]" };
+            tx.send(end.into()).map_err(|_| Eth::Error::from_eth_err(EthApiError::InternalEthError))
+        }))
+    }
+
+    /// Looks up a block to replay and the EVM environment to replay it in.
+    async fn block_to_trace(
+        &self,
+        block_id: BlockId,
+    ) -> Result<(Arc<RecoveredBlock<ProviderBlock<Eth::Provider>>>, EvmEnvFor<Eth::Evm>), Eth::Error>
+    {
         let block = self
             .eth_api()
             .recovered_block(block_id)
@@ -423,8 +495,7 @@ where
             return Err(EthApiError::GenesisNotTraceable.into())
         }
         let evm_env = self.eth_api().evm_env_for_header(block.sealed_block().sealed_header())?;
-
-        self.trace_block(block, evm_env, opts, None).await
+        Ok((block, evm_env))
     }
 
     /// Trace the transaction according to the provided options.
@@ -1081,6 +1152,42 @@ fn new_debug_inspector(
     DebugInspector::new_with_struct_log_mode(opts, StructLogMode::Raw)
 }
 
+/// Sends `result` after `prefix` as the next parts of a streamed block trace.
+///
+/// The struct logs of a default trace are already JSON, which can be most of the trace, so they
+/// are sent as a part of their own instead of being copied into the serialized trace.
+fn send_trace(
+    sink: &ResponseSink,
+    prefix: &[u8],
+    result: TraceResult<DebugTrace, String>,
+) -> Result<(), serde_json::Error> {
+    /// The struct logs are the last field of the frame, and the hex `txHash` that may follow it
+    /// can't contain this.
+    const EMPTY_LOGS: &[u8] = br#""structLogs":[]"#;
+
+    let TraceResult::Success { result: DebugTrace::RawDefault(mut frame), tx_hash } = result else {
+        return sink.send_json(prefix, &result)
+    };
+    let logs = std::mem::replace(&mut frame.struct_logs, RawValue::from_string("[]".to_owned())?);
+    let mut head = prefix.to_vec();
+    serde_json::to_writer(
+        &mut head,
+        &TraceResult::<_, String>::Success { result: DebugTrace::RawDefault(frame), tx_hash },
+    )?;
+    let Some(at) = head.windows(EMPTY_LOGS.len()).rposition(|field| field == EMPTY_LOGS) else {
+        return Err(serde_json::Error::io(io::Error::other("struct logs not found in the trace")))
+    };
+    // The struct logs replace the empty list at the end of the field.
+    let end = at + EMPTY_LOGS.len();
+    let mut head = bytes::Bytes::from(head);
+    let tail = head.split_off(end);
+    head.truncate(end - b"[]".len());
+    let logs = bytes::Bytes::from(Box::<str>::from(logs).into_boxed_bytes());
+    [head, logs, tail].into_iter().try_for_each(|part| {
+        sink.send(part).map_err(|_| serde_json::Error::io(io::ErrorKind::BrokenPipe.into()))
+    })
+}
+
 impl<Eth> DebugApiServer<RpcTxReq<Eth::NetworkTypes>> for DebugApi<Eth>
 where
     Eth: EthTransactions + TraceExt,
@@ -1350,9 +1457,8 @@ where
         &self,
         block: B256,
         opts: Option<GethDebugTracingOptions>,
-    ) -> RpcResult<Vec<TraceResult<DebugTrace, String>>> {
-        let _permit = self.acquire_trace_permit().await;
-        Self::debug_trace_block(self, block.into(), opts.unwrap_or_default())
+    ) -> RpcResult<ResponseStream> {
+        self.debug_trace_block_stream(block.into(), opts.unwrap_or_default())
             .await
             .map_err(Into::into)
     }
@@ -1362,9 +1468,8 @@ where
         &self,
         block: BlockNumberOrTag,
         opts: Option<GethDebugTracingOptions>,
-    ) -> RpcResult<Vec<TraceResult<DebugTrace, String>>> {
-        let _permit = self.acquire_trace_permit().await;
-        Self::debug_trace_block(self, block.into(), opts.unwrap_or_default())
+    ) -> RpcResult<ResponseStream> {
+        self.debug_trace_block_stream(block.into(), opts.unwrap_or_default())
             .await
             .map_err(Into::into)
     }
@@ -1863,6 +1968,8 @@ mod tests {
     use alloy_rpc_types_eth::TransactionRequest;
     use alloy_rpc_types_trace::geth::{CallConfig, GethTrace};
     use evm2::{bytecode::Bytecode, evm::AccountInfo};
+    use evm2_inspectors::tracing::RawDefaultFrame;
+    use jsonrpsee::{types::ErrorCode, RpcModule};
     use reth_chainspec::{ChainSpec, ChainSpecBuilder};
     use reth_db_api::{tables, transaction::DbTxMut};
     use reth_db_common::init::init_genesis;
@@ -2427,5 +2534,57 @@ mod tests {
             panic!("expected call trace")
         };
         assert_eq!(frame.logs.iter().map(|log| log.index.unwrap()).collect::<Vec<_>>(), [2, 3]);
+    }
+
+    #[tokio::test]
+    async fn send_trace_matches_serialized_traces() {
+        let frame = |gas_used| {
+            DebugTrace::RawDefault(RawDefaultFrame {
+                failed: false,
+                gas: 21_000,
+                execution_gas_used: gas_used,
+                state_gas_used: gas_used,
+                gas_refund: gas_used,
+                return_value: bytes!("c0ffee"),
+                struct_logs: RawValue::from_string(r#"[{"pc":0,"op":"STOP"}]"#.to_owned()).unwrap(),
+            })
+        };
+        // Struct logs with and without the EIP-8037 gas fields and a transaction hash, and a trace
+        // of another tracer.
+        let traces = vec![
+            TraceResult::Success { result: frame(None), tx_hash: Some(B256::repeat_byte(1)) },
+            TraceResult::Success { result: frame(Some(7)), tx_hash: None },
+            TraceResult::Success {
+                result: DebugTrace::Geth(GethTrace::NoopTracer(Default::default())),
+                tx_hash: Some(B256::repeat_byte(2)),
+            },
+        ];
+        let expected = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":{}}}"#,
+            serde_json::to_string(&traces).unwrap()
+        );
+
+        let mut module = RpcModule::new(());
+        module
+            .register_streaming_method("trace", move |_, _| {
+                let traces = traces.clone();
+                async move {
+                    Ok(ResponseStream::new(move |sink| async move {
+                        for (index, trace) in traces.into_iter().enumerate() {
+                            let prefix: &[u8] = if index == 0 { b"[" } else { b"," };
+                            send_trace(&sink, prefix, trace)
+                                .map_err(|_| ErrorCode::InternalError)?;
+                        }
+                        sink.send(bytes::Bytes::from_static(b"]"))
+                            .map_err(|_| ErrorCode::InternalError)
+                    }))
+                }
+            })
+            .unwrap();
+        let (response, _) = module
+            .raw_json_request(r#"{"jsonrpc":"2.0","id":1,"method":"trace"}"#, 1)
+            .await
+            .unwrap();
+        assert_eq!(response, expected);
     }
 }
