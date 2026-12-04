@@ -34,7 +34,6 @@ use rocksdb::{
 use std::{
     collections::BTreeMap,
     fmt,
-    ops::Bound,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -2783,7 +2782,7 @@ impl<'a> RocksDBBatch<'a> {
         Ok(())
     }
 
-    /// Trims the last shard in place if it is the only shard holding blocks above `keep_to`.
+    /// Trims the last shard if it is the only shard holding blocks above `keep_to`.
     ///
     /// Seeks to the first shard that can hold a block above `keep_to`, which is the shard the full
     /// scan picks as its boundary. This is not always the last shard: a crash between two
@@ -2818,13 +2817,15 @@ impl<'a> RocksDBBatch<'a> {
             return Ok(false);
         }
 
-        let mut shard = BlockNumberList::decompress(&value)
+        let shard = BlockNumberList::decompress(&value)
             .map_err(|_| ProviderError::Database(DatabaseError::Decode))?;
         if shard.min().is_none_or(|first| first > keep_to) {
             return Ok(false);
         }
-        if shard.remove_range((Bound::Excluded(keep_to), Bound::Unbounded)) > 0 {
-            self.put::<T>(shard_key(u64::MAX), &shard)?;
+        if shard.max().is_some_and(|last| last > keep_to) {
+            let kept =
+                BlockNumberList::new_pre_sorted(shard.iter().take_while(|&block| block <= keep_to));
+            self.put::<T>(shard_key(u64::MAX), &kept)?;
         }
         Ok(true)
     }
