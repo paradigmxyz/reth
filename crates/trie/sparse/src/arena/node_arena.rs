@@ -90,6 +90,48 @@ impl NodeArena {
         self.nodes.len() - self.free.len()
     }
 
+    /// Returns the backing node slice for fast internal scans.
+    #[inline]
+    pub(super) fn nodes_slice(&self) -> &[ArenaSparseNode] {
+        &self.nodes
+    }
+
+    /// Returns the mutable backing node slice for fast internal updates.
+    #[inline]
+    pub(super) fn nodes_slice_mut(&mut self) -> &mut [ArenaSparseNode] {
+        &mut self.nodes
+    }
+
+    /// Returns the backing blinded RLP slice for fast internal reads.
+    #[inline]
+    pub(super) fn blinded_slice(&self) -> &[RlpNode] {
+        &self.blinded
+    }
+
+    /// Pre-reserves capacity before revealing a batch of proof nodes into a small/fresh arena.
+    #[inline]
+    pub(super) fn reserve_for_reveal(&mut self, num_nodes: usize) {
+        if self.len() <= 2 && num_nodes >= 4 {
+            if self.nodes.capacity() < num_nodes + 2 {
+                self.nodes.reserve(num_nodes);
+            }
+            let est_blinded = num_nodes.saturating_mul(4);
+            if self.blinded.capacity() < est_blinded {
+                self.blinded.reserve(est_blinded);
+            }
+        }
+    }
+
+    /// Returns true when dead slots dominate the arena or blinded side table enough to justify
+    /// compaction and capacity release.
+    #[inline]
+    pub(super) const fn should_compact(&self) -> bool {
+        let live_nodes = self.nodes.len() - self.free.len();
+        let live_blinded = self.blinded.len() - self.blinded_free.len();
+        (self.nodes.len() >= 256 && live_nodes * 4 <= self.nodes.len()) ||
+            (self.blinded.len() >= 512 && live_blinded * 4 <= self.blinded.len())
+    }
+
     /// Iterates over the occupied slots.
     pub(super) fn iter(&self) -> impl Iterator<Item = (Index, &ArenaSparseNode)> + '_ {
         self.nodes
@@ -131,6 +173,39 @@ impl NodeArena {
         &self.blinded[child.blinded_slot().expect("child is revealed") as usize]
     }
 
+    /// Stores a slice of unrevealed child RLPs and returns their inline `BranchChildren`.
+    #[inline]
+    pub(super) fn insert_blinded_batch(&mut self, rlps: &[RlpNode]) -> super::BranchChildren {
+        let mut children = super::BranchChildren::new();
+        let mut i = 0;
+        while i < rlps.len() {
+            let Some(slot) = self.blinded_free.pop() else {
+                break;
+            };
+            self.blinded[slot as usize] = rlps[i].clone();
+            children.push(BranchChild::blinded(slot));
+            i += 1;
+        }
+        let rem = rlps.len() - i;
+        if rem > 0 {
+            let base = self.blinded.len();
+            assert!(
+                base + rem <= BranchChild::BLINDED as usize,
+                "blinded slot overflows the tag bit"
+            );
+            if self.blinded.capacity() == 0 {
+                self.blinded.reserve(rem.max(16));
+            } else {
+                self.blinded.reserve(rem);
+            }
+            self.blinded.extend_from_slice(&rlps[i..]);
+            for offset in 0..rem {
+                children.push(BranchChild::blinded((base + offset) as u32));
+            }
+        }
+        children
+    }
+
     /// Takes the RLP of a blinded child, releasing its slot.
     ///
     /// # Panics
@@ -140,6 +215,17 @@ impl NodeArena {
         let slot = child.blinded_slot().expect("child is revealed");
         self.blinded_free.push(slot);
         core::mem::take(&mut self.blinded[slot as usize])
+    }
+
+    /// Releases a blinded child's slot without reading out its RLP.
+    ///
+    /// # Panics
+    ///
+    /// Panics if child is revealed.
+    #[inline]
+    pub(super) fn free_blinded(&mut self, child: BranchChild) {
+        let slot = child.blinded_slot().expect("child is revealed");
+        self.blinded_free.push(slot);
     }
 
     /// Releases the node vector's unused capacity.
@@ -308,6 +394,8 @@ pub(super) struct BranchChild(u32);
 impl BranchChild {
     /// Tag bit marking a child as blinded.
     const BLINDED: u32 = 1 << 31;
+    /// Placeholder value for unused slots in fixed-size inline child arrays.
+    pub(super) const EMPTY: Self = Self(0);
 
     /// Returns a child referencing the revealed node at `idx`.
     ///
@@ -344,7 +432,8 @@ impl BranchChild {
     }
 
     /// Returns the side-table slot of a blinded child, or `None` if it is revealed.
-    const fn blinded_slot(self) -> Option<u32> {
+    #[inline]
+    pub(super) const fn blinded_slot(self) -> Option<u32> {
         if self.is_blinded() {
             Some(self.0 & !Self::BLINDED)
         } else {
@@ -611,7 +700,7 @@ mod tests {
     }
 
     fn branch(children: impl IntoIterator<Item = BranchChild>) -> ArenaSparseNode {
-        let children: smallvec::SmallVec<_> = children.into_iter().collect();
+        let children: crate::arena::nodes::BranchChildren = children.into_iter().collect();
         ArenaSparseNode::Branch(ArenaSparseNodeBranch {
             state_mask: alloy_trie::TrieMask::new((1 << children.len()) - 1),
             children,

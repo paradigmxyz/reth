@@ -3,10 +3,12 @@ use super::{
     ArenaSparseSubtrie, BranchChild, Index, NodeArena,
 };
 use alloc::{boxed::Box, vec::Vec};
-use alloy_primitives::{keccak256, B256};
-use alloy_trie::{BranchNodeCompact, TrieMask};
+use alloy_trie::TrieMask;
+use core::{
+    fmt,
+    ops::{Deref, DerefMut, Index as IndexOps, IndexMut},
+};
 use reth_trie_common::{BranchNodeMasks, Nibbles, ProofTrieNode, RlpNode, TrieNode};
-use smallvec::SmallVec;
 use strum::AsRefStr;
 
 use crate::TrieNodeEpoch;
@@ -50,15 +52,154 @@ impl ArenaSparseNodeState {
     }
 }
 
+/// Inline dense array of up to 16 branch children.
+///
+/// Because an MPT branch has at most 16 children, storing them inline with a 1-byte length avoids
+/// `SmallVec`'s heap-spill checks and `Drop` glue while keeping branch nodes smaller and `Copy`.
+#[derive(Clone, Copy)]
+pub(super) struct BranchChildren {
+    data: [BranchChild; 16],
+    len: u8,
+}
+
+impl BranchChildren {
+    #[inline]
+    pub(super) const fn new() -> Self {
+        Self { data: [BranchChild::EMPTY; 16], len: 0 }
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, child: BranchChild) {
+        let idx = self.len as usize;
+        debug_assert!(idx < 16);
+        self.data[idx] = child;
+        self.len += 1;
+    }
+
+    #[inline]
+    pub(super) fn insert(&mut self, index: usize, child: BranchChild) {
+        let len = self.len as usize;
+        debug_assert!(index <= len && len < 16);
+        self.data.copy_within(index..len, index + 1);
+        self.data[index] = child;
+        self.len = (len + 1) as u8;
+    }
+
+    #[inline]
+    pub(super) fn remove(&mut self, index: usize) -> BranchChild {
+        let len = self.len as usize;
+        debug_assert!(index < len);
+        let removed = self.data[index];
+        self.data.copy_within(index + 1..len, index);
+        self.len = (len - 1) as u8;
+        removed
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[BranchChild] {
+        &self.data[..self.len as usize]
+    }
+
+    #[inline]
+    pub(super) fn as_mut_slice(&mut self) -> &mut [BranchChild] {
+        &mut self.data[..self.len as usize]
+    }
+}
+
+impl fmt::Debug for BranchChildren {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
+impl Deref for BranchChildren {
+    type Target = [BranchChild];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl DerefMut for BranchChildren {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.as_mut_slice()
+    }
+}
+
+impl IndexOps<BranchChildIdx> for BranchChildren {
+    type Output = BranchChild;
+
+    #[inline]
+    fn index(&self, idx: BranchChildIdx) -> &Self::Output {
+        debug_assert!(idx.get() < self.len as usize);
+        &self.data[idx.get() & 15]
+    }
+}
+
+impl IndexMut<BranchChildIdx> for BranchChildren {
+    #[inline]
+    fn index_mut(&mut self, idx: BranchChildIdx) -> &mut Self::Output {
+        debug_assert!(idx.get() < self.len as usize);
+        &mut self.data[idx.get() & 15]
+    }
+}
+
+impl IndexOps<usize> for BranchChildren {
+    type Output = BranchChild;
+
+    #[inline]
+    fn index(&self, idx: usize) -> &Self::Output {
+        &self.as_slice()[idx]
+    }
+}
+
+impl IndexMut<usize> for BranchChildren {
+    #[inline]
+    fn index_mut(&mut self, idx: usize) -> &mut Self::Output {
+        &mut self.as_mut_slice()[idx]
+    }
+}
+
+impl FromIterator<BranchChild> for BranchChildren {
+    #[inline]
+    fn from_iter<T: IntoIterator<Item = BranchChild>>(iter: T) -> Self {
+        let mut children = Self::new();
+        for child in iter {
+            children.push(child);
+        }
+        children
+    }
+}
+
+impl<'a> IntoIterator for &'a BranchChildren {
+    type Item = &'a BranchChild;
+    type IntoIter = core::slice::Iter<'a, BranchChild>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut BranchChildren {
+    type Item = &'a mut BranchChild;
+    type IntoIter = core::slice::IterMut<'a, BranchChild>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_mut_slice().iter_mut()
+    }
+}
+
 /// The branch-specific data stored in an [`ArenaSparseNode::Branch`].
 #[derive(Debug, Clone)]
 pub(super) struct ArenaSparseNodeBranch {
     /// Cached or dirty state of this node.
     pub(super) state: ArenaSparseNodeState,
-    /// Revealed or blinded children, packed densely. The `state_mask` tracks which
-    /// nibble positions have entries in this `SmallVec`, which is sized to hold the maximum
-    /// of 16 children inline and therefore never spills.
-    pub(super) children: SmallVec<[BranchChild; 16]>,
+    /// Revealed or blinded children, packed densely inline (up to 16 entries).
+    pub(super) children: BranchChildren,
     /// Bitmask indicating which of the 16 child slots are occupied (have an entry
     /// in `children`).
     pub(super) state_mask: TrieMask,
@@ -115,27 +256,6 @@ impl ArenaSparseNodeBranch {
     /// Iterates over `(nibble, child)` pairs in nibble order.
     pub(super) fn child_iter(&self) -> impl Iterator<Item = (u8, BranchChild)> + '_ {
         BranchChildIter::new(self.state_mask).map(|(idx, nibble)| (nibble, self.children[idx]))
-    }
-
-    /// Returns a [`BranchNodeCompact`] from this branch's masks and children hashes.
-    pub(super) fn branch_node_compact(&self, arena: &NodeArena) -> BranchNodeCompact {
-        let mut hashes = Vec::with_capacity(self.branch_masks.hash_mask.count_bits() as usize);
-        for (nibble, child) in self.child_iter() {
-            if self.branch_masks.hash_mask.is_bit_set(nibble) {
-                let hash = match child.revealed_index() {
-                    Some(child_idx) => arena[child_idx].cached_hash(),
-                    None => arena.blinded(child).as_hash().expect("blinded child must be a hash"),
-                };
-                hashes.push(hash);
-            }
-        }
-        BranchNodeCompact::new(
-            self.state_mask,
-            self.branch_masks.tree_mask,
-            self.branch_masks.hash_mask,
-            hashes,
-            None,
-        )
     }
 }
 
@@ -203,11 +323,6 @@ impl ArenaSparseNode {
             Self::Branch(b) => &mut b.state,
             _ => panic!("state_mut called on non-EmptyRoot/Branch/Leaf node"),
         }
-    }
-
-    /// Returns `true` if this node's RLP encoding is cached.
-    pub(super) fn is_cached(&self) -> bool {
-        self.state_ref().is_some_and(|s| matches!(s, ArenaSparseNodeState::Cached { .. }))
     }
 
     /// Returns the short key of the extension or leaf, or None.
@@ -280,22 +395,6 @@ impl ArenaSparseNode {
             _ => false,
         }
     }
-
-    /// Returns the cached hash of this node. Panics if the node's state is not `Cached`.
-    ///
-    /// If the `RlpNode` is already a hash (>= 32 bytes encoded), returns it directly.
-    /// Otherwise keccak-hashes the RLP encoding to produce the hash. This handles the
-    /// case where a branch's RLP is small enough to be embedded rather than hashed.
-    pub(super) fn cached_hash(&self) -> B256 {
-        let rlp_node = match self {
-            Self::Branch(ArenaSparseNodeBranch { state, .. }) | Self::Leaf { state, .. } => state
-                .cached_rlp_node()
-                .expect("cached_hash called on non-Cached branch or leaf: {self:?}"),
-            Self::Subtrie(s) => return s.arena[s.root].cached_hash(),
-            _ => panic!("cached_hash called on {self:?}"),
-        };
-        rlp_node.as_hash().unwrap_or_else(|| keccak256(rlp_node.as_slice()))
-    }
 }
 
 impl ArenaSparseNode {
@@ -305,22 +404,19 @@ impl ArenaSparseNode {
         arena: &mut NodeArena,
         proof_node: ProofTrieNode,
         extension_child: Option<ProofTrieNode>,
+        initial_state: ArenaSparseNodeState,
     ) -> Self {
         let ProofTrieNode { node, masks, .. } = proof_node;
         match node {
-            TrieNode::EmptyRoot => Self::EmptyRoot { state: ArenaSparseNodeState::Revealed },
-            TrieNode::Leaf(leaf) => Self::Leaf {
-                state: ArenaSparseNodeState::Revealed,
-                key: leaf.key,
-                value: leaf.value,
-            },
+            TrieNode::EmptyRoot => Self::EmptyRoot { state: initial_state },
+            TrieNode::Leaf(leaf) => {
+                Self::Leaf { state: initial_state, key: leaf.key, value: leaf.value }
+            }
             TrieNode::Branch(branch) => {
-                let children = branch.stack[..branch.state_mask.count_bits() as usize]
-                    .iter()
-                    .map(|rlp| arena.insert_blinded(rlp.clone()))
-                    .collect();
+                let children = arena
+                    .insert_blinded_batch(&branch.stack[..branch.state_mask.count_bits() as usize]);
                 Self::Branch(ArenaSparseNodeBranch {
-                    state: ArenaSparseNodeState::Revealed,
+                    state: initial_state,
                     children,
                     state_mask: branch.state_mask,
                     branch_masks: masks.unwrap_or_default(),
@@ -332,9 +428,52 @@ impl ArenaSparseNode {
                         "calculator extensions are paired with their branch before ingestion"
                     )
                 };
-                let branch = Self::from_proof_node(arena, branch, None);
+                let branch = Self::from_proof_node(arena, branch, None, initial_state);
                 let child = arena.insert(branch);
                 Self::Extension { key: extension.key, child }
+            }
+        }
+    }
+
+    /// Converts a calculator proof node into an arena node in place without overwriting or
+    /// dropping branch proof vectors inside the hot reveal loop. Leaf values are moved out via
+    /// `mem::take` so no allocation occurs.
+    #[inline]
+    pub(super) fn from_proof_node_in_place(
+        arena: &mut NodeArena,
+        proof_node: &mut ProofTrieNode,
+        extension_child: Option<&mut ProofTrieNode>,
+        initial_state: ArenaSparseNodeState,
+    ) -> Self {
+        let masks = proof_node.masks;
+        match &mut proof_node.node {
+            TrieNode::EmptyRoot => Self::EmptyRoot { state: initial_state },
+            TrieNode::Leaf(leaf) => Self::Leaf {
+                state: initial_state,
+                key: leaf.key,
+                value: core::mem::take(&mut leaf.value),
+            },
+            TrieNode::Branch(branch) => {
+                let children = arena
+                    .insert_blinded_batch(&branch.stack[..branch.state_mask.count_bits() as usize]);
+                Self::Branch(ArenaSparseNodeBranch {
+                    state: initial_state,
+                    children,
+                    state_mask: branch.state_mask,
+                    branch_masks: masks.unwrap_or_default(),
+                })
+            }
+            TrieNode::Extension(extension) => {
+                let Some(branch) = extension_child else {
+                    unreachable!(
+                        "calculator extensions are paired with their branch before ingestion"
+                    )
+                };
+                let key = extension.key;
+                let branch_node =
+                    Self::from_proof_node_in_place(arena, branch, None, initial_state);
+                let child = arena.insert(branch_node);
+                Self::Extension { key, child }
             }
         }
     }
