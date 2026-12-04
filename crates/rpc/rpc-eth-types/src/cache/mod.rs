@@ -1028,9 +1028,6 @@ mod tests {
         time::Duration,
     };
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use std::thread;
-
     #[derive(Default)]
     struct WakeCounter(AtomicUsize);
 
@@ -1327,6 +1324,8 @@ mod tests {
     #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn pending_cache_miss_does_not_block_unrelated_blocking_work() {
+        use std::thread;
+
         let (started_tx, started_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::sync_channel(1);
         let (unrelated_tx, unrelated_rx) = mpsc::sync_channel(1);
