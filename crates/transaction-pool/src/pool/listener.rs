@@ -217,6 +217,16 @@ impl<T: PoolTransaction> PoolEventBroadcast<T> {
             FullTransactionEvent::Mined { tx_hash: *tx, block_hash },
         );
     }
+
+    /// Removes closed subscriptions for a hash, removing its entry if no listeners remain.
+    pub(super) fn prune_closed(&mut self, hash: &TxHash) {
+        if let Entry::Occupied(mut entry) = self.broadcasters_by_hash.entry(*hash) {
+            entry.get_mut().senders.retain(|sender| !sender.is_closed());
+            if entry.get().is_empty() {
+                entry.remove();
+            }
+        }
+    }
 }
 
 /// All Sender half(s) of the event channels for all transactions.
@@ -372,5 +382,42 @@ impl TransactionListenerKind {
     #[inline]
     pub const fn is_propagate_only(&self) -> bool {
         matches!(self, Self::PropagateOnly)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_utils::MockTransaction;
+    use futures_util::{FutureExt, StreamExt};
+
+    #[test]
+    fn prune_closed_preserves_active_subscriptions() {
+        let mut broadcaster = PoolEventBroadcast::<MockTransaction>::default();
+        let hash = B256::ZERO;
+        let other_hash = B256::repeat_byte(1);
+        broadcaster.prune_closed(&hash);
+        assert!(broadcaster.is_empty());
+
+        let mut active = broadcaster.subscribe(hash);
+        let closed = [broadcaster.subscribe(hash), broadcaster.subscribe(hash)];
+        let mut other = broadcaster.subscribe(other_hash);
+        drop(closed);
+        broadcaster.prune_closed(&hash);
+        assert_eq!(broadcaster.broadcasters_by_hash[&hash].senders.len(), 1);
+        assert_eq!(broadcaster.broadcasters_by_hash.len(), 2);
+        assert!(active.next().now_or_never().is_none());
+        broadcaster.pending(&hash, None);
+        assert_eq!(active.next().now_or_never(), Some(Some(TransactionEvent::Pending)));
+
+        drop(active);
+        broadcaster.prune_closed(&hash);
+        assert!(!broadcaster.broadcasters_by_hash.contains_key(&hash));
+        broadcaster.pending(&other_hash, None);
+        assert_eq!(other.next().now_or_never(), Some(Some(TransactionEvent::Pending)));
+
+        drop(other);
+        broadcaster.prune_closed(&other_hash);
+        assert!(broadcaster.is_empty());
     }
 }
