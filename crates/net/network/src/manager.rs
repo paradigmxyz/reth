@@ -750,6 +750,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             }
             NetworkHandleMessage::DisconnectSession(requests, reason) => {
                 let peer_id = *requests.peer_id();
+                // A reconnect gets a fresh request channel even when the peer ID stays the same.
                 if self.swarm.state().session_requests(&peer_id).is_some_and(|active| {
                     active.to_session_tx.same_channel(&requests.to_session_tx)
                 }) {
