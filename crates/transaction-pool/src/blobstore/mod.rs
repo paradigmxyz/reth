@@ -191,9 +191,8 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
     /// Inserts multiple blob sidecars into the store
     fn insert_all(&self, txs: Vec<(B256, PooledBlobSidecar)>) -> Result<(), BlobStoreError>;
 
-    /// Inserts a validated sidecar that keeps only some cells, preserving any full sidecar.
-    ///
-    /// The disk store replaces an earlier sample for the same transaction.
+    /// Inserts a validated sidecar that keeps only some cells, preserving any full sidecar and
+    /// replacing an earlier sample for the same transaction.
     ///
     /// The default rebuilds the blobs and inserts the full sidecar, so it fails with too few cells.
     fn insert_cells(
