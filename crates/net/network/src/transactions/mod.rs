@@ -197,7 +197,8 @@ impl<N: NetworkPrimitives> TransactionsHandle<N> {
     /// Manually propagate the given transactions to all peers.
     ///
     /// It's up to the [`TransactionsManager`] whether the transactions are sent as hashes or in
-    /// full.
+    /// full. Blob transactions are only announced if they're in the pool, which serves their
+    /// sidecar.
     pub fn broadcast_transactions(
         &self,
         transactions: impl IntoIterator<Item = N::BroadcastedTransaction>,
@@ -1233,7 +1234,16 @@ where
                 }
             }
             TransactionsCommand::PropagateTransactions(txs) => self.propagate_all(txs),
-            TransactionsCommand::BroadcastTransactions(txs) => {
+            TransactionsCommand::BroadcastTransactions(mut txs) => {
+                // Peers fetch a blob transaction with its sidecar, so it's announced from the pool
+                // with that size, or not at all if it isn't pooled.
+                let blob_txs = txs
+                    .extract_if(.., |tx| tx.tx_type() == EIP4844_TX_TYPE_ID)
+                    .map(|tx| *tx.tx_hash())
+                    .collect();
+                txs.extend(
+                    self.pool.get_all(blob_txs).into_iter().map(PropagateTransaction::pool_tx),
+                );
                 let propagated = self.propagate_transactions(txs, PropagationMode::Forced);
                 self.pool.on_propagated(propagated);
             }
@@ -1991,7 +2001,8 @@ impl PropagateTransaction {
             is_broadcastable_in_full,
             propagation_size,
             propagation_size_without_blobs: (!transaction.is_eip4844()).then_some(propagation_size),
-            cell_mask: None,
+            // Without its sidecar a blob transaction can't be served, so it's never announced.
+            cell_mask: transaction.is_eip4844().then(BlobCellMask::default),
             transaction: LazyEncoded::new(transaction),
         }
     }
@@ -3894,6 +3905,28 @@ mod tests {
             PropagationMode::Basic,
         );
         assert!(propagated.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn broadcast_announces_blob_transactions_from_the_pool() {
+        let (mut tx_manager, network) = new_eth_tx_manager().await;
+        network.handle().update_sync_state(SyncState::Idle);
+        let peer_id = PeerId::random();
+        let (peer, _rx) = new_mock_session(peer_id, EthVersion::Eth68);
+        tx_manager.peers.insert(peer_id, peer);
+        let mut tx_gen = TransactionGenerator::new(rand::rng());
+        let [pooled, unpooled] = [(); 2].map(|_| tx_gen.gen_eip4844_pooled());
+        tx_manager.pool.add_external_transaction(pooled.clone()).await.unwrap();
+
+        // Without its sidecar a blob transaction isn't announced, and is only taken from the pool.
+        let txs = [&pooled, &unpooled].map(|tx| tx.clone_into_consensus().into_inner());
+        assert!(!PropagateTransaction::new(txs[0].clone()).can_announce_to(EthVersion::Eth68));
+        tx_manager.on_command(TransactionsCommand::BroadcastTransactions(
+            txs.into_iter().map(PropagateTransaction::new).collect(),
+        ));
+        let seen = &tx_manager.peers[&peer_id].seen_transactions;
+        assert!(seen.contains(pooled.hash()));
+        assert!(!seen.contains(unpooled.hash()));
     }
 
     #[test]
