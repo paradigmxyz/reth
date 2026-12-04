@@ -317,7 +317,6 @@ impl BlobStore for DiskFileBlobStore {
                     stat.delete_failed += 1;
                     let err = DiskFileBlobStoreError::DeleteFile(tx, path, e);
                     debug!(target:"txpool::blob", %err);
-                    continue
                 }
             };
             self.inner.cell_sidecars.write().remove(&tx);
