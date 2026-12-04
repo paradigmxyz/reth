@@ -161,6 +161,7 @@ impl ToRpcError for EthSimulateError {
 /// - validates that each block number and timestamp strictly increases relative to the parent and
 ///   prior simulated block;
 /// - rejects withdrawals overrides longer than the per-block limit;
+/// - rejects base fee overrides above `u64::MAX`, which a block header cannot hold;
 /// - inserts empty filler blocks for every gap in block numbers, so a request like `[block at
 ///   number N + k]` over a parent at `N` expands to `k - 1` empty blocks followed by the requested
 ///   one (per the execution-apis spec: "If the block number is increased more than `1` compared to
@@ -202,6 +203,14 @@ where
                 "withdrawals count {} exceeds limit {MAX_WITHDRAWALS_PER_PAYLOAD}",
                 withdrawals.len()
             )))
+        }
+
+        // The block header stores the base fee as `u64`, so a larger override is rejected instead
+        // of being clamped.
+        if overrides.base_fee.is_some_and(|base_fee| base_fee > U256::from(u64::MAX)) {
+            return Err(EthApiError::InvalidParams(
+                "baseFeePerGas override exceeds u64::MAX".to_string(),
+            ))
         }
 
         // Default block number to prev + 1 if not specified.
