@@ -66,6 +66,10 @@ pub mod tx_manager {
     /// tasks. When the budget is exhausted, new events are dropped (see metric
     /// `total_dropped_tx_events_at_full_capacity`).
     pub const DEFAULT_TX_MANAGER_CHANNEL_MEMORY_LIMIT_BYTES: usize = 1024 * 1024 * 1024;
+
+    /// Least probability, in percent, of fetching an eth/72 blob transaction in full rather than
+    /// sampling it: EIP-8070's minimum `p`. It's also the default.
+    pub const MIN_BLOB_FETCH_PROBABILITY: u8 = 15;
 }
 
 /// Constants used by [`TransactionFetcher`](super::TransactionFetcher).

@@ -648,6 +648,12 @@ where
                     Ok(added) => added,
                     Err(err) => return (Err(err), None),
                 };
+                // Hide samples from announcements until their cells have been stored.
+                if let Some(sidecar) = &blob_sidecar &&
+                    sidecar.cells().is_some()
+                {
+                    sidecar.availability().set(Default::default());
+                }
                 let hash = *added.hash();
                 let state = added.transaction_state();
 
@@ -778,7 +784,10 @@ where
         // Handle blob sidecar storage and notifications for EIP-4844 transactions
         if let Some(sidecar) = meta.blob_sidecar {
             let hash = *meta.added.hash();
-            self.on_new_blob_sidecar(&hash, &sidecar);
+            // Listeners are sent blobs, which a sample lacks.
+            if sidecar.cells().is_none() {
+                self.on_new_blob_sidecar(&hash, &sidecar);
+            }
             self.insert_blob(hash, sidecar);
         }
 
@@ -1378,9 +1387,26 @@ where
     }
 
     /// Inserts a blob transaction into the blob store
-    fn insert_blob(&self, hash: TxHash, blob: PooledBlobSidecar) {
+    fn insert_blob(&self, hash: TxHash, mut blob: PooledBlobSidecar) {
         debug!(target: "txpool", "[{:?}] storing blob sidecar", hash);
-        if let Err(err) = self.blob_store.insert(hash, blob) {
+        let result = match blob.take_cells() {
+            Some(cells) => {
+                let mask = cells.mask();
+                self.blob_store.insert_cells(hash, Arc::unwrap_or_clone(cells)).inspect(|_| {
+                    blob.availability().set(mask);
+                    // A sample written after its tx left would stay, so it is deleted again. The
+                    // pool lock is held so that a re-admission stores its own sample afterwards.
+                    // A full sidecar is kept instead: a mined tx needs it until its block is
+                    // finalized.
+                    let pool = self.pool.read();
+                    if !pool.contains(&hash) {
+                        self.delete_blob(hash);
+                    }
+                })
+            }
+            None => self.blob_store.insert(hash, blob),
+        };
+        if let Err(err) = &result {
             warn!(target: "txpool", %err, "[{:?}] failed to insert blob", hash);
             self.blob_store_metrics.blobstore_failed_inserts.increment(1);
         }
@@ -1760,31 +1786,31 @@ impl<T: PoolTransaction> OnNewCanonicalStateOutcome<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AddedPendingTransaction, AddedTransaction};
+    use super::*;
     use crate::{
-        blobstore::{BlobStore, BlobTransactionCellSidecar, InMemoryBlobStore, PooledBlobSidecar},
+        blobstore::{BlobTransactionCellSidecar, DiskFileBlobStore, InMemoryBlobStore},
         identifier::SenderId,
         test_utils::{
-            testing_pool, MockTransaction, MockTransactionFactory, TestPool, TestPoolBuilder,
+            testing_pool, MockTransaction, MockTransactionFactory, OkValidator, TestPool,
+            TestPoolBuilder,
         },
-        validate::ValidTransaction,
-        BlockInfo, FullTransactionEvent, GetPooledTransactionLimit, PoolConfig, SubPool,
-        SubPoolLimit, TransactionEvent, TransactionListenerKind, TransactionOrigin,
-        TransactionPool, TransactionPoolExt, TransactionValidationOutcome, ValidPoolTransaction,
-        U256,
+        CoinbaseTipOrdering, EthPooledTransaction, SubPoolLimit, TransactionPool,
+        TransactionPoolExt,
     };
-    use alloy_consensus::Transaction;
+    use alloy_consensus::{
+        transaction::TxEip4844WithSidecar, SignableTransaction, Transaction, TxEip4844,
+    };
     use alloy_eips::{
-        eip2718::Encodable2718,
+        eip1559::MIN_PROTOCOL_BASE_FEE,
         eip4844::{Blob, BlobTransactionSidecar, Bytes48, BYTES_PER_BLOB},
         eip7594::{
             BlobCellMask, BlobSidecarEncoding, BlobTransactionSidecarEip7594,
             BlobTransactionSidecarVariant, Cell, CELLS_PER_EXT_BLOB,
         },
     };
-    use alloy_primitives::{Address, B256};
+    use alloy_primitives::{Signature, U256};
     use futures_util::{FutureExt, StreamExt};
-    use std::sync::Arc;
+    use reth_ethereum_primitives::PooledTransactionVariant;
     use tokio::sync::mpsc::error::TryRecvError;
 
     /// Inserts a transaction with an explicit validator snapshot, without running maintenance.
@@ -2144,6 +2170,105 @@ mod tests {
         assert!(test_pool.get_highest_consecutive_transaction_by_sender(sender, 0).is_none());
         assert!(test_pool.remove_transactions_by_sender(sender).is_empty());
         assert_eq!(test_pool.sender_id(&sender), None);
+    }
+
+    #[test]
+    fn sampled_blob_tx_stores_only_its_cells() {
+        let mask = BlobCellMask::from_bits(0b11 | 1 << 100);
+        let cells = BlobTransactionCellSidecar::new(
+            vec![Bytes48::repeat_byte(2)],
+            vec![Bytes48::repeat_byte(3); CELLS_PER_EXT_BLOB],
+            vec![Cell::repeat_byte(4); mask.count()],
+            mask,
+        )
+        .unwrap();
+        let body = TxEip4844 {
+            max_fee_per_gas: MIN_PROTOCOL_BASE_FEE.into(),
+            blob_versioned_hashes: cells.versioned_hashes().collect(),
+            ..Default::default()
+        };
+        let tx = TxEip4844WithSidecar { tx: body, sidecar: cells.without_blobs().into() }
+            .into_signed(Signature::test_signature());
+        let tx = EthPooledTransaction::from_pooled(Recovered::new_unchecked(
+            PooledTransactionVariant::Eip4844(tx),
+            Address::ZERO,
+        ));
+        let hash = *tx.hash();
+        for fail_write in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("blobs");
+            let blob_store = DiskFileBlobStore::open(&path, Default::default()).unwrap();
+            if fail_write {
+                reth_fs_util::remove_dir_all(path).unwrap();
+            }
+            let pool = PoolInner::new(
+                OkValidator::default(),
+                CoinbaseTipOrdering::default(),
+                blob_store,
+                PoolConfig::default(),
+            );
+            let mut sidecars = pool.add_blob_sidecar_listener();
+            let add = |sidecar: PooledBlobSidecar| {
+                let mut tx = tx.clone();
+                assert!(tx.set_blob_sidecar(sidecar.clone()));
+                pool.add_transactions(
+                    TransactionOrigin::External,
+                    [TransactionValidationOutcome::Valid {
+                        balance: *tx.cost(),
+                        state_nonce: 0,
+                        bytecode_hash: None,
+                        transaction: ValidTransaction::ValidWithSidecar {
+                            transaction: tx,
+                            sidecar,
+                        },
+                        propagate: true,
+                        authorities: None,
+                    }],
+                )
+                .pop()
+                .unwrap()
+            };
+            let sample = PooledBlobSidecar::from_cells(cells.clone());
+            assert_eq!(add(sample.clone()).unwrap().hash, hash);
+            let pooled = pool.get(&hash).unwrap();
+            assert_eq!(pooled.transaction.encoded_length_eth72().is_some(), !fail_write);
+            assert_eq!(
+                pooled.transaction.blob_cell_availability().unwrap().get(),
+                if fail_write { BlobCellMask::default() } else { mask },
+            );
+            let blob_store = pool.blob_store();
+            assert_eq!(
+                blob_store.get_cells(hash, mask).unwrap(),
+                (!fail_write).then(|| cells.cells().to_vec())
+            );
+            assert_eq!(blob_store.get(hash).unwrap(), None);
+            assert!(matches!(sidecars.try_recv(), Err(TryRecvError::Empty)));
+            if fail_write {
+                continue
+            }
+
+            // A late write after the tx left the pool doesn't keep its file.
+            pool.remove_transactions(vec![hash]);
+            pool.insert_blob(hash, sample);
+            assert_eq!(blob_store.cleanup().delete_succeed, 1);
+            assert_eq!(blob_store.blobs_len(), 0);
+        }
+    }
+
+    #[test]
+    fn late_full_sidecar_write_is_kept() {
+        let sidecar = BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar::new(
+            vec![Blob::repeat_byte(1)],
+            vec![Bytes48::repeat_byte(2)],
+            vec![Bytes48::repeat_byte(3)],
+        ));
+        let pool = &TestPoolBuilder::default().pool;
+        let hash = TxHash::random();
+
+        // The tx isn't pooled, as when it is mined while its sidecar is being written.
+        pool.insert_blob(hash, sidecar.clone().into());
+
+        assert_eq!(pool.blob_store().get(hash).unwrap(), Some(Arc::new(sidecar)));
     }
 
     #[test]
