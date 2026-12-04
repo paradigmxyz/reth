@@ -807,8 +807,9 @@ mod tests {
         assert!(sampler_rx.try_recv().is_err());
 
         // The sampler is only asked for the custody columns, and the extra one is asked from a
-        // peer with every column.
+        // peer with every column. Once available, it stays a sample past the wait.
         fetcher.announce(hash, second, BlobCellMask::ALL);
+        fetcher.pending.get_mut(&hash).unwrap().created -= SAMPLE_AVAILABILITY_TIMEOUT;
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut sampler_rx);
         assert_eq!(request.cell_mask(0).unwrap(), custody);
