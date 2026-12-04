@@ -21,6 +21,7 @@ use reth_stages_api::{
     UnwindInput, UnwindOutput,
 };
 use reth_storage_errors::provider::ProviderError;
+use std::sync::{Arc, Mutex};
 use tracing::*;
 
 /// The transaction lookup stage.
@@ -38,11 +39,17 @@ pub struct TransactionLookupStage {
     chunk_size: u64,
     etl_config: EtlConfig,
     prune_mode: Option<PruneMode>,
+    inserted: Option<Arc<Mutex<Option<usize>>>>,
 }
 
 impl Default for TransactionLookupStage {
     fn default() -> Self {
-        Self { chunk_size: 5_000_000, etl_config: EtlConfig::default(), prune_mode: None }
+        Self {
+            chunk_size: 5_000_000,
+            etl_config: EtlConfig::default(),
+            prune_mode: None,
+            inserted: None,
+        }
     }
 }
 
@@ -53,7 +60,14 @@ impl TransactionLookupStage {
         etl_config: EtlConfig,
         prune_mode: Option<PruneMode>,
     ) -> Self {
-        Self { chunk_size: config.chunk_size, etl_config, prune_mode }
+        Self { chunk_size: config.chunk_size, etl_config, prune_mode, inserted: None }
+    }
+
+    /// Accumulates exact new lookup entries across successful v2 import chunks.
+    /// An unwind or an unfinished batch invalidates the count.
+    pub fn with_insert_count(mut self, inserted: Arc<Mutex<Option<usize>>>) -> Self {
+        self.inserted = Some(inserted);
+        self
     }
 }
 
@@ -126,6 +140,7 @@ where
             "Updating transaction lookup"
         );
 
+        let mut completed_count = None;
         loop {
             let Some(range_output) =
                 input.next_block_range_with_transaction_threshold(provider, self.chunk_size)?
@@ -158,6 +173,15 @@ where
                 let append_only =
                     provider.count_entries::<tables::TransactionHashNumbers>()?.is_zero();
 
+                // Invalidate the running total before the first possible auto-commit.
+                let prior = self.inserted.as_ref().and_then(|total| total.lock().ok()?.take());
+                let rocks = prior.map(|_| provider.rocksdb_provider());
+                let mut contains = rocks
+                    .as_ref()
+                    .map(|rocks| rocks.sorted_key_filter::<tables::TransactionHashNumbers>())
+                    .transpose()?;
+                let mut added = 0;
+                let mut previous = None;
                 // Auto-commits on threshold; consistency check heals any crash.
                 provider.with_rocksdb_batch_auto_commit(|rocksdb_batch| {
                     let mut writer =
@@ -182,11 +206,17 @@ where
                         // Decode from raw ETL bytes
                         let hash = TxHash::decode(&hash_bytes)?;
                         let tx_num = TxNumber::decompress(&number_bytes)?;
+                        if let Some(contains) = &mut contains && previous != Some(hash) {
+                            added += usize::from(!contains(hash)?);
+                            previous = Some(hash);
+                        }
                         writer.put_transaction_hash_number(hash, tx_num, append_only)?;
                     }
 
                     Ok(((), writer.into_raw_rocksdb_batch()))
                 })?;
+
+                completed_count = prior.map(|prior| prior + added);
 
                 trace!(target: "sync::stages::transaction_lookup",
                     total_hashes,
@@ -202,6 +232,12 @@ where
             provider.rocksdb_provider().flush(&[Tables::TransactionHashNumbers.name()])?;
         }
 
+        if let Some(count) = completed_count &&
+            let Some(mut total) = self.inserted.as_ref().and_then(|total| total.lock().ok())
+        {
+            *total = Some(count);
+        }
+
         Ok(ExecOutput::done(
             StageCheckpoint::new(input.target())
                 .with_entities_stage_checkpoint(stage_checkpoint(provider)?),
@@ -214,6 +250,9 @@ where
         provider: &Provider,
         input: UnwindInput,
     ) -> Result<UnwindOutput, StageError> {
+        if let Some(mut total) = self.inserted.as_ref().and_then(|total| total.lock().ok()) {
+            *total = None;
+        }
         let (range, unwind_to, _) = input.unwind_block_range_with_threshold(self.chunk_size);
 
         provider.with_rocksdb_batch(|rocksdb_batch| {
@@ -517,6 +556,7 @@ mod tests {
                 chunk_size: self.chunk_size,
                 etl_config: self.etl_config.clone(),
                 prune_mode: self.prune_mode,
+                inserted: None,
             }
         }
     }

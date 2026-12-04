@@ -22,10 +22,15 @@ use reth_provider::{
     RocksDBProviderFactory, StageCheckpointReader,
 };
 use reth_prune::PruneModes;
-use reth_stages::{prelude::*, ControlFlow, Pipeline, StageId, StageSet};
+use reth_stages::{
+    prelude::*, stages::TransactionLookupStage, ControlFlow, Pipeline, StageId, StageSet,
+};
 use reth_static_file::StaticFileProducer;
 use reth_storage_api::StorageSettingsCache;
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
@@ -101,12 +106,12 @@ where
         executor,
         consensus,
         runtime,
-        &mut None,
+        false,
     )
     .await
 }
 
-/// Imports one file, reusing the last exact index count when the caller owns consecutive imports.
+/// Counts insertions at the lookup stage when the CLI holds the exclusive database writer.
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn import_file_with_tx_count<N>(
     path: &Path,
@@ -116,7 +121,7 @@ pub(crate) async fn import_file_with_tx_count<N>(
     executor: impl ConfigureEvm<Primitives = N::Primitives> + 'static,
     consensus: Arc<impl FullConsensus<N::Primitives> + 'static>,
     runtime: reth_tasks::Runtime,
-    previous_tx_count: &mut Option<usize>,
+    exclusive_writer: bool,
 ) -> eyre::Result<ImportResult>
 where
     N: ProviderNodeTypes,
@@ -137,12 +142,14 @@ where
 
     let provider = provider_factory.provider()?;
     let init_blocks = provider.tx_ref().entries::<tables::HeaderNumbers>()?;
-    let init_txns = if let Some(count) = previous_tx_count.take() {
-        count
-    } else if provider_factory.cached_storage_settings().storage_v2 {
-        provider_factory.rocksdb_provider().iter::<tables::TransactionHashNumbers>()?.count()
-    } else {
+    let rocks = provider_factory.rocksdb_provider();
+    let before = provider_factory.cached_storage_settings().storage_v2.then(|| rocks.snapshot());
+    let inserted =
+        (before.is_some() && exclusive_writer).then(|| Arc::new(Mutex::new(Some(0usize))));
+    let init_txns = if before.is_none() {
         provider.tx_ref().entries::<tables::TransactionHashNumbers>()?
+    } else {
+        0
     };
     drop(provider);
 
@@ -186,7 +193,7 @@ where
         total_decoded_blocks += file_client.headers_len();
         total_decoded_txns += file_client.total_transactions();
 
-        let (mut pipeline, events) = build_import_pipeline_impl(
+        let (mut pipeline, events) = build_import_pipeline_counted(
             config,
             provider_factory.clone(),
             &consensus,
@@ -195,6 +202,7 @@ where
             import_config.no_state,
             executor.clone(),
             runtime.clone(),
+            inserted.clone(),
         )?;
 
         // override the tip
@@ -214,6 +222,7 @@ where
             tokio::select! {
                 res = pipeline.run() => res?,
                 _ = tokio::signal::ctrl_c() => {
+                    if let Some(mut count) = inserted.as_ref().and_then(|c| c.lock().ok()) { *count = None; }
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
                 },
@@ -223,6 +232,7 @@ where
             let result = tokio::select! {
                 res = pipeline.run_loop() => res,
                 _ = tokio::signal::ctrl_c() => {
+                    if let Some(mut count) = inserted.as_ref().and_then(|c| c.lock().ok()) { *count = None; }
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
                 },
@@ -263,13 +273,19 @@ where
 
     let provider = provider_factory.provider()?;
     let total_imported_blocks = provider.tx_ref().entries::<tables::HeaderNumbers>()? - init_blocks;
-    let current_txns = if provider_factory.cached_storage_settings().storage_v2 {
-        provider_factory.rocksdb_provider().iter::<tables::TransactionHashNumbers>()?.count()
+    let total_imported_txns = if let Some(before) = before {
+        if let Some(delta) = inserted.and_then(|count| count.lock().ok().and_then(|count| *count)) {
+            delta
+        } else {
+            let start_count = before.count_keys::<tables::TransactionHashNumbers>()?;
+            let end_count = rocks.snapshot().count_keys::<tables::TransactionHashNumbers>()?;
+            end_count
+                .checked_sub(start_count)
+                .ok_or_else(|| eyre::eyre!("transaction index shrank during import"))?
+        }
     } else {
-        provider.tx_ref().entries::<tables::TransactionHashNumbers>()?
+        provider.tx_ref().entries::<tables::TransactionHashNumbers>()? - init_txns
     };
-    *previous_tx_count = Some(current_txns);
-    let total_imported_txns = current_txns - init_txns;
 
     let result = ImportResult {
         total_decoded_blocks,
@@ -328,6 +344,36 @@ where
     C: FullConsensus<N::Primitives> + 'static,
     E: ConfigureEvm<Primitives = N::Primitives> + 'static,
 {
+    build_import_pipeline_counted(
+        config,
+        provider_factory,
+        consensus,
+        file_client,
+        static_file_producer,
+        disable_exec,
+        evm_config,
+        runtime,
+        None,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn build_import_pipeline_counted<N, C, E>(
+    config: &Config,
+    provider_factory: ProviderFactory<N>,
+    consensus: &Arc<C>,
+    file_client: Arc<FileClient<BlockTy<N>>>,
+    static_file_producer: StaticFileProducer<ProviderFactory<N>>,
+    disable_exec: bool,
+    evm_config: E,
+    runtime: reth_tasks::Runtime,
+    inserted: Option<Arc<Mutex<Option<usize>>>>,
+) -> eyre::Result<(Pipeline<N>, impl futures::Stream<Item = NodeEvent<N::Primitives>> + use<N, C, E>)>
+where
+    N: ProviderNodeTypes,
+    C: FullConsensus<N::Primitives> + 'static,
+    E: ConfigureEvm<Primitives = N::Primitives> + 'static,
+{
     if !file_client.has_canonical_blocks() {
         eyre::bail!("unable to import non canonical blocks");
     }
@@ -359,26 +405,34 @@ where
 
     let max_block = file_client.max_block().unwrap_or(0);
 
+    let mut stages = DefaultStages::new(
+        provider_factory.clone(),
+        tip_rx,
+        consensus.clone(),
+        header_downloader,
+        body_downloader,
+        evm_config,
+        config.stages.clone(),
+        PruneModes::default(),
+        None,
+    )
+    .builder();
+    if let Some(inserted) = inserted {
+        stages = stages.set(
+            TransactionLookupStage::new(
+                config.stages.transaction_lookup,
+                config.stages.etl.clone(),
+                None,
+            )
+            .with_insert_count(inserted),
+        );
+    }
     let pipeline = Pipeline::builder()
         .with_tip_sender(tip_tx)
         // we want to sync all blocks the file client provides or 0 if empty
         .with_max_block(max_block)
         .with_fail_on_unwind(true)
-        .add_stages(
-            DefaultStages::new(
-                provider_factory.clone(),
-                tip_rx,
-                consensus.clone(),
-                header_downloader,
-                body_downloader,
-                evm_config,
-                config.stages.clone(),
-                PruneModes::default(),
-                None,
-            )
-            .builder()
-            .disable_all_if(&StageId::STATE_REQUIRED, || disable_exec),
-        )
+        .add_stages(stages.disable_all_if(&StageId::STATE_REQUIRED, || disable_exec))
         .build(provider_factory, static_file_producer);
 
     let events = pipeline.events().map(Into::into);

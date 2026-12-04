@@ -76,9 +76,6 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> ImportComm
         let mut total_decoded_blocks = 0;
         let mut total_decoded_txns = 0;
 
-        // The CLI holds the database write lock across all files.
-        let mut previous_tx_count = None;
-
         // Import each file sequentially
         for (index, path) in self.paths.iter().enumerate() {
             info!(target: "reth::cli", "Importing file {} of {}: {}", index + 1, self.paths.len(), path.display());
@@ -91,7 +88,7 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + EthereumHardforks>> ImportComm
                 executor.clone(),
                 consensus.clone(),
                 runtime.clone(),
-                &mut previous_tx_count,
+                true,
             )
             .await?;
 

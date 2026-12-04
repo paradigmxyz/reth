@@ -1241,6 +1241,26 @@ impl RocksDBProvider {
         Ok(())
     }
 
+    /// Returns a predicate for keys supplied in ascending encoded order. It returns true if
+    /// the key existed when the cursor was opened, including for repeated keys.
+    pub fn sorted_key_filter<T: Table>(
+        &self,
+    ) -> ProviderResult<impl FnMut(T::Key) -> ProviderResult<bool> + '_> {
+        let mut iter = self.0.raw_iterator_cf(self.get_cf_handle::<T>()?);
+        iter.seek([]);
+        Ok(move |key: T::Key| {
+            let key = key.encode();
+            if iter.key().is_some_and(|current| current < key.as_ref()) {
+                iter.seek(key.as_ref());
+            }
+            if let Some(current) = iter.key() {
+                return Ok(current == key.as_ref())
+            }
+            iter.status().map_err(ProviderError::other)?;
+            Ok(false)
+        })
+    }
+
     /// Creates a raw iterator over all entries in the specified table.
     ///
     /// Returns raw `(key_bytes, value_bytes)` pairs without decoding.
@@ -1741,6 +1761,19 @@ impl<'db> RocksReadSnapshot<'db> {
                 RocksDBRawIterEnum::ReadOnly((*db).raw_iterator_cf(cf))
             }
         }
+    }
+
+    /// Counts visible keys without allocating or decoding individual records.
+    pub fn count_keys<T: Table>(&self) -> ProviderResult<usize> {
+        let mut iter = self.new_raw_iterator_cf(self.cf_handle::<T>()?);
+        iter.seek([]);
+        let mut count = 0;
+        while iter.valid() {
+            count += 1;
+            iter.next();
+        }
+        iter.status().map_err(ProviderError::other)?;
+        Ok(count)
     }
 
     /// Gets a value from the specified table.
@@ -3614,6 +3647,25 @@ mod tests {
         // Data should be unchanged (initial value)
         let result = provider.get::<TestTable>(key).unwrap();
         assert_eq!(result, Some(initial_value), "Rollback should preserve original data");
+    }
+
+    #[test]
+    fn sorted_key_filter_reads_the_original_index() {
+        let dir = TempDir::new().unwrap();
+        let db = RocksDBBuilder::new(dir.path()).with_default_tables().build().unwrap();
+        let hash = B256::repeat_byte;
+        db.put::<tables::TransactionHashNumbers>(hash(2), &0).unwrap();
+        db.put::<tables::TransactionHashNumbers>(hash(5), &1).unwrap();
+        let before = db.snapshot();
+        let mut contains = db.sorted_key_filter::<tables::TransactionHashNumbers>().unwrap();
+
+        db.delete::<tables::TransactionHashNumbers>(hash(2)).unwrap();
+        db.put::<tables::TransactionHashNumbers>(hash(3), &2).unwrap();
+        db.put::<tables::TransactionHashNumbers>(hash(9), &3).unwrap();
+        let seen = [1, 2, 2, 3, 5, 8, 9].map(|n| contains(hash(n)).unwrap());
+        assert_eq!(seen, [false, true, true, false, true, false, false]);
+        assert_eq!(before.count_keys::<tables::TransactionHashNumbers>().unwrap(), 2);
+        assert_eq!(db.snapshot().count_keys::<tables::TransactionHashNumbers>().unwrap(), 3);
     }
 
     #[test]
