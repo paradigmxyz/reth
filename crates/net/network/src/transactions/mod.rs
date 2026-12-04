@@ -841,7 +841,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         }
 
         // eth/72 peers announce the cells they keep of each blob transaction.
-        self.blob_fetcher.on_announcement(peer_id, &announcement);
+        self.blob_fetcher.on_announcement(peer_id, &mut announcement);
 
         trace!(target: "net::tx::propagation",
             peer_id=format!("{peer_id:#}"),
@@ -1800,6 +1800,10 @@ where
             let Poll::Ready(verified) = this.blob_fetcher.poll(cx, &this.peers)
         {
             this.import_verified_blob_transactions(verified);
+        }
+        // Bodies that had no room in the cell fetcher are fetched again once they have.
+        for (peer_id, tx) in this.blob_fetcher.refetches() {
+            this.transaction_fetcher.on_announcement(peer_id, [tx]);
         }
 
         // Remember whether response polling stopped at capacity so imports completing below
