@@ -96,15 +96,17 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
             let mut actual_checksum: eyre::Result<_>;
             loop {
                 actual_checksum = async {
-                    let mut file = File::create(&tmp_path).await?;
+                    let file = File::create(&tmp_path).await?;
+                    let mut writer = io::BufWriter::with_capacity(64 * 1024, file);
                     let mut stream = client.get(url.clone()).await?;
                     let mut hasher = Sha256::new();
 
                     while let Some(item) = stream.next().await.transpose()? {
-                        io::copy(&mut item.as_ref(), &mut file).await?;
+                        writer.write_all(&item).await?;
                         hasher.update(item);
                     }
 
+                    writer.flush().await?;
                     Ok(hasher.finalize().to_vec())
                 }
                 .await;
