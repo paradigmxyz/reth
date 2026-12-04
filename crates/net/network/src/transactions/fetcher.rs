@@ -883,18 +883,16 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         let mut requested_set = std::mem::take(&mut self.scratch_requested);
         requested_set.clear();
         requested_set.extend(requested.iter().copied().zip(announced));
-        // Checked before duplicates are dropped, so every copy must match the announcement.
-        let mismatched = contradicts_announcement(transactions, &requested_set);
-        let unsolicited = verify_response(transactions, &requested_set, delivered);
+        let check = verify_response(transactions, &requested_set, delivered);
         self.scratch_requested = requested_set;
 
-        if unsolicited > 0 {
-            self.metrics.unsolicited_transactions.increment(unsolicited as u64);
+        if check.unsolicited > 0 {
+            self.metrics.unsolicited_transactions.increment(check.unsolicited as u64);
         }
-        if mismatched {
+        if check.mismatched {
             delivered.clear();
         }
-        ResponseCheck { unsolicited, mismatched }
+        check
     }
 
     // Retires the responding session from fetch scheduling if it is still tracked.
@@ -1502,33 +1500,25 @@ struct ResponseCheck {
 
 /// Filters a response down to the transactions that were requested, dropping duplicates.
 ///
-/// Records the delivered hashes in `delivered` and returns the number of unsolicited transactions
-/// that were dropped.
+/// Records the delivered hashes in `delivered`, and reports the unsolicited transactions dropped
+/// and whether a requested transaction differs from the type or size its peer announced.
 fn verify_response<T: SignedTransaction>(
     transactions: &mut PooledTransactions<T>,
     requested: &B256Map<Candidate>,
     delivered: &mut B256Set,
-) -> usize {
-    let mut unsolicited = 0;
+) -> ResponseCheck {
+    let mut check = ResponseCheck { unsolicited: 0, mismatched: false };
     transactions.0.retain(|tx| {
         let hash = *tx.tx_hash();
-        if !requested.contains_key(&hash) {
-            unsolicited += 1;
+        let Some(candidate) = requested.get(&hash) else {
+            check.unsolicited += 1;
             return false
-        }
+        };
+        // Checked before duplicates are dropped, so every copy must match the announcement.
+        check.mismatched |= !candidate.matches(tx);
         delivered.insert(hash)
     });
-    unsolicited
-}
-
-// Returns `true` if a requested transaction differs from the type or size its peer announced.
-fn contradicts_announcement<T: SignedTransaction>(
-    transactions: &PooledTransactions<T>,
-    requested: &B256Map<Candidate>,
-) -> bool {
-    transactions
-        .iter()
-        .any(|tx| requested.get(tx.tx_hash()).is_some_and(|candidate| !candidate.matches(tx)))
+    check
 }
 
 #[cfg(test)]
