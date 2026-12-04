@@ -42,6 +42,9 @@ impl ConnectionListener {
                 if let Err(err) = stream.set_nodelay(true) {
                     tracing::warn!(target: "net", "set nodelay failed: {:?}", err);
                 }
+                // Dual-stack listeners report IPv4 peers as IPv4-mapped IPv6 addresses.
+                let remote_addr =
+                    SocketAddr::new(remote_addr.ip().to_canonical(), remote_addr.port());
                 Poll::Ready(ListenerEvent::Incoming { stream, remote_addr })
             }
             Some(Err(err)) => Poll::Ready(ListenerEvent::Error(err)),
@@ -103,7 +106,7 @@ impl Stream for TcpListenerStream {
 mod tests {
     use super::*;
     use std::{
-        net::{Ipv4Addr, SocketAddrV4},
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4},
         pin::pin,
     };
     use tokio::macros::support::poll_fn;
@@ -127,5 +130,21 @@ mod tests {
         });
 
         let _ = TcpStream::connect(local_addr).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_incoming_ipv4_on_dual_stack_listener() {
+        let listener =
+            ConnectionListener::bind(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))).await.unwrap();
+        let port = listener.local_address().port();
+        let _stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+
+        let mut listener = pin!(listener);
+        let ListenerEvent::Incoming { remote_addr, .. } =
+            poll_fn(|cx| listener.as_mut().poll(cx)).await
+        else {
+            panic!("unexpected event")
+        };
+        assert_eq!(remote_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
     }
 }
