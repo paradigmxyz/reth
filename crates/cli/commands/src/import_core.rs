@@ -1,10 +1,10 @@
 //! Core import functionality without CLI dependencies.
 
-use alloy_primitives::{BlockNumber, B256};
+use alloy_primitives::B256;
 use futures::{FutureExt, StreamExt};
 use reth_config::Config;
 use reth_consensus::FullConsensus;
-use reth_db_api::{tables, transaction::DbTx};
+use reth_db_api::{cursor::DbCursorRO, tables, transaction::DbTx};
 use reth_downloaders::{
     bodies::bodies::BodiesDownloaderBuilder,
     file_client::{ChunkedFileReader, FileClient, DEFAULT_BYTE_LEN_CHUNK_CHAIN_FILE},
@@ -19,7 +19,7 @@ use reth_node_api::BlockTy;
 use reth_node_events::node::NodeEvent;
 use reth_provider::{
     providers::ProviderNodeTypes, BlockBodyIndicesProvider, BlockNumReader, HeaderProvider,
-    ProviderError, ProviderFactory, ProviderResult, StageCheckpointReader,
+    ProviderError, ProviderFactory, StageCheckpointReader,
 };
 use reth_prune::PruneModes;
 use reth_stages::{prelude::*, ControlFlow, Pipeline, StageId, StageSet};
@@ -108,7 +108,12 @@ where
 
     let provider = provider_factory.provider()?;
     let init_blocks = provider.tx_ref().entries::<tables::HeaderNumbers>()?;
-    let init_txns = next_tx_num_after(&provider, provider_factory.last_block_number()?)?;
+    // Read from the last stored body, because the header tip can be ahead of the bodies.
+    let init_txns = provider
+        .tx_ref()
+        .cursor_read::<tables::BlockBodyIndices>()?
+        .last()?
+        .map_or(0, |(_, indices)| indices.next_tx_num());
     drop(provider);
 
     let mut total_decoded_blocks = 0;
@@ -229,11 +234,12 @@ where
     let provider = provider_factory.provider()?;
     let total_imported_blocks = provider.tx_ref().entries::<tables::HeaderNumbers>()? - init_blocks;
     // A transaction counts as imported once the lookup stage has indexed its block. Saturates
-    // because a lookup checkpoint behind the initial tip means nothing new was indexed.
+    // because a lookup checkpoint behind the initial bodies means nothing new was indexed.
     let indexed_block =
         provider.get_stage_checkpoint(StageId::TransactionLookup)?.unwrap_or_default().block_number;
-    let total_imported_txns =
-        usize::try_from(next_tx_num_after(&provider, indexed_block)?.saturating_sub(init_txns))?;
+    let indexed_txns =
+        provider.block_body_indices(indexed_block)?.map_or(0, |indices| indices.next_tx_num());
+    let total_imported_txns = usize::try_from(indexed_txns.saturating_sub(init_txns))?;
 
     let result = ImportResult {
         total_decoded_blocks,
@@ -348,13 +354,4 @@ where
     let events = pipeline.events().map(Into::into);
 
     Ok((pipeline, events))
-}
-
-/// Returns the number of the first transaction after `block`, or zero if the block has no body
-/// indices.
-fn next_tx_num_after(
-    provider: &impl BlockBodyIndicesProvider,
-    block: BlockNumber,
-) -> ProviderResult<u64> {
-    Ok(provider.block_body_indices(block)?.map_or(0, |indices| indices.next_tx_num()))
 }
