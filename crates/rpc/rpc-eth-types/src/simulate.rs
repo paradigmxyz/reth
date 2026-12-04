@@ -163,6 +163,7 @@ impl ToRpcError for EthSimulateError {
 /// - validates that each block number and timestamp strictly increases relative to the parent and
 ///   prior simulated block;
 /// - rejects withdrawals overrides longer than the per-block limit;
+/// - rejects base fee overrides above `u64::MAX`, which a block header cannot hold;
 /// - inserts empty filler blocks for every gap in block numbers, so a request like `[block at
 ///   number N + k]` over a parent at `N` expands to `k - 1` empty blocks followed by the requested
 ///   one (per the execution-apis spec: "If the block number is increased more than `1` compared to
@@ -204,6 +205,14 @@ where
                 "withdrawals count {} exceeds limit {MAX_WITHDRAWALS_PER_PAYLOAD}",
                 withdrawals.len()
             )))
+        }
+
+        // The block header stores the base fee as `u64`, so a larger override is rejected instead
+        // of being clamped.
+        if overrides.base_fee.is_some_and(|base_fee| base_fee > U256::from(u64::MAX)) {
+            return Err(EthApiError::InvalidParams(
+                "baseFeePerGas override exceeds u64::MAX".to_string(),
+            ))
         }
 
         // Default block number to prev + 1 if not specified.
@@ -577,7 +586,9 @@ where
     // Per the eth_simulateV1 spec, unspecified fee fields default to 0 (not the block base fee),
     // matching geth's `CallDefaults` behavior. This lets simulation behave like a free-gas
     // `eth_call` when validation is off, and surfaces "max fee per gas less than block base fee"
-    // errors when validation is on with a real base fee.
+    // errors when validation is on with a real base fee. `complete_4844` needs a sidecar and
+    // `maxFeePerBlobGas`, so a blob call missing either is never buildable and takes this branch.
+    // Simulate blob calls usually have no sidecar.
     let _ = block_base_fee_per_gas;
     if tx.as_ref().output_tx_type_checked().is_none() {
         if tx_type.is_legacy() || tx_type.is_eip2930() {
@@ -593,6 +604,9 @@ where
             }
             if tx.as_ref().max_priority_fee_per_gas().is_none() {
                 tx.as_mut().set_max_priority_fee_per_gas(fee);
+            }
+            if tx_type.is_eip4844() {
+                tx.as_mut().max_fee_per_blob_gas.get_or_insert(0);
             }
         }
     }

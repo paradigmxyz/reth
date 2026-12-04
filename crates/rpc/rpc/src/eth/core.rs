@@ -1975,7 +1975,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn call_preserves_block_number_and_saturates_fee_overrides() {
+    async fn call_preserves_block_number_and_fee_overrides() {
         let contract = Address::repeat_byte(0xaa);
         let sender = Address::repeat_byte(0x11);
         let provider = MockEthProvider::default()
@@ -1994,38 +1994,39 @@ mod tests {
             },
         );
         let api = build_test_eth_api(provider);
-        // Return NUMBER, BASEFEE, and BLOBBASEFEE.
-        let overrides = EvmOverrides::state(Some(StateOverride::from_iter([(
-            contract,
-            AccountOverride {
-                code: Some(alloy_primitives::bytes!("43600052486020524a60405260606000f3")),
+        let request = TransactionRequest::default()
+            .with_from(sender)
+            .with_to(contract)
+            .with_gas_limit(100_000);
+        let fee = U256::from(u64::MAX) + U256::ONE;
+        for (request, fee, gas_price) in [
+            (TransactionRequest { gas_price: Some(1), ..request.clone() }, U256::MAX, U256::ONE),
+            // The gas price is derived from the fee cap and the base fee override.
+            (request.max_fee_per_gas(u128::MAX).max_priority_fee_per_gas(0), fee, fee),
+        ] {
+            // Return NUMBER, BASEFEE, BLOBBASEFEE, and GASPRICE.
+            let overrides = EvmOverrides::state(Some(StateOverride::from_iter([(
+                contract,
+                AccountOverride {
+                    code: Some(alloy_primitives::bytes!(
+                        "43600052486020524a6040523a60605260806000f3"
+                    )),
+                    ..Default::default()
+                },
+            )])))
+            .with_block(Box::new(BlockOverrides {
+                number: Some(U256::MAX),
+                base_fee: Some(fee),
+                blob_base_fee: Some(fee),
                 ..Default::default()
-            },
-        )])))
-        .with_block(Box::new(BlockOverrides {
-            number: Some(U256::MAX),
-            base_fee: Some(U256::MAX),
-            blob_base_fee: Some(U256::MAX),
-            ..Default::default()
-        }));
-        let result = EthCall::call(
-            &api,
-            TransactionRequest {
-                gas_price: Some(1),
-                ..TransactionRequest::default()
-                    .with_from(sender)
-                    .with_to(contract)
-                    .with_gas_limit(100_000)
-            },
-            None,
-            overrides,
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.len(), 96);
-        assert_eq!(U256::from_be_slice(&result[..32]), U256::MAX);
-        assert_eq!(U256::from_be_slice(&result[32..64]), U256::from(u64::MAX));
-        assert_eq!(U256::from_be_slice(&result[64..]), U256::from(u128::MAX));
+            }));
+            let result = EthCall::call(&api, request, None, overrides).await.unwrap();
+            assert_eq!(result.len(), 128);
+            assert_eq!(U256::from_be_slice(&result[..32]), U256::MAX);
+            assert_eq!(U256::from_be_slice(&result[32..64]), fee);
+            assert_eq!(U256::from_be_slice(&result[64..96]), fee);
+            assert_eq!(U256::from_be_slice(&result[96..]), gas_price);
+        }
     }
 
     #[tokio::test]
