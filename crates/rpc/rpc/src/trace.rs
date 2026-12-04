@@ -1,4 +1,4 @@
-use alloy_consensus::{constants::ETH_TO_WEI, BlockHeader as _};
+use alloy_consensus::BlockHeader as _;
 use alloy_eips::{BlockId, BlockNumHash};
 use alloy_primitives::{
     map::{HashMap, HashSet},
@@ -14,6 +14,7 @@ use alloy_rpc_types_trace::{
     parity::*,
     tracerequest::TraceCallRequest,
 };
+use evm2::block::ethereum::execution::{base_block_reward, block_reward, ommer_reward};
 use evm2_inspectors::{
     opcode::OpcodeGasInspector,
     storage::StorageInspector,
@@ -21,14 +22,14 @@ use evm2_inspectors::{
 };
 use futures::{FutureExt, StreamExt};
 use jsonrpsee::core::RpcResult;
-use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
+use reth_chainspec::ChainSpecProvider;
 use reth_evm::ConfigureEvm;
 use reth_primitives_traits::{BlockBody, BlockHeader};
 use reth_rpc_api::{TraceAddressIndex, TraceApiServer};
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_api::{
     helpers::{LoadTransaction, RequestTraceBudget, Trace, TraceExt},
-    CallManyRequest, FromEthApiError, RpcNodeCore,
+    BoundedCallMany, FromEthApiError, RpcNodeCore,
 };
 use reth_rpc_eth_types::{
     cache::db::apply_block_overrides, error::EthApiError, utils::CallManyBudget, EthConfig,
@@ -335,7 +336,7 @@ where
             return None
         }
 
-        base_block_reward(self.provider().chain_spec(), header.number())
+        base_block_reward(&self.provider().chain_spec(), header.number())
     }
 
     /// Extracts the reward traces for the given block:
@@ -757,18 +758,15 @@ where
     /// Handler for `trace_callMany`
     async fn trace_call_many(
         &self,
-        calls: CallManyRequest<Vec<(RpcTxReq<Eth::NetworkTypes>, HashSet<TraceType>)>>,
+        calls: BoundedCallMany<Vec<(RpcTxReq<Eth::NetworkTypes>, HashSet<TraceType>)>>,
         block_id: Option<BlockId>,
         state_overrides: Option<StateOverride>,
         block_overrides: Option<Box<BlockOverrides>>,
     ) -> RpcResult<Vec<TraceResults>> {
-        // Decoding is bounded by the call limit, so malformed input is rejected without waiting
-        // for a tracing permit.
-        let calls = calls.into_inner()?;
         let _permit = self.acquire_trace_permit().await;
         Self::trace_call_many(
             self,
-            calls,
+            calls.0,
             block_id,
             EvmOverrides::new(state_overrides, block_overrides),
         )
@@ -881,35 +879,6 @@ struct TraceApiInner<Eth> {
     blocking_task_guard: BlockingTaskGuard,
     // eth config settings
     eth_config: EthConfig,
-}
-
-pub(super) fn base_block_reward(spec: impl EthereumHardforks, block_number: u64) -> Option<u128> {
-    if spec.is_paris_active_at_block(block_number) {
-        return None
-    }
-    Some(base_block_reward_pre_merge(spec, block_number))
-}
-
-fn base_block_reward_pre_merge(spec: impl EthereumHardforks, block_number: u64) -> u128 {
-    if spec.is_constantinople_active_at_block(block_number) {
-        ETH_TO_WEI * 2
-    } else if spec.is_byzantium_active_at_block(block_number) {
-        ETH_TO_WEI * 3
-    } else {
-        ETH_TO_WEI * 5
-    }
-}
-
-pub(super) const fn block_reward(base_block_reward: u128, ommers: usize) -> u128 {
-    base_block_reward + (base_block_reward >> 5) * ommers as u128
-}
-
-pub(super) const fn ommer_reward(
-    base_block_reward: u128,
-    block_number: u64,
-    ommer_block_number: u64,
-) -> u128 {
-    ((8 + ommer_block_number - block_number) as u128 * base_block_reward) >> 3
 }
 
 /// Response type for storage tracing that contains all accessed storage slots
@@ -1414,7 +1383,7 @@ mod tests {
             assert!(response.get("error").is_none(), "{response}");
             assert_eq!(response["result"], serde_json::to_value(expected).unwrap());
         }
-        for (indices, data) in [
+        for (indices, message) in [
             (
                 serde_json::json!([0]),
                 "invalid type: integer `0`, expected a string at line 1 column 2",
@@ -1435,7 +1404,7 @@ mod tests {
             let response: serde_json::Value = serde_json::from_str(&response).unwrap();
             assert_eq!(
                 response["error"],
-                serde_json::json!({ "code": -32602, "message": "Invalid params", "data": data })
+                serde_json::json!({ "code": -32602, "message": message })
             );
         }
         assert!(api.trace_get(B256::ZERO, vec![]).await.unwrap().is_none());

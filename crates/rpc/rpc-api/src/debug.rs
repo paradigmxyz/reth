@@ -9,8 +9,8 @@ use alloy_rpc_types_trace::{
     geth::{GethDebugTracingCallOptions, GethDebugTracingOptions},
 };
 use evm2_inspectors::tracing::DebugTrace;
-use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-use reth_rpc_eth_api::CallManyRequest;
+use jsonrpsee::{core::RpcResult, proc_macros::rpc, ResponseStream};
+use reth_rpc_eth_api::BoundedCallMany;
 use reth_trie_common::{updates::TrieUpdates, ExecutionWitnessMode, HashedPostState};
 
 /// Debug rpc interface.
@@ -82,22 +82,30 @@ pub trait DebugApi<TxReq: RpcObject> {
     /// Similar to `debug_traceBlock`, `debug_traceBlockByHash` accepts a block hash and will replay
     /// the block that is already present in the database. For the second parameter see
     /// [`GethDebugTracingOptions`].
-    #[method(name = "traceBlockByHash")]
+    ///
+    /// The result is a list of [`TraceResult`]s, one per transaction. If the list exceeds 1 MiB,
+    /// HTTP sends each one as soon as its transaction is traced, so it aborts the response if a
+    /// later transaction fails.
+    #[method(name = "traceBlockByHash", streaming)]
     async fn debug_trace_block_by_hash(
         &self,
         block: B256,
         opts: Option<GethDebugTracingOptions>,
-    ) -> RpcResult<Vec<TraceResult<DebugTrace, String>>>;
+    ) -> RpcResult<ResponseStream>;
 
     /// Similar to `debug_traceBlockByHash`, `debug_traceBlockByNumber` accepts a block number
     /// [`BlockNumberOrTag`] and will replay the block that is already present in the database.
     /// For the second parameter see [`GethDebugTracingOptions`].
-    #[method(name = "traceBlockByNumber")]
+    ///
+    /// The result is a list of [`TraceResult`]s, one per transaction. If the list exceeds 1 MiB,
+    /// HTTP sends each one as soon as its transaction is traced, so it aborts the response if a
+    /// later transaction fails.
+    #[method(name = "traceBlockByNumber", streaming)]
     async fn debug_trace_block_by_number(
         &self,
         block: BlockNumberOrTag,
         opts: Option<GethDebugTracingOptions>,
-    ) -> RpcResult<Vec<TraceResult<DebugTrace, String>>>;
+    ) -> RpcResult<ResponseStream>;
 
     /// The `debug_traceTransaction` debugging method will attempt to run the transaction in the
     /// exact same manner as it was executed on the network. It will replay any transaction that
@@ -117,8 +125,8 @@ pub trait DebugApi<TxReq: RpcObject> {
     /// The block can optionally be specified either by hash or by number as
     /// the second argument.
     /// The trace can be configured similar to `debug_traceTransaction`,
-    /// see [`GethDebugTracingOptions`]. The method returns the same output as
-    /// `debug_traceTransaction`.
+    /// see [`GethDebugTracingOptions`]. A withdrawals block override, including an empty list,
+    /// returns `-32602`. The method returns the same output as `debug_traceTransaction`.
     #[method(name = "traceCall")]
     async fn debug_trace_call(
         &self,
@@ -145,7 +153,7 @@ pub trait DebugApi<TxReq: RpcObject> {
     #[method(name = "traceCallMany")]
     async fn debug_trace_call_many(
         &self,
-        bundles: CallManyRequest<Vec<Bundle<TxReq>>>,
+        bundles: BoundedCallMany<Vec<Bundle<TxReq>>>,
         state_context: Option<StateContext>,
         opts: Option<GethDebugTracingCallOptions>,
     ) -> RpcResult<Vec<Vec<DebugTrace>>>;

@@ -1,11 +1,11 @@
 use crate::blobstore::{
     cells::{merge_cells, missing_hashes},
-    BlobStore, BlobStoreCleanupStat, BlobStoreError, BlobStoreSize, BlobTxCellSidecar,
-    PooledBlobSidecar, RebuiltSidecars,
+    without_blobs, BlobStore, BlobStoreCleanupStat, BlobStoreError, BlobStoreSize,
+    BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
 };
 use alloy_eips::{
     eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
-    eip7594::{BlobCellMask, BlobTransactionSidecarVariant, Cell},
+    eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell},
 };
 use alloy_primitives::{
     map::{B256Map, B256Set},
@@ -113,9 +113,11 @@ struct InMemoryBlobStoreInner {
     store: RwLock<B256Map<Arc<BlobTransactionSidecarVariant>>>,
     // Sidecars that keep only some cells, for transactions not in `store`. Locked after `store`
     // when both are held.
-    cells: RwLock<B256Map<Arc<BlobTxCellSidecar>>>,
+    cells: RwLock<B256Map<Arc<BlobTransactionCellSidecar>>>,
     // Sidecars rebuilt from `cells`.
     rebuilt: RebuiltSidecars,
+    // Cells computed from the sidecars in `store`.
+    computed: ComputedCells,
     size_tracker: BlobStoreSize,
 }
 
@@ -134,7 +136,7 @@ impl InMemoryBlobStoreInner {
     }
 
     // Returns the cell sidecars with a blob in `hashes`.
-    fn cells_matching(&self, hashes: &B256Set) -> Vec<(B256, Arc<BlobTxCellSidecar>)> {
+    fn cells_matching(&self, hashes: &B256Set) -> Vec<(B256, Arc<BlobTransactionCellSidecar>)> {
         self.cells
             .read()
             .iter()
@@ -144,7 +146,11 @@ impl InMemoryBlobStoreInner {
     }
 
     // Removes the cell sidecar of `tx` and returns its size.
-    fn remove_cells(&self, cells: &mut B256Map<Arc<BlobTxCellSidecar>>, tx: &B256) -> usize {
+    fn remove_cells(
+        &self,
+        cells: &mut B256Map<Arc<BlobTransactionCellSidecar>>,
+        tx: &B256,
+    ) -> usize {
         self.rebuilt.remove(tx);
         cells.remove(tx).map(|cells| cells.size()).unwrap_or_default()
     }
@@ -186,7 +192,11 @@ impl BlobStore for InMemoryBlobStore {
         Ok(())
     }
 
-    fn insert_cells(&self, tx: B256, data: BlobTxCellSidecar) -> Result<(), BlobStoreError> {
+    fn insert_cells(
+        &self,
+        tx: B256,
+        data: BlobTransactionCellSidecar,
+    ) -> Result<(), BlobStoreError> {
         let store = self.inner.store.read();
         let mut cells = self.inner.cells.write();
         if !store.contains_key(&tx) && !cells.contains_key(&tx) {
@@ -201,6 +211,7 @@ impl BlobStore for InMemoryBlobStore {
         let mut store = self.inner.store.write();
         let mut cells = self.inner.cells.write();
         let sub = remove_size(&mut store, &tx) + self.inner.remove_cells(&mut cells, &tx);
+        self.inner.computed.remove(&tx);
         self.inner.size_tracker.sub_size(sub);
         self.inner.size_tracker.update_len(store.len() + cells.len());
         Ok(())
@@ -215,6 +226,7 @@ impl BlobStore for InMemoryBlobStore {
         let mut total_sub = 0;
         for tx in txs {
             total_sub += remove_size(&mut store, &tx) + self.inner.remove_cells(&mut cells, &tx);
+            self.inner.computed.remove(&tx);
         }
         self.inner.size_tracker.sub_size(total_sub);
         self.inner.size_tracker.update_len(store.len() + cells.len());
@@ -228,6 +240,22 @@ impl BlobStore for InMemoryBlobStore {
     // Retrieves the decoded blob data for the given transaction hash.
     fn get(&self, tx: B256) -> Result<Option<Arc<BlobTransactionSidecarVariant>>, BlobStoreError> {
         Ok(self.inner.get(&tx))
+    }
+
+    fn get_without_blobs(
+        &self,
+        tx: B256,
+    ) -> Result<Option<BlobTransactionSidecarEip7594>, BlobStoreError> {
+        let cells = {
+            // Hold the guard across both lookups so a move from cells to full is not missed.
+            let store = self.inner.store.read();
+            if let Some(sidecar) = store.get(&tx).cloned() {
+                drop(store);
+                return Ok(sidecar.as_eip7594().map(without_blobs))
+            }
+            self.inner.cells.read().get(&tx).cloned()
+        };
+        Ok(cells.map(|cells| cells.without_blobs()))
     }
 
     fn contains(&self, tx: B256) -> Result<bool, BlobStoreError> {
@@ -336,17 +364,19 @@ impl BlobStore for InMemoryBlobStore {
         cell_mask: BlobCellMask,
     ) -> Result<Option<Vec<Cell>>, BlobStoreError> {
         let Some(sidecar) = self.inner.store.read().get(&tx).cloned() else {
-            return Ok(self.inner.cells.read().get(&tx).and_then(|cells| cells.get_cells(cell_mask)))
+            return Ok(self
+                .inner
+                .cells
+                .read()
+                .get(&tx)
+                .and_then(|cells| cells.matching_cells(cell_mask)))
         };
 
         let Some(sidecar) = sidecar.as_eip7594() else {
             return Ok(None);
         };
 
-        sidecar
-            .compute_matching_cells(cell_mask)
-            .map(Some)
-            .map_err(|err| BlobStoreError::Other(Box::new(err)))
+        self.inner.computed.matching_cells(tx, sidecar, cell_mask)
     }
 
     fn data_size_hint(&self) -> Option<usize> {
@@ -490,6 +520,25 @@ mod tests {
             .unwrap();
 
         assert_eq!(store.get_cells(tx_hash, cell_mask).unwrap(), Some(expected));
+    }
+
+    #[test]
+    fn mem_deletes_drop_computed_cells() {
+        let store = InMemoryBlobStore::default();
+        let (sidecar, _, _) = eip7594_single_blob_sidecar();
+        let (first, second) = (B256::random(), B256::random());
+        store.insert_all(vec![(first, sidecar.clone().into()), (second, sidecar.into())]).unwrap();
+
+        // A parity column, so the cells are computed and cached.
+        let mask = BlobCellMask::from_bits(1 << 100);
+        store.get_cells(first, mask).unwrap().unwrap();
+        store.get_cells(second, mask).unwrap().unwrap();
+        assert_eq!(store.inner.computed.cache.lock().cells.len(), 2);
+
+        store.delete(first).unwrap();
+        assert!(!store.inner.computed.cache.lock().cells.contains(&first));
+        store.delete_all(vec![second]).unwrap();
+        assert!(store.inner.computed.cache.lock().cells.is_empty());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use reth_storage_errors::provider::ProviderResult;
 use reth_trie_common::{
     updates::{StorageTrieUpdatesSorted, TrieUpdates, TrieUpdatesSorted},
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
-    MultiProof, MultiProofTargets, MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInput,
+    MultiProofTargetsV2, StorageMultiProof, StorageProof,
 };
 
 /// A type that can compute the state root of a given post state.
@@ -20,23 +20,11 @@ pub trait StateRootProvider {
     /// computation.
     fn state_root(&self, hashed_state: HashedPostState) -> ProviderResult<B256>;
 
-    /// Returns the state root of the `HashedPostState` on top of the current state but reuses the
-    /// intermediate nodes to speed up the computation. It's up to the caller to construct the
-    /// prefix sets and inform the provider of the trie paths that have changes.
-    fn state_root_from_nodes(&self, input: TrieInput) -> ProviderResult<B256>;
-
     /// Returns the state root of the `HashedPostState` on top of the current state with trie
     /// updates to be committed to the database.
     fn state_root_with_updates(
         &self,
         hashed_state: HashedPostState,
-    ) -> ProviderResult<(B256, TrieUpdates)>;
-
-    /// Returns state root and trie updates.
-    /// See [`StateRootProvider::state_root_from_nodes`] for more info.
-    fn state_root_from_nodes_with_updates(
-        &self,
-        input: TrieInput,
     ) -> ProviderResult<(B256, TrieUpdates)>;
 }
 
@@ -142,25 +130,11 @@ pub type StorageRangeResult = ProviderResult<Option<RangeResponse<(B256, U256)>>
 /// A reusable state range view resolved for a specific state root.
 pub type StateRangeView = Box<dyn StateRangeProvider + Send + 'static>;
 
-/// A type that can generate state proof on top of a given post state.
+/// A type that can generate state proofs and execution witnesses.
 #[auto_impl::auto_impl(&, Box, Arc)]
 pub trait StateProofProvider {
-    /// Get account and storage proofs of target keys in the `HashedPostState`
-    /// on top of the current state.
-    fn proof(
-        &self,
-        input: TrieInput,
-        address: Address,
-        slots: &[B256],
-    ) -> ProviderResult<AccountProof>;
-
-    /// Generate [`MultiProof`] for target hashed account and corresponding
-    /// hashed storage slot keys.
-    fn multiproof(
-        &self,
-        input: TrieInput,
-        targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof>;
+    /// Get account and storage proofs for the target keys against the provider's state.
+    fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof>;
 
     /// Generate a V2 decoded multiproof for target hashed accounts and storage slots against the
     /// provider's state.
@@ -177,10 +151,9 @@ pub trait StateProofProvider {
         requires_masks: bool,
     ) -> ProviderResult<DecodedMultiProofV2>;
 
-    /// Get trie witness for provided state using the given witness generation mode.
+    /// Get a trie witness for applying the target state on top of the provider's state.
     fn witness(
         &self,
-        input: TrieInput,
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> ProviderResult<Vec<Bytes>>;

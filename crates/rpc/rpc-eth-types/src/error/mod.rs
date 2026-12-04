@@ -112,7 +112,7 @@ pub enum EthApiError {
     #[error("excess blob gas missing in the EVM's environment after Cancun")]
     ExcessBlobGasNotSet,
     /// Thrown when a call or transaction request (`eth_call`, `eth_estimateGas`,
-    /// `eth_sendTransaction`) contains conflicting fields (legacy, EIP-1559)
+    /// `eth_sendTransaction`, `eth_simulateV1`) contains conflicting fields (legacy, EIP-1559).
     #[error("both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified")]
     ConflictingFeeFieldsInRequest,
     /// Errors related to invalid transactions
@@ -853,7 +853,9 @@ impl RpcInvalidTransactionError {
             Self::NonceTooLow { .. } |
             Self::NonceTooHigh { .. } |
             Self::FeeCapTooLow |
-            Self::FeeCapVeryHigh => EthRpcErrorCode::InvalidInput.code(),
+            Self::FeeCapVeryHigh |
+            Self::BlobTransactionMissingBlobHashes |
+            Self::TxTypeNotSupported => EthRpcErrorCode::InvalidInput.code(),
             Self::Revert(_) => EthRpcErrorCode::ExecutionError.code(),
             _ => EthRpcErrorCode::TransactionRejected.code(),
         }
@@ -979,6 +981,10 @@ impl std::fmt::Display for RevertError {
         if !self.output.is_empty() &&
             let Some(reason) = RevertReason::decode(&self.output)
         {
+            // Match geth's panic messages, such as `assert(false)` for panic code 0x01.
+            if let Some(panic) = reason.as_contract_error().and_then(|err| err.as_panic()) {
+                return write!(f, ": {}", panic.as_geth_str())
+            }
             let error = reason.to_string();
             let mut error = error.as_str();
             if reason.is_revert() {
@@ -1172,7 +1178,7 @@ pub enum SignError {
 mod tests {
     use super::*;
     use alloy_primitives::b256;
-    use alloy_sol_types::{Revert, SolError};
+    use alloy_sol_types::{Panic, Revert, SolError};
     use reth_errors::ProviderError;
 
     #[test]
@@ -1390,5 +1396,18 @@ mod tests {
         assert_eq!(err.code(), 3);
         assert_eq!(err.message(), "execution reverted");
         assert_eq!(err.data().unwrap().get(), "\"0x\"");
+    }
+
+    #[test]
+    fn revert_err_display_panic_matches_geth() {
+        for (code, message) in [
+            (0x01, "execution reverted: assert(false)"),
+            (0x11, "execution reverted: arithmetic underflow or overflow"),
+            (0x99, "execution reverted: unknown panic code: 0x99"),
+        ] {
+            let panic = Panic { code: U256::from(code) };
+            let err = RevertError::new(panic.abi_encode().into());
+            assert_eq!(err.to_string(), message);
+        }
     }
 }

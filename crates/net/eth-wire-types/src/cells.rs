@@ -240,9 +240,7 @@ pub struct GetCells {
 impl GetCells {
     /// Returns the requested indices at a transaction position, interpreting the wire bitvector.
     pub fn cell_mask(&self, index: usize) -> Option<BlobCellMask> {
-        self.cell_mask
-            .mask_at(index)
-            .map(|mask| BlobCellMask::from_bits(u128::from_le_bytes(mask.into())))
+        self.cell_mask.mask_at(index).map(BlobCellMask::new)
     }
 
     /// Builds an adaptive request from one mask per hash, choosing shared for uniform masks.
@@ -388,11 +386,11 @@ impl Cells {
                 .cell_mask
                 .mask_at(request_index)
                 .ok_or(Error::Custom("invalid cell mask identifier"))?;
-            let bits = u128::from_le_bytes(mask.into());
-            if bits & !u128::from_le_bytes(requested.into()) != 0 {
+            let mask = BlobCellMask::new(mask);
+            if !mask.is_subset_of(BlobCellMask::new(requested)) {
                 return Err(Error::Custom("unrequested cell index"))
             }
-            let count = bits.count_ones() as usize;
+            let count = mask.count();
             if (count == 0 && !self.cells[index].is_empty()) ||
                 (count != 0 &&
                     (self.cells[index].is_empty() ||

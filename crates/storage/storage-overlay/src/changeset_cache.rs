@@ -10,6 +10,7 @@
 use crate::{database_state_frontiers, OverlayBuilder, OverlayManager, OverlayStateProvider};
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{map::B256Map, BlockNumber, B256};
+// Shared with native database unwind and engine persistence; those callers are not simulated.
 use parking_lot::RwLock;
 use reth_metrics::{
     metrics::{Counter, Gauge},
@@ -320,6 +321,133 @@ impl ChangesetCache {
                 format!("block hash not found for block number {}", end_block),
             ))
         })?;
+        if let Some(accumulated_reverts) =
+            self.get_cached_range(provider, range, end_block_hash, write_reverts_to_cache)?
+        {
+            return Ok(accumulated_reverts)
+        }
+
+        warn!(
+            target: "trie::changeset_cache",
+            start_block,
+            end_block,
+            "Changeset cache MISS in range, falling back to aggregate DB-based computation"
+        );
+
+        let finish_builder = finish_builder();
+        let finish_state = finish_builder.parent_state().cloned();
+        let overlay = finish_builder.with_no_reverts().build_state_trie_overlay_at_frontiers(
+            provider,
+            partial_state_trie,
+            finish,
+            true,
+        )?;
+
+        // Forward updates are a best-effort optimization to speed up compute_range_trie_changesets,
+        // missing blocks do not affect correctness.
+        let mut forward_updates = finish_state
+            .iter()
+            .flat_map(|state| state.chain())
+            .take_while(|state| state.number() >= start_block)
+            .map(|state| (state.number(), state.block_ref().trie_updates()))
+            .collect::<Vec<_>>();
+        forward_updates.reverse();
+
+        let state_trie_provider = OverlayStateProvider::<&P, N>::new_with_state_trie(
+            provider,
+            overlay,
+            provider.cached_storage_settings().is_v2(),
+        );
+
+        // Reverts for the blocks above the range rebuild the trie at its end. Reuse them from the
+        // cache, so walking a reorg down one block at a time rewinds each block once rather than
+        // rewinding every block above it again.
+        let suffix_reverts = if end_block < finish.number {
+            let suffix_range = (end_block + 1)..=finish.number;
+            let suffix_reverts = match self.get_cached_range(
+                provider,
+                suffix_range.clone(),
+                finish.hash,
+                write_reverts_to_cache,
+            )? {
+                Some(suffix_reverts) => suffix_reverts,
+                None => {
+                    let suffix_reverts = Arc::new(reth_trie_db::compute_range_trie_changesets(
+                        provider,
+                        &state_trie_provider,
+                        &forward_updates,
+                        suffix_range,
+                        finish.number,
+                    )?);
+                    if write_reverts_to_cache {
+                        self.inner.write().insert(
+                            ChangesetRangeKey::new(end_block + 1, finish.number, finish.hash),
+                            Arc::clone(&suffix_reverts),
+                        );
+                    }
+                    suffix_reverts
+                }
+            };
+            Some(suffix_reverts)
+        } else {
+            None
+        };
+
+        let accumulated_reverts =
+            Arc::new(reth_trie_db::compute_range_trie_changesets_with_suffix(
+                provider,
+                &state_trie_provider,
+                &forward_updates,
+                start_block..=end_block,
+                finish.number,
+                suffix_reverts.as_deref(),
+            )?);
+
+        let elapsed = timer.elapsed();
+
+        let num_account_nodes = accumulated_reverts.account_nodes_ref().len();
+        let num_storage_tries = accumulated_reverts.storage_tries_ref().len();
+
+        debug!(
+            target: "trie::changeset_cache",
+            ?elapsed,
+            start_block,
+            end_block,
+            ?end_block_hash,
+            num_blocks = end_block.saturating_sub(start_block).saturating_add(1),
+            num_account_nodes,
+            num_storage_tries,
+            "Finished accumulating trie reverts for block range"
+        );
+
+        if write_reverts_to_cache {
+            self.inner.write().insert(
+                ChangesetRangeKey::new(start_block, end_block, end_block_hash),
+                Arc::clone(&accumulated_reverts),
+            );
+        }
+
+        Ok(accumulated_reverts)
+    }
+
+    /// Returns the trie reverts for `range` when the cache can serve them without computing.
+    ///
+    /// Tries the range itself, then the range one block shorter at its start plus that block,
+    /// then every block of the range one by one. Retains a range it assembled when
+    /// `write_reverts_to_cache` is set.
+    fn get_cached_range<P>(
+        &self,
+        provider: &P,
+        range: RangeInclusive<BlockNumber>,
+        end_block_hash: B256,
+        write_reverts_to_cache: bool,
+    ) -> ProviderResult<Option<Arc<TrieUpdatesSorted>>>
+    where
+        P: BlockNumReader,
+    {
+        let start_block = *range.start();
+        let end_block = *range.end();
+        let timer = Instant::now();
         let range_key = ChangesetRangeKey::new(start_block, end_block, end_block_hash);
 
         if let Some(accumulated_reverts) = self.inner.read().get(&range_key) {
@@ -335,7 +463,35 @@ impl ChangesetCache {
                 "Changeset cache HIT for block range"
             );
 
-            return Ok(accumulated_reverts)
+            return Ok(Some(accumulated_reverts))
+        }
+
+        // A range assembled while walking a reorg down usually extends the one assembled for the
+        // block above it by a single block.
+        if start_block < end_block {
+            let start_block_hash = block_hash_or_err(provider, start_block)?;
+            let newer_key = ChangesetRangeKey::new(start_block + 1, end_block, end_block_hash);
+            let start_key = ChangesetRangeKey::single(start_block, start_block_hash);
+            let inner = self.inner.read();
+            if let Some(newer) = inner.peek(&newer_key) &&
+                let Some(oldest) = inner.peek(&start_key)
+            {
+                drop(inner);
+                // `merge_slice` gives precedence to earlier items, so pass the oldest first.
+                let accumulated_reverts =
+                    Arc::new(TrieUpdatesSorted::merge_slice(&[oldest, newer]));
+                debug!(
+                    target: "trie::changeset_cache",
+                    elapsed = ?timer.elapsed(),
+                    start_block,
+                    end_block,
+                    "Extended cached trie reverts by one block"
+                );
+                if write_reverts_to_cache {
+                    self.inner.write().insert(range_key, Arc::clone(&accumulated_reverts));
+                }
+                return Ok(Some(accumulated_reverts))
+            }
         }
 
         let mut cached_reverts =
@@ -347,12 +503,7 @@ impl ChangesetCache {
             let block_hash = if block_number == end_block {
                 end_block_hash
             } else {
-                provider.block_hash(block_number)?.ok_or_else(|| {
-                    ProviderError::other(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("block hash not found for block number {}", block_number),
-                    ))
-                })?
+                block_hash_or_err(provider, block_number)?
             };
 
             debug!(
@@ -394,72 +545,24 @@ impl ChangesetCache {
             if write_reverts_to_cache {
                 self.inner.write().insert(range_key, Arc::clone(&accumulated_reverts));
             }
-            return Ok(accumulated_reverts)
+            return Ok(Some(accumulated_reverts))
         }
 
-        warn!(
-            target: "trie::changeset_cache",
-            start_block,
-            end_block,
-            "Changeset cache MISS in range, falling back to aggregate DB-based computation"
-        );
-
-        let finish_builder = finish_builder();
-        let finish_state = finish_builder.parent_state().cloned();
-        let overlay = finish_builder.with_no_reverts().build_state_trie_overlay_at_frontiers(
-            provider,
-            partial_state_trie,
-            finish,
-            true,
-        )?;
-
-        // Forward updates are a best-effort optimization to speed up compute_range_trie_changesets,
-        // missing blocks do not affect correctness.
-        let mut forward_updates = finish_state
-            .iter()
-            .flat_map(|state| state.chain())
-            .take_while(|state| state.number() >= start_block)
-            .map(|state| (state.number(), state.block_ref().trie_updates()))
-            .collect::<Vec<_>>();
-        forward_updates.reverse();
-
-        let state_trie_provider = OverlayStateProvider::<&P, N>::new_with_state_trie(
-            provider,
-            overlay,
-            provider.cached_storage_settings().is_v2(),
-        );
-
-        let accumulated_reverts = Arc::new(reth_trie_db::compute_range_trie_changesets(
-            provider,
-            &state_trie_provider,
-            &forward_updates,
-            start_block..=end_block,
-            finish.number,
-        )?);
-
-        let elapsed = timer.elapsed();
-
-        let num_account_nodes = accumulated_reverts.account_nodes_ref().len();
-        let num_storage_tries = accumulated_reverts.storage_tries_ref().len();
-
-        debug!(
-            target: "trie::changeset_cache",
-            ?elapsed,
-            start_block,
-            end_block,
-            ?end_block_hash,
-            num_blocks = end_block.saturating_sub(start_block).saturating_add(1),
-            num_account_nodes,
-            num_storage_tries,
-            "Finished accumulating trie reverts for block range"
-        );
-
-        if write_reverts_to_cache {
-            self.inner.write().insert(range_key, Arc::clone(&accumulated_reverts));
-        }
-
-        Ok(accumulated_reverts)
+        Ok(None)
     }
+}
+
+/// Returns the canonical hash of `block_number`, or an error when it is unknown.
+fn block_hash_or_err<P: BlockNumReader>(
+    provider: &P,
+    block_number: BlockNumber,
+) -> ProviderResult<B256> {
+    provider.block_hash(block_number)?.ok_or_else(|| {
+        ProviderError::other(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("block hash not found for block number {}", block_number),
+        ))
+    })
 }
 
 /// Cache key for one contiguous range of canonical trie changesets.
@@ -564,6 +667,11 @@ impl ChangesetCacheInner {
         }
     }
 
+    /// Returns the entry for `key` without counting a hit or miss.
+    fn peek(&self, key: &ChangesetRangeKey) -> Option<Arc<TrieUpdatesSorted>> {
+        self.entries.get(key).cloned()
+    }
+
     fn insert(&mut self, key: ChangesetRangeKey, changesets: Arc<TrieUpdatesSorted>) {
         debug!(
             target: "trie::changeset_cache",
@@ -576,6 +684,21 @@ impl ChangesetCacheInner {
 
         if is_new_entry {
             self.range_starts.entry(key.start_block).or_default().push(key);
+        }
+
+        // A multi-block range supersedes the range one block shorter at its start, which a reorg
+        // walking down would otherwise leave behind for every block. Single-block entries stay.
+        if key.start_block + 1 < key.end_block {
+            let superseded =
+                ChangesetRangeKey::new(key.start_block + 1, key.end_block, key.end_block_hash);
+            if self.entries.remove(&superseded).is_some() &&
+                let Some(keys) = self.range_starts.get_mut(&superseded.start_block)
+            {
+                keys.retain(|k| *k != superseded);
+                if keys.is_empty() {
+                    self.range_starts.remove(&superseded.start_block);
+                }
+            }
         }
 
         // Update size metric
@@ -1384,7 +1507,14 @@ mod tests {
             })
             .unwrap();
         assert_eq!(*block_changesets, legacy_compute_block_trie_changesets(&*provider, 2));
-        assert_eq!(cache.inner.read().entries.len(), 2);
+        // Block 3's reverts were computed to rebuild the trie at block 2, and are kept for the
+        // next block down.
+        assert_eq!(cache.inner.read().entries.len(), 3);
+        assert!(cache
+            .inner
+            .read()
+            .entries
+            .contains_key(&ChangesetRangeKey::single(3, finish.hash)));
     }
 
     #[reth_concurrency::test]
