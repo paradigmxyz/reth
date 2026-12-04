@@ -66,7 +66,7 @@
 //!    category (2.) and become pending.
 
 use crate::{
-    blobstore::{BlobStore, PooledBlobSidecar},
+    blobstore::{BlobCellAvailability, BlobStore, PooledBlobSidecar},
     error::{PoolError, PoolErrorKind, PoolResult},
     identifier::{SenderId, SenderIdentifiers, TransactionId},
     metrics::BlobStoreMetrics,
@@ -602,6 +602,9 @@ where
     /// Returns the outcome and optionally metadata to be processed after the pool lock is
     /// released.
     ///
+    /// A full sidecar for a transaction pooled as a sample is pushed to `upgrades` with the
+    /// sample's availability, to be stored after the pool lock is released.
+    ///
     /// Note: this is only used internally by [`Self::add_transactions()`], all new transaction(s)
     /// come in through that function, either as a batch or `std::iter::once`.
     fn add_transaction(
@@ -610,6 +613,7 @@ where
         origin: TransactionOrigin,
         tx: TransactionValidationOutcome<T::Transaction>,
         timestamp: Instant,
+        upgrades: &mut Vec<(TxHash, PooledBlobSidecar, BlobCellAvailability)>,
     ) -> (PoolResult<AddedTransactionOutcome>, Option<AddedTransactionMeta<T::Transaction>>) {
         match tx {
             TransactionValidationOutcome::Valid {
@@ -646,7 +650,22 @@ where
 
                 let added = match pool.add_transaction(tx, balance, state_nonce, bytecode_hash) {
                     Ok(added) => added,
-                    Err(err) => return (Err(err), None),
+                    Err(err) => {
+                        if matches!(err.kind, PoolErrorKind::AlreadyImported) &&
+                            let Some(sidecar) = blob_sidecar &&
+                            sidecar.cells().is_none() &&
+                            sidecar.availability().is_full() &&
+                            let Some(sample) = pool
+                                .get(&err.hash)
+                                .and_then(|pooled| {
+                                    pooled.transaction.blob_cell_availability().cloned()
+                                })
+                                .filter(|availability| !availability.is_full())
+                        {
+                            upgrades.push((err.hash, sidecar, sample));
+                        }
+                        return (Err(err), None)
+                    }
                 };
                 // Hide samples from announcements until their cells have been stored.
                 if let Some(sidecar) = &blob_sidecar &&
@@ -711,6 +730,7 @@ where
     ) -> Vec<PoolResult<AddedTransactionOutcome>> {
         let transactions = transactions.into_iter();
         let mut added_metas = Vec::with_capacity(transactions.size_hint().0);
+        let mut upgrades = Vec::new();
 
         // Collect results and metadata while holding the pool write lock
         let (mut results, added_metas, discarded) = {
@@ -719,7 +739,8 @@ where
 
             let results = transactions
                 .map(|(origin, tx)| {
-                    let (result, meta) = self.add_transaction(&mut pool, origin, tx, timestamp);
+                    let (result, meta) =
+                        self.add_transaction(&mut pool, origin, tx, timestamp, &mut upgrades);
 
                     // Only collect metadata for successful insertions
                     if result.is_ok() &&
@@ -746,6 +767,13 @@ where
 
         for meta in added_metas {
             self.on_added_transaction(meta);
+        }
+
+        for (hash, sidecar, sample) in upgrades {
+            self.on_new_blob_sidecar(&hash, &sidecar);
+            if self.insert_blob(hash, sidecar) {
+                sample.set_full();
+            }
         }
 
         if !discarded.is_empty() {
@@ -1386,8 +1414,8 @@ where
         self.pool.read().is_exceeded()
     }
 
-    /// Inserts a blob transaction into the blob store
-    fn insert_blob(&self, hash: TxHash, mut blob: PooledBlobSidecar) {
+    /// Inserts a blob transaction into the blob store, returning whether it was stored.
+    fn insert_blob(&self, hash: TxHash, mut blob: PooledBlobSidecar) -> bool {
         debug!(target: "txpool", "[{:?}] storing blob sidecar", hash);
         let result = match blob.take_cells() {
             Some(cells) => {
@@ -1398,11 +1426,12 @@ where
             }
             None => self.blob_store.insert(hash, blob),
         };
-        if let Err(err) = result {
+        if let Err(err) = &result {
             warn!(target: "txpool", %err, "[{:?}] failed to insert blob", hash);
             self.blob_store_metrics.blobstore_failed_inserts.increment(1);
         }
         self.update_blob_store_metrics();
+        result.is_ok()
     }
 
     /// Delete a blob from the blob store
@@ -2229,6 +2258,68 @@ mod tests {
             assert_eq!(blob_store.get(hash).unwrap(), None);
             assert!(matches!(sidecars.try_recv(), Err(TryRecvError::Empty)));
         }
+    }
+
+    #[test]
+    fn full_sidecar_replaces_pooled_sample() {
+        let mask = BlobCellMask::from_bits(0b11);
+        let cells = BlobTransactionCellSidecar::new(
+            vec![Bytes48::repeat_byte(2)],
+            vec![Bytes48::repeat_byte(3); CELLS_PER_EXT_BLOB],
+            vec![Cell::repeat_byte(4); mask.count()],
+            mask,
+        )
+        .unwrap();
+        let full = BlobTransactionSidecarVariant::Eip7594(BlobTransactionSidecarEip7594::new(
+            vec![Blob::repeat_byte(1)],
+            vec![Bytes48::repeat_byte(2)],
+            vec![Bytes48::repeat_byte(3); CELLS_PER_EXT_BLOB],
+        ));
+        let body = TxEip4844 {
+            max_fee_per_gas: MIN_PROTOCOL_BASE_FEE.into(),
+            blob_versioned_hashes: cells.versioned_hashes().collect(),
+            ..Default::default()
+        };
+        let tx = TxEip4844WithSidecar { tx: body, sidecar: cells.without_blobs().into() }
+            .into_signed(Signature::test_signature());
+        let tx = EthPooledTransaction::from_pooled(Recovered::new_unchecked(
+            PooledTransactionVariant::Eip4844(tx),
+            Address::ZERO,
+        ));
+        let hash = *tx.hash();
+        let pool = PoolInner::new(
+            OkValidator::default(),
+            CoinbaseTipOrdering::default(),
+            InMemoryBlobStore::default(),
+            PoolConfig::default(),
+        );
+        let add = |sidecar: PooledBlobSidecar| {
+            let mut tx = tx.clone();
+            assert!(tx.set_blob_sidecar(sidecar.clone()));
+            pool.add_transactions(
+                TransactionOrigin::External,
+                [TransactionValidationOutcome::Valid {
+                    balance: *tx.cost(),
+                    state_nonce: 0,
+                    bytecode_hash: None,
+                    transaction: ValidTransaction::ValidWithSidecar { transaction: tx, sidecar },
+                    propagate: true,
+                    authorities: None,
+                }],
+            )
+            .pop()
+            .unwrap()
+        };
+
+        assert_eq!(add(PooledBlobSidecar::from_cells(cells)).unwrap().hash, hash);
+        assert_eq!(pool.blob_store().get(hash).unwrap(), None);
+        let pooled = pool.get(&hash).unwrap();
+        assert_eq!(pooled.transaction.blob_cell_availability().unwrap().get(), mask);
+
+        let err = add(PooledBlobSidecar::from(full.clone())).unwrap_err();
+        assert!(matches!(err.kind, PoolErrorKind::AlreadyImported));
+        assert_eq!(pool.blob_store().get(hash).unwrap(), Some(Arc::new(full)));
+        assert!(pooled.transaction.blob_cell_availability().unwrap().is_full());
     }
 
     #[test]
