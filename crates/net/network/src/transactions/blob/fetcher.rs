@@ -418,8 +418,8 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         } else {
             false
         };
-        // A peer that sent no target columns is dropped, while one that did keeps its place, so
-        // the rest isn't asked from a peer that could poison it.
+        // A peer that sent no target columns isn't asked again, while one that did keeps its
+        // place. The cells either sent are still checked with the rest.
         if !progressed {
             pending.providers.retain(|(provider, _)| *provider != peer);
         }
