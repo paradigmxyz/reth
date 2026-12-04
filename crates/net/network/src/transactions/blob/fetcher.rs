@@ -422,7 +422,8 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     fn on_response(&mut self, hash: B256, peer: PeerId, id: u64, response: Option<Cells>) {
         // A reply to a fetch that expired since only belongs to that fetch.
         let Some(pending) = self.pending.get_mut(&hash) else { return };
-        if pending.state != State::Requested(id) {
+        let State::Requested(request, asked) = pending.state else { return };
+        if request != id {
             return
         }
         pending.state = State::Idle;
@@ -438,12 +439,13 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             if pending.role == Role::Provider {
                 pending.tx.retain(DATA_COLUMNS);
             }
-            stored && mask.intersection(pending.role.target()).count() > 0
+            stored && mask.intersection(asked).count() > 0
         } else {
             false
         };
-        // A peer that sent no target columns isn't asked again, while one that did keeps its
-        // place. The cells either sent are still checked with the rest.
+        // A peer that sent none of the target columns it was asked for isn't asked again, while one
+        // that did keeps its place, even if the target changed since. The cells either sent are
+        // still checked with the rest.
         if !progressed {
             pending.providers.retain(|(provider, _)| *provider != peer);
         }
@@ -519,13 +521,13 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                     response: tx,
                 };
                 peers.get(&peer)?.request_tx.try_send(request).ok()?;
-                Some((peer, rx))
+                Some((peer, requested, rx))
             });
-            let Some((peer, rx)) = sent else { continue };
+            let Some((peer, requested, rx)) = sent else { continue };
             *self.requests_by_peer.entry(peer).or_default() += 1;
             let id = self.next_request_id;
             self.next_request_id += 1;
-            pending.state = State::Requested(id);
+            pending.state = State::Requested(id, requested.intersection(pending.role.target()));
             queued = true;
             self.requests.push(Box::pin(async move {
                 let response = tokio::time::timeout(REQUEST_TIMEOUT, rx)
@@ -673,8 +675,8 @@ impl<T: PoolTransaction> Pending<T> {
 enum State {
     // Nothing: its cells can be requested.
     Idle,
-    // The reply to the `GetCells` request with this id.
-    Requested(u64),
+    // The reply to the `GetCells` request with this id, for these target columns.
+    Requested(u64, BlobCellMask),
     // The check of its cells.
     Verifying,
 }
@@ -917,7 +919,7 @@ mod tests {
             pending.role =
                 Role::Sampler { custody, extra: BlobCellMask::from_bits(1), available: true };
             assert!(fetcher.body(low_peer, tx));
-            fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(1);
+            fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(1, custody);
             fetcher.on_response(hash, full, 1, Some(reply(hash, &cells, custody)));
             fetcher.drop_peer(&full);
             let Some(high) = high else {
@@ -930,6 +932,21 @@ mod tests {
             let candidates = pending.candidates(&mut rand::rng()).collect::<Vec<_>>();
             assert_eq!(candidates, [(low_peer, low), (high_peer, high)]);
         }
+
+        // A custody reply in flight when its sample switches still keeps its peer's place.
+        let (tx, cells) = blob_tx_without_blobs(3);
+        let hash = *tx.hash();
+        let holder = PeerId::random();
+        fetcher.announce(hash, holder, custody.union(DATA_COLUMNS));
+        fetcher.announce(hash, full, BlobCellMask::ALL);
+        fetcher.pending.get_mut(&hash).unwrap().role =
+            Role::Sampler { custody, extra: BlobCellMask::from_bits(1), available: true };
+        assert!(fetcher.body(holder, tx));
+        fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(2, custody);
+        fetcher.drop_peer(&full);
+        assert_eq!(fetcher.pending[&hash].role, Role::Provider);
+        fetcher.on_response(hash, holder, 2, Some(reply(hash, &cells, custody)));
+        assert_eq!(fetcher.pending[&hash].providers, [(holder, custody.union(DATA_COLUMNS))]);
     }
 
     #[tokio::test]
@@ -994,13 +1011,13 @@ mod tests {
         let hash = *tx.hash();
         let (first, second) = (PeerId::random(), PeerId::random());
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        let role = sample_role(BlobCellMask::from_bits(0b11 << 70));
         fetcher.announce(hash, first, BlobCellMask::ALL);
-        fetcher.pending.get_mut(&hash).unwrap().role =
-            sample_role(BlobCellMask::from_bits(0b11 << 70));
+        fetcher.pending.get_mut(&hash).unwrap().role = role;
         fetcher.announce(hash, second, BlobCellMask::ALL);
         assert!(fetcher.body(first, tx));
         // A retry's extra column alone brings nothing missing, so the other provider is asked next.
-        fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(0);
+        fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(0, role.target());
         fetcher.on_response(
             hash,
             first,
@@ -1186,7 +1203,7 @@ mod tests {
         let hash = *ready.hash();
         let pending = fetcher.pending.get_mut(&hash).unwrap();
         pending.created -= Duration::from_secs(1);
-        pending.state = State::Requested(0);
+        pending.state = State::Requested(0, DATA_COLUMNS);
         fetcher.on_response(hash, holder, 0, Some(reply(hash, &cells, DATA_COLUMNS)));
         let new_size = UnverifiedBlobTx::default().body(other, new.clone(), usize::MAX).unwrap();
         let others = MAX_BUFFERED_BYTES - fetcher.bytes - new_size + 1;
@@ -1242,7 +1259,7 @@ mod tests {
         // The reply to the expired fetch's request is ignored.
         stale.send(Ok(reply(hash, &cells, DATA_COLUMNS))).unwrap();
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
-        assert!(matches!(fetcher.pending[&hash].state, State::Requested(_)));
+        assert!(matches!(fetcher.pending[&hash].state, State::Requested(..)));
         current.send(Ok(reply(hash, &cells, DATA_COLUMNS))).unwrap();
         assert_eq!(next_transactions(&mut fetcher, &peers).await.len(), 1);
     }
@@ -1399,7 +1416,7 @@ mod tests {
         fetcher.announce(hash, id, BlobCellMask::ALL);
         assert!(fetcher.body(id, tx));
         // The last cells arrive, but the provider leaves before a check slot frees up.
-        fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(0);
+        fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(0, DATA_COLUMNS);
         fetcher.on_response(hash, id, 0, Some(reply(hash, &cells, DATA_COLUMNS)));
         fetcher.drop_peer(&id);
         assert_eq!(next_transactions(&mut fetcher, &Peers::default()).await.len(), 1);
@@ -1417,12 +1434,12 @@ mod tests {
         fetcher.announce(hash, first, BlobCellMask::ALL);
         fetcher.announce(hash, second, BlobCellMask::ALL);
         assert!(fetcher.body(sampler, tx));
-        fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(1);
+        fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(1, custody);
         fetcher.on_response(hash, sampler, 1, Some(reply(hash, &cells, custody)));
         fetcher.drop_peer(&first);
         let candidates = fetcher.pending[&hash].candidates(&mut rand::rng()).collect::<Vec<_>>();
         assert_eq!(candidates, [(second, extra)]);
-        fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(2);
+        fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(2, extra);
         fetcher.on_response(hash, second, 2, Some(reply(hash, &cells, extra)));
         fetcher.drop_peer(&second);
         assert_eq!(next_transactions(&mut fetcher, &Peers::default()).await.len(), 1);
