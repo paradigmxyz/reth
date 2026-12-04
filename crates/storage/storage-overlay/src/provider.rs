@@ -672,7 +672,7 @@ where
                     {
                         return Ok(account.clone());
                     }
-                } else if n <= 64 {
+                } else if (2..=64).contains(&n) {
                     // Use a lazily built bloom filter to skip layers that cannot contain
                     // this account. The filter never produces false negatives.
                     let filter = historical_fallback.account_filter(layers);
