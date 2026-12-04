@@ -647,12 +647,18 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             // The transaction may be valid — only the sidecar from this peer was wrong.
             // Using regular penalties means repeated offenders still get disconnected.
             //
-            // Eth/72 peers cannot reach this path with an elided sidecar: their blob
-            // transactions wait in the blob fetcher until their cells pass a check, so any
-            // sidecar failure here means actual blob data failed validation.
+            // An eth/72 body has no blobs, and the cell fetcher only checked the proofs of the
+            // cells it fetched. The others may come from a sampler that relayed them unchecked,
+            // as EIP-8070 allows, so their failure isn't the sender's fault.
             if let Some(peers) = peers {
                 for peer_id in peers {
-                    self.report_peer_bad_transactions(peer_id);
+                    if !self
+                        .peers
+                        .get(&peer_id)
+                        .is_some_and(|peer| peer.version.is_eth72_or_newer())
+                    {
+                        self.report_peer_bad_transactions(peer_id);
+                    }
                 }
             }
             return
@@ -3290,12 +3296,18 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_bad_blob_sidecar_not_cached_as_bad_import() {
-        let (mut tx_manager, _network) = new_tx_manager().await;
-        let peer_id = PeerId::repeat_byte(1);
+        let (mut tx_manager, network) = new_tx_manager().await;
+        tokio::spawn(network);
+        let (peer_id, eth72_peer) = (PeerId::repeat_byte(1), PeerId::repeat_byte(2));
         let hash = B256::from_slice(&[1; 32]);
 
         tx_manager.network.update_sync_state(SyncState::Idle);
-        tx_manager.transactions_by_peers.insert(hash, smallvec::smallvec![peer_id]);
+        for (peer, version) in [(peer_id, EthVersion::Eth71), (eth72_peer, EthVersion::Eth72)] {
+            tx_manager.network.add_peer(peer, SocketAddr::from((Ipv4Addr::LOCALHOST, 30303)));
+            tx_manager.peers.insert(peer, new_mock_session(peer, version).0);
+        }
+        let reputation = tx_manager.network.reputation_by_id(peer_id).await.unwrap();
+        tx_manager.transactions_by_peers.insert(hash, smallvec::smallvec![peer_id, eth72_peer]);
 
         let err = PoolError::new(
             hash,
@@ -3307,6 +3319,10 @@ mod tests {
         tx_manager.on_bad_import(err);
 
         assert!(!tx_manager.bad_imports.contains(&hash));
+        // Reputation queries follow the penalties on the same channel. An eth/72 peer's body has
+        // no blobs, so a failed check isn't pinned on it.
+        assert!(tx_manager.network.reputation_by_id(peer_id).await.unwrap() < reputation);
+        assert_eq!(tx_manager.network.reputation_by_id(eth72_peer).await.unwrap(), reputation);
     }
 
     #[tokio::test(flavor = "multi_thread")]
