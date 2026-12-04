@@ -551,15 +551,21 @@ mod tests {
         AccessListResult, BlockOverrides, Bundle, TransactionRequest,
     };
     use alloy_rpc_types_trace::{parity::TraceType, tracerequest::TraceCallRequest};
-    use evm2::{evm::CacheDB, AccountInfo};
+    use evm2::{
+        evm::{CacheDB, Db},
+        AccountInfo,
+    };
     use jsonrpsee_types::error::INVALID_PARAMS_CODE;
     use rand::Rng;
     use reth_chain_state::CanonStateSubscriptions;
     use reth_chainspec::{ChainSpec, ChainSpecBuilder, ChainSpecProvider, EthChainSpec};
     use reth_db_api::{tables, transaction::DbTxMut};
     use reth_db_common::init::{init_genesis, init_genesis_with_settings};
+    use reth_errors::{ProviderError, ProviderResult};
     use reth_ethereum_primitives::TransactionSigned;
-    use reth_evm::{ConfigureEvm, EvmEnvFor, TxEnvFor};
+    use reth_evm::{
+        database::StateProviderDatabase, BundleState, ConfigureEvm, EvmEnvFor, TxEnvFor,
+    };
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
     use reth_primitives_traits::{
@@ -584,16 +590,18 @@ mod tests {
         EthApiServer,
     };
     use reth_rpc_eth_types::{
-        receipt::EthReceiptConverter, EthConfig, EthStateCacheConfig, RpcInvalidTransactionError,
+        cache::db::apply_state_overrides_with_state, receipt::EthReceiptConverter,
+        simulate::SimulatedState, EthConfig, EthStateCacheConfig, RpcInvalidTransactionError,
     };
     use reth_rpc_server_types::constants::DEFAULT_MAX_CALL_MANY_CALLS;
     use reth_storage_api::{
-        BalProvider, BlockReaderIdExt, NodePrimitivesProvider, StateProviderFactory,
-        StorageSettings, TransactionsProvider,
+        BalProvider, BlockReaderIdExt, NodePrimitivesProvider, StateProvider, StateProviderFactory,
+        StateRootProvider, StorageSettings, TransactionsProvider,
     };
     use reth_tasks::cancel::{is_cancelled, CancelOnDrop};
     use reth_testing_utils::generators::{self, random_block, random_receipt, BlockParams};
     use reth_transaction_pool::test_utils::{testing_pool, MockTransaction, TestPool};
+    use reth_trie_common::{updates::TrieUpdates, HashedPostState, TrieInputSorted};
     use std::{collections::BTreeMap, time::Duration};
 
     type FakeEthApi<P = MockEthProvider> = EthApi<
@@ -2447,6 +2455,8 @@ mod tests {
 
     #[reth_concurrency::test]
     async fn simulate_roots_include_system_changes_in_filler_blocks() {
+        // Build retained storage branches below the root before forcing a failure.
+        const BLOCKS: usize = 64;
         let overridden = Address::repeat_byte(0xbb);
         let genesis = Genesis::default()
             .with_gas_limit(30_000_000)
@@ -2481,7 +2491,7 @@ mod tests {
                             AccountOverride::default().with_balance(U256::ONE),
                         )])),
                         SimBlock::default().with_block_overrides(BlockOverrides {
-                            number: Some(U256::from(8)),
+                            number: Some(U256::from(BLOCKS)),
                             ..Default::default()
                         }),
                     ],
@@ -2491,23 +2501,99 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(blocks.len(), 8);
+            assert_eq!(blocks.len(), BLOCKS);
 
+            let state_provider = provider.latest().unwrap();
+            let mut db = CacheDB::new(Db::new(StateProviderDatabase::new(
+                (&state_provider).into_evm_state_provider(),
+            )));
+            let mut simulated = SimulatedState::default();
             let mut storage = BTreeMap::new();
+            let mut expected = genesis
+                .clone()
+                .extend_accounts([(overridden, GenesisAccount::default().with_balance(U256::ONE))]);
             for block in blocks {
                 // The beacon root is zero, so only the timestamp slot is non-zero.
                 let timestamp = B256::from(U256::from(block.inner.header.timestamp));
                 storage.insert(timestamp, timestamp);
-                let mut expected = genesis.clone().extend_accounts([(
-                    overridden,
-                    GenesisAccount::default().with_balance(U256::ONE),
-                )]);
+                let mut changes = BundleState::default();
+                apply_state_overrides_with_state(
+                    StateOverride::from_iter([
+                        (overridden, AccountOverride::default().with_balance(U256::ONE)),
+                        (
+                            BEACON_ROOTS_ADDRESS,
+                            AccountOverride::default().with_state_diff([(timestamp, timestamp)]),
+                        ),
+                    ]),
+                    &mut db,
+                    Some(&mut changes),
+                )
+                .unwrap();
+                simulated.extend(&state_provider, &changes).unwrap();
+                let (root, _) = simulated.state_root_with_updates(&state_provider).unwrap();
                 expected.alloc.get_mut(&BEACON_ROOTS_ADDRESS).unwrap().storage =
                     Some(storage.clone());
-                let expected =
-                    ChainSpecBuilder::mainnet().cancun_activated().genesis(expected).build();
-                assert_eq!(block.inner.header.state_root, expected.genesis_header().state_root);
+                let expected_root = ChainSpecBuilder::mainnet()
+                    .cancun_activated()
+                    .genesis(expected.clone())
+                    .build()
+                    .genesis_header()
+                    .state_root;
+                assert_eq!(block.inner.header.state_root, expected_root);
+                assert_eq!(root, expected_root);
             }
+
+            // Change existing slots so reusing cached branches without invalidation is incorrect.
+            storage.values_mut().for_each(|value| *value = B256::repeat_byte(0xff));
+            let mut changes = BundleState::default();
+            apply_state_overrides_with_state(
+                StateOverride::from_iter([(
+                    BEACON_ROOTS_ADDRESS,
+                    AccountOverride::default().with_state_diff(storage.clone()),
+                )]),
+                &mut db,
+                Some(&mut changes),
+            )
+            .unwrap();
+            simulated.extend(&state_provider, &changes).unwrap();
+            assert!(matches!(
+                simulated.state_root_with_updates(&CachedRootProvider { provider: None }),
+                Err(ProviderError::UnsupportedProvider)
+            ));
+            let (root, _) = simulated
+                .state_root_with_updates(&CachedRootProvider { provider: Some(&state_provider) })
+                .unwrap();
+            expected.alloc.get_mut(&BEACON_ROOTS_ADDRESS).unwrap().storage = Some(storage);
+            let expected = ChainSpecBuilder::mainnet().cancun_activated().genesis(expected).build();
+            assert_eq!(root, expected.genesis_header().state_root);
+        }
+    }
+
+    /// Checks cached nodes on failure and retry; `None` injects a provider error.
+    struct CachedRootProvider<'a> {
+        provider: Option<&'a dyn StateRootProvider>,
+    }
+
+    impl StateRootProvider for CachedRootProvider<'_> {
+        fn state_root(&self, _state: HashedPostState) -> ProviderResult<B256> {
+            Err(ProviderError::UnsupportedProvider)
+        }
+
+        fn state_root_with_updates(
+            &self,
+            _state: HashedPostState,
+        ) -> ProviderResult<(B256, TrieUpdates)> {
+            Err(ProviderError::UnsupportedProvider)
+        }
+
+        fn state_root_from_nodes_with_updates(
+            &self,
+            input: TrieInputSorted,
+        ) -> ProviderResult<(B256, TrieUpdates)> {
+            assert!(input.nodes.total_len() > 0, "root calculation must reuse cached trie nodes");
+            self.provider
+                .ok_or(ProviderError::UnsupportedProvider)?
+                .state_root_from_nodes_with_updates(input)
         }
     }
 }
