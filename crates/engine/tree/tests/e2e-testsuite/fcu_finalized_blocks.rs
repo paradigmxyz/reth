@@ -26,7 +26,7 @@ fn default_engine_tree_setup() -> Setup<EthEngineTypes> {
 }
 
 /// Verifies that an FCU to a canonical ancestor above finality can start a payload build on top
-/// of the ancestor whose block eventually reorgs out the current head.
+/// of the ancestor after immediately rewinding the canonical head.
 #[tokio::test]
 async fn test_fcu_to_canonical_ancestor_around_finalized() -> Result<()> {
     reth_tracing::init_test_tracing();
@@ -46,8 +46,7 @@ async fn test_fcu_to_canonical_ancestor_around_finalized() -> Result<()> {
             FinalizeBlock::<EthEngineTypes>::new(BlockReference::Tag("block_7".to_string()))
                 .with_head(BlockReference::Tag("block_10".to_string())),
         )
-        // Block 8 is above finality: without payload attributes the FCU is acknowledged, but the
-        // canonical head does not move.
+        // Block 8 is above finality: even without attributes, the FCU lowers the head.
         .with_action(
             SendForkchoiceUpdate::<EthEngineTypes>::new(
                 BlockReference::Tag("block_7".to_string()),
@@ -57,10 +56,10 @@ async fn test_fcu_to_canonical_ancestor_around_finalized() -> Result<()> {
             .with_expected_status(alloy_rpc_types_engine::PayloadStatusEnum::Valid),
         )
         .with_action(UpdateBlockInfo::default())
-        .with_action(AssertChainTip::new(10))
+        .with_action(AssertChainTip::new(8))
         // With payload attributes, an FCU to block 8 starts a payload build on top of it:
         // `CreateFork` drives the full fcu(attrs) -> getPayload -> newPayload flow. Making the
-        // built block canonical reorgs out the previous blocks 9 and 10.
+        // built block canonical extends the retained prefix to block 9.
         .with_action(CreateFork::<EthEngineTypes>::new_from_tag("block_8", 1))
         .with_action(MakeCanonical::new())
         .with_action(AssertChainTip::new(9));

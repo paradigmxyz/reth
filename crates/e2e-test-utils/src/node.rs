@@ -348,10 +348,10 @@ where
     ///
     /// The payload job is started with a forkchoice update to `parent` that keeps the safe and
     /// finalized blocks of the node. Its effect depends on `parent`:
-    /// - The head, or a canonical ancestor of it that is not below the finalized block: the head
-    ///   stays, the engine builds on `parent` without changing the canonical chain. The exception
-    ///   is a tree config with both `always_process_payload_attributes_on_canonical_head` and
-    ///   `unwind_canonical_header`, under which the engine moves the head back to an ancestor.
+    /// - The head, or a canonical ancestor of it that is not below the finalized block: the engine
+    ///   builds on `parent`. For an ancestor at most 64 blocks below the head, it first moves the
+    ///   head back to `parent` if the blocks above are still in memory and not being persisted,
+    ///   otherwise the head stays. An ancestor further below is rejected as a too deep reorg.
     /// - A block on a side chain: the engine first makes the side chain canonical, so `parent`
     ///   becomes the head, reorging the chain.
     /// - A canonical block below the finalized block, or a side chain block that does not descend
@@ -1209,9 +1209,9 @@ where
     /// chain the node left with [`Self::advance_fork`]. This requires the block to descend from
     /// the finalized block, so blocks imported under [`Finality::Head`] can't be reorged away
     /// from, import them under [`Finality::Keep`] or [`Finality::Lag`], see
-    /// [`Self::set_finality`]. The engine does not move the head back to a canonical ancestor, so
-    /// this returns an error for those, build a block on the ancestor with
-    /// [`Self::advance_block_on`] instead.
+    /// [`Self::set_finality`]. The engine moves the head back to a canonical ancestor only if the
+    /// blocks above it are still in memory, see [`Self::build_payload_on`], so this returns an
+    /// error for other ancestors, build a block on them with [`Self::advance_block_on`] instead.
     ///
     /// The transaction pool processes the reorg in the background: once
     /// [`Self::wait_for_pool_head`] returns for the block, the pool has removed the transactions
@@ -1233,7 +1233,8 @@ where
         ensure!(
             latest.hash() == hash,
             "block {hash} is a canonical ancestor of the head {}, which the engine does not move \
-             the head back to, build a block on it with `advance_block_on` instead",
+             the head back to once the blocks above it are persisted, build a block on it with \
+             `advance_block_on` instead",
             latest.hash()
         );
 

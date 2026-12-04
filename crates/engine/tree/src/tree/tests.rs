@@ -20,11 +20,13 @@ use alloy_primitives::{map::B256Set, Bytes, B256};
 use alloy_rlp::Decodable;
 use alloy_rpc_types_engine::{
     ExecutionData, ExecutionPayloadSidecar, ExecutionPayloadV1, ExecutionPayloadV4,
-    ForkchoiceState, ForkchoiceUpdateError, PayloadError, PayloadValidationError,
+    ForkchoiceState, ForkchoiceUpdateError, ForkchoiceUpdated, PayloadError,
+    PayloadValidationError,
 };
 use assert_matches::assert_matches;
 use evm2::evm::Bal as EvmBal;
 use futures::FutureExt as _;
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use reth_chain_state::{
     test_utils::TestBlockBuilder, CanonicalInMemoryStateWriter, ChainInfoHeaders, InMemoryState,
     NewCanonicalChain,
@@ -382,6 +384,21 @@ impl TestHarness {
         }
 
         self.provider.extend_blocks(block_data);
+    }
+
+    // Resolves a forkchoice update that completes without waiting.
+    fn forkchoice_updated_now(
+        &mut self,
+        state: ForkchoiceState,
+        attrs: Option<EthPayloadAttributes>,
+    ) -> Result<ForkchoiceUpdated, BeaconForkChoiceUpdateError> {
+        self.tree.on_forkchoice_updated(state, attrs).unwrap().outcome.now_or_never().unwrap()
+    }
+
+    // Asserts that the tree and the canonical in-memory state both have `head` as head.
+    fn assert_canonical_head(&self, head: NumHash) {
+        assert_eq!(self.tree.state.tree_state.canonical_head(), &head);
+        assert_eq!(self.tree.canonical_in_memory_state().get_canonical_head().num_hash(), head);
     }
 
     // Consumes the latest finalized block, which the tree forwards ahead of every backfill start.
@@ -2105,7 +2122,6 @@ async fn test_fcu_with_canonical_ancestor_above_finalized_starts_payload_build()
     let blocks: Vec<_> = test_block_builder.get_executed_blocks(1..5).collect();
     test_harness = test_harness.with_blocks(blocks.clone());
 
-    let current_head = blocks[3].recovered_block();
     let finalized = blocks[0].recovered_block();
     let ancestor = blocks[2].recovered_block();
     test_harness
@@ -2143,12 +2159,213 @@ async fn test_fcu_with_canonical_ancestor_above_finalized_starts_payload_build()
     };
     assert_eq!(input.parent_hash, ancestor.hash());
 
-    // the canonical chain remains untouched, only the built block reorgs it eventually
-    assert_eq!(test_harness.tree.state.tree_state.canonical_block_hash(), current_head.hash());
-    assert_eq!(
-        test_harness.tree.canonical_in_memory_state().get_canonical_head().hash(),
-        current_head.hash()
+    // the canonical chain is rewound to the ancestor before the build starts
+    test_harness.assert_canonical_head(ancestor.num_hash());
+}
+
+#[reth_concurrency::test]
+fn test_fcu_with_canonical_ancestor_rewinds_and_readopts_retained_blocks() {
+    let recorder = DebuggingRecorder::new();
+    reth_metrics::metrics::with_local_recorder(&recorder, || {
+        let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(1..5).collect();
+        let mut test_harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
+        let finalized = blocks[0].recovered_block();
+        let ancestor = blocks[1].recovered_block();
+        let current_head = blocks[3].recovered_block();
+        // The recorded safe block is reorged out, so the FCU lowers it to the ancestor.
+        test_harness
+            .tree
+            .canonical_in_memory_state_writer
+            .set_safe(current_head.clone_sealed_header());
+        let mut notifications =
+            test_harness.tree.canonical_in_memory_state().subscribe_canon_state();
+
+        let state = ForkchoiceState {
+            head_block_hash: ancestor.hash(),
+            safe_block_hash: ancestor.hash(),
+            finalized_block_hash: finalized.hash(),
+        };
+        assert!(test_harness
+            .forkchoice_updated_now(state, None)
+            .unwrap()
+            .payload_status
+            .is_valid());
+        test_harness.assert_canonical_head(ancestor.num_hash());
+        let in_memory_state = test_harness.tree.canonical_in_memory_state();
+        assert_eq!(in_memory_state.get_safe_num_hash(), Some(ancestor.num_hash()));
+        assert_eq!(in_memory_state.get_finalized_num_hash(), Some(finalized.num_hash()));
+        let notification = notifications.try_recv().unwrap();
+        assert!(notification.committed().is_empty());
+        assert_eq!(
+            notification
+                .reverted()
+                .unwrap()
+                .blocks_iter()
+                .map(|block| block.hash())
+                .collect::<Vec<_>>(),
+            blocks[2..].iter().map(|block| block.recovered_block().hash()).collect::<Vec<_>>()
+        );
+
+        // The rewound blocks stay executed, so the old head becomes canonical again.
+        let state = ForkchoiceState { head_block_hash: current_head.hash(), ..state };
+        assert!(test_harness
+            .forkchoice_updated_now(state, None)
+            .unwrap()
+            .payload_status
+            .is_valid());
+        test_harness.assert_canonical_head(current_head.num_hash());
+        assert_eq!(notifications.try_recv().unwrap().committed().len(), 2);
+        assert!(notifications.try_recv().is_err());
+    });
+
+    // The rewind is classified against the safe block it reorged out.
+    let safe_reorgs =
+        recorder.snapshotter().snapshot().into_vec().into_iter().find_map(|(key, _, _, value)| {
+            (key.key().name() == "blockchain_tree_reorgs" &&
+                key.key().labels().any(|label| label.value() == "safe"))
+            .then_some(value)
+        });
+    assert_eq!(safe_reorgs, Some(DebugValue::Counter(1)));
+}
+
+#[reth_concurrency::test]
+fn test_fcu_with_canonical_ancestor_rewinds_only_retained_blocks() {
+    enum Expected {
+        Rewound,
+        Unchanged,
+        Rejected(ForkchoiceUpdateError),
+    }
+    type Setup = fn(
+        &mut TestHarness,
+        &[ExecutedBlock],
+        reth_concurrency::sync::channel::Receiver<PersistenceResult>,
     );
+
+    // Each case sends a forkchoice update from block `head` back to block 2.
+    let cases: [(&str, u64, Setup, Expected); 9] = [
+        (
+            "max depth with the recorded safe block at the ancestor",
+            66,
+            |harness, blocks, _| {
+                harness
+                    .tree
+                    .canonical_in_memory_state_writer
+                    .set_safe(blocks[1].recovered_block().clone_sealed_header());
+            },
+            Expected::Rewound,
+        ),
+        ("too deep", 67, |_, _, _| {}, Expected::Rejected(ForkchoiceUpdateError::TooDeepReorg)),
+        (
+            "persisted through ancestor",
+            4,
+            |harness, blocks, rx| {
+                let ancestor = blocks[1].recovered_block().num_hash();
+                harness.tree.persistence_state.last_persisted_block = ancestor;
+                harness.tree.persistence_state.last_state_trie_persisted_block = ancestor;
+                harness.tree.persistence_state.start_save(ancestor, rx);
+            },
+            Expected::Rewound,
+        ),
+        (
+            "persisted above ancestor",
+            4,
+            |harness, blocks, _| {
+                harness.tree.persistence_state.last_persisted_block =
+                    blocks[2].recovered_block().num_hash();
+            },
+            Expected::Unchanged,
+        ),
+        (
+            "state trie persisted above ancestor",
+            4,
+            |harness, blocks, _| {
+                harness.tree.persistence_state.last_state_trie_persisted_block =
+                    blocks[2].recovered_block().num_hash();
+            },
+            Expected::Unchanged,
+        ),
+        (
+            "saving above ancestor",
+            4,
+            |harness, blocks, rx| {
+                harness
+                    .tree
+                    .persistence_state
+                    .start_save(blocks[2].recovered_block().num_hash(), rx);
+            },
+            Expected::Unchanged,
+        ),
+        (
+            "removing",
+            4,
+            |harness, blocks, rx| {
+                harness.tree.persistence_state.start_remove(blocks[1].recovered_block().number, rx);
+            },
+            Expected::Unchanged,
+        ),
+        (
+            "missing execution data",
+            4,
+            |harness, blocks, _| {
+                let block = blocks[2].recovered_block().num_hash();
+                harness
+                    .tree
+                    .canonical_in_memory_state_writer
+                    .on_blocks_persisted(block, block, None);
+            },
+            Expected::Unchanged,
+        ),
+        (
+            "recorded safe above ancestor",
+            4,
+            |harness, blocks, _| {
+                harness
+                    .tree
+                    .canonical_in_memory_state_writer
+                    .set_safe(blocks[2].recovered_block().clone_sealed_header());
+            },
+            Expected::Rejected(ForkchoiceUpdateError::InvalidState),
+        ),
+    ];
+    for (case, head, setup, expected) in cases {
+        let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(1..head + 1).collect();
+        let mut test_harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
+        let (_tx, rx) = reth_concurrency::sync::channel::unbounded();
+        setup(&mut test_harness, &blocks, rx);
+        let mut notifications =
+            test_harness.tree.canonical_in_memory_state().subscribe_canon_state();
+
+        let ancestor = blocks[1].recovered_block().num_hash();
+        let current_head = blocks.last().unwrap().recovered_block().num_hash();
+        let state = ForkchoiceState {
+            head_block_hash: ancestor.hash,
+            safe_block_hash: B256::ZERO,
+            finalized_block_hash: B256::ZERO,
+        };
+        let result = test_harness.forkchoice_updated_now(state, None);
+        match expected {
+            Expected::Rewound => {
+                assert!(result.unwrap().payload_status.is_valid(), "{case}");
+                test_harness.assert_canonical_head(ancestor);
+                let reverted = notifications.try_recv().unwrap().reverted().unwrap().len();
+                assert_eq!(reverted as u64, head - ancestor.number, "{case}");
+            }
+            Expected::Unchanged => {
+                assert!(result.unwrap().payload_status.is_valid(), "{case}");
+                test_harness.assert_canonical_head(current_head);
+                assert!(notifications.try_recv().is_err(), "{case}");
+            }
+            Expected::Rejected(expected) => {
+                assert_matches!(
+                    result,
+                    Err(BeaconForkChoiceUpdateError::ForkchoiceUpdateError(err)) if err == expected,
+                    "{case}"
+                );
+                test_harness.assert_canonical_head(current_head);
+                assert!(notifications.try_recv().is_err(), "{case}");
+            }
+        }
+    }
 }
 
 /// Test that verifies the happy path where a new payload extends the canonical chain

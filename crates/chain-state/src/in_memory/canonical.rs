@@ -6,7 +6,7 @@ use crate::{
     CanonStateNotification, CanonStateNotificationSender, CanonStateNotifications,
     ChainInfoHeaders, ChainInfoTracker,
 };
-use alloy_consensus::transaction::TransactionMeta;
+use alloy_consensus::{transaction::TransactionMeta, BlockHeader};
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{TxHash, B256};
 use reth_chainspec::ChainInfo;
@@ -662,9 +662,36 @@ impl<N: NodePrimitives> CanonicalInMemoryStateWriter<N> {
     /// head of the chain info in the same update.
     ///
     /// No notification is sent.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `new_chain` has no new blocks, use [`Self::rewind_chain`] for a rewind.
     pub fn update_chain(&mut self, new_chain: NewCanonicalChain<N>) {
         let canonical_head = new_chain.tip().clone_sealed_header();
         self.update_with_canonical_head(canonical_head, |blocks| blocks.update_chain(new_chain));
+    }
+
+    /// Removes the canonical blocks `old`, oldest first, and makes their parent `ancestor` the
+    /// canonical head in the same update. The removed blocks stay tracked as non-canonical.
+    ///
+    /// No notification is sent.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `old` is empty or `ancestor` is not the parent of its first block.
+    pub fn rewind_chain(
+        &mut self,
+        ancestor: SealedHeader<N::BlockHeader>,
+        old: Vec<ExecutedBlock<N>>,
+    ) {
+        let first = old.first().expect("a rewind removes at least one block");
+        assert_eq!(
+            ancestor.hash(),
+            first.recovered_block().parent_hash(),
+            "the rewind ancestor is not the parent of the first removed block"
+        );
+        let rewind = NewCanonicalChain::Reorg { new: Vec::new(), old };
+        self.update_with_canonical_head(ancestor, |blocks| blocks.update_chain(rewind));
     }
 
     /// Applies a backfill sync that finished at `backfill_head` without unwinding, in one
@@ -1494,5 +1521,32 @@ mod tests {
         assert_eq!(state.get_canonical_head(), header);
         assert_eq!(state.get_safe_num_hash(), Some(header.num_hash()));
         assert_eq!(state.get_finalized_num_hash(), Some(header.num_hash()));
+    }
+
+    #[reth_concurrency::test]
+    fn rewind_chain_makes_the_ancestor_the_head() {
+        let mut writer = test_canonical_in_memory_state_writer(InMemoryState::new().1);
+        let state = writer.canonical_in_memory_state().clone();
+        let blocks = TestBlockBuilder::eth().get_executed_blocks(1..5).collect::<Vec<_>>();
+        writer.update_chain(NewCanonicalChain::Commit { new: blocks.clone() });
+
+        let ancestor = blocks[1].recovered_block().clone_sealed_header();
+        writer.rewind_chain(ancestor.clone(), blocks[2..].to_vec());
+        assert_eq!(state.get_canonical_head(), ancestor);
+        assert_eq!(state.canonical_chain().map(|block| block.number()).collect::<Vec<_>>(), [2, 1]);
+        assert_eq!(
+            state.inner.in_memory_state.block_counts(),
+            InMemoryStateBlockCounts { canonical: 2, non_canonical: 2 }
+        );
+    }
+
+    #[reth_concurrency::test]
+    #[should_panic(expected = "the rewind ancestor is not the parent of the first removed block")]
+    fn rewind_chain_rejects_another_ancestor() {
+        let mut writer = test_canonical_in_memory_state_writer(InMemoryState::new().1);
+        let blocks = TestBlockBuilder::eth().get_executed_blocks(1..5).collect::<Vec<_>>();
+        writer.update_chain(NewCanonicalChain::Commit { new: blocks.clone() });
+        writer
+            .rewind_chain(blocks[0].recovered_block().clone_sealed_header(), blocks[2..].to_vec());
     }
 }

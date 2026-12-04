@@ -6,7 +6,7 @@ use reth_execution_types::{Chain, ExecutionOutcome};
 use reth_primitives_traits::{NodePrimitives, RecoveredBlock, SignedTransaction};
 use std::sync::Arc;
 
-/// Non-empty chain of blocks.
+/// A canonical chain update.
 #[derive(Debug)]
 pub enum NewCanonicalChain<N: NodePrimitives = EthPrimitives> {
     /// A simple append to the current canonical head
@@ -17,9 +17,10 @@ pub enum NewCanonicalChain<N: NodePrimitives = EthPrimitives> {
     /// A reorged chain consists of two chains that trace back to a shared ancestor block at which
     /// point they diverge.
     Reorg {
-        /// All blocks of the _new_ chain
+        /// All blocks of the _new_ chain, oldest first. Empty for a rewind to the parent of the
+        /// first old block.
         new: Vec<ExecutedBlock<N>>,
-        /// All blocks of the _old_ chain
+        /// All blocks of the _old_ chain, oldest first
         old: Vec<ExecutedBlock<N>>,
     },
 }
@@ -91,6 +92,10 @@ impl<N: NodePrimitives<SignedTx: SignedTransaction>> NewCanonicalChain<N> {
     ///
     /// Returns the new tip for [`Self::Reorg`] and [`Self::Commit`] variants which commit at least
     /// 1 new block.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there are no new blocks, as in a rewind.
     pub fn tip(&self) -> &RecoveredBlock<N::Block> {
         self.new_blocks().last().expect("non empty blocks").recovered_block()
     }

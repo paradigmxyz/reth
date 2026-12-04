@@ -329,8 +329,9 @@ where
         let conn = self.conn.read().await;
         let conn = conn.as_ref().ok_or(EthStatsError::NotConnected)?;
 
-        let block_number = if let Some(head) = head {
-            head.tip().header().number()
+        // A rewind to a canonical ancestor commits no block, so the best block is reported.
+        let block_number = if let Some(tip) = head.as_ref().and_then(|head| head.tip_checked()) {
+            tip.header().number()
         } else {
             self.provider
                 .best_block_number()
@@ -913,6 +914,28 @@ mod tests {
         drop(last_ping_guard);
 
         let _ = report_latency.await;
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn report_block_on_rewind_uses_best_block() {
+        let (server_url, server_handle) = setup_mock_server().await;
+        let service = EthStatsService::new(
+            &format!("test-node:test-secret@{server_url}"),
+            NoopNetwork::default(),
+            NoopProvider::default(),
+            NoopTransactionPool::default(),
+        )
+        .await
+        .expect("Service should connect");
+
+        // The noop provider's best block is 0, which it doesn't have.
+        let rewind =
+            CanonStateNotification::Reorg { old: Default::default(), new: Default::default() };
+        assert!(matches!(
+            service.report_block(Some(rewind)).await,
+            Err(EthStatsError::BlockNotFound(0))
+        ));
         server_handle.abort();
     }
 }

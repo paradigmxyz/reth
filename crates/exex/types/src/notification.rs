@@ -65,6 +65,10 @@ impl<P: NodePrimitives> From<CanonStateNotification<P>> for ExExNotification<P> 
     fn from(notification: CanonStateNotification<P>) -> Self {
         match notification {
             CanonStateNotification::Commit { new } => Self::ChainCommitted { new },
+            // A rewind to a canonical ancestor commits no block.
+            CanonStateNotification::Reorg { old, new } if new.is_empty() => {
+                Self::ChainReverted { old }
+            }
             CanonStateNotification::Reorg { old, new } => Self::ChainReorged { old, new },
         }
     }
@@ -237,5 +241,24 @@ pub(super) mod serde_bincode_compat {
             let decoded: Data = bincode::deserialize(&encoded).unwrap();
             assert_eq!(decoded, data);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reth_chain_state::EthPrimitives;
+
+    #[test]
+    fn rewind_converts_to_chain_reverted() {
+        let old = Arc::new(Chain::default());
+        let rewind = CanonStateNotification::<EthPrimitives>::Reorg {
+            old: old.clone(),
+            new: Default::default(),
+        };
+        assert!(matches!(
+            ExExNotification::from(rewind),
+            ExExNotification::ChainReverted { old: reverted } if Arc::ptr_eq(&reverted, &old)
+        ));
     }
 }

@@ -381,8 +381,8 @@ async fn test_engine_tree_valid_forks_with_older_canonical_head_e2e() -> Result<
                 .with_head(BlockReference::Tag("fork_point".to_string())),
         )
         // send an FCU back to the old head to simulate a CL with an older view of the canonical
-        // head. The old head is a canonical ancestor, so the engine accepts the FCU without
-        // unwinding the canonical chain.
+        // head. The old head is a canonical ancestor whose blocks above are still in memory, so
+        // the engine rewinds the canonical chain to it.
         .with_action(ReorgTo::<EthEngineTypes>::new_from_tag("old_head"))
         // create first competing chain (chain A) from fork point with 10 blocks
         .with_action(CreateFork::<EthEngineTypes>::new_from_tag("fork_point", 10))
@@ -426,8 +426,8 @@ async fn test_engine_tree_valid_and_invalid_forks_with_older_canonical_head_e2e(
                 .with_head(BlockReference::Tag("fork_point".to_string())),
         )
         // send an FCU back to the old head to simulate a CL with an older view of the canonical
-        // head. The old head is a canonical ancestor, so the engine accepts the FCU without
-        // unwinding the canonical chain.
+        // head. The old head is a canonical ancestor whose blocks above are still in memory, so
+        // the engine rewinds the canonical chain to it.
         .with_action(ReorgTo::<EthEngineTypes>::new_from_tag("old_head"))
         // create chain B (the valid chain) from fork point with 10 blocks
         .with_action(CreateFork::<EthEngineTypes>::new_from_tag("fork_point", 10))
@@ -441,8 +441,8 @@ async fn test_engine_tree_valid_and_invalid_forks_with_older_canonical_head_e2e(
                 .with_head(BlockReference::Tag("chain_b_tip".to_string())),
         )
         // create chain A (competing chain) from the fork point. The fork point is a canonical
-        // ancestor of chain B, so the FCU to it is accepted without unwinding chain B. First
-        // produce valid blocks, then test invalid scenario.
+        // ancestor of chain B, so the FCU to it rewinds chain B. First produce valid blocks, then
+        // test invalid scenario.
         .with_action(ReorgTo::<EthEngineTypes>::new_from_tag("fork_point"))
         .with_action(ProduceBlocks::<EthEngineTypes>::new(10))
         .with_action(CaptureBlock::new("chain_a_tip"))

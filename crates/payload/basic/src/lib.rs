@@ -215,10 +215,12 @@ where
     }
 
     fn on_new_state<N: NodePrimitives>(&mut self, new_state: CanonStateNotification<N>) {
-        if !self.config.pre_cache_state {
+        // A rewind to a canonical ancestor commits no block, so there is no tip to cache for.
+        let Some(tip) = new_state.tip_checked().filter(|_| self.config.pre_cache_state) else {
             self.pre_cached = None;
+            self.pre_cached_parent_block_info = None;
             return
-        }
+        };
 
         let mut cached = CachedReads::default();
 
@@ -235,7 +237,6 @@ where
             }
         }
 
-        let tip = committed.tip();
         let block = tip.hash();
         let parent_block_info =
             PayloadParentBlockInfo { transaction_count: tip.transaction_count() };
@@ -1076,6 +1077,7 @@ mod tests {
     use super::*;
     use alloy_consensus::Header;
     use alloy_rpc_types_engine::PayloadAttributes as EthPayloadAttributes;
+    use reth_chain_state::EthPrimitives;
     use reth_ethereum_engine_primitives::EthBuiltPayload;
     use reth_provider::test_utils::MockEthProvider;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1130,5 +1132,28 @@ mod tests {
         assert!(tokio::time::timeout(Duration::from_millis(200), &mut job).await.is_err());
         assert_eq!(builder.0.load(Ordering::SeqCst), 1);
         assert!(job.pending_block.is_none());
+    }
+
+    #[test]
+    fn rewind_clears_pre_cached_state() {
+        let mut generator = BasicPayloadJobGenerator::with_builder(
+            MockEthProvider::default(),
+            Runtime::test(),
+            BasicPayloadJobGeneratorConfig::default(),
+            CountingBuilder::default(),
+        );
+        let block = B256::repeat_byte(1);
+        generator.pre_cached = Some(PrecachedState { block, cached: CachedReads::default() });
+        generator.pre_cached_parent_block_info = Some(PrecachedParentBlockInfo {
+            block,
+            parent_block_info: PayloadParentBlockInfo { transaction_count: 1 },
+        });
+
+        generator.on_new_state(CanonStateNotification::<EthPrimitives>::Reorg {
+            old: Default::default(),
+            new: Default::default(),
+        });
+        assert!(generator.pre_cached.is_none());
+        assert!(generator.pre_cached_parent_block_info.is_none());
     }
 }

@@ -4,8 +4,8 @@ use crate::{
     backfill::BackfillAction,
     engine::{DownloadRequest, EngineApiEvent},
     tree::{
-        payload_validator::EngineValidator, EngineApiTreeHandler, TreeEvent, TreeOutcome,
-        WaitForCaches,
+        canonical::CanonicalRewind, payload_validator::EngineValidator, EngineApiTreeHandler,
+        TreeEvent, TreeOutcome, WaitForCaches,
     },
 };
 use alloy_consensus::BlockHeader;
@@ -234,19 +234,27 @@ where
                 return Ok(Some(TreeOutcome::new(OnForkChoiceUpdated::invalid_state())));
             }
 
-            // We need to effectively unwind the _canonical_ chain to the FCU's head, which is
-            // part of the canonical chain. We need to update the latest block state to reflect
-            // the canonical ancestor. This ensures that state providers and the transaction
-            // pool operate with the correct chain state after forkchoice update processing, and
-            // new payloads built on the reorg'd head will be added to the tree immediately.
-            if always_trigger_payload_job && self.config.unwind_canonical_header() {
-                self.update_latest_block_to_canonical_ancestor(&canonical_header)?;
+            if always_trigger_payload_job {
+                // We need to effectively unwind the _canonical_ chain to the FCU's head, which is
+                // part of the canonical chain. We need to update the latest block state to
+                // reflect the canonical ancestor. This ensures that state providers and the
+                // transaction pool operate with the correct chain state after forkchoice update
+                // processing, and new payloads built on the reorg'd head will be added to the
+                // tree immediately.
+                if self.config.unwind_canonical_header() {
+                    self.update_latest_block_to_canonical_ancestor(&canonical_header)?;
+                }
+            } else if let Err(outcome) =
+                self.rewind_to_canonical_ancestor(state, &canonical_header)?
+            {
+                return Ok(Some(TreeOutcome::new(outcome)));
             }
 
             // A canonical ancestor at or above the latest known finalized block can become the
             // parent of the next block, e.g. when the CL wants to reorg out the current head.
-            // The canonical chain remains untouched here; the block built on the ancestor
-            // triggers the actual reorg once it is inserted via newPayload and FCU'd.
+            // If the chain could not be rewound to it, the canonical chain remains untouched
+            // here; the block built on the ancestor triggers the actual reorg once it is
+            // inserted via newPayload and FCU'd.
             if let Some(attr) = attrs {
                 debug!(target: "engine::tree", head = canonical_header.number(), "handling payload attributes for canonical head");
                 // Clone only when we actually need to process the attributes
@@ -417,18 +425,7 @@ where
                 // if the finalized block is not known, we can't update the finalized block
                 return Err(OnForkChoiceUpdated::invalid_state())
             }
-            Ok(Some(finalized)) => {
-                if Some(finalized.num_hash()) !=
-                    self.canonical_in_memory_state().get_finalized_num_hash()
-                {
-                    // we're also persisting the finalized block on disk so we can reload it on
-                    // restart this is required by optimism which queries the finalized block: <https://github.com/ethereum-optimism/optimism/blob/c383eb880f307caa3ca41010ec10f30f08396b2e/op-node/rollup/sync/start.go#L65-L65>
-                    let _ = self.persistence.save_finalized_block_number(finalized.number());
-                    self.canonical_in_memory_state_writer.set_finalized(finalized.clone());
-                    // Update finalized block height metric
-                    self.metrics.tree.finalized_block_height.set(finalized.number() as f64);
-                }
-            }
+            Ok(Some(finalized)) => self.set_finalized_block(finalized),
             Err(err) => {
                 error!(target: "engine::tree", %err, "Failed to fetch finalized block header");
             }
@@ -449,16 +446,7 @@ where
                 // if the safe block is not known, we can't update the safe block
                 return Err(OnForkChoiceUpdated::invalid_state())
             }
-            Ok(Some(safe)) => {
-                if Some(safe.num_hash()) != self.canonical_in_memory_state().get_safe_num_hash() {
-                    // we're also persisting the safe block on disk so we can reload it on
-                    // restart this is required by optimism which queries the safe block: <https://github.com/ethereum-optimism/optimism/blob/c383eb880f307caa3ca41010ec10f30f08396b2e/op-node/rollup/sync/start.go#L65-L65>
-                    let _ = self.persistence.save_safe_block_number(safe.number());
-                    self.canonical_in_memory_state_writer.set_safe(safe.clone());
-                    // Update safe block height metric
-                    self.metrics.tree.safe_block_height.set(safe.number() as f64);
-                }
-            }
+            Ok(Some(safe)) => self.set_safe_block(safe),
             Err(err) => {
                 error!(target: "engine::tree", %err, "Failed to fetch safe block header");
             }
@@ -565,5 +553,88 @@ where
             PayloadStatus::new(PayloadStatusEnum::Valid, Some(state.head_block_hash)),
             pending_payload_id,
         )
+    }
+
+    // Rewinds the canonical chain to `ancestor` if its blocks above are retained in memory, and
+    // leaves the chain unchanged if they are not. Errs with the outcome rejecting the update.
+    fn rewind_to_canonical_ancestor(
+        &mut self,
+        state: ForkchoiceState,
+        ancestor: &SealedHeader<N::BlockHeader>,
+    ) -> ProviderResult<Result<(), OnForkChoiceUpdated>> {
+        let old = match self.retained_canonical_rewind(ancestor) {
+            CanonicalRewind::Retained(old) => old,
+            CanonicalRewind::NotRetained => {
+                debug!(target: "engine::tree", ancestor = ?ancestor.num_hash(), "blocks above the canonical ancestor are not retained, keeping the head");
+                return Ok(Ok(()))
+            }
+            CanonicalRewind::TooDeep => return Ok(Err(OnForkChoiceUpdated::too_deep_reorg())),
+        };
+        // A zero safe hash keeps the recorded safe block, which must not end up above the head.
+        if state.safe_block_hash.is_zero() &&
+            self.canonical_in_memory_state()
+                .get_safe_num_hash()
+                .is_some_and(|safe| safe.number > ancestor.number())
+        {
+            return Ok(Err(OnForkChoiceUpdated::invalid_state()))
+        }
+        // Resolve both markers before any mutation, so a provider error applies neither.
+        let finalized = self.consistent_marker_header(state.finalized_block_hash)?;
+        let safe = self.consistent_marker_header(state.safe_block_hash)?;
+
+        // The reorg is classified against the replaced markers, which are lowered before the
+        // head so they are never above it.
+        self.update_reorg_metrics(
+            old.len(),
+            old.first().map(|first| first.recovered_block().num_hash()),
+        );
+        if let Some(finalized) = finalized {
+            self.set_finalized_block(finalized);
+        }
+        if let Some(safe) = safe {
+            self.set_safe_block(safe);
+        }
+        self.publish_canonical_chain_update(
+            NewCanonicalChain::Reorg { new: Vec::new(), old },
+            ancestor.clone(),
+        );
+        Ok(Ok(()))
+    }
+
+    // Returns the header of a nonzero marker that `is_consistent_forkchoice_state` accepted.
+    fn consistent_marker_header(
+        &self,
+        hash: B256,
+    ) -> ProviderResult<Option<SealedHeader<N::BlockHeader>>> {
+        if hash.is_zero() {
+            return Ok(None)
+        }
+        self.find_canonical_header(hash)?
+            .map(Some)
+            .ok_or_else(|| ProviderError::HeaderNotFound(hash.into()))
+    }
+
+    // Records `finalized` as the finalized block if it changed.
+    fn set_finalized_block(&mut self, finalized: SealedHeader<N::BlockHeader>) {
+        if Some(finalized.num_hash()) != self.canonical_in_memory_state().get_finalized_num_hash() {
+            // we're also persisting the finalized block on disk so we can reload it on
+            // restart this is required by optimism which queries the finalized block: <https://github.com/ethereum-optimism/optimism/blob/c383eb880f307caa3ca41010ec10f30f08396b2e/op-node/rollup/sync/start.go#L65-L65>
+            let _ = self.persistence.save_finalized_block_number(finalized.number());
+            // Update finalized block height metric
+            self.metrics.tree.finalized_block_height.set(finalized.number() as f64);
+            self.canonical_in_memory_state_writer.set_finalized(finalized);
+        }
+    }
+
+    // Records `safe` as the safe block if it changed.
+    fn set_safe_block(&mut self, safe: SealedHeader<N::BlockHeader>) {
+        if Some(safe.num_hash()) != self.canonical_in_memory_state().get_safe_num_hash() {
+            // we're also persisting the safe block on disk so we can reload it on
+            // restart this is required by optimism which queries the safe block: <https://github.com/ethereum-optimism/optimism/blob/c383eb880f307caa3ca41010ec10f30f08396b2e/op-node/rollup/sync/start.go#L65-L65>
+            let _ = self.persistence.save_safe_block_number(safe.number());
+            // Update safe block height metric
+            self.metrics.tree.safe_block_height.set(safe.number() as f64);
+            self.canonical_in_memory_state_writer.set_safe(safe);
+        }
     }
 }

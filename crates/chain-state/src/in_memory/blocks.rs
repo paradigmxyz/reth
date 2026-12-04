@@ -130,12 +130,28 @@ impl<N: NodePrimitives> InMemoryBlocks<N> {
 
     /// Makes the new blocks of `new_chain` the top of the canonical chain, see
     /// [`Self::set_canonical_chain`], and inserts the blocks a reorg replaced that are not tracked
-    /// into the non-canonical section.
+    /// into the non-canonical section. A reorg without new blocks rewinds the canonical chain to
+    /// the parent of its first old block and clears the pending block.
     pub(super) fn update_chain(&mut self, new_chain: NewCanonicalChain<N>) {
         match new_chain {
             NewCanonicalChain::Commit { new } => self.set_canonical_chain(new),
             NewCanonicalChain::Reorg { new, old } => {
-                self.set_canonical_chain(new);
+                if new.is_empty() &&
+                    let Some(first) = old.first()
+                {
+                    // A rewind keeps the canonical blocks below the first old block.
+                    let demoted = self
+                        .canonical
+                        .numbers
+                        .range(first.block_number()..)
+                        .map(|(_, hash)| *hash)
+                        .collect();
+                    self.demote_canonical(demoted);
+                    self.pending_hash = None;
+                    self.relink();
+                } else {
+                    self.set_canonical_chain(new);
+                }
                 // The tracked ones were moved to the non-canonical section above.
                 for block in old {
                     self.insert_executed(block);
@@ -190,11 +206,7 @@ impl<N: NodePrimitives> InMemoryBlocks<N> {
             })
             .map(|(_, hash)| *hash)
             .collect::<Vec<_>>();
-        for hash in demoted {
-            let state = self.canonical.remove(&hash);
-            self.queue_moved(&state);
-            self.non_canonical.insert(state);
-        }
+        self.demote_canonical(demoted);
 
         for block in new {
             let hash = block.recovered_block().hash();
@@ -371,6 +383,15 @@ impl<N: NodePrimitives> InMemoryBlocks<N> {
         let mut queue = std::mem::take(&mut self.relink_queue);
         queue.extend(self.children_of(parent));
         self.relink_queue = queue;
+    }
+
+    // Moves the given canonical blocks to the non-canonical section and queues them for relinking.
+    fn demote_canonical(&mut self, hashes: Vec<B256>) {
+        for hash in hashes {
+            let state = self.canonical.remove(&hash);
+            self.queue_moved(&state);
+            self.non_canonical.insert(state);
+        }
     }
 
     /// Queues `state`, a block that changes section, and the blocks built on it for
@@ -888,6 +909,25 @@ mod tests {
         assert!(blocks.contains(&hash(&fork_c)));
         assert!(blocks.pending_state().is_none(), "the removed block is still pending");
         assert_eq!(counts(&blocks), (4, 1), "canonical blocks are removed separately");
+        blocks.assert_invariants();
+    }
+
+    #[test]
+    fn reorg_without_new_blocks_rewinds_to_the_canonical_prefix() {
+        let chain = TestBlockBuilder::eth().get_executed_blocks(1..5).collect::<Vec<_>>();
+        let mut blocks = InMemoryBlocks::<EthPrimitives>::default();
+        blocks.set_canonical_chain(chain[..3].to_vec());
+        assert!(blocks.insert_pending(chain[3].clone()));
+
+        blocks.update_chain(NewCanonicalChain::Reorg { new: Vec::new(), old: chain[2..].to_vec() });
+        assert_eq!(counts(&blocks), (2, 2));
+        assert_eq!(blocks.canonical().head().unwrap().hash(), hash(&chain[1]));
+        assert!(blocks.pending_state().is_none());
+        assert_eq!(
+            non_canonical_children(&blocks, &chain[1]),
+            B256Set::from_iter([hash(&chain[2])])
+        );
+        assert_eq!(blocks.get(&hash(&chain[3])).unwrap().chain().count(), 4);
         blocks.assert_invariants();
     }
 }

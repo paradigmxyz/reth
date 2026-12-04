@@ -1,6 +1,9 @@
 //! Canonical chain updates of the engine API tree handler.
 
-use crate::tree::{payload_validator::EngineValidator, EngineApiTreeHandler, WaitForCaches};
+use crate::tree::{
+    payload_validator::EngineValidator, persistence_state::CurrentPersistenceAction,
+    EngineApiTreeHandler, WaitForCaches,
+};
 use alloy_consensus::BlockHeader;
 use alloy_eips::NumHash;
 use alloy_primitives::B256;
@@ -413,13 +416,29 @@ where
     ///
     /// This is invoked on a valid forkchoice update, or if we can make the target block canonical.
     pub(super) fn on_canonical_chain_update(&mut self, chain_update: NewCanonicalChain<N>) {
+        if let NewCanonicalChain::Reorg { old, .. } = &chain_update {
+            self.update_reorg_metrics(
+                old.len(),
+                old.first().map(|first| first.recovered_block().num_hash()),
+            );
+        }
+        let tip = chain_update.tip().clone_sealed_header();
+        self.publish_canonical_chain_update(chain_update, tip);
+    }
+
+    /// Makes `tip` the canonical head with `chain_update`, which has no new blocks for a rewind,
+    /// and notifies listeners. Reorg metrics are left to the caller.
+    pub(super) fn publish_canonical_chain_update(
+        &mut self,
+        chain_update: NewCanonicalChain<N>,
+        tip: SealedHeader<N::BlockHeader>,
+    ) {
         trace!(target: "engine::tree", new_blocks = %chain_update.new_block_count(), reorged_blocks =  %chain_update.reorged_block_count(), "applying new chain update");
         let start = Instant::now();
 
         // update the tracked canonical head
-        self.state.tree_state.set_canonical_head(chain_update.tip().num_hash());
+        self.state.tree_state.set_canonical_head(tip.num_hash());
 
-        let tip = chain_update.tip().clone_sealed_header();
         let notification = chain_update.to_chain_notification();
 
         if let NewCanonicalChain::Reorg { new, old } = &chain_update {
@@ -428,12 +447,16 @@ where
             trace!(target: "engine::tree", ?new_first, ?old_first, "Reorg detected, new and old first blocks");
 
             self.state.set_pending_sparse_trie_prune(false);
-            self.update_reorg_metrics(old.len(), old_first);
         }
 
         // update the tracked in-memory state with the new chain, which also tracks the blocks of a
         // reorg that are missing from it, and makes the tip the canonical head in the same update.
-        self.canonical_in_memory_state_writer.update_chain(chain_update);
+        match chain_update {
+            NewCanonicalChain::Reorg { new, old } if new.is_empty() => {
+                self.canonical_in_memory_state_writer.rewind_chain(tip.clone(), old)
+            }
+            chain_update => self.canonical_in_memory_state_writer.update_chain(chain_update),
+        }
         self.metrics.engine.executed_blocks.set(self.state.tree_state.block_count() as f64);
         self.payload_validator.on_canonical_head_changed(tip.hash(), &self.state);
 
@@ -473,4 +496,61 @@ where
         }
         self.metrics.tree.latest_reorg_depth.set(old_chain_length as f64);
     }
+
+    /// Returns the canonical blocks above `ancestor`, oldest first, if they can be rewound in
+    /// memory. `ancestor` must be a canonical block below the head.
+    pub(super) fn retained_canonical_rewind(
+        &self,
+        ancestor: &SealedHeader<N::BlockHeader>,
+    ) -> CanonicalRewind<N> {
+        // Bounds the synchronous work of a forkchoice update, it is not a consensus limit.
+        const MAX_REWIND_DEPTH: u64 = 64;
+
+        let head = self.state.tree_state.current_canonical_head;
+        if head.number.saturating_sub(ancestor.number()) > MAX_REWIND_DEPTH {
+            return CanonicalRewind::TooDeep
+        }
+        // Blocks that are persisted, or that the running persistence task saves or removes, are
+        // not rewound in memory.
+        let persistence = &self.persistence_state;
+        if ancestor.number() < persistence.last_persisted_block.number ||
+            ancestor.number() < persistence.last_state_trie_persisted_block.number ||
+            persistence.rx.as_ref().is_some_and(|(_, _, action)| match action {
+                CurrentPersistenceAction::SavingBlocks { highest } => {
+                    highest.number > ancestor.number()
+                }
+                CurrentPersistenceAction::RemovingBlocks { .. } => true,
+            })
+        {
+            return CanonicalRewind::NotRetained
+        }
+
+        let mut old = Vec::new();
+        let mut cursor = head;
+        while cursor.number > ancestor.number() {
+            let Some(state) = self.canonical_in_memory_state().state_by_hash(cursor.hash) else {
+                return CanonicalRewind::NotRetained
+            };
+            let block = state.block();
+            cursor = block.recovered_block().parent_num_hash();
+            old.push(block);
+        }
+        if old.is_empty() || cursor != ancestor.num_hash() {
+            return CanonicalRewind::NotRetained
+        }
+        old.reverse();
+        CanonicalRewind::Retained(old)
+    }
+}
+
+/// Whether a forkchoice update to a canonical ancestor can rewind the canonical chain to it.
+#[derive(Debug)]
+pub(super) enum CanonicalRewind<N: NodePrimitives> {
+    /// The blocks above the ancestor, oldest first, are retained in memory and can be rewound.
+    Retained(Vec<ExecutedBlock<N>>),
+    /// The blocks above the ancestor are persisted, being persisted, or missing from memory, so
+    /// the canonical chain is left unchanged, as before rewinds were supported.
+    NotRetained,
+    /// The ancestor is more than `MAX_REWIND_DEPTH` blocks below the head.
+    TooDeep,
 }
