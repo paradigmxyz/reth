@@ -222,7 +222,6 @@ where
             tokio::select! {
                 res = pipeline.run() => res?,
                 _ = tokio::signal::ctrl_c() => {
-                    if let Some(mut count) = inserted.as_ref().and_then(|c| c.lock().ok()) { *count = None; }
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
                 },
@@ -232,7 +231,6 @@ where
             let result = tokio::select! {
                 res = pipeline.run_loop() => res,
                 _ = tokio::signal::ctrl_c() => {
-                    if let Some(mut count) = inserted.as_ref().and_then(|c| c.lock().ok()) { *count = None; }
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
                 },

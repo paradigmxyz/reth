@@ -44,12 +44,7 @@ pub struct TransactionLookupStage {
 
 impl Default for TransactionLookupStage {
     fn default() -> Self {
-        Self {
-            chunk_size: 5_000_000,
-            etl_config: EtlConfig::default(),
-            prune_mode: None,
-            inserted: None,
-        }
+        Self::new(TransactionLookupConfig::default(), EtlConfig::default(), None)
     }
 }
 
