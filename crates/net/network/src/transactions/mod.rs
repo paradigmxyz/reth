@@ -1837,7 +1837,7 @@ where
             this.import_verified_blob_transactions(verified);
         }
         // Bodies that had no room in the cell fetcher are fetched again once they have.
-        for (peer_id, tx) in this.blob_fetcher.refetches(Instant::now()) {
+        for (peer_id, tx) in this.blob_fetcher.poll_refetches(cx) {
             this.transaction_fetcher.on_announcement(peer_id, [tx]);
         }
 

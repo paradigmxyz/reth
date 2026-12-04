@@ -30,7 +30,10 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::sync::oneshot;
+use tokio::{
+    sync::oneshot,
+    time::{self, Sleep},
+};
 
 /// Most transactions waiting for their cells. This bounds the entries, while
 /// `MAX_BUFFERED_BYTES` bounds the bodies and cells they hold.
@@ -97,6 +100,8 @@ pub(crate) struct BlobFetcher<T> {
     verifications: FuturesUnordered<VerifyFuture<T>>,
     // When expired transactions were last removed.
     last_expiry: Instant,
+    // Wakes the transaction manager at the earliest outstanding body refetch deadline.
+    refetch_timer: Option<Pin<Box<Sleep>>>,
     metrics: BlobFetcherMetrics,
 }
 
@@ -120,6 +125,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             next_request_id: 0,
             verifications: Default::default(),
             last_expiry: Instant::now(),
+            refetch_timer: None,
             metrics: Default::default(),
         }
     }
@@ -146,7 +152,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     /// Returns `false` if the body is malformed. A body larger than the pool accepts by default
     /// stops the fetch. A full buffer evicts bodies of the peers holding the most to make room if
     /// that frees enough, and a body still without room is fetched again later, see
-    /// [`Self::refetches`].
+    /// [`Self::poll_refetches`].
     pub(crate) fn body(&mut self, peer: PeerId, tx: T) -> bool {
         let hash = *tx.hash();
         // Cells are only fetched for pending transactions, so other bodies would only take room.
@@ -190,21 +196,47 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         }
     }
 
-    /// Takes the bodies to fetch again since they had no room, each with a provider to ask that has
-    /// room for it now. A body asked for holds its room until it arrives, or until
-    /// [`REFETCH_TIMEOUT`] passes and it's asked from the next provider.
-    pub(crate) fn refetches(&mut self, now: Instant) -> Vec<(PeerId, AnnouncedTransaction)> {
-        let mut refetches = Vec::new();
-        if !self
-            .pending
-            .values()
-            .any(|pending| pending.declined.is_some_and(|declined| declined.asking(now).is_none()))
-        {
-            return refetches
+    /// Takes the bodies with room to be fetched again and registers a wakeup for the next retry.
+    pub(crate) fn poll_refetches(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Vec<(PeerId, AnnouncedTransaction)> {
+        let now = time::Instant::now();
+        let mut next_deadline = None;
+        let mut ready = false;
+        for declined in self.pending.values().filter_map(|pending| pending.declined) {
+            if let Some((_, deadline)) = declined.asking(now) {
+                next_deadline = Some(deadline.min(next_deadline.unwrap_or(deadline)));
+            } else {
+                ready = true;
+            }
         }
+
+        let refetches = if ready { self.refetches(now) } else { Vec::new() };
+        if !refetches.is_empty() {
+            next_deadline.get_or_insert(now + REFETCH_TIMEOUT);
+        }
+        if let Some(deadline) = next_deadline {
+            let timer =
+                self.refetch_timer.get_or_insert_with(|| Box::pin(time::sleep_until(deadline)));
+            if timer.deadline() != deadline {
+                timer.as_mut().reset(deadline);
+            }
+            if timer.as_mut().poll(cx).is_ready() {
+                cx.waker().wake_by_ref();
+            }
+        } else {
+            self.refetch_timer = None;
+        }
+        refetches
+    }
+
+    // Reserves room for bodies being fetched again until they arrive or their deadlines pass.
+    fn refetches(&mut self, now: time::Instant) -> Vec<(PeerId, AnnouncedTransaction)> {
+        let mut refetches = Vec::new();
         let (mut bytes, mut bytes_by_peer) = (self.bytes, self.bytes_by_peer.clone());
         for declined in self.pending.values().filter_map(|pending| pending.declined) {
-            if let Some(peer) = declined.asking(now) {
+            if let Some((peer, _)) = declined.asking(now) {
                 bytes += declined.bytes;
                 *bytes_by_peer.entry(peer).or_default() += declined.bytes;
             }
@@ -218,7 +250,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                         MAX_BUFFERED_BYTES_PER_PEER
                 })
             {
-                declined.asked = Some((peer, now));
+                declined.asked = Some((peer, now + REFETCH_TIMEOUT));
                 bytes += declined.bytes;
                 *bytes_by_peer.entry(peer).or_default() += declined.bytes;
                 // Another provider's announced size could get this one disconnected, while the
@@ -628,14 +660,14 @@ enum State {
 struct DeclinedBody {
     // The bytes it's charged, with its data columns' cells.
     bytes: usize,
-    // The provider it was last asked from again and when, if any.
-    asked: Option<(PeerId, Instant)>,
+    // The provider it was last asked from again and the deadline for its reply, if any.
+    asked: Option<(PeerId, time::Instant)>,
 }
 
 impl DeclinedBody {
-    // Returns the provider still expected to send the body at `now`, if any.
-    fn asking(&self, now: Instant) -> Option<PeerId> {
-        self.asked.filter(|(_, at)| now < *at + REFETCH_TIMEOUT).map(|(peer, _)| peer)
+    // Returns the provider and deadline if its reply is still expected at `now`.
+    fn asking(&self, now: time::Instant) -> Option<(PeerId, time::Instant)> {
+        self.asked.filter(|(_, deadline)| now < *deadline)
     }
 
     // Returns the `providers` in turn after the one last asked, so one that never sends the body
@@ -671,10 +703,13 @@ struct BlobFetcherMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::transactions::new_tx_manager;
     use alloy_consensus::{Signed, TxEip4844, TxEip4844WithSidecar};
     use alloy_primitives::Signature;
     use futures::task::noop_waker_ref;
-    use reth_eth_wire::{EthNetworkPrimitives, EthVersion, NewPooledTransactionHashes72};
+    use reth_eth_wire::{
+        EthNetworkPrimitives, EthVersion, NewPooledTransactionHashes72, PooledTransactions,
+    };
     use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_network_api::{PeerKind, PeerRequestSender};
     use reth_network_p2p::error::RequestResult;
@@ -943,16 +978,16 @@ mod tests {
         assert!(fetcher.body(id, tx.clone()));
         assert_eq!(fetcher.pending[&hash].tx.bytes(), 0);
         assert_eq!(fetcher.bytes, MAX_BUFFERED_BYTES);
-        assert!(fetcher.refetches(Instant::now()).is_empty());
+        assert!(fetcher.refetches(time::Instant::now()).is_empty());
 
         // Once there's room it's asked again without its announced size, only once until it
         // arrives.
         fetcher.bytes = 0;
         assert_eq!(
-            fetcher.refetches(Instant::now()),
+            fetcher.refetches(time::Instant::now()),
             [(id, AnnouncedTransaction { hash, metadata: None })]
         );
-        assert!(fetcher.refetches(Instant::now()).is_empty());
+        assert!(fetcher.refetches(time::Instant::now()).is_empty());
         assert!(fetcher.body(id, tx));
         assert!(fetcher.pending[&hash].tx.bytes() > 0);
         assert_consistent(&fetcher);
@@ -968,11 +1003,11 @@ mod tests {
         fetcher.announce(hash, id, BlobCellMask::ALL);
         assert!(fetcher.body(id, tx.clone()));
         assert_eq!(fetcher.pending[&hash].tx.bytes(), 0);
-        assert!(fetcher.refetches(Instant::now()).is_empty());
+        assert!(fetcher.refetches(time::Instant::now()).is_empty());
         let other = PeerId::random();
         fetcher.announce(hash, other, BlobCellMask::ALL);
         assert_eq!(
-            fetcher.refetches(Instant::now()),
+            fetcher.refetches(time::Instant::now()),
             [(other, AnnouncedTransaction { hash, metadata: None })]
         );
         assert!(fetcher.body(other, tx));
@@ -994,12 +1029,50 @@ mod tests {
         // A provider that doesn't send the body holds it until the timeout, then the providers
         // are asked in turn.
         let refetch = |peer| [(peer, AnnouncedTransaction { hash, metadata: None })];
-        let now = Instant::now();
+        let now = time::Instant::now();
         assert_eq!(fetcher.refetches(now), refetch(first));
         let timeout = now + REFETCH_TIMEOUT;
         assert!(fetcher.refetches(timeout - Duration::from_millis(1)).is_empty());
         assert_eq!(fetcher.refetches(timeout), refetch(second));
         assert_eq!(fetcher.refetches(timeout + REFETCH_TIMEOUT), refetch(first));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refetch_deadline_wakes_idle_transaction_manager() {
+        let (mut manager, _network) = new_tx_manager().await;
+        let (first, second) = (PeerId::repeat_byte(1), PeerId::repeat_byte(2));
+        let (first_peer, mut first_requests) = peer(first);
+        let (second_peer, mut second_requests) = peer(second);
+        manager.peers.insert(first, first_peer);
+        manager.peers.insert(second, second_peer);
+
+        let hash = B256::repeat_byte(1);
+        assert!(manager.blob_fetcher.announce(hash, first, BlobCellMask::ALL));
+        assert!(manager.blob_fetcher.announce(hash, second, BlobCellMask::ALL));
+        manager.blob_fetcher.pending.get_mut(&hash).unwrap().declined =
+            Some(DeclinedBody { bytes: 1, asked: None });
+
+        let task = tokio::spawn(manager);
+        let first_request = tokio::time::timeout(REFETCH_TIMEOUT, first_requests.recv())
+            .await
+            .expect("first provider should be asked immediately");
+        let Some(PeerRequest::GetPooledTransactions { request, response }) = first_request else {
+            panic!("expected a body request for the first provider");
+        };
+        assert_eq!(request.0, [hash]);
+        response.send(Ok(PooledTransactions(Vec::new()))).unwrap();
+
+        // The empty reply completes the request before the refetch deadline. With no other
+        // activity, only the deadline can wake the manager to ask the second provider.
+        let second_request =
+            tokio::time::timeout(REFETCH_TIMEOUT + Duration::from_secs(1), second_requests.recv())
+                .await
+                .expect("refetch deadline should wake the manager");
+        let Some(PeerRequest::GetPooledTransactions { request, .. }) = second_request else {
+            panic!("expected a body request for the second provider");
+        };
+        assert_eq!(request.0, [hash]);
+        task.abort();
     }
 
     #[test]
