@@ -692,10 +692,13 @@ impl DiskFileBlobStoreInner {
                     debug!(target:"txpool::blob", ?path, "Blob already exists");
                 } else if let Err(err) = fs::write(&path, &data) {
                     debug!(target:"txpool::blob", %err, ?path, "Failed to write blob file");
+                    continue
                 } else {
                     add += data.len();
                     num += 1;
                 }
+                // The sidecar belongs to a live transaction again once the insert succeeds.
+                self.txs_to_delete.write().remove(&tx);
             }
         }
         self.size_tracker.add_size(add);
@@ -903,6 +906,7 @@ impl DiskFileBlobStoreInner {
                     .map_err(|e| DiskFileBlobStoreError::WriteFile(tx, path, e))?;
                 add = data.len();
             }
+            self.txs_to_delete.write().remove(&tx);
         }
         Ok(add)
     }
@@ -1285,6 +1289,24 @@ mod tests {
         assert_eq!(store.cleanup().delete_succeed, 0);
         assert_eq!(store.get(tx).unwrap().as_deref(), Some(&full));
         assert_eq!(store.blobs_len(), 1);
+    }
+
+    #[test]
+    fn disk_readmitted_full_sidecar_replaces_queued_sample() {
+        let (store, _dir) = tmp_uncached_store();
+        let (full, _, _) = eip7594_single_blob_sidecar();
+        let (tx, other) = (TxHash::random(), TxHash::random());
+        for tx in [tx, other] {
+            store.insert_cells(tx, single_cell_sidecar()).unwrap();
+            store.delete(tx).unwrap();
+        }
+        store.insert(tx, full.clone().into()).unwrap();
+        store.insert_all(vec![(other, full.clone().into())]).unwrap();
+
+        assert_eq!(store.cleanup().delete_succeed, 0);
+        for tx in [tx, other] {
+            assert_eq!(store.get(tx).unwrap().as_deref(), Some(&full));
+        }
     }
 
     #[test]
