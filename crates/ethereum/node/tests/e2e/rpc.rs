@@ -342,6 +342,7 @@ async fn test_debug_trace_call_tracer_log_index() -> eyre::Result<()> {
             config.rpc.rpc_state_cache.cache_computed_bals = true;
             config
         })
+        .with_rpc_modifier(|rpc| rpc.with_ws().with_ws_api(RpcModuleSelection::All))
         .build_single()
         .await?;
     let provider = node.rpc_provider_with_wallet(wallet.signer(0));
@@ -391,8 +392,9 @@ async fn test_debug_trace_call_tracer_log_index() -> eyre::Result<()> {
     }
 
     let opts = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
+    let block_number = second.block_number.unwrap();
     let traces = provider
-        .debug_trace_block_by_number(BlockNumberOrTag::Number(second.block_number.unwrap()), opts)
+        .debug_trace_block_by_number(BlockNumberOrTag::Number(block_number), opts.clone())
         .await?;
     assert_eq!(traces.len(), 2);
     for (trace, receipt) in traces.iter().zip([first, second]) {
@@ -402,6 +404,24 @@ async fn test_debug_trace_call_tracer_log_index() -> eyre::Result<()> {
         let indices = frame.logs.iter().map(|log| log.index.unwrap()).collect::<Vec<_>>();
         assert_eq!(indices, log_indices(&receipt));
     }
+
+    // `traceChain` traces the blocks after the start block with its own replay loop.
+    let client = node.inner.rpc_server_handle().ws_client().await.unwrap();
+    let mut subscribe = client.request::<_, B256>(
+        "debug_subscribe",
+        (
+            "traceChain",
+            BlockNumberOrTag::Number(block_number - 1),
+            BlockNumberOrTag::Number(block_number),
+            opts,
+        ),
+    );
+    subscribe.set_is_subscription();
+    let mut subscription =
+        client.get_subscription::<ChainBlockTraceResult>(subscribe.await?).await?;
+    let traced = tokio::time::timeout(WAIT_TIMEOUT, subscription.recv()).await??;
+    assert_eq!(traced.block, U256::from(block_number));
+    assert_eq!(traced.traces, traces.into_iter().map(Some).collect::<Vec<_>>());
 
     Ok(())
 }
