@@ -579,7 +579,7 @@ where
                 return problem_response(STATUS_PAYLOAD_TOO_LARGE, "request-too-large", None)
             }
             return blob_response(
-                self.get_blobs_v4_metered(request.versioned_hashes, request.indices_bitarray),
+                self.get_blobs_v4_metered(request.versioned_hashes, request.indices_bitarray).await,
                 |blobs| {
                     BlobsV4Response::encode_with_indices(&blobs, request.indices_bitarray)
                         .map(ssz_bytes_response)
@@ -595,13 +595,13 @@ where
         }
         let hashes = request.versioned_hashes;
         match version {
-            1 => blob_response(self.get_blobs_v1_metered(hashes).map(Some), |blobs| {
+            1 => blob_response(self.get_blobs_v1_metered(hashes).await.map(Some), |blobs| {
                 BlobsV1Response::try_from(blobs).map(ssz_response)
             }),
-            2 => blob_response(self.get_blobs_v2_metered(hashes), |blobs| {
+            2 => blob_response(self.get_blobs_v2_metered(hashes).await, |blobs| {
                 BlobsV2Response::try_from(blobs).map(ssz_response)
             }),
-            3 => blob_response(self.get_blobs_v3_metered(hashes), |blobs| {
+            3 => blob_response(self.get_blobs_v3_metered(hashes).await, |blobs| {
                 BlobsV3Response::try_from(blobs).map(ssz_response)
             }),
             _ => problem_response(STATUS_NOT_FOUND, "method-not-found", None),
