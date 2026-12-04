@@ -486,16 +486,16 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 break
             }
             // Fetching the data columns proves the blobs are available without those peers.
-            if matches!(pending.role, Role::Sampler { available: false, .. }) &&
-                now.duration_since(pending.created) >= SAMPLE_AVAILABILITY_TIMEOUT
-            {
-                pending.switch_to_full(&self.metrics);
-            }
-            // Entries past the in-flight `break` are skipped: a request in flight completes within
-            // `REQUEST_TIMEOUT` and wakes the task, which runs this loop again.
             if matches!(pending.role, Role::Sampler { available: false, .. }) {
                 let deadline = pending.created + SAMPLE_AVAILABILITY_TIMEOUT;
-                sample_deadline = Some(sample_deadline.map_or(deadline, |due| due.min(deadline)));
+                if now >= deadline {
+                    pending.switch_to_full(&self.metrics);
+                } else {
+                    // Entries past the in-flight `break` are skipped: a request in flight completes
+                    // within `REQUEST_TIMEOUT` and wakes the task, which runs this loop again.
+                    sample_deadline =
+                        Some(sample_deadline.map_or(deadline, |due| due.min(deadline)));
+                }
             }
             // Cells are only requested once the body arrived, so a peer can't hold the fetcher
             // with cells of bodies it never sends, and their bytes are already held for them.
