@@ -485,8 +485,8 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             .capacity_pending_pool_imports_bytes
             .increment(pending_pool_imports_info.max_pending_pool_imports_bytes as u64);
 
-        // Called through the trait, since `NetworkHandle` has inherent methods named like its
-        // other ones.
+        // Called by path: importing `NetworkInfo` would make `is_syncing` ambiguous with
+        // `SyncStateProvider`'s.
         let blob_fetcher = BlobFetcher::new(
             reth_network_api::NetworkInfo::cell_custody(&network).clone(),
             transactions_manager_config.blob_fetch_probability,

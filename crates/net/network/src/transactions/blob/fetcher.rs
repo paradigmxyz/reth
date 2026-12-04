@@ -210,9 +210,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         }
     }
 
-    /// Stops fetching cells from a disconnected `peer`, drops the fetches only it let the
-    /// providers finish, and moves the others it added to a remaining provider with room, or drops
-    /// them.
+    /// Stops fetching cells from a disconnected `peer`. A fetch only it let the providers finish
+    /// is dropped, unless it is a sample that can still be fetched in full. The others it added
+    /// move to a remaining provider with room, or are dropped.
     ///
     /// This keeps a peer reconnecting under a new key from holding more than its slots.
     pub(crate) fn drop_peer(&mut self, peer: &PeerId) {
@@ -415,7 +415,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         true
     }
 
-    // Stores the cells of a reply, keeping `peer` as a provider only if the reply brought cells.
+    // Stores the cells of a reply, keeping `peer` as a provider only if the reply brought columns
+    // it was asked for or the target still needs. A sample left without coverage is fetched in
+    // full, or dropped.
     fn on_response(&mut self, hash: B256, peer: PeerId, id: u64, response: Option<Cells>) {
         // A reply to a fetch that expired since only belongs to that fetch.
         let Some(pending) = self.pending.get_mut(&hash) else { return };

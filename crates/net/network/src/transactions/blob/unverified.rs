@@ -166,7 +166,7 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
             self.mask,
         )?;
         sidecar.validate(hashes, EnvKzgSettings::Default.get()).ok()?;
-        // A sample drops its random column once checked, so it's never announced.
+        // A sample drops its random columns once checked, so they're never announced.
         let sidecar = if keep == self.mask {
             sidecar
         } else {

@@ -388,6 +388,9 @@ pub struct NetworkArgs {
 
     /// Probability, in percent, of fetching an eth/72 blob transaction in full instead of sampling
     /// the consensus client's custody columns, at least EIP-8070's minimum of 15.
+    ///
+    /// A sampled transaction can't be included in a locally built block, so block builders should
+    /// set this to 100.
     #[arg(
         long = "tx-blob-fetch-probability",
         value_name = "PERCENT",
