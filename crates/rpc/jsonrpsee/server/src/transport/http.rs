@@ -54,8 +54,14 @@ where
                 }
             };
 
-            let rp = handle_rpc_call(&body, is_single, batch_config, max_request_size, rpc_service)
-                .await;
+            let mut rp =
+                handle_rpc_call(&body, is_single, batch_config, max_request_size, rpc_service)
+                    .await;
+            // HTTP/1.0 has no chunked encoding, so the client couldn't tell an aborted stream
+            // from a complete response.
+            if parts.version < hyper::Version::HTTP_11 {
+                rp = rp.buffer().await;
+            }
 
             // If the response is empty it means that it was a notification or empty batch.
             // For HTTP these are just ACK:ed with a empty body.
@@ -69,7 +75,10 @@ where
 
 /// HTTP response helpers.
 pub mod response {
-    use jsonrpsee_core::server::MethodResponse;
+    use futures_util::StreamExt;
+    use http_body::Frame;
+    use http_body_util::StreamBody;
+    use jsonrpsee_core::server::{MethodResponse, ResponseBody};
     use jsonrpsee_types::{
         error::{reject_too_big_request, ErrorCode},
         ErrorObjectOwned, Id, Response, ResponsePayload,
@@ -131,8 +140,21 @@ pub mod response {
     }
 
     /// Create a response from a method response.
+    ///
+    /// A streamed response is sent in parts as they are produced.
+    /// If it fails after it started, the body ends with an error, so hyper aborts the response
+    /// instead of completing it with truncated JSON.
     pub fn from_method_response(rp: MethodResponse) -> HttpResponse {
-        let body = rp.into_json();
+        let body = match rp.into_body() {
+            ResponseBody::Json(json) => HttpBody::from(json),
+            ResponseBody::Stream(stream) => HttpBody::new(StreamBody::new(stream.map(|part| {
+                part.map(Frame::data).inspect_err(|err| {
+                    // Not `LOG_TARGET`: reth turns `jsonrpsee-server` off by default, and the
+                    // client only sees the connection drop.
+                    tracing::warn!(target: "rpc", code = err.code(), "Aborting streamed response");
+                })
+            }))),
+        };
         from_template(hyper::StatusCode::OK, body, JSON)
     }
 
