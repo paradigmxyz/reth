@@ -66,10 +66,11 @@ serde_json.workspace = true
 [features]
 js-tracer = ["evm2-inspectors/js-tracer", "reth-rpc-eth-types/js-tracer"]
 account-ext = [
-    "alloy-rpc-types-eth/account-ext",
-    "reth-primitives-traits/account-ext",
-    "reth-evm/account-ext",
-    "evm2/account-ext",
-    "reth-execution-types/account-ext",
-    "reth-trie-common/account-ext",
+	"alloy-rpc-types-eth/account-ext",
+	"reth-primitives-traits/account-ext",
+	"reth-evm/account-ext",
+	"evm2/account-ext",
+	"reth-execution-types/account-ext",
+	"reth-trie-common/account-ext",
+	"evm2-inspectors/account-ext"
 ]
