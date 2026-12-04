@@ -905,6 +905,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         if self.peer_keys.get(&peer_id) != Some(&key) {
             return FetchEvent::FetchError { peer_id, error: RequestError::BadResponse }
         }
+        self.metrics.announcement_mismatches.increment(1);
         warn!(target: "net::tx",
             peer_id=format!("{peer_id:#}"),
             "received transactions in `PooledTransactions` response that don't match their announced type or size"
@@ -1545,7 +1546,9 @@ mod tests {
     use rand::{rngs::StdRng, seq::IndexedRandom, Rng, SeedableRng};
     use reth_eth_wire::EthVersion;
     use reth_ethereum_primitives::{PooledTransactionVariant, TransactionSigned};
-    use reth_transaction_pool::test_utils::MockTransactionFactory;
+    use reth_transaction_pool::{
+        test_utils::MockTransactionFactory, EthPooledTransaction, PoolTransaction,
+    };
     use tokio::sync::mpsc;
 
     type Fetcher = TransactionFetcher<EthNetworkPrimitives>;
@@ -2227,6 +2230,26 @@ mod tests {
             rig.respond(peer_a, vec![small, large]),
             FetchEvent::AnnouncementMismatch { peer_id, .. } if peer_id == peer_a
         ));
+    }
+
+    #[test]
+    fn announced_pool_blob_transaction_matches_its_served_body() {
+        let sidecar = BlobTransactionSidecarEip7594::new(
+            vec![Blob::default()],
+            vec![Bytes48::default()],
+            vec![Bytes48::default(); CELLS_PER_EXT_BLOB],
+        );
+        let tx = TxEip4844WithSidecar { tx: TxEip4844::default(), sidecar: sidecar.into() };
+        let served = PooledTransactionVariant::Eip4844(tx.into_signed(Signature::test_signature()));
+        // The pool announces a transaction with its cached encoded length.
+        let pooled = EthPooledTransaction::from_pooled(Recovered::new_unchecked(
+            served.clone(),
+            Default::default(),
+        ));
+
+        let metadata =
+            TransactionMetadata { tx_type: EIP4844_TX_TYPE_ID, size: pooled.encoded_length() };
+        assert!(Candidate::queued(PeerKey(0), Some(metadata)).matches(&served));
     }
 
     #[test]
