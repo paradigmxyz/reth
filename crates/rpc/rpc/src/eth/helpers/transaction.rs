@@ -482,6 +482,26 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    async fn send_transaction_rejects_fee_cap_overflow() {
+        let eth_api = mock_eth_api(Default::default());
+        let signers = DevSigner::random_signers(1);
+        let from = signers[0].accounts()[0];
+        eth_api.signers().write().extend(signers);
+
+        let request = TransactionRequest {
+            from: Some(from),
+            to: Some(Address::ZERO.into()),
+            nonce: Some(0),
+            max_priority_fee_per_gas: Some(u128::MAX),
+            ..Default::default()
+        };
+        let error = eth_api.send_transaction_request(request).await.unwrap_err().into_rpc_err();
+        assert_eq!(error.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
+        assert_eq!(error.message(), "maxFeePerGas overflow");
+        assert!(eth_api.pool().is_empty());
+    }
+
+    #[reth_concurrency::test]
     async fn send_transaction_rejects_mismatched_chain_id() {
         let signers = DevSigner::random_signers(1);
         let address = signers[0].accounts()[0];
