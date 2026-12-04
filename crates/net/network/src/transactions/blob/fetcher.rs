@@ -109,6 +109,9 @@ pub(crate) struct BlobFetcher<T, R = PeerRequest> {
     verifications: FuturesUnordered<VerifyFuture<T, R>>,
     // When expired transactions were last removed.
     last_expiry: Instant,
+    // Wakes the task when the earliest sample still waiting for providers is due to be fetched in
+    // full. Created on first use, since a `Sleep` needs a Tokio runtime.
+    sample_timer: Option<Pin<Box<tokio::time::Sleep>>>,
     // The columns the consensus client custodies, which a sampled transaction fetches.
     custody: CellCustody,
     // Probability, in percent, of fetching a transaction in full rather than sampling it.
@@ -138,6 +141,7 @@ impl<T: PoolTransaction + 'static, R: Send + 'static> BlobFetcher<T, R> {
             next_request_id: 0,
             verifications: Default::default(),
             last_expiry: Instant::now(),
+            sample_timer: None,
             custody,
             fetch_probability: fetch_probability.max(MIN_BLOB_FETCH_PROBABILITY),
             metrics: Default::default(),
@@ -284,10 +288,21 @@ impl<T: PoolTransaction + 'static, R: Send + 'static> BlobFetcher<T, R> {
         self.expire_if_due(Instant::now());
 
         let mut queued = self.queue_verifications();
-        queued |= self.send_requests(peers);
+        let (sent, sample_deadline) = self.send_requests(peers);
+        queued |= sent;
         // New futures need a first poll to register their wakers.
         if queued {
             cx.waker().wake_by_ref();
+        }
+        if let Some(deadline) = sample_deadline {
+            let deadline = tokio::time::Instant::from_std(deadline);
+            let timer = self
+                .sample_timer
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
+            timer.as_mut().reset(deadline);
+            if timer.as_mut().poll(cx).is_ready() {
+                cx.waker().wake_by_ref();
+            }
         }
         if verified.is_empty() {
             Poll::Pending
@@ -462,11 +477,15 @@ impl<T: PoolTransaction + 'static, R: Send + 'static> BlobFetcher<T, R> {
     }
 
     // Requests missing columns of pending transactions from the peers that announced them.
+    //
+    // Returns whether a request was sent, and when the earliest sample still waiting for providers
+    // is due to be fetched in full.
     fn send_requests<N: NetworkPrimitives>(
         &mut self,
         peers: &HashMap<PeerId, PeerMetadata<N>, FbBuildHasher<64>>,
-    ) -> bool {
+    ) -> (bool, Option<Instant>) {
         let mut queued = false;
+        let mut sample_deadline: Option<Instant> = None;
         let mut rng = rand::rng();
         let now = Instant::now();
         for (&hash, pending) in &mut self.pending {
@@ -479,6 +498,12 @@ impl<T: PoolTransaction + 'static, R: Send + 'static> BlobFetcher<T, R> {
             {
                 pending.role = Role::Provider;
                 self.metrics.samples_fetched_in_full.increment(1);
+            }
+            // Entries past the in-flight `break` are skipped: a request in flight completes within
+            // `REQUEST_TIMEOUT` and wakes the task, which runs this loop again.
+            if matches!(pending.role, Role::Sampler { available: false, .. }) {
+                let deadline = pending.created + SAMPLE_AVAILABILITY_TIMEOUT;
+                sample_deadline = Some(sample_deadline.map_or(deadline, |due| due.min(deadline)));
             }
             // Cells are only requested once the body arrived, so a peer can't hold the fetcher
             // with cells of bodies it never sends, and their bytes are already held for them.
@@ -513,7 +538,7 @@ impl<T: PoolTransaction + 'static, R: Send + 'static> BlobFetcher<T, R> {
                 (hash, peer, id, response)
             }));
         }
-        queued
+        (queued, sample_deadline)
     }
 }
 
@@ -680,7 +705,7 @@ mod tests {
     use crate::transactions::blob::mock_session_sender;
     use alloy_consensus::{Signed, TxEip4844, TxEip4844WithSidecar};
     use alloy_primitives::Signature;
-    use futures::task::noop_waker_ref;
+    use futures::task::{noop_waker_ref, waker, ArcWake};
     use reth_eth_wire::{EthNetworkPrimitives, EthVersion};
     use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_network_api::{PeerKind, PeerRequestSender};
@@ -690,7 +715,8 @@ mod tests {
         blobstore::BlobTransactionCellSidecar, test_utils::blob_tx_without_blobs,
         validate::DEFAULT_MAX_TX_INPUT_BYTES, EthPooledTransaction,
     };
-    use tokio::sync::mpsc;
+    use std::sync::Arc;
+    use tokio::sync::{mpsc, Notify};
 
     type Peers = HashMap<PeerId, PeerMetadata<EthNetworkPrimitives>, FbBuildHasher<64>>;
 
@@ -910,6 +936,43 @@ mod tests {
             let candidates = pending.candidates(&mut rand::rng()).collect::<Vec<_>>();
             assert_eq!(candidates, [(low_peer, low), (high_peer, high)]);
         }
+    }
+
+    #[tokio::test]
+    async fn waiting_sample_wakes_the_task_when_it_is_due() {
+        struct Wake(Notify);
+
+        impl ArcWake for Wake {
+            fn wake_by_ref(wake: &Arc<Self>) {
+                wake.0.notify_one();
+            }
+        }
+
+        let (tx, _) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let id = PeerId::random();
+        let (metadata, mut rx) = peer(id);
+        let peers = HashMap::from_iter([(id, metadata)]);
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        let woken = Arc::new(Wake(Notify::new()));
+        let waker = waker(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+        fetcher.announce(hash, id, BlobCellMask::ALL);
+        let pending = fetcher.pending.get_mut(&hash).unwrap();
+        pending.role = sample_role(BlobCellMask::from_bits(0b1111 << 70));
+        pending.created -= SAMPLE_AVAILABILITY_TIMEOUT - Duration::from_millis(50);
+        assert!(fetcher.body(mock_session_sender(id), tx));
+
+        // The sample isn't due yet, and nothing else wakes the task.
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        assert!(matches!(fetcher.pending[&hash].role, Role::Sampler { available: false, .. }));
+        assert!(rx.try_recv().is_err());
+
+        tokio::time::timeout(Duration::from_secs(1), woken.0.notified()).await.unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        assert_eq!(fetcher.pending[&hash].role, Role::Provider);
+        let (request, _) = next_request(&mut rx);
+        assert_eq!(request.cell_mask(0).unwrap(), DATA_COLUMNS);
     }
 
     #[tokio::test]
