@@ -1,7 +1,7 @@
 //! A simple diskstore for blobs
 
 use crate::blobstore::{
-    cells::{merge_cells, missing_hashes},
+    cells::{match_full_sidecar_cells, merge_cells, missing_hashes},
     without_blobs, BlobStore, BlobStoreCleanupStat, BlobStoreError, BlobStoreSize,
     BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
 };
@@ -184,9 +184,8 @@ impl DiskFileBlobStore {
 
         for blob_sidecar in self.inner.cached_sidecars() {
             if let Some(blob_sidecar) = blob_sidecar.as_eip7594() {
-                for (hash_idx, match_result) in blob_sidecar
-                    .match_versioned_hashes_cells(versioned_hashes, cell_mask)
-                    .map_err(|err| BlobStoreError::Other(Box::new(err)))?
+                for (hash_idx, match_result) in
+                    match_full_sidecar_cells(blob_sidecar, versioned_hashes, cell_mask)?
                 {
                     let slot = &mut result[hash_idx];
                     if slot.is_none() {
@@ -223,9 +222,8 @@ impl DiskFileBlobStore {
                 if let StoredSidecar::Full(blob_sidecar) = stored &&
                     let Some(blob_sidecar) = blob_sidecar.as_eip7594()
                 {
-                    for (hash_idx, match_result) in blob_sidecar
-                        .match_versioned_hashes_cells(versioned_hashes, cell_mask)
-                        .map_err(|err| BlobStoreError::Other(Box::new(err)))?
+                    for (hash_idx, match_result) in
+                        match_full_sidecar_cells(blob_sidecar, versioned_hashes, cell_mask)?
                     {
                         if result[hash_idx].is_none() {
                             result[hash_idx] = Some(match_result);
