@@ -18,16 +18,20 @@ use alloy_rpc_types_engine::{
 use alloy_rpc_types_eth::{
     error::EthRpcErrorCode,
     state::{AccountOverride, StateOverride},
-    AccessListResult, TransactionRequest,
+    AccessListResult, TransactionReceipt, TransactionRequest,
 };
 use alloy_rpc_types_trace::geth::{
-    CallConfig, ChainBlockTraceResult, GethDebugTracingOptions, GethTrace,
+    CallConfig, ChainBlockTraceResult, GethDebugTracingOptions, GethDefaultTracingOptions,
+    GethTrace, TraceResult,
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
+use reth_chain_state::ExecutedBlock;
 use reth_chainspec::{
     sepolia::{SEPOLIA_AMSTERDAM_TIMESTAMP, SEPOLIA_BPO2_TIMESTAMP},
     EthChainSpec, EthereumHardfork, SEPOLIA,
 };
+use reth_db::{init_db, mdbx::DatabaseArguments, DatabaseEnv};
+use reth_db_common::init::init_genesis_with_settings;
 use reth_e2e_test_utils::{
     receipt::PendingTransactionExt,
     test_chain_spec, test_chain_spec_builder,
@@ -36,7 +40,9 @@ use reth_e2e_test_utils::{
     wallet::Wallet,
     E2ETestSetupExt, NodeHelperType,
 };
+use reth_ethereum_primitives::Block;
 use reth_network::{types::NatResolver, PeersInfo};
+use reth_node_api::NodeTypesWithDBAdapter;
 use reth_node_builder::{NodeBuilder, NodeHandle};
 use reth_node_core::{
     args::{NetworkArgs, RpcServerArgs},
@@ -44,10 +50,14 @@ use reth_node_core::{
 };
 use reth_node_ethereum::EthereumNode;
 use reth_payload_primitives::BuiltPayload;
-use reth_primitives_traits::{Block as _, SealedHeader, SignedTransaction};
-use reth_provider::CanonChainTracker;
+use reth_primitives_traits::{Block as _, SignedTransaction};
+use reth_provider::{
+    providers::{RocksDBProvider, StaticFileProvider},
+    ProviderFactory, SaveBlocksInput,
+};
 use reth_rpc_api::servers::AdminApiServer;
 use reth_rpc_server_types::RpcModuleSelection;
+use reth_storage_overlay::OverlayManager;
 use reth_tasks::Runtime;
 use reth_transaction_pool::test_utils::TransactionGenerator;
 use std::{
@@ -302,7 +312,8 @@ async fn test_debug_trace_chain_subscription() -> eyre::Result<()> {
         ),
     );
     subscribe.set_is_subscription();
-    let mut subscription = client.get_subscription::<ChainBlockTraceResult>(subscribe.await?).await;
+    let mut subscription =
+        client.get_subscription::<ChainBlockTraceResult>(subscribe.await?).await?;
 
     let traced = tokio::time::timeout(WAIT_TIMEOUT, subscription.recv()).await??;
     assert_eq!(traced.block, U256::from(2));
@@ -318,6 +329,202 @@ async fn test_debug_trace_chain_subscription() -> eyre::Result<()> {
     let terminal = tokio::time::timeout(WAIT_TIMEOUT, subscription.recv()).await??;
     assert_eq!(terminal.block, U256::from(3));
     assert!(terminal.traces.is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_debug_trace_call_tracer_log_index() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Cancun)
+        .with_node_config_modifier(|mut config| {
+            config.rpc.rpc_state_cache.cache_computed_bals = true;
+            config
+        })
+        .with_rpc_modifier(|rpc| rpc.with_ws().with_ws_api(RpcModuleSelection::All))
+        .build_single()
+        .await?;
+    let provider = node.rpc_provider_with_wallet(wallet.signer(0));
+
+    // Init code made of `PUSH0 PUSH0 LOG0` repeats and `STOP` emits logs and deploys no code. Two
+    // logs in the first transaction keep log indices apart from transaction indices.
+    let emit_logs = |code: &'static [u8]| {
+        TransactionRequest::default()
+            .with_deploy_code(Bytes::from_static(code))
+            .with_gas_limit(100_000)
+    };
+    let first =
+        provider.send_transaction(emit_logs(&[0x5f, 0x5f, 0xa0, 0x5f, 0x5f, 0xa0, 0x00])).await?;
+    let second = provider.send_transaction(emit_logs(&[0x5f, 0x5f, 0xa0, 0x00])).await?;
+    node.advance_block().await?;
+    let first = first.successful_receipt().await?;
+    let second = second.successful_receipt().await?;
+    assert_eq!(first.block_hash, second.block_hash);
+    let log_indices = |receipt: &TransactionReceipt| {
+        receipt.inner.logs().iter().map(|log| log.log_index.unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(log_indices(&first), [0, 1]);
+    assert_eq!(log_indices(&second), [2]);
+
+    let block_hash = second.block_hash.unwrap();
+    let cache = node.rpc.inner.eth_api().cache();
+    for use_bal in [false, true] {
+        if use_bal {
+            assert!(provider.get_block_access_list(block_hash.into()).await?.is_some());
+        }
+        assert_eq!(
+            cache.get_recovered_block_and_maybe_bal(block_hash).await?.unwrap().1.is_some(),
+            use_bal
+        );
+
+        for receipt in [&first, &second] {
+            let opts = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
+            let GethTrace::CallTracer(frame) =
+                provider.debug_trace_transaction(receipt.transaction_hash, opts).await?
+            else {
+                panic!("expected call trace")
+            };
+            let indices = frame.logs.iter().map(|log| log.index.unwrap()).collect::<Vec<_>>();
+            assert_eq!(indices, log_indices(receipt), "BAL: {use_bal}");
+        }
+    }
+
+    let opts = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
+    let block_number = second.block_number.unwrap();
+    let traces = provider
+        .debug_trace_block_by_number(BlockNumberOrTag::Number(block_number), opts.clone())
+        .await?;
+    assert_eq!(traces.len(), 2);
+    for (trace, receipt) in traces.iter().zip([first, second]) {
+        let TraceResult::Success { result: GethTrace::CallTracer(frame), .. } = trace else {
+            panic!("expected call trace")
+        };
+        let indices = frame.logs.iter().map(|log| log.index.unwrap()).collect::<Vec<_>>();
+        assert_eq!(indices, log_indices(&receipt));
+    }
+
+    // `traceChain` traces the blocks after the start block with its own replay loop.
+    let client = node.inner.rpc_server_handle().ws_client().await.unwrap();
+    let mut subscribe = client.request::<_, B256>(
+        "debug_subscribe",
+        (
+            "traceChain",
+            BlockNumberOrTag::Number(block_number - 1),
+            BlockNumberOrTag::Number(block_number),
+            opts,
+        ),
+    );
+    subscribe.set_is_subscription();
+    let mut subscription =
+        client.get_subscription::<ChainBlockTraceResult>(subscribe.await?).await?;
+    let traced = tokio::time::timeout(WAIT_TIMEOUT, subscription.recv()).await??;
+    assert_eq!(traced.block, U256::from(block_number));
+    assert_eq!(traced.traces, traces.into_iter().map(Some).collect::<Vec<_>>());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_debug_trace_block_exceeds_max_response_size() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Cancun)
+        .with_rpc_modifier(|mut rpc| {
+            rpc.rpc_max_response_size = 1.into();
+            rpc
+        })
+        .build_single()
+        .await?;
+    let provider = node.rpc_provider_with_wallet(wallet.signer(0));
+
+    // The init code logs 600 KB of zero memory, which `callTracer` writes as 1.2 MB of hex. Unlike
+    // the default struct logger, the tracer does not stop at the response size. The receipt holds
+    // the log too, so it is too big to fetch.
+    let init_code = bytes!("620927c06000a000");
+    let _ = provider
+        .send_transaction(
+            TransactionRequest::default().with_deploy_code(init_code).with_gas_limit(10_000_000),
+        )
+        .await?;
+    node.advance_block().await?;
+
+    let with_log = CallConfig { with_log: Some(true), ..Default::default() };
+    let err = provider
+        .debug_trace_block_by_number(
+            BlockNumberOrTag::Latest,
+            GethDebugTracingOptions::call_tracer(with_log),
+        )
+        .await
+        .unwrap_err();
+    let err = err.as_error_resp().unwrap();
+    assert_eq!(err.code, -32008);
+    assert_eq!(err.message, "Response is too big");
+
+    let traces = provider
+        .debug_trace_block_by_number(
+            BlockNumberOrTag::Latest,
+            GethDebugTracingOptions::call_tracer(CallConfig::default()),
+        )
+        .await?;
+    assert_eq!(traces.len(), 1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_debug_trace_block_streams_large_response() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut node, wallet) =
+        EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
+    let provider = node.rpc_provider_with_wallet(wallet.signer(0));
+
+    // The init code logs 600 KB of zero memory. The default struct logger writes the memory and
+    // `callTracer` the log as 1.2 MB of hex, more than the 1 MiB of a result the server buffers.
+    let init_code = bytes!("620927c06000a000");
+    let _ = provider
+        .send_transaction(
+            TransactionRequest::default().with_deploy_code(init_code).with_gas_limit(10_000_000),
+        )
+        .await?;
+    node.advance_block().await?;
+    let raw_block = provider.debug_get_raw_block(BlockNumberOrTag::Latest.into()).await?;
+
+    let client = reqwest::Client::new();
+    for opts in [
+        GethDebugTracingOptions {
+            config: GethDefaultTracingOptions::default().enable_memory(),
+            ..Default::default()
+        },
+        GethDebugTracingOptions::call_tracer(CallConfig {
+            with_log: Some(true),
+            ..Default::default()
+        }),
+    ] {
+        let call = |method: &str, block: serde_json::Value| {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": [block, opts],
+            });
+            client
+                .post(node.rpc_url())
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(request.to_string())
+                .send()
+        };
+
+        // `debug_traceBlock` traces the same block, but returns the traces as a whole response.
+        let whole = call("debug_traceBlock", serde_json::json!(raw_block)).await?;
+        assert!(whole.headers().contains_key(reqwest::header::CONTENT_LENGTH));
+        let whole = whole.bytes().await?;
+
+        let streamed = call("debug_traceBlockByNumber", serde_json::json!("latest")).await?;
+        assert_eq!(streamed.headers().get(reqwest::header::TRANSFER_ENCODING).unwrap(), "chunked");
+        assert!(streamed.bytes().await? == whole, "streamed traces differ from the whole ones");
+    }
 
     Ok(())
 }
@@ -391,7 +598,7 @@ async fn test_debug_trace_eip8037_gas() -> eyre::Result<()> {
     assert_eq!(frame.state_gas_used, Some(state_gas.state_gas_used));
     assert_eq!(frame.gas_refund, Some(state_gas.gas_refund));
     assert!(frame.struct_logs.iter().any(|log| log.state_gas_cost.is_some()));
-    assert!(frame.struct_logs.iter().all(|log| log.state_gas_reservoir.is_some()));
+    assert!(frame.struct_logs.iter().all(|log| log.state_gas_reservoir.is_none()));
 
     let GethTrace::CallTracer(frame) = provider
         .debug_trace_transaction(
@@ -453,6 +660,7 @@ async fn test_flashbots_validate_v3() -> eyre::Result<()> {
             signature: Default::default(),
         },
         parent_beacon_block_root: payload.block().parent_beacon_block_root.unwrap(),
+        apply_blacklist: true,
         registered_gas_limit: payload.block().gas_limit,
     };
 
@@ -520,6 +728,7 @@ async fn test_flashbots_validate_v4() -> eyre::Result<()> {
             signature: Default::default(),
         },
         parent_beacon_block_root: payload.block().parent_beacon_block_root.unwrap(),
+        apply_blacklist: true,
         registered_gas_limit: payload.block().gas_limit,
     };
 
@@ -574,6 +783,7 @@ async fn test_flashbots_validate_v5() -> eyre::Result<()> {
             signature: Default::default(),
         },
         parent_beacon_block_root: payload.block().parent_beacon_block_root.unwrap(),
+        apply_blacklist: true,
         registered_gas_limit: payload.block().gas_limit,
     };
 
@@ -640,6 +850,7 @@ async fn test_flashbots_validate_v6() -> eyre::Result<()> {
             signature: Default::default(),
         },
         parent_beacon_block_root: payload.block().parent_beacon_block_root.unwrap(),
+        apply_blacklist: true,
         registered_gas_limit: payload.block().gas_limit,
     };
 
@@ -836,27 +1047,67 @@ async fn test_eth_config() -> eyre::Result<()> {
 
 #[tokio::test]
 async fn test_sepolia_amsterdam_eth_config() -> eyre::Result<()> {
-    let node_config = NodeConfig::test()
-        .with_chain(SEPOLIA.clone())
-        .with_unused_ports()
-        .with_rpc(RpcServerArgs::default().with_unused_ports().with_http());
-    let NodeHandle { node, .. } = NodeBuilder::new(node_config)
-        .testing_node(Runtime::test())
-        .node(EthereumNode::default())
-        .launch()
-        .await?;
-    let provider =
-        ProviderBuilder::new().connect_http(node.rpc_server_handle().http_url().unwrap().parse()?);
-
-    // eth_config reads the canonical header; move it across the fork without syncing the testnet.
+    // eth_config reads the canonical header, and a node starts with the head stored in its
+    // database: store a head on each side of the fork without syncing the testnet. The head is
+    // block 1, since only its timestamp decides which fork is active.
     for timestamp in [SEPOLIA_AMSTERDAM_TIMESTAMP - 1, SEPOLIA_AMSTERDAM_TIMESTAMP] {
-        node.provider.set_canonical_head(SealedHeader::seal_slow(Header {
-            number: 10_000_000,
-            timestamp,
-            base_fee_per_gas: Some(1_000_000_000),
-            excess_blob_gas: Some(0),
-            ..Default::default()
-        }));
+        // The node has no bootnodes and no discovery, so that it does not announce this head to
+        // the peers of the testnet.
+        let mut network = NetworkArgs::default().with_unused_ports();
+        network.bootnodes = Some(Vec::new());
+        network.discovery.disable_discovery = true;
+        let node_config = NodeConfig::test()
+            .with_chain(SEPOLIA.clone())
+            .with_network(network)
+            .with_rpc(RpcServerArgs::default().with_unused_ports().with_http());
+        let datadir = tempfile::tempdir()?;
+        // The database is closed at the end of this block, before the node opens it.
+        {
+            let provider_factory =
+                ProviderFactory::<NodeTypesWithDBAdapter<EthereumNode, DatabaseEnv>>::new(
+                    init_db(datadir.path().join("db"), DatabaseArguments::test())?,
+                    SEPOLIA.clone(),
+                    StaticFileProvider::read_write(datadir.path().join("static_files"))?,
+                    RocksDBProvider::builder(datadir.path().join("rocksdb"))
+                        .with_default_tables()
+                        .build()?,
+                    OverlayManager::default(),
+                    Runtime::test(),
+                )?;
+            init_genesis_with_settings(&provider_factory, node_config.storage_settings())?;
+            let head = Block {
+                header: Header {
+                    parent_hash: SEPOLIA.genesis_hash(),
+                    number: 1,
+                    timestamp,
+                    base_fee_per_gas: Some(1_000_000_000),
+                    excess_blob_gas: Some(0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .seal_slow()
+            .try_recover()?;
+            // Persists the head on top of the genesis block: the database tip and the state/trie
+            // frontier move from block 0 to block 1.
+            let provider_rw = provider_factory.provider_rw()?;
+            provider_rw.save_blocks(&SaveBlocksInput::new(
+                vec![ExecutedBlock { recovered_block: Arc::new(head), ..Default::default() }],
+                0,
+                0,
+                1,
+                1,
+            ))?;
+            provider_rw.commit()?;
+        }
+        let NodeHandle { node, .. } = NodeBuilder::new(node_config)
+            .testing_node_with_datadir(Runtime::test(), datadir.path())
+            .node(EthereumNode::default())
+            .launch()
+            .await?;
+        let provider = ProviderBuilder::new()
+            .connect_http(node.rpc_server_handle().http_url().unwrap().parse()?);
+
         let config = provider.client().request_noparams::<EthConfig>("eth_config").await?;
         if timestamp < SEPOLIA_AMSTERDAM_TIMESTAMP {
             assert_eq!(config.current.activation_time, SEPOLIA_BPO2_TIMESTAMP);
@@ -1063,11 +1314,11 @@ async fn test_advance_while_send_raw_transaction_sync() -> eyre::Result<()> {
     Ok(())
 }
 
-/// Before Amsterdam `eth_call` ignores the EIP-7825 transaction gas cap. With Amsterdam's EIP-8037
-/// it caps execution gas, so a call that runs out of execution gas fails like the transaction
-/// would.
+/// Calls never go into a block, so `eth_call` and the call tracers lift the EIP-7825 transaction
+/// gas cap, which Amsterdam's EIP-8037 turns into an execution gas cap. `eth_createAccessList`
+/// prepares a transaction, so it keeps the execution gas cap under Amsterdam.
 #[tokio::test]
-async fn eth_call_caps_execution_gas_under_amsterdam() -> eyre::Result<()> {
+async fn eth_call_lifts_execution_gas_cap_under_amsterdam() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
     // Loops `CALLDATALOAD(0)` times, about 26 gas each, then returns 1.
@@ -1083,29 +1334,49 @@ async fn eth_call_caps_execution_gas_under_amsterdam() -> eyre::Result<()> {
             .gas_limit(29_000_000)
             .input(Bytes::from(U256::from(iterations).to_be_bytes::<32>()).into())
     };
+    // About 26M gas of execution, above the 16,777,216 cap.
+    let heavy = call(1_000_000);
 
     for fork in [EthereumHardfork::Osaka, EthereumHardfork::Amsterdam] {
         let (node, _) = EthereumNode::test_setup_for(fork).build_single().await?;
         let provider = node.rpc_provider();
 
-        let ok: Bytes =
-            provider.raw_request("eth_call".into(), (call(10_000), "latest", &overrides)).await?;
-        assert_eq!(U256::from_be_slice(&ok), U256::ONE, "{fork}");
+        let output: Bytes =
+            provider.raw_request("eth_call".into(), (&heavy, "latest", &overrides)).await?;
+        assert_eq!(U256::from_be_slice(&output), U256::ONE, "{fork}");
 
-        // About 26M gas of execution, above the 16,777,216 cap.
-        let call_result = provider
-            .raw_request::<_, Bytes>("eth_call".into(), (call(1_000_000), "latest", &overrides))
-            .await;
+        let trace: serde_json::Value = provider
+            .raw_request(
+                "debug_traceCall".into(),
+                (
+                    &heavy,
+                    "latest",
+                    serde_json::json!({ "tracer": "callTracer", "stateOverrides": &overrides }),
+                ),
+            )
+            .await?;
+        assert!(trace.get("error").is_none(), "{fork}: {trace}");
+        assert_eq!(trace["output"], serde_json::json!(B256::with_last_byte(1)), "{fork}: {trace}");
+
+        let trace: serde_json::Value = provider
+            .raw_request("trace_call".into(), (&heavy, ["trace"], "latest", &overrides))
+            .await?;
+        assert_eq!(trace["output"], serde_json::json!(B256::with_last_byte(1)), "{fork}: {trace}");
+
+        // `eth_callMany` also goes through the per-request `CallManyBudget`.
+        let bundles = serde_json::json!([{ "transactions": [&heavy] }]);
+        let results: serde_json::Value =
+            provider.raw_request("eth_callMany".into(), (&bundles, None::<()>, &overrides)).await?;
+        assert!(results[0][0].get("error").is_none(), "{fork}: {results}");
+        assert_eq!(results[0][0]["value"], serde_json::json!(B256::with_last_byte(1)), "{fork}");
+
         let access_list: AccessListResult = provider
-            .raw_request("eth_createAccessList".into(), (call(1_000_000), "latest", &overrides))
+            .raw_request("eth_createAccessList".into(), (&heavy, "latest", &overrides))
             .await?;
         if fork == EthereumHardfork::Amsterdam {
-            let err = call_result.unwrap_err().to_string();
-            assert!(err.contains("out of gas"), "{err}");
             assert_eq!(access_list.gas_used, U256::from(16_777_216));
             assert!(access_list.error.is_some());
         } else {
-            assert_eq!(U256::from_be_slice(&call_result?), U256::ONE);
             assert!(access_list.gas_used > U256::from(26_000_000));
             assert!(access_list.error.is_none());
         }
@@ -1114,6 +1385,8 @@ async fn eth_call_caps_execution_gas_under_amsterdam() -> eyre::Result<()> {
     Ok(())
 }
 
+/// The EIP-8037 total transaction gas cap of `2^32 - 1` does not apply to calls either, so the
+/// default gas limit is the RPC gas cap.
 #[tokio::test]
 async fn eth_call_without_gas_with_max_rpc_gas_cap() -> eyre::Result<()> {
     let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::Amsterdam)
@@ -1123,12 +1396,26 @@ async fn eth_call_without_gas_with_max_rpc_gas_cap() -> eyre::Result<()> {
         })
         .build_single()
         .await?;
+    let provider = node.rpc_provider();
 
-    let result = node
-        .rpc_provider()
-        .call(TransactionRequest::default().to(Address::with_last_byte(0x42)))
-        .await?;
+    let result =
+        provider.call(TransactionRequest::default().to(Address::with_last_byte(0x42))).await?;
     assert_eq!(result, Bytes::new());
+
+    // Returns the gas left at entry: `GAS PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN`.
+    let gas_left = Address::with_last_byte(0x43);
+    let overrides = StateOverride::from_iter([(
+        gas_left,
+        AccountOverride::default().with_code(bytes!("5a60005260206000f3")),
+    )]);
+    let output: Bytes = provider
+        .raw_request(
+            "eth_call".into(),
+            (TransactionRequest::default().to(gas_left), "latest", &overrides),
+        )
+        .await?;
+    assert!(U256::from_be_slice(&output) > U256::from(u32::MAX), "{output}");
+
     Ok(())
 }
 
@@ -1302,5 +1589,37 @@ async fn test_mine_signed() -> eyre::Result<()> {
     );
     assert_eq!(node.rpc_provider().get_block_number().await?, 2);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn debug_trace_call_rejects_withdrawals() -> eyre::Result<()> {
+    let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
+    let provider = node.rpc_provider();
+    for withdrawals in [
+        serde_json::json!([]),
+        serde_json::json!([{
+            "index": "0x0", "validatorIndex": "0x0", "address": Address::ZERO, "amount": "0x1"
+        }]),
+    ] {
+        for tx_index in [None, Some("0x0")] {
+            let opts = serde_json::json!({
+                "blockOverrides": { "withdrawals": withdrawals }, "txIndex": tx_index
+            });
+            let err = provider
+                .raw_request::<_, serde_json::Value>(
+                    "debug_traceCall".into(),
+                    (TransactionRequest::default(), "latest", opts),
+                )
+                .await
+                .unwrap_err();
+            let err = err.as_error_resp().unwrap();
+            assert_eq!(err.code, -32602);
+            assert_eq!(
+                err.message,
+                "block override \"withdrawals\" is not supported for this RPC method"
+            );
+        }
+    }
     Ok(())
 }

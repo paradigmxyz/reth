@@ -23,7 +23,7 @@ use std::{
     pin::Pin,
     task::{Context, Poll},
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
 // Keeps storage requests inclusive through the full trie keyspace.
 const MAX_HASH: B256 = B256::repeat_byte(0xff);
@@ -60,6 +60,13 @@ impl<C: SnapClient> StorageRangeDownloader<C> {
         // account, so the final proof cannot be assigned reliably for this request shape.
         if request.account_hashes.len() > 1 && origin.is_zero() && limit != MAX_HASH {
             return Err(InvalidStorageRangeRequest::LimitedMultipleAccounts {
+                accounts: request.account_hashes.len(),
+            })
+        }
+        // Snap defines a starting slot only for a single account, so a server answering several
+        // accounts whole would send slots below it and be rejected.
+        if request.account_hashes.len() > 1 && !origin.is_zero() {
+            return Err(InvalidStorageRangeRequest::ResumedMultipleAccounts {
                 accounts: request.account_hashes.len(),
             })
         }
@@ -124,9 +131,9 @@ impl VerifiedStorageRanges {
 
     /// Resumes this response, narrowing `batch` to the accounts the new request covers.
     ///
-    /// `Ok(None)` once every requested account is complete, and an error when `batch` is not the
-    /// one the answered request was built from. Each resumption asks for strictly less than the
-    /// last, and only its first account stays bounded.
+    /// `Ok(None)` once the request is complete, or an error for a batch from another request. Each
+    /// resumption asks for less than the last, and a part-way account is requested alone, leaving
+    /// the accounts after it to the caller.
     pub fn follow_up<'a>(
         &self,
         request_id: u64,
@@ -137,26 +144,27 @@ impl VerifiedStorageRanges {
     > {
         batch.verify_batch(&self.request)?;
         let Some(continuation) = self.continuation else { return Ok(None) };
-        let (index, starting_hash, limit_hash) = match continuation {
+        let accounts = self.request.account_hashes.len();
+        let (index, end, starting_hash, limit_hash) = match continuation {
             StorageRangeContinuation::Partial { account_index: 0, starting_hash, .. } => {
-                (0, starting_hash.into(), self.request.limit_hash)
+                (0, 1, starting_hash.into(), self.request.limit_hash)
             }
             StorageRangeContinuation::Partial { account_index, starting_hash, .. } => {
-                (account_index, starting_hash.into(), RangeBound::default())
+                (account_index, account_index + 1, starting_hash.into(), RangeBound::default())
             }
             StorageRangeContinuation::NextAccount { account_index, .. } => {
-                (account_index, RangeBound::default(), RangeBound::default())
+                (account_index, accounts, RangeBound::default(), RangeBound::default())
             }
         };
 
         let request = GetStorageRangesMessage {
             request_id,
-            account_hashes: self.request.account_hashes[index..].to_vec(),
+            account_hashes: self.request.account_hashes[index..end].to_vec(),
             starting_hash,
             limit_hash,
             ..(*self.request).clone()
         };
-        let narrowed = batch.slice(index).expect("checked batch covers the continuation");
+        let narrowed = batch.range(index..end).expect("checked batch covers the continuation");
         Ok(Some((request, narrowed)))
     }
 }
@@ -248,6 +256,12 @@ pub enum InvalidStorageRangeRequest {
         index: usize,
         /// Hashed address of the account.
         account_hash: B256,
+    },
+    /// A non-zero origin was requested for multiple accounts.
+    #[error("storage range request resumes part way with {accounts} accounts")]
+    ResumedMultipleAccounts {
+        /// Number of requested accounts.
+        accounts: usize,
     },
 }
 
@@ -414,11 +428,16 @@ impl StorageRangeVerifier {
         let mut decoded = Vec::with_capacity(slots.len());
         let mut previous = None;
 
-        for slot in slots {
+        for (slot_index, slot) in slots.iter().enumerate() {
             if slot.hash < origin || previous.is_some_and(|previous| slot.hash <= previous) {
-                debug!(
+                warn!(
                     target: "downloaders::snap",
                     %account_hash,
+                    %origin,
+                    slot_index,
+                    slot_hash = %slot.hash,
+                    previous_hash = ?previous,
+                    slot_count = slots.len(),
                     "Storage slots precede origin or are not strictly ordered"
                 );
                 return Err(RequestError::BadResponse)
@@ -842,7 +861,11 @@ mod tests {
         let second = slots(&[(key(1), 21), (key(2), 22)]);
         let (first_root, _) = storage_root(&first, &[]);
         let (second_root, proof) = storage_root(&second, &[B256::ZERO, key(1)]);
-        let accounts = vec![(key(100), account(first_root)), (key(200), account(second_root))];
+        let accounts = vec![
+            (key(100), account(first_root)),
+            (key(200), account(second_root)),
+            (key(300), account(first_root)),
+        ];
         let client = Arc::new(TestSnapClient::new([response(
             PeerId::random(),
             1,
@@ -865,10 +888,39 @@ mod tests {
 
         let range = verified_range(&accounts);
         let (follow_up, narrowed) = verified.follow_up(2, range.batch()).unwrap().unwrap();
-        assert_eq!(narrowed.accounts(), account_refs(&accounts[1..]));
+        // The account resuming part way is requested alone, without the one after it.
+        assert_eq!(narrowed.accounts(), account_refs(&accounts[1..2]));
         assert_eq!(follow_up.account_hashes, vec![key(200)]);
         assert_eq!(follow_up.starting_hash, key(2).into());
         assert_eq!(follow_up.limit_hash, RangeBound::default());
+    }
+
+    // A first account cut off part way resumes alone, without the whole accounts after it.
+    #[tokio::test]
+    async fn a_first_account_resuming_part_way_is_followed_up_alone() {
+        let first = slots(&[(key(1), 11), (key(2), 12)]);
+        let second = slots(&[(key(1), 21)]);
+        let (first_root, proof) = storage_root(&first, &[B256::ZERO, key(1)]);
+        let (second_root, _) = storage_root(&second, &[]);
+        let accounts = vec![(key(100), account(first_root)), (key(200), account(second_root))];
+        let client = Arc::new(TestSnapClient::new([response(
+            PeerId::random(),
+            1,
+            vec![wire_slots(&first[..1])],
+            proof,
+        )]));
+        let requested = request(&accounts);
+
+        let outcome =
+            downloader(Arc::clone(&client), requested.clone(), &accounts).unwrap().await.unwrap();
+
+        let StorageRangeOutcome::Verified(verified) = outcome else { panic!("verified ranges") };
+        let range = verified_range(&accounts);
+        let (follow_up, narrowed) = verified.follow_up(2, range.batch()).unwrap().unwrap();
+        assert_eq!(narrowed.accounts(), account_refs(&accounts[..1]));
+        assert_eq!(follow_up.account_hashes, vec![key(100)]);
+        assert_eq!(follow_up.starting_hash, key(2).into());
+        assert_eq!(follow_up.limit_hash, requested.limit_hash);
     }
 
     // Each follow-up must resume strictly past the last one, so the loop terminates.
@@ -913,10 +965,27 @@ mod tests {
         assert_eq!(origins, vec![B256::ZERO, key(2), key(3)]);
     }
 
-    // A non-zero origin makes the first account unambiguously partial, so servers stop there and
-    // the shared proof can still be assigned to it.
     #[test]
     fn a_zero_origin_limited_request_must_not_carry_several_accounts() {
+        let accounts = vec![
+            (key(100), account(B256::repeat_byte(0xaa))),
+            (key(200), account(B256::repeat_byte(0xbb))),
+        ];
+        let client =
+            TestSnapClient::new([response(PeerId::random(), 1, vec![Vec::new()], Vec::new())]);
+
+        let mut bounded = request(&accounts);
+        bounded.limit_hash = key(5).into();
+        assert_eq!(
+            downloader(&client, bounded, &accounts).unwrap_err(),
+            InvalidStorageRangeRequest::LimitedMultipleAccounts { accounts: 2 }
+        );
+    }
+
+    // Servers answering several accounts whole would send the slots below a starting slot, which
+    // the first account's verification rejects, so only a single account may resume part way.
+    #[test]
+    fn a_resumed_request_must_carry_a_single_account() {
         let accounts = vec![
             (key(100), account(B256::repeat_byte(0xaa))),
             (key(200), account(B256::repeat_byte(0xbb))),
@@ -925,15 +994,22 @@ mod tests {
         let client =
             TestSnapClient::new([response(PeerId::random(), 1, vec![Vec::new()], Vec::new())]);
 
-        let mut bounded = request(&accounts);
-        bounded.limit_hash = key(5).into();
+        let mut resumed = request(&accounts);
+        resumed.starting_hash = key(1).into();
         assert_eq!(
-            downloader(&client, bounded.clone(), &accounts).unwrap_err(),
-            InvalidStorageRangeRequest::LimitedMultipleAccounts { accounts: 2 }
+            downloader(&client, resumed.clone(), &accounts).unwrap_err(),
+            InvalidStorageRangeRequest::ResumedMultipleAccounts { accounts: 2 }
         );
 
-        bounded.starting_hash = key(1).into();
-        assert!(downloader(&client, bounded, &accounts).is_ok());
+        resumed.limit_hash = key(5).into();
+        assert_eq!(
+            downloader(&client, resumed, &accounts).unwrap_err(),
+            InvalidStorageRangeRequest::ResumedMultipleAccounts { accounts: 2 }
+        );
+
+        let mut single = request(&accounts[..1]);
+        single.starting_hash = key(1).into();
+        assert!(downloader(&client, single, &accounts[..1]).is_ok());
     }
 
     // Consecutive account transitions must chain: each follow-up is driven by the batch the

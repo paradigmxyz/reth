@@ -88,9 +88,11 @@ where
         else {
             return Ok(StorageRangeStep::Complete)
         };
-        let end = progress.request_end(contracts.accounts(), first, self.max_accounts);
+        let from = progress
+            .resume_at(contracts.accounts()[first].0)
+            .expect("first contract is incomplete");
+        let end = progress.request_end(contracts.accounts(), first, from, self.max_accounts);
         let batch = contracts.range(first..end).expect("positions are inside the batch");
-        let from = progress.resume_at(batch.accounts()[0].0).expect("first contract is incomplete");
 
         let request = GetStorageRangesMessage {
             request_id: self.context.next_request_id(),
@@ -344,7 +346,7 @@ mod tests {
             *client.storage_requests(),
             [
                 (vec![key(2), key(3)], B256::ZERO),
-                (vec![key(2), key(3)], key(2)),
+                (vec![key(2)], key(2)),
                 (vec![key(3)], B256::ZERO),
             ]
         );
@@ -466,7 +468,7 @@ mod tests {
             [
                 (vec![key(2), key(3)], B256::ZERO),
                 (vec![key(1)], B256::ZERO),
-                (vec![key(2), key(3)], key(2)),
+                (vec![key(2)], key(2)),
                 (vec![key(3)], B256::ZERO),
             ]
         );

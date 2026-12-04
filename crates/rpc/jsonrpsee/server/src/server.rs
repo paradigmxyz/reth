@@ -45,7 +45,7 @@ use crate::{
     utils::{
         accept_error_backoff, deserialize_notification, no_request_within, NotifyOnRequest,
         PermitBody, WriteTimeoutIo, DEFAULT_FIRST_REQUEST_TIMEOUT, DEFAULT_PING_INTERVAL,
-        DEFAULT_WRITE_TIMEOUT,
+        DEFAULT_REQUEST_BODY_READ_TIMEOUT, DEFAULT_WRITE_TIMEOUT,
     },
     HttpBody, HttpRequest, HttpResponse, LOG_TARGET,
 };
@@ -90,6 +90,9 @@ use tracing::{instrument, Instrument};
 
 /// Default maximum connections allowed.
 const MAX_CONNECTIONS: u32 = 100;
+
+/// The shortest batch entry that is a valid request: a notification with an empty method name.
+const SHORTEST_BATCH_REQUEST: &str = r#"{"jsonrpc":"2.0","method":""}"#;
 
 /// JSON RPC server.
 pub struct Server<HttpMiddleware = Identity, RpcMiddleware = Identity> {
@@ -229,6 +232,8 @@ pub struct ServerConfig {
     /// Timeout for writing a single message to a WebSocket connection and for a stalled HTTP
     /// response write.
     pub(crate) write_timeout: Duration,
+    /// Timeout for reading a request body after its head has arrived. `None` disables the timeout.
+    pub(crate) request_body_read_timeout: Option<Duration>,
     /// Interval at which WebSocket connections are pinged. A connection that completes neither a
     /// message nor a pong within twice this interval is closed.
     pub(crate) ping_interval: Duration,
@@ -246,7 +251,11 @@ pub enum BatchRequestConfig {
     /// Each batch request is limited to `len` and any batch request bigger than `len` will not be
     /// processed.
     Limit(u32),
-    /// The batch request is unlimited.
+    /// The batch request is limited only by the maximum request size.
+    ///
+    /// A batch may hold as many entries as the shortest valid requests that fit in that size, so
+    /// no batch of valid requests is rejected, but entries that aren't requests (`0` takes two
+    /// bytes) can't make a batch any longer.
     Unlimited,
 }
 
@@ -301,6 +310,7 @@ impl Default for ServerConfigBuilder {
             id_provider: Arc::new(RandomIntegerIdProvider),
             first_request_timeout: Some(DEFAULT_FIRST_REQUEST_TIMEOUT),
             write_timeout: DEFAULT_WRITE_TIMEOUT,
+            request_body_read_timeout: Some(DEFAULT_REQUEST_BODY_READ_TIMEOUT),
             ping_interval: DEFAULT_PING_INTERVAL,
         })
     }
@@ -447,6 +457,19 @@ impl ServerConfigBuilder {
     /// Default is 10 seconds.
     pub fn set_write_timeout(mut self, write_timeout: Duration) -> Self {
         self.0.write_timeout = write_timeout;
+        self
+    }
+
+    /// Configure how long reading a request body may take after its head has arrived, before the
+    /// request is answered with `408 Request Timeout`. Bodies already collected by HTTP
+    /// middleware, such as a decompression layer, are not covered. `None` disables the timeout.
+    ///
+    /// Default is 30 seconds.
+    pub fn set_request_body_read_timeout(
+        mut self,
+        request_body_read_timeout: Option<Duration>,
+    ) -> Self {
+        self.0.request_body_read_timeout = request_body_read_timeout;
         self
     }
 
@@ -815,6 +838,7 @@ where
             let max_response_size = this.server_cfg.max_response_body_size;
             let max_request_size = this.server_cfg.max_request_body_size;
             let batch_config = this.server_cfg.batch_requests_config;
+            let request_body_read_timeout = this.server_cfg.request_body_read_timeout;
 
             let rpc_service = this
                 .http_rpc_service
@@ -828,9 +852,14 @@ where
                 .clone();
 
             Box::pin(async move {
-                let rp =
-                    http::call_with_service(request, batch_config, max_request_size, &*rpc_service)
-                        .await;
+                let rp = http::call_with_service(
+                    request,
+                    batch_config,
+                    max_request_size,
+                    request_body_read_timeout,
+                    &*rpc_service,
+                )
+                .await;
                 // NOTE: The `conn guard` must be held until the response body is written (or
                 // dropped) to respect the `max_connections` limit, because hyper writes the body
                 // after this future completes.
@@ -977,6 +1006,9 @@ where
 /// Parses `body` as a single JSON-RPC message (`is_single`) or a batch, dispatches it to
 /// `rpc_service` and returns the serialized response.
 ///
+/// `max_request_size` is the request size limit the caller enforced on `body`, which bounds the
+/// entries of a [`BatchRequestConfig::Unlimited`] batch.
+///
 /// A panicking call is answered with an internal error. The caller sends the response only if it
 /// [is a method call](MethodResponse::is_method_call) or [a batch](MethodResponse::is_batch):
 /// notifications are not answered and subscription calls answer through the subscription sink.
@@ -984,6 +1016,7 @@ pub async fn handle_rpc_call<S>(
     body: &[u8],
     is_single: bool,
     batch_config: BatchRequestConfig,
+    max_request_size: u32,
     rpc_service: &S,
 ) -> MethodResponse
 where
@@ -1015,7 +1048,12 @@ where
                 return rp;
             }
             BatchRequestConfig::Limit(limit) => limit as usize,
-            BatchRequestConfig::Unlimited => usize::MAX,
+            // Every entry is decoded and kept until the batch runs, and an entry that isn't a
+            // request can take two bytes. A valid request takes at least the shortest one and a
+            // separating comma, so this never rejects a batch of valid requests.
+            BatchRequestConfig::Unlimited => {
+                max_request_size as usize / (SHORTEST_BATCH_REQUEST.len() + 1)
+            }
         };
 
         match parse_batch(body, max_len) {
@@ -1194,7 +1232,11 @@ impl<'de> Visitor<'de> for BatchSeed<'_, 'de> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures_util::future;
+    use futures_util::{future, stream};
+    use http_body::{Body, Frame};
+    use http_body_util::StreamBody;
+    use hyper::{header::CONTENT_TYPE, Method, StatusCode, Version};
+    use std::convert::Infallible;
     use test_case::test_case;
 
     const CALL: &str = r#"{"jsonrpc":"2.0","method":"m","params":[1],"id":1}"#;
@@ -1224,6 +1266,37 @@ mod tests {
 
         let accepted = try_accept_conn(&listener, future::ready(())).await;
         assert!(matches!(accepted, AcceptConnection::Shutdown));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http2_body_read_timeout_ends_stream_with_headers() {
+        let (_stop_tx, stop_rx) = watch::channel(());
+        let mut service = TowerServiceNoHttp {
+            inner: Arc::new(ServiceData {
+                methods: Methods::new(),
+                stop_handle: StopHandle::new(stop_rx),
+                conn_id: 0,
+                conn_guard: ConnectionGuard::new(1),
+                server_cfg: ServerConfig::builder()
+                    .set_request_body_read_timeout(Some(Duration::from_secs(1)))
+                    .build(),
+                http_rpc_service: OnceLock::new(),
+            }),
+            rpc_middleware: RpcServiceBuilder::new(),
+        };
+        let request = HttpRequest::builder()
+            .method(Method::POST)
+            .version(Version::HTTP_2)
+            .header(CONTENT_TYPE, "application/json")
+            .body(StreamBody::new(stream::pending::<Result<Frame<Bytes>, Infallible>>()))
+            .unwrap();
+
+        let response = tokio::time::timeout(Duration::from_secs(2), service.call(request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        assert!(response.body().is_end_stream());
     }
 
     #[test_case(&[CALL, CALL], usize::MAX; "calls")]
@@ -1288,5 +1361,38 @@ mod tests {
     #[test_case(b"[{\"jsonrpc\":\"2.0\",\"method\":\"m\"}]", 1; "notification")]
     fn batch_at_limit_is_accepted(body: &[u8], max_len: usize) {
         assert_eq!(parse_batch(body, max_len).unwrap().len(), max_len);
+    }
+
+    #[tokio::test]
+    async fn unlimited_batch_holds_what_fits_as_valid_requests() {
+        const MAX_REQUEST_SIZE: u32 = 1_000;
+        let max_len = MAX_REQUEST_SIZE as usize / (SHORTEST_BATCH_REQUEST.len() + 1);
+        let batch = |entry: &str, len: usize| format!("[{}]", vec![entry; len].join(","));
+        let service =
+            &RpcService::without_subscriptions(Methods::new(), usize::MAX, ConnectionId::default());
+        let call = |body: String| async move {
+            handle_rpc_call(
+                body.as_bytes(),
+                false,
+                BatchRequestConfig::Unlimited,
+                MAX_REQUEST_SIZE,
+                service,
+            )
+            .await
+        };
+
+        // The longest batch of valid requests within the request size limit is accepted.
+        let longest = batch(SHORTEST_BATCH_REQUEST, max_len);
+        assert!(longest.len() <= MAX_REQUEST_SIZE as usize);
+        assert!(batch(SHORTEST_BATCH_REQUEST, max_len + 1).len() > MAX_REQUEST_SIZE as usize);
+        assert!(call(longest).await.as_error_code().is_none());
+
+        // Shorter entries that aren't requests can't make the batch longer.
+        let invalid = batch("0", max_len + 1);
+        assert!(invalid.len() <= MAX_REQUEST_SIZE as usize);
+        assert_eq!(
+            call(invalid).await.into_json(),
+            MethodResponse::error(Id::Null, reject_too_big_batch_request(max_len)).into_json()
+        );
     }
 }

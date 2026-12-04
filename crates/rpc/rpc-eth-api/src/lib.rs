@@ -13,15 +13,18 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod bundle;
+mod call_many;
 pub mod core;
 pub mod ext;
 pub mod filter;
 pub mod helpers;
 pub mod node;
 pub mod pubsub;
+mod simulate;
 pub mod types;
 
 pub use bundle::{EthBundleApiServer, EthCallBundleApiServer};
+pub use call_many::BoundedCallMany;
 pub use core::{EthApiServer, FullEthApiServer};
 pub use ext::L2EthApiExtServer;
 pub use filter::{EngineEthFilter, EthFilterApiServer, QueryLimits};
