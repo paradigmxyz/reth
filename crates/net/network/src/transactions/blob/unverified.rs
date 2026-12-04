@@ -115,7 +115,7 @@ impl<T: PoolTransaction, R> UnverifiedBlobTx<T, R> {
         let size =
             tx.size() + sidecar.size() + hashes.len() * DATA_COLUMNS.count() * BYTES_PER_CELL;
         if size > room {
-            return Err(StoreError::NoRoom)
+            return Err(StoreError::NoRoom(size))
         }
         self.body = Some((session, tx));
         self.bytes = size;
@@ -346,7 +346,7 @@ mod tests {
         assert!(size > DATA_COLUMNS.count() * BYTES_PER_CELL);
         assert_eq!(
             unverified.body(mock_session_sender(PeerId::random()), tx.clone(), size - 1),
-            Err(StoreError::NoRoom)
+            Err(StoreError::NoRoom(size))
         );
         assert_eq!(unverified.bytes(), 0);
         assert_eq!(unverified.body(mock_session_sender(PeerId::random()), tx, size), Ok(size));
