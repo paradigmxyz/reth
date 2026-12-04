@@ -756,6 +756,12 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                 break
             }
         }
+        // Hashes that are still evictable are queued, so drop the ones taken from the queue.
+        while peer.evictable.front().is_some_and(|(hash, generation)| {
+            !self.hashes.get(hash).is_some_and(|entry| entry.is_evictable_by(key, *generation))
+        }) {
+            peer.evictable.pop_front();
+        }
 
         (hashes, announced)
     }
@@ -1097,6 +1103,11 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                 assert!(
                     peer.evictable.len() <= 2 * self.config.max_announced_hashes_per_peer as usize,
                     "evictable hashes of {:#} grew beyond their bound",
+                    peer.peer_id
+                );
+                assert!(
+                    !peer.queue.is_empty() || peer.evictable.is_empty(),
+                    "{:#} keeps evictable hashes with an empty queue",
                     peer.peer_id
                 );
                 (
