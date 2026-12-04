@@ -530,6 +530,7 @@ where
                     storage_history_block_number,
                     state_reverts: OnceCell::new(),
                     revert_layers: OnceCell::new(),
+                    account_filter: OnceCell::new(),
                 })
             })
             .transpose()?;
@@ -664,9 +665,32 @@ where
             // Try layered reverts from the changeset cache first (avoids merging layers).
             if let Some(layers) = self.historical_revert_layers(historical_fallback) {
                 let hashed_address = keccak256(address);
-                for layer in layers {
-                    if let Some(account) = lookup_b256_sorted(&layer.accounts, &hashed_address) {
+                let n = layers.len();
+                if n == 1 {
+                    if let Some(account) = lookup_b256_sorted(&layers[0].accounts, &hashed_address)
+                    {
                         return Ok(*account);
+                    }
+                } else if n <= 64 {
+                    // Use a lazily built bloom filter to skip layers that cannot contain
+                    // this account. The filter never produces false negatives.
+                    let filter = historical_fallback.account_filter(layers);
+                    let mut mask = filter.candidate_mask(&hashed_address);
+                    while mask != 0 {
+                        let i = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        if let Some(account) =
+                            lookup_b256_sorted(&layers[i].accounts, &hashed_address)
+                        {
+                            return Ok(*account);
+                        }
+                    }
+                } else {
+                    for layer in layers {
+                        if let Some(account) = lookup_b256_sorted(&layer.accounts, &hashed_address)
+                        {
+                            return Ok(*account);
+                        }
                     }
                 }
                 return self.basic_account_from_db_hashed(address, hashed_address);
@@ -1409,6 +1433,74 @@ struct HistoricalFallback {
     /// Cached layered hashed state reverts from the changeset cache, in oldest-to-newest
     /// priority order. `None` means the changeset cache did not have all blocks cached.
     revert_layers: OnceCell<Option<Arc<[Arc<HashedPostStateSorted>]>>>,
+    /// Lazily built bloom filter over account keys of the revert layers, used to skip layers
+    /// that cannot contain a given account without searching them.
+    account_filter: OnceCell<RevertAccountFilter>,
+}
+
+impl HistoricalFallback {
+    /// Returns a lazily built bloom filter over the account keys of the given revert layers.
+    fn account_filter(&self, layers: &[Arc<HashedPostStateSorted>]) -> &RevertAccountFilter {
+        self.account_filter.get_or_init(|| RevertAccountFilter::build(layers))
+    }
+}
+
+/// A 2-probe bloom filter over hashed account keys of the cached revert layers, yielding a
+/// bitmask of candidate layers for a given key.
+///
+/// Built lazily when 2..=64 revert layers exist. Each layer `i` (0-indexed) contributes
+/// `1u64 << i` to the bloom slots addressed by two independent hash probes derived from
+/// non-overlapping segments of the hashed account key. A query ANDs the two probed slots
+/// and returns a superset of the layers that actually contain the key — never a false
+/// negative.
+#[derive(Clone, Debug)]
+struct RevertAccountFilter {
+    /// Each slot stores a bitmask of layers whose accounts hash to this slot.
+    /// Length is a power of two for fast index masking.
+    slots: Box<[u64]>,
+    /// Bit mask equal to `slots.len() - 1` for fast modular indexing.
+    index_mask: usize,
+}
+
+impl RevertAccountFilter {
+    /// Two independent probe indices from non-overlapping byte ranges of a hashed key.
+    #[inline]
+    const fn probes(key: &B256, index_mask: usize) -> (usize, usize) {
+        let b = &key.0;
+        let h1 = u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as usize;
+        let h2 =
+            u64::from_ne_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]) as usize;
+        (h1 & index_mask, h2 & index_mask)
+    }
+
+    /// Build the filter from the given revert layers (must be 2..=64).
+    fn build(layers: &[Arc<HashedPostStateSorted>]) -> Self {
+        debug_assert!((2..=64).contains(&layers.len()));
+        let total_keys: usize = layers.iter().map(|l| l.accounts.len()).sum();
+        let n_slots = total_keys.saturating_mul(4).next_power_of_two().clamp(256, 65536);
+        let index_mask = n_slots - 1;
+        let mut slots = vec![0u64; n_slots].into_boxed_slice();
+        for (i, layer) in layers.iter().enumerate() {
+            let bit = 1u64 << i;
+            for (key, _) in &layer.accounts {
+                let (h1, h2) = Self::probes(key, index_mask);
+                slots[h1] |= bit;
+                slots[h2] |= bit;
+            }
+        }
+        Self { slots, index_mask }
+    }
+
+    /// Returns a bitmask of candidate layers that may contain `key`.
+    ///
+    /// The result is a superset of the layers that actually contain the key: every layer
+    /// with the key has its bit set, but some bits may be false positives. Never produces
+    /// false negatives.
+    #[inline]
+    fn candidate_mask(&self, key: &B256) -> u64 {
+        let (h1, h2) = Self::probes(key, self.index_mask);
+        self.slots[h1] & self.slots[h2]
+    }
 }
 
 #[inline]
@@ -2565,5 +2657,109 @@ mod tests {
         assert!(lookup_b256_sorted(&entries, &keccak256([200u8])).is_none());
         // Empty slice.
         assert!(lookup_b256_sorted::<u64>(&[], &B256::ZERO).is_none());
+    }
+
+    /// The bloom filter must include every layer that actually contains a key (no false
+    /// negatives) for varying layer counts at the boundaries of the 2..=64 range.
+    #[test]
+    fn revert_account_filter_no_false_negatives() {
+        for n_layers in [2usize, 16, 17, 64] {
+            let layers: Vec<Arc<HashedPostStateSorted>> = (0..n_layers)
+                .map(|i| {
+                    let n_accounts = 5 + i * 2;
+                    let accounts: Vec<(B256, Option<Account>)> = (0..n_accounts)
+                        .map(|j| {
+                            let key = keccak256(((i * 1000 + j) as u64).to_le_bytes());
+                            (
+                                key,
+                                Some(Account { nonce: (i * 100 + j) as u64, ..Default::default() }),
+                            )
+                        })
+                        .collect();
+                    Arc::new(HashedPostState::default().with_accounts(accounts).into_sorted())
+                })
+                .collect();
+
+            let filter = RevertAccountFilter::build(&layers);
+
+            for (i, layer) in layers.iter().enumerate() {
+                let bit = 1u64 << i;
+                for (key, _) in &layer.accounts {
+                    let mask = filter.candidate_mask(key);
+                    assert!(
+                        mask & bit != 0,
+                        "false negative: layer {i}, key {key}, mask {mask:#066b}, {n_layers} layers"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The bloom-filtered account lookup must return the same result as the plain
+    /// oldest-first loop: the oldest layer's value wins when the same account appears in
+    /// multiple layers with different values.
+    #[test]
+    fn bloom_filtered_account_lookup_oldest_wins() {
+        let account = |nonce: u64| Some(Account { nonce, ..Default::default() });
+
+        // An account present in both layers with different values.
+        let shared_key = keccak256([42u8]);
+        // Keys unique to each layer.
+        let key0_only = keccak256([1u8]);
+        let key1_only = keccak256([2u8]);
+
+        let layer0 = Arc::new(
+            HashedPostState::default()
+                .with_accounts(vec![(shared_key, account(1)), (key0_only, account(10))])
+                .into_sorted(),
+        );
+        let layer1 = Arc::new(
+            HashedPostState::default()
+                .with_accounts(vec![(shared_key, account(2)), (key1_only, account(20))])
+                .into_sorted(),
+        );
+        let layers: Vec<Arc<HashedPostStateSorted>> = vec![layer0, layer1];
+
+        let filter = RevertAccountFilter::build(&layers);
+
+        // Helper: bloom-filtered search, reproducing the basic_account loop.
+        let bloom_lookup = |key: &B256| -> Option<Option<Account>> {
+            let mut mask = filter.candidate_mask(key);
+            while mask != 0 {
+                let i = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some(val) = lookup_b256_sorted(&layers[i].accounts, key) {
+                    return Some(*val);
+                }
+            }
+            None
+        };
+
+        // Helper: plain oldest-first loop.
+        let plain_lookup = |key: &B256| -> Option<Option<Account>> {
+            for layer in &layers {
+                if let Some(val) = lookup_b256_sorted(&layer.accounts, key) {
+                    return Some(*val);
+                }
+            }
+            None
+        };
+
+        // Shared key: oldest layer's value (nonce=1) must win.
+        assert_eq!(bloom_lookup(&shared_key), plain_lookup(&shared_key));
+        assert_eq!(bloom_lookup(&shared_key), Some(account(1)));
+
+        // Key only in layer 0.
+        assert_eq!(bloom_lookup(&key0_only), plain_lookup(&key0_only));
+        assert_eq!(bloom_lookup(&key0_only), Some(account(10)));
+
+        // Key only in layer 1.
+        assert_eq!(bloom_lookup(&key1_only), plain_lookup(&key1_only));
+        assert_eq!(bloom_lookup(&key1_only), Some(account(20)));
+
+        // Key not in any layer.
+        let missing = keccak256([99u8]);
+        assert_eq!(bloom_lookup(&missing), None);
+        assert_eq!(plain_lookup(&missing), None);
     }
 }
