@@ -2677,7 +2677,7 @@ impl<'a> RocksDBBatch<'a> {
 
     /// Unwinds storage history to keep only blocks `<= keep_to`.
     ///
-    /// If the last shard does not survive, promotes the last remaining shard to `u64::MAX`.
+    /// Shards are handled as in [`Self::unwind_account_history_to`].
     pub fn unwind_storage_history_to(
         &mut self,
         address: Address,
@@ -5301,7 +5301,7 @@ mod tests {
         let slot = B256::ZERO;
 
         // At checkpoint 30 the last shard held [10, 20, 30]. The stage merged block 40 into it
-        // and wrote the full shard under key 40, then crashed before rewriting the last shard.
+        // and split off a shard under key 40, then crashed before rewriting the last shard.
         let mut batch = provider.batch();
         for (highest, blocks) in [(40, vec![10, 20, 30, 40]), (u64::MAX, vec![10, 20, 30])] {
             let list = BlockNumberList::new_pre_sorted(blocks);
