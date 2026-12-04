@@ -1,14 +1,18 @@
 use crate::utils::{advance_with_random_transactions, EngineSszRequestExt, EngineSszResponseExt};
 use alloy_consensus::Transaction;
-use alloy_eips::{eip7594::CELLS_PER_EXT_BLOB, eip7685::RequestsOrHash, Encodable2718};
+use alloy_eips::{
+    eip7594::CELLS_PER_EXT_BLOB,
+    eip7685::{Requests, RequestsOrHash},
+    Encodable2718,
+};
 use alloy_primitives::{Bytes, B128, B256};
 use alloy_rpc_types_engine::{
     ssz_engine_types::{
         BlobsV1Request, BlobsV1Response, BlobsV2Response, BlobsV3Response, BlobsV4Request,
         BlobsV4Response, BodiesByHashRequest, BodiesResponsePrague, BuiltPayloadPrague,
-        ExecutionPayloadEnvelopeAmsterdam, ExecutionPayloadEnvelopePrague, ForkchoiceUpdateCancun,
-        ForkchoiceUpdateResponse as SszForkchoiceUpdateResponse, Optional, PayloadAttributesCancun,
-        PayloadStatus as SszPayloadStatus, PayloadStatusKind,
+        ExecutionPayloadEnvelopeAmsterdam, ExecutionPayloadEnvelopePrague, ExecutionPayloadPrague,
+        ForkchoiceUpdateCancun, ForkchoiceUpdateResponse as SszForkchoiceUpdateResponse, Optional,
+        PayloadAttributesCancun, PayloadStatus as SszPayloadStatus, PayloadStatusKind,
     },
     ClientVersionV1, ForkchoiceState, PayloadAttributes, PayloadStatus, PayloadStatusEnum,
 };
@@ -29,7 +33,6 @@ use reth_provider::{BlockNumReader, StateProviderFactory};
 use reth_rpc_api::{TestingBuildBlockRequestV1, TestingBuildBlockResponseV1};
 use reth_rpc_server_types::{RethRpcModule, RpcModuleSelection};
 use reth_tasks::Runtime;
-use reth_trie_common::ordered_root::OrderedTrieRootEncodedBuilder;
 use ssz::Encode;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -474,7 +477,6 @@ async fn test_engine_ssz_proxy_returns_canonical_witness() -> eyre::Result<()> {
     let genesis_hash = chain_spec.genesis_hash();
     let (mut node, _) = EthereumNode::test_setup(1, chain_spec).build_single().await?;
     let payload = node.new_payload().await?;
-    let mut header = payload.block().header().clone();
     let envelope = payload.try_into_v6()?;
     let request = ExecutionPayloadEnvelopeAmsterdam {
         payload: envelope.execution_payload,
@@ -507,13 +509,8 @@ async fn test_engine_ssz_proxy_returns_canonical_witness() -> eyre::Result<()> {
         client.post(&url).jwt(&auth).fork("amsterdam").ssz(&invalid).send().await?.ssz().await?;
     assert_eq!(response.payload_status.status, PayloadStatusKind::Invalid);
     assert!(response.witness.is_none());
-    let transaction = Bytes::from_static(&[2, 0xc0]);
-    let mut transactions_root = OrderedTrieRootEncodedBuilder::default();
-    transactions_root.push_next(&transaction);
-    header.transactions_root = transactions_root.finalize();
-    let payload = &mut invalid.payload.payload_inner.payload_inner.payload_inner;
-    payload.transactions = vec![transaction];
-    payload.block_hash = header.hash_slow();
+    invalid.payload.payload_inner.payload_inner.payload_inner.transactions =
+        vec![Bytes::from_static(&[2, 0xc0])];
     let response: PayloadStatusWithWitness =
         client.post(&url).jwt(&auth).fork("amsterdam").ssz(&invalid).send().await?.ssz().await?;
     assert_eq!(
@@ -597,7 +594,7 @@ async fn test_sparse_trie_reuse_across_blocks() -> eyre::Result<()> {
 #[tokio::test]
 async fn test_engine_ssz_request_validation() -> eyre::Result<()> {
     let chain = test_chain_spec(EthereumHardfork::Prague);
-    let (mut node, _) = EthereumNode::test_setup(1, chain.clone()).build_single().await?;
+    let (node, _) = EthereumNode::test_setup(1, chain.clone()).build_single().await?;
     let auth = node.auth_server_handle();
     let url = auth.http_url();
     let client = reqwest::Client::new();
@@ -655,25 +652,31 @@ async fn test_engine_ssz_request_validation() -> eyre::Result<()> {
         .await?;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
 
-    let built = node.new_payload().await?;
-    let header = built.block().header().clone();
-    let payload = built.try_into_v4()?.envelope_inner.execution_payload;
-    for (extra_data_len, transactions, expected) in [
-        (33, vec![], Err("ssz-decode-error")),
-        (0, vec![Bytes::from_static(&[2, 0xc0])], Ok("input too short")),
-        (0, vec![Bytes::new()], Ok("Unexpected type flag. Got 0.")),
+    for (extra_data_len, transactions, execution_requests, expected) in [
+        (33, vec![], vec![], Err((reqwest::StatusCode::BAD_REQUEST, "ssz-decode-error"))),
+        (0, vec![Bytes::from_static(&[2, 0xc0])], vec![], Ok("input too short")),
+        (0, vec![Bytes::new()], vec![], Ok("Unexpected type flag")),
+        // The request is validated before its transactions are decoded.
+        (
+            0,
+            vec![Bytes::from_static(&[2, 0xc0])],
+            vec![Bytes::from_static(&[0])],
+            Err((reqwest::StatusCode::UNPROCESSABLE_ENTITY, "invalid-body")),
+        ),
     ] {
-        let mut header = header.clone();
-        header.extra_data = vec![0; extra_data_len].into();
-        let mut transactions_root = OrderedTrieRootEncodedBuilder::default();
-        for transaction in &transactions {
-            transactions_root.push_next(transaction);
-        }
-        header.transactions_root = transactions_root.finalize();
-        let mut payload = payload.clone();
-        payload.payload_inner.payload_inner.extra_data = header.extra_data.clone();
+        let mut payload = ExecutionPayloadPrague {
+            payload_inner: alloy_rpc_types_engine::ExecutionPayloadV2 {
+                payload_inner: alloy_rpc_types_engine::ExecutionPayloadV1::from_block_unchecked(
+                    B256::ZERO,
+                    &reth_ethereum_primitives::Block::default(),
+                ),
+                withdrawals: vec![],
+            },
+            blob_gas_used: 0,
+            excess_blob_gas: 0,
+        };
+        payload.payload_inner.payload_inner.extra_data = vec![0; extra_data_len].into();
         payload.payload_inner.payload_inner.transactions = transactions;
-        payload.payload_inner.payload_inner.block_hash = header.hash_slow();
         let response = client
             .post(format!("{url}{ENGINE_PAYLOADS_ROUTE}"))
             .jwt(&auth)
@@ -681,13 +684,13 @@ async fn test_engine_ssz_request_validation() -> eyre::Result<()> {
             .ssz(&ExecutionPayloadEnvelopePrague {
                 payload,
                 parent_beacon_block_root: B256::ZERO,
-                execution_requests: Default::default(),
+                execution_requests: Requests::new(execution_requests),
             })
             .send()
             .await?;
         match expected {
-            Err(error) => {
-                assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+            Err((status, error)) => {
+                assert_eq!(response.status(), status);
                 assert_eq!(response.problem_type().await?, format!("/engine-api/errors/{error}"));
             }
             Ok(validation_error) => {

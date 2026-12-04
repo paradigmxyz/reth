@@ -388,7 +388,7 @@ where
     async fn new_payload(&self, fork: EngineSszFork, body: Bytes) -> HttpResponse {
         let payload = match decode_new_payload_request(fork, &body) {
             Ok(payload) => payload,
-            Err(err) => return err.into_response(ssz_response),
+            Err(err) => return ssz_decode_error_response(err),
         };
 
         match submit_payload(self, fork, payload).await {
@@ -408,11 +408,7 @@ where
     ) -> HttpResponse {
         let payload = match decode_new_payload_request(EngineSszFork::Amsterdam, &body) {
             Ok(payload) => payload,
-            Err(err) => {
-                return err.into_response(|status| {
-                    ssz_response(PayloadStatusWithWitness::new(status, None))
-                })
-            }
+            Err(err) => return ssz_decode_error_response(err),
         };
         let status = match submit_payload(self, EngineSszFork::Amsterdam, payload.clone()).await {
             Ok(status) => status,
@@ -1105,46 +1101,8 @@ fn blob_response<T, E: std::fmt::Display>(
     }
 }
 
-/// SSZ format errors are HTTP errors; transaction decoding failures invalidate the payload.
-#[derive(Debug)]
-enum PayloadDecodeError {
-    Ssz(ssz::DecodeError),
-    InvalidTransaction(alloy_eips::eip2718::Eip2718Error),
-}
-
-impl From<ssz::DecodeError> for PayloadDecodeError {
-    fn from(error: ssz::DecodeError) -> Self {
-        Self::Ssz(error)
-    }
-}
-
-impl PayloadDecodeError {
-    fn into_response(
-        self,
-        invalid_payload_response: impl FnOnce(EngineSszPayloadStatus) -> HttpResponse,
-    ) -> HttpResponse {
-        match self {
-            Self::Ssz(error) => {
-                problem_response(STATUS_BAD_REQUEST, "ssz-decode-error", Some(format!("{error:?}")))
-            }
-            Self::InvalidTransaction(error) => {
-                let mut validation_error = error.to_string();
-                validation_error.truncate(validation_error.floor_char_boundary(MAX_ERROR_BYTES));
-                match Bytes::from(validation_error.into_bytes()).try_into() {
-                    Ok(validation_error) => invalid_payload_response(EngineSszPayloadStatus {
-                        status: PayloadStatusKind::Invalid,
-                        latest_valid_hash: Optional::none(),
-                        validation_error: Optional::some(validation_error),
-                    }),
-                    Err(error) => problem_response(
-                        STATUS_INTERNAL_SERVER_ERROR,
-                        "internal",
-                        Some(error.to_string()),
-                    ),
-                }
-            }
-        }
-    }
+fn ssz_decode_error_response(error: ssz::DecodeError) -> HttpResponse {
+    problem_response(STATUS_BAD_REQUEST, "ssz-decode-error", Some(format!("{error:?}")))
 }
 
 fn check_ssz_bound(actual: usize, max: usize, field: &str) -> Result<(), ssz::DecodeError> {
@@ -1159,7 +1117,7 @@ fn check_ssz_bound(actual: usize, max: usize, field: &str) -> Result<(), ssz::De
 fn decode_new_payload_request(
     fork: EngineSszFork,
     body: &[u8],
-) -> Result<ExecutionData, PayloadDecodeError> {
+) -> Result<ExecutionData, ssz::DecodeError> {
     let (payload, parent_root, requests): (ExecutionPayload, _, Option<Requests>) = match fork {
         EngineSszFork::Paris => {
             let envelope = ExecutionPayloadEnvelopeParis::from_ssz_bytes(body)?;
@@ -1220,7 +1178,7 @@ fn decode_new_payload_request(
         }
     }
 
-    let versioned_hashes = calculate_versioned_hashes(&payload)?;
+    let versioned_hashes = calculate_versioned_hashes(&payload);
     let sidecar = match parent_root {
         Some(parent_beacon_block_root) => {
             let cancun = CancunPayloadFields { parent_beacon_block_root, versioned_hashes };
@@ -1236,15 +1194,18 @@ fn decode_new_payload_request(
     Ok(ExecutionData::new(payload, sidecar))
 }
 
-fn calculate_versioned_hashes(payload: &ExecutionPayload) -> Result<Vec<B256>, PayloadDecodeError> {
+/// Collects the blob versioned hashes up to the first transaction that does not decode.
+///
+/// The engine decodes the transactions before it compares versioned hashes, so it reports the
+/// undecodable transaction.
+fn calculate_versioned_hashes(payload: &ExecutionPayload) -> Vec<B256> {
     let mut versioned_hashes = Vec::new();
-    for transaction in payload.decoded_transactions::<TxEnvelope>() {
-        let transaction = transaction.map_err(PayloadDecodeError::InvalidTransaction)?;
+    for transaction in payload.decoded_transactions::<TxEnvelope>().map_while(Result::ok) {
         if let Some(hashes) = transaction.blob_versioned_hashes() {
             versioned_hashes.extend_from_slice(hashes);
         }
     }
-    Ok(versioned_hashes)
+    versioned_hashes
 }
 
 fn decode_forkchoice_request(
@@ -1471,19 +1432,19 @@ mod tests {
         envelope.execution_requests = Requests::new(vec![Bytes::new(); 257]);
         assert!(matches!(
             decode_new_payload_request(EngineSszFork::Prague, &envelope.as_ssz_bytes()),
-            Err(PayloadDecodeError::Ssz(_))
+            Err(ssz::DecodeError::BytesInvalid(_))
         ));
         envelope.execution_requests = Requests::default();
         envelope.payload.payload_inner.withdrawals.push(Default::default());
         assert!(matches!(
             decode_new_payload_request(EngineSszFork::Prague, &envelope.as_ssz_bytes()),
-            Err(PayloadDecodeError::Ssz(_))
+            Err(ssz::DecodeError::BytesInvalid(_))
         ));
         envelope.payload.payload_inner.withdrawals.clear();
         envelope.payload.payload_inner.payload_inner.extra_data = vec![0; 33].into();
         assert!(matches!(
             decode_new_payload_request(EngineSszFork::Prague, &envelope.as_ssz_bytes()),
-            Err(PayloadDecodeError::Ssz(_))
+            Err(ssz::DecodeError::BytesInvalid(_))
         ));
         let shanghai = ExecutionPayloadEnvelopeShanghai {
             payload: ExecutionPayloadV2 {
@@ -1496,7 +1457,7 @@ mod tests {
         };
         assert!(matches!(
             decode_new_payload_request(EngineSszFork::Shanghai, &shanghai.as_ssz_bytes()),
-            Err(PayloadDecodeError::Ssz(_))
+            Err(ssz::DecodeError::BytesInvalid(_))
         ));
         let paris = ExecutionPayloadEnvelopeParis {
             payload: ExecutionPayloadV1 {
@@ -1509,7 +1470,7 @@ mod tests {
         };
         assert!(matches!(
             decode_new_payload_request(EngineSszFork::Paris, &paris.as_ssz_bytes()),
-            Err(PayloadDecodeError::Ssz(_))
+            Err(ssz::DecodeError::BytesInvalid(_))
         ));
     }
 
