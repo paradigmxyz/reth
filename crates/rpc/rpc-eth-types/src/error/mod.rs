@@ -112,7 +112,7 @@ pub enum EthApiError {
     #[error("excess blob gas missing in the EVM's environment after Cancun")]
     ExcessBlobGasNotSet,
     /// Thrown when a call or transaction request (`eth_call`, `eth_estimateGas`,
-    /// `eth_sendTransaction`) contains conflicting fields (legacy, EIP-1559)
+    /// `eth_sendTransaction`, `eth_simulateV1`) contains conflicting fields (legacy, EIP-1559).
     #[error("both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified")]
     ConflictingFeeFieldsInRequest,
     /// Errors related to invalid transactions
@@ -564,10 +564,40 @@ impl From<BlockExecutionError> for EthApiError {
                 ))),
             },
             BlockExecutionError::Internal(internal_error) => {
+                // Execution must not hide a provider's unavailable-history error, which reaches
+                // here directly or wrapped in evm2's database and handler errors.
+                let provider = internal_error
+                    .as_other()
+                    .or_else(|| internal_error.as_evm().map(|(_, error)| error))
+                    .and_then(provider_error_in);
+                if let Some(provider) = provider {
+                    let mapped = Self::from(provider.clone());
+                    if matches!(
+                        mapped,
+                        Self::PrunedHistoryUnavailable { .. } |
+                            Self::Internal(RethError::Provider(
+                                reth_errors::ProviderError::StateAtBlockPruned(_)
+                            ))
+                    ) {
+                        return mapped;
+                    }
+                }
                 Self::Internal(RethError::Execution(BlockExecutionError::Internal(internal_error)))
             }
         }
     }
+}
+
+/// Returns the provider error an execution error carries: directly, inside evm2's
+/// [`evm2::DatabaseError`], or inside a [`HandlerError::Database`].
+fn provider_error_in(error: &evm2::AnyError) -> Option<&ProviderError> {
+    error
+        .downcast_ref::<ProviderError>()
+        .or_else(|| error.downcast_ref::<evm2::DatabaseError>()?.downcast_ref::<ProviderError>())
+        .or_else(|| match error.downcast_ref::<HandlerError>()? {
+            HandlerError::Database(error) => error.downcast_ref::<ProviderError>(),
+            _ => None,
+        })
 }
 
 impl From<evm2::DatabaseError> for EthApiError {
@@ -823,7 +853,9 @@ impl RpcInvalidTransactionError {
             Self::NonceTooLow { .. } |
             Self::NonceTooHigh { .. } |
             Self::FeeCapTooLow |
-            Self::FeeCapVeryHigh => EthRpcErrorCode::InvalidInput.code(),
+            Self::FeeCapVeryHigh |
+            Self::BlobTransactionMissingBlobHashes |
+            Self::TxTypeNotSupported => EthRpcErrorCode::InvalidInput.code(),
             Self::Revert(_) => EthRpcErrorCode::ExecutionError.code(),
             _ => EthRpcErrorCode::TransactionRejected.code(),
         }
@@ -949,6 +981,10 @@ impl std::fmt::Display for RevertError {
         if !self.output.is_empty() &&
             let Some(reason) = RevertReason::decode(&self.output)
         {
+            // Match geth's panic messages, such as `assert(false)` for panic code 0x01.
+            if let Some(panic) = reason.as_contract_error().and_then(|err| err.as_panic()) {
+                return write!(f, ": {}", panic.as_geth_str())
+            }
             let error = reason.to_string();
             let mut error = error.as_str();
             if reason.is_revert() {
@@ -1142,7 +1178,7 @@ pub enum SignError {
 mod tests {
     use super::*;
     use alloy_primitives::b256;
-    use alloy_sol_types::{Revert, SolError};
+    use alloy_sol_types::{Panic, Revert, SolError};
     use reth_errors::ProviderError;
 
     #[test]
@@ -1263,6 +1299,48 @@ mod tests {
     }
 
     #[test]
+    fn execution_errors_preserve_pruned_history() {
+        use reth_errors::ProviderError;
+        use reth_evm::execute::InternalBlockExecutionError;
+
+        for provider in [
+            ProviderError::BlockExpired { requested: 1, earliest_available: 43 },
+            ProviderError::InsufficientChangesets { requested: 1, available: 43..=48 },
+            ProviderError::InsufficientChangesets { requested: 43, available: 43..=48 },
+            ProviderError::InsufficientChangesets { requested: 49, available: 43..=48 },
+            ProviderError::StateAtBlockPruned(1),
+            ProviderError::BestBlockNotFound,
+        ] {
+            let expected = EthApiError::from(provider.clone()).into_rpc_err();
+            let database_error = || evm2::DatabaseError::new(provider.clone(), true);
+            for execution in [
+                BlockExecutionError::other(provider.clone()),
+                // A database failure in a pre-block system call.
+                BlockExecutionError::other(database_error()),
+                // A database failure in a block transaction.
+                BlockExecutionError::Internal(InternalBlockExecutionError::EVM {
+                    hash: B256::ZERO,
+                    error: evm2::AnyError::new(HandlerError::Database(database_error())),
+                }),
+            ] {
+                let message = execution.to_string();
+                let actual = EthApiError::from(execution).into_rpc_err();
+                if expected.code() == 4444 {
+                    assert_eq!(actual.code(), expected.code());
+                    assert_eq!(actual.message(), expected.message());
+                } else {
+                    assert_eq!(actual.code(), -32603);
+                    assert_eq!(actual.message(), message);
+                }
+            }
+        }
+
+        let error = EthApiError::from(BlockExecutionError::msg("unrelated failure")).into_rpc_err();
+        assert_eq!(error.code(), -32603);
+        assert_eq!(error.message(), "unrelated failure");
+    }
+
+    #[test]
     fn receipts_not_found_message() {
         let err: jsonrpsee_types::error::ErrorObject<'static> =
             EthApiError::ReceiptsNotFound(BlockId::hash(b256!(
@@ -1318,5 +1396,18 @@ mod tests {
         assert_eq!(err.code(), 3);
         assert_eq!(err.message(), "execution reverted");
         assert_eq!(err.data().unwrap().get(), "\"0x\"");
+    }
+
+    #[test]
+    fn revert_err_display_panic_matches_geth() {
+        for (code, message) in [
+            (0x01, "execution reverted: assert(false)"),
+            (0x11, "execution reverted: arithmetic underflow or overflow"),
+            (0x99, "execution reverted: unknown panic code: 0x99"),
+        ] {
+            let panic = Panic { code: U256::from(code) };
+            let err = RevertError::new(panic.abi_encode().into());
+            assert_eq!(err.to_string(), message);
+        }
     }
 }

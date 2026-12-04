@@ -21,7 +21,8 @@ use alloy_rpc_types_eth::{
     AccessListResult, TransactionRequest,
 };
 use alloy_rpc_types_trace::geth::{
-    CallConfig, ChainBlockTraceResult, GethDebugTracingOptions, GethTrace,
+    CallConfig, ChainBlockTraceResult, GethDebugTracingOptions, GethDefaultTracingOptions,
+    GethTrace,
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use reth_chain_state::ExecutedBlock;
@@ -333,6 +334,110 @@ async fn test_debug_trace_chain_subscription() -> eyre::Result<()> {
 }
 
 #[tokio::test]
+async fn test_debug_trace_block_exceeds_max_response_size() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Cancun)
+        .with_rpc_modifier(|mut rpc| {
+            rpc.rpc_max_response_size = 1.into();
+            rpc
+        })
+        .build_single()
+        .await?;
+    let provider = node.rpc_provider_with_wallet(wallet.signer(0));
+
+    // The init code logs 600 KB of zero memory, which `callTracer` writes as 1.2 MB of hex. Unlike
+    // the default struct logger, the tracer does not stop at the response size. The receipt holds
+    // the log too, so it is too big to fetch.
+    let init_code = bytes!("620927c06000a000");
+    let _ = provider
+        .send_transaction(
+            TransactionRequest::default().with_deploy_code(init_code).with_gas_limit(10_000_000),
+        )
+        .await?;
+    node.advance_block().await?;
+
+    let with_log = CallConfig { with_log: Some(true), ..Default::default() };
+    let err = provider
+        .debug_trace_block_by_number(
+            BlockNumberOrTag::Latest,
+            GethDebugTracingOptions::call_tracer(with_log),
+        )
+        .await
+        .unwrap_err();
+    let err = err.as_error_resp().unwrap();
+    assert_eq!(err.code, -32008);
+    assert_eq!(err.message, "Response is too big");
+
+    let traces = provider
+        .debug_trace_block_by_number(
+            BlockNumberOrTag::Latest,
+            GethDebugTracingOptions::call_tracer(CallConfig::default()),
+        )
+        .await?;
+    assert_eq!(traces.len(), 1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_debug_trace_block_streams_large_response() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut node, wallet) =
+        EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
+    let provider = node.rpc_provider_with_wallet(wallet.signer(0));
+
+    // The init code logs 600 KB of zero memory. The default struct logger writes the memory and
+    // `callTracer` the log as 1.2 MB of hex, more than the 1 MiB of a result the server buffers.
+    let init_code = bytes!("620927c06000a000");
+    let _ = provider
+        .send_transaction(
+            TransactionRequest::default().with_deploy_code(init_code).with_gas_limit(10_000_000),
+        )
+        .await?;
+    node.advance_block().await?;
+    let raw_block = provider.debug_get_raw_block(BlockNumberOrTag::Latest.into()).await?;
+
+    let client = reqwest::Client::new();
+    for opts in [
+        GethDebugTracingOptions {
+            config: GethDefaultTracingOptions::default().enable_memory(),
+            ..Default::default()
+        },
+        GethDebugTracingOptions::call_tracer(CallConfig {
+            with_log: Some(true),
+            ..Default::default()
+        }),
+    ] {
+        let call = |method: &str, block: serde_json::Value| {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": [block, opts],
+            });
+            client
+                .post(node.rpc_url())
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(request.to_string())
+                .send()
+        };
+
+        // `debug_traceBlock` traces the same block, but returns the traces as a whole response.
+        let whole = call("debug_traceBlock", serde_json::json!(raw_block)).await?;
+        assert!(whole.headers().contains_key(reqwest::header::CONTENT_LENGTH));
+        let whole = whole.bytes().await?;
+
+        let streamed = call("debug_traceBlockByNumber", serde_json::json!("latest")).await?;
+        assert_eq!(streamed.headers().get(reqwest::header::TRANSFER_ENCODING).unwrap(), "chunked");
+        assert!(streamed.bytes().await? == whole, "streamed traces differ from the whole ones");
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_debug_trace_eip8037_gas() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -401,7 +506,7 @@ async fn test_debug_trace_eip8037_gas() -> eyre::Result<()> {
     assert_eq!(frame.state_gas_used, Some(state_gas.state_gas_used));
     assert_eq!(frame.gas_refund, Some(state_gas.gas_refund));
     assert!(frame.struct_logs.iter().any(|log| log.state_gas_cost.is_some()));
-    assert!(frame.struct_logs.iter().all(|log| log.state_gas_reservoir.is_some()));
+    assert!(frame.struct_logs.iter().all(|log| log.state_gas_reservoir.is_none()));
 
     let GethTrace::CallTracer(frame) = provider
         .debug_trace_transaction(
@@ -1392,5 +1497,37 @@ async fn test_mine_signed() -> eyre::Result<()> {
     );
     assert_eq!(node.rpc_provider().get_block_number().await?, 2);
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn debug_trace_call_rejects_withdrawals() -> eyre::Result<()> {
+    let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
+    let provider = node.rpc_provider();
+    for withdrawals in [
+        serde_json::json!([]),
+        serde_json::json!([{
+            "index": "0x0", "validatorIndex": "0x0", "address": Address::ZERO, "amount": "0x1"
+        }]),
+    ] {
+        for tx_index in [None, Some("0x0")] {
+            let opts = serde_json::json!({
+                "blockOverrides": { "withdrawals": withdrawals }, "txIndex": tx_index
+            });
+            let err = provider
+                .raw_request::<_, serde_json::Value>(
+                    "debug_traceCall".into(),
+                    (TransactionRequest::default(), "latest", opts),
+                )
+                .await
+                .unwrap_err();
+            let err = err.as_error_resp().unwrap();
+            assert_eq!(err.code, -32602);
+            assert_eq!(
+                err.message,
+                "block override \"withdrawals\" is not supported for this RPC method"
+            );
+        }
+    }
     Ok(())
 }

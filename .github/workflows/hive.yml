@@ -54,7 +54,7 @@ jobs:
         id: hive-commit
         run: echo "hash=$(cd hivetests && git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.26.10"
       - run: go version
@@ -119,6 +119,8 @@ jobs:
             include:
               # failures tracked at https://github.com/paradigmxyz/reth/issues/14825
               - PingLargeRequestID
+          - sim: devp2p
+            limit: "^snap2$"
           - sim: ethereum/engine
             limit: engine-exchange-capabilities
           - sim: ethereum/engine

@@ -163,6 +163,9 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                         evm_env.version_mut().features.remove(evm2::EvmFeatures::NONCE_CHECK);
                         evm_env.version_mut().features.remove(evm2::EvmFeatures::BASE_FEE_CHECK);
                         evm_env.block_env_mut().basefee = U256::ZERO;
+                        // The spec zeroes the blob base fee without validation, so a default
+                        // `maxFeePerBlobGas` of 0 passes the cap check and no blob fee is charged.
+                        evm_env.block_env_mut().blob_basefee = U256::ZERO;
                     }
 
                     // Set prevrandao to zero for simulated blocks by default,
@@ -459,7 +462,13 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
     {
         async move {
             let block_id = block_number.unwrap_or_default();
+            let permit = self
+                .acquire_owned_blocking_io()
+                .await
+                .map_err(|_| EthApiError::InternalEthError)?;
+
             self.spawn_with_state_and_env_at_block(block_id, move |this, db, evm_env| {
+                let _permit = permit;
                 this.create_access_list_with_state(evm_env, db, request, state_override)
             })
             .await
@@ -468,6 +477,9 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
 
     /// Creates [`AccessListResult`] for the [`RpcTxReq`] at the given
     /// [`BlockId`].
+    ///
+    /// Waits for a blocking IO permit, which the blocking task holds until both executions are
+    /// done, even if the returned future is dropped.
     fn create_access_list_with(
         &self,
         evm_env: EvmEnvFor<Self::Evm>,
@@ -478,9 +490,18 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
     where
         Self: Trace,
     {
-        self.spawn_with_state_at_block(at, |this, db| {
-            this.create_access_list_with_state(evm_env, db, request, state_override)
-        })
+        async move {
+            let permit = self
+                .acquire_owned_blocking_io()
+                .await
+                .map_err(|_| EthApiError::InternalEthError)?;
+
+            self.spawn_with_state_at_block(at, move |this, db| {
+                let _permit = permit;
+                this.create_access_list_with_state(evm_env, db, request, state_override)
+            })
+            .await
+        }
     }
 
     /// Creates an access list using an already selected environment and state.
@@ -523,6 +544,10 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                 gas_used: U256::from(gas_used),
                 error: Some(err.to_string()),
             });
+        }
+
+        if is_cancelled() {
+            return Err(EthApiError::InternalEthError.into())
         }
 
         tx_env.inner_mut().set_access_list(access_list.clone());
@@ -842,7 +867,6 @@ pub trait Call:
                 let changes = this
                     .evm_config()
                     .pre_block_state_changes(&mut db, evm_env.clone(), ctx)
-                    .map_err(|err| EthApiError::EvmCustom(err.to_string()))
                     .map_err(Self::Error::from_eth_err)?;
                 db.commit_source(&reth_execution_types::BundleSource(&changes));
 
