@@ -97,9 +97,24 @@ pub(super) fn test_set_root_with_extension_node<T: SparseTrie>(new_trie: fn() ->
     }
 
     // A rejected malformed root must not prevent initialization with the full calculator pair.
-    let mut nodes = harness.root_nodes();
+    let mut missing = key_a;
+    missing.0[31] = 0x02;
+    let (mut nodes, _) = harness.proof_v2(&mut [ProofV2Target::new(missing)]);
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[1], root);
+    assert_eq!(nodes[0].path, extension.key);
+    assert_eq!(nodes[0].path.len(), 63);
+    let TrieNode::Branch(branch) = &nodes[0].node else {
+        panic!("fixture extension child must be a branch");
+    };
+    let leaf_hash =
+        branch.stack[0].as_hash().unwrap_or_else(|| keccak256(branch.stack[0].as_slice()));
     trie.set_root(&mut nodes, true).expect("complete root pair should succeed after rejection");
     trie.reveal_nodes(&mut nodes).unwrap();
+    assert_eq!(
+        trie.find_leaf(&Nibbles::unpack(key_a), None),
+        Err(LeafLookupError::BlindedNode { path: Nibbles::unpack(key_a), hash: leaf_hash })
+    );
     assert_eq!(trie.root(epoch(0)), harness.original_root());
     assert_eq!(trie.root_epoch(), Some(TrieNodeEpoch::UNMODIFIED));
     assert_eq!(trie.take_updates(), SparseTrieUpdates::default());
