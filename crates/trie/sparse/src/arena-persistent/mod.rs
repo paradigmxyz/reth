@@ -1644,7 +1644,7 @@ mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(1000))]
-        #[test]
+        #[reth_concurrency::test]
         fn arena_trie_proptest(
             initial in proptest::collection::btree_map(arb::<B256>(), arb::<U256>(), 0..=100usize),
             changeset1_new_keys in proptest::collection::btree_map(arb::<B256>(), arb::<U256>(), 0..=30usize),
@@ -2216,7 +2216,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn snapshot_reveals_duplicate_extension_pairs_in_parallel_subtries() {
         let storage = [(0x11, 0x12), (0x91, 0x92)]
             .into_iter()
@@ -2344,7 +2344,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn opaque_extension_snapshot_hydration_keeps_cache_and_slot_isolation() {
         let harness = TrieTestHarness::new(BTreeMap::from([
             (EDITED_KEY, U256::ONE),
@@ -2470,7 +2470,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn dirty_opaque_extension_keeps_its_hash_epoch() {
         let harness = TrieTestHarness::new(BTreeMap::from([
             (EDITED_KEY, U256::ONE),
