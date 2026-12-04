@@ -1,4 +1,4 @@
-//! Runs fixture assertions using the JavaScript engine already used by Reth's tracers.
+//! Runs fixture assertions using the `JavaScript` engine already used by Reth's tracers.
 
 use crate::schema::{self, SchemaCatalog};
 use boa_engine::{

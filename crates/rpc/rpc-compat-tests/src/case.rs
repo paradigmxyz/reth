@@ -27,14 +27,15 @@ impl RpcTestCase {
         let mut lines = contents.lines().enumerate();
         while let Some((index, line)) = lines.next() {
             let line = line.trim();
+            if line.is_empty() {
+                continue
+            }
             if line == "--" {
                 test.script = lines.map(|(_, line)| line).collect::<Vec<_>>().join("\n");
                 break
             }
             if let Some(comment) = line.strip_prefix("//") {
                 test.spec_only |= comment.trim().starts_with("speconly:");
-            } else if line.is_empty() {
-                continue
             } else if let Some(raw) = line.strip_prefix(">>") {
                 if pending.is_some() {
                     return Err(eyre!("{}:{}: request before previous response", test.id, index + 1))

@@ -1,4 +1,4 @@
-//! Loads OpenRPC result schemas directly from the selected fixture checkout.
+//! Loads `OpenRPC` result schemas directly from the selected fixture checkout.
 
 use eyre::{eyre, Context, Result};
 use serde_json::{json, Map, Value};
@@ -130,7 +130,7 @@ fn documents(directory: &Path) -> Result<Vec<Value>> {
     paths
         .into_iter()
         .map(|path| {
-            serde_yaml::from_str(&reth_fs_util::read_to_string(&path)?)
+            yaml_serde::from_str(&reth_fs_util::read_to_string(&path)?)
                 .wrap_err_with(|| format!("invalid schema source {}", path.display()))
         })
         .collect()

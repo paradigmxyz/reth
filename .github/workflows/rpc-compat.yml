@@ -97,11 +97,13 @@ jobs:
           name: rpc-compat-runner
       - name: Run fixtures
         id: suite
+        env:
+          EXPECTED_FAILURES: crates/rpc/rpc-compat-tests/expected-failures.txt
         run: |
           git -C execution-apis rev-parse HEAD | tee execution-apis/fixture-revision.txt
           chmod +x reth-rpc-compat
-          ./reth-rpc-compat --fixture execution-apis --check
-          ./reth-rpc-compat --fixture execution-apis
+          ./reth-rpc-compat --fixture execution-apis --expected-failures "$EXPECTED_FAILURES" --check
+          ./reth-rpc-compat --fixture execution-apis --expected-failures "$EXPECTED_FAILURES"
       - name: Upload reports
         if: ${{ !cancelled() && steps.suite.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

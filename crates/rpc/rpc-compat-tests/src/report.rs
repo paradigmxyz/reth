@@ -1,4 +1,4 @@
-//! JSON and JUnit reports share one result model.
+//! JSON and `JUnit` reports share one result model.
 
 use eyre::Result;
 use serde::{Deserialize, Serialize};
