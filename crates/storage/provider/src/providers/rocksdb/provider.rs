@@ -34,6 +34,7 @@ use rocksdb::{
 use std::{
     collections::BTreeMap,
     fmt,
+    ops::Bound,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -2230,6 +2231,12 @@ impl<'a> RocksDBBatch<'a> {
         address: Address,
         keep_to: BlockNumber,
     ) -> ProviderResult<()> {
+        if self.unwind_last_history_shard::<tables::AccountsHistory>(
+            ShardedKey::last(address),
+            keep_to,
+        )? {
+            return Ok(());
+        }
         let shards = self.provider.account_history_shards(address)?;
         if shards.is_empty() {
             return Ok(());
@@ -2670,18 +2677,19 @@ impl<'a> RocksDBBatch<'a> {
 
     /// Unwinds storage history to keep only blocks `<= keep_to`.
     ///
-    /// Handles multi-shard scenarios by:
-    /// 1. Loading all shards for the `(address, storage_key)` pair
-    /// 2. Finding the boundary shard containing `keep_to`
-    /// 3. Deleting all shards after the boundary
-    /// 4. Truncating the boundary shard to keep only indices `<= keep_to`
-    /// 5. Ensuring the last shard is keyed with `u64::MAX`
+    /// If the last shard does not survive, promotes the last remaining shard to `u64::MAX`.
     pub fn unwind_storage_history_to(
         &mut self,
         address: Address,
         storage_key: B256,
         keep_to: BlockNumber,
     ) -> ProviderResult<()> {
+        if self.unwind_last_history_shard::<tables::StoragesHistory>(
+            StorageShardedKey::last(address, storage_key),
+            keep_to,
+        )? {
+            return Ok(());
+        }
         let shards = self.provider.storage_history_shards(address, storage_key)?;
         if shards.is_empty() {
             return Ok(());
@@ -2773,6 +2781,23 @@ impl<'a> RocksDBBatch<'a> {
             self.delete::<tables::StoragesHistory>(key)?;
         }
         Ok(())
+    }
+
+    /// Returns true if the last shard retains an entry, so all earlier shards can be skipped.
+    fn unwind_last_history_shard<T: Table<Value = BlockNumberList>>(
+        &mut self,
+        last_key: T::Key,
+        keep_to: BlockNumber,
+    ) -> ProviderResult<bool> {
+        if let Some(mut shard) = self.get::<T>(last_key.clone())? &&
+            shard.min().is_some_and(|first| first <= keep_to)
+        {
+            if shard.remove_range((Bound::Excluded(keep_to), Bound::Unbounded)) > 0 {
+                self.put::<T>(last_key, &shard)?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
 
@@ -5179,5 +5204,39 @@ mod tests {
             vec![(100, vec![100]), (200, vec![150, 200]), (u64::MAX, vec![250, 300])]
         );
         assert_eq!(storage_shard_layout(&provider, addr, slot2), vec![(u64::MAX, vec![40])]);
+    }
+
+    #[test]
+    fn test_unwind_last_history_shard_without_scanning() {
+        let temp_dir = TempDir::new().unwrap();
+        let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
+        let address = Address::ZERO;
+        let slot = B256::ZERO;
+        let mut batch = provider.batch();
+        for (highest, blocks) in [(30, [10, 30]), (u64::MAX, [50, 70])] {
+            let list = BlockNumberList::new_pre_sorted(blocks);
+            batch.put::<tables::AccountsHistory>(ShardedKey::new(address, highest), &list).unwrap();
+            batch
+                .put::<tables::StoragesHistory>(
+                    StorageShardedKey::new(address, slot, highest),
+                    &list,
+                )
+                .unwrap();
+        }
+        batch.commit().unwrap();
+
+        let mut batch = provider.batch();
+        set_perf_stats(PerfStatsLevel::EnableCount);
+        let mut ctx = PerfContext::default();
+        ctx.reset();
+        batch.unwind_account_history_to(address, 50).unwrap();
+        batch.unwind_storage_history_to(address, slot, 50).unwrap();
+        set_perf_stats(PerfStatsLevel::Disable);
+        assert_eq!(ctx.metric(PerfMetric::IterReadBytes), 0);
+        batch.commit().unwrap();
+
+        let expected = vec![(30, vec![10, 30]), (u64::MAX, vec![50])];
+        assert_eq!(account_shard_layout(&provider, address), expected);
+        assert_eq!(storage_shard_layout(&provider, address, slot), expected);
     }
 }
