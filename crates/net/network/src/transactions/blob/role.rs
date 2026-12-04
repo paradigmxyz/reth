@@ -1,9 +1,14 @@
 //! The [EIP-8070](https://eips.ethereum.org/EIPS/eip-8070) role of an eth/72 blob transaction:
 //! fetched in full, or sampled at the custody columns.
 
+use super::fetcher::MAX_PROVIDERS_PER_TRANSACTION;
 use alloy_eips::eip7594::BlobCellMask;
 use rand::Rng;
 use reth_transaction_pool::blobstore::DATA_COLUMNS;
+
+/// Most custody columns sampled. Larger custody is fetched in full, so the target and an extra
+/// column for a retry to each provider fit in the data columns the body is charged for.
+const MAX_SAMPLED_CUSTODY: usize = DATA_COLUMNS.count() - 1 - MAX_PROVIDERS_PER_TRANSACTION;
 
 /// Whether a transaction's cells are fetched in full or sampled, chosen when it's first announced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,11 +75,11 @@ impl Role {
 }
 
 /// Returns the role of a new transaction with the `custody` columns: a provider with
-/// `fetch_probability` percent, or always with no custody or at least as many columns as the data,
-/// and otherwise a sampler with one random extra column.
+/// `fetch_probability` percent, or always with no custody or more than [`MAX_SAMPLED_CUSTODY`]
+/// columns, and otherwise a sampler with one random extra column.
 pub(super) fn fetch_role(custody: BlobCellMask, fetch_probability: u8, rng: &mut impl Rng) -> Role {
     if custody.count() == 0 ||
-        custody.count() >= DATA_COLUMNS.count() ||
+        custody.count() > MAX_SAMPLED_CUSTODY ||
         rng.random_range(0..100) < fetch_probability
     {
         return Role::Provider
@@ -99,8 +104,8 @@ mod tests {
     #[test]
     fn samples_most_transactions_with_their_custody_and_one_other_column() {
         let mut rng = StdRng::seed_from_u64(1);
-        // No custody, or at least as many columns as the data, fetches in full.
-        for custody in [BlobCellMask::default(), BlobCellMask::ALL.difference(DATA_COLUMNS)] {
+        // No custody, or too many columns to leave room for extra ones, fetches in full.
+        for custody in [BlobCellMask::default(), BlobCellMask::ALL.first(MAX_SAMPLED_CUSTODY + 1)] {
             assert_eq!(fetch_role(custody, MIN_BLOB_FETCH_PROBABILITY, &mut rng), Role::Provider);
         }
 
