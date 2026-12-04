@@ -64,7 +64,7 @@ use super::{
 use crate::metrics::TransactionFetcherMetrics;
 use alloy_consensus::transaction::PooledTransaction;
 use alloy_primitives::{
-    map::{B256Map, B256Set, Entry, FbBuildHasher, HashMap},
+    map::{B256Map, B256Set, Entry, FbBuildHasher, HashMap, HashSet},
     TxHash,
 };
 use futures::{stream::FuturesUnordered, Future, FutureExt, Stream, StreamExt};
@@ -592,6 +592,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                 .filter(|(key, peer)| **key != announcer && peer.tracked > 0)
                 .map(|(key, peer)| (peer.tracked, *key))
                 .collect(),
+            rebuilt: Default::default(),
         });
         let heap = &mut eviction.peers;
         let (mut tracked, mut key) = loop {
@@ -614,7 +615,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         if tracked == 0 {
             return self.evict_oldest_pending()
         }
-        if self.evict_oldest_pending_of(key) {
+        if self.evict_oldest_pending_of(key, &mut eviction.rebuilt) {
             return true
         }
         if key == announcer {
@@ -644,12 +645,12 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
     /// was queued, e.g. because another candidate failed to deliver it, is only found once the
     /// evictable hashes run out and are rebuilt from the queue. Until then newer evictable hashes
     /// go first, or the caller falls back. Rebuilds are throttled so that every eviction attempt
-    /// pays for at most [`EVICTION_REBUILD_SCAN_PER_ATTEMPT`] queue entries, amortized. Newly
-    /// tracked hashes from the current announcement are handled by its cursor.
-    fn evict_oldest_pending_of(&mut self, key: PeerKey) -> bool {
+    /// pays for at most [`EVICTION_REBUILD_SCAN_PER_ATTEMPT`] queue entries, amortized, and each
+    /// peer is rebuilt at most once per announcement, recorded in `rebuilt`. Newly tracked hashes
+    /// from the current announcement are handled by its cursor.
+    fn evict_oldest_pending_of(&mut self, key: PeerKey, rebuilt: &mut HashSet<PeerKey>) -> bool {
         let Some(peer) = self.peers.get_mut(&key) else { return false };
         peer.eviction_attempts += 1;
-        let mut rebuilt = false;
         let victim = loop {
             if let Some((hash, generation)) = peer.evictable.pop_front() {
                 if self
@@ -661,16 +662,15 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                 }
                 continue
             }
-            if rebuilt ||
-                peer.eviction_attempts.saturating_mul(EVICTION_REBUILD_SCAN_PER_ATTEMPT) <
-                    peer.queue.len()
+            if peer.eviction_attempts.saturating_mul(EVICTION_REBUILD_SCAN_PER_ATTEMPT) <
+                peer.queue.len() ||
+                !rebuilt.insert(key)
             {
                 return false
             }
             // Entries that are not evictable are skipped above.
             peer.evictable.extend(&peer.queue);
             peer.eviction_attempts = 0;
-            rebuilt = true;
         };
         self.remove_hash(&victim);
         true
@@ -1270,6 +1270,8 @@ struct PeerKey(u32);
 #[derive(Debug)]
 struct EvictionState {
     peers: BinaryHeap<(usize, PeerKey)>,
+    /// Peers whose evictable hashes were rebuilt from their queue.
+    rebuilt: HashSet<PeerKey>,
 }
 
 /// Position for newly queued hashes or ready peers.
