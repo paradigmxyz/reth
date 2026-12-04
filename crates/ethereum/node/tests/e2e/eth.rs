@@ -1,6 +1,10 @@
 use crate::utils::{advance_with_random_transactions, EngineSszRequestExt, EngineSszResponseExt};
 use alloy_consensus::Transaction;
-use alloy_eips::{eip7594::CELLS_PER_EXT_BLOB, eip7685::RequestsOrHash, Encodable2718};
+use alloy_eips::{
+    eip7594::CELLS_PER_EXT_BLOB,
+    eip7685::{Requests, RequestsOrHash},
+    Encodable2718,
+};
 use alloy_primitives::{Bytes, B128, B256};
 use alloy_rpc_types_engine::{
     ssz_engine_types::{
@@ -10,7 +14,7 @@ use alloy_rpc_types_engine::{
         ForkchoiceUpdateCancun, ForkchoiceUpdateResponse as SszForkchoiceUpdateResponse, Optional,
         PayloadAttributesCancun, PayloadStatus as SszPayloadStatus, PayloadStatusKind,
     },
-    ClientVersionV1, ForkchoiceState, PayloadAttributes, PayloadStatusEnum,
+    ClientVersionV1, ForkchoiceState, PayloadAttributes, PayloadStatus, PayloadStatusEnum,
 };
 use reth_chainspec::{EthChainSpec, EthereumHardfork};
 use reth_e2e_test_utils::{
@@ -506,10 +510,16 @@ async fn test_engine_ssz_proxy_returns_canonical_witness() -> eyre::Result<()> {
     assert_eq!(response.payload_status.status, PayloadStatusKind::Invalid);
     assert!(response.witness.is_none());
     invalid.payload.payload_inner.payload_inner.payload_inner.transactions =
-        vec![alloy_primitives::Bytes::from_static(&[2])];
-    let response = client.post(&url).jwt(&auth).fork("amsterdam").ssz(&invalid).send().await?;
-    assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(response.problem_type().await?, "/engine-api/errors/invalid-body");
+        vec![Bytes::from_static(&[2, 0xc0])];
+    let response: PayloadStatusWithWitness =
+        client.post(&url).jwt(&auth).fork("amsterdam").ssz(&invalid).send().await?.ssz().await?;
+    assert_eq!(
+        PayloadStatus::from(response.payload_status),
+        PayloadStatus::from_status(PayloadStatusEnum::Invalid {
+            validation_error: "input too short".to_string(),
+        })
+    );
+    assert!(response.witness.is_none());
     Ok(())
 }
 
@@ -642,13 +652,16 @@ async fn test_engine_ssz_request_validation() -> eyre::Result<()> {
         .await?;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
 
-    for (extra_data_len, transactions, status, error) in [
-        (33, vec![], reqwest::StatusCode::BAD_REQUEST, "ssz-decode-error"),
+    for (extra_data_len, transactions, execution_requests, expected) in [
+        (33, vec![], vec![], Err((reqwest::StatusCode::BAD_REQUEST, "ssz-decode-error"))),
+        (0, vec![Bytes::from_static(&[2, 0xc0])], vec![], Ok("input too short")),
+        (0, vec![Bytes::new()], vec![], Ok("Unexpected type flag")),
+        // The request is validated before its transactions are decoded.
         (
             0,
-            vec![Bytes::from_static(&[2])],
-            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid-body",
+            vec![Bytes::from_static(&[2, 0xc0])],
+            vec![Bytes::from_static(&[0])],
+            Err((reqwest::StatusCode::UNPROCESSABLE_ENTITY, "invalid-body")),
         ),
     ] {
         let mut payload = ExecutionPayloadPrague {
@@ -671,12 +684,25 @@ async fn test_engine_ssz_request_validation() -> eyre::Result<()> {
             .ssz(&ExecutionPayloadEnvelopePrague {
                 payload,
                 parent_beacon_block_root: B256::ZERO,
-                execution_requests: Default::default(),
+                execution_requests: Requests::new(execution_requests),
             })
             .send()
             .await?;
-        assert_eq!(response.status(), status);
-        assert_eq!(response.problem_type().await?, format!("/engine-api/errors/{error}"));
+        match expected {
+            Err((status, error)) => {
+                assert_eq!(response.status(), status);
+                assert_eq!(response.problem_type().await?, format!("/engine-api/errors/{error}"));
+            }
+            Ok(validation_error) => {
+                let status: SszPayloadStatus = response.ssz().await?;
+                assert_eq!(
+                    PayloadStatus::from(status),
+                    PayloadStatus::from_status(PayloadStatusEnum::Invalid {
+                        validation_error: validation_error.to_string(),
+                    })
+                );
+            }
+        }
     }
     Ok(())
 }
