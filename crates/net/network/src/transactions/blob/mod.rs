@@ -3,6 +3,7 @@
 
 mod error;
 mod fetcher;
+mod role;
 mod unverified;
 
 pub(crate) use fetcher::BlobFetcher;

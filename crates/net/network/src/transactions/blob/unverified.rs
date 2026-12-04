@@ -51,6 +51,20 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         self.mask
     }
 
+    /// Returns the columns of the replies that lie entirely within `keep`.
+    pub(super) fn columns_within(&self, keep: BlobCellMask) -> BlobCellMask {
+        self.replies
+            .iter()
+            .filter(|reply| reply.mask.is_subset_of(keep))
+            .fold(BlobCellMask::default(), |mask, reply| mask.union(reply.mask))
+    }
+
+    /// Drops the replies with columns outside `keep`, so those columns can be asked again.
+    pub(super) fn retain(&mut self, keep: BlobCellMask) {
+        self.replies.retain(|reply| reply.mask.is_subset_of(keep));
+        self.mask = self.columns_within(keep);
+    }
+
     /// Returns the blob count of the stored body, or `None` before the body arrives.
     pub(super) fn blobs(&self) -> Option<usize> {
         self.body.as_ref().and_then(|(_, tx)| tx.blob_versioned_hashes()).map(<[_]>::len)
@@ -125,12 +139,13 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         Ok(())
     }
 
-    /// Checks the cells against the body's commitments and proofs, and attaches them to it.
+    /// Checks the cells against the body's commitments and proofs, and attaches those at the
+    /// `keep` columns to it.
     ///
     /// Returns the body's sender and the transaction, or `None` if the body is missing or the
     /// cells or the body's proofs are invalid. This runs KZG checks, so it must run off the async
     /// threads.
-    pub(super) fn verify(self) -> Option<(PeerId, T)> {
+    pub(super) fn verify(self, keep: BlobCellMask) -> Option<(PeerId, T)> {
         let (peer, mut transaction) = self.body?;
         // `body` only stores bodies with an EIP-7594 sidecar.
         let metadata = transaction.blob_sidecar()?.as_eip7594()?;
@@ -151,6 +166,17 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
             self.mask,
         )?;
         sidecar.validate(hashes, EnvKzgSettings::Default.get()).ok()?;
+        // A sample drops its random columns once checked, so they're never announced.
+        let sidecar = if keep == self.mask {
+            sidecar
+        } else {
+            BlobTransactionCellSidecar::new(
+                metadata.commitments.clone(),
+                metadata.cell_proofs.clone(),
+                sidecar.matching_cells(keep)?,
+                keep,
+            )?
+        };
         transaction.set_blob_sidecar(PooledBlobSidecar::from_cells(sidecar)).then_some(())?;
         Some((peer, transaction))
     }
@@ -182,9 +208,25 @@ mod tests {
         let data = cells.matching_cells(DATA_COLUMNS).unwrap();
         assert_eq!(unverified.cells(DATA_COLUMNS, data), Ok(()));
         assert!(unverified.is_ready(DATA_COLUMNS));
-        let (sender, tx) = unverified.verify().unwrap();
+        let (sender, tx) = unverified.verify(DATA_COLUMNS).unwrap();
         assert_eq!(sender, peer);
         assert_eq!(tx.blob_cell_availability().unwrap().get(), DATA_COLUMNS);
+    }
+
+    #[test]
+    fn dropped_columns_are_still_checked() {
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let (kept, dropped) = (BlobCellMask::from_bits(0b0011), BlobCellMask::from_bits(0b0100));
+        let verify = |dropped_cells| {
+            let mut unverified = UnverifiedBlobTx::default();
+            unverified.body(PeerId::random(), tx.clone(), usize::MAX).unwrap();
+            unverified.cells(kept, cells.matching_cells(kept).unwrap()).unwrap();
+            unverified.cells(dropped, dropped_cells).unwrap();
+            unverified.verify(kept)
+        };
+        let (_, sampled) = verify(cells.matching_cells(dropped).unwrap()).unwrap();
+        assert_eq!(sampled.blob_cell_availability().unwrap().get(), kept);
+        assert!(verify(vec![Cell::repeat_byte(1)]).is_none());
     }
 
     #[test]
@@ -197,9 +239,10 @@ mod tests {
         assert_eq!(unverified.cells(low, cells.matching_cells(low).unwrap()), Ok(()));
         let both = BlobCellMask::from_bits(0b1111);
         assert!(unverified.is_ready(both));
-        let (_, tx) = unverified.verify().unwrap();
+        let (_, tx) = unverified.verify(low).unwrap();
         let sidecar = tx.blob_sidecar().and_then(PooledBlobSidecar::cells).unwrap();
-        assert_eq!(sidecar.cells(), cells.matching_cells(both).unwrap());
+        assert_eq!(sidecar.cells(), cells.matching_cells(low).unwrap());
+        assert_eq!(tx.blob_cell_availability().unwrap().get(), low);
     }
 
     #[test]

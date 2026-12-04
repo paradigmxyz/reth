@@ -485,13 +485,20 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             .capacity_pending_pool_imports_bytes
             .increment(pending_pool_imports_info.max_pending_pool_imports_bytes as u64);
 
+        // Called by path: importing `NetworkInfo` would make `is_syncing` ambiguous with
+        // `SyncStateProvider`'s.
+        let blob_fetcher = BlobFetcher::new(
+            reth_network_api::NetworkInfo::cell_custody(&network).clone(),
+            transactions_manager_config.blob_fetch_probability,
+        );
+
         Self {
             pool,
             sender_recovery_cache: None,
             network,
             network_events,
             transaction_fetcher,
-            blob_fetcher: BlobFetcher::new(),
+            blob_fetcher,
             transactions_by_peers: Default::default(),
             announcement_hashes: B256Set::default(),
             pool_imports: Default::default(),
@@ -2641,7 +2648,7 @@ mod tests {
     };
     use alloy_primitives::{address, hex, Address, Signature, TxKind, B256, U256};
     use alloy_rlp::Decodable;
-    use futures::FutureExt;
+    use futures::{task::noop_waker_ref, FutureExt};
     use reth_chainspec::MIN_TRANSACTION_GAS;
     use reth_ethereum_primitives::{PooledTransactionVariant, Transaction, TransactionSigned};
     use reth_network_api::{NetworkInfo, PeerKind};
@@ -2653,12 +2660,12 @@ mod tests {
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
-        blobstore::{BlobStore, InMemoryBlobStore},
+        blobstore::{BlobStore, InMemoryBlobStore, DATA_COLUMNS},
         error::{Eip4844PoolTransactionError, InvalidPoolTransactionError, PoolError},
         identifier::SenderIdentifiers,
         test_utils::{
-            testing_pool, MockTransaction, MockTransactionFactory, OkValidator, TestPool,
-            TransactionGenerator,
+            blob_tx_without_blobs, testing_pool, MockTransaction, MockTransactionFactory,
+            OkValidator, TestPool, TransactionGenerator,
         },
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin, ValidPoolTransaction,
     };
@@ -2791,6 +2798,51 @@ mod tests {
             .split_with_handle();
 
         (transactions, network)
+    }
+
+    #[tokio::test]
+    async fn blob_fetcher_samples_the_custody_set_on_the_network_handle() {
+        let (mut manager, _network) = new_eth_tx_manager(OkValidator::default()).await;
+        let custody = BlobCellMask::from_bits(0b1111 << 70);
+        NetworkInfo::cell_custody(&manager.network).set(custody);
+        let (first, second) = (PeerId::repeat_byte(1), PeerId::repeat_byte(2));
+        let (first_peer, mut first_rx) = new_mock_session(first, EthVersion::Eth72);
+        let (second_peer, _second_rx) = new_mock_session(second, EthVersion::Eth72);
+        manager.peers.insert(first, first_peer);
+        manager.peers.insert(second, second_peer);
+        let (tx, _) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let msg = NewPooledTransactionHashes::Eth72(NewPooledTransactionHashes72 {
+            types: vec![EIP4844_TX_TYPE_ID],
+            sizes: vec![tx.encoded_length()],
+            hashes: vec![hash],
+            cell_mask: Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
+        });
+        let mut cx = Context::from_waker(noop_waker_ref());
+
+        // A transaction is fetched in full 15% of the time, which repeating the announcement
+        // draws again, so 64 draws all fetching in full has a probability of about 1e-53.
+        for _ in 0..64 {
+            for peer in [first, second] {
+                let mut announcement =
+                    TransactionAnnouncement::from_message(&msg, &mut B256Set::default()).unwrap();
+                manager.blob_fetcher.on_announcement(peer, &mut announcement);
+            }
+            assert!(manager.blob_fetcher.body(first, tx.clone()));
+            assert!(manager.blob_fetcher.poll(&mut cx, &manager.peers).is_pending());
+            let Ok(PeerRequest::GetCells { request, .. }) = first_rx.try_recv() else {
+                panic!("expected a GetCells request")
+            };
+            let requested = request.cell_mask(0).unwrap();
+            if requested != DATA_COLUMNS {
+                // The custody columns and the sample's extra column.
+                assert_eq!(requested.count(), custody.count() + 1);
+                assert!(custody.is_subset_of(requested));
+                return
+            }
+            manager.blob_fetcher.remove(&hash);
+        }
+        panic!("never sampled")
     }
 
     fn valid_eth_pool_transaction(
