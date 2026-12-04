@@ -1270,6 +1270,11 @@ where
         let res = Self::get_blobs_v2(self, versioned_hashes);
         self.inner.metrics.latency.get_blobs_v2.record(start.elapsed());
 
+        // A `null` answer while syncing says nothing about the blob pool, which was not queried.
+        if matches!(res, Ok(None)) && (*self.inner.is_syncing)() {
+            return res
+        }
+
         if let Ok(blobs) = &res {
             let blobs_found = blobs.iter().flatten().count();
 
