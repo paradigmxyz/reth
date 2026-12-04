@@ -367,8 +367,8 @@ Networking:
 
           [default: 1073741824]
 
-      --tx-blob-full-fetch-percent <PERCENT>
-          Percent of eth/72 blob transactions whose blobs are fetched in full. The rest are only sampled at the columns the consensus client custodies. EIP-8070 sets the minimum of 15
+      --tx-blob-fetch-probability <PERCENT>
+          Probability, in percent, of fetching an eth/72 blob transaction's full blobs. Otherwise only the columns the consensus client custodies are sampled. EIP-8070 sets the minimum of 15
 
           [default: 15]
 
