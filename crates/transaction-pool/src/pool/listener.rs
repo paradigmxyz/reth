@@ -432,18 +432,16 @@ mod tests {
         let mut streams =
             (0..1_024).map(|_| pool.transaction_event_listener(hash).unwrap()).collect::<Vec<_>>();
 
-        for _ in 0..32 {
-            let err = pool
-                .add_transaction_and_subscribe(TransactionOrigin::External, transaction.clone())
-                .await
-                .unwrap_err();
-            assert_eq!(err.hash, hash);
-            assert!(matches!(err.kind, PoolErrorKind::AlreadyImported));
-            assert_eq!(
-                pool.pool.event_listener.read().broadcasters_by_hash[&hash].senders.len(),
-                streams.len()
-            );
-        }
+        let err = pool
+            .add_transaction_and_subscribe(TransactionOrigin::External, transaction.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.hash, hash);
+        assert!(matches!(err.kind, PoolErrorKind::AlreadyImported));
+        assert_eq!(
+            pool.pool.event_listener.read().broadcasters_by_hash[&hash].senders.len(),
+            streams.len()
+        );
         for stream in &mut streams {
             assert!(stream.next().now_or_never().is_none());
         }

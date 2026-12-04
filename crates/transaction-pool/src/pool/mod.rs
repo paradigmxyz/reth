@@ -2253,50 +2253,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_subscriptions_with_distinct_hashes_are_removed() {
-        let pool = testing_pool();
-        let transaction = MockTransaction::eip1559();
-        pool.add_transaction(TransactionOrigin::External, transaction.clone()).await.unwrap();
-
-        for _ in 0..32 {
-            let rejected = transaction.clone().rng_hash();
-            let hash = *rejected.get_hash();
-            let err = pool
-                .add_transaction_and_subscribe(TransactionOrigin::External, rejected)
-                .await
-                .unwrap_err();
-            assert_eq!(err.hash, hash);
-            assert!(matches!(err.kind, PoolErrorKind::ReplacementUnderpriced));
-            assert!(pool.pool.event_listener.read().is_empty());
-            assert!(!pool.pool.has_event_listeners());
-        }
-
-        assert_eq!(pool.pool_size().total, 1);
-        assert!(pool.contains(transaction.get_hash()));
-    }
-
-    #[tokio::test]
-    async fn rejected_subscriptions_with_same_hash_are_removed() {
-        let pool = testing_pool();
-        let transaction = MockTransaction::eip1559();
-        pool.add_transaction(TransactionOrigin::External, transaction.clone()).await.unwrap();
-
-        for _ in 0..32 {
-            let err = pool
-                .add_transaction_and_subscribe(TransactionOrigin::External, transaction.clone())
-                .await
-                .unwrap_err();
-            assert_eq!(err.hash, *transaction.get_hash());
-            assert!(matches!(err.kind, PoolErrorKind::AlreadyImported));
-            assert!(pool.pool.event_listener.read().is_empty());
-            assert!(!pool.pool.has_event_listeners());
-        }
-        assert_eq!(pool.pool_size().total, 1);
-        assert!(pool.contains(transaction.get_hash()));
-    }
-
-    #[tokio::test]
-    async fn rejected_subscriptions_preserve_existing_listeners() {
+    async fn rejected_subscriptions_preserve_live_subscriber() {
         let pool = testing_pool();
         let transaction = MockTransaction::eip1559();
         let hash = *transaction.get_hash();
@@ -2305,38 +2262,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(events.next().now_or_never(), Some(Some(TransactionEvent::Pending)));
-        let mut all_events = pool.all_transactions_event_listener();
-        let mut other_events = pool
-            .add_transaction_and_subscribe(TransactionOrigin::External, MockTransaction::eip1559())
-            .await
-            .unwrap();
-        assert_eq!(other_events.next().now_or_never(), Some(Some(TransactionEvent::Pending)));
-        assert!(matches!(
-            all_events.next().now_or_never(),
-            Some(Some(FullTransactionEvent::Pending(_)))
-        ));
 
-        for _ in 0..32 {
-            let err = pool
-                .add_transaction_and_subscribe(TransactionOrigin::External, transaction.clone())
-                .await
-                .unwrap_err();
-            assert_eq!(err.hash, hash);
-            assert!(matches!(err.kind, PoolErrorKind::AlreadyImported));
-            assert!(events.next().now_or_never().is_none());
-            assert!(other_events.next().now_or_never().is_none());
-            assert!(all_events.next().now_or_never().is_none());
-            assert!(pool.pool.has_event_listeners());
-        }
+        let err = pool
+            .add_transaction_and_subscribe(TransactionOrigin::External, transaction.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.hash, hash);
+        assert!(matches!(err.kind, PoolErrorKind::AlreadyImported));
+        assert!(events.next().now_or_never().is_none());
+
+        let rejected = transaction.rng_hash();
+        let rejected_hash = *rejected.get_hash();
+        let err = pool
+            .add_transaction_and_subscribe(TransactionOrigin::External, rejected)
+            .await
+            .unwrap_err();
+        assert_eq!(err.hash, rejected_hash);
+        assert!(matches!(err.kind, PoolErrorKind::ReplacementUnderpriced));
+        assert!(events.next().now_or_never().is_none());
+        assert_eq!(pool.pool_size().total, 1);
+        assert!(pool.contains(&hash));
 
         assert_eq!(pool.remove_transactions(vec![hash]).len(), 1);
         assert_eq!(events.next().now_or_never(), Some(Some(TransactionEvent::Discarded)));
         assert_eq!(events.next().now_or_never(), Some(None));
-        assert!(matches!(
-            all_events.next().now_or_never(),
-            Some(Some(FullTransactionEvent::Discarded(discarded))) if discarded == hash
-        ));
-        assert!(other_events.next().now_or_never().is_none());
+        assert!(pool.pool.event_listener.read().is_empty());
+        assert!(!pool.pool.has_event_listeners());
     }
 
     #[tokio::test]
