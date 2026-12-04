@@ -518,6 +518,14 @@ impl<N: NetworkPrimitives> NetworkState<N> {
         }
     }
 
+    /// Returns the request channel for the peer's active session, if any.
+    pub(crate) fn session_requests(
+        &self,
+        peer_id: &PeerId,
+    ) -> Option<&PeerRequestSender<PeerRequest<N>>> {
+        self.active_peers.get(peer_id).map(|peer| &peer.request_tx)
+    }
+
     /// Advances the state
     pub(crate) fn poll(&mut self, cx: &mut Context<'_>) -> Poll<StateAction<N>> {
         loop {
