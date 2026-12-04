@@ -5,7 +5,7 @@ use crate::{
         Call, EthApiSpec, EthBlocks, EthCall, EthFees, EthState, EthTransactions, FullEthApi,
     },
     simulate::parse_simulate_payload,
-    BoundedCallMany, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
+    BoundedCallMany, RewardPercentiles, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
 };
 use alloy_dyn_abi::TypedData;
 use alloy_eips::{eip2930::AccessListResult, eip7928::BlockAccessList, BlockId, BlockNumberOrTag};
@@ -23,7 +23,7 @@ use reth_primitives_traits::TxTy;
 use reth_rpc_convert::RpcTxReq;
 use reth_rpc_eth_types::{EthCapabilities, FillTransaction};
 use reth_rpc_server_types::{result::internal_rpc_err, ToRpcResult};
-use std::collections::HashMap;
+use std::{collections::HashMap, future::Future};
 use tracing::trace;
 
 /// Helper trait, unifies functionality that must be supported to implement all RPC methods for
@@ -341,13 +341,15 @@ pub trait EthApi<
     /// Returns transaction base fee per gas and effective priority fee per gas for the
     /// requested/supported block range. The returned Fee history for the returned block range
     /// can be a subsection of the requested range if not all blocks are available.
-    #[method(name = "feeHistory")]
-    async fn fee_history(
+    /// Reward percentiles are decoded with the gas oracle's configured count limit before
+    /// processing the block range, including when `block_count` is zero.
+    #[method(name = "feeHistory", response_future)]
+    fn fee_history(
         &self,
         block_count: U64,
         newest_block: BlockNumberOrTag,
-        reward_percentiles: Option<Vec<f64>>,
-    ) -> RpcResult<FeeHistory>;
+        reward_percentiles: Option<RewardPercentiles<'_>>,
+    ) -> impl Future<Output = RpcResult<FeeHistory>> + Send + 'static + use<Self, TxReq, T, B, R, H, RawTx>;
 
     /// Returns whether the client is actively mining new blocks.
     #[method(name = "mining")]
@@ -881,14 +883,24 @@ where
     // first non-cached block number and last non-cached block number. After that, we query this
     // range of consecutive blocks from the database.
     /// Handler for: `eth_feeHistory`
-    async fn fee_history(
+    fn fee_history(
         &self,
         block_count: U64,
         newest_block: BlockNumberOrTag,
-        reward_percentiles: Option<Vec<f64>>,
-    ) -> RpcResult<FeeHistory> {
-        trace!(target: "rpc::eth", ?block_count, ?newest_block, ?reward_percentiles, "Serving eth_feeHistory");
-        Ok(EthFees::fee_history(self, block_count.to(), newest_block, reward_percentiles).await?)
+        reward_percentiles: Option<RewardPercentiles<'_>>,
+    ) -> impl Future<Output = RpcResult<FeeHistory>> + Send + 'static + use<T> {
+        let reward_percentiles = reward_percentiles
+            .map(|percentiles| {
+                percentiles.into_inner(self.gas_oracle().config().max_reward_percentile_count)
+            })
+            .transpose();
+        let this = self.clone();
+        async move {
+            let reward_percentiles = reward_percentiles?;
+            trace!(target: "rpc::eth", ?block_count, ?newest_block, ?reward_percentiles, "Serving eth_feeHistory");
+            Ok(EthFees::fee_history(&this, block_count.to(), newest_block, reward_percentiles)
+                .await?)
+        }
     }
 
     /// Handler for: `eth_mining`

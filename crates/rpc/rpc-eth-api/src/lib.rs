@@ -20,6 +20,7 @@ pub mod filter;
 pub mod helpers;
 pub mod node;
 pub mod pubsub;
+mod reward_percentiles;
 mod simulate;
 pub mod types;
 
@@ -35,6 +36,7 @@ pub use reth_rpc_convert::*;
 pub use reth_rpc_eth_types::error::{
     AsEthApiError, FromEthApiError, FromEvmError, IntoEthApiError,
 };
+pub use reward_percentiles::RewardPercentiles;
 pub use types::{EthApiTypes, FullEthApiTypes, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction};
 
 use reth_trie_common as _;

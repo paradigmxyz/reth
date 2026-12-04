@@ -57,6 +57,7 @@ pub struct RpcMethod {
     pub name: String,
     pub blocking: bool,
     pub streaming: bool,
+    pub response_future: bool,
     pub docs: TokenStream2,
     pub params: Vec<RpcFnArg>,
     pub signature: syn::TraitItemFn,
@@ -65,13 +66,21 @@ pub struct RpcMethod {
 
 impl RpcMethod {
     pub fn from_item(attr: Attribute, mut method: syn::TraitItemFn) -> syn::Result<Self> {
-        let [aliases, blocking, name, streaming] =
-            AttributeMeta::parse(attr)?.retain(["aliases", "blocking", "name", "streaming"])?;
+        let [aliases, blocking, name, streaming, response_future] = AttributeMeta::parse(attr)?
+            .retain(["aliases", "blocking", "name", "streaming", "response_future"])?;
 
         let aliases = parse_aliases(aliases)?;
         let blocking = optional(blocking, Argument::flag)?.is_some();
         let name = name?.string()?;
         let streaming = optional(streaming, Argument::flag)?.is_some();
+        let response_future = optional(response_future, Argument::flag)?.is_some();
+
+        if response_future && (blocking || method.sig.asyncness.is_some()) {
+            return Err(syn::Error::new(
+                method.sig.span(),
+                "response_future requires a non-blocking synchronous method",
+            ))
+        }
 
         let docs = extract_doc_comments(&method.attrs);
 
@@ -107,7 +116,16 @@ impl RpcMethod {
         // We've analyzed attributes and don't need them anymore.
         method.attrs.clear();
 
-        Ok(Self { aliases, blocking, streaming, name, params, signature: method, docs })
+        Ok(Self {
+            aliases,
+            blocking,
+            streaming,
+            response_future,
+            name,
+            params,
+            signature: method,
+            docs,
+        })
     }
 }
 
@@ -343,4 +361,48 @@ fn find_attr<'a>(attrs: &'a [Attribute], ident: &str) -> Option<&'a Attribute> {
 
 fn build_unsubscribe_method(method: &str) -> Option<String> {
     method.strip_prefix("subscribe").map(|s| format!("unsubscribe{s}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use syn::parse_quote;
+
+    #[test]
+    fn response_future_rejects_incompatible_methods() {
+        let response_error = "response_future requires a non-blocking synchronous method";
+        for (attr, method, expected) in [
+            (
+                parse_quote!(#[method(name = "test", response_future)]),
+                parse_quote!(
+                    async fn test(&self) -> u64;
+                ),
+                response_error,
+            ),
+            (
+                parse_quote!(#[method(name = "test", response_future, blocking)]),
+                parse_quote!(
+                    fn test(&self) -> u64;
+                ),
+                response_error,
+            ),
+            (
+                parse_quote!(#[method(name = "test", response_future, streaming)]),
+                parse_quote!(
+                    async fn test(&self) -> u64;
+                ),
+                response_error,
+            ),
+            (
+                parse_quote!(#[method(name = "test", response_future, streaming)]),
+                parse_quote!(
+                    fn test(&self) -> u64;
+                ),
+                "Streaming method must be asynchronous",
+            ),
+        ] {
+            let err = RpcMethod::from_item(attr, method).unwrap_err();
+            assert_eq!(err.to_string(), expected);
+        }
+    }
 }
