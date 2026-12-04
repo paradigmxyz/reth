@@ -378,12 +378,18 @@ mod tests {
         ];
 
         for (algorithm, compress) in cases {
-            let mut service = setup_service(&[algorithm], DEFAULT_MAX_SIZE);
+            let layer = DecompressionLayer::new(&[algorithm], DEFAULT_MAX_SIZE);
+            let mut service = layer.layer(MockEchoService);
             let request = build_compressed_request(algorithm, compress(TEST_DATA.as_bytes()));
             let response = service.call(request).await.unwrap();
 
             assert_eq!(response.status(), StatusCode::OK, "algorithm: {algorithm}");
             assert_eq!(get_response_body(response).await, TEST_DATA.as_bytes());
+            assert_eq!(
+                layer.pending_decompressions.available_permits(),
+                MAX_PENDING_DECOMPRESSIONS,
+                "algorithm: {algorithm}"
+            );
         }
     }
 
@@ -425,13 +431,15 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_compressed_body_is_rejected() {
-        let mut service = setup_service(&["gzip"], DEFAULT_MAX_SIZE);
+        let layer = DecompressionLayer::new(&["gzip"], DEFAULT_MAX_SIZE);
+        let mut service = layer.layer(MockEchoService);
         let response = service
             .call(build_compressed_request("gzip", b"not a gzip stream".to_vec()))
             .await
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(layer.pending_decompressions.available_permits(), MAX_PENDING_DECOMPRESSIONS);
     }
 
     #[tokio::test]
