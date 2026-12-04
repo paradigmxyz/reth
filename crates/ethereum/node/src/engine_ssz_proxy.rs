@@ -388,7 +388,7 @@ where
     async fn new_payload(&self, fork: EngineSszFork, body: Bytes) -> HttpResponse {
         let payload = match decode_new_payload_request(fork, &body) {
             Ok(payload) => payload,
-            Err(err) => return err.into_response(),
+            Err(err) => return err.into_response(ssz_response),
         };
 
         match submit_payload(self, fork, payload).await {
@@ -408,7 +408,11 @@ where
     ) -> HttpResponse {
         let payload = match decode_new_payload_request(EngineSszFork::Amsterdam, &body) {
             Ok(payload) => payload,
-            Err(err) => return err.into_response(),
+            Err(err) => {
+                return err.into_response(|status| {
+                    ssz_response(PayloadStatusWithWitness::new(status, None))
+                })
+            }
         };
         let status = match submit_payload(self, EngineSszFork::Amsterdam, payload.clone()).await {
             Ok(status) => status,
@@ -1101,7 +1105,7 @@ fn blob_response<T, E: std::fmt::Display>(
     }
 }
 
-/// Structural SSZ errors and invalid values have distinct REST error codes.
+/// SSZ format errors are HTTP errors; transaction decoding failures invalidate the payload.
 #[derive(Debug)]
 enum PayloadDecodeError {
     Ssz(ssz::DecodeError),
@@ -1115,16 +1119,30 @@ impl From<ssz::DecodeError> for PayloadDecodeError {
 }
 
 impl PayloadDecodeError {
-    fn into_response(self) -> HttpResponse {
+    fn into_response(
+        self,
+        invalid_payload_response: impl FnOnce(EngineSszPayloadStatus) -> HttpResponse,
+    ) -> HttpResponse {
         match self {
             Self::Ssz(error) => {
                 problem_response(STATUS_BAD_REQUEST, "ssz-decode-error", Some(format!("{error:?}")))
             }
-            Self::InvalidTransaction(error) => problem_response(
-                STATUS_UNPROCESSABLE_ENTITY,
-                "invalid-body",
-                Some(error.to_string()),
-            ),
+            Self::InvalidTransaction(error) => {
+                let mut validation_error = error.to_string();
+                validation_error.truncate(validation_error.floor_char_boundary(MAX_ERROR_BYTES));
+                match Bytes::from(validation_error.into_bytes()).try_into() {
+                    Ok(validation_error) => invalid_payload_response(EngineSszPayloadStatus {
+                        status: PayloadStatusKind::Invalid,
+                        latest_valid_hash: Optional::none(),
+                        validation_error: Optional::some(validation_error),
+                    }),
+                    Err(error) => problem_response(
+                        STATUS_INTERNAL_SERVER_ERROR,
+                        "internal",
+                        Some(error.to_string()),
+                    ),
+                }
+            }
         }
     }
 }
