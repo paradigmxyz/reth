@@ -13,7 +13,7 @@ pub(crate) struct SchemaCatalog {
 
 impl SchemaCatalog {
     #[cfg(test)]
-    pub(crate) fn for_test(
+    pub(crate) const fn for_test(
         components: Value,
         methods: BTreeMap<String, jsonschema::Validator>,
     ) -> Self {
@@ -81,13 +81,29 @@ impl SchemaCatalog {
 }
 
 fn compile(components: &Value, schema: &Value) -> Result<jsonschema::Validator> {
+    let mut options = jsonschema::options();
+    for component in components.as_object().into_iter().flat_map(|object| object.values()) {
+        if let Some(id) = component.get("$id").and_then(Value::as_str) {
+            let mut component = component.clone();
+            if let Some(object) = component.as_object_mut() {
+                object.remove("$id");
+            }
+            // Component IDs identify local schemas, not documents to fetch over HTTP.
+            let resource = json!({
+                "$schema": "https://json-schema.org/draft/2019-09/schema",
+                "components": {"schemas": components},
+                "allOf": [component],
+            });
+            options = options.with_resource(id, jsonschema::Resource::from_contents(resource));
+        }
+    }
     // allOf preserves both object and boolean result schemas.
     let schema = json!({
         "$schema": "https://json-schema.org/draft/2019-09/schema",
         "components": {"schemas": components},
         "allOf": [schema],
     });
-    jsonschema::validator_for(&schema).map_err(|error| eyre!("{error}"))
+    options.build(&schema).map_err(|error| eyre!("{error}"))
 }
 
 pub(crate) fn validate(validator: &jsonschema::Validator, value: &Value) -> Result<()> {
@@ -133,5 +149,24 @@ mod tests {
         assert!(!validator.is_valid(&json!(1)));
         assert!(compile(&components, &json!(true)).unwrap().is_valid(&json!(null)));
         assert!(!compile(&components, &json!(false)).unwrap().is_valid(&json!(null)));
+    }
+
+    #[test]
+    fn resolves_recursive_component_ids_without_network_access() {
+        let components = json!({
+            "quantity": {"type":"string", "pattern":"^0x[0-9a-f]+$"},
+            "Frame": {
+                "$id":"https://example.com/frame",
+                "type":"object", "required":["gas"],
+                "properties": {
+                    "gas":{"$ref":"#/components/schemas/quantity"},
+                    "calls":{"type":"array", "items":{"$ref":"https://example.com/frame"}}
+                }
+            }
+        });
+        let validator =
+            compile(&components, &json!({"$ref":"#/components/schemas/Frame"})).unwrap();
+        assert!(validator.is_valid(&json!({"gas":"0x1", "calls":[{"gas":"0x2"}]})));
+        assert!(!validator.is_valid(&json!({"gas":"0x1", "calls":[{"gas":2}]})));
     }
 }

@@ -26,9 +26,13 @@ pub(crate) fn evaluate(script: &str, messages: &Value, schemas: Arc<SchemaCatalo
         Ok(())
     })();
     result.map_err(|error| {
-        let message = error
-            .try_native(&mut context)
-            .map_or_else(|_| error.to_string(), |native| native.to_string());
+        let message = if let Some(engine) = error.as_engine() {
+            engine.to_string()
+        } else {
+            error
+                .try_native(&mut context)
+                .map_or_else(|_| error.to_string(), |native| native.to_string())
+        };
         eyre!("fixture assertion: {message}")
     })
 }
@@ -81,7 +85,10 @@ mod tests {
         evaluate(r##"openrpc.validate("#/components/schemas/quantity", messages[0]); if (openrpc.isValid("#/components/schemas/quantity", 1)) throw Error("accepted integer");"##, &json!(["0x1"]), schemas()).unwrap();
         let error = evaluate("throw Error(messages[0]);", &json!(["actual response"]), schemas())
             .unwrap_err();
-        assert_eq!(error.to_string(), "fixture assertion: Error: actual response");
+        assert_eq!(
+            error.to_string(),
+            "fixture assertion: Error: actual response (unknown at :1:12)"
+        );
     }
 
     #[test]
@@ -90,7 +97,7 @@ mod tests {
             evaluate("openrpc.isValid('#/components/schemas/missing', 1)", &json!([]), schemas())
                 .unwrap_err()
                 .to_string(),
-            "fixture assertion: Error: unknown OpenRPC reference \"#/components/schemas/missing\""
+            "fixture assertion: Error: unknown OpenRPC reference \"#/components/schemas/missing\" (unknown at :1:16)"
         );
         let error = evaluate("while (true) {}", &json!([]), schemas()).unwrap_err();
         assert_eq!(
