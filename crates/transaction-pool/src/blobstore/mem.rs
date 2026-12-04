@@ -247,6 +247,14 @@ impl BlobStore for InMemoryBlobStore {
         Ok(self.inner.get(&tx))
     }
 
+    fn get_cell_sidecar(
+        &self,
+        tx: B256,
+    ) -> Result<Option<BlobTransactionCellSidecar>, BlobStoreError> {
+        let cells = self.inner.cells.read().get(&tx).cloned();
+        Ok(cells.map(Arc::unwrap_or_clone))
+    }
+
     fn get_without_blobs(
         &self,
         tx: B256,
