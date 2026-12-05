@@ -211,12 +211,14 @@ impl CliRunner {
         E: Send + Sync + From<std::io::Error> + 'static,
     {
         let handle = self.runtime.handle().clone();
-        let fut = self.runtime.spawn_blocking(move || handle.block_on(fut));
-        self.runtime
-            .handle()
-            .block_on(run_until_ctrl_c(async move { fut.await.expect("Failed to join task") }))?;
+        let mut command = self.runtime.spawn_blocking(move || handle.block_on(fut));
+        self.runtime.handle().block_on(run_until_ctrl_c(async {
+            (&mut command).await.expect("Failed to join task")
+        }))?;
 
-        runtime_shutdown(self.runtime, false);
+        // A finished command waits so its tasks close the database before exit; a signal exits
+        // right away because the blocking command thread cannot be cancelled.
+        runtime_shutdown(self.runtime, command.is_finished());
 
         Ok(())
     }
@@ -398,6 +400,20 @@ fn runtime_shutdown(rt: reth_tasks::Runtime, wait: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    // Sets its flag only after a slow drop, like a task closing the last database handle.
+    struct SlowDrop(Arc<AtomicBool>);
+
+    impl Drop for SlowDrop {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(100));
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn runtime_shutdown_stops_tasks_with_live_runtime_clones() {
@@ -439,5 +455,22 @@ mod tests {
             });
         res.unwrap();
         assert!(ran_after_signal, "runner stopped the command on SIGTERM");
+    }
+
+    #[test]
+    fn blocking_command_returns_after_its_tasks_are_dropped() {
+        let runner = CliRunner::try_default_runtime().unwrap();
+        let runtime = runner.runtime();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = SlowDrop(dropped.clone());
+        let res: Result<(), std::io::Error> = runner.run_blocking_until_ctrl_c(async move {
+            runtime.spawn_task(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            });
+            Ok(())
+        });
+        res.unwrap();
+        assert!(dropped.load(Ordering::SeqCst), "runner returned before its tasks were dropped");
     }
 }
