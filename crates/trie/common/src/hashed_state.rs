@@ -1,7 +1,10 @@
 use crate::{
     bundle_state::BundleAccount,
     prefix_set::{PrefixSetMut, TriePrefixSetsMut},
-    utils::{extend_sorted_vec, kway_merge_disjoint_sorted, kway_merge_sorted},
+    utils::{
+        extend_sorted_vec, kway_merge_disjoint_sorted_slices, kway_merge_sorted,
+        kway_merge_sorted_slices, merge_sorted_maps, merge_two_sorted,
+    },
     KeyHasher, MultiProofTargets, Nibbles,
 };
 use alloc::{borrow::Cow, vec::Vec};
@@ -505,6 +508,10 @@ impl HashedPostStateSorted {
         extend_sorted_vec(&mut self.accounts, &other.accounts);
 
         // Extend storages
+        if self.storages.is_empty() {
+            self.storages.clone_from(&other.storages);
+            return;
+        }
         for (hashed_address, other_storage) in &other.storages {
             self.storages
                 .entry(*hashed_address)
@@ -532,51 +539,26 @@ impl HashedPostStateSorted {
     /// For small batches, uses `extend_ref_and_sort` loop.
     /// For large batches, uses k-way merge for O(n log k) complexity.
     pub fn merge_slice<T: AsRef<Self>>(items: &[T]) -> Self {
-        const THRESHOLD: usize = 30;
-
-        let k = items.len();
-
-        if k == 0 {
-            return Self::default();
-        }
-        if k == 1 {
-            return items[0].as_ref().clone();
+        match items.len() {
+            0 => return Self::default(),
+            1 => return items[0].as_ref().clone(),
+            _ => {}
         }
 
-        if k < THRESHOLD {
-            // Small k: extend loop, oldest-to-newest so newer overrides older.
-            let mut iter = items.iter().rev();
-            let mut acc = iter.next().expect("k > 0").as_ref().clone();
-            for next in iter {
-                acc.extend_ref_and_sort(next.as_ref());
-            }
-            return acc;
-        }
-
-        // Large k: k-way merge.
-        let accounts = kway_merge_sorted(items.iter().map(|i| i.as_ref().accounts.as_slice()));
-
-        struct StorageAcc<'a> {
-            slices: Vec<&'a [(B256, U256)]>,
-        }
-
-        let mut acc: B256Map<StorageAcc<'_>> = B256Map::default();
-
-        for item in items {
-            for (addr, storage) in &item.as_ref().storages {
-                let entry = acc.entry(*addr).or_insert_with(|| StorageAcc { slices: Vec::new() });
-                entry.slices.push(storage.storage_slots.as_slice());
-            }
-        }
-
-        let storages = acc
-            .into_iter()
-            .map(|(addr, entry)| {
-                let storage_slots = kway_merge_sorted(entry.slices);
-                (addr, HashedStorageSorted { storage_slots })
-            })
-            .collect();
-
+        let accounts = if items.len() == 2 {
+            merge_two_sorted(&items[0].as_ref().accounts, &items[1].as_ref().accounts)
+        } else {
+            let mut slices: Vec<_> = items.iter().map(|i| i.as_ref().accounts.as_slice()).collect();
+            kway_merge_sorted_slices(&mut slices)
+        };
+        let storages = merge_sorted_maps(
+            items,
+            &[],
+            true,
+            |s: &Self| &s.storages,
+            |s| s.storage_slots.as_slice(),
+            |storage_slots| HashedStorageSorted { storage_slots },
+        );
         Self { accounts, storages }
     }
 
@@ -588,70 +570,27 @@ impl HashedPostStateSorted {
     /// overlapping entry is retained if any mask value is equal to the merged batch value. The
     /// order of the mask does not matter. An empty mask merges the batch without filtering.
     pub fn disjointed_merge_batch<'a>(batch: &[&'a Self], mask: &[&'a Self]) -> Self {
-        let account_count = batch.iter().map(|item| item.accounts.len()).sum();
-        let mut accounts = Vec::with_capacity(account_count);
-        accounts.extend(kway_merge_disjoint_sorted(
-            batch.iter().rev().map(|item| item.accounts.as_slice()),
-            mask.iter().map(|item| item.accounts.as_slice()),
-        ));
-
-        struct StorageAcc<'a> {
-            slot_count: usize,
-            slices: Vec<&'a [(B256, U256)]>,
+        if batch.is_empty() {
+            return Self::default();
         }
 
-        #[derive(Default)]
-        struct StorageMaskAcc<'a> {
-            slices: Vec<&'a [(B256, U256)]>,
-        }
-
-        let mut storages = B256Map::with_capacity_and_hasher(
-            batch.iter().map(|item| item.storages.len()).sum(),
-            Default::default(),
+        let mut left_accounts: Vec<_> =
+            batch.iter().rev().map(|item| item.accounts.as_slice()).collect();
+        let accounts = if mask.is_empty() {
+            kway_merge_sorted_slices(&mut left_accounts)
+        } else {
+            let mut right_accounts: Vec<_> =
+                mask.iter().map(|item| item.accounts.as_slice()).collect();
+            kway_merge_disjoint_sorted_slices(&mut left_accounts, &mut right_accounts)
+        };
+        let storages = merge_sorted_maps(
+            batch,
+            mask,
+            false,
+            |s: &Self| &s.storages,
+            |s| s.storage_slots.as_slice(),
+            |storage_slots| HashedStorageSorted { storage_slots },
         );
-
-        for item in batch.iter().rev() {
-            for (hashed_address, storage) in &item.storages {
-                let entry = storages
-                    .entry(*hashed_address)
-                    .or_insert_with(|| StorageAcc { slot_count: 0, slices: Vec::new() });
-                entry.slices.push(storage.storage_slots.as_slice());
-                entry.slot_count += storage.storage_slots.len();
-            }
-        }
-
-        let mut storage_masks: B256Map<StorageMaskAcc<'a>> = B256Map::with_capacity_and_hasher(
-            mask.iter().map(|item| item.storages.len()).sum(),
-            Default::default(),
-        );
-        for item in mask {
-            for (hashed_address, storage) in &item.storages {
-                let entry = storage_masks.entry(*hashed_address).or_default();
-                entry.slices.push(storage.storage_slots.as_slice());
-            }
-        }
-
-        let storages = storages
-            .into_iter()
-            .filter_map(|(hashed_address, entry)| {
-                let slot_count = entry.slot_count;
-                let storage_slots = match storage_masks.get(&hashed_address) {
-                    Some(mask_entry) => {
-                        let mut storage_slots = Vec::with_capacity(slot_count);
-                        storage_slots.extend(kway_merge_disjoint_sorted(
-                            entry.slices,
-                            mask_entry.slices.iter().copied(),
-                        ));
-                        storage_slots
-                    }
-                    None => kway_merge_sorted(entry.slices),
-                };
-
-                (!storage_slots.is_empty() || mask.is_empty())
-                    .then_some((hashed_address, HashedStorageSorted { storage_slots }))
-            })
-            .collect();
-
         Self { accounts, storages }
     }
 
