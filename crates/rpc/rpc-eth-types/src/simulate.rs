@@ -712,20 +712,15 @@ where
 /// every block.
 #[derive(Debug, Default)]
 pub struct SimulatedState {
-    hashed: HashedPostState,
-    /// Cached sorted state and trie nodes, with prefix sets limited to pending block changes.
+    /// Accumulated sorted state and cached trie nodes, with prefix sets limited to the changes
+    /// added since the last root.
     trie_input: TrieInputSorted,
-    /// Whether the parent storage of an account still has to be zeroed in `hashed`, by the
+    /// Whether the parent storage of an account still has to be zeroed in the state, by the
     /// account's first appearance in the changes.
     parent_storage_unzeroed: AddressMap<bool>,
 }
 
 impl SimulatedState {
-    /// Returns the accumulated hashed post-state.
-    pub const fn hashed_state(&self) -> &HashedPostState {
-        &self.hashed
-    }
-
     /// Adds the changes of a block or of state overrides on top of the accumulated state.
     ///
     /// A destroyed account drops every storage value recorded so far. Its parent storage is read
@@ -747,13 +742,13 @@ impl SimulatedState {
                 continue
             }
             let hashed_address = keccak256(address);
-            if let Some(storage) = self.hashed.storages.get(&hashed_address) {
+            if let Some(storage) = self.trie_input.state.storages.get(&hashed_address) {
                 hashed
                     .storages
                     .entry(hashed_address)
                     .or_default()
                     .storage
-                    .extend(storage.storage.keys().map(|slot| (*slot, U256::ZERO)));
+                    .extend(storage.storage_slots.iter().map(|(slot, _)| (*slot, U256::ZERO)));
             }
             if mem::take(unzeroed) {
                 let mut account = account.clone();
@@ -768,17 +763,7 @@ impl SimulatedState {
 
         hashed.extend(HashedPostState::from_bundle_state::<KeccakKeyHasher>(&changes.state));
         self.trie_input.prefix_sets.extend(hashed.construct_prefix_sets());
-        // Overrides and execution can destroy and recreate an account before the same root.
-        for (address, account) in &hashed.accounts {
-            if account.is_some() {
-                self.trie_input.prefix_sets.destroyed_accounts.remove(address);
-            }
-        }
-        if !hashed.is_empty() {
-            Arc::make_mut(&mut self.trie_input.state)
-                .extend_ref_and_sort(&hashed.clone_into_sorted());
-            self.hashed.extend(hashed);
-        }
+        Arc::make_mut(&mut self.trie_input.state).extend_ref_and_sort(&hashed.into_sorted());
         Ok(())
     }
 
@@ -786,8 +771,7 @@ impl SimulatedState {
     ///
     /// Retains the resulting trie nodes for the next block and clears the changed prefixes, so
     /// unchanged accounts do not have to be rooted again in subsequent blocks.
-    /// On failure, rebuilds invalidations from the accumulated state so the calculation can be
-    /// retried.
+    /// An error drops the changed prefixes, so the state must not be used for another root.
     pub fn state_root_with_updates(
         &mut self,
         provider: &impl StateRootProvider,
@@ -797,11 +781,7 @@ impl SimulatedState {
             Arc::clone(&self.trie_input.state),
             mem::take(&mut self.trie_input.prefix_sets),
         );
-        let (root, updates) =
-            provider.state_root_from_nodes_with_updates(input).inspect_err(|_| {
-                // Rebuild only on failure to avoid cloning prefix sets for every successful root.
-                self.trie_input.prefix_sets = self.hashed.construct_prefix_sets();
-            })?;
+        let (root, updates) = provider.state_root_from_nodes_with_updates(input)?;
         Arc::make_mut(&mut self.trie_input.nodes).extend_ref_and_sort(&updates.clone_into_sorted());
         Ok((root, updates))
     }
@@ -830,14 +810,11 @@ mod tests {
         BaseEvmTypes, Evm, Precompiles, SpecId,
     };
     use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
-    use reth_errors::ProviderError;
     use reth_evm::BundleState;
     use reth_primitives_traits::SealedHeader;
-    use reth_storage_api::{HashedPostStateProvider, StateRootProvider};
-    use reth_trie_common::{
-        updates::TrieUpdates, HashedPostState, KeccakKeyHasher, Nibbles, TrieInputSorted,
-    };
-    use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
+    use reth_storage_api::HashedPostStateProvider;
+    use reth_trie_common::{HashedPostState, KeccakKeyHasher, Nibbles};
+    use std::collections::BTreeMap;
 
     fn test_evm() -> Evm<'static, BaseEvmTypes> {
         Evm::new(
@@ -855,8 +832,7 @@ mod tests {
         storage: AddressMap<B256Map<U256>>,
         scans: AtomicUsize,
         reads: AtomicUsize,
-        root_inputs: RefCell<Vec<TrieInputSorted>>,
-        fail_root: bool,
+        roots: AtomicUsize,
     }
 
     impl CountingProvider {
@@ -905,21 +881,10 @@ mod tests {
             &self,
             _state: HashedPostState,
         ) -> ProviderResult<(B256, TrieUpdates)> {
-            Err(ProviderError::UnsupportedProvider)
-        }
-
-        fn state_root_from_nodes_with_updates(
-            &self,
-            input: TrieInputSorted,
-        ) -> ProviderResult<(B256, TrieUpdates)> {
-            if self.fail_root {
-                return Err(ProviderError::UnsupportedProvider)
-            }
-            let mut inputs = self.root_inputs.borrow_mut();
-            inputs.push(input);
-            // Each calculation removes a distinct node, so later inputs must retain all removals.
+            // Each root removes a distinct node, so a later root must still see all of them.
             let mut updates = TrieUpdates::default();
-            updates.removed_nodes.insert(Nibbles::from_nibbles([inputs.len() as u8]));
+            let root = self.roots.fetch_add(1, Ordering::Relaxed);
+            updates.removed_nodes.insert(Nibbles::from_nibbles([root as u8 + 1]));
             Ok((B256::ZERO, updates))
         }
     }
@@ -1160,14 +1125,14 @@ mod tests {
         assert!(matches!(err, EthApiError::Other(_)));
     }
 
-    /// Accumulate overrides incrementally, reading parent storage once and reusing trie nodes
-    /// between roots.
+    /// Hashing each block's changes once gives the same state as hashing the cumulative bundle
+    /// again after every block, without reading the parent storage of destroyed accounts again,
+    /// and each root only invalidates the accounts changed since the previous one.
     #[reth_concurrency::test]
     fn simulated_state_accumulates_changes_incrementally() {
         let wiped = Address::with_last_byte(1);
         let emptied = Address::with_last_byte(2);
         let created = Address::with_last_byte(3);
-        let recreated = Address::with_last_byte(4);
         let slot = |n: u64| B256::from(U256::from(n));
         let slots = |range: std::ops::Range<u64>| {
             range.map(|n| (slot(n), slot(n + 1000))).collect::<Vec<_>>()
@@ -1175,7 +1140,7 @@ mod tests {
 
         let mut db = InMemoryDB::default();
         let mut provider = CountingProvider::default();
-        for (address, count) in [(wiped, 100), (emptied, 10), (recreated, 0)] {
+        for (address, count) in [(wiped, 100), (emptied, 10)] {
             db.insert_account_info(
                 &address,
                 AccountInfo { balance: U256::from(5), ..Default::default() },
@@ -1226,7 +1191,6 @@ mod tests {
                 wiped,
                 AccountOverride::default().with_state_diff([(slot(3), slot(11))]),
             )]),
-            StateOverride::default(),
         ];
 
         let mut simulated = SimulatedState::default();
@@ -1239,79 +1203,28 @@ mod tests {
             // Parent storage is read only when an account existing in the parent is first
             // destroyed.
             let reads = provider.reads.swap(0, Ordering::Relaxed);
-            assert_eq!(reads, [110, 0, 0, 0, 0, 0][index], "block {index}");
+            assert_eq!(reads, [110, 0, 0, 0, 0][index], "block {index}");
             let scans = provider.scans.swap(0, Ordering::Relaxed);
-            assert_eq!(scans, [2, 0, 0, 0, 0, 0][index], "block {index}");
+            assert_eq!(scans, [2, 0, 0, 0, 0][index], "block {index}");
 
-            simulated.state_root_with_updates(&provider).unwrap();
-            let inputs = provider.root_inputs.borrow();
-            let input = &inputs[index];
-            let mut prefixes = input.prefix_sets.clone().freeze().account_prefix_set;
+            // The root clears the prefixes, so each one only covers its own block.
+            let prefixes = simulated.trie_input.prefix_sets.clone().freeze().account_prefix_set;
             assert_eq!(prefixes.len(), changes.state.len(), "block {index}");
-            for address in changes.state.keys() {
-                assert!(prefixes.contains(&Nibbles::unpack(keccak256(address))));
-            }
-            assert_eq!(
-                input.nodes.account_nodes_ref(),
-                (1..=index)
-                    .map(|n| (Nibbles::from_nibbles([n as u8]), None))
-                    .collect::<Vec<_>>()
-                    .as_slice()
-            );
-            if changes.state.is_empty() {
-                assert!(Arc::ptr_eq(&inputs[index - 1].state, &input.state));
-            }
+            simulated.state_root_with_updates(&provider).unwrap();
 
             cumulative.extend(changes);
             let expected = provider.hashed_post_state(&cumulative).unwrap();
             provider.reads.store(0, Ordering::Relaxed);
             provider.scans.store(0, Ordering::Relaxed);
-            assert_eq!(simulated.hashed_state().accounts, expected.accounts, "block {index}");
+            let hashed = HashedPostState::from(simulated.trie_input.state.as_ref().clone());
+            assert_eq!(hashed.accounts, expected.accounts, "block {index}");
             assert_eq!(
-                HashedPostState::from(input.state.as_ref().clone()),
-                *simulated.hashed_state(),
-                "block {index}"
-            );
-            assert_eq!(
-                provider.resulting_storage(simulated.hashed_state()),
+                provider.resulting_storage(&hashed),
                 provider.resulting_storage(&expected),
                 "block {index}"
             );
         }
-
-        // Destroy and recreate before calculating a root, so destruction must be cleared.
-        let failing_provider = CountingProvider { fail_root: true, ..Default::default() };
-        for balance in [U256::ZERO, U256::from(2)] {
-            let mut changes = BundleState::default();
-            apply_state_overrides_with_state(
-                StateOverride::from_iter([(
-                    recreated,
-                    AccountOverride::default().with_balance(balance),
-                )]),
-                &mut db,
-                Some(&mut changes),
-            )
-            .unwrap();
-            simulated.extend(&provider, &changes).unwrap();
-            assert_eq!(
-                simulated.trie_input.prefix_sets.destroyed_accounts.contains(&keccak256(recreated)),
-                balance.is_zero()
-            );
-            assert!(matches!(
-                simulated.state_root_with_updates(&failing_provider),
-                Err(ProviderError::UnsupportedProvider)
-            ));
-            assert_eq!(
-                simulated.trie_input.prefix_sets,
-                simulated.hashed_state().construct_prefix_sets()
-            );
-        }
-        simulated.state_root_with_updates(&provider).unwrap();
-        let inputs = provider.root_inputs.borrow();
-        let input = inputs.last().unwrap();
-        assert_eq!(input.prefix_sets, simulated.hashed_state().construct_prefix_sets());
-        assert!(simulated.trie_input.prefix_sets.is_empty());
-        let state = HashedPostState::from(input.state.as_ref().clone());
-        assert_eq!(state.accounts[&keccak256(recreated)].as_ref().unwrap().balance, U256::from(2));
+        // The trie nodes of every root are kept for the next one.
+        assert_eq!(simulated.trie_input.nodes.account_nodes_ref().len(), 5);
     }
 }

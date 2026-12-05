@@ -2143,8 +2143,10 @@ mod tests {
         let added = Address::repeat_byte(0xbb);
         let absent = Address::repeat_byte(0xcc);
         let slot = |n: u64| B256::from(U256::from(n));
-        let genesis =
-            Genesis::default().with_gas_limit(30_000_000).with_base_fee(Some(0)).extend_accounts([
+        let genesis = Genesis::default()
+            .with_gas_limit(30_000_000)
+            .with_base_fee(Some(0))
+            .extend_accounts([
                 (sender, GenesisAccount::default().with_balance(U256::from(1_000_000))),
                 (
                     contract,
@@ -2152,7 +2154,14 @@ mod tests {
                         .with_nonce(Some(1))
                         .with_storage(Some([(slot(0), slot(1)), (slot(1), slot(2))].into())),
                 ),
-            ]);
+            ])
+            // Enough unrelated accounts for the trie to have branch nodes that a root can reuse.
+            .extend_accounts((0..1024u64).map(|i| {
+                (
+                    Address::from_word(B256::from(U256::from(0x10000 + i))),
+                    GenesisAccount::default().with_balance(U256::ONE),
+                )
+            }));
         let chain_spec = Arc::new(
             ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis.clone()).build(),
         );
@@ -2448,6 +2457,10 @@ mod tests {
     #[reth_concurrency::test]
     async fn simulate_roots_include_system_changes_in_filler_blocks() {
         let overridden = Address::repeat_byte(0xbb);
+        // Slots the simulation never writes, so the storage trie has reusable branch nodes too.
+        let existing = (0..1024)
+            .map(|i| (B256::from(U256::from(20_000 + i)), B256::with_last_byte(1)))
+            .collect::<BTreeMap<_, _>>();
         let genesis = Genesis::default()
             .with_gas_limit(30_000_000)
             .with_base_fee(Some(0))
@@ -2455,8 +2468,16 @@ mod tests {
                 BEACON_ROOTS_ADDRESS,
                 GenesisAccount::default()
                     .with_nonce(Some(1))
-                    .with_code(Some(BEACON_ROOTS_CODE.clone())),
-            )]);
+                    .with_code(Some(BEACON_ROOTS_CODE.clone()))
+                    .with_storage(Some(existing.clone())),
+            )])
+            // Enough unrelated accounts for the trie to have branch nodes that a root can reuse.
+            .extend_accounts((0..1024u64).map(|i| {
+                (
+                    Address::from_word(B256::from(U256::from(0x10000 + i))),
+                    GenesisAccount::default().with_balance(U256::ONE),
+                )
+            }));
         for settings in [StorageSettings::v1(), StorageSettings::v2()] {
             let chain_spec = Arc::new(
                 ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis.clone()).build(),
@@ -2493,7 +2514,7 @@ mod tests {
             .unwrap();
             assert_eq!(blocks.len(), 8);
 
-            let mut storage = BTreeMap::new();
+            let mut storage = existing.clone();
             for block in blocks {
                 // The beacon root is zero, so only the timestamp slot is non-zero.
                 let timestamp = B256::from(U256::from(block.inner.header.timestamp));
