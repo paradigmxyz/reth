@@ -118,7 +118,7 @@ impl CliRunner {
             self.runtime.graceful_shutdown_with_timeout(self.config.graceful_shutdown_timeout);
         }
 
-        runtime_shutdown(self.runtime, true);
+        runtime_shutdown(self.runtime);
 
         command_res
     }
@@ -177,7 +177,7 @@ impl CliRunner {
             self.runtime.graceful_shutdown_with_timeout(self.config.graceful_shutdown_timeout);
         }
 
-        runtime_shutdown(self.runtime, true);
+        runtime_shutdown(self.runtime);
 
         command_res
     }
@@ -216,7 +216,7 @@ impl CliRunner {
             .handle()
             .block_on(run_until_ctrl_c(async move { fut.await.expect("Failed to join task") }))?;
 
-        runtime_shutdown(self.runtime, false);
+        runtime_shutdown(self.runtime);
 
         Ok(())
     }
@@ -374,11 +374,12 @@ where
 /// Default timeout for waiting on the tokio runtime to shut down.
 const DEFAULT_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Shut down the given [`Runtime`](reth_tasks::Runtime), and wait for it if `wait` is set.
+/// Shuts down the given [`Runtime`](reth_tasks::Runtime) and waits for it, so tasks drop their
+/// database handles before the process exits.
 ///
 /// Shuts down the owned tokio runtime even if tasks retain clones of the shared handle.
 /// Pool teardown can block, so it runs on a separate thread.
-fn runtime_shutdown(rt: reth_tasks::Runtime, wait: bool) {
+fn runtime_shutdown(rt: reth_tasks::Runtime) {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("rt-shutdown".to_string())
@@ -388,16 +389,28 @@ fn runtime_shutdown(rt: reth_tasks::Runtime, wait: bool) {
         })
         .unwrap();
 
-    if wait {
-        let _ = rx.recv_timeout(DEFAULT_RUNTIME_SHUTDOWN_TIMEOUT).inspect_err(|err| {
-            tracing::warn!(target: "reth::cli", %err, "runtime shutdown timed out");
-        });
-    }
+    let _ = rx.recv_timeout(DEFAULT_RUNTIME_SHUTDOWN_TIMEOUT).inspect_err(|err| {
+        tracing::warn!(target: "reth::cli", %err, "runtime shutdown timed out");
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    // Sets its flag only after a slow drop, like a task closing the last database handle.
+    struct SlowDrop(Arc<AtomicBool>);
+
+    impl Drop for SlowDrop {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(100));
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn runtime_shutdown_stops_tasks_with_live_runtime_clones() {
@@ -412,7 +425,7 @@ mod tests {
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
 
-        runtime_shutdown(runtime, true);
+        runtime_shutdown(runtime);
 
         assert!(task.is_finished(), "shutdown returned while a task still owned the runtime");
         assert!(retained.handle().block_on(task).unwrap_err().is_cancelled());
@@ -439,5 +452,22 @@ mod tests {
             });
         res.unwrap();
         assert!(ran_after_signal, "runner stopped the command on SIGTERM");
+    }
+
+    #[test]
+    fn blocking_command_returns_after_its_tasks_are_dropped() {
+        let runner = CliRunner::try_default_runtime().unwrap();
+        let runtime = runner.runtime();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = SlowDrop(dropped.clone());
+        let res: Result<(), std::io::Error> = runner.run_blocking_until_ctrl_c(async move {
+            runtime.spawn_task(async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            });
+            Ok(())
+        });
+        res.unwrap();
+        assert!(dropped.load(Ordering::SeqCst), "runner returned before its tasks were dropped");
     }
 }
