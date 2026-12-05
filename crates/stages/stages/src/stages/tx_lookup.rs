@@ -348,8 +348,8 @@ mod tests {
         assert!(runner.validate_execution(input, result.ok()).is_ok(), "execution validation");
     }
 
-    #[tokio::test]
-    async fn execute_chunk_holding_last_transaction() {
+    #[reth_concurrency::test]
+    fn execute_chunk_holding_last_transaction() {
         let mut rng = generators::rng();
         let runner = TransactionLookupTestRunner { chunk_size: 1, ..Default::default() };
         let input = ExecInput { target: Some(5), checkpoint: None };
@@ -366,7 +366,9 @@ mod tests {
             .insert_blocks(blocks.iter(), StorageKind::Static)
             .expect("failed to insert blocks");
 
-        let result = runner.execute(input).await.unwrap();
+        let provider_rw = runner.db.factory.provider_rw().unwrap();
+        let result = runner.stage().execute(&*provider_rw, input);
+        provider_rw.commit().unwrap();
         assert_matches!(
             result,
             Ok(ExecOutput { checkpoint, done: true }) if checkpoint.block_number == input.target()
