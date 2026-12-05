@@ -116,6 +116,11 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         });
     }
 
+    /// Returns a sender for the tip, which can move it while the pipeline runs.
+    pub fn tip_sender(&self) -> Option<watch::Sender<B256>> {
+        self.tip_tx.clone()
+    }
+
     /// Listen for events on the pipeline.
     pub fn events(&self) -> EventStream<PipelineEvent> {
         self.event_sender.new_listener()
