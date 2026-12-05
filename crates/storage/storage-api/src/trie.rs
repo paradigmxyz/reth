@@ -1,11 +1,11 @@
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use alloy_primitives::{Address, Bytes, B256, U256};
 use reth_primitives_traits::Account;
 use reth_storage_errors::provider::ProviderResult;
 use reth_trie_common::{
     updates::{StorageTrieUpdatesSorted, TrieUpdates, TrieUpdatesSorted},
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
-    MultiProofTargetsV2, StorageMultiProof, StorageProof,
+    MultiProofTargetsV2, StorageMultiProof, StorageProof, TrieInputSorted,
 };
 
 /// A type that can compute the state root of a given post state.
@@ -26,6 +26,19 @@ pub trait StateRootProvider {
         &self,
         hashed_state: HashedPostState,
     ) -> ProviderResult<(B256, TrieUpdates)>;
+
+    /// Computes a root using cached trie nodes and the complete state overlay relative to this
+    /// provider. The prefix sets identify only changes since those nodes were calculated.
+    /// Layer the returned updates over the supplied nodes before computing the next root.
+    ///
+    /// The default implementation recomputes the root from the complete overlay. Providers that
+    /// support cached nodes should override this to avoid revisiting unchanged paths.
+    fn state_root_from_nodes_with_updates(
+        &self,
+        input: TrieInputSorted,
+    ) -> ProviderResult<(B256, TrieUpdates)> {
+        self.state_root_with_updates(Arc::unwrap_or_clone(input.state).into())
+    }
 }
 
 /// A type that can compute the storage root for a given account.
