@@ -62,9 +62,8 @@ impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> MultiProofCalcu
 
     /// Generates account and storage proofs for `targets`.
     ///
-    /// An explicit storage address with no slot targets requests its root and, for an extension
-    /// root, its child branch. Nodes are returned children before parents. Empty targets return an
-    /// empty proof.
+    /// An explicit storage address with no slot targets requests only its root. Nodes are returned
+    /// children before parents. Empty targets return an empty proof.
     pub fn multiproof(
         &mut self,
         targets: MultiProofTargetsV2,
@@ -284,12 +283,12 @@ impl<TC: TrieStorageCursor, HC: HashedStorageCursor<Value = U256>> DeferredValue
 mod tests {
     use super::*;
     use crate::test_utils::TrieTestHarness;
-    use reth_trie_common::{Nibbles, TrieNode};
+    use reth_trie_common::TrieNode;
     use reth_trie_sparse::{RevealableSparseTrie, SparseTrie, TrieNodeEpoch};
     use std::collections::BTreeMap;
 
-    #[test]
-    fn empty_storage_targets_retain_extension_branch() {
+    #[reth_concurrency::test]
+    fn empty_storage_targets_retain_only_extension_root() {
         let harness = TrieTestHarness::new(BTreeMap::from([
             (B256::right_padding_from(&[0x34, 0x30]), U256::ONE),
             (B256::right_padding_from(&[0x34, 0x31]), U256::from(2)),
@@ -301,7 +300,7 @@ mod tests {
             TriePrefixSets::default(),
             Arc::default(),
         );
-        // Repeated root-only requests must preserve the branch and its persistence masks.
+        // Repeated root-only requests must not reveal an untargeted extension child.
         for _ in 0..2 {
             let mut proof = calculator
                 .multiproof(MultiProofTargetsV2 {
@@ -311,11 +310,9 @@ mod tests {
                 .unwrap();
             let nodes = proof.storage_proofs.get_mut(&hashed_address).unwrap();
             assert_eq!(nodes, &harness.root_nodes());
-            assert_eq!(nodes.len(), 2);
-            assert_eq!(nodes[0].path, Nibbles::from_nibbles([3, 4, 3]));
-            assert!(matches!(nodes[0].node, TrieNode::Branch(_)));
-            assert!(nodes[1].path.is_empty());
-            assert!(matches!(nodes[1].node, TrieNode::Extension(_)));
+            assert_eq!(nodes.len(), 1);
+            assert!(nodes[0].path.is_empty());
+            assert!(matches!(nodes[0].node, TrieNode::Extension(_)));
 
             let mut trie = <RevealableSparseTrie>::default();
             trie.reveal_v2_proof_nodes(nodes, true).unwrap();
