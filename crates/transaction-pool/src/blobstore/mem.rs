@@ -1,7 +1,7 @@
 use crate::blobstore::{
     cells::{merge_cells, missing_hashes},
     without_blobs, BlobStore, BlobStoreCleanupStat, BlobStoreError, BlobStoreSize,
-    BlobTransactionCellSidecar, PooledBlobSidecar, RebuiltSidecars,
+    BlobTransactionCellSidecar, ComputedCells, PooledBlobSidecar, RebuiltSidecars,
 };
 use alloy_eips::{
     eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
@@ -116,6 +116,8 @@ struct InMemoryBlobStoreInner {
     cells: RwLock<B256Map<Arc<BlobTransactionCellSidecar>>>,
     // Sidecars rebuilt from `cells`.
     rebuilt: RebuiltSidecars,
+    // Cells computed from the sidecars in `store`.
+    computed: ComputedCells,
     size_tracker: BlobStoreSize,
 }
 
@@ -196,12 +198,17 @@ impl BlobStore for InMemoryBlobStore {
         data: BlobTransactionCellSidecar,
     ) -> Result<(), BlobStoreError> {
         let store = self.inner.store.read();
-        let mut cells = self.inner.cells.write();
-        if !store.contains_key(&tx) && !cells.contains_key(&tx) {
-            self.inner.size_tracker.add_size(data.size());
-            cells.insert(tx, Arc::new(data));
-            self.inner.size_tracker.update_len(store.len() + cells.len());
+        // A full sidecar holds every cell, so only an earlier sample is replaced.
+        if store.contains_key(&tx) {
+            return Ok(())
         }
+        let mut cells = self.inner.cells.write();
+        self.inner.size_tracker.add_size(data.size());
+        if let Some(old) = cells.insert(tx, Arc::new(data)) {
+            self.inner.size_tracker.sub_size(old.size());
+            self.inner.rebuilt.remove(&tx);
+        }
+        self.inner.size_tracker.update_len(store.len() + cells.len());
         Ok(())
     }
 
@@ -209,6 +216,7 @@ impl BlobStore for InMemoryBlobStore {
         let mut store = self.inner.store.write();
         let mut cells = self.inner.cells.write();
         let sub = remove_size(&mut store, &tx) + self.inner.remove_cells(&mut cells, &tx);
+        self.inner.computed.remove(&tx);
         self.inner.size_tracker.sub_size(sub);
         self.inner.size_tracker.update_len(store.len() + cells.len());
         Ok(())
@@ -223,6 +231,7 @@ impl BlobStore for InMemoryBlobStore {
         let mut total_sub = 0;
         for tx in txs {
             total_sub += remove_size(&mut store, &tx) + self.inner.remove_cells(&mut cells, &tx);
+            self.inner.computed.remove(&tx);
         }
         self.inner.size_tracker.sub_size(total_sub);
         self.inner.size_tracker.update_len(store.len() + cells.len());
@@ -372,10 +381,7 @@ impl BlobStore for InMemoryBlobStore {
             return Ok(None);
         };
 
-        sidecar
-            .compute_matching_cells(cell_mask)
-            .map(Some)
-            .map_err(|err| BlobStoreError::Other(Box::new(err)))
+        self.inner.computed.matching_cells(tx, sidecar, cell_mask)
     }
 
     fn data_size_hint(&self) -> Option<usize> {
@@ -522,6 +528,25 @@ mod tests {
     }
 
     #[test]
+    fn mem_deletes_drop_computed_cells() {
+        let store = InMemoryBlobStore::default();
+        let (sidecar, _, _) = eip7594_single_blob_sidecar();
+        let (first, second) = (B256::random(), B256::random());
+        store.insert_all(vec![(first, sidecar.clone().into()), (second, sidecar.into())]).unwrap();
+
+        // A parity column, so the cells are computed and cached.
+        let mask = BlobCellMask::from_bits(1 << 100);
+        store.get_cells(first, mask).unwrap().unwrap();
+        store.get_cells(second, mask).unwrap().unwrap();
+        assert_eq!(store.inner.computed.cache.lock().cells.len(), 2);
+
+        store.delete(first).unwrap();
+        assert!(!store.inner.computed.cache.lock().cells.contains(&first));
+        store.delete_all(vec![second]).unwrap();
+        assert!(store.inner.computed.cache.lock().cells.is_empty());
+    }
+
+    #[test]
     fn mem_get_blobs_v3_rebuilds_a_shared_blob_once() {
         let store = InMemoryBlobStore::default();
         let (_, all) = fixture();
@@ -532,5 +557,22 @@ mod tests {
 
         assert!(store.get_by_versioned_hashes_v3(&[hash]).unwrap()[0].is_some());
         assert_eq!(store.inner.rebuilt.cache.lock().sidecars.len(), 1);
+    }
+
+    #[test]
+    fn mem_new_sample_replaces_earlier_cells() {
+        let store = InMemoryBlobStore::default();
+        let tx = B256::random();
+        let (old_mask, new_mask) = (BlobCellMask::from_bits(1), BlobCellMask::from_bits(2 | 4));
+        let sample = subset(new_mask);
+        let (expected, expected_size) = (sample.matching_cells(new_mask).unwrap(), sample.size());
+
+        store.insert_cells(tx, subset(old_mask)).unwrap();
+        store.insert_cells(tx, sample).unwrap();
+
+        assert_eq!(store.get_cells(tx, old_mask).unwrap(), None);
+        assert_eq!(store.get_cells(tx, new_mask).unwrap(), Some(expected));
+        assert_eq!(store.blobs_len(), 1);
+        assert_eq!(store.data_size_hint(), Some(expected_size));
     }
 }

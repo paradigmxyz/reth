@@ -142,9 +142,14 @@ impl<C: ChainSpecParser> EnvironmentArgs<C> {
                 StaticFileProviderBuilder::read_only(sf_path),
             ),
         };
+        let blocks_per_file = if access.is_read_write() {
+            config.static_files.blocks_per_file_with_pruning(config.prune.segments.receipts)
+        } else {
+            config.static_files.as_blocks_per_file_map()
+        };
         let sfp = sf_builder
             .with_metrics()
-            .with_blocks_per_file_for_segments(&config.static_files.as_blocks_per_file_map())
+            .with_blocks_per_file_for_segments(&blocks_per_file)
             .with_genesis_block_number(genesis_block_number)
             .build()?;
         let rocksdb_provider = if !access.is_read_write() && !RocksDBProvider::exists(&rocksdb_path)
