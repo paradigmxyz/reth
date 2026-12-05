@@ -9,7 +9,6 @@ use alloy_rpc_types_mev::{
 };
 use evm2::evm::DynDatabase;
 use jsonrpsee::core::RpcResult;
-use reth_errors::RethError;
 use reth_evm::{ConfigureEvm, Evm, EvmEnv};
 use reth_primitives_traits::Recovered;
 use reth_rpc_api::MevSimApiServer;
@@ -302,17 +301,8 @@ where
         // environment of the next block, see
         // <https://github.com/flashbots/builder/blob/main/internal/ethapi/sbundle_api.go>
         let parent_header = parent.clone_sealed_header();
-        let mut evm_env = {
-            let attributes = self
-                .eth_api()
-                .pending_env_builder()
-                .pending_env_attributes(&parent_header, Some(&block_overrides))?;
-            self.eth_api()
-                .evm_config()
-                .next_evm_env(&parent_header, &attributes)
-                .map_err(RethError::other)
-                .map_err(EthApiError::from_eth_err)?
-        };
+        let mut evm_env =
+            self.eth_api().next_evm_env_with_overrides(&parent_header, Some(&block_overrides))?;
 
         let permit = self
             .eth_api()

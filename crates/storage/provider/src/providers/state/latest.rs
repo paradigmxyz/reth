@@ -118,6 +118,18 @@ impl<Provider: DBProvider + StorageSettingsCache> StateRootProvider
             )?)
         })
     }
+
+    fn state_root_from_nodes_with_updates(
+        &self,
+        input: TrieInputSorted,
+    ) -> ProviderResult<(B256, TrieUpdates)> {
+        reth_trie_db::with_adapter!(self.0, |A| {
+            Ok(<DbStateRoot<'_, _, A> as DatabaseStateRoot<_>>::overlay_root_from_nodes_with_updates(
+                self.tx(),
+                input,
+            )?)
+        })
+    }
 }
 
 impl<Provider: DBProvider + StorageSettingsCache> StorageRootProvider
