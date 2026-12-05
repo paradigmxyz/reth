@@ -412,7 +412,7 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                         let tx = tx.clone().with_signer(*signer);
                         if tx.is_eip4844() {
                             // Restore the sidecar stripped by the block so validation and gossip
-                            // use the actual blob data and availability.
+                            // use the actual blob data, encoded length and availability.
                             let hash = *tx.tx_hash();
                             if let Some(sidecar) = blob_store.get(hash).ok()? {
                                 return P::Transaction::try_from_eip4844(
