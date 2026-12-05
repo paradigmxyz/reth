@@ -30,7 +30,7 @@ impl LogFormat {
     /// # Arguments
     /// * `filter` - A filter layer (either `EnvFilter` or a `reload::Layer` wrapping one).
     /// * `color` - An optional string that enables or disables ANSI color codes in the logs.
-    /// * `show_target` - Whether to show the target module path in JSON and terminal output.
+    /// * `show_target` - The default target visibility for JSON and terminal output.
     /// * `file_writer` - An optional [`NonBlocking`] writer for directing logs to a file. When
     ///   `None`, logs are written to stdout.
     ///
@@ -128,7 +128,10 @@ mod tests {
             return
         }
 
-        for (setting, expected) in [(None, Some("target=reth_test_logfmt")), (Some("0"), None)] {
+        let target_field = Some("target=reth_test_logfmt");
+        for (setting, expected) in
+            [(None, target_field), (Some("0"), None), (Some("enabled"), target_field)]
+        {
             let mut command = Command::new(env::current_exe().unwrap());
             command
                 .args(["--exact", "formatter::tests::logfmt_honors_target_override", "--nocapture"])
