@@ -1388,7 +1388,9 @@ impl Discv4Service {
         if self.pending_pings.contains_key(&node.id) ||
             self.pending_find_nodes.contains_key(&node.id)
         {
-            if matches!(reason, PingReason::EstablishBond) &&
+            // The initial ping is the only one that proves a newly inserted entry, so it is queued
+            // as well instead of dropped.
+            if matches!(reason, PingReason::EstablishBond | PingReason::InitialInsert) &&
                 self.queued_pings.len() < MAX_QUEUED_PINGS
             {
                 self.queued_pings.push_back((node, reason));
@@ -1508,7 +1510,20 @@ impl Discv4Service {
                 self.update_on_pong(node, pong.enr_sq);
             }
             PingReason::RePing => {
-                self.update_on_reping(node, pong.enr_sq);
+                // The node may have been removed and added again at the same endpoint while the
+                // revalidation was pending, and this pong is then the new entry's only proof. The
+                // stored record carries the TCP port the re-added entry advertised.
+                if let Some(stored) = self
+                    .on_entry(node.id, |entry| {
+                        (!entry.has_endpoint_proof && entry.record.udp_addr() == node.udp_addr())
+                            .then_some(entry.record)
+                    })
+                    .flatten()
+                {
+                    self.update_on_pong(stored, pong.enr_sq);
+                } else {
+                    self.update_on_reping(node, pong.enr_sq);
+                }
             }
             PingReason::Lookup(node, ctx) => {
                 self.update_on_pong(node, pong.enr_sq);
@@ -4597,5 +4612,81 @@ mod tests {
         assert!(!bans.is_banned_ip(&expired_ip));
         assert!(!bans.is_banned_ip(&expired_peer_ip));
         assert!(!bans.is_banned_peer(&expired_peer));
+    }
+
+    #[tokio::test]
+    async fn test_node_reinserted_during_find_node_is_proven() {
+        let (_discv4, mut service) = create_discv4().await;
+        let record = NodeRecord::new("10.0.0.2:30303".parse().unwrap(), PeerId::random());
+        let pong = |service: &Discv4Service, echo| Pong {
+            to: service.local_node_record.into(),
+            echo,
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+        let ping = |service: &Discv4Service| Ping {
+            from: record.into(),
+            to: service.local_node_record.into(),
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+        assert!(service.add_node(record));
+        let echo = service.pending_pings[&record.id].echo_hash;
+        service.on_pong(pong(&service, echo), record.udp_addr(), record.id);
+
+        // the node is removed while a lookup's FindNode to it is in flight
+        service.lookup(PeerId::random());
+        assert!(service.pending_find_nodes.contains_key(&record.id));
+        assert!(service.remove_node(record.id));
+
+        // its next ping inserts it again, and the ping that proves the new entry must not be lost
+        service.on_ping(ping(&service), record.udp_addr(), record.id, B256::random());
+        assert_eq!(service.on_entry(record.id, |entry| entry.has_endpoint_proof), Some(false));
+        service.evict_expired_requests(Instant::now() + Duration::from_secs(21));
+        service.ping_buffered();
+        let echo = service.pending_pings[&record.id].echo_hash;
+        service.on_pong(pong(&service, echo), record.udp_addr(), record.id);
+        assert_eq!(service.on_entry(record.id, |entry| entry.has_endpoint_proof), Some(true));
+    }
+
+    #[tokio::test]
+    async fn test_node_readded_during_reping_is_proven() {
+        let (_discv4, mut service) = create_discv4().await;
+        let record = NodeRecord::new("10.0.0.2:30303".parse().unwrap(), PeerId::random());
+        let pong = |service: &Discv4Service, echo| Pong {
+            to: service.local_node_record.into(),
+            echo,
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+        assert!(service.add_node(record));
+        let echo = service.pending_pings[&record.id].echo_hash;
+        service.on_pong(pong(&service, echo), record.udp_addr(), record.id);
+
+        // the node pings from another address that never answers our bond ping, so the stored
+        // endpoint is revalidated
+        let other = NodeRecord::new("10.0.0.3:30303".parse().unwrap(), record.id);
+        let ping = Ping {
+            from: other.into(),
+            to: service.local_node_record.into(),
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+        service.on_ping(ping, other.udp_addr(), other.id, B256::random());
+        service.evict_expired_requests(Instant::now() + Duration::from_secs(21));
+        assert!(matches!(service.pending_pings[&record.id].reason, PingReason::RePing));
+
+        // the node is removed and added again with a new TCP port while the revalidation ping is
+        // pending
+        assert!(service.remove_node(record.id));
+        let readded = NodeRecord { tcp_port: 30304, ..record };
+        assert!(service.add_node(readded));
+        let mut updates = service.update_stream().into_inner();
+        let echo = service.pending_pings[&record.id].echo_hash;
+        service.on_pong(pong(&service, echo), record.udp_addr(), record.id);
+        assert_eq!(service.on_entry(record.id, |entry| entry.has_endpoint_proof), Some(true));
+        assert!(
+            matches!(updates.try_recv(), Ok(DiscoveryUpdate::Added(added)) if added == readded)
+        );
     }
 }
