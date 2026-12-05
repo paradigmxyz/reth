@@ -30,7 +30,7 @@ impl LogFormat {
     /// # Arguments
     /// * `filter` - A filter layer (either `EnvFilter` or a `reload::Layer` wrapping one).
     /// * `color` - An optional string that enables or disables ANSI color codes in the logs.
-    /// * `show_target` - Whether to show the target module path in log output.
+    /// * `show_target` - Whether to show the target module path in JSON and terminal output.
     /// * `file_writer` - An optional [`NonBlocking`] writer for directing logs to a file. When
     ///   `None`, logs are written to stdout.
     ///
@@ -38,6 +38,8 @@ impl LogFormat {
     /// A `BoxedLayer<Registry>` that can be added to a tracing subscriber.
     ///
     /// # Environment
+    /// * `RUST_LOG_TARGET` - Set to `0` to omit the target or any other value to include it. When
+    ///   unset, logfmt includes the target by default.
     /// * `RUST_LOG_THREAD_IDS` - Set to any value other than `0` to include the emitting thread's
     ///   ID in log output. Thread IDs are omitted when it is unset. JSON and terminal output show
     ///   the Rust [`std::thread::ThreadId`], while logfmt output shows the OS thread ID.
@@ -55,7 +57,9 @@ impl LogFormat {
             std::env::var("RUST_LOG_STYLE").map(|val| val != "never").unwrap_or(color != "never")
         });
 
-        let target = std::env::var("RUST_LOG_TARGET").map(|val| val != "0").unwrap_or(show_target);
+        let target = std::env::var("RUST_LOG_TARGET")
+            .map(|val| val != "0")
+            .unwrap_or(show_target || matches!(self, Self::LogFmt));
         let thread_ids = std::env::var("RUST_LOG_THREAD_IDS").is_ok_and(|val| val != "0");
 
         match self {
@@ -72,7 +76,10 @@ impl LogFormat {
                 }
             }
             Self::LogFmt => {
-                let layer = tracing_logfmt::builder().with_thread_ids(thread_ids).layer();
+                let layer = tracing_logfmt::builder()
+                    .with_target(target)
+                    .with_thread_ids(thread_ids)
+                    .layer();
                 if let Some(writer) = file_writer {
                     layer.with_writer(writer).with_filter(filter).boxed()
                 } else {
@@ -100,6 +107,45 @@ impl Display for LogFormat {
             Self::Json => write!(f, "json"),
             Self::LogFmt => write!(f, "logfmt"),
             Self::Terminal => write!(f, "terminal"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{env, process::Command};
+    use tracing_subscriber::{filter::LevelFilter, prelude::*};
+
+    #[test]
+    fn logfmt_honors_target_override() {
+        const CHILD: &str = "RETH_TEST_LOGFMT_TARGET_CHILD";
+        if env::var_os(CHILD).is_some() {
+            let layer = LogFormat::LogFmt.apply(LevelFilter::INFO, None, false, None);
+            tracing::subscriber::with_default(Registry::default().with(layer), || {
+                tracing::info!(target: "reth_test_logfmt", "logfmt target test");
+            });
+            return
+        }
+
+        for (setting, expected) in [(None, Some("target=reth_test_logfmt")), (Some("0"), None)] {
+            let mut command = Command::new(env::current_exe().unwrap());
+            command
+                .args(["--exact", "formatter::tests::logfmt_honors_target_override", "--nocapture"])
+                .env(CHILD, "1");
+            if let Some(setting) = setting {
+                command.env("RUST_LOG_TARGET", setting);
+            } else {
+                command.env_remove("RUST_LOG_TARGET");
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success());
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let event = stdout.lines().find(|line| line.contains("logfmt target test")).unwrap();
+            assert_eq!(
+                event.split_whitespace().find(|field| field.starts_with("target=")),
+                expected
+            );
         }
     }
 }
