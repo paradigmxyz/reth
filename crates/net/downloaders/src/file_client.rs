@@ -559,7 +559,7 @@ pub struct ChunkedFileReader {
 impl ChunkedFileReader {
     /// Opens the file to import from given path. Returns a new instance. If no chunk byte length
     /// is passed, chunks have [`DEFAULT_BYTE_LEN_CHUNK_CHAIN_FILE`] (one static file).
-    /// Automatically detects gzip files by extension (.gz, .gzip) and reads all gzip members.
+    /// Automatically detects gzip files by extension (.gz, .gzip).
     pub async fn new<P: AsRef<Path>>(
         path: P,
         chunk_byte_len: Option<u64>,
@@ -578,7 +578,7 @@ impl ChunkedFileReader {
         .await
     }
 
-    /// Opens the file to import from given path. Returns a new instance.
+    /// Creates a reader from an open file. If `is_gzip` is true, reads all gzip members.
     pub async fn from_file(
         file: File,
         chunk_byte_len: u64,
@@ -1028,7 +1028,10 @@ mod tests {
         }
         file.seek(SeekFrom::Start(0)).await.unwrap();
 
-        let mut reader = ChunkedFileReader::from_file(file, 64 * 1024, true).await.unwrap();
+        let mut reader =
+            ChunkedFileReader::from_file(file, DEFAULT_BYTE_LEN_CHUNK_CHAIN_FILE, true)
+                .await
+                .unwrap();
         let client = reader.next_chunk::<Block>(NoopConsensus::arc(), None).await.unwrap().unwrap();
         assert_eq!((client.min_block(), client.max_block()), (Some(1), Some(2)));
         assert!(reader.next_chunk::<Block>(NoopConsensus::arc(), None).await.unwrap().is_none());
