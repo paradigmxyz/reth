@@ -323,7 +323,13 @@ not (
     test(=trace::tests::trace_call_many_shares_byte_limit) or
     test(=trace::tests::trace_filter_defaults_to_latest) or
     test(=trace::tests::trace_get_selects_tree_paths) or
-    test(=trace::tests::vm_trace_halts_past_byte_limit)
+    test(=trace::tests::vm_trace_halts_past_byte_limit) or
+    test(=validation::tests::consensus_invalid_submission_is_invalid_params) or
+    test(=validation::tests::spawn_validation_cancels_when_the_request_is_dropped) or
+    test(=validation::tests::spawn_validation_stops_waiting_for_cached_reads_when_the_request_is_dropped) or
+    test(=validation::tests::spawn_validation_waits_for_a_permit) or
+    test(=validation::tests::test_payment_check_runs_for_a_nonzero_bid) or
+    test(=validation::tests::test_zero_value_bid_skips_the_payment_check)
   )) or
   (binary_id(=reth-rpc-builder::it) and (
     test(=http::test_call_debug_functions_http) or
