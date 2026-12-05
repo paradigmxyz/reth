@@ -584,9 +584,12 @@ mod tests {
         EthApiServer,
     };
     use reth_rpc_eth_types::{
-        receipt::EthReceiptConverter, EthConfig, EthStateCacheConfig, RpcInvalidTransactionError,
+        receipt::EthReceiptConverter, EthConfig, EthStateCacheConfig, GasPriceOracleConfig,
+        RpcInvalidTransactionError,
     };
-    use reth_rpc_server_types::constants::DEFAULT_MAX_CALL_MANY_CALLS;
+    use reth_rpc_server_types::constants::{
+        gas_oracle::MAX_REWARD_PERCENTILE_COUNT, DEFAULT_MAX_CALL_MANY_CALLS,
+    };
     use reth_storage_api::{
         BalProvider, BlockReaderIdExt, NodePrimitivesProvider, StateProviderFactory,
         StorageSettings, TransactionsProvider,
@@ -999,7 +1002,7 @@ mod tests {
             &eth_api,
             U64::from(newest_block + 1),
             newest_block.into(),
-            Some(vec![10.0]),
+            Some(vec![10.0].into()),
         )
         .await;
 
@@ -1022,7 +1025,7 @@ mod tests {
             &eth_api,
             U64::from(1),
             (newest_block + 1000).into(),
-            Some(vec![10.0]),
+            Some(vec![10.0].into()),
         )
         .await;
 
@@ -2452,6 +2455,86 @@ mod tests {
             .unwrap()
             .is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn fee_history_rpc_bounds_percentiles_with_configured_limit() {
+        for max in [0, 1, MAX_REWARD_PERCENTILE_COUNT, MAX_REWARD_PERCENTILE_COUNT + 1] {
+            let provider = NoopProvider::<ChainSpec>::default();
+            let api = EthApiBuilder::new(
+                provider.clone(),
+                testing_pool(),
+                NoopNetwork::default(),
+                EthEvmConfig::new(provider.chain_spec()),
+            )
+            .gas_oracle_config(GasPriceOracleConfig {
+                max_reward_percentile_count: max,
+                ..Default::default()
+            })
+            .build();
+            let module = EthApiServer::into_rpc(api);
+
+            for (block_count, count, invalid) in [
+                ("0x0", max.min(MAX_REWARD_PERCENTILE_COUNT), false),
+                ("0x1", max.min(MAX_REWARD_PERCENTILE_COUNT) + 1, true),
+                ("0x0", MAX_REWARD_PERCENTILE_COUNT + 1, true),
+            ] {
+                let request = serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "eth_feeHistory",
+                    "params": [block_count, "latest", vec![0.0; count as usize]],
+                });
+                let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+                let response = serde_json::from_str::<serde_json::Value>(&response).unwrap();
+                if invalid {
+                    let message = if count > MAX_REWARD_PERCENTILE_COUNT {
+                        "invalid reward percentiles at line 1 column 405"
+                    } else {
+                        "invalid reward percentiles"
+                    };
+                    assert_eq!(
+                        response["error"],
+                        serde_json::json!({
+                            "code": INVALID_PARAMS_CODE, "message": message,
+                        })
+                    );
+                } else {
+                    assert_eq!(
+                        response["result"],
+                        serde_json::to_value(FeeHistory::default()).unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fee_history_rpc_preserves_percentile_validation() {
+        let module = EthApiServer::into_rpc(build_test_eth_api(NoopProvider::default()));
+        for percentiles in [vec![-1.0], vec![101.0], vec![50.0, 0.0]] {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "eth_feeHistory",
+                "params": ["0x1", "latest", percentiles],
+            });
+            let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+            let response = serde_json::from_str::<serde_json::Value>(&response).unwrap();
+            assert_eq!(
+                response["error"],
+                serde_json::json!({
+                    "code": INVALID_PARAMS_CODE, "message": "invalid reward percentiles",
+                })
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fee_history_rpc_rejects_malformed_json_past_percentile_limit() {
+        let module = EthApiServer::into_rpc(build_test_eth_api(NoopProvider::default()));
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"eth_feeHistory","params":["0x1","latest",[{}0,]]}}"#,
+            "0,".repeat(MAX_REWARD_PERCENTILE_COUNT as usize)
+        );
+        let err = module.raw_json_request(&request, 1).await.unwrap_err();
+        assert_eq!(err.classify(), serde_json::error::Category::Syntax);
     }
 
     #[reth_concurrency::test]

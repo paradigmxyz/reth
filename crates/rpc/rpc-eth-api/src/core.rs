@@ -5,7 +5,7 @@ use crate::{
         Call, EthApiSpec, EthBlocks, EthCall, EthFees, EthState, EthTransactions, FullEthApi,
     },
     simulate::parse_simulate_payload,
-    BoundedCallMany, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
+    BoundedCallMany, BoundedRewardPercentiles, RpcBlock, RpcHeader, RpcReceipt, RpcTransaction,
 };
 use alloy_dyn_abi::TypedData;
 use alloy_eips::{eip2930::AccessListResult, eip7928::BlockAccessList, BlockId, BlockNumberOrTag};
@@ -341,12 +341,14 @@ pub trait EthApi<
     /// Returns transaction base fee per gas and effective priority fee per gas for the
     /// requested/supported block range. The returned Fee history for the returned block range
     /// can be a subsection of the requested range if not all blocks are available.
+    /// [`BoundedRewardPercentiles`] applies the RPC decoding cap before block-range handling,
+    /// including when `block_count` is zero.
     #[method(name = "feeHistory")]
     async fn fee_history(
         &self,
         block_count: U64,
         newest_block: BlockNumberOrTag,
-        reward_percentiles: Option<Vec<f64>>,
+        reward_percentiles: Option<BoundedRewardPercentiles>,
     ) -> RpcResult<FeeHistory>;
 
     /// Returns whether the client is actively mining new blocks.
@@ -885,8 +887,9 @@ where
         &self,
         block_count: U64,
         newest_block: BlockNumberOrTag,
-        reward_percentiles: Option<Vec<f64>>,
+        reward_percentiles: Option<BoundedRewardPercentiles>,
     ) -> RpcResult<FeeHistory> {
+        let reward_percentiles = reward_percentiles.map(|percentiles| percentiles.0);
         trace!(target: "rpc::eth", ?block_count, ?newest_block, ?reward_percentiles, "Serving eth_feeHistory");
         Ok(EthFees::fee_history(self, block_count.to(), newest_block, reward_percentiles).await?)
     }
