@@ -1699,7 +1699,7 @@ mod tests {
         let local_addr = listener.local_addr().unwrap();
 
         let fut = builder.with_client_stream(local_addr, async move |mut client_stream| {
-            assert_eq!(client_stream.version(), EthVersion::Eth71);
+            assert_eq!(client_stream.version(), EthVersion::LATEST);
             client_stream
                 .send(EthMessage::BlockAccessLists(RequestPair {
                     request_id: 7,
@@ -2396,7 +2396,7 @@ mod tests {
 
         let fut = builder.with_client_stream(local_addr, async move |mut client_stream| {
             client_stream
-                .send(EthMessage::NewPooledTransactionHashes68(Default::default()))
+                .send(EthMessage::NewPooledTransactionHashes72(Default::default()))
                 .await
                 .unwrap();
             let _ = tokio::time::timeout(Duration::from_secs(100), client_stream.next()).await;
