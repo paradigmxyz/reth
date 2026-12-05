@@ -9,7 +9,6 @@ use alloy_rpc_types_mev::{EthCallBundle, EthCallBundleResponse, EthCallBundleTra
 use evm2::evm::DynDatabase;
 use jsonrpsee::core::RpcResult;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
-use reth_errors::RethError;
 use reth_evm::{ConfigureEvm, Evm, EvmEnv};
 use reth_rpc_eth_api::{
     helpers::{Call, EthTransactions},
@@ -129,16 +128,10 @@ where
                 .ok_or(EthApiError::HeaderNotFound(block_id))?;
             // The bundle runs in the block after the state block, so it uses that block's fork
             // rules. The timestamp selects them, so it is applied before the environment is built.
-            let attributes = self.eth_api().pending_env_builder().pending_env_attributes(
+            let mut evm_env = self.eth_api().next_evm_env_with_overrides(
                 &parent,
                 Some(&BlockOverrides { time: timestamp, ..Default::default() }),
             )?;
-            let mut evm_env = self
-                .eth_api()
-                .evm_config()
-                .next_evm_env(&parent, &attributes)
-                .map_err(RethError::other)
-                .map_err(Eth::Error::from_eth_err)?;
             // The next block's randomness is unknown, so keep the state block's as before.
             evm_env.block_env_mut().prevrandao =
                 parent.mix_hash().map(|hash| U256::from_be_bytes(hash.0)).unwrap_or_default();
