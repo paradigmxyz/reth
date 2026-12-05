@@ -9,6 +9,10 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![expect(clippy::borrow_as_ptr)]
 
+// The simulation dependency is only used with the additional `dst` configuration.
+#[cfg(all(feature = "fuzz", not(dst)))]
+use reth_concurrency as _;
+
 pub extern crate reth_mdbx_sys as ffi;
 
 pub use crate::{
@@ -46,7 +50,7 @@ mod test_utils {
     /// Regression test for <https://github.com/danburkert/lmdb-rs/issues/21>.
     /// This test reliably segfaults when run against lmdb compiled with opt level -O3 and newer
     /// GCC compilers.
-    #[test]
+    #[reth_concurrency::test]
     fn issue_21_regression() {
         const HEIGHT_KEY: [u8; 1] = [0];
 

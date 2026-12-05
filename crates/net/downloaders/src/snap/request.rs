@@ -1,10 +1,14 @@
 //! Shared request execution for authenticated snap responses.
 //!
-//! Retries, peer attribution and blocking verification live here so every range downloader
+//! Retries, peer attribution and verification live here so every range downloader
 //! penalizes and reissues in exactly the same way.
 
 use crate::metrics::SnapDownloaderMetrics;
-use futures::FutureExt;
+use futures::{
+    future::{self, Either, Ready},
+    FutureExt,
+};
+use reth_concurrency::sync::IS_SIMULATED;
 use reth_eth_wire_types::snap::{
     GetAccountRangeMessage, GetBlockAccessListsMessage, GetByteCodesMessage,
     GetStorageRangesMessage,
@@ -29,11 +33,11 @@ pub(super) const MAX_RETRIES: u8 = 2;
 pub(super) struct VerifyingRequest<C: SnapClient, V: SnapVerifier> {
     // Sends each attempt and receives the penalty for an invalid response.
     client: C,
-    // Verification runs here so peer-controlled proof work stays off the async worker.
+    // Verification uses the blocking pool outside simulation.
     runtime: Runtime,
     // Retained so a retry reissues the identical request.
     request: V::Request,
-    // Cloned per attempt, because verification moves onto the blocking pool.
+    // Cloned per attempt for the verification task.
     verifier: V,
     // The response currently in flight.
     fut: C::Output,
@@ -86,8 +90,14 @@ where
                 Ok(response) => {
                     let (peer_id, response) = response.split();
                     let verifier = self.verifier.clone();
-                    let fut =
-                        self.runtime.spawn_blocking(move || verifier.verify(peer_id, response));
+                    let fut = if IS_SIMULATED {
+                        // Native blocking workers cannot wake simulated tasks.
+                        Either::Left(future::ready(verifier.verify(peer_id, response)))
+                    } else {
+                        Either::Right(
+                            self.runtime.spawn_blocking(move || verifier.verify(peer_id, response)),
+                        )
+                    };
                     self.verification = Some(VerificationTask { peer_id, fut });
                 }
                 // A wrong wire response is already penalized by the session.
@@ -112,13 +122,16 @@ where
         true
     }
 
-    // The responder stays attached until blocking verification completes.
+    // The responder stays attached until verification completes.
     fn poll_verification(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<V::Output>, RequestError>> {
         let verification = self.verification.as_mut().expect("verification task is present");
-        let result = ready!(verification.fut.poll_unpin(cx));
+        let result = match &mut verification.fut {
+            Either::Left(fut) => Ok(ready!(fut.poll_unpin(cx))),
+            Either::Right(fut) => ready!(fut.poll_unpin(cx)),
+        };
         let peer_id = verification.peer_id;
         self.verification = None;
 
@@ -202,6 +215,9 @@ pub(super) trait SnapVerifier: Clone + Send + 'static {
 struct VerificationTask<O> {
     // The responder to penalize if verification rejects its response.
     peer_id: PeerId,
-    // Returns the verified output without blocking the async worker.
-    fut: tokio::task::JoinHandle<Result<O, RequestError>>,
+    // Verification is inline in simulation and uses the blocking pool otherwise.
+    fut: VerificationFuture<O>,
 }
+
+type VerificationFuture<O> =
+    Either<Ready<Result<O, RequestError>>, tokio::task::JoinHandle<Result<O, RequestError>>>;

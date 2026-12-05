@@ -45,7 +45,11 @@ tracing.workspace = true
 arbitrary = { workspace = true, features = ["derive"], optional = true }
 proptest = { workspace = true, optional = true }
 
+# fuzz
+reth-concurrency = { workspace = true, features = ["std"], optional = true }
+
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["std"] }
 # reth libs with arbitrary
 reth-codecs = { workspace = true, features = ["test-utils"] }
 reth-db-models = { workspace = true, features = ["arbitrary"] }
@@ -60,7 +64,9 @@ proptest.workspace = true
 proptest-arbitrary-interop.workspace = true
 
 [features]
+fuzz = ["dep:reth-concurrency", "reth-concurrency/fuzz", "reth-trie-common/fuzz"]
 test-utils = [
+    "reth-concurrency?/test-utils",
     "arbitrary",
     "reth-primitives-traits/test-utils",
     "reth-codecs/test-utils",

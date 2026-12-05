@@ -537,7 +537,7 @@ mod tests {
         assert_eq!(last.unwrap().1, 100);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_empty_rocksdb_no_checkpoint_is_ok() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -557,7 +557,7 @@ mod tests {
     /// an expensive healing loop. Previously, when `sf_tip` > `checkpoint=0`, the healer
     /// would iterate billions of transactions from static files for no effect, causing
     /// the node to hang on startup with MDBX read transaction timeouts.
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_checkpoint_zero_empty_rocksdb_returns_early() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -581,7 +581,7 @@ mod tests {
         assert_eq!(rocksdb.iter::<tables::AccountsHistory>().unwrap().count(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_empty_rocksdb_with_checkpoint_is_first_run() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -677,7 +677,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_storages_history_empty_with_checkpoint_is_first_run() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -704,7 +704,7 @@ mod tests {
         assert_eq!(result, Some(0), "sf_tip=0 < checkpoint=100 returns unwind target");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_storages_history_preserves_genesis_entries_at_checkpoint_zero(
     ) -> eyre::Result<()> {
         // Modify mainnet chainspec to include a single genesis storage slot
@@ -897,7 +897,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_storages_history_sentinel_only_with_checkpoint_is_first_run() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -935,7 +935,7 @@ mod tests {
         assert_eq!(result, Some(0), "sf_tip=0 < checkpoint=100 returns unwind target");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_accounts_history_sentinel_only_with_checkpoint_is_first_run() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -1086,7 +1086,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_accounts_history_empty_with_checkpoint_is_first_run() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -1113,7 +1113,7 @@ mod tests {
         assert_eq!(result, Some(0), "sf_tip=0 < checkpoint=100 returns unwind target");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_accounts_history_preserves_genesis_entries_at_checkpoint_zero(
     ) -> eyre::Result<()> {
         // Create a test provider factory for MDBX with NO checkpoint
@@ -1141,7 +1141,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_accounts_history_sf_tip_equals_checkpoint_no_action() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -1234,7 +1234,7 @@ mod tests {
     ///    changed in blocks 5001-15000
     /// 6. Run `check_consistency`
     /// 7. Verify stale entries for blocks > 5000 are pruned and batching worked
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_storages_history_heals_via_changesets_large_range() {
         const TOTAL_BLOCKS: u64 = 15_000;
         const CHECKPOINT_BLOCK: u64 = 5_000;
@@ -1348,7 +1348,7 @@ mod tests {
     /// Tests that healing preserves entries at exactly the checkpoint block.
     ///
     /// This catches off-by-one bugs where checkpoint block data is incorrectly deleted.
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_storages_history_preserves_checkpoint_block() {
         const CHECKPOINT_BLOCK: u64 = 100;
         const SF_TIP: u64 = 200;
@@ -1445,7 +1445,7 @@ mod tests {
     /// 7. Verify:
     ///    - Stale entries for blocks > 5000 are pruned
     ///    - The batching worked (no OOM, completed successfully)
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_accounts_history_heals_via_changesets_large_range() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -1554,7 +1554,7 @@ mod tests {
     }
 
     /// Tests that accounts history healing preserves entries at exactly the checkpoint block.
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_accounts_history_preserves_checkpoint_block() {
         const CHECKPOINT_BLOCK: u64 = 100;
         const SF_TIP: u64 = 200;
@@ -1623,7 +1623,7 @@ mod tests {
         assert!(stale.is_none(), "Stale entry after checkpoint should be removed");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_check_consistency_storages_history_sf_tip_equals_checkpoint_no_action() {
         let temp_dir = TempDir::new().unwrap();
         let rocksdb = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();

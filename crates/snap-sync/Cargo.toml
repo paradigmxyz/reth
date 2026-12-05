@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 # reth
+reth-concurrency = { workspace = true, features = ["std"] }
 reth-db-api.workspace = true
 reth-downloaders.workspace = true
 reth-eth-wire-types.workspace = true
@@ -47,6 +48,7 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 alloy-consensus.workspace = true
 alloy-rlp.workspace = true
 metrics-util = { workspace = true, features = ["debugging"] }

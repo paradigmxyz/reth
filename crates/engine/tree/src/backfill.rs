@@ -151,13 +151,12 @@ impl<N: ProviderNodeTypes> PipelineSync<N> {
                 let (tx, rx) = oneshot::channel();
 
                 let pipeline = pipeline.take().expect("exists");
-                self.pipeline_task_spawner.spawn_critical_blocking_task(
-                    "pipeline task",
-                    async move {
-                        let result = pipeline.run_as_fut(Some(target)).await;
-                        let _ = tx.send(result);
-                    },
-                );
+                let task = async move {
+                    let result = pipeline.run_as_fut(Some(target)).await;
+                    let _ = tx.send(result);
+                };
+                self.pipeline_task_spawner
+                    .spawn_critical_blocking_task_detached("pipeline task", task);
                 self.pipeline_state = PipelineState::Running(rx);
 
                 Some(BackfillEvent::Started(target))
@@ -341,7 +340,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn pipeline_started_and_finished() {
         const TOTAL_BLOCKS: usize = 10;
         const PIPELINE_DONE_AFTER: u64 = 5;
@@ -372,7 +371,7 @@ mod tests {
         });
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn target_updates_do_not_start_the_pipeline() {
         let TestHarness { mut pipeline_sync, tip } = TestHarness::new(10, 5);
 

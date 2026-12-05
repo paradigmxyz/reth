@@ -197,7 +197,7 @@ mod tests {
         assert_eq!(session.state(), &SnapSyncSessionState::Downloading(started));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_recorded_target_is_resumed_once() {
         let (factory, _, write) = downloading();
         let provider = factory.database_provider_rw().unwrap();
@@ -214,7 +214,7 @@ mod tests {
         assert_eq!(session.target().unwrap().target().number, 2);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_lagging_target_advances_with_the_attempt() {
         let (factory, mut session, write) = downloading();
         let provider = factory.database_provider_rw().unwrap();
@@ -232,7 +232,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_target_within_the_window_is_kept() {
         let (factory, mut session, write) = downloading();
         let provider = factory.database_provider_rw().unwrap();
@@ -244,7 +244,7 @@ mod tests {
         provider.authorize_snap_write(write).unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_refused_advance_keeps_the_target() {
         let (factory, mut session, write) = downloading();
         let provider = factory.database_provider_rw().unwrap();
@@ -257,7 +257,7 @@ mod tests {
         assert_eq!(session.state(), &SnapSyncSessionState::Downloading(before));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_rolled_back_advance_is_retried() {
         let (factory, mut session, write) = downloading();
         let provider = factory.database_provider_rw().unwrap();
@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(provider.authorize_snap_write(advanced).unwrap().pivot().number, 2);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_target_no_work_took_is_not_advanced() {
         let (factory, _, write) = downloading();
         let provider = factory.database_provider_rw().unwrap();

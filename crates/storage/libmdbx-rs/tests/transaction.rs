@@ -1,14 +1,21 @@
 #![allow(missing_docs)]
 use reth_libmdbx::*;
-use std::{
-    borrow::Cow,
-    io::Write,
-    sync::{Arc, Barrier},
-    thread::{self, JoinHandle},
-};
+use std::{borrow::Cow, io::Write, sync::Arc};
 use tempfile::tempdir;
 
-#[test]
+#[cfg(feature = "fuzz")]
+use reth_concurrency::sync::{
+    thread::{self, JoinHandle},
+    Barrier,
+};
+
+#[cfg(not(feature = "fuzz"))]
+use std::{
+    sync::Barrier,
+    thread::{self, JoinHandle},
+};
+
+#[reth_concurrency::test]
 fn test_put_get_del() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();
@@ -31,7 +38,7 @@ fn test_put_get_del() {
     assert_eq!(txn.get::<()>(db.dbi(), b"key1").unwrap(), None);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_put_get_del_multi() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();
@@ -79,7 +86,7 @@ fn test_put_get_del_multi() {
     txn.commit().unwrap();
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_put_get_del_empty_key() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();
@@ -97,7 +104,7 @@ fn test_put_get_del_empty_key() {
     assert_eq!(txn.get(db.dbi(), b"").unwrap(), Some(*b""));
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_reserve() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();
@@ -122,7 +129,7 @@ fn test_reserve() {
     assert_eq!(txn.get::<()>(db.dbi(), b"key1").unwrap(), None);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_nested_txn() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();
@@ -143,7 +150,7 @@ fn test_nested_txn() {
     assert_eq!(txn.get::<()>(db.dbi(), b"key2").unwrap(), None);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_clear_db() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();
@@ -164,7 +171,7 @@ fn test_clear_db() {
     assert_eq!(txn.get::<()>(txn.open_db(None).unwrap().dbi(), b"key").unwrap(), None);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_drop_db() {
     let dir = tempdir().unwrap();
     {
@@ -201,7 +208,7 @@ fn test_drop_db() {
     assert!(matches!(txn.open_db(Some("test")).unwrap_err(), Error::NotFound));
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_concurrent_readers_single_writer() {
     let dir = tempdir().unwrap();
     let env: Arc<Environment> = Arc::new(Environment::builder().open(dir.path()).unwrap());
@@ -245,7 +252,7 @@ fn test_concurrent_readers_single_writer() {
     assert!(threads.into_iter().all(|b| b.join().unwrap()))
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_concurrent_writers() {
     let dir = tempdir().unwrap();
     let env = Arc::new(Environment::builder().open(dir.path()).unwrap());
@@ -280,7 +287,7 @@ fn test_concurrent_writers() {
     }
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_stat() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();
@@ -327,7 +334,7 @@ fn test_stat() {
     }
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_stat_dupsort() {
     let dir = tempdir().unwrap();
     let env = Environment::builder().open(dir.path()).unwrap();

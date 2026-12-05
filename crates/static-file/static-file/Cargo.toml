@@ -42,4 +42,5 @@ fuzz = [
     "reth-concurrency/fuzz",
     "reth-provider/fuzz",
     "reth-stages/fuzz",
+    "reth-db-api/fuzz",
 ]

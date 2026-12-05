@@ -12,7 +12,7 @@ use reth_trie::{
 };
 use reth_trie_db::DatabaseTrieCursorFactory;
 
-#[test]
+#[reth_concurrency::test]
 fn walk_nodes_with_common_prefix() {
     let inputs = vec![
         (vec![0x5u8], BranchNodeCompact::new(0b1_0000_0101, 0b1_0000_0100, 0, vec![], None)),
@@ -84,7 +84,7 @@ where
     assert!(walker.key().is_none());
 }
 
-#[test]
+#[reth_concurrency::test]
 fn cursor_rootnode_with_changesets() {
     let factory = create_test_provider_factory();
     let tx = factory.provider_rw().unwrap();

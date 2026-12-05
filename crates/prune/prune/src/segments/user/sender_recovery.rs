@@ -159,7 +159,7 @@ mod tests {
     use reth_testing_utils::generators::{self, random_block_range, BlockRangeParams};
     use std::{ops::Sub, thread::sleep, time::Duration};
 
-    #[test]
+    #[reth_concurrency::test]
     fn prune() {
         let db = TestStageDB::default();
         let mut rng = generators::rng();

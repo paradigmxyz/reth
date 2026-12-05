@@ -760,6 +760,14 @@ impl Runtime {
         fut: BoxFuture<'static, ()>,
         task_kind: TaskKind,
     ) -> JoinHandle<()> {
+        self.spawn_on_rt(self.critical_task(name, fut), task_kind)
+    }
+
+    fn critical_task(
+        &self,
+        name: &'static str,
+        fut: BoxFuture<'static, ()>,
+    ) -> impl Future<Output = ()> + use<> {
         self.0.metrics.inc_critical_tasks();
         let panicked_tasks_tx = self.0.task_events_tx.clone();
         let on_shutdown = self.0.on_shutdown.clone();
@@ -776,13 +784,11 @@ impl Runtime {
 
         let finished_critical_tasks_total_metrics =
             self.0.metrics.finished_critical_tasks_total.clone();
-        let task = async move {
+        async move {
             let _inc_counter_on_drop = IncCounterOnDrop::new(finished_critical_tasks_total_metrics);
             let task = pin!(task);
             let _ = select(on_shutdown, task).await;
-        };
-
-        self.spawn_on_rt(task, task_kind)
+        }
     }
 
     /// This spawns a critical task onto the runtime.
@@ -805,6 +811,23 @@ impl Runtime {
         F: Future<Output = ()> + Send + 'static,
     {
         self.spawn_critical_as(name, fut.boxed(), TaskKind::Blocking)
+    }
+
+    /// Spawns a shutdown-aware critical blocking task whose result is delivered separately.
+    /// In an async simulation it runs on an independent Shuttle task, so blocking selected
+    /// primitives do not prevent the service executor from releasing their resources.
+    /// Otherwise it uses the native blocking pool. Panics notify the [`TaskManager`].
+    pub fn spawn_critical_blocking_task_detached(
+        &self,
+        name: &'static str,
+        fut: impl Future<Output = ()> + Send + 'static,
+    ) {
+        #[cfg(all(feature = "fuzz", dst))]
+        if runtime::Runtime::local_services(self.handle()).is_some() {
+            drop(shuttle::future::spawn(self.critical_task(name, fut.boxed())));
+            return;
+        }
+        self.spawn_critical_blocking_task(name, fut);
     }
 
     /// Spawns a critical task on a dedicated named selected-backend thread.

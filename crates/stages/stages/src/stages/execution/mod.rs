@@ -824,7 +824,7 @@ mod tests {
         )
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn destroyed_storage_is_materialized_without_reverts() {
         let factory = create_test_provider_factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -867,7 +867,7 @@ mod tests {
         assert!(state.bundle.reverts.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn execution_checkpoint_matches() {
         let factory = create_test_provider_factory();
 

@@ -1,10 +1,11 @@
 //! Client, database and request settings shared by the account, storage and bytecode downloads.
 //!
 //! Each download holds a [`DownloadContext`] to number its requests and commit verified responses
-//! in one transaction on the blocking pool.
+//! in one transaction, using the blocking pool outside simulation.
 
 use crate::SnapSyncError;
 use alloy_primitives::B256;
+use reth_concurrency::sync::IS_SIMULATED;
 use reth_storage_api::{DBProvider, DatabaseProviderFactory};
 use reth_tasks::Runtime;
 use std::fmt;
@@ -19,7 +20,7 @@ pub const MAX_HASH: B256 = B256::repeat_byte(0xff);
 pub(crate) struct DownloadContext<C, F> {
     client: C,
     factory: F,
-    // Proof verification and commits run on the blocking pool.
+    // Database work stays on the simulation thread; native work uses the blocking pool.
     runtime: Runtime,
     response_bytes: u64,
     // Distinguishes responses to reissued requests.
@@ -63,33 +64,39 @@ where
     F: DatabaseProviderFactory + Clone + 'static,
     F::ProviderRW: DBProvider,
 {
-    /// Runs `read` on the blocking pool, where scans touching many keys belong.
+    /// Runs `read` inline in simulation, or on the blocking pool for native scans.
     pub(crate) async fn read<T: Send + 'static>(
         &self,
         read: impl FnOnce(&F::Provider) -> Result<T, SnapSyncError> + Send + 'static,
     ) -> Result<T, SnapSyncError> {
         let factory = self.factory.clone();
-        self.runtime
-            .spawn_blocking(move || read(&factory.database_provider_ro()?))
-            .await
-            .map_err(SnapSyncError::blocking_task)?
+        let read = move || read(&factory.database_provider_ro()?);
+        if IS_SIMULATED {
+            read()
+        } else {
+            self.runtime.spawn_blocking(read).await.map_err(SnapSyncError::blocking_task)?
+        }
     }
 
-    /// Runs `write` in one transaction on the blocking pool, committing only if it succeeds.
+    /// Runs `write` in one transaction, committing only if it succeeds.
+    ///
+    /// Simulation keeps the transaction inline; native execution uses the blocking pool.
     pub(crate) async fn commit<T: Send + 'static>(
         &self,
         write: impl FnOnce(&F::ProviderRW) -> Result<T, SnapSyncError> + Send + 'static,
     ) -> Result<T, SnapSyncError> {
         let factory = self.factory.clone();
-        self.runtime
-            .spawn_blocking(move || -> Result<T, SnapSyncError> {
-                let provider = factory.database_provider_rw()?;
-                let output = write(&provider)?;
-                provider.commit()?;
-                Ok(output)
-            })
-            .await
-            .map_err(SnapSyncError::blocking_task)?
+        let commit = move || -> Result<T, SnapSyncError> {
+            let provider = factory.database_provider_rw()?;
+            let output = write(&provider)?;
+            provider.commit()?;
+            Ok(output)
+        };
+        if IS_SIMULATED {
+            commit()
+        } else {
+            self.runtime.spawn_blocking(commit).await.map_err(SnapSyncError::blocking_task)?
+        }
     }
 }
 

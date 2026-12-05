@@ -973,7 +973,7 @@ mod tests {
         assert_eq!(exex_manager.current_capacity.load(Ordering::Relaxed), max_capacity);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_updates_block_height() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -1027,7 +1027,7 @@ mod tests {
         assert_eq!(finished_height, FinishedExExHeight::Height(42));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_updates_block_height_lower() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -1084,7 +1084,7 @@ mod tests {
         assert_eq!(finished_height, FinishedExExHeight::Height(10));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_updates_block_height_greater() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -1148,7 +1148,7 @@ mod tests {
         // assert_eq!(updated_exex_handle.finished_height, Some(42));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_exex_manager_capacity() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();

@@ -2,9 +2,8 @@
 
 use crate::{segments, segments::Segment, StaticFileProducerEvent};
 use alloy_primitives::BlockNumber;
-use parking_lot::Mutex;
 use reth_codecs::Compact;
-use reth_concurrency::sync::rayon::prelude::*;
+use reth_concurrency::sync::{parking_lot::Mutex, rayon::prelude::*};
 use reth_db_api::table::Value;
 use reth_primitives_traits::{FastInstant as Instant, NodePrimitives};
 use reth_provider::{
@@ -236,6 +235,7 @@ mod tests {
     };
     use alloy_primitives::B256;
     use assert_matches::assert_matches;
+    use reth_concurrency::sync::{mpsc::channel, thread};
     use reth_provider::{
         providers::StaticFileWriter, test_utils::MockNodeTypesWithDB, ProviderError,
         ProviderFactory, StaticFileProviderFactory,
@@ -246,7 +246,7 @@ mod tests {
     use reth_testing_utils::generators::{
         self, random_block_range, random_receipt, BlockRangeParams,
     };
-    use std::{sync::mpsc::channel, time::Duration};
+    use std::time::Duration;
     use tempfile::TempDir;
 
     fn setup() -> (ProviderFactory<MockNodeTypesWithDB>, TempDir) {
@@ -286,7 +286,7 @@ mod tests {
         (provider_factory, db.temp_static_files_dir)
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn run() {
         let (provider_factory, _temp_static_files_dir) = setup();
 
@@ -328,7 +328,7 @@ mod tests {
     }
 
     /// Tests that a cloneable [`StaticFileProducer`] type is not susceptible to any race condition.
-    #[test]
+    #[reth_concurrency::test]
     fn only_one() {
         let (provider_factory, _temp_static_files_dir) = setup();
 
@@ -340,11 +340,11 @@ mod tests {
             let producer = static_file_producer.clone();
             let tx = tx.clone();
 
-            std::thread::spawn(move || {
+            thread::spawn(move || {
                 let locked_producer = producer.lock();
                 if i == 0 {
                     // Let other threads spawn as well.
-                    std::thread::sleep(Duration::from_millis(100));
+                    thread::sleep(Duration::from_millis(100));
                 }
                 let targets = locked_producer
                     .get_static_file_targets(HighestStaticFiles { receipts: Some(1) })

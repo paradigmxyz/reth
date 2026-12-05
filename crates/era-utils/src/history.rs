@@ -885,6 +885,7 @@ mod tests {
         Eip658Value, Header, Receipt as RlpReceipt, ReceiptWithBloom, TxLegacy, TxType,
     };
     use alloy_primitives::{Address, Bytes, Log, Signature, B256};
+    use reth_concurrency::sync::Runtime;
     use reth_db_common::init::init_genesis;
     use reth_era::{
         era1::types::execution::{
@@ -1177,131 +1178,140 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_backfills_a_completely_absent_segment() {
-        // No genesis, so the Receipts segment does not exist at all.
-        let pf = create_test_provider_factory();
-        let static_file_provider = pf.static_file_provider();
-        let folder = tempdir().unwrap();
-        let mut hash_collector = Collector::new(4096, Some(folder.path().to_owned()));
+        // Keep the native metadata producer runnable while the fixture runs in simulation.
+        Runtime::new().run(|| {
+            // No genesis, so the Receipts segment does not exist at all.
+            let pf = create_test_provider_factory();
+            let static_file_provider = pf.static_file_provider();
+            let folder = tempdir().unwrap();
+            let mut hash_collector = Collector::new(4096, Some(folder.path().to_owned()));
 
-        // Stand in for the genesis entries `init_genesis` would write to every segment, leaving
-        // only `Receipts` absent.
-        {
-            let mut writer =
-                static_file_provider.latest_writer(StaticFileSegment::Transactions).unwrap();
-            writer.increment_block(0).unwrap();
-            writer.commit().unwrap();
-        }
+            // Stand in for the genesis entries `init_genesis` would write to every segment, leaving
+            // only `Receipts` absent.
+            {
+                let mut writer =
+                    static_file_provider.latest_writer(StaticFileSegment::Transactions).unwrap();
+                writer.increment_block(0).unwrap();
+                writer.commit().unwrap();
+            }
 
-        let provider = pf.database_provider_rw().unwrap();
-        {
-            let mut writer =
-                static_file_provider.latest_writer(StaticFileSegment::Headers).unwrap();
-            let genesis = Header::default();
-            writer.append_header(&genesis, &genesis.hash_slow()).unwrap();
+            let provider = pf.database_provider_rw().unwrap();
+            {
+                let mut writer =
+                    static_file_provider.latest_writer(StaticFileSegment::Headers).unwrap();
+                let genesis = Header::default();
+                writer.append_header(&genesis, &genesis.hash_slow()).unwrap();
 
-            let meta = TestMeta { marked: Cell::new(false) };
-            process::<TestEra, _, Block, _, _>(
-                &meta,
-                &mut writer,
-                None,
-                &provider,
+                let meta = TestMeta { marked: Cell::new(false) };
+                process::<TestEra, _, Block, _, _>(
+                    &meta,
+                    &mut writer,
+                    None,
+                    &provider,
+                    &mut hash_collector,
+                    0..=2,
+                    ImportPolicy { headers_tip: 0, is_receipt_verifiable: &|_| true },
+                )
+                .unwrap();
+                writer.commit().unwrap();
+            }
+            provider.save_stage_checkpoint(StageId::Execution, StageCheckpoint::new(2)).unwrap();
+            provider.commit().unwrap();
+
+            assert_eq!(
+                static_file_provider.get_highest_static_file_block(StaticFileSegment::Receipts),
+                None
+            );
+
+            let stream =
+                futures_util::stream::iter(vec![Ok(TestMeta { marked: Cell::new(false) })]);
+            let height = import::<TestEraWithEmptyReceipts, _, _, _, Block, _, _>(
+                stream,
+                &pf,
                 &mut hash_collector,
-                0..=2,
-                ImportPolicy { headers_tip: 0, is_receipt_verifiable: &|_| true },
+                None,
+                true,
+                &|_| true,
             )
             .unwrap();
-            writer.commit().unwrap();
-        }
-        provider.save_stage_checkpoint(StageId::Execution, StageCheckpoint::new(2)).unwrap();
-        provider.commit().unwrap();
 
-        assert_eq!(
-            static_file_provider.get_highest_static_file_block(StaticFileSegment::Receipts),
-            None
-        );
-
-        let stream = futures_util::stream::iter(vec![Ok(TestMeta { marked: Cell::new(false) })]);
-        let height = import::<TestEraWithEmptyReceipts, _, _, _, Block, _, _>(
-            stream,
-            &pf,
-            &mut hash_collector,
-            None,
-            true,
-            &|_| true,
-        )
-        .unwrap();
-
-        assert_eq!(height, 2);
-        assert_eq!(
-            static_file_provider.get_highest_static_file_block(StaticFileSegment::Receipts),
-            Some(2)
-        );
+            assert_eq!(height, 2);
+            assert_eq!(
+                static_file_provider.get_highest_static_file_block(StaticFileSegment::Receipts),
+                Some(2)
+            );
+        });
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn receipt_import_backfills_an_absent_segment_after_non_zero_genesis() {
-        const GENESIS: u64 = 100;
+        // Keep the native metadata producer runnable while the fixture runs in simulation.
+        Runtime::new().run(|| {
+            const GENESIS: u64 = 100;
 
-        let pf = create_test_provider_factory_with_genesis_block_number(GENESIS);
-        let static_file_provider = pf.static_file_provider();
-        let folder = tempdir().unwrap();
-        let mut hash_collector = Collector::new(4096, Some(folder.path().to_owned()));
+            let pf = create_test_provider_factory_with_genesis_block_number(GENESIS);
+            let static_file_provider = pf.static_file_provider();
+            let folder = tempdir().unwrap();
+            let mut hash_collector = Collector::new(4096, Some(folder.path().to_owned()));
 
-        {
-            let mut writer =
-                static_file_provider.get_writer(GENESIS, StaticFileSegment::Transactions).unwrap();
-            writer.user_header_mut().set_block_range(GENESIS, GENESIS);
-            writer.commit().unwrap();
-        }
+            {
+                let mut writer = static_file_provider
+                    .get_writer(GENESIS, StaticFileSegment::Transactions)
+                    .unwrap();
+                writer.user_header_mut().set_block_range(GENESIS, GENESIS);
+                writer.commit().unwrap();
+            }
 
-        let provider = pf.database_provider_rw().unwrap();
-        {
-            let mut writer =
-                static_file_provider.get_writer(GENESIS, StaticFileSegment::Headers).unwrap();
-            let genesis = Header { number: GENESIS, ..Default::default() };
-            writer.user_header_mut().set_block_range(GENESIS, GENESIS);
-            writer
-                .append_header_direct(&genesis, genesis.difficulty, &genesis.hash_slow())
+            let provider = pf.database_provider_rw().unwrap();
+            {
+                let mut writer =
+                    static_file_provider.get_writer(GENESIS, StaticFileSegment::Headers).unwrap();
+                let genesis = Header { number: GENESIS, ..Default::default() };
+                writer.user_header_mut().set_block_range(GENESIS, GENESIS);
+                writer
+                    .append_header_direct(&genesis, genesis.difficulty, &genesis.hash_slow())
+                    .unwrap();
+
+                let meta = TestMeta { marked: Cell::new(false) };
+                process::<TestEraWithNonZeroGenesis, _, Block, _, _>(
+                    &meta,
+                    &mut writer,
+                    None,
+                    &provider,
+                    &mut hash_collector,
+                    GENESIS..=102,
+                    ImportPolicy { headers_tip: GENESIS, is_receipt_verifiable: &|_| true },
+                )
                 .unwrap();
+                writer.commit().unwrap();
+            }
+            provider.save_stage_checkpoint(StageId::Execution, StageCheckpoint::new(102)).unwrap();
+            provider.commit().unwrap();
 
-            let meta = TestMeta { marked: Cell::new(false) };
-            process::<TestEraWithNonZeroGenesis, _, Block, _, _>(
-                &meta,
-                &mut writer,
-                None,
-                &provider,
+            assert_eq!(static_file_provider.genesis_block_number(), GENESIS);
+            assert_eq!(
+                static_file_provider.get_highest_static_file_block(StaticFileSegment::Receipts),
+                None
+            );
+
+            let stream =
+                futures_util::stream::iter(vec![Ok(TestMeta { marked: Cell::new(false) })]);
+            let height = import::<TestEraWithNonZeroGenesis, _, _, _, Block, _, _>(
+                stream,
+                &pf,
                 &mut hash_collector,
-                GENESIS..=102,
-                ImportPolicy { headers_tip: GENESIS, is_receipt_verifiable: &|_| true },
+                None,
+                true,
+                &|_| true,
             )
             .unwrap();
-            writer.commit().unwrap();
-        }
-        provider.save_stage_checkpoint(StageId::Execution, StageCheckpoint::new(102)).unwrap();
-        provider.commit().unwrap();
 
-        assert_eq!(static_file_provider.genesis_block_number(), GENESIS);
-        assert_eq!(
-            static_file_provider.get_highest_static_file_block(StaticFileSegment::Receipts),
-            None
-        );
-
-        let stream = futures_util::stream::iter(vec![Ok(TestMeta { marked: Cell::new(false) })]);
-        let height = import::<TestEraWithNonZeroGenesis, _, _, _, Block, _, _>(
-            stream,
-            &pf,
-            &mut hash_collector,
-            None,
-            true,
-            &|_| true,
-        )
-        .unwrap();
-
-        assert_eq!(height, 102);
-        assert_eq!(
-            static_file_provider.get_highest_static_file_block(StaticFileSegment::Receipts),
-            Some(102)
-        );
+            assert_eq!(height, 102);
+            assert_eq!(
+                static_file_provider.get_highest_static_file_block(StaticFileSegment::Receipts),
+                Some(102)
+            );
+        });
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

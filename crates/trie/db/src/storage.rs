@@ -155,7 +155,7 @@ mod tests {
         writer.commit().unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_hashed_storage_from_reverts_legacy() {
         let factory = create_test_provider_factory();
         let provider = factory.provider_rw().unwrap();
@@ -200,7 +200,7 @@ mod tests {
         assert_eq!(result.storage.get(&hashed_slot2), Some(&U256::from(20)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_hashed_storage_from_reverts_hashed_state() {
         let factory = create_test_provider_factory();
 

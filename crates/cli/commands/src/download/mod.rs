@@ -1324,6 +1324,7 @@ mod tests {
     use reth_storage_api::metadata::keys;
     use std::ops::RangeInclusive;
     use tempfile::{tempdir, TempDir};
+    use tokio::runtime::Builder;
 
     #[derive(Parser)]
     struct CommandParser<T: Args> {
@@ -1815,15 +1816,17 @@ mod tests {
         assert_eq!(download_command_for_binary("tempo"), "tempo download");
     }
 
-    #[tokio::test]
-    async fn restore_rejects_incompatible_layout_at_finalization() -> Result<()> {
-        let source = tempdir()?;
-        snapshot_db(&source)?.update(|tx| {
-            set_layout(tx, serde_json::json!({"account_changesets_in_static_files": true}));
-        })?;
-        let error = restore_history(&source, "--archive", None).await.unwrap_err();
-        assert_eq!(error.to_string(), "Unsupported legacy snapshot setting for this download: account_changesets_in_static_files=true");
-        Ok(())
+    #[reth_concurrency::test]
+    fn restore_rejects_incompatible_layout_at_finalization() -> Result<()> {
+        Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let source = tempdir()?;
+            snapshot_db(&source)?.update(|tx| {
+                set_layout(tx, serde_json::json!({"account_changesets_in_static_files": true}));
+            })?;
+            let error = restore_history(&source, "--archive", None).await.unwrap_err();
+            assert_eq!(error.to_string(), "Unsupported legacy snapshot setting for this download: account_changesets_in_static_files=true");
+            Ok(())
+        })
     }
 
     #[tokio::test]
@@ -1970,145 +1973,163 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn restore_bundled_v1_history() -> Result<()> {
-        for (setting, flag, mode) in [
-            ("receipts_in_static_files", "--with-state-history", None),
-            (
-                "transaction_senders_in_static_files",
-                "--minimal",
-                Some(PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE)),
-            ),
-        ] {
+    #[reth_concurrency::test]
+    fn restore_bundled_v1_history() -> Result<()> {
+        Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            for (setting, flag, mode) in [
+                ("receipts_in_static_files", "--with-state-history", None),
+                (
+                    "transaction_senders_in_static_files",
+                    "--minimal",
+                    Some(PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE)),
+                ),
+            ] {
+                let source = tempdir()?;
+                let indexed = StageCheckpoint::new(SNAPSHOT_TIP);
+                {
+                    let db = snapshot_db(&source)?;
+                    let tx = db.tx_mut()?;
+                    // v1.10 configured static-file receipts and senders independently of its
+                    // history.
+                    set_layout(&tx, serde_json::json!({(setting): true}));
+                    for stage in INDEX_STAGES {
+                        tx.put::<tables::StageCheckpoints>(stage.to_string(), indexed)?;
+                        tx.put::<tables::StageCheckpointProgresses>(
+                            stage.to_string(),
+                            vec![1, 2, 3],
+                        )?;
+                    }
+                    for segment in [PruneSegment::StorageHistory, PruneSegment::TransactionLookup] {
+                        tx.put::<tables::PruneCheckpoints>(segment, SOURCE_HISTORY)?;
+                    }
+                    tx.commit()?;
+                }
+                let target = restore_history(&source, flag, mode).await?;
+                let db = snapshot_db(&target)?;
+                let tx = db.tx()?;
+                assert_eq!(history_checkpoints(&tx)?, [None, Some(SOURCE_HISTORY)]);
+                assert_eq!(
+                    tx.get::<tables::PruneCheckpoints>(PruneSegment::TransactionLookup)?,
+                    Some(SOURCE_HISTORY)
+                );
+                for stage in INDEX_STAGES {
+                    assert_eq!(
+                        tx.get::<tables::StageCheckpoints>(stage.to_string())?,
+                        Some(indexed)
+                    );
+                    assert_eq!(
+                        tx.get::<tables::StageCheckpointProgresses>(stage.to_string())?,
+                        Some(vec![1, 2, 3])
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[reth_concurrency::test]
+    fn future_history_keeps_v1_checkpoint_progress() -> Result<()> {
+        Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let source = tempdir()?;
+            let interrupted = PruneCheckpoint {
+                block_number: Some(4),
+                tx_number: None,
+                prune_mode: PruneMode::Before(SNAPSHOT_TIP),
+            };
+            let unstarted = PruneCheckpoint { block_number: None, ..SOURCE_HISTORY };
+            snapshot_db(&source)?
+                .update(|tx| set_history_checkpoints(tx, interrupted, unstarted))?;
+            let mode = PruneMode::Before(20);
+            let target =
+                restore_history(&source, "--with-state-history-since=20", Some(mode)).await?;
+            assert_eq!(
+                history_checkpoints(&snapshot_db(&target)?.tx()?)?,
+                [Some(interrupted), Some(unstarted)]
+            );
+            Ok(())
+        })
+    }
+
+    #[reth_concurrency::test]
+    fn restore_v2_history_uses_selected_range_and_retention() -> Result<()> {
+        Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let source = tempdir()?;
+            snapshot_db(&source)?.update(|tx| {
+                set_layout(tx, StorageSettings::v2());
+                set_history_checkpoints(tx, SOURCE_HISTORY, SOURCE_HISTORY);
+            })?;
+            for segment in
+                [StaticFileSegment::AccountChangeSets, StaticFileSegment::StorageChangeSets]
+            {
+                manifest::tests::write_test_static_files(source.path(), segment, SNAPSHOT_TIP);
+            }
+            let future = PruneMode::Before(20);
+            let tip = PruneCheckpoint::pruned_through(SNAPSHOT_TIP);
+            for (flag, mode, checkpoint, segment_count) in [
+                (
+                    "--with-state-history-since=20",
+                    Some(future),
+                    PruneCheckpoint { prune_mode: future, ..tip },
+                    0,
+                ),
+                ("--with-state-history", None, SOURCE_BOUNDARY, 2),
+            ] {
+                let target = restore_history(&source, flag, mode).await?;
+                let files = iter_static_files(&target.path().join("static_files"))?;
+                assert_eq!(
+                    files.keys().filter(|segment| segment.is_change_based()).count(),
+                    segment_count,
+                    "{flag}"
+                );
+                let db = snapshot_db(&target)?;
+                let tx = db.tx()?;
+                assert_eq!(history_checkpoints(&tx)?, [Some(checkpoint); 2]);
+            }
+            Ok(())
+        })
+    }
+
+    #[reth_concurrency::test]
+    fn restore_v2_without_history_or_indices() -> Result<()> {
+        Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
             let source = tempdir()?;
             let indexed = StageCheckpoint::new(SNAPSHOT_TIP);
+            let tip = PruneCheckpoint::pruned_through(SNAPSHOT_TIP);
+            let source_prune = PruneCheckpoint { prune_mode: PruneMode::Full, ..tip };
             {
                 let db = snapshot_db(&source)?;
                 let tx = db.tx_mut()?;
-                // v1.10 configured static-file receipts and senders independently of its history.
-                set_layout(&tx, serde_json::json!({(setting): true}));
-                for stage in INDEX_STAGES {
+                set_layout(&tx, StorageSettings::v2());
+                for stage in INDEX_STAGES.into_iter().chain([StageId::SenderRecovery]) {
                     tx.put::<tables::StageCheckpoints>(stage.to_string(), indexed)?;
-                    tx.put::<tables::StageCheckpointProgresses>(stage.to_string(), vec![1, 2, 3])?;
                 }
-                for segment in [PruneSegment::StorageHistory, PruneSegment::TransactionLookup] {
-                    tx.put::<tables::PruneCheckpoints>(segment, SOURCE_HISTORY)?;
+                for segment in [PruneSegment::TransactionLookup, PruneSegment::SenderRecovery] {
+                    tx.put::<tables::PruneCheckpoints>(segment, source_prune)?;
                 }
                 tx.commit()?;
             }
-            let target = restore_history(&source, flag, mode).await?;
+            let target = restore_history(&source, "--with-state-history", None).await?;
             let db = snapshot_db(&target)?;
             let tx = db.tx()?;
-            assert_eq!(history_checkpoints(&tx)?, [None, Some(SOURCE_HISTORY)]);
-            assert_eq!(
-                tx.get::<tables::PruneCheckpoints>(PruneSegment::TransactionLookup)?,
-                Some(SOURCE_HISTORY)
-            );
+            assert_eq!(history_checkpoints(&tx)?, [Some(tip); 2]);
             for stage in INDEX_STAGES {
-                assert_eq!(tx.get::<tables::StageCheckpoints>(stage.to_string())?, Some(indexed));
                 assert_eq!(
-                    tx.get::<tables::StageCheckpointProgresses>(stage.to_string())?,
-                    Some(vec![1, 2, 3])
+                    tx.get::<tables::StageCheckpoints>(stage.to_string())?,
+                    Some(StageCheckpoint::default()),
+                    "{stage}"
                 );
             }
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn future_history_keeps_v1_checkpoint_progress() -> Result<()> {
-        let source = tempdir()?;
-        let interrupted = PruneCheckpoint {
-            block_number: Some(4),
-            tx_number: None,
-            prune_mode: PruneMode::Before(SNAPSHOT_TIP),
-        };
-        let unstarted = PruneCheckpoint { block_number: None, ..SOURCE_HISTORY };
-        snapshot_db(&source)?.update(|tx| set_history_checkpoints(tx, interrupted, unstarted))?;
-        let mode = PruneMode::Before(20);
-        let target = restore_history(&source, "--with-state-history-since=20", Some(mode)).await?;
-        assert_eq!(
-            history_checkpoints(&snapshot_db(&target)?.tx()?)?,
-            [Some(interrupted), Some(unstarted)]
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn restore_v2_history_uses_selected_range_and_retention() -> Result<()> {
-        let source = tempdir()?;
-        snapshot_db(&source)?.update(|tx| {
-            set_layout(tx, StorageSettings::v2());
-            set_history_checkpoints(tx, SOURCE_HISTORY, SOURCE_HISTORY);
-        })?;
-        for segment in [StaticFileSegment::AccountChangeSets, StaticFileSegment::StorageChangeSets]
-        {
-            manifest::tests::write_test_static_files(source.path(), segment, SNAPSHOT_TIP);
-        }
-        let future = PruneMode::Before(20);
-        let tip = PruneCheckpoint::pruned_through(SNAPSHOT_TIP);
-        for (flag, mode, checkpoint, segment_count) in [
-            (
-                "--with-state-history-since=20",
-                Some(future),
-                PruneCheckpoint { prune_mode: future, ..tip },
-                0,
-            ),
-            ("--with-state-history", None, SOURCE_BOUNDARY, 2),
-        ] {
-            let target = restore_history(&source, flag, mode).await?;
-            let files = iter_static_files(&target.path().join("static_files"))?;
+            assert_eq!(tx.get::<tables::PruneCheckpoints>(PruneSegment::TransactionLookup)?, None);
             assert_eq!(
-                files.keys().filter(|segment| segment.is_change_based()).count(),
-                segment_count,
-                "{flag}"
+                tx.get::<tables::StageCheckpoints>(StageId::SenderRecovery.to_string())?,
+                Some(indexed)
             );
-            let db = snapshot_db(&target)?;
-            let tx = db.tx()?;
-            assert_eq!(history_checkpoints(&tx)?, [Some(checkpoint); 2]);
-        }
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn restore_v2_without_history_or_indices() -> Result<()> {
-        let source = tempdir()?;
-        let indexed = StageCheckpoint::new(SNAPSHOT_TIP);
-        let tip = PruneCheckpoint::pruned_through(SNAPSHOT_TIP);
-        let source_prune = PruneCheckpoint { prune_mode: PruneMode::Full, ..tip };
-        {
-            let db = snapshot_db(&source)?;
-            let tx = db.tx_mut()?;
-            set_layout(&tx, StorageSettings::v2());
-            for stage in INDEX_STAGES.into_iter().chain([StageId::SenderRecovery]) {
-                tx.put::<tables::StageCheckpoints>(stage.to_string(), indexed)?;
-            }
-            for segment in [PruneSegment::TransactionLookup, PruneSegment::SenderRecovery] {
-                tx.put::<tables::PruneCheckpoints>(segment, source_prune)?;
-            }
-            tx.commit()?;
-        }
-        let target = restore_history(&source, "--with-state-history", None).await?;
-        let db = snapshot_db(&target)?;
-        let tx = db.tx()?;
-        assert_eq!(history_checkpoints(&tx)?, [Some(tip); 2]);
-        for stage in INDEX_STAGES {
             assert_eq!(
-                tx.get::<tables::StageCheckpoints>(stage.to_string())?,
-                Some(StageCheckpoint::default()),
-                "{stage}"
+                tx.get::<tables::PruneCheckpoints>(PruneSegment::SenderRecovery)?,
+                Some(source_prune)
             );
-        }
-        assert_eq!(tx.get::<tables::PruneCheckpoints>(PruneSegment::TransactionLookup)?, None);
-        assert_eq!(
-            tx.get::<tables::StageCheckpoints>(StageId::SenderRecovery.to_string())?,
-            Some(indexed)
-        );
-        assert_eq!(
-            tx.get::<tables::PruneCheckpoints>(PruneSegment::SenderRecovery)?,
-            Some(source_prune)
-        );
-        Ok(())
+            Ok(())
+        })
     }
 
     pub(super) fn snapshot_source(bodies: Option<RangeInclusive<u64>>) -> Result<TempDir> {
@@ -2256,75 +2277,80 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn restore_transaction_bodies_and_retention() -> Result<()> {
-        for (bodies, boundary) in [(Some(3..=3), 2), (None, 3)] {
-            let source = snapshot_source(bodies)?;
+    #[reth_concurrency::test]
+    fn restore_transaction_bodies_and_retention() -> Result<()> {
+        Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            for (bodies, boundary) in [(Some(3..=3), 2), (None, 3)] {
+                let source = snapshot_source(bodies)?;
+                let target = tempdir()?;
+                let files = tempdir()?;
+                let flags =
+                    ["--with-txs", "--datadir.static-files", files.path().to_str().unwrap()];
+                restore_snapshot(&source, &target, 3, &flags).await?;
+                let config = Config::from_path(target.path().join("reth.toml"))?;
+                assert_eq!(config.prune.segments.bodies_history, None);
+                assert_eq!(
+                    bodies_checkpoint(&target)?,
+                    Some(PruneCheckpoint::pruned_through(boundary))
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[reth_concurrency::test]
+    fn restore_uses_explicit_config_for_bodies() -> Result<()> {
+        Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let source = snapshot_source(None)?;
             let target = tempdir()?;
-            let files = tempdir()?;
-            let flags = ["--with-txs", "--datadir.static-files", files.path().to_str().unwrap()];
-            restore_snapshot(&source, &target, 3, &flags).await?;
-            let config = Config::from_path(target.path().join("reth.toml"))?;
-            assert_eq!(config.prune.segments.bodies_history, None);
+            fs::write(target.path().join("reth.toml"), "[invalid")?;
+            let path = target.path().join("configs/custom.toml");
+            let restore = async |flags: &[&str]| restore_snapshot(&source, &target, 24, flags).await;
+            let mode = PruneMode::Distance(30000);
+            let expected =
+                Some(PruneCheckpoint { prune_mode: mode, ..PruneCheckpoint::pruned_through(24) });
+            restore(&["--config", path.to_str().unwrap(), "--with-txs-distance=30000"]).await?;
+            assert_eq!(Config::from_path(&path)?.prune.segments.bodies_history, Some(mode));
+            assert_eq!(bodies_checkpoint(&target)?, expected);
+
+            // Resolve the alias before cleanup removes the intermediate directory.
+            let subdir = target.path().join("db/subdir");
+            fs::create_dir_all(&subdir)?;
+            let alias = subdir.join("../../configs/custom.toml");
+            let alias = alias.to_str().unwrap();
+            let marker = target.path().join("static_files/local");
+            fs::write(&marker, "local")?;
+            fs::write(&path, "[invalid")?;
+            let error = Config::from_path(&path).unwrap_err().to_string();
+            assert_eq!(
+                restore(&["--force", "--minimal", "--config", alias]).await.unwrap_err().to_string(),
+                error
+            );
+            assert_eq!(fs::read_to_string(&marker)?, "local");
+
+            let flags = ["--prune-unlisted", "--minimal", "--config", alias];
+            fs::write(&path, "[static_files.blocks_per_file]\ntransactions = 0")?;
+            assert_eq!(
+                restore(&flags).await.unwrap_err().to_string(),
+                "Transactions segment blocks per file must be greater than 0"
+            );
+            assert_eq!(fs::read_to_string(&marker)?, "local");
+
+            fs::write(&path, "[prune.segments]\nbodies_history = { distance = 30000 }\n[static_files.blocks_per_file]\ntransactions = 10\n")?;
+            restore(&flags).await?;
+            assert!(target.path().join("static_files/static_file_transactions_20_29").exists());
+            // Like the other prune checkpoints, Bodies records the current selection's mode.
+            let mode = PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE);
             assert_eq!(
                 bodies_checkpoint(&target)?,
-                Some(PruneCheckpoint::pruned_through(boundary))
+                Some(PruneCheckpoint { prune_mode: mode, ..PruneCheckpoint::pruned_through(24) })
             );
-        }
-        Ok(())
+            assert!(!subdir.exists());
+            Ok(())
+        })
     }
 
-    #[tokio::test]
-    async fn restore_uses_explicit_config_for_bodies() -> Result<()> {
-        let source = snapshot_source(None)?;
-        let target = tempdir()?;
-        fs::write(target.path().join("reth.toml"), "[invalid")?;
-        let path = target.path().join("configs/custom.toml");
-        let restore = async |flags: &[&str]| restore_snapshot(&source, &target, 24, flags).await;
-        let mode = PruneMode::Distance(30000);
-        let expected =
-            Some(PruneCheckpoint { prune_mode: mode, ..PruneCheckpoint::pruned_through(24) });
-        restore(&["--config", path.to_str().unwrap(), "--with-txs-distance=30000"]).await?;
-        assert_eq!(Config::from_path(&path)?.prune.segments.bodies_history, Some(mode));
-        assert_eq!(bodies_checkpoint(&target)?, expected);
-
-        // Resolve the alias before cleanup removes the intermediate directory.
-        let subdir = target.path().join("db/subdir");
-        fs::create_dir_all(&subdir)?;
-        let alias = subdir.join("../../configs/custom.toml");
-        let alias = alias.to_str().unwrap();
-        let marker = target.path().join("static_files/local");
-        fs::write(&marker, "local")?;
-        fs::write(&path, "[invalid")?;
-        let error = Config::from_path(&path).unwrap_err().to_string();
-        assert_eq!(
-            restore(&["--force", "--minimal", "--config", alias]).await.unwrap_err().to_string(),
-            error
-        );
-        assert_eq!(fs::read_to_string(&marker)?, "local");
-
-        let flags = ["--prune-unlisted", "--minimal", "--config", alias];
-        fs::write(&path, "[static_files.blocks_per_file]\ntransactions = 0")?;
-        assert_eq!(
-            restore(&flags).await.unwrap_err().to_string(),
-            "Transactions segment blocks per file must be greater than 0"
-        );
-        assert_eq!(fs::read_to_string(&marker)?, "local");
-
-        fs::write(&path, "[prune.segments]\nbodies_history = { distance = 30000 }\n[static_files.blocks_per_file]\ntransactions = 10\n")?;
-        restore(&flags).await?;
-        assert!(target.path().join("static_files/static_file_transactions_20_29").exists());
-        // Like the other prune checkpoints, Bodies records the current selection's mode.
-        let mode = PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE);
-        assert_eq!(
-            bodies_checkpoint(&target)?,
-            Some(PruneCheckpoint { prune_mode: mode, ..PruneCheckpoint::pruned_through(24) })
-        );
-        assert!(!subdir.exists());
-        Ok(())
-    }
-
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn restore_rejects_a_requested_range_past_the_transaction_files() -> Result<()> {
         let source = snapshot_source(Some(0..=19))?;
         let target = tempdir()?;
@@ -2338,47 +2364,49 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn retry_advances_an_empty_transaction_anchor() -> Result<()> {
-        let source = snapshot_source(None)?;
-        let target = tempdir()?;
-        let segment = StaticFileSegment::Transactions;
-        let open = || {
-            StaticFileProviderBuilder::read_write(target.path().join("static_files"))
-                .build::<<MockNodeTypes as NodeTypes>::Primitives>()
-        };
-        let restore =
-            async |tip, flags: &[&str]| restore_snapshot(&source, &target, tip, flags).await;
-        let check_anchor = |tip| -> Result<()> {
-            let provider = open()?;
-            assert_eq!(provider.get_highest_static_file_block(segment), Some(tip));
-            assert_eq!(provider.get_highest_static_file_tx(segment), None);
-            assert_eq!(provider.latest_writer(segment)?.next_block_number(), tip + 1);
-            Ok(())
-        };
-        for tip in [21, 24] {
-            restore(tip, &["--with-txs-since=30"]).await?;
-            check_anchor(tip)?;
-        }
-        {
-            let provider = open()?;
-            let mut writer = provider.latest_writer(segment)?;
-            writer.increment_block(25)?;
-            writer.append_transaction(
-                0,
-                &TxLegacy::default().into_signed(Signature::test_signature()).into(),
-            )?;
-            writer.commit()?;
-        }
-        restore(25, &["--with-txs-since=30"]).await?;
-        let err = restore(26, &["--with-txs-since=30"]).await.unwrap_err();
-        assert_eq!(err.to_string(), "Local transaction files end before the snapshot tip; use --prune-unlisted to remove unselected files");
-        assert_eq!(open()?.latest_writer(segment)?.user_header().tx_len(), Some(1));
-        restore(26, &["--with-txs-since=30", "--prune-unlisted"]).await?;
-        check_anchor(26)
+    #[reth_concurrency::test]
+    fn retry_advances_an_empty_transaction_anchor() -> Result<()> {
+        Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let source = snapshot_source(None)?;
+            let target = tempdir()?;
+            let segment = StaticFileSegment::Transactions;
+            let open = || {
+                StaticFileProviderBuilder::read_write(target.path().join("static_files"))
+                    .build::<<MockNodeTypes as NodeTypes>::Primitives>()
+            };
+            let restore =
+                async |tip, flags: &[&str]| restore_snapshot(&source, &target, tip, flags).await;
+            let check_anchor = |tip| -> Result<()> {
+                let provider = open()?;
+                assert_eq!(provider.get_highest_static_file_block(segment), Some(tip));
+                assert_eq!(provider.get_highest_static_file_tx(segment), None);
+                assert_eq!(provider.latest_writer(segment)?.next_block_number(), tip + 1);
+                Ok(())
+            };
+            for tip in [21, 24] {
+                restore(tip, &["--with-txs-since=30"]).await?;
+                check_anchor(tip)?;
+            }
+            {
+                let provider = open()?;
+                let mut writer = provider.latest_writer(segment)?;
+                writer.increment_block(25)?;
+                writer.append_transaction(
+                    0,
+                    &TxLegacy::default().into_signed(Signature::test_signature()).into(),
+                )?;
+                writer.commit()?;
+            }
+            restore(25, &["--with-txs-since=30"]).await?;
+            let err = restore(26, &["--with-txs-since=30"]).await.unwrap_err();
+            assert_eq!(err.to_string(), "Local transaction files end before the snapshot tip; use --prune-unlisted to remove unselected files");
+            assert_eq!(open()?.latest_writer(segment)?.user_header().tx_len(), Some(1));
+            restore(26, &["--with-txs-since=30", "--prune-unlisted"]).await?;
+            check_anchor(26)
+        })
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn restore_rejects_incomplete_transaction_jar() -> Result<()> {
         for extension in ["", CONFIG_FILE_EXTENSION, OFFSETS_FILE_EXTENSION] {
             let source = snapshot_source(Some(0..=24))?;
@@ -2398,34 +2426,36 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn minimal_restore_with_existing_archive_config() -> Result<()> {
-        let source = tempdir()?;
-        snapshot_db(&source)?.update(|tx| set_layout(tx, StorageSettings::v2()))?;
-        let target = tempdir()?;
-        let config_path = target.path().join("reth.toml");
-        let archive_config = "[prune.segments]\n";
-        fs::write(&config_path, archive_config)?;
+    #[reth_concurrency::test]
+    fn minimal_restore_with_existing_archive_config() -> Result<()> {
+        Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let source = tempdir()?;
+            snapshot_db(&source)?.update(|tx| set_layout(tx, StorageSettings::v2()))?;
+            let target = tempdir()?;
+            let config_path = target.path().join("reth.toml");
+            let archive_config = "[prune.segments]\n";
+            fs::write(&config_path, archive_config)?;
 
-        restore_snapshot(&source, &target, SNAPSHOT_TIP, &["--minimal"]).await?;
+            restore_snapshot(&source, &target, SNAPSHOT_TIP, &["--minimal"]).await?;
 
-        assert_eq!(fs::read_to_string(config_path)?, archive_config);
-        let db = snapshot_db(&target)?;
-        let tx = db.tx()?;
-        for (segment, prune_mode) in [
-            (PruneSegment::SenderRecovery, PruneMode::Full),
-            (PruneSegment::Bodies, PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE)),
-        ] {
-            assert_eq!(
-                tx.get::<tables::PruneCheckpoints>(segment)?,
-                Some(PruneCheckpoint {
-                    prune_mode,
-                    ..PruneCheckpoint::pruned_through(SNAPSHOT_TIP)
-                }),
-                "{segment}"
-            );
-        }
-        Ok(())
+            assert_eq!(fs::read_to_string(config_path)?, archive_config);
+            let db = snapshot_db(&target)?;
+            let tx = db.tx()?;
+            for (segment, prune_mode) in [
+                (PruneSegment::SenderRecovery, PruneMode::Full),
+                (PruneSegment::Bodies, PruneMode::Distance(MINIMUM_UNWIND_SAFE_DISTANCE)),
+            ] {
+                assert_eq!(
+                    tx.get::<tables::PruneCheckpoints>(segment)?,
+                    Some(PruneCheckpoint {
+                        prune_mode,
+                        ..PruneCheckpoint::pruned_through(SNAPSHOT_TIP)
+                    }),
+                    "{segment}"
+                );
+            }
+            Ok(())
+        })
     }
 
     pub(super) fn set_layout(tx: &impl DbTxMut, settings: impl serde::Serialize) {

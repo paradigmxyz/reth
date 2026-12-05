@@ -419,7 +419,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_consistency() {
         let db = seed_data(90).unwrap();
         let db_provider = db.factory.database_provider_ro().unwrap();
@@ -430,7 +430,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_consistency_no_commit_prune() {
         // Test full node with receipt pruning
         let mut db_full = seed_data(90).unwrap();
@@ -463,7 +463,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_consistency_checkpoints() {
         let db = seed_data(90).unwrap();
 
@@ -511,7 +511,7 @@ mod tests {
         save_checkpoint_and_check(&db, StageId::Headers, 91, Some(PipelineTarget::Unwind(block)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_consistency_headers_gap() {
         let db = seed_data(90).unwrap();
         let current = db
@@ -527,7 +527,7 @@ mod tests {
         update_db_and_check::<tables::Headers>(&db, current + 1, None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_consistency_tx_gap() {
         let db = seed_data(90).unwrap();
         let current = db
@@ -553,7 +553,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_consistency_receipt_gap() {
         let db = seed_data(90).unwrap();
         let current = db
@@ -569,7 +569,7 @@ mod tests {
         update_db_and_check::<tables::Receipts>(&db, current + 1, None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_consistency_pruned_v2_segments() {
         for prune_mode in [PruneMode::Distance(2_000_000), PruneMode::Before(90)] {
             let db = seed_v2_data();
@@ -590,7 +590,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_consistency_full_sender_pruning_without_checkpoint() {
         let mut db = seed_v2_data();
 
@@ -645,7 +645,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_consistency_unwind_bounded_by_prune_checkpoint() {
         let db = seed_v2_data();
 
@@ -663,7 +663,7 @@ mod tests {
         assert_consistency(&db, Some(PipelineTarget::Unwind(50)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_consistency_receipts_distance_prune_checkpoint() {
         let db = seed_data(90).unwrap();
         let static_file_provider = db.factory.static_file_provider();

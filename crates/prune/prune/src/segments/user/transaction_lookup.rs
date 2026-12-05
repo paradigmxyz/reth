@@ -811,7 +811,7 @@ mod tests {
     /// 1. Some transactions have already been pruned (checkpoint at tx 5)
     /// 2. The deleted entries limit is exhausted before any new deletions
     /// 3. The checkpoint should NOT advance to the next start position
-    #[test]
+    #[reth_concurrency::test]
     fn prune_rocksdb_zero_deleted_checkpoint() {
         let db = TestStageDB::default();
         let mut rng = generators::rng();

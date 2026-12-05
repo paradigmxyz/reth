@@ -83,7 +83,7 @@ fn launch_config() -> (NodeConfig<reth_chainspec::ChainSpec>, TempDir) {
     (NodeConfig::test().with_datadir_args(datadir_args), datadir)
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_basic_setup() {
     // parse CLI -> config
     let config = NodeConfig::test();
@@ -114,7 +114,7 @@ fn test_basic_setup() {
         .check_launch();
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_node_setup() {
     let config = NodeConfig::test();
     let db = create_test_rw_db();
@@ -141,7 +141,7 @@ async fn custom_backfill_recovers_then_builds() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn failed_backfill_recovery_stops_the_launch() {
     let (config, _datadir) = launch_config();
     let backfill = RecordingBackfill { fail_recovery: true, ..Default::default() };

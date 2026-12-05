@@ -425,7 +425,7 @@ pub(crate) mod tests {
         factory
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn resuming_without_an_interrupted_publish_changes_nothing() {
         let (factory, ..) = downloading();
 
@@ -436,7 +436,7 @@ pub(crate) mod tests {
         assert_eq!(factory.check_consistency().unwrap(), (None, None));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn the_block_after_the_pivot_appends_to_the_anchored_files() {
         let factory = published();
         let provider = factory.database_provider_rw().unwrap();
@@ -446,7 +446,7 @@ pub(crate) mod tests {
         provider.commit().unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_pivot_reorged_out_is_abandoned_instead_of_published() {
         let factory = with_headers();
         let provider = factory.database_provider_rw().unwrap();
@@ -473,7 +473,7 @@ pub(crate) mod tests {
         assert!(provider.active_snap_write().unwrap().is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn an_abandoned_attempt_is_not_an_interrupted_publish() {
         let (factory, ..) = downloading();
         let provider = factory.database_provider_rw().unwrap();
@@ -562,7 +562,7 @@ pub(crate) mod tests {
         assert_published(&factory);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn a_stopped_handoff_publishes_nothing() {
         let (factory, write) = handed_to_merkle();
         let stop = CancellationToken::new();

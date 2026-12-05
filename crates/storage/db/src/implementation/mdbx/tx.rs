@@ -513,10 +513,16 @@ mod tests {
     use reth_db_api::{database::Database, models::ClientVersion, transaction::DbTx};
     use reth_libmdbx::MaxReadTransactionDuration;
     use reth_storage_errors::db::DatabaseError;
-    use std::{sync::atomic::Ordering, thread::sleep, time::Duration};
+    use std::{sync::atomic::Ordering, time::Duration};
     use tempfile::tempdir;
 
-    #[test]
+    #[cfg(feature = "fuzz")]
+    use reth_concurrency::sync::thread::sleep;
+
+    #[cfg(not(feature = "fuzz"))]
+    use std::thread::sleep;
+
+    #[reth_concurrency::test]
     fn long_read_transaction_safety_disabled() {
         const MAX_DURATION: Duration = Duration::from_secs(1);
 
@@ -532,7 +538,8 @@ mod tests {
 
         let mut tx = db.tx().unwrap();
         let metrics_handler = tx.metrics_handler.as_mut().unwrap();
-        metrics_handler.long_transaction_deadline = metrics_handler.start + MAX_DURATION;
+        // Metrics use a host clock even when the transaction monitor uses virtual time.
+        metrics_handler.long_transaction_deadline = metrics_handler.start;
         // Give the `TxnManager` some time to time out the transaction.
         sleep(MAX_DURATION + Duration::from_millis(100));
 
@@ -544,7 +551,7 @@ mod tests {
         assert!(!tx.metrics_handler.unwrap().backtrace_recorded.load(Ordering::Relaxed));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn long_read_transaction_safety_enabled() {
         const MAX_DURATION: Duration = Duration::from_secs(1);
 
@@ -557,7 +564,8 @@ mod tests {
 
         let mut tx = db.tx().unwrap();
         let metrics_handler = tx.metrics_handler.as_mut().unwrap();
-        metrics_handler.long_transaction_deadline = metrics_handler.start + MAX_DURATION;
+        // Metrics use a host clock even when the transaction monitor uses virtual time.
+        metrics_handler.long_transaction_deadline = metrics_handler.start;
         // Give the `TxnManager` some time to time out the transaction.
         sleep(MAX_DURATION + Duration::from_millis(100));
 
