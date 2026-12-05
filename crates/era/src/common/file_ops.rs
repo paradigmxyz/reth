@@ -4,7 +4,7 @@ use crate::e2s::{error::E2sError, types::Version};
 use std::{
     fs::File,
     io::{self, Read, Seek, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// Represents era file with generic content and identifier types
@@ -248,9 +248,7 @@ impl EraFileType {
     pub fn from_dir(dir: impl AsRef<Path>) -> io::Result<Option<Self>> {
         let mut found: Option<Self> = None;
         for entry in std::fs::read_dir(dir)? {
-            if let Some(name) = entry?.file_name().to_str() &&
-                let Some(era_type) = Self::from_filename(name)
-            {
+            if let Some(era_type) = Self::from_path(&entry?.path())? {
                 match found {
                     Some(existing) if existing != era_type => {
                         return Err(io::Error::new(
@@ -287,6 +285,27 @@ impl EraFileType {
             Self::Era
         }
     }
+
+    /// Detects the ERA format of a regular file, following symbolic links.
+    ///
+    /// Returns `None` for unrecognized names, non-files, or missing targets. Other metadata errors
+    /// are propagated.
+    pub fn from_path(path: &Path) -> io::Result<Option<Self>> {
+        let Some(era_type) =
+            path.file_name().and_then(|name| name.to_str()).and_then(Self::from_filename)
+        else {
+            return Ok(None);
+        };
+
+        match path.metadata() {
+            Ok(metadata) => Ok(metadata.is_file().then_some(era_type)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(source) => Err(io::Error::new(
+                source.kind(),
+                EraFileMetadataError { path: path.to_path_buf(), source },
+            )),
+        }
+    }
 }
 
 /// Format hash as hex string, or placeholder if none
@@ -297,9 +316,19 @@ pub fn format_hash(hash: Option<[u8; 4]>) -> String {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("could not read metadata for {path}: {source}")]
+struct EraFileMetadataError {
+    path: PathBuf,
+    source: io::Error,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
 
     #[test]
     fn test_from_url_detection() {
@@ -380,5 +409,26 @@ mod tests {
         std::fs::write(dir.path().join("mainnet-00000-bbbbbbbb.era"), b"x").unwrap();
 
         assert!(EraFileType::from_dir(dir.path()).is_err());
+    }
+
+    #[test]
+    fn from_dir_ignores_subdirectories() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mainnet-00000-aaaaaaaa.era1"), b"x").unwrap();
+        std::fs::create_dir(dir.path().join("mainnet-00000-bbbbbbbb.era")).unwrap();
+
+        assert_eq!(EraFileType::from_dir(dir.path()).unwrap(), Some(EraFileType::Era1));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn from_dir_follows_file_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("archive");
+        std::fs::write(&target, b"x").unwrap();
+        symlink(target, dir.path().join("mainnet-00000-aaaaaaaa.era1")).unwrap();
+        symlink(dir.path().join("missing"), dir.path().join("mainnet-00000-bbbbbbbb.era")).unwrap();
+
+        assert_eq!(EraFileType::from_dir(dir.path()).unwrap(), Some(EraFileType::Era1));
     }
 }
