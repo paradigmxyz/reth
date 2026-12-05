@@ -71,7 +71,8 @@ impl Role {
     /// Returns the role once the custody gains the `gained` columns: a sample adds them to its own
     /// and redraws its extra column if they cover it. It's fetched in full past
     /// [`MAX_SAMPLED_CUSTODY`] columns, or once its target and the `held` columns no longer fit in
-    /// the data columns the body is charged for. A provider stays one.
+    /// the data columns the body is charged for. A provider, or a sample that gains no columns,
+    /// stays as it is.
     pub(super) fn add_custody(
         self,
         gained: BlobCellMask,
@@ -79,6 +80,9 @@ impl Role {
         rng: &mut impl Rng,
     ) -> Self {
         let Self::Sampler { custody, extra, available } = self else { return self };
+        if gained.is_subset_of(custody) {
+            return self
+        }
         let custody = custody.union(gained);
         if custody.count() > MAX_SAMPLED_CUSTODY {
             return Self::Provider
@@ -178,6 +182,9 @@ mod tests {
         };
         assert_eq!(role.add_custody(added, custody, &mut rng), widened);
         assert_eq!(role.add_custody(BlobCellMask::default(), custody, &mut rng), role);
+        // Gaining no columns keeps the sample, even with every charged column held.
+        let full = BlobCellMask::ALL.first(DATA_COLUMNS.count()).union(custody);
+        assert_eq!(role.add_custody(custody.first(2), full, &mut rng), role);
         // An extra column the custody gains is redrawn outside it.
         let Role::Sampler { custody: sampled, extra, available: true } =
             role.add_custody(BlobCellMask::from_bits(1), custody, &mut rng)

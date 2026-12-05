@@ -1235,6 +1235,22 @@ mod tests {
         handle.set(gained);
         fetcher.add_custody_columns();
         assert_eq!(fetcher.pending[&hash].role, sampled);
+
+        // A custody update that adds no columns leaves a sample holding every charged column as
+        // it is, even when its providers hold the data columns.
+        let (tx, cells) = blob_tx_without_blobs(6);
+        let hash = *tx.hash();
+        fetcher.announce(hash, holder, BlobCellMask::ALL);
+        fetcher.pending.get_mut(&hash).unwrap().role = sampled;
+        assert!(fetcher.body(holder, tx));
+        let held = BlobCellMask::ALL.difference(custody).first(DATA_COLUMNS.count() - 4);
+        let held = held.union(custody);
+        fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(1, held);
+        fetcher.on_response(hash, holder, 1, Some(reply(hash, &cells, held)));
+        handle.set(custody);
+        fetcher.add_custody_columns();
+        assert_eq!(fetcher.pending[&hash].role, sampled);
+        assert_eq!(fetcher.pending[&hash].tx.columns(), held);
         assert_consistent(&fetcher);
     }
 
