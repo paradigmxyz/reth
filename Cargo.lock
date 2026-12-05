@@ -9160,6 +9160,7 @@ name = "reth-etl"
 version = "2.11.0"
 dependencies = [
  "alloy-primitives",
+ "rand 0.9.5",
  "reth-concurrency",
  "reth-db-api",
  "tempfile",
