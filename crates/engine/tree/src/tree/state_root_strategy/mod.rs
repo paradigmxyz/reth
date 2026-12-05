@@ -595,6 +595,7 @@ impl DefaultStateRootStrategy {
                 } else {
                     pending_sparse_trie_prune_blocks
                 },
+                max_retained_nodes: config.sparse_trie_max_retained_nodes(),
             },
         );
 
@@ -641,6 +642,7 @@ impl DefaultStateRootStrategy {
             #[cfg(feature = "trie-debug")]
             proof_jitter,
             pending_sparse_trie_prune_blocks,
+            max_retained_nodes,
         } = options;
         let trie_metrics = self.metrics.clone();
         let worker_metrics = self.proof_worker_metrics.clone();
@@ -767,11 +769,30 @@ impl DefaultStateRootStrategy {
                 let (mut trie, deferred) = task.into_trie_for_reuse();
                 let storage_roots = trie.storage_roots(new_epoch);
                 if let Some((prune_before, _)) = prune_target {
-                    let prune_start = Instant::now();
-                    trie.prune(prune_before);
-                    trie_metrics
-                        .sparse_trie_prune_duration_histogram
-                        .record(prune_start.elapsed().as_secs_f64());
+                    // Retaining more nodes than the prune target keeps the preserved anchor
+                    // valid: every node modified after it is still revealed.
+                    if max_retained_nodes
+                        .is_some_and(|max_nodes| trie.retained_nodes() <= max_nodes)
+                    {
+                        trie_metrics.sparse_trie_prunes_skipped.increment(1);
+                    } else {
+                        let prune_start = Instant::now();
+                        if let Some(max_nodes) = max_retained_nodes {
+                            // Prune below the limit so that prunes don't run on every block.
+                            let cutoff = trie.prune_to_fit(prune_before, max_nodes / 4 * 3);
+                            debug!(
+                                target: "engine::tree::payload_processor",
+                                cutoff = cutoff.get(),
+                                prune_before = prune_before.get(),
+                                "Pruned sparse trie over its node limit"
+                            );
+                        } else {
+                            trie.prune(prune_before);
+                        }
+                        trie_metrics
+                            .sparse_trie_prune_duration_histogram
+                            .record(prune_start.elapsed().as_secs_f64());
+                    }
                 }
                 trie_metrics
                     .into_trie_for_reuse_duration_histogram
@@ -779,6 +800,7 @@ impl DefaultStateRootStrategy {
                 trie_metrics
                     .sparse_trie_retained_storage_tries
                     .set(trie.retained_storage_tries_count() as f64);
+                trie_metrics.sparse_trie_retained_nodes.set(trie.retained_nodes() as f64);
                 (
                     completer
                         .send(SparseTrieWithStorageRoots { trie, storage_roots })
@@ -842,6 +864,9 @@ struct SparseTrieTaskOptions<N: NodePrimitives> {
     proof_jitter: Option<Duration>,
     /// `None` disables pruning. `Some(Vec::new())` prunes nodes older than the current block.
     pending_sparse_trie_prune_blocks: Option<Vec<ExecutedBlock<N>>>,
+    /// Number of nodes the trie may hold before a requested prune runs, or `None` to always run
+    /// it.
+    max_retained_nodes: Option<usize>,
 }
 
 /// Inputs for starting one sparse-trie task and its proof workers.

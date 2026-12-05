@@ -1187,6 +1187,11 @@ Engine:
       --engine.disable-sparse-trie-cache-pruning
           Fully disable sparse trie cache pruning. When set, the cached sparse trie is preserved without any node pruning or storage trie eviction between blocks. Useful for benchmarking the effects of retaining the full trie cache
 
+      --engine.sparse-trie-max-retained-nodes <NODES>
+          Keep the sparse trie cache across persisted blocks until it holds more than this many account and storage trie nodes, then prune its least recently modified nodes down to three quarters of the limit. Nodes modified within the in-memory block range are always kept.
+
+          When not set, the cache is pruned to the in-memory block range whenever blocks are persisted.
+
       --engine.state-root-task-timeout <STATE_ROOT_TASK_TIMEOUT>
           Configure the timeout for the state root task before spawning a sequential fallback. If the state root task takes longer than this, a sequential computation starts in parallel and whichever finishes first is used.
 

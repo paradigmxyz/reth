@@ -15,10 +15,15 @@ use node_arena::{BranchChild, Index, NodeArena};
 use nodes::{ArenaSparseNode, ArenaSparseNodeBranch, ArenaSparseNodeState, ExtensionChild};
 
 use crate::{
-    LeafLookup, LeafLookupError, LeafUpdate, SparseTrie, SparseTrieUpdates, TrieNodeEpoch,
+    traits::merge_epoch_counts, LeafLookup, LeafLookupError, LeafUpdate, SparseTrie,
+    SparseTrieUpdates, TrieNodeEpoch,
 };
 use alloc::{borrow::Cow, boxed::Box, vec::Vec};
-use alloy_primitives::{keccak256, map::B256Map, B256};
+use alloy_primitives::{
+    keccak256,
+    map::{B256Map, HashMap},
+    B256,
+};
 use alloy_trie::TrieMask;
 use core::{cmp::Reverse, mem};
 use reth_concurrency::sync::rayon::iter::{
@@ -130,6 +135,13 @@ fn node_state_ref(arena: &NodeArena, idx: Index) -> Option<&ArenaSparseNodeState
         ArenaSparseNode::Subtrie(subtrie) => node_state_ref(&subtrie.arena, subtrie.root),
         node => node.state_ref(),
     }
+}
+
+/// Returns the epoch [`SparseTrie::prune`] reads for a node, counting uncached nodes as unmodified.
+fn node_epoch(arena: &NodeArena, idx: Index) -> TrieNodeEpoch {
+    node_state_ref(arena, idx)
+        .and_then(ArenaSparseNodeState::cached_epoch)
+        .unwrap_or(TrieNodeEpoch::UNMODIFIED)
 }
 
 /// Returns mutable cached or dirty state for a branch, extension, leaf, or empty root node.
@@ -744,6 +756,16 @@ impl ArenaSparseSubtrie {
         self.num_dirty_leaves = 0;
         #[cfg(all(debug_assertions, not(feature = "fuzz")))]
         self.debug_assert_counters();
+    }
+
+    /// Returns the number of nodes in this subtrie per epoch, as
+    /// [`SparseTrie::count_nodes_by_epoch`] counts them.
+    fn count_nodes_by_epoch(&self) -> HashMap<TrieNodeEpoch, usize> {
+        let mut counts = HashMap::default();
+        for (idx, _) in self.arena.iter() {
+            *counts.entry(node_epoch(&self.arena, idx)).or_default() += 1;
+        }
+        counts
     }
 }
 
@@ -3070,6 +3092,35 @@ impl SparseTrie for ArenaParallelSparseTrie {
         pruned
     }
 
+    fn retained_nodes(&self) -> usize {
+        self.upper_arena
+            .iter()
+            .map(|(_, node)| match node {
+                ArenaSparseNode::Subtrie(subtrie) => subtrie.arena.len(),
+                _ => 1,
+            })
+            .sum()
+    }
+
+    fn count_nodes_by_epoch(&self, counts: &mut HashMap<TrieNodeEpoch, usize>) {
+        let mut subtries = Vec::new();
+        for (idx, node) in self.upper_arena.iter() {
+            match node {
+                ArenaSparseNode::Subtrie(subtrie) => subtries.push(subtrie.as_ref()),
+                ArenaSparseNode::TakenSubtrie => {
+                    unreachable!("subtries are restored before the trie is shared")
+                }
+                _ => *counts.entry(node_epoch(&self.upper_arena, idx)).or_default() += 1,
+            }
+        }
+
+        let subtrie_counts = subtries
+            .into_par_iter()
+            .map(ArenaSparseSubtrie::count_nodes_by_epoch)
+            .reduce(HashMap::default, merge_epoch_counts);
+        *counts = merge_epoch_counts(mem::take(counts), subtrie_counts);
+    }
+
     #[instrument(
         level = "trace",
         target = TRACE_TARGET,
@@ -3440,6 +3491,43 @@ mod tests {
         assert_eq!(arena[root].state_ref(), Some(&state));
         assert_eq!(arena.blinded(arena[root].branch_ref().children[0]), &rlp);
         assert!(matches!(cursor.next(&mut arena, |_, _| true), NextResult::Done));
+    }
+
+    #[test]
+    fn count_nodes_by_epoch_matches_prune() {
+        let mut trie = ArenaParallelSparseTrie::default();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        for block in 1..=4u64 {
+            let mut updates: B256Map<_> = (0..64)
+                .map(|_| {
+                    let value = alloy_rlp::encode_fixed_size(&U256::from(block)).to_vec();
+                    (B256::from(rng.random::<[u8; 32]>()), LeafUpdate::Changed(value))
+                })
+                .collect();
+            trie.update_leaves(&mut updates, |_, _| {
+                panic!("fully revealed trie must not request proofs")
+            })
+            .unwrap();
+            assert!(updates.is_empty());
+            trie.root(epoch(block));
+        }
+
+        let mut counts = HashMap::default();
+        trie.count_nodes_by_epoch(&mut counts);
+        assert_eq!(counts.values().sum::<usize>(), trie.retained_nodes());
+        assert!((1..=4).all(|block| counts.contains_key(&epoch(block))));
+
+        for cutoff in 1..=5 {
+            let mut pruned = trie.clone();
+            pruned.prune(epoch(cutoff));
+            let kept = counts
+                .iter()
+                .filter(|(node_epoch, _)| node_epoch.get() >= cutoff)
+                .map(|(_, count)| count)
+                .sum::<usize>();
+            // The root is never pruned.
+            assert_eq!(pruned.retained_nodes(), kept.max(1), "cutoff {cutoff}");
+        }
     }
 
     /// Test harness for proptest-based arena sparse trie testing.

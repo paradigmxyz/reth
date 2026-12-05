@@ -199,6 +199,10 @@ pub struct TreeConfig {
     slow_block_threshold: Option<Duration>,
     /// Whether to fully disable sparse trie cache pruning between blocks.
     disable_sparse_trie_cache_pruning: bool,
+    /// Number of nodes the sparse trie cache may hold before it is pruned.
+    ///
+    /// `None` prunes the cache to the in-memory block range whenever blocks are persisted.
+    sparse_trie_max_retained_nodes: Option<usize>,
     /// Timeout for the state root task before spawning a sequential fallback computation.
     /// If `Some`, after waiting this duration for the state root task, a sequential state root
     /// computation is spawned in parallel and whichever finishes first is used.
@@ -276,6 +280,7 @@ impl Default for TreeConfig {
             sparse_trie_prune_depth: DEFAULT_SPARSE_TRIE_PRUNE_DEPTH,
             slow_block_threshold: None,
             disable_sparse_trie_cache_pruning: false,
+            sparse_trie_max_retained_nodes: None,
             state_root_task_timeout: Some(DEFAULT_STATE_ROOT_TASK_TIMEOUT),
             share_execution_cache_with_payload_builder: false,
             share_sparse_trie_with_payload_builder: false,
@@ -367,6 +372,7 @@ impl TreeConfig {
             sparse_trie_prune_depth,
             slow_block_threshold,
             disable_sparse_trie_cache_pruning: false,
+            sparse_trie_max_retained_nodes: None,
             state_root_task_timeout,
             share_execution_cache_with_payload_builder,
             share_sparse_trie_with_payload_builder,
@@ -738,6 +744,24 @@ impl TreeConfig {
     /// Setter for whether to disable sparse trie cache pruning.
     pub const fn with_disable_sparse_trie_cache_pruning(mut self, value: bool) -> Self {
         self.disable_sparse_trie_cache_pruning = value;
+        self
+    }
+
+    /// Returns the number of nodes the sparse trie cache may hold before it is pruned.
+    ///
+    /// `None` means the cache is pruned to the in-memory block range whenever blocks are persisted.
+    pub const fn sparse_trie_max_retained_nodes(&self) -> Option<usize> {
+        self.sparse_trie_max_retained_nodes
+    }
+
+    /// Setter for the number of nodes the sparse trie cache may hold before it is pruned.
+    ///
+    /// While the cache holds at most this many account and storage trie nodes, persisting blocks
+    /// does not prune it. Once it holds more, the least recently modified nodes are pruned until
+    /// it holds at most three quarters of the limit, keeping at least the nodes modified within
+    /// the in-memory block range.
+    pub const fn with_sparse_trie_max_retained_nodes(mut self, value: Option<usize>) -> Self {
+        self.sparse_trie_max_retained_nodes = value;
         self
     }
 
