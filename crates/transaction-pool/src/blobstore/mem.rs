@@ -247,6 +247,14 @@ impl BlobStore for InMemoryBlobStore {
         Ok(self.inner.get(&tx))
     }
 
+    fn get_cell_sidecar(
+        &self,
+        tx: B256,
+    ) -> Result<Option<BlobTransactionCellSidecar>, BlobStoreError> {
+        let cells = self.inner.cells.read().get(&tx).cloned();
+        Ok(cells.map(Arc::unwrap_or_clone))
+    }
+
     fn get_without_blobs(
         &self,
         tx: B256,
@@ -572,6 +580,7 @@ mod tests {
 
         assert_eq!(store.get_cells(tx, old_mask).unwrap(), None);
         assert_eq!(store.get_cells(tx, new_mask).unwrap(), Some(expected));
+        assert_eq!(store.get_cell_sidecar(tx).unwrap().map(|cells| cells.mask()), Some(new_mask));
         assert_eq!(store.blobs_len(), 1);
         assert_eq!(store.data_size_hint(), Some(expected_size));
     }
