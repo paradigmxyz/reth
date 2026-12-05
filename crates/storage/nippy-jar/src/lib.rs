@@ -800,6 +800,24 @@ mod tests {
     }
 
     #[test]
+    fn test_selectable_columns_in_wide_jar() {
+        let file_path = tempfile::NamedTempFile::new().unwrap();
+        let mask_width = usize::BITS as usize;
+        let jar = NippyJar::new_without_header(mask_width + 1, file_path.path());
+        let columns = (0..=mask_width)
+            .map(|column| [Ok(vec![0]), Ok(vec![u8::try_from(column).unwrap()])])
+            .collect();
+        jar.freeze(columns, 2).unwrap();
+
+        let jar = NippyJar::load_without_header(file_path.path()).unwrap();
+        let mut cursor = NippyJarCursor::new(&jar).unwrap();
+        let last_masked_column = mask_width - 1;
+        let row =
+            cursor.row_by_number_with_cols(1, 1 | (1 << last_masked_column)).unwrap().unwrap();
+        assert_eq!(row.as_slice(), &[&[0][..], &[u8::try_from(last_masked_column).unwrap()][..]]);
+    }
+
+    #[test]
     fn test_writer() {
         let (col1, col2) = test_data(None);
         let num_columns = 2;
