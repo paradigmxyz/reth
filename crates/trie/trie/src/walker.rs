@@ -1,12 +1,23 @@
 use crate::{
     prefix_set::PrefixSet,
-    trie_cursor::{subnode::SubNodePosition, CursorSubNode, TrieCursor},
+    trie_cursor::{
+        subnode::{AdvanceSibling, SubNodePosition},
+        CursorSubNode, TrieCursor,
+    },
     BranchNodeCompact, Nibbles,
 };
 use alloy_primitives::{map::HashSet, B256};
 use alloy_trie::{proof::AddedRemovedKeys, TrieMask};
 use reth_storage_errors::db::DatabaseError;
 use tracing::{instrument, trace};
+
+/// Packs `key` into a right-zero-padded [`B256`] without intermediate allocation.
+#[inline]
+pub(crate) fn pack_nibbles_right_padded(key: &Nibbles) -> B256 {
+    let mut out = B256::ZERO;
+    key.pack_to(out.as_mut_slice());
+    out
+}
 
 #[cfg(feature = "metrics")]
 use crate::metrics::WalkerMetrics;
@@ -29,6 +40,9 @@ pub struct TrieWalker<C, K = AddedRemovedKeys> {
     /// When enabled, all children of a branch become unskippable if the branch path itself
     /// matches the prefix set, even if a given child path does not.
     walk_all_changed_branch_children: bool,
+    /// True when the underlying cursor is positioned at the previous consumed node and no
+    /// stored subtrie (`tree_flag == true`) has been skipped since, allowing `seek_contiguous`.
+    cursor_is_contiguous: bool,
     /// The retained trie node keys that need to be removed.
     removed_keys: Option<HashSet<Nibbles>>,
     /// Provided when it's necessary not to skip certain nodes during proof generation.
@@ -80,6 +94,7 @@ impl<C: TrieCursor, K: AsRef<AddedRemovedKeys>> TrieWalker<C, K> {
             stack,
             can_skip_current_node: false,
             walk_all_changed_branch_children: false,
+            cursor_is_contiguous: false,
             removed_keys: None,
             added_removed_keys: None,
             #[cfg(feature = "metrics")]
@@ -106,6 +121,7 @@ impl<C: TrieCursor, K: AsRef<AddedRemovedKeys>> TrieWalker<C, K> {
             can_skip_current_node: self.can_skip_current_node,
             changes: self.changes,
             walk_all_changed_branch_children: self.walk_all_changed_branch_children,
+            cursor_is_contiguous: self.cursor_is_contiguous,
             removed_keys: self.removed_keys,
             added_removed_keys,
             #[cfg(feature = "metrics")]
@@ -152,11 +168,13 @@ impl<C: TrieCursor, K: AsRef<AddedRemovedKeys>> TrieWalker<C, K> {
     }
 
     /// Returns the current key in the trie.
+    #[inline]
     pub fn key(&self) -> Option<&Nibbles> {
         self.stack.last().map(|n| n.full_key())
     }
 
     /// Returns the current hash in the trie, if any.
+    #[inline]
     pub fn hash(&self) -> Option<B256> {
         self.stack.last().and_then(|n| n.hash())
     }
@@ -165,55 +183,70 @@ impl<C: TrieCursor, K: AsRef<AddedRemovedKeys>> TrieWalker<C, K> {
     ///
     /// Differs from [`Self::hash`] in that it returns `None` if the subnode is positioned at the
     /// child without a hash mask bit set. [`Self::hash`] panics in that case.
+    #[inline]
     pub fn maybe_hash(&self) -> Option<B256> {
         self.stack.last().and_then(|n| n.maybe_hash())
     }
 
     /// Indicates whether the children of the current node are present in the trie.
+    #[inline]
     pub fn children_are_in_trie(&self) -> bool {
         self.stack.last().is_some_and(|n| n.tree_flag())
+    }
+
+    /// Returns the next unprocessed key prefix in the trie without packing to [`B256`].
+    #[inline]
+    pub(crate) fn next_unprocessed_prefix(&self) -> Option<Nibbles> {
+        self.key().and_then(
+            |key| {
+                if self.can_skip_current_node {
+                    key.increment()
+                } else {
+                    Some(*key)
+                }
+            },
+        )
     }
 
     /// Returns the next unprocessed key in the trie along with its raw [`Nibbles`] representation.
     #[instrument(level = "trace", skip(self), ret)]
     pub fn next_unprocessed_key(&self) -> Option<(B256, Nibbles)> {
-        self.key()
-            .and_then(|key| if self.can_skip_current_node { key.increment() } else { Some(*key) })
-            .map(|key| (B256::right_padding_from(&key.pack()), key))
+        self.next_unprocessed_prefix().map(|key| (pack_nibbles_right_padded(&key), key))
     }
 
     /// Updates the skip node flag based on the walker's current state.
+    #[inline]
     fn update_skip_node(&mut self) {
-        let old = self.can_skip_current_node;
         self.can_skip_current_node = self.stack.last().is_some_and(|node| {
+            if !node.hash_flag() {
+                return false
+            }
+
+            if self.changes.contains(node.full_key()) {
+                return false
+            }
+
+            if self.walk_all_changed_branch_children &&
+                node.position().is_child() &&
+                self.changes.contains(&node.key)
+            {
+                return false
+            }
+
             // If the current key is not removed according to the [`AddedRemovedKeys`], and all of
             // its siblings are removed, then we don't want to skip it. This allows the
             // `ProofRetainer` to include this node in the returned proofs. Required to support
             // leaf removal.
-            let key_is_only_nonremoved_child =
-                self.added_removed_keys.as_ref().is_some_and(|added_removed_keys| {
-                    node.full_key_is_only_nonremoved_child(added_removed_keys.as_ref())
-                });
+            if let Some(added_removed_keys) = self.added_removed_keys.as_ref() &&
+                node.full_key_is_only_nonremoved_child(added_removed_keys.as_ref())
+            {
+                return false
+            }
 
-            trace!(
-                target: "trie::walker",
-                ?key_is_only_nonremoved_child,
-                full_key=?node.full_key(),
-                "Checked for only non-removed child",
-            );
-
-            let branch_path_matches_prefix_set = self.walk_all_changed_branch_children &&
-                node.position().is_child() &&
-                self.changes.contains(&node.key);
-
-            !self.changes.contains(node.full_key()) &&
-                !branch_path_matches_prefix_set &&
-                node.hash_flag() &&
-                !key_is_only_nonremoved_child
+            true
         });
         trace!(
             target: "trie::walker",
-            old,
             new = self.can_skip_current_node,
             last = ?self.stack.last(),
             "updated skip node flag"
@@ -253,6 +286,7 @@ impl<C: TrieCursor, K: AsRef<AddedRemovedKeys>> TrieWalker<C, K> {
             stack: vec![CursorSubNode::default()],
             can_skip_current_node: false,
             walk_all_changed_branch_children: false,
+            cursor_is_contiguous: false,
             removed_keys: None,
             added_removed_keys: Default::default(),
             #[cfg(feature = "metrics")]
@@ -262,6 +296,7 @@ impl<C: TrieCursor, K: AsRef<AddedRemovedKeys>> TrieWalker<C, K> {
         // Set up the root node of the trie in the stack, if it exists.
         if let Some((key, value)) = this.node(true)? {
             this.stack[0] = CursorSubNode::new(key, Some(value));
+            this.cursor_is_contiguous = true;
         }
 
         // Update the skip state for the root node.
@@ -275,27 +310,26 @@ impl<C: TrieCursor, K: AsRef<AddedRemovedKeys>> TrieWalker<C, K> {
     /// # Returns
     ///
     /// * `Result<(), Error>` - Unit on success or an error.
+    #[inline]
     pub fn advance(&mut self) -> Result<(), DatabaseError> {
-        if let Some(last) = self.stack.last() {
-            if !self.can_skip_current_node && self.children_are_in_trie() {
-                trace!(
-                    target: "trie::walker",
-                    position = ?last.position(),
-                    "cannot skip current node and children are in the trie"
-                );
-                // If we can't skip the current node and the children are in the trie,
-                // either consume the next node or move to the next sibling.
-                match last.position() {
-                    SubNodePosition::ParentBranch => self.move_to_next_sibling(true)?,
-                    SubNodePosition::Child(_) => self.consume_node()?,
-                }
-            } else {
-                trace!(target: "trie::walker", "can skip current node");
-                // If we can skip the current node, move to the next sibling.
-                self.move_to_next_sibling(false)?;
-            }
+        let Some(last) = self.stack.last() else { return Ok(()) };
 
-            // Update the skip node flag based on the new position in the trie.
+        let tree_flag = last.tree_flag();
+        let skip_updated = if !self.can_skip_current_node && tree_flag {
+            match last.position() {
+                SubNodePosition::ParentBranch => self.move_to_next_sibling(true)?,
+                SubNodePosition::Child(_) => self.consume_node()?,
+            }
+        } else {
+            if tree_flag {
+                self.cursor_is_contiguous = false;
+            }
+            self.move_to_next_sibling(false)?
+        };
+
+        // Update the skip node flag based on the new position in the trie, unless the node
+        // consumption already did so for the final stack state.
+        if !skip_updated {
             self.update_skip_node();
         }
 
@@ -303,9 +337,16 @@ impl<C: TrieCursor, K: AsRef<AddedRemovedKeys>> TrieWalker<C, K> {
     }
 
     /// Retrieves the current root node from the DB, seeking either the exact node or the next one.
+    #[inline]
     fn node(&mut self, exact: bool) -> Result<Option<(Nibbles, BranchNodeCompact)>, DatabaseError> {
         let key = self.key().expect("key must exist");
-        let entry = if exact { self.cursor.seek_exact(*key)? } else { self.cursor.seek(*key)? };
+        let entry = if exact {
+            self.cursor.seek_exact(*key)?
+        } else if self.cursor_is_contiguous {
+            self.cursor.seek_contiguous(*key)?
+        } else {
+            self.cursor.seek(*key)?
+        };
         #[cfg(feature = "metrics")]
         self.metrics.inc_branch_nodes_seeked();
 
@@ -317,12 +358,13 @@ impl<C: TrieCursor, K: AsRef<AddedRemovedKeys>> TrieWalker<C, K> {
     }
 
     /// Consumes the next node in the trie, updating the stack.
-    #[instrument(level = "trace", skip(self), ret)]
-    fn consume_node(&mut self) -> Result<(), DatabaseError> {
+    /// Returns `true` if `update_skip_node()` was already run for the final stack state.
+    fn consume_node(&mut self) -> Result<bool, DatabaseError> {
         let Some((key, node)) = self.node(false)? else {
             // If no next node is found, clear the stack.
             self.stack.clear();
-            return Ok(())
+            self.cursor_is_contiguous = false;
+            return Ok(false)
         };
 
         // Only the top-level cursor follows the first nibble of a newly consumed branch.
@@ -341,8 +383,8 @@ impl<C: TrieCursor, K: AsRef<AddedRemovedKeys>> TrieWalker<C, K> {
         {
             #[cfg(feature = "metrics")]
             self.metrics.inc_out_of_order_subnode(1);
-            self.move_to_next_sibling(false)?;
-            return Ok(())
+            self.cursor_is_contiguous = false;
+            return self.move_to_next_sibling(false)
         }
 
         self.remove_orphaned_descendants(
@@ -351,66 +393,58 @@ impl<C: TrieCursor, K: AsRef<AddedRemovedKeys>> TrieWalker<C, K> {
             node.tree_mask,
         )?;
 
+        self.cursor_is_contiguous = true;
+
+        // Avoid repeated stack reallocations on non-empty tries.
+        if self.stack.len() == 1 && self.stack.capacity() < 8 {
+            self.stack.reserve(7);
+        }
+
         // Create a new CursorSubNode and push it to the stack.
         let subnode = CursorSubNode::new(key, Some(node));
         let position = subnode.position();
         self.stack.push(subnode);
-        self.update_skip_node();
 
         // Delete the current node if it's included in the prefix set or it doesn't contain the root
-        // hash.
-        if (!self.can_skip_current_node || position.is_child()) &&
-            let Some((keys, key)) = self.removed_keys.as_mut().zip(self.cursor.current()?)
-        {
-            keys.insert(key);
+        // hash. `key` is already the current cursor key returned by `self.node(false)`.
+        if self.removed_keys.is_some() {
+            if position.is_child() {
+                if let Some(keys) = self.removed_keys.as_mut() {
+                    keys.insert(key);
+                }
+                return Ok(false)
+            }
+            self.update_skip_node();
+            if !self.can_skip_current_node &&
+                let Some(keys) = self.removed_keys.as_mut()
+            {
+                keys.insert(key);
+            }
+            return Ok(true)
         }
 
-        Ok(())
+        Ok(false)
     }
 
     /// Moves to the next sibling node in the trie, updating the stack.
-    #[instrument(level = "trace", skip(self), ret)]
+    /// Returns `true` if `update_skip_node()` was already run for the final stack state.
+    #[inline]
     fn move_to_next_sibling(
         &mut self,
-        allow_root_to_child_nibble: bool,
-    ) -> Result<(), DatabaseError> {
-        let Some(subnode) = self.stack.last_mut() else { return Ok(()) };
-
-        // Check if the walker needs to backtrack to the previous level in the trie during its
-        // traversal.
-        if subnode.position().is_last_child() ||
-            (subnode.position().is_parent() && !allow_root_to_child_nibble)
-        {
-            self.stack.pop();
-            self.move_to_next_sibling(false)?;
-            return Ok(())
-        }
-
-        subnode.inc_nibble();
-
-        if subnode.node.is_none() {
-            return self.consume_node()
-        }
-
-        // Find the next sibling with state.
+        mut allow_root_to_child_nibble: bool,
+    ) -> Result<bool, DatabaseError> {
         loop {
-            let position = subnode.position();
-            if subnode.state_flag() {
-                trace!(target: "trie::walker", ?position, "found next sibling with state");
-                return Ok(())
+            let Some(subnode) = self.stack.last_mut() else { return Ok(false) };
+
+            match subnode.advance_to_next_sibling(allow_root_to_child_nibble) {
+                AdvanceSibling::Found => return Ok(false),
+                AdvanceSibling::NeedsConsume => return self.consume_node(),
+                AdvanceSibling::Pop => {
+                    self.stack.pop();
+                    allow_root_to_child_nibble = false;
+                }
             }
-            if position.is_last_child() {
-                trace!(target: "trie::walker", ?position, "checked all siblings");
-                break
-            }
-            subnode.inc_nibble();
         }
-
-        // Pop the current node and move to the next sibling.
-        self.stack.pop();
-        self.move_to_next_sibling(false)?;
-
-        Ok(())
     }
 
     /// Removes stored nodes skipped by masks or extensions during recovery.
