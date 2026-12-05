@@ -10,12 +10,11 @@ use alloy_eips::{
 };
 use alloy_primitives::{BlockHash, BlockNumber, Bytes, Sealable, B128, B256, U64};
 use alloy_rpc_types_engine::{
-    BogotaPayloadFields, CancunPayloadFields, ClientVersionV1, ExecutionData,
-    ExecutionPayloadBodiesV1, ExecutionPayloadBodiesV2, ExecutionPayloadBodyV1,
-    ExecutionPayloadBodyV2, ExecutionPayloadInputV2, ExecutionPayloadSidecar, ExecutionPayloadV1,
-    ExecutionPayloadV3, ExecutionPayloadV4, ForkchoiceState, ForkchoiceUpdated,
-    ForkchoiceUpdatedResponseV2, PayloadId, PayloadStatus, PayloadStatusV2, PraguePayloadFields,
-    MAX_BYTES_PER_INCLUSION_LIST,
+    CancunPayloadFields, ClientVersionV1, ExecutionData, ExecutionPayloadBodiesV1,
+    ExecutionPayloadBodiesV2, ExecutionPayloadBodyV1, ExecutionPayloadBodyV2,
+    ExecutionPayloadInputV2, ExecutionPayloadSidecar, ExecutionPayloadV1, ExecutionPayloadV3,
+    ExecutionPayloadV4, ForkchoiceState, ForkchoiceUpdated, PayloadId, PayloadStatus,
+    PraguePayloadFields,
 };
 use jsonrpsee_core::{server::RpcModule, RpcResult};
 use reth_chainspec::EthereumHardforks;
@@ -32,7 +31,7 @@ use reth_storage_api::{
     errors::ProviderError, BalProvider, BlockReader, BlockSource, StateProviderFactory,
 };
 use reth_tasks::Runtime;
-use reth_transaction_pool::{BestTransactions, TransactionPool};
+use reth_transaction_pool::TransactionPool;
 use std::{
     sync::Arc,
     time::{Instant, SystemTime},
@@ -295,36 +294,6 @@ where
         Ok(res?)
     }
 
-    /// Handler for `engine_newPayloadV6`.
-    ///
-    /// See also <https://github.com/ethereum/execution-apis/blob/main/src/engine/bogota.md#engine_newpayloadv6>
-    pub async fn new_payload_v6(
-        &self,
-        payload: PayloadT::ExecutionData,
-    ) -> EngineApiResult<PayloadStatusV2> {
-        let payload_or_attrs = PayloadOrAttributes::<
-            '_,
-            PayloadT::ExecutionData,
-            PayloadT::PayloadAttributes,
-        >::from_execution_payload(&payload);
-        self.inner
-            .validator
-            .validate_version_specific_fields(EngineApiMessageVersion::V6, payload_or_attrs)?;
-
-        Ok(self.inner.beacon_consensus.new_payload(payload).await?.into())
-    }
-
-    /// Metrics version of `new_payload_v6`.
-    pub async fn new_payload_v6_metered(
-        &self,
-        payload: PayloadT::ExecutionData,
-    ) -> EngineApiResult<PayloadStatusV2> {
-        let start = Instant::now();
-        let result = Self::new_payload_v6(self, payload).await;
-        self.inner.metrics.latency.new_payload_v6.record(start.elapsed());
-        result
-    }
-
     /// Returns whether the engine accepts execution requests hash.
     pub fn accept_execution_requests_hash(&self) -> bool {
         self.inner.accept_execution_requests_hash
@@ -445,66 +414,6 @@ where
         let res = Self::fork_choice_updated_v4(self, state, payload_attrs, custody_columns).await;
         self.inner.metrics.latency.fork_choice_updated_v4.record(start.elapsed());
         res
-    }
-
-    /// Handler for `engine_forkchoiceUpdatedV5`.
-    ///
-    /// See also <https://github.com/ethereum/execution-apis/blob/main/src/engine/bogota.md#engine_forkchoiceupdatedv5>
-    pub async fn fork_choice_updated_v5(
-        &self,
-        state: ForkchoiceState,
-        payload_attrs: Option<EngineT::PayloadAttributes>,
-        custody_columns: Option<B128>,
-    ) -> EngineApiResult<ForkchoiceUpdatedResponseV2> {
-        if let Some(custody_columns) = custody_columns {
-            self.inner.cell_custody.set(BlobCellMask::new(custody_columns));
-        }
-
-        // Todo: Validate IL and populate `inclusion_list_satisfied` properly and test.
-        Ok(self
-            .validate_and_execute_forkchoice(EngineApiMessageVersion::V5, state, payload_attrs)
-            .await?
-            .into())
-    }
-
-    /// Metrics version of `fork_choice_updated_v5`
-    pub async fn fork_choice_updated_v5_metered(
-        &self,
-        state: ForkchoiceState,
-        payload_attrs: Option<EngineT::PayloadAttributes>,
-        custody_columns: Option<B128>,
-    ) -> EngineApiResult<ForkchoiceUpdatedResponseV2> {
-        let start = Instant::now();
-        let res = Self::fork_choice_updated_v5(self, state, payload_attrs, custody_columns).await;
-        self.inner.metrics.latency.fork_choice_updated_v5.record(start.elapsed());
-        res
-    }
-
-    /// Builds an EIP-7805 inclusion list from the local transaction pool.
-    pub fn get_inclusion_list_v1(&self) -> EngineApiResult<Vec<Bytes>> {
-        let mut total_size = 0;
-        let mut inclusion_list = Vec::new();
-
-        for pool_tx in self.inner.tx_pool.best_transactions().without_blobs().without_updates() {
-            let encoded = pool_tx.encoded_2718_consensus();
-            let new_size = total_size + encoded.len();
-            if new_size > MAX_BYTES_PER_INCLUSION_LIST as usize {
-                break
-            }
-
-            total_size = new_size;
-            inclusion_list.push(encoded);
-        }
-
-        Ok(inclusion_list)
-    }
-
-    /// Metrics version of `get_inclusion_list_v1`.
-    pub fn get_inclusion_list_v1_metered(&self) -> EngineApiResult<Vec<Bytes>> {
-        let start = Instant::now();
-        let result = Self::get_inclusion_list_v1(self);
-        self.inner.metrics.latency.get_inclusion_list_v1.record(start.elapsed());
-        result
     }
 
     /// Helper function for retrieving the build payload by id.
@@ -1473,36 +1382,6 @@ where
         self.new_payload_v5_metered(payload).await
     }
 
-    /// Handler for `engine_newPayloadV6`.
-    ///
-    /// See also <https://github.com/ethereum/execution-apis/blob/main/src/engine/bogota.md#engine_newpayloadv6>
-    async fn new_payload_v6(
-        &self,
-        payload: ExecutionPayloadV4,
-        versioned_hashes: Vec<B256>,
-        parent_beacon_block_root: B256,
-        execution_requests: RequestsOrHash,
-        inclusion_list_transactions: Vec<Bytes>,
-    ) -> RpcResult<PayloadStatusV2> {
-        trace!(target: "rpc::engine", "Serving engine_newPayloadV6");
-        if execution_requests.is_hash() && !self.inner.accept_execution_requests_hash {
-            return Err(EngineApiError::UnexpectedRequestsHash.into());
-        }
-
-        let payload = ExecutionData {
-            payload: payload.into(),
-            sidecar: ExecutionPayloadSidecar::v6(
-                CancunPayloadFields { versioned_hashes, parent_beacon_block_root },
-                PraguePayloadFields { requests: execution_requests },
-                BogotaPayloadFields { inclusion_list_transactions },
-            ),
-        };
-
-        // TODO: perform structural validation of the inclusion list transactions and populate
-        // `inclusion_list_satisfied` for VALID payloads
-        Ok(self.new_payload_v6_metered(payload).await?)
-    }
-
     /// Handler for `engine_forkchoiceUpdatedV1`
     /// See also <https://github.com/ethereum/execution-apis/blob/3d627c95a4d3510a8187dd02e0250ecb4331d27e/src/engine/paris.md#engine_forkchoiceupdatedv1>
     ///
@@ -1551,21 +1430,6 @@ where
         trace!(target: "rpc::engine", "Serving engine_forkchoiceUpdatedV4");
         Ok(self
             .fork_choice_updated_v4_metered(fork_choice_state, payload_attributes, custody_columns)
-            .await?)
-    }
-
-    /// Handler for `engine_forkchoiceUpdatedV5`.
-    ///
-    /// See also <https://github.com/ethereum/execution-apis/blob/main/src/engine/bogota.md#engine_forkchoiceupdatedv5>
-    async fn fork_choice_updated_v5(
-        &self,
-        fork_choice_state: ForkchoiceState,
-        payload_attributes: Option<EngineT::PayloadAttributes>,
-        custody_columns: Option<B128>,
-    ) -> RpcResult<ForkchoiceUpdatedResponseV2> {
-        trace!(target: "rpc::engine", "Serving engine_forkchoiceUpdatedV5");
-        Ok(self
-            .fork_choice_updated_v5_metered(fork_choice_state, payload_attributes, custody_columns)
             .await?)
     }
 
@@ -1667,14 +1531,6 @@ where
     ) -> RpcResult<EngineT::ExecutionPayloadEnvelopeV6> {
         trace!(target: "rpc::engine", "Serving engine_getPayloadV6");
         Ok(self.get_payload_v6_metered(payload_id).await?)
-    }
-
-    /// Handler for `engine_getInclusionListV1`.
-    ///
-    /// See also <https://github.com/ethereum/execution-apis/pull/609>.
-    async fn get_inclusion_list_v1(&self) -> RpcResult<Vec<Bytes>> {
-        trace!(target: "rpc::engine", "Serving engine_getInclusionListV1");
-        Ok(self.get_inclusion_list_v1_metered()?)
     }
 
     /// Handler for `engine_getPayloadBodiesByHashV1`
@@ -1864,7 +1720,7 @@ struct EngineApiInner<Provider, PayloadT: PayloadTypes, Pool, Validator, ChainSp
 mod tests {
     use super::*;
     use crate::error::UNSUPPORTED_FORK_CODE;
-    use alloy_eips::{eip7685::Requests, Encodable2718, NumHash};
+    use alloy_eips::{eip7685::Requests, NumHash};
     use alloy_primitives::{Address, Bytes, B256};
     use alloy_rpc_types_engine::{
         ClientCode, ClientVersionV1, ExecutionPayloadV2, PayloadAttributes, PayloadStatusEnum,
@@ -1874,45 +1730,18 @@ mod tests {
     use reth_chainspec::{ChainSpec, ChainSpecBuilder, MAINNET};
     use reth_engine_primitives::{BeaconEngineMessage, OnForkChoiceUpdated};
     use reth_ethereum_engine_primitives::EthEngineTypes;
-    use reth_ethereum_primitives::{Block, TransactionSigned};
+    use reth_ethereum_primitives::Block;
     use reth_network_api::{
         noop::NoopNetwork, EthProtocolInfo, NetworkError, NetworkInfo, NetworkStatus,
     };
     use reth_node_ethereum::EthereumEngineValidator;
     use reth_payload_builder::test_utils::spawn_test_payload_service;
     use reth_payload_primitives::EngineObjectValidationError;
-    use reth_primitives_traits::SignedTransaction;
     use reth_provider::{test_utils::MockEthProvider, BalStoreHandle, InMemoryBalStore, RawBal};
     use reth_tasks::Runtime;
-    use reth_transaction_pool::{
-        blobstore::InMemoryBlobStore,
-        noop::NoopTransactionPool,
-        test_utils::{OkValidator, TransactionBuilder},
-        CoinbaseTipOrdering, EthPooledTransaction, Pool, PoolTransaction, TransactionOrigin,
-    };
+    use reth_transaction_pool::noop::NoopTransactionPool;
     use std::time::Duration;
     use tokio::sync::mpsc::{error::TryRecvError, unbounded_channel, UnboundedReceiver};
-
-    type EthTestPool = Pool<
-        OkValidator<EthPooledTransaction>,
-        CoinbaseTipOrdering<EthPooledTransaction>,
-        InMemoryBlobStore,
-    >;
-
-    fn eth_test_pool() -> EthTestPool {
-        Pool::new(
-            OkValidator::default(),
-            CoinbaseTipOrdering::default(),
-            InMemoryBlobStore::default(),
-            Default::default(),
-        )
-    }
-
-    fn pooled_transaction(transaction: TransactionSigned) -> EthPooledTransaction {
-        let transaction = transaction.try_into_recovered().unwrap();
-        let encoded_length = transaction.encode_2718_len();
-        EthPooledTransaction::new(transaction, encoded_length)
-    }
 
     fn setup_engine_api() -> (
         EngineApiTestHandle,
@@ -1924,19 +1753,7 @@ mod tests {
             ChainSpec,
         >,
     ) {
-        setup_engine_api_with_pool(NoopTransactionPool::default())
-    }
-
-    fn setup_engine_api_with_pool<Pool>(
-        tx_pool: Pool,
-    ) -> (
-        EngineApiTestHandle,
-        EngineApi<Arc<MockEthProvider>, EthEngineTypes, Pool, EthereumEngineValidator, ChainSpec>,
-    )
-    where
-        Pool: TransactionPool + 'static,
-    {
-        setup_engine_api_with_provider(tx_pool, MockEthProvider::default())
+        setup_engine_api_with_provider(NoopTransactionPool::default(), MockEthProvider::default())
     }
 
     fn setup_engine_api_with_provider<Pool>(
@@ -2019,122 +1836,6 @@ mod tests {
         let (_, api) = setup_engine_api();
         let res = api.get_client_version_v1(client.clone());
         assert_eq!(res.unwrap(), vec![client]);
-    }
-
-    #[tokio::test]
-    async fn get_inclusion_list_v1_stops_at_size_limit() {
-        let pool = eth_test_pool();
-        let first = pooled_transaction(
-            TransactionBuilder::default()
-                .max_fee_per_gas(3_000_000_000u128)
-                .input(vec![0; 4_200])
-                .into_legacy(),
-        );
-        let second = pooled_transaction(
-            TransactionBuilder::default()
-                .max_fee_per_gas(2_000_000_000u128)
-                .input(vec![0; 4_200])
-                .into_legacy(),
-        );
-        let third = pooled_transaction(
-            TransactionBuilder::default().max_fee_per_gas(1_000_000_000u128).into_legacy(),
-        );
-        let expected = first.encoded_2718_consensus();
-
-        pool.add_transaction(TransactionOrigin::External, first).await.unwrap();
-        pool.add_transaction(TransactionOrigin::External, second).await.unwrap();
-        pool.add_transaction(TransactionOrigin::External, third).await.unwrap();
-        let (_, api) = setup_engine_api_with_pool(pool);
-
-        let res = EngineApiServer::get_inclusion_list_v1(&api).await.unwrap();
-        assert_eq!(res, vec![expected]);
-        assert!(
-            res.iter().map(|tx| tx.len()).sum::<usize>() <= MAX_BYTES_PER_INCLUSION_LIST as usize
-        );
-    }
-
-    /// Signs candidate transactions because signature lengths affect the final encoded size.
-    fn inclusion_list_transaction(size: usize, typed: bool, fee: u128) -> EthPooledTransaction {
-        for input_size in size.saturating_sub(256)..size {
-            let builder = TransactionBuilder::default()
-                .signer(B256::with_last_byte(if typed { 2 } else { 1 }))
-                .max_fee_per_gas(fee)
-                .max_priority_fee_per_gas(fee)
-                .input(vec![0; input_size]);
-            let transaction = if typed { builder.into_eip1559() } else { builder.into_legacy() };
-            if transaction.encode_2718_len() == size {
-                return pooled_transaction(transaction)
-            }
-        }
-        panic!("could not construct a transaction of {size} bytes")
-    }
-
-    #[tokio::test]
-    async fn get_inclusion_list_v1_transaction_byte_boundaries() {
-        let limit = MAX_BYTES_PER_INCLUSION_LIST as usize;
-        for typed in [false, true] {
-            for size in [limit - 3, limit, limit + 1] {
-                let pool = eth_test_pool();
-                let transaction = inclusion_list_transaction(size, typed, 3_000_000_000);
-                let encoded = transaction.encoded_2718_consensus();
-                assert_eq!(encoded.len(), size);
-                pool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
-                let (_, api) = setup_engine_api_with_pool(pool);
-
-                let res = EngineApiServer::get_inclusion_list_v1(&api).await.unwrap();
-                let expected = if size <= limit { vec![encoded] } else { vec![] };
-                assert_eq!(res, expected, "typed={typed}, size={size}");
-                assert!(res.iter().all(|tx| !tx.is_empty()));
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn get_inclusion_list_v1_cumulative_transaction_byte_boundaries() {
-        let limit = MAX_BYTES_PER_INCLUSION_LIST as usize;
-        for extra in [0, 1] {
-            let pool = eth_test_pool();
-            let first = inclusion_list_transaction(limit / 2, false, 3_000_000_000);
-            let second = inclusion_list_transaction(limit / 2 + extra, true, 2_000_000_000);
-            let mut expected =
-                vec![first.encoded_2718_consensus(), second.encoded_2718_consensus()];
-            assert_eq!(expected.iter().map(|tx| tx.len()).sum::<usize>(), limit + extra);
-            if extra != 0 {
-                expected.pop();
-            }
-            pool.add_transaction(TransactionOrigin::External, first).await.unwrap();
-            pool.add_transaction(TransactionOrigin::External, second).await.unwrap();
-            let (_, api) = setup_engine_api_with_pool(pool);
-
-            let res = EngineApiServer::get_inclusion_list_v1(&api).await.unwrap();
-            assert_eq!(res, expected);
-            assert!(res.iter().all(|tx| !tx.is_empty()));
-        }
-    }
-
-    #[tokio::test]
-    async fn get_inclusion_list_v1_excludes_blob_transactions() {
-        let pool = eth_test_pool();
-        let blob = pooled_transaction(
-            TransactionBuilder::default()
-                .max_fee_per_gas(2_000_000_000u128)
-                .max_priority_fee_per_gas(1_000_000_000u128)
-                .into_eip4844(),
-        );
-        let non_blob = pooled_transaction(
-            TransactionBuilder::default()
-                .max_fee_per_gas(1_000_000_000u128)
-                .max_priority_fee_per_gas(1_000_000_000u128)
-                .into_eip1559(),
-        );
-        let expected = non_blob.encoded_2718_consensus();
-
-        pool.add_transaction(TransactionOrigin::External, blob).await.unwrap();
-        pool.add_transaction(TransactionOrigin::External, non_blob).await.unwrap();
-        let (_, api) = setup_engine_api_with_pool(pool);
-
-        let res = EngineApiServer::get_inclusion_list_v1(&api).await.unwrap();
-        assert_eq!(res, vec![expected]);
     }
 
     #[tokio::test]
@@ -2454,26 +2155,6 @@ mod tests {
 
         let err = api
             .new_payload_v5(complete_amsterdam_execution_data())
-            .await
-            .expect_err("pre-Amsterdam payload must be rejected");
-        assert_matches!(
-            err,
-            EngineApiError::EngineObjectValidationError(
-                EngineObjectValidationError::UnsupportedFork
-            )
-        );
-        let err = ErrorObject::from(err);
-        assert_eq!(err.code(), UNSUPPORTED_FORK_CODE);
-
-        assert!(handle.from_api.try_recv().is_err(), "rejected payload must not reach the engine");
-    }
-
-    #[tokio::test]
-    async fn new_payload_v6_rejects_pre_amsterdam_payloads() {
-        let (mut handle, api) = setup_pre_amsterdam_engine_api();
-
-        let err = api
-            .new_payload_v6(complete_amsterdam_execution_data())
             .await
             .expect_err("pre-Amsterdam payload must be rejected");
         assert_matches!(
@@ -3005,78 +2686,66 @@ mod tests {
         let (mut handle, api) = setup_engine_api();
         assert!(!handle.chain_spec.is_shanghai_active_at_timestamp(0));
 
-        let errors = tokio::time::timeout(Duration::from_secs(1), async {
-            [
-                api.new_payload_v5(complete_amsterdam_execution_data()).await.unwrap_err(),
-                api.new_payload_v6(complete_amsterdam_execution_data()).await.unwrap_err(),
-            ]
-        })
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            api.new_payload_v5(complete_amsterdam_execution_data()),
+        )
         .await
-        .expect("payload validation must complete without reaching the engine");
+        .expect("payload validation must complete without reaching the engine")
+        .unwrap_err();
 
-        for error in errors {
-            assert_matches!(
-                error,
-                EngineApiError::EngineObjectValidationError(
-                    EngineObjectValidationError::UnsupportedFork
-                )
-            );
-            assert_eq!(ErrorObject::from(error).code(), UNSUPPORTED_FORK_CODE);
-        }
+        assert_matches!(
+            error,
+            EngineApiError::EngineObjectValidationError(
+                EngineObjectValidationError::UnsupportedFork
+            )
+        );
+        assert_eq!(ErrorObject::from(error).code(), UNSUPPORTED_FORK_CODE);
         assert_matches!(handle.from_api.try_recv(), Err(TryRecvError::Empty));
     }
 
     #[tokio::test]
     async fn fcu_rejects_pre_shanghai_timestamps() {
-        for version in [EngineApiMessageVersion::V4, EngineApiMessageVersion::V5] {
-            let (mut handle, api) = setup_engine_api();
-            assert!(!handle.chain_spec.is_shanghai_active_at_timestamp(1));
-            let state = ForkchoiceState::same_hash(B256::repeat_byte(0x55));
-            let attributes = PayloadAttributes {
-                timestamp: 1,
-                withdrawals: Some(vec![]),
-                parent_beacon_block_root: Some(B256::ZERO),
-                slot_number: Some(1),
-                target_gas_limit: Some(30_000_000),
-                ..Default::default()
-            };
-            let api_task = tokio::spawn(async move {
-                match version {
-                    EngineApiMessageVersion::V4 => {
-                        api.fork_choice_updated_v4(state, Some(attributes), None).await.map(|_| ())
-                    }
-                    EngineApiMessageVersion::V5 => {
-                        api.fork_choice_updated_v5(state, Some(attributes), None).await.map(|_| ())
-                    }
-                    _ => unreachable!(),
-                }
-            });
-
-            let request = tokio::time::timeout(Duration::from_secs(1), handle.from_api.recv())
-                .await
-                .expect("timed out waiting for forkchoiceUpdated request")
-                .expect("expected forkchoiceUpdated request");
-            let BeaconEngineMessage::ForkchoiceUpdated { payload_attrs, tx, .. } = request else {
-                panic!("unexpected engine message: {request:?}");
-            };
-            assert!(payload_attrs.is_none());
-            tx.send(Ok(OnForkChoiceUpdated::valid(PayloadStatus::from_status(
-                PayloadStatusEnum::Valid,
-            ))))
-            .expect("send valid response");
-
-            let error = tokio::time::timeout(Duration::from_secs(1), api_task)
-                .await
-                .expect("forkchoiceUpdated must complete after the engine response")
-                .expect("api task should not panic")
-                .unwrap_err();
-            assert_matches!(
-                error,
-                EngineApiError::EngineObjectValidationError(
-                    EngineObjectValidationError::UnsupportedFork
-                )
+        let (mut handle, api) = setup_engine_api();
+        assert!(!handle.chain_spec.is_shanghai_active_at_timestamp(1));
+        let state = ForkchoiceState::same_hash(B256::repeat_byte(0x55));
+        let attributes = PayloadAttributes {
+            timestamp: 1,
+            withdrawals: Some(vec![]),
+            parent_beacon_block_root: Some(B256::ZERO),
+            slot_number: Some(1),
+            target_gas_limit: Some(30_000_000),
+            ..Default::default()
+        };
+        let api_task =
+            tokio::spawn(
+                async move { api.fork_choice_updated_v4(state, Some(attributes), None).await },
             );
-            assert_eq!(ErrorObject::from(error).code(), UNSUPPORTED_FORK_CODE);
-        }
+
+        let request = tokio::time::timeout(Duration::from_secs(1), handle.from_api.recv())
+            .await
+            .expect("timed out waiting for forkchoiceUpdated request")
+            .expect("expected forkchoiceUpdated request");
+        let BeaconEngineMessage::ForkchoiceUpdated { payload_attrs, tx, .. } = request else {
+            panic!("unexpected engine message: {request:?}");
+        };
+        assert!(payload_attrs.is_none());
+        tx.send(Ok(OnForkChoiceUpdated::valid(PayloadStatus::from_status(
+            PayloadStatusEnum::Valid,
+        ))))
+        .expect("send valid response");
+
+        let error = tokio::time::timeout(Duration::from_secs(1), api_task)
+            .await
+            .expect("forkchoiceUpdated must complete after the engine response")
+            .expect("api task should not panic")
+            .unwrap_err();
+        assert_matches!(
+            error,
+            EngineApiError::EngineObjectValidationError(
+                EngineObjectValidationError::UnsupportedFork
+            )
+        );
+        assert_eq!(ErrorObject::from(error).code(), UNSUPPORTED_FORK_CODE);
     }
 }
