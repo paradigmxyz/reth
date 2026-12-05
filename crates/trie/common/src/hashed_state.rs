@@ -1,6 +1,7 @@
 use crate::{
     bundle_state::BundleAccount,
     prefix_set::{PrefixSetMut, TriePrefixSetsMut},
+    sort::sort_b256_entries,
     utils::{extend_sorted_vec, kway_merge_disjoint_sorted, kway_merge_sorted},
     KeyHasher, MultiProofTargets, Nibbles,
 };
@@ -116,7 +117,9 @@ impl HashedPostState {
         let mut storage_prefix_sets =
             HashMap::with_capacity_and_hasher(self.storages.len(), Default::default());
         for (hashed_address, hashed_storage) in &self.storages {
-            account_prefix_set.insert(Nibbles::unpack(hashed_address));
+            if !self.accounts.contains_key(hashed_address) {
+                account_prefix_set.insert(Nibbles::unpack(hashed_address));
+            }
             storage_prefix_sets.insert(*hashed_address, hashed_storage.construct_prefix_set());
         }
 
@@ -261,7 +264,7 @@ impl HashedPostState {
     /// Converts hashed post state into [`HashedPostStateSorted`].
     pub fn into_sorted(self) -> HashedPostStateSorted {
         let mut accounts: Vec<_> = self.accounts.into_iter().collect();
-        accounts.sort_unstable_by_key(|(address, _)| *address);
+        sort_b256_entries(&mut accounts);
 
         let storages = self
             .storages
@@ -277,7 +280,7 @@ impl HashedPostState {
     #[allow(clippy::clone_on_copy)]
     pub fn clone_into_sorted(&self) -> HashedPostStateSorted {
         let mut accounts: Vec<_> = self.accounts.iter().map(|(&k, v)| (k, v.clone())).collect();
-        accounts.sort_unstable_by_key(|(address, _)| *address);
+        sort_b256_entries(&mut accounts);
 
         let storages = self
             .storages
@@ -409,7 +412,7 @@ impl HashedStorage {
     /// Converts hashed storage into [`HashedStorageSorted`].
     pub fn into_sorted(self) -> HashedStorageSorted {
         let mut storage_slots: Vec<_> = self.storage.into_iter().collect();
-        storage_slots.sort_unstable_by_key(|(key, _)| *key);
+        sort_b256_entries(&mut storage_slots);
 
         HashedStorageSorted { storage_slots }
     }
@@ -418,7 +421,7 @@ impl HashedStorage {
     /// More efficient than `.clone().into_sorted()` as it avoids cloning `HashMap` metadata.
     pub fn clone_into_sorted(&self) -> HashedStorageSorted {
         let mut storage_slots: Vec<_> = self.storage.iter().map(|(&k, &v)| (k, v)).collect();
-        storage_slots.sort_unstable_by_key(|(key, _)| *key);
+        sort_b256_entries(&mut storage_slots);
 
         HashedStorageSorted { storage_slots }
     }
@@ -468,32 +471,55 @@ impl HashedPostStateSorted {
     /// The prefix sets contain the hashed account and storage keys that have been changed in the
     /// post state.
     pub fn construct_prefix_sets(&self) -> TriePrefixSetsMut {
-        let mut account_prefix_set = PrefixSetMut::with_capacity(self.accounts.len());
+        // Ensure account trie covers storage overlays even if the account is not updated. Merge
+        // these addresses into the sorted accounts so the account keys stay sorted and unique,
+        // which lets `PrefixSetMut::freeze` skip sorting.
+        let mut storage_only_addresses: Vec<B256> = self
+            .storages
+            .keys()
+            .filter(|address| {
+                self.accounts
+                    .binary_search_by(|(hashed_address, _)| hashed_address.cmp(address))
+                    .is_err()
+            })
+            .copied()
+            .collect();
+        storage_only_addresses.sort_unstable();
+        let mut storage_only_addresses = storage_only_addresses.into_iter().peekable();
+
+        let mut account_keys =
+            Vec::with_capacity(self.accounts.len() + storage_only_addresses.len());
         let mut destroyed_accounts = HashSet::default();
         for (hashed_address, account) in &self.accounts {
-            account_prefix_set.insert(Nibbles::unpack(hashed_address));
+            while let Some(address) = storage_only_addresses.next_if(|a| a < hashed_address) {
+                account_keys.push(Nibbles::unpack(address));
+            }
+            account_keys.push(Nibbles::unpack(hashed_address));
             if account.is_none() {
                 destroyed_accounts.insert(*hashed_address);
             }
         }
+        account_keys.extend(storage_only_addresses.map(Nibbles::unpack));
 
-        let mut storage_prefix_sets =
-            B256Map::with_capacity_and_hasher(self.storages.len(), Default::default());
-        for (hashed_address, hashed_storage) in &self.storages {
-            // Ensure account trie covers storage overlays even if account map is empty.
-            account_prefix_set.insert(Nibbles::unpack(hashed_address));
-            let mut prefix_set = PrefixSetMut::with_capacity(hashed_storage.storage_slots.len());
-            prefix_set.extend_keys(
-                hashed_storage
-                    .storage_slots
-                    .iter()
-                    .map(|(hashed_slot, _)| Nibbles::unpack(hashed_slot)),
-            );
+        let storage_prefix_sets = self
+            .storages
+            .iter()
+            .map(|(hashed_address, hashed_storage)| {
+                let prefix_set = PrefixSetMut::from(
+                    hashed_storage
+                        .storage_slots
+                        .iter()
+                        .map(|(hashed_slot, _)| Nibbles::unpack(hashed_slot)),
+                );
+                (*hashed_address, prefix_set)
+            })
+            .collect();
 
-            storage_prefix_sets.insert(*hashed_address, prefix_set);
+        TriePrefixSetsMut {
+            account_prefix_set: PrefixSetMut::from(account_keys),
+            storage_prefix_sets,
+            destroyed_accounts,
         }
-
-        TriePrefixSetsMut { account_prefix_set, storage_prefix_sets, destroyed_accounts }
     }
 
     /// Extends this state with contents of another sorted state.
