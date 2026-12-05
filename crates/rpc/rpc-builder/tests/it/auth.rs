@@ -115,7 +115,6 @@ async fn test_basic_engine_calls(client: &RpcClient) {
     client
         .request::<_, Value>("engine_getPayloadV2", (PayloadId::new([0, 0, 0, 0, 0, 0, 0, 0]),))
         .await;
-    client.request_noparams::<Value>("engine_getInclusionListV1").await;
     client.request::<_, Value>("engine_getPayloadBodiesByHashV1", (Vec::<BlockHash>::new(),)).await;
     client
         .request::<_, Value>("engine_getPayloadBodiesByRangeV1", (U64::ZERO, U64::from(1u64)))
