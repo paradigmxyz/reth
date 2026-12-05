@@ -482,6 +482,26 @@ mod tests {
     }
 
     #[reth_concurrency::test]
+    async fn send_transaction_rejects_fee_cap_overflow() {
+        let eth_api = mock_eth_api(Default::default());
+        let signers = DevSigner::random_signers(1);
+        let from = signers[0].accounts()[0];
+        eth_api.signers().write().extend(signers);
+
+        let request = TransactionRequest {
+            from: Some(from),
+            to: Some(Address::ZERO.into()),
+            nonce: Some(0),
+            max_priority_fee_per_gas: Some(u128::MAX),
+            ..Default::default()
+        };
+        let error = eth_api.send_transaction_request(request).await.unwrap_err().into_rpc_err();
+        assert_eq!(error.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
+        assert_eq!(error.message(), "maxFeePerGas overflow");
+        assert!(eth_api.pool().is_empty());
+    }
+
+    #[reth_concurrency::test]
     async fn send_transaction_rejects_mismatched_chain_id() {
         let signers = DevSigner::random_signers(1);
         let address = signers[0].accounts()[0];
@@ -833,5 +853,45 @@ mod tests {
             filled.tx.max_fee_per_blob_gas().is_none(),
             "max_fee_per_blob_gas should not be set for non-blob tx"
         );
+    }
+
+    #[reth_concurrency::test]
+    async fn test_fill_transaction_fee_cap_boundaries() {
+        for (base_fee, tip, max_fee, expected_fee) in [
+            (0, u128::MAX, None, Some(u128::MAX)),
+            (1, u128::MAX - 2, None, Some(u128::MAX)),
+            (1, u128::MAX - 1, None, None),
+            (1, u128::MAX, None, None),
+            (u64::MAX, u128::MAX - 2 * u128::from(u64::MAX), None, Some(u128::MAX)),
+            (u64::MAX, u128::MAX, None, None),
+            (1, u128::MAX, Some(u128::MAX), Some(u128::MAX)),
+        ] {
+            let eth_api = mock_eth_api(Default::default());
+            eth_api.provider().add_block(
+                B256::repeat_byte(1),
+                Block::new(
+                    Header { number: 1, base_fee_per_gas: Some(base_fee), ..Default::default() },
+                    Default::default(),
+                ),
+            );
+            let request = TransactionRequest {
+                to: Some(Address::ZERO.into()),
+                nonce: Some(0),
+                gas: Some(21_000),
+                max_priority_fee_per_gas: Some(tip),
+                max_fee_per_gas: max_fee,
+                ..Default::default()
+            };
+            let result = eth_api.fill_transaction(request).await;
+            if let Some(expected_fee) = expected_fee {
+                let filled = result.unwrap();
+                assert_eq!(filled.tx.max_fee_per_gas(), expected_fee);
+                assert_eq!(filled.tx.max_priority_fee_per_gas(), Some(tip));
+            } else {
+                let error = result.unwrap_err().into_rpc_err();
+                assert_eq!(error.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
+                assert_eq!(error.message(), "maxFeePerGas overflow");
+            }
+        }
     }
 }
