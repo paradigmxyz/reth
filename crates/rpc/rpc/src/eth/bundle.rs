@@ -772,7 +772,7 @@ mod tests {
 
     /// A bundle on the last pre-London state runs in the first London block, so it accepts
     /// EIP-1559 transactions and pays the coinbase only the tip.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test]
     async fn call_bundle_uses_next_block_fork_rules() {
         let mut rng = generators::rng();
         let key = generate_key(&mut rng);
