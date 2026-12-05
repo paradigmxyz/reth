@@ -23,6 +23,7 @@ use reth_rpc_eth_api::{
     helpers::EthSubscriptions, pubsub::EthPubSubApiServer, RpcConvert, RpcLog, RpcNodeCore,
     RpcTransaction,
 };
+use reth_rpc_eth_types::LogFilterLimits;
 use reth_rpc_server_types::result::{internal_rpc_err, invalid_params_rpc_err};
 use reth_storage_api::BlockNumReader;
 use reth_tasks::Runtime;
@@ -50,8 +51,10 @@ const PER_BLOCK_FEED_CAPACITY: usize = 256;
 /// This handles `eth_subscribe` RPC calls.
 #[derive(Clone)]
 pub struct EthPubSub<Eth> {
-    /// All nested fields bundled together.
+    /// Shared subscription state.
     inner: Arc<EthPubSubInner<Eth>>,
+    /// Address and per-topic limits checked before accepting a log subscription.
+    log_filter_limits: LogFilterLimits,
 }
 
 // === impl EthPubSub ===
@@ -61,7 +64,13 @@ impl<Eth> EthPubSub<Eth> {
     pub fn new(eth_api: Eth, subscription_task_spawner: Runtime) -> Self {
         let inner =
             EthPubSubInner { eth_api, subscription_task_spawner, feeds: SharedFeeds::default() };
-        Self { inner: Arc::new(inner) }
+        Self { inner: Arc::new(inner), log_filter_limits: LogFilterLimits::default() }
+    }
+
+    /// Sets the address and per-topic limits checked before accepting a log subscription.
+    pub const fn with_log_filter_limits(mut self, limits: LogFilterLimits) -> Self {
+        self.log_filter_limits = limits;
+        self
     }
 }
 
@@ -104,8 +113,11 @@ where
         kind: SubscriptionKind,
         params: Option<Params>,
     ) -> Result<(), ErrorObject<'static>> {
-        self.run_subscription(ready(Ok(accepted_sink)), Subscription::from_params(kind, params)?)
-            .await
+        self.run_subscription(
+            ready(Ok(accepted_sink)),
+            Subscription::from_params(kind, params, self.log_filter_limits)?,
+        )
+        .await
     }
 
     async fn run_subscription(
@@ -275,7 +287,7 @@ where
         kind: SubscriptionKind,
         params: Option<Params>,
     ) -> jsonrpsee::core::SubscriptionResult {
-        let subscription = match Subscription::from_params(kind, params) {
+        let subscription = match Subscription::from_params(kind, params, self.log_filter_limits) {
             Ok(subscription) => subscription,
             Err(err) => {
                 pending.reject(err).await;
@@ -578,12 +590,16 @@ impl Subscription {
     fn from_params(
         kind: SubscriptionKind,
         params: Option<Params>,
+        limits: LogFilterLimits,
     ) -> Result<Self, ErrorObject<'static>> {
         match (kind, params.unwrap_or_default()) {
             (SubscriptionKind::NewHeads, _) => Ok(Self::NewHeads),
             // Alloy decodes an object with `transactionHashes` as receipt params and drops its
             // `address` and `topics`, so it is rejected instead of being served as every log.
-            (SubscriptionKind::Logs, Params::Logs(filter)) => Ok(Self::Logs(filter)),
+            (SubscriptionKind::Logs, Params::Logs(filter)) => {
+                limits.ensure_valid(&filter)?;
+                Ok(Self::Logs(filter))
+            }
             (SubscriptionKind::Logs, Params::None) => Ok(Self::Logs(Box::default())),
             (SubscriptionKind::NewPendingTransactions, Params::Bool(true)) => {
                 Ok(Self::FullPendingTransactions)
@@ -610,6 +626,7 @@ mod tests {
     use super::*;
     use crate::EthApiBuilder;
     use alloy_consensus::Transaction as _;
+    use alloy_primitives::Address;
     use futures::stream;
     use jsonrpsee::{
         server::{
@@ -861,12 +878,45 @@ mod tests {
         let params =
             serde_json::from_value(serde_json::json!({"transactionHashes": [hash], "foo": 1}))
                 .unwrap();
-        let Subscription::TransactionReceipts(filter) =
-            Subscription::from_params(SubscriptionKind::TransactionReceipts, Some(params)).unwrap()
-        else {
+        let Subscription::TransactionReceipts(filter) = Subscription::from_params(
+            SubscriptionKind::TransactionReceipts,
+            Some(params),
+            LogFilterLimits::default(),
+        )
+        .unwrap() else {
             panic!("expected a transaction receipts subscription");
         };
         assert_eq!(filter.transaction_hashes, Some(vec![hash]));
+    }
+
+    #[tokio::test]
+    async fn log_subscription_value_limits() {
+        let pubsub = test_pubsub(test_provider().0, testing_pool()).with_log_filter_limits(
+            LogFilterLimits { max_addresses: Some(1), max_topics: Some(2) },
+        );
+        let module = pubsub.into_rpc().remove_context();
+        let addresses = [Address::repeat_byte(1), Address::repeat_byte(2)];
+        let topics = [TxHash::repeat_byte(1), TxHash::repeat_byte(2), TxHash::repeat_byte(3)];
+        let filter = Filter::new().address(addresses[0]).topic1(topics[..2].to_vec());
+        let params = serde_json::to_string(&serde_json::json!(["logs", filter])).unwrap();
+        let (id, _notifications) = subscribe(&module, &params).await;
+        unsubscribe(&module, &id).await;
+
+        for (filter, message) in [
+            (filter.clone().address(addresses.to_vec()), "query exceeds max addresses 1"),
+            (filter.topic1(topics.to_vec()), "query exceeds max topics per position 2"),
+        ] {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "eth_subscribe", "params": ["logs", filter],
+            });
+            let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&response).unwrap(),
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "error": { "code": -32602, "message": message },
+                })
+            );
+        }
     }
 
     #[tokio::test]

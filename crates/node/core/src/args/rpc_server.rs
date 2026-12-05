@@ -101,6 +101,8 @@ pub struct DefaultRpcServerArgs {
     rpc_max_blocks_per_filter: ZeroAsNoneU64,
     rpc_max_logs_per_response: ZeroAsNoneU64,
     rpc_max_active_filters: ZeroAsNoneU64,
+    rpc_max_filter_addresses: ZeroAsNoneU64,
+    rpc_max_filter_topics: ZeroAsNoneU64,
     rpc_gas_cap: u64,
     rpc_evm_memory_limit: u64,
     rpc_tx_fee_cap: u128,
@@ -454,6 +456,8 @@ impl Default for DefaultRpcServerArgs {
             rpc_max_blocks_per_filter: constants::DEFAULT_MAX_BLOCKS_PER_FILTER.into(),
             rpc_max_logs_per_response: (constants::DEFAULT_MAX_LOGS_PER_RESPONSE as u64).into(),
             rpc_max_active_filters: (constants::DEFAULT_MAX_ACTIVE_FILTERS as u64).into(),
+            rpc_max_filter_addresses: (constants::DEFAULT_MAX_LOG_FILTER_VALUES as u64).into(),
+            rpc_max_filter_topics: (constants::DEFAULT_MAX_LOG_FILTER_VALUES as u64).into(),
             rpc_gas_cap: constants::gas_oracle::RPC_DEFAULT_GAS_CAP,
             rpc_evm_memory_limit: 100 * 1024 * 1024,
             rpc_tx_fee_cap: constants::DEFAULT_TX_FEE_CAP_WEI,
@@ -715,6 +719,16 @@ pub struct RpcServerArgs {
     /// no limit)
     #[arg(long = "rpc.max-active-filters", alias = "rpc-max-active-filters", value_name = "COUNT", default_value_t = DefaultRpcServerArgs::get_global().rpc_max_active_filters)]
     pub rpc_max_active_filters: ZeroAsNoneU64,
+
+    /// Maximum number of distinct addresses in a log query, installed filter, or log
+    /// subscription. (0 = no limit)
+    #[arg(long = "rpc.max-filter-addresses", alias = "rpc-max-filter-addresses", value_name = "COUNT", default_value_t = DefaultRpcServerArgs::get_global().rpc_max_filter_addresses)]
+    pub rpc_max_filter_addresses: ZeroAsNoneU64,
+
+    /// Maximum number of distinct alternatives per topic position in a log query, installed
+    /// filter, or log subscription. (0 = no limit)
+    #[arg(long = "rpc.max-filter-topics", alias = "rpc-max-filter-topics", value_name = "COUNT", default_value_t = DefaultRpcServerArgs::get_global().rpc_max_filter_topics)]
+    pub rpc_max_filter_topics: ZeroAsNoneU64,
 
     /// Maximum gas limit for `eth_call`, `eth_estimateGas`, and call tracing RPC methods.
     ///
@@ -1082,6 +1096,8 @@ impl Default for RpcServerArgs {
             rpc_max_blocks_per_filter,
             rpc_max_logs_per_response,
             rpc_max_active_filters,
+            rpc_max_filter_addresses,
+            rpc_max_filter_topics,
             rpc_gas_cap,
             rpc_evm_memory_limit,
             rpc_tx_fee_cap,
@@ -1133,6 +1149,8 @@ impl Default for RpcServerArgs {
             rpc_max_blocks_per_filter,
             rpc_max_logs_per_response,
             rpc_max_active_filters,
+            rpc_max_filter_addresses,
+            rpc_max_filter_topics,
             rpc_gas_cap,
             rpc_evm_memory_limit,
             rpc_tx_fee_cap,
@@ -1500,6 +1518,8 @@ mod tests {
             rpc_max_blocks_per_filter: 1000u64.into(),
             rpc_max_logs_per_response: 10000u64.into(),
             rpc_max_active_filters: 500u64.into(),
+            rpc_max_filter_addresses: 600u64.into(),
+            rpc_max_filter_topics: 700u64.into(),
             rpc_gas_cap: 50_000_000,
             rpc_evm_memory_limit: 256,
             rpc_tx_fee_cap: 2_000_000_000_000_000_000u128,
@@ -1588,6 +1608,10 @@ mod tests {
             "10000",
             "--rpc.max-active-filters",
             "500",
+            "--rpc.max-filter-addresses",
+            "600",
+            "--rpc.max-filter-topics",
+            "700",
             "--rpc.gascap",
             "50000000",
             "--rpc.evm-memory-limit",

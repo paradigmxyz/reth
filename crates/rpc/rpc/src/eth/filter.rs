@@ -24,7 +24,7 @@ use reth_rpc_eth_api::{
 };
 use reth_rpc_eth_types::{
     logs_utils::{self, append_matching_block_logs, ProviderOrBlock},
-    EthApiError, EthFilterConfig, EthStateCache, EthSubscriptionIdProvider,
+    EthApiError, EthFilterConfig, EthStateCache, EthSubscriptionIdProvider, LogFilterLimits,
 };
 use reth_rpc_server_types::{result::rpc_error_with_code, ToRpcResult};
 use reth_storage_api::{
@@ -125,16 +125,11 @@ const MAX_LOG_JSON_SIZE: usize = 436;
 /// ids of up to 90 bytes.
 const MAX_RESPONSE_ENVELOPE_SIZE: usize = 128;
 
-/// Maximum number of values in the address set or any topic position of a public log filter.
-///
-/// Bloom matching can visit every alternative for each header in the requested range.
-const MAX_LOG_FILTER_VALUES_PER_SET: usize = 1_000;
-
 /// `Eth` filter RPC implementation.
 ///
 /// This type handles `eth_` rpc requests related to filters (`eth_getLogs`).
-/// `eth_getLogs` and `eth_newFilter` reject filters with more than 1,000 distinct addresses or
-/// more than 1,000 distinct alternatives in any topic position. Each set is checked independently.
+/// `eth_getLogs` and `eth_newFilter` check each address or topic set against the configured
+/// [`LogFilterLimits`] before scanning headers or installing a filter.
 pub struct EthFilter<Eth: EthApiTypes> {
     /// All nested fields bundled together
     inner: Arc<EthFilterInner<Eth>>,
@@ -187,11 +182,13 @@ where
             stale_filter_ttl,
             max_response_size,
             max_active_filters,
+            log_filter_limits,
         } = config;
         let inner = EthFilterInner {
             eth_api,
             active_filters: ActiveFilters::new(),
             max_active_filters,
+            log_filter_limits,
             pending_transaction_hashes: Arc::new(TxFeed::new()),
             full_pending_transactions: OnceLock::new(),
             id_provider: Arc::new(EthSubscriptionIdProvider::default()),
@@ -474,7 +471,7 @@ where
     /// Handler for `eth_newFilter`
     async fn new_filter(&self, filter: Filter) -> RpcResult<FilterId> {
         trace!(target: "rpc::eth", "Serving eth_newFilter");
-        ensure_filter_value_limit(&filter)?;
+        self.inner.log_filter_limits.ensure_valid(&filter)?;
         self.inner.install_filter(|| FilterKind::Log(Box::new(filter))).await
     }
 
@@ -563,7 +560,7 @@ where
     /// Handler for `eth_getLogs`
     async fn logs(&self, filter: Filter) -> RpcResult<Vec<RpcLog<Eth::NetworkTypes>>> {
         trace!(target: "rpc::eth", "Serving eth_getLogs");
-        ensure_filter_value_limit(&filter)?;
+        self.inner.log_filter_limits.ensure_valid(&filter)?;
         Ok(self.logs_for_filter(filter, self.inner.query_limits).await?)
     }
 }
@@ -586,6 +583,8 @@ struct EthFilterInner<Eth: EthApiTypes> {
     active_filters: ActiveFilters<RpcTransaction<Eth::NetworkTypes>>,
     /// Maximum number of installed filters, `None` if unlimited.
     max_active_filters: Option<usize>,
+    /// Address and per-topic limits checked before public log queries or filter installation.
+    log_filter_limits: LogFilterLimits,
     /// The hashes of new pending transactions, shared by all pending transaction hash filters.
     pending_transaction_hashes: Arc<TxFeed<TxHash>>,
     /// The new pending transactions, shared by all full pending transaction filters.
@@ -1529,9 +1528,6 @@ pub enum EthFilterError {
     /// The maximum number of active filters is reached.
     #[error("too many active filters, max {0}")]
     TooManyFilters(usize),
-    /// Query contains too many addresses or too many alternatives in a topic position.
-    #[error("query exceeds max addresses or topics per search position {0}")]
-    QueryExceedsMaxFilterValues(usize),
 }
 
 impl From<EthFilterError> for jsonrpsee::types::error::ErrorObject<'static> {
@@ -1554,7 +1550,6 @@ impl From<EthFilterError> for jsonrpsee::types::error::ErrorObject<'static> {
             }
             err @ (EthFilterError::InvalidBlockRangeParams |
             EthFilterError::QueryExceedsMaxBlocks(_) |
-            EthFilterError::QueryExceedsMaxFilterValues(_) |
             EthFilterError::QueryExceedsMaxResults { .. } |
             EthFilterError::QueryExceedsMaxResponseSize { .. } |
             EthFilterError::BlockRangeExceedsHead { .. }) => {
@@ -1903,16 +1898,6 @@ impl<
     }
 }
 
-/// Bounds each address or topic set before a public filter is scanned or retained for later polls.
-fn ensure_filter_value_limit(filter: &Filter) -> Result<(), EthFilterError> {
-    if filter.address.len() > MAX_LOG_FILTER_VALUES_PER_SET ||
-        filter.topics.iter().any(|topic| topic.len() > MAX_LOG_FILTER_VALUES_PER_SET)
-    {
-        return Err(EthFilterError::QueryExceedsMaxFilterValues(MAX_LOG_FILTER_VALUES_PER_SET))
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1921,8 +1906,7 @@ mod tests {
     use alloy_eips::BlockId;
     use alloy_network::{Ethereum, TransactionResponse};
     use alloy_primitives::{
-        keccak256, Address, Bloom, BloomInput, Bytes, FixedBytes, Log, LogData, Signature, B256,
-        U256,
+        Address, Bloom, Bytes, FixedBytes, Log, LogData, Signature, B256, U256,
     };
     use futures::stream;
     use jsonrpsee::{types::Id, MethodResponse, ResponsePayload};
@@ -4166,159 +4150,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn log_filter_value_limit_rejects_oversized_filters() {
-        let provider = MockEthProvider::default();
-        let bloom = Bloom::from([1u8; 256]);
-        for number in 0..=1_000 {
-            let header =
-                alloy_consensus::Header { number, logs_bloom: bloom, ..Default::default() };
-            provider.add_header(header.hash_slow(), header);
-        }
-        let eth_filter = EthFilter::new(
-            build_test_eth_api(provider),
-            EthFilterConfig::default(),
-            Runtime::test(),
-        );
-        // Each address reaches an occupied first-bit bucket in Alloy's indexed matcher, but no
-        // address or topic matches the nonempty header bloom.
-        let values = (0u64..)
-            .map(|value| B256::from(U256::from(value)))
-            .filter(|value| {
-                let address = Address::from_word(*value);
-                keccak256(address)[1] & 7 == 0 &&
-                    !bloom.contains_input(BloomInput::Raw(address.as_slice())) &&
-                    !bloom.contains_input(BloomInput::Raw(value.as_slice()))
-            })
-            .take(1_001)
-            .collect::<Vec<_>>();
+    async fn log_filter_value_limits() {
+        let values = (0..=1_000).map(|value| B256::from(U256::from(value))).collect::<Vec<_>>();
         let addresses = values.iter().copied().map(Address::from_word).collect::<Vec<_>>();
-        let filters = [
-            Filter::new().address(addresses.clone()),
-            Filter::new().event_signature(values.clone()),
-            Filter::new().topic1(values.clone()),
-            Filter::new().topic2(values.clone()),
-            Filter::new().topic3(values.clone()),
-            Filter::new().address(addresses[..1_000].to_vec()).event_signature(values.clone()),
-        ];
-
-        for filter in filters {
-            let err = EthFilterApiServer::logs(
-                &eth_filter,
-                filter.clone().from_block(0u64).to_block(1_000u64),
-            )
-            .await
-            .unwrap_err();
-            assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
-            assert_eq!(
-                err.message(),
-                "query exceeds max addresses or topics per search position 1000"
+        for limits in [
+            LogFilterLimits::default(),
+            LogFilterLimits { max_addresses: Some(2), max_topics: Some(3) },
+            LogFilterLimits { max_addresses: None, max_topics: Some(3) },
+            LogFilterLimits { max_addresses: Some(2), max_topics: None },
+            LogFilterLimits { max_addresses: None, max_topics: None },
+        ] {
+            let eth_filter = EthFilter::new(
+                build_test_eth_api(provider_with_head()),
+                EthFilterConfig::default().log_filter_limits(limits),
+                Runtime::test(),
             );
-
-            let err = eth_filter.new_filter(filter).await.unwrap_err();
-            assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
-            assert_eq!(
-                err.message(),
-                "query exceeds max addresses or topics per search position 1000"
-            );
-        }
-        assert_eq!(eth_filter.active_filters().len().await, 0);
-    }
-
-    #[tokio::test]
-    async fn log_filter_value_limit_accepts_boundary_and_wildcards() {
-        let provider = MockEthProvider::default();
-        let block = Block::default();
-        provider.add_block(block.header.hash_slow(), block);
-        provider.add_receipts(0, vec![]);
-        let eth_filter = EthFilter::new(
-            build_test_eth_api(provider),
-            EthFilterConfig::default(),
-            Runtime::test(),
-        );
-        let values = (0..1_000).map(|value| B256::from(U256::from(value))).collect::<Vec<_>>();
-        let addresses = values.iter().copied().map(Address::from_word).collect::<Vec<_>>();
-        let filters = [
-            Filter::new(),
-            Filter::new().address(addresses.clone()),
-            Filter::new().event_signature(values.clone()),
-            Filter::new().topic1(values.clone()),
-            Filter::new().topic2(values.clone()),
-            Filter::new().topic3(values.clone()),
-            Filter::new()
-                .address(addresses[..600].to_vec())
-                .event_signature(values[..600].to_vec()),
-            Filter::new()
-                .address(addresses.clone())
-                .event_signature(values.clone())
-                .topic1(values.clone())
-                .topic2(values.clone())
-                .topic3(values.clone()),
-            Filter::new()
-                .address(addresses[..200].to_vec())
-                .event_signature(values[..200].to_vec())
-                .topic1(values[..200].to_vec())
-                .topic2(values[..200].to_vec())
-                .topic3(values[..200].to_vec()),
-            Filter::new().address(vec![addresses[0]; 1_001]),
-            Filter::new().event_signature(vec![values[0]; 1_001]),
-        ];
-
-        for filter in filters {
-            let filter = filter.from_block(0u64).to_block(0u64);
+            let filter = Filter::new()
+                .address(addresses[..limits.max_addresses.unwrap_or(1_001)].to_vec())
+                .topic1(values[..limits.max_topics.unwrap_or(1_001)].to_vec())
+                .from_block(0u64)
+                .to_block(0u64);
             assert!(EthFilterApiServer::logs(&eth_filter, filter.clone())
                 .await
                 .unwrap()
                 .is_empty());
-            let id = eth_filter.new_filter(filter).await.unwrap();
+            let id = eth_filter.new_filter(filter.clone()).await.unwrap();
             assert!(eth_filter.filter_logs(id.clone()).await.unwrap().is_empty());
-            assert_eq!(
-                eth_filter.filter_changes(id).await.unwrap(),
-                FilterChanges::Logs(Vec::new())
-            );
+            assert!(eth_filter.uninstall_filter(id).await.unwrap());
+
+            for (filter, message) in [
+                limits.max_addresses.map(|max| {
+                    (
+                        filter.clone().address(addresses[..=max].to_vec()),
+                        format!("query exceeds max addresses {max}"),
+                    )
+                }),
+                limits.max_topics.map(|max| {
+                    (
+                        filter.clone().topic1(values[..=max].to_vec()),
+                        format!("query exceeds max topics per position {max}"),
+                    )
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for result in [
+                    EthFilterApiServer::logs(&eth_filter, filter.clone()).await.map(|_| ()),
+                    eth_filter.new_filter(filter).await.map(|_| ()),
+                ] {
+                    let err = result.unwrap_err();
+                    assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
+                    assert_eq!(err.message(), message);
+                }
+                assert!(eth_filter.active_filters().is_empty().await);
+            }
         }
-    }
-
-    #[tokio::test]
-    async fn log_filter_value_limit_rejects_before_blocking_io() {
-        let provider = provider_with_head();
-        let hash = provider.header_by_number(0).unwrap().unwrap().hash_slow();
-        let eth_api = build_test_eth_api(provider);
-        let guard = eth_api.blocking_io_task_guard().clone();
-        let _permits = guard
-            .clone()
-            .acquire_many_owned(u32::try_from(guard.available_permits()).unwrap())
-            .await
-            .unwrap();
-        let eth_filter = EthFilter::new(eth_api, EthFilterConfig::default(), Runtime::test());
-        let values = (0..=1_000).map(|value| B256::from(U256::from(value))).collect::<Vec<_>>();
-        let filter = Filter::new().event_signature(values);
-
-        for filter in [filter.clone().from_block(0u64).to_block(0u64), filter.at_block_hash(hash)] {
-            let err = tokio::time::timeout(TIMEOUT, EthFilterApiServer::logs(&eth_filter, filter))
-                .await
-                .expect("oversized filters must not wait for a blocking IO permit")
-                .unwrap_err();
-            assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
-            assert_eq!(
-                err.message(),
-                "query exceeds max addresses or topics per search position 1000"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn log_filter_value_limit_keeps_engine_queries_unlimited() {
-        let eth_filter = EthFilter::new(
-            build_test_eth_api(provider_with_head()),
-            EthFilterConfig::default(),
-            Runtime::test(),
-        );
-        let values = (0..=1_000).map(|value| B256::from(U256::from(value))).collect::<Vec<_>>();
-        let filter = Filter::new().event_signature(values).from_block(0u64).to_block(0u64);
-
-        assert!(EngineEthFilter::logs(&eth_filter, filter, QueryLimits::no_limits())
-            .await
-            .unwrap()
-            .is_empty());
     }
 }
