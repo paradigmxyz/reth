@@ -98,10 +98,15 @@ reth-provider = { workspace = true, features = ["test-utils"] }
 reth-db-api.workspace = true
 reth-db-common.workspace = true
 
+criterion.workspace = true
 rand.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 jsonrpsee = { workspace = true, features = ["server"] }
+
+[[bench]]
+name = "installed_log_filters"
+harness = false
 
 [features]
 js-tracer = [
