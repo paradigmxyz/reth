@@ -414,7 +414,7 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                             // Restore the sidecar stripped by the block so validation and gossip
                             // use the actual blob data and availability.
                             let hash = *tx.tx_hash();
-                            if let Some(sidecar) = pool.get_blob(hash).ok()? {
+                            if let Some(sidecar) = blob_store.get(hash).ok()? {
                                 return P::Transaction::try_from_eip4844(
                                     tx,
                                     Arc::unwrap_or_clone(sidecar),
