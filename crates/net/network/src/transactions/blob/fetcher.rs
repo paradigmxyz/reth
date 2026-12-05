@@ -556,8 +556,8 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         }
     }
 
-    // Adds the columns the consensus client started to custody to the pending samples, which then
-    // fetch them, as EIP-8070 asks. A sample being checked is imported with the columns it had.
+    // Adds the columns the consensus client started to custody to the pending samples, as EIP-8070
+    // allows. A sample being checked is imported with the columns it had.
     fn add_custody_columns(&mut self) {
         let custody = self.custody.get();
         if custody == self.last_custody {
@@ -565,27 +565,20 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         }
         self.last_custody = custody;
         let mut rng = rand::rng();
-        let mut dropped = Vec::new();
-        for (&hash, pending) in &mut self.pending {
-            if pending.state == State::Verifying {
-                continue
-            }
-            match pending.role.add_custody(custody, &mut rng) {
-                Role::Provider if pending.role != Role::Provider => {
-                    pending.switch_to_full(&self.metrics)
-                }
-                role => pending.role = role,
-            }
-            // Providers of the old columns may not hold the new ones.
-            if matches!(pending.role, Role::Sampler { available: true, .. }) &&
-                !pending.covers_target() &&
-                !pending.fetch_in_full(&self.metrics)
+        for pending in self.pending.values_mut() {
+            let sampled = pending.role;
+            if let Role::Sampler { available, .. } = sampled &&
+                pending.state != State::Verifying
             {
-                dropped.push(hash);
+                pending.role = sampled.add_custody(custody, &mut rng);
+                // Providers of the old columns may not hold the new ones. A sample they can't
+                // finish, or past the sampled custody bound, keeps its old columns unless it can be
+                // fetched in full.
+                if pending.role == Role::Provider || (available && !pending.covers_target()) {
+                    pending.role = sampled;
+                    pending.fetch_in_full(&self.metrics);
+                }
             }
-        }
-        for hash in dropped {
-            self.remove(&hash);
         }
     }
 
@@ -1197,7 +1190,7 @@ mod tests {
         assert_eq!(fetcher.pending[&hash].role, Role::Provider);
 
         // A sample whose providers lack the gained columns is fetched in full if they hold the
-        // data columns, and dropped otherwise.
+        // data columns, and keeps its old columns otherwise, also past the sampled custody bound.
         let holder = PeerId::random();
         for (blobs, holds) in [(3, custody), (4, custody.union(DATA_COLUMNS))] {
             let (tx, cells) = blob_tx_without_blobs(blobs);
@@ -1216,7 +1209,11 @@ mod tests {
             handle.set(gained);
             fetcher.add_custody_columns();
             if holds == custody {
-                assert!(!fetcher.pending.contains_key(&hash));
+                let sampled = Role::Sampler { custody, extra, available: true };
+                assert_eq!(fetcher.pending[&hash].role, sampled);
+                handle.set(BlobCellMask::ALL.first(64));
+                fetcher.add_custody_columns();
+                assert_eq!(fetcher.pending[&hash].role, sampled);
             } else {
                 assert_eq!(fetcher.pending[&hash].role, Role::Provider);
             }

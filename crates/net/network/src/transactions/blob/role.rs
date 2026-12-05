@@ -65,25 +65,21 @@ impl Role {
         {
             return requested
         }
-        let others = BlobCellMask::ALL.difference(custody.union(held));
-        others
-            .selected_indices()
-            .nth(rng.random_range(0..others.count()))
-            .map_or(requested, |extra| requested.union(BlobCellMask::from_bits(1 << extra)))
+        requested.union(random_free_column(custody.union(held), rng))
     }
 
-    /// Returns the role once the custody gains `custody`: a sample adds those columns to its own
+    /// Returns the role once the custody gains the `gained` columns: a sample adds them to its own
     /// and redraws its extra column if they cover it, or is fetched in full past
     /// [`MAX_SAMPLED_CUSTODY`] columns. A provider stays one.
-    pub(super) fn add_custody(self, custody: BlobCellMask, rng: &mut impl Rng) -> Self {
-        let Self::Sampler { custody: sampled, extra, available } = self else { return self };
-        let custody = sampled.union(custody);
+    pub(super) fn add_custody(self, gained: BlobCellMask, rng: &mut impl Rng) -> Self {
+        let Self::Sampler { custody, extra, available } = self else { return self };
+        let custody = custody.union(gained);
         if custody.count() > MAX_SAMPLED_CUSTODY {
             return Self::Provider
         }
         let extra =
-            if extra.is_subset_of(custody) { draw_extra(custody, rng) } else { Some(extra) };
-        extra.map_or(Self::Provider, |extra| Self::Sampler { custody, extra, available })
+            if extra.is_subset_of(custody) { random_free_column(custody, rng) } else { extra };
+        Self::Sampler { custody, extra, available }
     }
 }
 
@@ -96,20 +92,15 @@ pub(super) fn fetch_role(custody: BlobCellMask, fetch_probability: u8, rng: &mut
     {
         return Role::Provider
     }
-    draw_extra(custody, rng).map_or(Role::Provider, |extra| Role::Sampler {
-        custody,
-        extra,
-        available: false,
-    })
+    Role::Sampler { custody, extra: random_free_column(custody, rng), available: false }
 }
 
-// Draws a random column outside `custody`, if any.
-fn draw_extra(custody: BlobCellMask, rng: &mut impl Rng) -> Option<BlobCellMask> {
-    let others = BlobCellMask::ALL.difference(custody);
-    others
-        .selected_indices()
-        .nth(rng.random_range(0..others.count()))
-        .map(|extra| BlobCellMask::from_bits(1 << extra))
+// Returns a random column outside `taken`. Callers bound `taken` by `MAX_SAMPLED_CUSTODY` custody
+// columns and fewer than `DATA_COLUMNS` held ones, which leaves a column free.
+fn random_free_column(taken: BlobCellMask, rng: &mut impl Rng) -> BlobCellMask {
+    let others = BlobCellMask::ALL.difference(taken);
+    let index = rng.random_range(0..others.count());
+    others.first(index + 1).difference(others.first(index))
 }
 
 #[cfg(test)]
