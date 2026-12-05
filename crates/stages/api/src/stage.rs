@@ -497,5 +497,34 @@ mod tests {
             assert_eq!(range_output.block_range, 3..=3);
             assert!(range_output.is_final_range);
         }
+
+        // With a threshold-limited range that already holds the last transaction
+        {
+            let exec_input =
+                ExecInput { target: Some(5), checkpoint: Some(StageCheckpoint::new(3)) };
+
+            let provider_rw = provider_factory.provider_rw().unwrap();
+            let tx = provider_rw.tx_ref();
+            tx.put::<tables::BlockBodyIndices>(
+                4,
+                StoredBlockBodyIndices { first_tx_num: 4, tx_count: 2 },
+            )
+            .unwrap();
+            tx.put::<tables::BlockBodyIndices>(
+                5,
+                StoredBlockBodyIndices { first_tx_num: 6, tx_count: 0 },
+            )
+            .unwrap();
+            tx.put::<tables::TransactionBlocks>(5, 4).unwrap();
+            provider_rw.commit().unwrap();
+
+            let range_output = exec_input
+                .next_block_range_with_transaction_threshold(&provider_factory, 1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(range_output.tx_range, 4..6);
+            assert_eq!(range_output.block_range, 4..=5);
+            assert!(range_output.is_final_range);
+        }
     }
 }
