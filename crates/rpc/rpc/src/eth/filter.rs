@@ -2678,7 +2678,7 @@ mod tests {
             ResponsePayload::success(vec![widest]),
             usize::MAX,
         );
-        assert!(response.into_json().len() <= max);
+        assert!(response.try_into_json().unwrap().len() <= max);
     }
 
     #[tokio::test]

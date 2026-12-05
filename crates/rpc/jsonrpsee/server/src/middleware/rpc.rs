@@ -205,7 +205,7 @@ impl RpcServiceT for RpcService {
                     }
                     Err(err) => {
                         let (err, id) = err.into_parts();
-                        let rp = MethodResponse::error(id, err);
+                        let rp = MethodResponse::error(id, err).buffer().await;
                         if let Err(err) = batch_rp.append(rp) {
                             return err;
                         }
@@ -283,7 +283,7 @@ mod tests {
             .map(|i| format!(r#"{{"jsonrpc":"2.0","id":{i},"result":{i}}}"#))
             .collect::<Vec<_>>()
             .join(",");
-        assert_eq!(response.await.into_json(), format!("[{expected}]"));
+        assert_eq!(response.await.try_into_json().unwrap(), format!("[{expected}]"));
         assert_eq!(calls.load(Ordering::SeqCst), ENTRIES);
     }
 }

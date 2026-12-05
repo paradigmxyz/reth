@@ -64,30 +64,21 @@ enum ResponseKind {
 
 /// Represents a response to a method call.
 ///
+/// Call [`Self::buffer`] before inspecting its JSON or appending it to a batch.
+/// Use [`Self::into_body`] to forward a response while it is still streaming.
+///
 /// NOTE: A subscription is also a method call but it's
 /// possible determine whether a method response
 /// is "subscription" or "ordinary method call"
 /// by calling [`MethodResponse::is_subscription`]
 #[derive(Debug)]
 pub struct MethodResponse {
-    /// Serialized JSON-RPC response.
+    /// Complete serialized response. Empty while the body is held by [`ResponseKind::Stream`].
     json: String,
     /// Indicates whether the call was successful or not.
     success_or_error: MethodResponseResult,
     /// Indicates whether the call was a subscription response.
     kind: ResponseKind,
-}
-
-impl AsRef<str> for MethodResponse {
-    fn as_ref(&self) -> &str {
-        &self.json
-    }
-}
-
-impl std::fmt::Display for MethodResponse {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.json)
-    }
 }
 
 impl MethodResponse {
@@ -116,17 +107,15 @@ impl MethodResponse {
         matches!(self.kind, ResponseKind::Batch)
     }
 
-    /// Consume the method response and extract the serialized JSON response.
+    /// Returns the complete serialized response if it is already buffered.
     ///
-    /// # Panics
-    ///
-    /// If the response is a stream, which must be [buffered](MethodResponse::buffer) first.
-    pub fn into_json(self) -> String {
-        assert!(
-            !matches!(self.kind, ResponseKind::Stream(_)),
-            "a streamed response must be buffered first"
-        );
-        self.json
+    /// Returns the original response if it is still streaming. Call [`Self::buffer`] to wait
+    /// for the whole response or [`Self::into_body`] to forward its parts.
+    pub fn try_into_json(self) -> Result<String, Self> {
+        match self.kind {
+            ResponseKind::Stream(_) => Err(self),
+            _ => Ok(self.json),
+        }
     }
 
     /// Consume the method response and return its body, whole or as a stream of parts.
@@ -142,21 +131,24 @@ impl MethodResponse {
     ///
     /// If the result fails or exceeds the response size limit after it started, the response is
     /// replaced with that error, because none of it was sent yet.
-    pub async fn buffer(self) -> Self {
-        let ResponseKind::Stream(mut stream) = self.kind else { return self };
+    pub async fn buffer(self) -> BufferedMethodResponse {
+        let ResponseKind::Stream(mut stream) = self.kind else {
+            return BufferedMethodResponse(self)
+        };
         let mut json = Vec::with_capacity(stream.head.iter().map(Bytes::len).sum());
         while let Some(part) = stream.next().await {
             match part {
                 Ok(part) => json.extend_from_slice(&part),
-                Err(err) => return Self::bounded_error(stream.id, err, stream.max_response_size),
+                Err(err) => {
+                    return BufferedMethodResponse(Self::bounded_error(
+                        stream.id,
+                        err,
+                        stream.max_response_size,
+                    ))
+                }
             }
         }
-        Self::from_parts(stream.id, json)
-    }
-
-    /// Get the serialized JSON response.
-    pub fn to_json(&self) -> String {
-        self.json.clone()
+        BufferedMethodResponse(Self::from_parts(stream.id, json))
     }
 
     /// Get the error code
@@ -334,23 +326,25 @@ impl MethodResponse {
             max_response_size,
             done: false,
         };
-        let mut head = json.clone().into_bytes();
+        let envelope_len = json.len();
+        let mut head = json.into_bytes();
         while let Some(part) = stream.next().await {
             match part {
                 // A producer that finished without a part yields only the closing brace, but a
                 // result needs at least one part to be a JSON value.
-                Ok(_) if stream.done && head.len() == json.len() => {
+                Ok(_) if stream.done && head.len() == envelope_len => {
                     return Self::error(stream.id, ErrorCode::InternalError)
                 }
                 // The part that reaches the threshold can be most of the result, so it is kept as
                 // it is instead of being copied. Only result bytes count, so a large id can't skip
                 // the first part.
                 Ok(part)
-                    if !stream.done && head.len() - json.len() + part.len() >= STREAM_THRESHOLD =>
+                    if !stream.done &&
+                        head.len() - envelope_len + part.len() >= STREAM_THRESHOLD =>
                 {
                     stream.head = [head.into(), part];
                     return Self {
-                        json,
+                        json: String::new(),
                         success_or_error: MethodResponseResult::Success,
                         kind: ResponseKind::Stream(Box::new(stream)),
                     }
@@ -374,6 +368,51 @@ impl MethodResponse {
             success_or_error: MethodResponseResult::Success,
             kind: ResponseKind::MethodCall,
         }
+    }
+}
+
+/// A complete JSON-RPC response, obtained by calling [`MethodResponse::buffer`].
+///
+/// Middleware can read its JSON, append it to a batch, or convert it back to a
+/// [`MethodResponse`] to forward it.
+#[derive(Debug)]
+pub struct BufferedMethodResponse(MethodResponse);
+
+impl BufferedMethodResponse {
+    /// Returns a copy of the complete serialized response.
+    pub fn to_json(&self) -> String {
+        self.0.json.clone()
+    }
+
+    /// Returns the complete serialized response, consuming the buffer.
+    pub fn into_json(self) -> String {
+        self.0.json
+    }
+}
+
+impl std::ops::Deref for BufferedMethodResponse {
+    type Target = MethodResponse;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for BufferedMethodResponse {
+    fn as_ref(&self) -> &str {
+        &self.0.json
+    }
+}
+
+impl std::fmt::Display for BufferedMethodResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_ref())
+    }
+}
+
+impl From<BufferedMethodResponse> for MethodResponse {
+    fn from(response: BufferedMethodResponse) -> Self {
+        response.0
     }
 }
 
@@ -595,14 +634,15 @@ impl BatchResponseBuilder {
         Self { result: initial, max_response_size: limit }
     }
 
-    /// Append a result from an individual method to the batch response.
+    /// Append a [buffered](MethodResponse::buffer) method result to the batch response.
     ///
     /// Fails if the max limit is exceeded and returns to error response to
     /// return early in order to not process method call responses which are thrown away anyway.
-    pub fn append(&mut self, response: MethodResponse) -> Result<(), MethodResponse> {
+    pub fn append(&mut self, response: BufferedMethodResponse) -> Result<(), MethodResponse> {
         // `,` will occupy one extra byte for each entry
         // on the last item the `,` is replaced by `]`.
-        let len = response.json.len() + self.result.len() + 1;
+        let json = response.as_ref();
+        let len = json.len() + self.result.len() + 1;
 
         if len > self.max_response_size {
             Err(MethodResponse::error(
@@ -610,7 +650,7 @@ impl BatchResponseBuilder {
                 reject_too_big_batch_response(self.max_response_size),
             ))
         } else {
-            self.result.push_str(&response.json);
+            self.result.push_str(json);
             self.result.push(',');
             Ok(())
         }
@@ -757,9 +797,9 @@ mod tests {
         let custom = ErrorObject::owned(1, "custom", None::<()>);
         let failed = r#"{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":"custom"}}"#;
 
-        // A small result is answered as a whole, so `into_json` doesn't panic.
+        // A small result is already available as a whole.
         let rp = stream(&["[1", ",2", "]"], Ok(()), usize::MAX).await;
-        assert_eq!(rp.into_json(), ok);
+        assert_eq!(rp.try_into_json().unwrap(), ok);
         // So is one with an id past the threshold.
         let id = "1".repeat(STREAM_THRESHOLD);
         let stream_ok = ResponseStream::new(|tx| async move {
@@ -767,12 +807,15 @@ mod tests {
             Ok::<_, ErrorObjectOwned>(())
         });
         let rp = MethodResponse::stream(Id::Str(id.clone().into()), stream_ok, usize::MAX).await;
-        assert_eq!(rp.into_json(), format!(r#"{{"jsonrpc":"2.0","id":"{id}","result":[1,2]}}"#));
+        assert_eq!(
+            rp.try_into_json().unwrap(),
+            format!(r#"{{"jsonrpc":"2.0","id":"{id}","result":[1,2]}}"#)
+        );
         // Fails before the first part, after it, and without any part.
         let rp = stream(&[], Err(custom.clone()), usize::MAX).await;
-        assert_eq!(rp.into_json(), failed);
+        assert_eq!(rp.try_into_json().unwrap(), failed);
         let rp = stream(&["[1"], Err(custom.clone()), usize::MAX).await;
-        assert_eq!(rp.into_json(), failed);
+        assert_eq!(rp.try_into_json().unwrap(), failed);
         let rp = stream(&[], Ok(()), usize::MAX).await;
         assert_eq!(rp.as_error_code(), Some(ErrorCode::InternalError.code()));
         // More parts than tokio's cooperative budget lets a task receive in one poll.
@@ -856,6 +899,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn buffered_stream_exposes_the_complete_json() {
+        let value = "x".repeat(STREAM_THRESHOLD);
+        let expected = format!(r#"{{"jsonrpc":"2.0","id":1,"result":"{value}"}}"#);
+        let stream = ResponseStream::new(move |sink| async move {
+            sink.send_json(b"", &value).map_err(|_| ErrorCode::InternalError)
+        });
+        let response = MethodResponse::stream(Id::Number(1), stream, usize::MAX).await;
+        let buffered = response.try_into_json().unwrap_err().buffer().await;
+        assert_eq!(buffered.as_ref(), expected);
+        assert_eq!(buffered.to_json(), expected);
+        assert_eq!(buffered.to_string(), expected);
+
+        let mut batch = BatchResponseBuilder::new_with_limit(expected.len() + 2);
+        batch.append(buffered).unwrap();
+        assert_eq!(batch.finish().try_into_json().unwrap(), format!("[{expected}]"));
+    }
+
+    #[tokio::test]
     async fn dropped_stream_closes_sender() {
         let (closed_tx, closed_rx) = std::sync::mpsc::channel();
         let stream = ResponseStream::new(move |tx| {
@@ -871,8 +932,8 @@ mod tests {
         closed_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
     }
 
-    #[test]
-    fn batch_with_single_works() {
+    #[tokio::test]
+    async fn batch_with_single_works() {
         let method = MethodResponse::response(
             Id::Number(1),
             ResponsePayload::success_borrowed(&"a"),
@@ -882,14 +943,14 @@ mod tests {
 
         // Recall a batch appends two bytes for the `[]`.
         let mut builder = BatchResponseBuilder::new_with_limit(39);
-        builder.append(method).unwrap();
+        builder.append(method.buffer().await).unwrap();
         let batch = builder.finish();
 
         assert_eq!(batch.json, r#"[{"jsonrpc":"2.0","id":1,"result":"a"}]"#)
     }
 
-    #[test]
-    fn batch_with_multiple_works() {
+    #[tokio::test]
+    async fn batch_with_multiple_works() {
         let m1 = MethodResponse::response(
             Id::Number(1),
             ResponsePayload::success_borrowed(&"a"),
@@ -906,8 +967,8 @@ mod tests {
         // call. so it should be 2 + (37 * n) + (n-1)
         let limit = 2 + (37 * 2) + 1;
         let mut builder = BatchResponseBuilder::new_with_limit(limit);
-        builder.append(m1).unwrap();
-        builder.append(m11).unwrap();
+        builder.append(m1.buffer().await).unwrap();
+        builder.append(m11.buffer().await).unwrap();
         let batch = builder.finish();
 
         assert_eq!(
@@ -925,8 +986,8 @@ mod tests {
         assert_eq!(batch.json, exp_err);
     }
 
-    #[test]
-    fn batch_too_big() {
+    #[tokio::test]
+    async fn batch_too_big() {
         let method = MethodResponse::response(
             Id::Number(1),
             ResponsePayload::success_borrowed(&"a".repeat(28)),
@@ -934,7 +995,8 @@ mod tests {
         );
         assert_eq!(method.json.len(), 64);
 
-        let batch = BatchResponseBuilder::new_with_limit(63).append(method).unwrap_err();
+        let batch =
+            BatchResponseBuilder::new_with_limit(63).append(method.buffer().await).unwrap_err();
 
         let exp_err = r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32011,"message":"The batch response was too large","data":"Exceeded max limit of 63"}}"#;
         assert_eq!(batch.json, exp_err);
