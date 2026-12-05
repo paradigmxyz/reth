@@ -1,28 +1,33 @@
-use std::{future::Future, sync::Arc};
+use std::{collections::VecDeque, future::Future, sync::Arc};
 
 use alloy_consensus::BlockHeader;
-use alloy_eips::BlockId;
-use alloy_primitives::{map::AddressMap, U256, U64};
+use alloy_eips::{BlockId, NumHash};
+use alloy_primitives::{map::AddressMap, BlockNumber, U256, U64};
 use futures::{Stream, StreamExt};
-use jsonrpsee::{core::RpcResult, PendingSubscriptionSink, SubscriptionMessage, SubscriptionSink};
+use jsonrpsee::{
+    core::{RpcResult, SubscriptionError, SubscriptionResult},
+    PendingSubscriptionSink, SubscriptionMessage, SubscriptionSink,
+};
 use reth_chain_state::{
     CanonStateNotification, CanonStateSubscriptions, ForkChoiceSubscriptions,
     PersistedBlockSubscriptions,
 };
-use reth_errors::{RethError, RethResult};
+use reth_errors::{ProviderError, ProviderResult, RethError, RethResult};
 use reth_evm::{database::StateProviderDatabase, execute::Executor, ConfigureEvm};
 use reth_execution_types::{Chain, ExecutionOutcome};
 use reth_primitives_traits::{NodePrimitives, SealedHeader};
 use reth_rpc_api::{RethApiServer, RethJitAction};
 use reth_rpc_eth_types::{EthApiError, EthResult};
+use reth_rpc_server_types::result::internal_rpc_err;
 use reth_storage_api::{
-    BlockReader, BlockReaderIdExt, ChangeSetReader, StateProvider, StateProviderFactory,
-    TransactionVariant,
+    BlockHashReader, BlockReader, BlockReaderIdExt, ChangeSetReader, StateProvider,
+    StateProviderFactory, TransactionVariant,
 };
 use reth_tasks::{pool::BlockingTaskGuard, CancelOnDrop, Runtime};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use tokio::sync::oneshot;
+use tokio_stream::wrappers::{errors::BroadcastStreamRecvError, BroadcastStream};
 
 /// `reth` API implementation.
 ///
@@ -293,15 +298,11 @@ where
         pending: PendingSubscriptionSink,
     ) -> jsonrpsee::core::SubscriptionResult {
         let sink = pending.accept().await?;
-        let canon_stream = self.provider().canonical_state_stream();
+        // Keep broadcast lag visible: a missed reorg must end the subscription, not leave a gap.
+        let canon_stream = BroadcastStream::new(self.provider().subscribe_to_canonical_state());
         let finalized_stream = self.provider().finalized_block_stream();
-        self.inner.task_spawner.spawn_task(finalized_chain_notifications(
-            sink,
-            canon_stream,
-            finalized_stream,
-        ));
-
-        Ok(())
+        // Runs inline so a lag error closes the subscription; jsonrpsee already spawns this future.
+        finalized_chain_notifications(sink, canon_stream, finalized_stream, self.provider()).await
     }
 }
 
@@ -335,92 +336,186 @@ where
     }
 }
 
-/// Buffers committed chain notifications and emits them when a new finalized block is received.
-async fn finalized_chain_notifications<N>(
+// Buffers committed chains and emits them once they are finalized and canonical.
+//
+// Ends with an error when canonical notifications were missed, since a lost reorg can't be undone.
+async fn finalized_chain_notifications<N: NodePrimitives>(
     sink: SubscriptionSink,
-    mut canon_stream: reth_chain_state::CanonStateNotificationStream<N>,
-    mut finalized_stream: reth_chain_state::ForkChoiceStream<SealedHeader<N::BlockHeader>>,
-) where
-    N: NodePrimitives,
-{
-    let mut buffered: Vec<CanonStateNotification<N>> = Vec::new();
+    mut canon_stream: impl Stream<Item = Result<CanonStateNotification<N>, BroadcastStreamRecvError>>
+        + Unpin,
+    mut finalized_stream: impl Stream<Item = SealedHeader<N::BlockHeader>> + Unpin,
+    provider: impl BlockHashReader,
+) -> SubscriptionResult {
+    let mut buffer = FinalizedChainBuffer::default();
 
     loop {
         tokio::select! {
             _ = sink.closed() => {
                 break
             }
-            maybe_canon = canon_stream.next() => {
-                let Some(notification) = maybe_canon else { break };
-                match &notification {
-                    CanonStateNotification::Commit { .. } => {
-                        buffered.push(notification);
-                    }
-                    CanonStateNotification::Reorg { old, new } => {
-                        let first_reverted = old.first().number();
-                        buffered.retain_mut(|notification| {
-                            let chain = notification.committed();
-                            if chain.first().number() >= first_reverted {
-                                return false
-                            }
-                            // Preserve the canonical prefix of a segment crossing the fork.
-                            if chain.tip().number() >= first_reverted {
-                                let (blocks, mut outcome, mut trie_data) = (*chain).clone().into_inner();
-                                outcome.revert_to(first_reverted - 1);
-                                trie_data.split_off(&first_reverted);
-                                *notification = CanonStateNotification::Commit {
-                                    new: Arc::new(Chain::new(
-                                        blocks.into_blocks().take_while(|b| b.number() < first_reverted),
-                                        outcome,
-                                        trie_data,
-                                    )),
-                                };
-                            }
-                            true
-                        });
-                        if !new.is_empty() {
-                            buffered.push(CanonStateNotification::Commit { new: new.clone() });
-                        }
-                    }
+            maybe_canon = canon_stream.next() => match maybe_canon {
+                Some(Ok(notification)) => buffer.on_canon_state(notification),
+                Some(Err(BroadcastStreamRecvError::Lagged(skipped))) => {
+                    tracing::debug!(target: "rpc::reth", skipped, "Finalized chain subscription lagged");
+                    let error = internal_rpc_err(format!(
+                        "missed {skipped} canonical state notifications, resync and resubscribe"
+                    ));
+                    return Err(SubscriptionError::from_json(serde_json::value::to_raw_value(&error)?))
                 }
-            }
+                None => break,
+            },
             maybe_finalized = finalized_stream.next() => {
                 let Some(finalized_header) = maybe_finalized else { break };
-                let finalized_num = finalized_header.number();
-
-                let mut committed = Vec::new();
-                buffered.retain(|n| {
-                    if *n.committed().range().end() <= finalized_num {
-                        committed.push(n.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-
-                if committed.is_empty() {
-                    continue;
-                }
-
-                committed.sort_by_key(|n| *n.committed().range().start());
-
-                let msg = match SubscriptionMessage::new(
-                    sink.method_name(),
-                    sink.subscription_id(),
-                    &committed,
-                ) {
-                    Ok(msg) => msg,
-                    Err(err) => {
-                        tracing::error!(target: "rpc::reth", %err, "Failed to serialize finalized chain notification");
-                        break
-                    }
-                };
-                if sink.send(msg).await.is_err() {
-                    break;
-                }
+                buffer.finalized = Some(finalized_header.num_hash());
             }
         }
+
+        // Either event can release buffered chains: a new commit, reorg or finalized block.
+        let committed = buffer.drain_finalized(&provider);
+        if committed.is_empty() {
+            continue
+        }
+
+        let msg = match SubscriptionMessage::new(
+            sink.method_name(),
+            sink.subscription_id(),
+            &committed,
+        ) {
+            Ok(msg) => msg,
+            Err(err) => {
+                tracing::error!(target: "rpc::reth", %err, "Failed to serialize finalized chain notification");
+                break
+            }
+        };
+        if sink.send(msg).await.is_err() {
+            break;
+        }
     }
+
+    Ok(())
+}
+
+// Committed chains waiting until they are finalized and canonical.
+#[derive(Debug, Default)]
+struct FinalizedChainBuffer<N: NodePrimitives> {
+    // Undelivered chains in canonical order.
+    chains: VecDeque<Arc<Chain<N>>>,
+    // Latest finalized block received.
+    finalized: Option<NumHash>,
+    // Highest delivered block, so readopted or overlapping blocks are not sent twice.
+    delivered: Option<BlockNumber>,
+}
+
+impl<N: NodePrimitives> FinalizedChainBuffer<N> {
+    // Drops reverted blocks from the buffer and queues newly committed ones.
+    fn on_canon_state(&mut self, notification: CanonStateNotification<N>) {
+        let new = match notification {
+            CanonStateNotification::Commit { new } => new,
+            CanonStateNotification::Reorg { old, new } => {
+                // Keep the canonical prefix of a chain crossing the fork.
+                let first_reverted = old.first().number();
+                self.chains = std::mem::take(&mut self.chains)
+                    .into_iter()
+                    .filter_map(|chain| split_chain(chain, first_reverted).0)
+                    .collect();
+                new
+            }
+        };
+        // Commits extend the tip and reorgs truncate first, so the buffer stays ordered.
+        if !new.is_empty() {
+            self.chains.push_back(new);
+        }
+    }
+
+    // Removes buffered chains up to the finalized block once they are canonical.
+    fn drain_finalized(
+        &mut self,
+        provider: &impl BlockHashReader,
+    ) -> Vec<CanonStateNotification<N>> {
+        let mut drained = Vec::new();
+        // The finalized marker can run ahead of the provider's canonical view.
+        let Some(finalized) = self.finalized else { return drained };
+        match is_canonical(provider, finalized) {
+            Ok(true) => {}
+            Ok(false) => return drained,
+            Err(err) => {
+                tracing::debug!(target: "rpc::reth", %err, "Failed to check finalized block");
+                return drained
+            }
+        }
+
+        // Stop at the first unresolved chain so `delivered` never skips over its blocks.
+        while let Some(chain) = self.chains.front() &&
+            chain.tip().number() <= finalized.number
+        {
+            let fork = match first_noncanonical_block(provider, chain) {
+                Ok(fork) => fork,
+                Err(err) => {
+                    tracing::debug!(target: "rpc::reth", %err, "Failed to check buffered chain");
+                    break
+                }
+            };
+            let mut chain = Arc::clone(chain);
+            self.chains.pop_front();
+
+            // Blocks reorged away below finality are dropped, even if their reorg was never seen.
+            if let Some(fork) = fork {
+                let Some(canonical) = split_chain(chain, fork).0 else { continue };
+                chain = canonical;
+            }
+            if let Some(delivered) = self.delivered {
+                let Some(undelivered) = split_chain(chain, delivered + 1).1 else { continue };
+                chain = undelivered;
+            }
+            self.delivered = Some(chain.tip().number());
+            drained.push(CanonStateNotification::Commit { new: chain });
+        }
+        drained
+    }
+}
+
+// Blocks of a shared chain below and from a split point; empty sides are `None`.
+type ChainHalves<N> = (Option<Arc<Chain<N>>>, Option<Arc<Chain<N>>>);
+
+// Splits a shared chain into the blocks below `at` and from `at` onwards.
+//
+// Clones the chain only when both sides are non-empty.
+fn split_chain<N: NodePrimitives>(chain: Arc<Chain<N>>, at: BlockNumber) -> ChainHalves<N> {
+    if at <= chain.first().number() {
+        return (None, Some(chain))
+    }
+    if at > chain.tip().number() {
+        return (Some(chain), None)
+    }
+    let (lower, higher) = Arc::unwrap_or_clone(chain).split_at(at);
+    (lower.map(Arc::new), higher.map(Arc::new))
+}
+
+// Returns the first block of `chain` that is not canonical, or `None` if all of it is.
+fn first_noncanonical_block<N: NodePrimitives>(
+    provider: &impl BlockHashReader,
+    chain: &Chain<N>,
+) -> ProviderResult<Option<BlockNumber>> {
+    // Blocks are hash-linked, so a canonical tip makes the whole chain canonical.
+    if is_canonical(provider, chain.tip().num_hash())? {
+        return Ok(None)
+    }
+    for block in chain.blocks_iter() {
+        if !is_canonical(provider, block.num_hash())? {
+            return Ok(Some(block.number()))
+        }
+    }
+    Ok(None)
+}
+
+// Returns whether `block` is canonical.
+//
+// Only asked at or below the finalized block, so a missing hash is a lookup error, not a fork.
+fn is_canonical(provider: &impl BlockHashReader, block: NumHash) -> ProviderResult<bool> {
+    let hash = provider
+        .block_hash(block.number)?
+        .ok_or_else(|| ProviderError::HeaderNotFound(block.number.into()))?;
+    Ok(hash == block.hash)
 }
 
 impl<Provider, EvmConfig> std::fmt::Debug for RethApi<Provider, EvmConfig> {
@@ -451,16 +546,90 @@ mod tests {
     use super::*;
     use alloy_consensus::{Block, Header};
     use alloy_genesis::{Genesis, GenesisAccount};
-    use alloy_primitives::Address;
+    use alloy_primitives::{Address, B256};
     use evm2::evm::AccountInfo;
+    use jsonrpsee::types::error::INTERNAL_ERROR_CODE;
     use reth_chainspec::ChainSpecBuilder;
     use reth_db_common::init::init_genesis;
-    use reth_primitives_traits::Block as _;
+    use reth_ethereum_primitives::EthPrimitives;
+    use reth_primitives_traits::{Block as _, RecoveredBlock};
     use reth_provider::{
         providers::BlockchainProvider, test_utils::create_test_provider_factory_with_chain_spec,
         BlockWriter,
     };
+    use reth_testing_utils::generators::{self, random_block_range, BlockRangeParams};
     use reth_trie_common::{bundle_state::BundleState, HashedPostState, KeccakKeyHasher};
+    use std::{collections::BTreeMap, ops::RangeInclusive};
+    use tokio::sync::broadcast;
+
+    // Canonical hashes by number; a `None` hash makes the lookup fail.
+    #[derive(Default)]
+    struct CanonicalHashes(BTreeMap<BlockNumber, Option<B256>>);
+
+    impl CanonicalHashes {
+        // Marks `blocks` as canonical at their heights.
+        fn extend(&mut self, blocks: &[RecoveredBlock<reth_ethereum_primitives::Block>]) {
+            self.0.extend(blocks.iter().map(|block| (block.number(), Some(block.hash()))));
+        }
+    }
+
+    impl BlockHashReader for CanonicalHashes {
+        fn block_hash(&self, number: BlockNumber) -> ProviderResult<Option<B256>> {
+            match self.0.get(&number) {
+                Some(Some(hash)) => Ok(Some(*hash)),
+                Some(None) => Err(ProviderError::UnsupportedProvider),
+                None => Ok(None),
+            }
+        }
+
+        fn canonical_hashes_range(
+            &self,
+            start: BlockNumber,
+            end: BlockNumber,
+        ) -> ProviderResult<Vec<B256>> {
+            (start..end).filter_map(|number| self.block_hash(number).transpose()).collect()
+        }
+    }
+
+    // Returns linked empty blocks at `numbers` on top of `parent`.
+    fn random_blocks(
+        numbers: RangeInclusive<BlockNumber>,
+        parent: B256,
+    ) -> Vec<RecoveredBlock<reth_ethereum_primitives::Block>> {
+        let params =
+            BlockRangeParams { parent: Some(parent), tx_count: 0..1, ..Default::default() };
+        random_block_range(&mut generators::rng(), numbers, params)
+            .into_iter()
+            .map(|block| block.try_recover().unwrap())
+            .collect()
+    }
+
+    // Commits `blocks` as one chain with one empty receipt list per block.
+    fn commit(
+        blocks: &[RecoveredBlock<reth_ethereum_primitives::Block>],
+    ) -> CanonStateNotification {
+        let outcome = ExecutionOutcome::new(
+            Default::default(),
+            vec![vec![]; blocks.len()],
+            blocks[0].number(),
+            vec![],
+        );
+        CanonStateNotification::Commit {
+            new: Arc::new(Chain::new(blocks.to_vec(), outcome, BTreeMap::new())),
+        }
+    }
+
+    // Drains the buffer and returns the range and tip hash of each delivered chain.
+    fn drain(
+        buffer: &mut FinalizedChainBuffer<EthPrimitives>,
+        provider: &CanonicalHashes,
+    ) -> Vec<(RangeInclusive<BlockNumber>, B256)> {
+        buffer
+            .drain_finalized(provider)
+            .iter()
+            .map(|notification| (notification.committed().range(), notification.tip().hash()))
+            .collect()
+    }
 
     #[test]
     fn balance_changes_ignore_account_existence() {
@@ -548,5 +717,152 @@ mod tests {
                 (Address::with_last_byte(6), U256::ZERO),
             ])
         );
+    }
+
+    #[test]
+    fn finalized_buffer_waits_for_rewind_of_unfinalized_tip() {
+        let blocks = random_blocks(1..=10, B256::ZERO);
+        let mut provider = CanonicalHashes::default();
+        provider.extend(&blocks);
+        let mut buffer = FinalizedChainBuffer::default();
+        buffer.on_canon_state(commit(&blocks));
+        buffer.finalized = Some(blocks[4].num_hash());
+
+        // Blocks above finality wait for the rewind that removes them.
+        assert_eq!(drain(&mut buffer, &provider), vec![]);
+        provider.0.split_off(&6);
+        buffer.on_canon_state(CanonStateNotification::Reorg {
+            old: commit(&blocks[5..]).committed(),
+            new: Default::default(),
+        });
+        assert_eq!(drain(&mut buffer, &provider), vec![(1..=5, blocks[4].hash())]);
+    }
+
+    #[test]
+    fn finalized_buffer_waits_for_finalized_block_to_be_canonical() {
+        let blocks = random_blocks(1..=5, B256::ZERO);
+        let fork = random_blocks(5..=5, blocks[3].hash());
+        let mut provider = CanonicalHashes::default();
+        provider.extend(&blocks);
+        let mut buffer = FinalizedChainBuffer::default();
+        buffer.on_canon_state(commit(&blocks));
+        buffer.finalized = Some(fork[0].num_hash());
+
+        // The marker for the fork arrives before the provider and the reorg switch to it.
+        assert_eq!(drain(&mut buffer, &provider), vec![]);
+        provider.extend(&fork);
+        buffer.on_canon_state(CanonStateNotification::Reorg {
+            old: commit(&blocks[4..]).committed(),
+            new: commit(&fork).committed(),
+        });
+        assert_eq!(
+            drain(&mut buffer, &provider),
+            vec![(1..=4, blocks[3].hash()), (5..=5, fork[0].hash())]
+        );
+    }
+
+    #[test]
+    fn finalized_buffer_drops_noncanonical_blocks_without_reorg() {
+        let blocks = random_blocks(1..=6, B256::ZERO);
+        let fork = random_blocks(5..=7, blocks[3].hash());
+        let mut provider = CanonicalHashes::default();
+        provider.extend(&blocks[..4]);
+        provider.extend(&fork);
+        let mut buffer = FinalizedChainBuffer::default();
+        buffer.on_canon_state(commit(&blocks));
+        buffer.on_canon_state(commit(&fork[2..]));
+        buffer.finalized = Some(fork[2].num_hash());
+
+        // The orphaned tip must not block the canonical prefix or later chains.
+        assert_eq!(
+            drain(&mut buffer, &provider),
+            vec![(1..=4, blocks[3].hash()), (7..=7, fork[2].hash())]
+        );
+    }
+
+    #[test]
+    fn finalized_buffer_skips_delivered_blocks() {
+        let blocks = random_blocks(1..=3, B256::ZERO);
+        let mut provider = CanonicalHashes::default();
+        provider.extend(&blocks);
+        let mut buffer =
+            FinalizedChainBuffer { finalized: Some(blocks[2].num_hash()), ..Default::default() };
+        buffer.on_canon_state(commit(&blocks[..2]));
+        assert_eq!(drain(&mut buffer, &provider), vec![(1..=2, blocks[1].hash())]);
+
+        // A queued rewind and readoption must not resend blocks 1 and 2.
+        buffer.on_canon_state(CanonStateNotification::Reorg {
+            old: commit(&blocks[..2]).committed(),
+            new: Default::default(),
+        });
+        buffer.on_canon_state(commit(&blocks[..2]));
+        buffer.on_canon_state(commit(&blocks[1..]));
+        assert_eq!(drain(&mut buffer, &provider), vec![(3..=3, blocks[2].hash())]);
+    }
+
+    #[test]
+    fn finalized_buffer_retains_chains_after_failed_lookup() {
+        for lookup in [None, Some(None)] {
+            let blocks = random_blocks(1..=3, B256::ZERO);
+            let mut provider = CanonicalHashes::default();
+            provider.extend(&blocks);
+            let mut buffer = FinalizedChainBuffer::default();
+            for block in &blocks {
+                buffer.on_canon_state(commit(std::slice::from_ref(block)));
+            }
+            buffer.finalized = Some(blocks[2].num_hash());
+
+            // A missing or failed lookup at block 1 holds back the later chains too.
+            match lookup {
+                Some(hash) => provider.0.insert(1, hash),
+                None => provider.0.remove(&1),
+            };
+            assert_eq!(drain(&mut buffer, &provider), vec![]);
+            provider.extend(&blocks[..1]);
+            assert_eq!(
+                drain(&mut buffer, &provider),
+                blocks
+                    .iter()
+                    .map(|block| (block.number()..=block.number(), block.hash()))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn finalized_subscription_ends_on_lag() {
+        let (canon_tx, _) = broadcast::channel(1);
+        let mut module = jsonrpsee::RpcModule::new(canon_tx.clone());
+        module
+            .register_subscription("sub", "notif", "unsub", |_, pending, canon_tx| async move {
+                let canon_stream = BroadcastStream::new(canon_tx.subscribe());
+                finalized_chain_notifications::<EthPrimitives>(
+                    pending.accept().await?,
+                    canon_stream,
+                    futures::stream::pending(),
+                    CanonicalHashes::default(),
+                )
+                .await
+            })
+            .unwrap();
+        let (_, mut notifications) =
+            module.raw_json_request(r#"{"jsonrpc":"2.0","id":1,"method":"sub"}"#, 8).await.unwrap();
+
+        // Two sends into a capacity-one channel make the subscriber miss one notification.
+        let blocks = random_blocks(1..=2, B256::ZERO);
+        canon_tx.send(commit(&blocks[..1])).unwrap();
+        canon_tx.send(commit(&blocks[1..])).unwrap();
+        let notification =
+            serde_json::from_str::<serde_json::Value>(&notifications.recv().await.unwrap())
+                .unwrap();
+        assert_eq!(
+            notification["params"]["error"],
+            serde_json::json!({
+                "code": INTERNAL_ERROR_CODE,
+                "message": "missed 1 canonical state notifications, resync and resubscribe",
+            })
+        );
+        assert_eq!(notifications.recv().await, None);
+        assert_eq!(canon_tx.receiver_count(), 0);
     }
 }
