@@ -427,7 +427,10 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 return false
             }
             *self.added_by_peer.entry(peer).or_default() += 1;
-            let role = fetch_role(self.custody.get(), self.fetch_probability, &mut rand::rng());
+            // A new sample takes the custody the others were last widened to, so a custody that
+            // changes back before the next poll still widens it.
+            self.add_custody_columns();
+            let role = fetch_role(self.last_custody, self.fetch_probability, &mut rand::rng());
             if matches!(role, Role::Sampler { .. }) {
                 self.metrics.sampled.increment(1);
             }
@@ -1251,6 +1254,21 @@ mod tests {
         fetcher.add_custody_columns();
         assert_eq!(fetcher.pending[&hash].role, sampled);
         assert_eq!(fetcher.pending[&hash].tx.columns(), held);
+
+        // A sample announced under a custody that changes back before the next poll still gains
+        // the restored columns.
+        let restored = gained.union(BlobCellMask::from_bits(0b11 << 90));
+        handle.set(restored);
+        fetcher.add_custody_columns();
+        handle.set(gained);
+        let hash = B256::random();
+        announce_sample(&mut fetcher, hash, PeerId::random());
+        handle.set(restored);
+        fetcher.add_custody_columns();
+        let Role::Sampler { custody: sampled, .. } = fetcher.pending[&hash].role else {
+            panic!("expected a sample")
+        };
+        assert_eq!(sampled, restored);
         assert_consistent(&fetcher);
     }
 
