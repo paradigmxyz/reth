@@ -51,6 +51,11 @@ pub type SimulatedBlocksResult<N, E> = Result<Vec<SimulatedBlock<RpcBlock<N>>>, 
 /// the `eth_` namespace.
 pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
     /// Estimate gas needed for execution of the `request` at the [`BlockId`].
+    ///
+    /// Waits for a blocking IO permit, which the blocking task holds until the estimate is done,
+    /// even if the returned future is dropped. `eth_estimateGas`, `eth_fillTransaction` and
+    /// `eth_sendTransaction` take no permit of their own, so overrides must do the same to stay
+    /// under `--rpc.max-blocking-io-requests`.
     fn estimate_gas_at(
         &self,
         request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
