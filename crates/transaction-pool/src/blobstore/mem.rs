@@ -207,12 +207,17 @@ impl BlobStore for InMemoryBlobStore {
         data: BlobTransactionCellSidecar,
     ) -> Result<(), BlobStoreError> {
         let store = self.inner.store.read();
-        let mut cells = self.inner.cells.write();
-        if !store.contains_key(&tx) && !cells.contains_key(&tx) {
-            self.inner.size_tracker.add_size(data.size());
-            cells.insert(tx, Arc::new(data));
-            self.inner.size_tracker.update_len(store.len() + cells.len());
+        // A full sidecar holds every cell, so only an earlier sample is replaced.
+        if store.contains_key(&tx) {
+            return Ok(())
         }
+        let mut cells = self.inner.cells.write();
+        self.inner.size_tracker.add_size(data.size());
+        if let Some(old) = cells.insert(tx, Arc::new(data)) {
+            self.inner.size_tracker.sub_size(old.size());
+            self.inner.rebuilt.remove(&tx);
+        }
+        self.inner.size_tracker.update_len(store.len() + cells.len());
         Ok(())
     }
 
@@ -660,5 +665,22 @@ mod tests {
         let (captured_tx, captured_cells) = cells.pop().unwrap();
         assert_eq!(captured_tx, tx);
         assert_eq!(&*captured_cells, &half);
+    }
+
+    #[test]
+    fn mem_new_sample_replaces_earlier_cells() {
+        let store = InMemoryBlobStore::default();
+        let tx = B256::random();
+        let (old_mask, new_mask) = (BlobCellMask::from_bits(1), BlobCellMask::from_bits(2 | 4));
+        let sample = subset(new_mask);
+        let (expected, expected_size) = (sample.matching_cells(new_mask).unwrap(), sample.size());
+
+        store.insert_cells(tx, subset(old_mask)).unwrap();
+        store.insert_cells(tx, sample).unwrap();
+
+        assert_eq!(store.get_cells(tx, old_mask).unwrap(), None);
+        assert_eq!(store.get_cells(tx, new_mask).unwrap(), Some(expected));
+        assert_eq!(store.blobs_len(), 1);
+        assert_eq!(store.data_size_hint(), Some(expected_size));
     }
 }

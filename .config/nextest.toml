@@ -270,9 +270,6 @@ not (
     test(=segments::user::transaction_lookup::tests::prune_transaction_zero_when_earlier_blocks_are_empty)
   )) or
   (binary_id(=reth-rpc) and (
-    test(=debug::tests::struct_logs_halt_past_byte_limit) or
-    test(=debug::tests::struct_logs_share_response_size_limit) or
-    test(=debug::tests::trace_raw_block_requires_header_to_extend_parent) or
     test(=debug::tests::witness_preserves_parent_storage_and_code_reads) or
     test(=eth::bundle::tests::call_bundle_counts_fees_after_coinbase_selfdestruct) or
     test(=eth::bundle::tests::call_bundle_rejects_fee_cap_below_base_fee_before_london) or
@@ -451,6 +448,7 @@ not (
     test(=download::custom_static_files_selection_reuse_and_repair) or
     test(=download::future_transaction_cutoff_restores_a_bootable_node) or
     test(=download::manifest_selection_reuse_and_repair) or
+    test(=import_multiple_files_after_lookup_checkpoint_rewind) or
     test(=init_applies_static_file_sizes) or
     test(=migrate_v2_and_reopen_at_nonzero_genesis)
   ))
