@@ -187,7 +187,7 @@ where
             evm_env.block_env_mut().basefee = U256::from(next_base_fee);
         }
 
-        let state_block_number = evm_env.block_env().number;
+        let state_block_number = parent.number();
         // use the block number of the request
         evm_env.block_env_mut().number = U256::from(block_number);
 
@@ -319,7 +319,7 @@ where
                     eth_sent_to_coinbase,
                     gas_fees: total_gas_fees,
                     results,
-                    state_block_number: state_block_number.to(),
+                    state_block_number,
                     total_gas_used,
                 };
 
@@ -523,6 +523,7 @@ mod tests {
                 let expected_tip =
                     (next_base_fee + 1) as u128 - base_fee.unwrap_or(next_base_fee as u128);
                 assert_bundle_fees(&response, expected_tip);
+                assert_eq!(response.state_block_number, 0);
             }
         }
 
@@ -827,6 +828,7 @@ mod tests {
             .unwrap();
         assert_bundle_fees(&response, tip);
         assert_eq!(response.results[0].eth_sent_to_coinbase, U256::ZERO);
+        assert_eq!(response.state_block_number, 0);
     }
 
     /// A pre-Cancun transaction can selfdestruct the coinbase; later fees must then be counted
