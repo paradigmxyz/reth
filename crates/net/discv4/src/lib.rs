@@ -555,8 +555,8 @@ pub struct Discv4Service {
     /// Currently active endpoint proof verification lookups to specific nodes.
     ///
     /// Entries here means we've proven the peer's endpoint but haven't completed our end of the
-    /// endpoint proof
-    pending_lookup: HashMap<PeerId, (Instant, LookupContext)>,
+    /// endpoint proof. The record is the endpoint the lookup challenged.
+    pending_lookup: HashMap<PeerId, (Instant, NodeRecord, LookupContext)>,
     /// Currently active `FindNode` requests
     pending_find_nodes: HashMap<PeerId, FindNodeRequest>,
     /// Currently active ENR requests
@@ -933,7 +933,7 @@ impl Discv4Service {
     /// CAUTION: This expects there's a valid Endpoint proof to the given `node`.
     fn find_node(&mut self, node: &NodeRecord, ctx: LookupContext) {
         trace!(target: "discv4", ?node, lookup=?ctx.target(), "Sending FindNode");
-        ctx.mark_queried(node.id);
+        ctx.mark_queried(*node);
         let (payload, hash) = self.find_node_packet(ctx.target());
         let to = node.udp_addr();
         trace!(target: "discv4", ?to, ?hash, "sending FindNode packet");
@@ -1095,6 +1095,9 @@ impl Discv4Service {
     }
 
     /// Callback invoked when we receive a pong from the peer.
+    ///
+    /// The pong only proves the endpoint that was pinged, so the entry is left untouched unless
+    /// `record` is its stored endpoint (IP and UDP port).
     fn update_on_pong(&mut self, record: NodeRecord, mut last_enr_seq: Option<u64>) {
         if record.id == *self.local_peer_id() {
             return
@@ -1111,7 +1114,9 @@ impl Discv4Service {
 
         let key = kad_key(record.id);
         match self.kbuckets.entry(&key) {
-            kbucket::Entry::Present(mut entry, old_status) => {
+            kbucket::Entry::Present(mut entry, old_status)
+                if entry.value().matches_udp_endpoint(&record) =>
+            {
                 // endpoint is now proven
                 entry.value_mut().establish_proof();
                 entry.value_mut().update_with_enr(last_enr_seq);
@@ -1127,7 +1132,9 @@ impl Discv4Service {
                     }
                 }
             }
-            kbucket::Entry::Pending(mut entry, mut status) => {
+            kbucket::Entry::Pending(mut entry, mut status)
+                if entry.value().matches_udp_endpoint(&record) =>
+            {
                 // endpoint is now proven
                 entry.value_mut().establish_proof();
                 entry.value_mut().update_with_enr(last_enr_seq);
@@ -1144,7 +1151,18 @@ impl Discv4Service {
                     }
                 }
             }
-            _ => {}
+            // A pong from another endpoint proves nothing about the stored one, so an unproven
+            // stored endpoint is pinged for its own proof.
+            _ => {
+                if let Some(stored) = self
+                    .on_entry(record.id, |entry| {
+                        (!entry.has_endpoint_proof).then_some(entry.record)
+                    })
+                    .flatten()
+                {
+                    self.try_ping(stored, PingReason::InitialInsert);
+                }
+            }
         };
     }
 
@@ -1260,9 +1278,10 @@ impl Discv4Service {
                     // should be sent in addition to pong in order to receive an endpoint proof.
                     needs_bond = true;
                 } else {
-                    is_proven = entry.value().has_endpoint_proof;
+                    is_proven = entry.value().has_endpoint_proof &&
+                        entry.value().matches_udp_endpoint(&record);
                 }
-                entry.value_mut().update_with_enr(ping.enr_sq)
+                entry.value_mut().update_on_ping(&record, ping.enr_sq)
             }
             kbucket::Entry::Pending(mut entry, _) => {
                 if entry.value().is_expired() {
@@ -1270,9 +1289,10 @@ impl Discv4Service {
                     // should be sent in addition to pong in order to receive an endpoint proof.
                     needs_bond = true;
                 } else {
-                    is_proven = entry.value().has_endpoint_proof;
+                    is_proven = entry.value().has_endpoint_proof &&
+                        entry.value().matches_udp_endpoint(&record);
                 }
-                entry.value_mut().update_with_enr(ping.enr_sq)
+                entry.value_mut().update_on_ping(&record, ping.enr_sq)
             }
             kbucket::Entry::Absent(entry) => {
                 let mut node = NodeEntry::new(record);
@@ -1333,7 +1353,12 @@ impl Discv4Service {
             // if node has been proven, this means we've received a pong and verified its endpoint
             // proof. We've also sent a pong above to verify our endpoint proof, so we can now
             // send our find_nodes request if PingReason::Lookup
-            if is_proven && let Some((_, ctx)) = self.pending_lookup.remove(&record.id) {
+            // Only a ping from the endpoint the lookup challenged completes it.
+            if is_proven &&
+                let Entry::Occupied(lookup) = self.pending_lookup.entry(record.id) &&
+                lookup.get().1.into_ipv4_mapped().udp_addr() == record.udp_addr()
+            {
+                let (_, _, ctx) = lookup.remove();
                 if self.pending_find_nodes.contains_key(&record.id) {
                     // there's already another pending request, unmark it so the next round can
                     // try to send it
@@ -1516,7 +1541,7 @@ impl Discv4Service {
                 // our side of the endpoint proof verification.
                 // Start the lookup timer here - and evict accordingly. Note that this is a separate
                 // timer than the ping_request timer.
-                self.pending_lookup.insert(node.id, (Instant::now(), ctx));
+                self.pending_lookup.insert(node.id, (Instant::now(), node, ctx));
             }
             PingReason::AtCapacity => match self.on_entry(node.id, |entry| entry.record) {
                 // Inserted while the ping was pending, so this pong is its endpoint proof.
@@ -1564,13 +1589,14 @@ impl Discv4Service {
 
         let key = kad_key(id);
         let fork_id = msg.eth_fork_id();
+        let from = NodeRecord::new(remote_addr, id);
         let (record, old_fork_id) = match self.kbuckets.entry(&key) {
             kbucket::Entry::Present(mut entry, _) => {
-                let id = entry.value_mut().update_with_fork_id(fork_id);
+                let id = entry.value_mut().update_with_fork_id(&from, fork_id);
                 (entry.value().record, id)
             }
             kbucket::Entry::Pending(mut entry, _) => {
-                let id = entry.value_mut().update_with_fork_id(fork_id);
+                let id = entry.value_mut().update_with_fork_id(&from, fork_id);
                 (entry.value().record, id)
             }
             _ => return,
@@ -1678,8 +1704,24 @@ impl Discv4Service {
         }
 
         // get the next closest nodes, not yet queried nodes and start over.
-        let closest =
-            ctx.filter_closest(ALPHA, |node| !self.pending_find_nodes.contains_key(&node.id));
+        let closest = ctx.select_closest(ALPHA, |node| {
+            if self.pending_find_nodes.contains_key(&node.record.id) {
+                return None
+            }
+            // Keep the referral until a query is sent. An unproven routing entry can still expire.
+            let record = match self
+                .on_entry(node.record.id, |entry| (entry.record, entry.has_endpoint_proof))
+            {
+                Some((stored, true)) => stored.into_ipv4_mapped(),
+                Some((_, false)) => return None,
+                None => node.record,
+            };
+            if self.config.ban_list.is_banned(&record.id, &record.address) {
+                node.queried = true;
+                return None
+            }
+            Some(record)
+        });
 
         for closest in closest {
             let key = kad_key(closest.id);
@@ -1690,7 +1732,7 @@ impl Discv4Service {
                     // back a Pong before initiating a FindNode request.
                     // In order to prevent that this node is selected again on subsequent responses,
                     // while the ping is still active, we always mark it as queried.
-                    ctx.mark_queried(closest.id);
+                    ctx.mark_queried(closest);
                     let node = NodeEntry::new(closest);
                     match entry.insert(
                         node,
@@ -1715,26 +1757,12 @@ impl Discv4Service {
                 }
                 BucketEntry::Present(entry, _) => {
                     if entry.value().has_endpoint_proof {
-                        if entry
-                            .value()
-                            .exceeds_find_node_failures(self.config.max_find_node_failures)
-                        {
-                            self.try_ping(closest, PingReason::Lookup(closest, ctx.clone()))
-                        } else {
-                            self.find_node(&closest, ctx.clone());
-                        }
+                        self.find_node_checked(&closest, ctx.clone());
                     }
                 }
                 BucketEntry::Pending(entry, _) => {
                     if entry.value().has_endpoint_proof {
-                        if entry
-                            .value()
-                            .exceeds_find_node_failures(self.config.max_find_node_failures)
-                        {
-                            self.try_ping(closest, PingReason::Lookup(closest, ctx.clone()))
-                        } else {
-                            self.find_node(&closest, ctx.clone());
-                        }
+                        self.find_node_checked(&closest, ctx.clone());
                     }
                 }
             }
@@ -1823,9 +1851,9 @@ impl Discv4Service {
         }
 
         let mut failed_lookups = Vec::new();
-        self.pending_lookup.retain(|node_id, (lookup_sent_at, _)| {
+        self.pending_lookup.retain(|node_id, (lookup_sent_at, challenged, _)| {
             if now.duration_since(*lookup_sent_at) > self.config.request_timeout {
-                failed_lookups.push(*node_id);
+                failed_lookups.push((*node_id, *challenged));
                 return false
             }
             true
@@ -1834,8 +1862,13 @@ impl Discv4Service {
         if !failed_lookups.is_empty() {
             // remove nodes that failed the e2e lookup process, so we can restart it
             trace!(target: "discv4", num=%failed_lookups.len(), "evicting nodes due to failed lookup");
-            for node_id in failed_lookups {
-                self.remove_node(node_id);
+            for (node_id, challenged) in failed_lookups {
+                // Keep an entry that was replaced at another endpoint while the lookup waited.
+                if self.on_entry(node_id, |entry| entry.matches_udp_endpoint(&challenged)) ==
+                    Some(true)
+                {
+                    self.remove_node(node_id);
+                }
             }
         }
 
@@ -2525,18 +2558,17 @@ impl LookupContext {
             .collect()
     }
 
-    /// Returns the closest nodes that have not been queried yet.
-    fn filter_closest<P>(&self, num: usize, filter: P) -> Vec<NodeRecord>
+    /// Selects up to `num` destinations from unqueried candidates in distance order.
+    fn select_closest<P>(&self, num: usize, select: P) -> Vec<NodeRecord>
     where
-        P: FnMut(&NodeRecord) -> bool,
+        P: FnMut(&mut QueryNode) -> Option<NodeRecord>,
     {
         self.inner
             .closest_nodes
-            .borrow()
-            .iter()
-            .filter(|(_, node)| !node.queried)
-            .map(|(_, n)| n.record)
-            .filter(filter)
+            .borrow_mut()
+            .values_mut()
+            .filter(|node| !node.queried)
+            .filter_map(select)
             .take(num)
             .collect()
     }
@@ -2550,22 +2582,21 @@ impl LookupContext {
         }
     }
 
-    fn set_queried(&self, id: PeerId, val: bool) {
-        if let Some((_, node)) =
-            self.inner.closest_nodes.borrow_mut().iter_mut().find(|(_, node)| node.record.id == id)
-        {
-            node.queried = val;
+    /// Marks the node as queried and keeps the selected endpoint for the lookup result.
+    fn mark_queried(&self, record: NodeRecord) {
+        let distance = self.inner.target.distance(&kad_key(record.id));
+        if let Some(node) = self.inner.closest_nodes.borrow_mut().get_mut(&distance) {
+            node.record = record;
+            node.queried = true;
         }
     }
 
-    /// Marks the node as queried
-    fn mark_queried(&self, id: PeerId) {
-        self.set_queried(id, true)
-    }
-
-    /// Marks the node as not queried
+    /// Makes the node eligible for another query.
     fn unmark_queried(&self, id: PeerId) {
-        self.set_queried(id, false)
+        let distance = self.inner.target.distance(&kad_key(id));
+        if let Some(node) = self.inner.closest_nodes.borrow_mut().get_mut(&distance) {
+            node.queried = false;
+        }
     }
 
     /// Marks the node as responded
@@ -2757,14 +2788,35 @@ impl NodeEntry {
         self.update_now(|s| std::mem::replace(&mut s.last_enr_seq, last_enr_seq))
     }
 
+    /// Sets the enr seq announced in a ping that was sent from the given endpoint.
+    ///
+    /// Only a ping from the stored endpoint (IP and UDP port) updates the last timestamp, so that
+    /// pings from another endpoint do not defer the re-ping of the stored one.
+    fn update_on_ping(&mut self, from: &NodeRecord, last_enr_seq: Option<u64>) -> Option<u64> {
+        if self.matches_udp_endpoint(from) {
+            return self.update_with_enr(last_enr_seq)
+        }
+        std::mem::replace(&mut self.last_enr_seq, last_enr_seq)
+    }
+
     /// Increases the failed request counter
     const fn inc_failed_request(&mut self) {
         self.find_node_failures += 1;
     }
 
-    /// Updates the last timestamp and sets the enr seq
-    fn update_with_fork_id(&mut self, fork_id: Option<ForkId>) -> Option<ForkId> {
-        self.update_now(|s| std::mem::replace(&mut s.fork_id, fork_id))
+    /// Sets the fork id from an ENR response sent from the given endpoint.
+    ///
+    /// Like [`Self::update_on_ping`], only a response from the stored endpoint updates the last
+    /// timestamp.
+    fn update_with_fork_id(
+        &mut self,
+        from: &NodeRecord,
+        fork_id: Option<ForkId>,
+    ) -> Option<ForkId> {
+        if self.matches_udp_endpoint(from) {
+            return self.update_now(|s| std::mem::replace(&mut s.fork_id, fork_id))
+        }
+        std::mem::replace(&mut self.fork_id, fork_id)
     }
 
     /// Updates the `last_seen` timestamp and calls the closure
@@ -2783,6 +2835,12 @@ impl NodeEntry {
     /// Returns true if the node should be re-pinged.
     fn is_expired(&self) -> bool {
         self.last_seen.elapsed() > (ENDPOINT_PROOF_EXPIRATION / 2)
+    }
+
+    // IPv4 and IPv4-mapped IPv6 addresses can represent the same UDP endpoint.
+    fn matches_udp_endpoint(&self, record: &NodeRecord) -> bool {
+        self.record.udp_port == record.udp_port &&
+            self.record.address.to_canonical() == record.address.to_canonical()
     }
 }
 
@@ -3777,7 +3835,7 @@ mod tests {
 
         let ctx = service.pending_find_nodes.values().next().unwrap().lookup_context.clone();
 
-        service.pending_lookup.insert(record.id, (Instant::now(), ctx));
+        service.pending_lookup.insert(record.id, (Instant::now(), record, ctx));
 
         assert_eq!(service.pending_lookup.len(), 1);
 
@@ -4023,6 +4081,167 @@ mod tests {
             expire: service.ping_expiration(),
             enr_sq: None,
         }
+    }
+
+    #[tokio::test]
+    async fn test_pong_from_other_endpoint_does_not_prove_stored_endpoint() {
+        let (_discv4, mut service) = create_discv4().await;
+        let mut rng = rand::rng();
+
+        // Neither another IP nor another UDP port on the stored IP is the stored endpoint.
+        for other in ["127.0.0.2:30303", "127.0.0.1:30304"] {
+            let record = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
+            let other = NodeRecord::new(other.parse().unwrap(), record.id);
+            let ping = Ping {
+                from: record.into(),
+                to: service.local_node_record.into(),
+                expire: service.ping_expiration(),
+                enr_sq: None,
+            };
+
+            // Both ping queues are full, so the initial ping to the new entry is dropped.
+            for _ in 0..MAX_NODES_PING {
+                insert_initial_ping(&mut service, rng_record(&mut rng));
+            }
+            service.queued_pings.extend(
+                (0..MAX_QUEUED_PINGS).map(|_| (rng_record(&mut rng), PingReason::InitialInsert)),
+            );
+            service.on_ping(ping.clone(), record.udp_addr(), record.id, B256::random());
+            assert!(!service.pending_pings.contains_key(&record.id));
+            service.pending_pings.clear();
+            service.queued_pings.clear();
+
+            // The node then pings from another endpoint and answers the bond ping from there.
+            service.on_ping(ping, other.udp_addr(), record.id, B256::random());
+            let echo_hash = service.pending_pings[&record.id].echo_hash;
+            service.on_pong(make_pong(&service, echo_hash), other.udp_addr(), record.id);
+
+            assert!(service.has_bond(record.id, other.address));
+            assert_eq!(
+                service.on_entry(record.id, |entry| (entry.record, entry.has_endpoint_proof)),
+                Some((record, false))
+            );
+
+            // The stored endpoint is pinged for its own proof.
+            let request = &service.pending_pings[&record.id];
+            assert_eq!(request.node, record);
+            assert!(matches!(request.reason, PingReason::InitialInsert));
+            service.pending_pings.clear();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_ping_from_other_endpoint_does_not_defer_reping() {
+        // Neither another IP nor another UDP port on the stored IP is the stored endpoint.
+        for (stored, other) in [
+            ("127.0.0.1:30303", "127.0.0.2:30303"),
+            ("127.0.0.1:30303", "127.0.0.1:30304"),
+            ("[::ffff:127.0.0.1]:30303", "127.0.0.1:30304"),
+        ] {
+            let (_discv4, mut service) = create_discv4().await;
+            let record = NodeRecord::new(stored.parse().unwrap(), PeerId::random());
+            let other = NodeRecord::new(other.parse().unwrap(), record.id);
+            let ping = Ping {
+                from: other.into(),
+                to: service.local_node_record.into(),
+                expire: service.ping_expiration(),
+                enr_sq: None,
+            };
+
+            // The stored endpoint is due for a re-ping.
+            insert_proven_node(&mut service, record);
+            match service.kbuckets.entry(&kad_key(record.id)) {
+                kbucket::Entry::Present(mut entry, _) => {
+                    entry.value_mut().last_seen -= ENDPOINT_PROOF_EXPIRATION;
+                }
+                ev => unreachable!("{ev:?}"),
+            }
+
+            // The node pings from another endpoint and answers the bond ping from there.
+            service.on_ping(ping.clone(), other.udp_addr(), record.id, B256::random());
+            let echo_hash = service.pending_pings[&record.id].echo_hash;
+            service.on_pong(make_pong(&service, echo_hash), other.udp_addr(), record.id);
+
+            service.re_ping_oldest();
+            let request = &service.pending_pings[&record.id];
+            assert_eq!(request.node, record);
+            assert!(matches!(request.reason, PingReason::RePing));
+
+            // A ping from the stored endpoint still refreshes the entry.
+            service.on_ping(ping, record.udp_addr(), record.id, B256::random());
+            assert_eq!(service.on_entry(record.id, NodeEntry::is_expired), Some(false));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_enr_response_from_other_endpoint_does_not_defer_reping() {
+        let (_remote, remote) = create_discv4().await;
+        let (_discv4, mut service) = create_discv4().await;
+        let record = remote.local_node_record;
+        let other = SocketAddr::new(record.address, record.udp_port + 1);
+
+        // The stored endpoint is due for a re-ping.
+        insert_proven_node(&mut service, record);
+        match service.kbuckets.entry(&kad_key(record.id)) {
+            kbucket::Entry::Present(mut entry, _) => {
+                entry.value_mut().last_seen -= ENDPOINT_PROOF_EXPIRATION;
+            }
+            ev => unreachable!("{ev:?}"),
+        }
+
+        // The node answers the ENR request from another endpoint.
+        service.send_enr_request(record);
+        let request_hash = service.pending_enr_requests[&record.id].echo_hash;
+        service.on_enr_response(
+            EnrResponse { request_hash, enr: remote.local_eip_868_enr.clone() },
+            other,
+            record.id,
+        );
+        assert!(!service.pending_enr_requests.contains_key(&record.id));
+        assert_eq!(service.on_entry(record.id, NodeEntry::is_expired), Some(true));
+    }
+
+    #[tokio::test]
+    async fn test_expired_lookup_keeps_replaced_entry() {
+        let (_discv4, mut service) = create_discv4().await;
+        let challenged = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
+        let replacement = NodeRecord::new("127.0.0.1:30304".parse().unwrap(), challenged.id);
+        let ctx = LookupContext::new(kad_key(PeerId::random()), [], None);
+
+        // The entry was replaced while the lookup waited for the reciprocal ping.
+        insert_proven_node(&mut service, replacement);
+        service.pending_lookup.insert(challenged.id, (Instant::now(), challenged, ctx));
+
+        service.evict_expired_requests(Instant::now() + service.config.request_timeout * 2);
+        assert!(service.pending_lookup.is_empty());
+        assert_eq!(service.on_entry(challenged.id, |entry| entry.record), Some(replacement));
+    }
+
+    #[tokio::test]
+    async fn test_ipv4_pong_proves_ipv4_mapped_stored_endpoint() {
+        let (_discv4, mut service) = create_discv4().await;
+        let record = NodeRecord::new("[::ffff:127.0.0.1]:30303".parse().unwrap(), PeerId::random());
+        assert!(service.add_node(record));
+
+        // Model an initial ping that was dropped before it could prove the entry.
+        service.pending_pings.remove(&record.id).unwrap();
+
+        let ipv4_addr = record.into_ipv4_mapped().udp_addr();
+        let ping = Ping {
+            from: record.into(),
+            to: service.local_node_record.into(),
+            expire: service.ping_expiration(),
+            enr_sq: None,
+        };
+        service.on_ping(ping, ipv4_addr, record.id, B256::random());
+        let request = &service.pending_pings[&record.id];
+        assert_eq!(request.node.udp_addr(), ipv4_addr);
+        service.on_pong(make_pong(&service, request.echo_hash), ipv4_addr, record.id);
+
+        assert_eq!(
+            service.on_entry(record.id, |entry| (entry.record, entry.has_endpoint_proof)),
+            Some((record, true))
+        );
     }
 
     #[tokio::test]
@@ -4358,6 +4577,118 @@ mod tests {
         assert!(request.answered);
         assert_eq!(request.response_count, 1);
         assert_eq!(ctx.inner.closest_nodes.borrow().len(), lookup_nodes + 1);
+    }
+
+    #[tokio::test]
+    async fn test_neighbours_lookup_uses_stored_proven_endpoint() {
+        for (failures, banned) in [(0, false), (u8::MAX, false), (0, true)] {
+            let responder_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
+            let (_discv4, mut service) = create_discv4().await;
+            let responder = NodeRecord::new(responder_addr, PeerId::random());
+            insert_proven_node(&mut service, responder);
+            let (tx, mut result) = oneshot::channel();
+            service.lookup_with(PeerId::random(), Some(tx));
+            let (egress, mut packets) = mpsc::channel(4);
+            service.egress = egress;
+
+            let stored =
+                NodeRecord::new(SocketAddr::from(([10, 0, 0, 2], 30303)), PeerId::random());
+            insert_proven_node(&mut service, stored);
+            let key = kad_key(stored.id);
+            let BucketEntry::Present(mut entry, _) = service.kbuckets.entry(&key) else {
+                panic!("expected a present routing entry");
+            };
+            entry.value_mut().find_node_failures = failures;
+            if banned {
+                service.config.ban_list = BanList::new([], [stored.address]);
+            }
+
+            let referral = NodeRecord::new(SocketAddr::from(([10, 0, 0, 3], 30304)), stored.id);
+            let msg = Neighbours { nodes: vec![referral], expire: service.find_node_expiration() };
+            let ctx = service.pending_find_nodes[&responder.id].lookup_context.clone();
+            service.on_neighbours(msg, responder_addr, responder.id);
+
+            if banned {
+                assert_matches::assert_matches!(
+                    packets.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                );
+                // The skipped candidate does not take a slot in the next round.
+                assert!(ctx.closest(ALPHA).is_empty());
+                continue
+            }
+
+            let (packet, destination) = packets.try_recv().unwrap();
+            assert_eq!(destination, stored.udp_addr());
+            let message = Message::decode(&packet).unwrap().msg;
+            assert_matches::assert_matches!(
+                (failures, message),
+                (0, Message::FindNode(_)) | (u8::MAX, Message::Ping(_))
+            );
+            if failures != 0 {
+                let request = &service.pending_pings[&stored.id];
+                assert_matches::assert_matches!(&request.reason, PingReason::Lookup(record, _) if *record == stored);
+            } else {
+                // Only the stored endpoint answers a full bucket and qualifies for the result.
+                let nodes =
+                    (0..MAX_NODES_PER_BUCKET).map(|_| rng_record(&mut rand::rng())).collect();
+                let reply = Neighbours { nodes, expire: service.find_node_expiration() };
+                service.on_neighbours(reply, stored.udp_addr(), stored.id);
+                drop(ctx);
+                service.evict_expired_requests(
+                    Instant::now() +
+                        service.config.ping_expiration +
+                        service.config.neighbours_expiration,
+                );
+                assert_eq!(result.try_recv().unwrap(), vec![stored]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn banned_stored_endpoints_do_not_take_recursive_lookup_slots() {
+        let responder_addr = SocketAddr::from(([10, 0, 0, 1], 30303));
+        let (mut service, responder) = pending_find_node_service(responder_addr).await;
+        let target = kad_key(service.pending_find_nodes[&responder.id].lookup_context.target());
+        let referral_addr = "127.0.0.1:30304".parse().unwrap();
+        let mut referrals = (0..=ALPHA)
+            .map(|_| NodeRecord::new(referral_addr, PeerId::random()))
+            .collect::<Vec<_>>();
+        referrals.sort_by_key(|node| target.distance(&kad_key(node.id)));
+        let eligible = referrals[ALPHA];
+        let banned = SocketAddr::from(([127, 0, 0, 2], 30303));
+        service.config.ban_list = BanList::new([], [banned.ip()]);
+        for node in &referrals[..ALPHA] {
+            insert_proven_node(&mut service, NodeRecord::new(banned, node.id));
+        }
+        insert_proven_node(&mut service, eligible);
+
+        let reply = Neighbours { nodes: referrals, expire: service.find_node_expiration() };
+        service.on_neighbours(reply, responder_addr, responder.id);
+        assert!(service.pending_find_nodes.contains_key(&eligible.id));
+    }
+
+    #[tokio::test]
+    async fn lookup_retries_referral_when_unproven_stored_endpoint_expires() {
+        let responder_addr = SocketAddr::from(([127, 0, 0, 1], 30303));
+        let (mut service, responder) = pending_find_node_service(responder_addr).await;
+        let stored = NodeRecord::new("127.0.0.2:30303".parse().unwrap(), PeerId::random());
+        let referral = NodeRecord::new("127.0.0.3:30303".parse().unwrap(), stored.id);
+        assert!(service.add_node(stored));
+
+        let expire = service.find_node_expiration();
+        service.on_neighbours(
+            Neighbours { nodes: vec![referral], expire },
+            responder_addr,
+            responder.id,
+        );
+        service.pending_pings.get_mut(&stored.id).unwrap().sent_at -=
+            service.config.ping_expiration * 2;
+        service.evict_expired_requests(Instant::now());
+        assert!(service.on_entry(stored.id, |_| ()).is_none());
+
+        service.on_neighbours(Neighbours { nodes: vec![], expire }, responder_addr, responder.id);
+        assert_eq!(service.pending_pings[&stored.id].node, referral);
     }
 
     #[tokio::test]
