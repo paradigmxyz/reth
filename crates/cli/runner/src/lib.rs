@@ -118,7 +118,7 @@ impl CliRunner {
             self.runtime.graceful_shutdown_with_timeout(self.config.graceful_shutdown_timeout);
         }
 
-        runtime_shutdown(self.runtime);
+        runtime_shutdown(self.runtime, true);
 
         command_res
     }
@@ -177,7 +177,7 @@ impl CliRunner {
             self.runtime.graceful_shutdown_with_timeout(self.config.graceful_shutdown_timeout);
         }
 
-        runtime_shutdown(self.runtime);
+        runtime_shutdown(self.runtime, true);
 
         command_res
     }
@@ -211,12 +211,14 @@ impl CliRunner {
         E: Send + Sync + From<std::io::Error> + 'static,
     {
         let handle = self.runtime.handle().clone();
-        let fut = self.runtime.spawn_blocking(move || handle.block_on(fut));
-        self.runtime
-            .handle()
-            .block_on(run_until_ctrl_c(async move { fut.await.expect("Failed to join task") }))?;
+        let mut command = self.runtime.spawn_blocking(move || handle.block_on(fut));
+        self.runtime.handle().block_on(run_until_ctrl_c(async {
+            (&mut command).await.expect("Failed to join task")
+        }))?;
 
-        runtime_shutdown(self.runtime);
+        // A finished command waits so its tasks close the database before exit; a signal exits
+        // right away because the blocking command thread cannot be cancelled.
+        runtime_shutdown(self.runtime, command.is_finished());
 
         Ok(())
     }
@@ -374,12 +376,11 @@ where
 /// Default timeout for waiting on the tokio runtime to shut down.
 const DEFAULT_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Shuts down the given [`Runtime`](reth_tasks::Runtime) and waits for it, so tasks drop their
-/// database handles before the process exits.
+/// Shut down the given [`Runtime`](reth_tasks::Runtime), and wait for it if `wait` is set.
 ///
 /// Shuts down the owned tokio runtime even if tasks retain clones of the shared handle.
 /// Pool teardown can block, so it runs on a separate thread.
-fn runtime_shutdown(rt: reth_tasks::Runtime) {
+fn runtime_shutdown(rt: reth_tasks::Runtime, wait: bool) {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("rt-shutdown".to_string())
@@ -389,9 +390,11 @@ fn runtime_shutdown(rt: reth_tasks::Runtime) {
         })
         .unwrap();
 
-    let _ = rx.recv_timeout(DEFAULT_RUNTIME_SHUTDOWN_TIMEOUT).inspect_err(|err| {
-        tracing::warn!(target: "reth::cli", %err, "runtime shutdown timed out");
-    });
+    if wait {
+        let _ = rx.recv_timeout(DEFAULT_RUNTIME_SHUTDOWN_TIMEOUT).inspect_err(|err| {
+            tracing::warn!(target: "reth::cli", %err, "runtime shutdown timed out");
+        });
+    }
 }
 
 #[cfg(test)]
@@ -425,7 +428,7 @@ mod tests {
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
 
-        runtime_shutdown(runtime);
+        runtime_shutdown(runtime, true);
 
         assert!(task.is_finished(), "shutdown returned while a task still owned the runtime");
         assert!(retained.handle().block_on(task).unwrap_err().is_cancelled());
