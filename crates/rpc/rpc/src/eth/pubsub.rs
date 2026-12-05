@@ -889,34 +889,37 @@ mod tests {
         assert_eq!(filter.transaction_hashes, Some(vec![hash]));
     }
 
-    #[tokio::test]
-    async fn log_subscription_value_limits() {
-        let pubsub = test_pubsub(test_provider().0, testing_pool()).with_log_filter_limits(
-            LogFilterLimits { max_addresses: Some(1), max_topics: Some(2) },
-        );
-        let module = pubsub.into_rpc().remove_context();
-        let addresses = [Address::repeat_byte(1), Address::repeat_byte(2)];
-        let topics = [TxHash::repeat_byte(1), TxHash::repeat_byte(2), TxHash::repeat_byte(3)];
-        let filter = Filter::new().address(addresses[0]).topic1(topics[..2].to_vec());
-        let params = serde_json::to_string(&serde_json::json!(["logs", filter])).unwrap();
-        let (id, _notifications) = subscribe(&module, &params).await;
-        unsubscribe(&module, &id).await;
-
-        for (filter, message) in [
-            (filter.clone().address(addresses.to_vec()), "query exceeds max addresses 1"),
-            (filter.topic1(topics.to_vec()), "query exceeds max topics per position 2"),
-        ] {
-            let request = serde_json::json!({
-                "jsonrpc": "2.0", "id": 1, "method": "eth_subscribe", "params": ["logs", filter],
-            });
-            let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
-            assert_eq!(
-                serde_json::from_str::<Value>(&response).unwrap(),
-                serde_json::json!({
-                    "jsonrpc": "2.0", "id": 1, "error": { "code": -32602, "message": message },
-                })
+    #[reth_concurrency::test]
+    fn log_subscription_value_limits() {
+        // Drive subscription callbacks on the current thread inside the simulated runtime.
+        Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+            let pubsub = test_pubsub(test_provider().0, testing_pool()).with_log_filter_limits(
+                LogFilterLimits { max_addresses: Some(1), max_topics: Some(2) },
             );
-        }
+            let module = pubsub.into_rpc().remove_context();
+            let addresses = [Address::repeat_byte(1), Address::repeat_byte(2)];
+            let topics = [TxHash::repeat_byte(1), TxHash::repeat_byte(2), TxHash::repeat_byte(3)];
+            let filter = Filter::new().address(addresses[0]).topic1(topics[..2].to_vec());
+            let params = serde_json::to_string(&serde_json::json!(["logs", filter])).unwrap();
+            let (id, _notifications) = subscribe(&module, &params).await;
+            unsubscribe(&module, &id).await;
+
+            for (filter, message) in [
+                (filter.clone().address(addresses.to_vec()), "query exceeds max addresses 1"),
+                (filter.topic1(topics.to_vec()), "query exceeds max topics per position 2"),
+            ] {
+                let request = serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "eth_subscribe", "params": ["logs", filter],
+                });
+                let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&response).unwrap(),
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": 1, "error": { "code": -32602, "message": message },
+                    })
+                );
+            }
+        });
     }
 
     #[tokio::test]
