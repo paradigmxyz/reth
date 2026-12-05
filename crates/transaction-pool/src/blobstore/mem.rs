@@ -580,6 +580,7 @@ mod tests {
 
         assert_eq!(store.get_cells(tx, old_mask).unwrap(), None);
         assert_eq!(store.get_cells(tx, new_mask).unwrap(), Some(expected));
+        assert_eq!(store.get_cell_sidecar(tx).unwrap().map(|cells| cells.mask()), Some(new_mask));
         assert_eq!(store.blobs_len(), 1);
         assert_eq!(store.data_size_hint(), Some(expected_size));
     }
