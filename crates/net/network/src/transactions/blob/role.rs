@@ -69,9 +69,15 @@ impl Role {
     }
 
     /// Returns the role once the custody gains the `gained` columns: a sample adds them to its own
-    /// and redraws its extra column if they cover it, or is fetched in full past
-    /// [`MAX_SAMPLED_CUSTODY`] columns. A provider stays one.
-    pub(super) fn add_custody(self, gained: BlobCellMask, rng: &mut impl Rng) -> Self {
+    /// and redraws its extra column if they cover it. It's fetched in full past
+    /// [`MAX_SAMPLED_CUSTODY`] columns, or once its target and the `held` columns no longer fit in
+    /// the data columns the body is charged for. A provider stays one.
+    pub(super) fn add_custody(
+        self,
+        gained: BlobCellMask,
+        held: BlobCellMask,
+        rng: &mut impl Rng,
+    ) -> Self {
         let Self::Sampler { custody, extra, available } = self else { return self };
         let custody = custody.union(gained);
         if custody.count() > MAX_SAMPLED_CUSTODY {
@@ -79,6 +85,10 @@ impl Role {
         }
         let extra =
             if extra.is_subset_of(custody) { random_free_column(custody, rng) } else { extra };
+        // Leaves room for an extra column in flight, as `with_extra` does.
+        if held.union(custody).union(extra).count() >= DATA_COLUMNS.count() {
+            return Self::Provider
+        }
         Self::Sampler { custody, extra, available }
     }
 }
@@ -161,26 +171,30 @@ mod tests {
         let role = Role::Sampler { custody, extra: BlobCellMask::from_bits(1), available: true };
         // New columns join the sample's own, and narrowing removes none.
         let added = BlobCellMask::from_bits(0b11 << 80);
-        assert_eq!(
-            role.add_custody(added, &mut rng),
-            Role::Sampler {
-                custody: custody.union(added),
-                extra: BlobCellMask::from_bits(1),
-                available: true
-            }
-        );
-        assert_eq!(role.add_custody(BlobCellMask::default(), &mut rng), role);
+        let widened = Role::Sampler {
+            custody: custody.union(added),
+            extra: BlobCellMask::from_bits(1),
+            available: true,
+        };
+        assert_eq!(role.add_custody(added, custody, &mut rng), widened);
+        assert_eq!(role.add_custody(BlobCellMask::default(), custody, &mut rng), role);
         // An extra column the custody gains is redrawn outside it.
         let Role::Sampler { custody: sampled, extra, available: true } =
-            role.add_custody(BlobCellMask::from_bits(1), &mut rng)
+            role.add_custody(BlobCellMask::from_bits(1), custody, &mut rng)
         else {
             panic!("expected a sample")
         };
         assert_eq!(sampled, custody.union(BlobCellMask::from_bits(1)));
         assert_eq!((extra.count(), extra.intersection(sampled).count()), (1, 0));
+        // Extra columns held must leave room for the gained ones, and one more in flight, in the
+        // data columns the body is charged for.
+        let held = BlobCellMask::ALL.first(DATA_COLUMNS.count() - 7);
+        assert_eq!(role.add_custody(added, held.union(custody), &mut rng), widened);
+        let held = BlobCellMask::ALL.first(DATA_COLUMNS.count() - 6);
+        assert_eq!(role.add_custody(added, held.union(custody), &mut rng), Role::Provider);
         // Past the sampled custody bound it's fetched in full, and a provider stays one.
         let past = BlobCellMask::ALL.first(MAX_SAMPLED_CUSTODY + 1);
-        assert_eq!(role.add_custody(past, &mut rng), Role::Provider);
-        assert_eq!(Role::Provider.add_custody(custody, &mut rng), Role::Provider);
+        assert_eq!(role.add_custody(past, custody, &mut rng), Role::Provider);
+        assert_eq!(Role::Provider.add_custody(custody, custody, &mut rng), Role::Provider);
     }
 }

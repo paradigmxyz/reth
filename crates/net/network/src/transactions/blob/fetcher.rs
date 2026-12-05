@@ -570,9 +570,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             if let Role::Sampler { available, .. } = sampled &&
                 pending.state != State::Verifying
             {
-                pending.role = sampled.add_custody(custody, &mut rng);
+                pending.role = sampled.add_custody(custody, pending.tx.columns(), &mut rng);
                 // Providers of the old columns may not hold the new ones. A sample they can't
-                // finish, or past the sampled custody bound, keeps its old columns unless it can be
+                // finish, or one that can't take them, keeps its old columns unless it can be
                 // fetched in full.
                 if pending.role == Role::Provider || (available && !pending.covers_target()) {
                     pending.role = sampled;
@@ -1218,6 +1218,23 @@ mod tests {
                 assert_eq!(fetcher.pending[&hash].role, Role::Provider);
             }
         }
+
+        // A sample whose extra columns leave no room for the gained ones in the data columns the
+        // body is charged for keeps its old columns.
+        let (tx, cells) = blob_tx_without_blobs(5);
+        let hash = *tx.hash();
+        let sampled = Role::Sampler { custody, extra: BlobCellMask::from_bits(1), available: true };
+        handle.set(custody);
+        fetcher.add_custody_columns();
+        fetcher.announce(hash, holder, gained);
+        fetcher.pending.get_mut(&hash).unwrap().role = sampled;
+        assert!(fetcher.body(holder, tx));
+        let checked = BlobCellMask::ALL.difference(gained).first(DATA_COLUMNS.count() - 6);
+        fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(1, checked);
+        fetcher.on_response(hash, holder, 1, Some(reply(hash, &cells, checked)));
+        handle.set(gained);
+        fetcher.add_custody_columns();
+        assert_eq!(fetcher.pending[&hash].role, sampled);
         assert_consistent(&fetcher);
     }
 
