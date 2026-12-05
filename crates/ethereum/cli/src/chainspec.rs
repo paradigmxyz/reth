@@ -1,4 +1,5 @@
-use reth_chainspec::{ChainSpec, DEV, HOLESKY, HOODI, MAINNET, SEPOLIA};
+use clap::builder::TypedValueParser;
+use reth_chainspec::{chain_config, ChainSpec, DEV, HOLESKY, HOODI, MAINNET, SEPOLIA};
 use reth_cli::chainspec::{parse_genesis, ChainSpecParser};
 use std::sync::Arc;
 
@@ -32,6 +33,17 @@ impl ChainSpecParser for EthereumChainSpecParser {
 
     fn parse(s: &str) -> eyre::Result<Arc<ChainSpec>> {
         chain_value_parser(s)
+    }
+
+    fn genesis_parser() -> impl TypedValueParser<Value = Arc<Self::ChainSpec>> {
+        |s: &str| {
+            let mut spec = Self::parse(s)?;
+            if Self::SUPPORTED_CHAINS.contains(&s) {
+                let config = chain_config(&*spec);
+                Arc::make_mut(&mut spec).genesis.config = config;
+            }
+            Ok::<_, eyre::Error>(spec)
+        }
     }
 }
 
