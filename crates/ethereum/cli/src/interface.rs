@@ -252,6 +252,7 @@ impl<
 
         // Enable reload support if debug RPC namespace is available
         let enable_reload = self.command.debug_namespace_enabled();
+
         // Reserve stdout for the exported JSON unless the user explicitly requests stdout logs.
         if matches!(self.command, Commands::DumpGenesis(_)) &&
             self.logs.log_stdout_filter.is_empty()

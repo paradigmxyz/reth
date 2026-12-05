@@ -17,8 +17,6 @@ pub use constants::*;
 
 mod api;
 mod chain_config;
-pub use chain_config::chain_config;
-
 /// The chain info module.
 mod info;
 /// The chain spec module.
@@ -29,6 +27,7 @@ pub use alloy_chains::{Chain, ChainKind, NamedChain};
 pub use reth_ethereum_forks::*;
 
 pub use api::EthChainSpec;
+pub use chain_config::chain_config;
 pub use info::ChainInfo;
 #[cfg(any(test, feature = "test-utils"))]
 pub use spec::test_fork_ids;
