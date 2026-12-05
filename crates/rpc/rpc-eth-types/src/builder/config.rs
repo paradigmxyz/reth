@@ -13,6 +13,7 @@ use reth_rpc_server_types::constants::{
     DEFAULT_MAX_SIMULATE_BLOCKS, DEFAULT_MAX_TRACE_FILTER_BLOCKS, DEFAULT_PROOF_PERMITS,
     RPC_DEFAULT_SEND_RAW_TX_SYNC_TIMEOUT_SECS,
 };
+use reth_transaction_pool::BatchTxLimits;
 use serde::{Deserialize, Serialize};
 
 /// Default value for stale filter ttl
@@ -103,6 +104,9 @@ pub struct EthConfig {
     pub proof_permits: usize,
     /// Maximum batch size for transaction pool insertions.
     pub max_batch_size: usize,
+    /// Aggregate count and retained-byte limits for RPC transaction admission.
+    #[serde(default)]
+    pub tx_admission_limits: BatchTxLimits,
     /// Controls how pending blocks are built when requested via RPC methods
     pub pending_block_kind: PendingBlockKind,
     /// The raw transaction forwarder.
@@ -166,6 +170,7 @@ impl Default for EthConfig {
             fee_history_cache: FeeHistoryCacheConfig::default(),
             proof_permits: DEFAULT_PROOF_PERMITS,
             max_batch_size: 1,
+            tx_admission_limits: BatchTxLimits::default(),
             pending_block_kind: PendingBlockKind::Full,
             raw_tx_forwarder: ForwardConfig::default(),
             send_raw_transaction_sync_timeout: RPC_DEFAULT_SEND_RAW_TX_SYNC_TIMEOUT_SECS,
@@ -260,6 +265,12 @@ impl EthConfig {
     /// Configures the maximum batch size for transaction pool insertions
     pub const fn max_batch_size(mut self, max_batch_size: usize) -> Self {
         self.max_batch_size = max_batch_size;
+        self
+    }
+
+    /// Configures aggregate RPC transaction-admission limits.
+    pub const fn tx_admission_limits(mut self, limits: BatchTxLimits) -> Self {
+        self.tx_admission_limits = limits;
         self
     }
 
@@ -388,11 +399,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn missing_max_active_filters_deserializes_to_the_default_cap() {
-        let mut config = serde_json::to_value(EthConfig::default()).unwrap();
+    fn missing_settings_deserialize_to_defaults() {
+        let limits = BatchTxLimits { max_transactions: 17, max_size_bytes: 2048 };
+        let mut config =
+            serde_json::to_value(EthConfig::default().tx_admission_limits(limits)).unwrap();
+        assert_eq!(
+            serde_json::from_value::<EthConfig>(config.clone()).unwrap().tx_admission_limits,
+            limits
+        );
         config.as_object_mut().unwrap().remove("max_active_filters").unwrap();
+        config.as_object_mut().unwrap().remove("tx_admission_limits").unwrap();
 
         let config = serde_json::from_value::<EthConfig>(config).unwrap();
+        assert_eq!(config.tx_admission_limits, BatchTxLimits::default());
         assert_eq!(config.max_active_filters, Some(DEFAULT_MAX_ACTIVE_FILTERS));
         assert_eq!(config.filter_config().max_active_filters, Some(DEFAULT_MAX_ACTIVE_FILTERS));
         assert_eq!(EthFilterConfig::default().max_active_filters, Some(DEFAULT_MAX_ACTIVE_FILTERS));

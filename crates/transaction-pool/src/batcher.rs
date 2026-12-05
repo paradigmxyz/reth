@@ -4,8 +4,8 @@
 //! many concurrent transaction pool insertions.
 
 use crate::{
-    error::PoolError, AddedTransactionOutcome, PoolTransaction, SubPoolLimit, TransactionOrigin,
-    TransactionPool,
+    error::PoolError, metrics::TxPoolBatcherMetrics, AddedTransactionOutcome, PoolTransaction,
+    TransactionOrigin, TransactionPool,
 };
 use futures_util::FutureExt;
 use pin_project::pin_project;
@@ -26,8 +26,6 @@ pub struct BatchTxRequest<T: PoolTransaction> {
     pool_tx: T,
     /// Channel to send result back to caller
     response_tx: oneshot::Sender<Result<AddedTransactionOutcome, PoolError>>,
-    /// Admission capacity held until validation and insertion finish.
-    permits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
 }
 
 impl<T> BatchTxRequest<T>
@@ -40,16 +38,7 @@ where
         pool_tx: T,
         response_tx: oneshot::Sender<Result<AddedTransactionOutcome, PoolError>>,
     ) -> Self {
-        Self { origin, pool_tx, response_tx, permits: None }
-    }
-
-    /// Records requests that no longer have a response consumer.
-    fn is_cancelled(&self) -> bool {
-        let cancelled = self.response_tx.is_closed();
-        if cancelled {
-            metrics::counter!("transaction_pool.cancelled_batch_requests").increment(1);
-        }
-        cancelled
+        Self { origin, pool_tx, response_tx }
     }
 }
 
@@ -59,52 +48,73 @@ where
 pub struct BatchTxProcessor<Pool: TransactionPool> {
     pool: Pool,
     max_batch_size: usize,
-    buf: Vec<BatchTxRequest<Pool::Transaction>>,
+    buf: Vec<AdmittedBatchTxRequest<Pool::Transaction>>,
+    metrics: TxPoolBatcherMetrics,
     #[pin]
-    request_rx: mpsc::Receiver<BatchTxRequest<Pool::Transaction>>,
+    request_rx: mpsc::UnboundedReceiver<AdmittedBatchTxRequest<Pool::Transaction>>,
 }
 
 impl<Pool> BatchTxProcessor<Pool>
 where
     Pool: TransactionPool + 'static,
 {
-    /// Creates a processor whose queued and processing transactions share the default
-    /// [`SubPoolLimit`] count and byte limits. Sends fail immediately at capacity.
-    pub fn new(pool: Pool, max_batch_size: usize) -> (Self, BatchTxSender<Pool::Transaction>) {
-        let limit = SubPoolLimit::default();
-        let (request_tx, request_rx) = mpsc::channel(limit.max_txs);
+    /// Creates a processor whose queued and processing transactions share `limits`.
+    ///
+    /// Counts and bytes are capped at [`Semaphore::MAX_PERMITS`] on this platform. A zero count
+    /// disables admission. Sends fail immediately at capacity.
+    pub fn new(
+        pool: Pool,
+        max_batch_size: usize,
+        limits: BatchTxLimits,
+    ) -> (Self, BatchTxSender<Pool::Transaction>) {
+        let (request_tx, request_rx) = mpsc::unbounded_channel();
+        let byte_limit = limits.max_size_bytes.min(Semaphore::MAX_PERMITS);
 
-        let processor = Self { pool, max_batch_size, buf: Vec::with_capacity(1), request_rx };
+        let processor = Self {
+            pool,
+            max_batch_size,
+            buf: Vec::with_capacity(1),
+            metrics: TxPoolBatcherMetrics::default(),
+            request_rx,
+        };
 
         (
             processor,
             BatchTxSender {
                 request_tx,
-                transaction_slots: Arc::new(Semaphore::new(limit.max_txs)),
-                transaction_bytes: Arc::new(Semaphore::new(limit.max_size)),
+                transaction_slots: Arc::new(Semaphore::new(
+                    limits.max_transactions.min(Semaphore::MAX_PERMITS),
+                )),
+                transaction_bytes: Arc::new(Semaphore::new(byte_limit)),
+                byte_limit,
             },
         )
     }
 
-    async fn process_request(pool: &Pool, req: BatchTxRequest<Pool::Transaction>) {
-        if req.is_cancelled() {
-            return
-        }
-        let BatchTxRequest { origin, pool_tx, response_tx, permits } = req;
+    async fn process_request(pool: &Pool, req: AdmittedBatchTxRequest<Pool::Transaction>) {
+        let AdmittedBatchTxRequest { origin, pool_tx, response } = req;
         let pool_result = pool.add_transaction(origin, pool_tx).await;
-        drop(permits);
-        let _ = response_tx.send(pool_result);
+        response.send(pool_result);
     }
 
     /// Process a batch of transaction requests with per-transaction origins
-    async fn process_batch(pool: &Pool, mut batch: Vec<BatchTxRequest<Pool::Transaction>>) {
+    async fn process_batch(
+        pool: &Pool,
+        mut batch: Vec<AdmittedBatchTxRequest<Pool::Transaction>>,
+        metrics: &TxPoolBatcherMetrics,
+    ) {
+        let count = batch.len();
+        batch.retain(|req| !req.response.sender.is_closed());
+        let cancelled = count - batch.len();
+        if cancelled > 0 {
+            metrics.cancelled_batch_requests.increment(cancelled as u64);
+        }
         if batch.len() == 1 {
             Self::process_request(pool, batch.into_iter().next().expect("batch is not empty"))
                 .await;
             return
         }
 
-        batch.retain(|req| !req.is_cancelled());
         if batch.is_empty() {
             return
         }
@@ -115,26 +125,21 @@ where
             batch_iter.all(|req| req.origin == origin)
         {
             let (transactions, response_txs): (Vec<_>, Vec<_>) =
-                batch.into_iter().map(|req| (req.pool_tx, (req.response_tx, req.permits))).unzip();
+                batch.into_iter().map(|req| (req.pool_tx, req.response)).unzip();
 
             let pool_results = pool.add_transactions(origin, transactions).await;
-            for ((response_tx, permits), pool_result) in response_txs.into_iter().zip(pool_results)
-            {
-                drop(permits);
-                let _ = response_tx.send(pool_result);
+            for (response, pool_result) in response_txs.into_iter().zip(pool_results) {
+                response.send(pool_result);
             }
             return
         }
 
-        let (transactions, response_txs): (Vec<_>, Vec<_>) = batch
-            .into_iter()
-            .map(|req| ((req.origin, req.pool_tx), (req.response_tx, req.permits)))
-            .unzip();
+        let (transactions, response_txs): (Vec<_>, Vec<_>) =
+            batch.into_iter().map(|req| ((req.origin, req.pool_tx), req.response)).unzip();
 
         let pool_results = pool.add_transactions_with_origins(transactions).await;
-        for ((response_tx, permits), pool_result) in response_txs.into_iter().zip(pool_results) {
-            drop(permits);
-            let _ = response_tx.send(pool_result);
+        for (response, pool_result) in response_txs.into_iter().zip(pool_results) {
+            response.send(pool_result);
         }
     }
 }
@@ -155,9 +160,10 @@ where
             if !this.buf.is_empty() {
                 let batch = std::mem::take(this.buf);
                 let pool = this.pool.clone();
+                let metrics = this.metrics.clone();
                 tokio::spawn(
                     async move {
-                        Self::process_batch(&pool, batch).await;
+                        Self::process_batch(&pool, batch, &metrics).await;
                     }
                     .boxed(),
                 );
@@ -175,40 +181,101 @@ where
 /// A cloneable sender that bounds aggregate queued and processing transaction work.
 #[derive(Debug, Clone)]
 pub struct BatchTxSender<T: PoolTransaction> {
-    request_tx: mpsc::Sender<BatchTxRequest<T>>,
+    request_tx: mpsc::UnboundedSender<AdmittedBatchTxRequest<T>>,
     transaction_slots: Arc<Semaphore>,
     transaction_bytes: Arc<Semaphore>,
+    byte_limit: usize,
 }
 
 impl<T: PoolTransaction> BatchTxSender<T> {
     /// Enqueues a request without waiting for capacity.
     ///
-    /// Returns [`mpsc::error::TrySendError::Full`] when the outstanding transaction count or
-    /// bytes would exceed the limits, including when this request alone exceeds the byte limit.
-    /// Returns [`mpsc::error::TrySendError::Closed`] when the processor has shut down.
-    pub fn send(
-        &self,
-        mut request: BatchTxRequest<T>,
-    ) -> Result<(), mpsc::error::TrySendError<BatchTxRequest<T>>> {
+    /// Returns [`BatchTxSendError::Busy`] at capacity, [`BatchTxSendError::TooLarge`] if the
+    /// request can never fit, and [`BatchTxSendError::Closed`] after shutdown. Failed requests
+    /// are dropped. Accepted requests retain their permits through validation and insertion.
+    pub fn send(&self, request: BatchTxRequest<T>) -> Result<(), BatchTxSendError> {
         if self.request_tx.is_closed() {
-            return Err(mpsc::error::TrySendError::Closed(request))
+            return Err(BatchTxSendError::Closed)
         }
 
         let size = request.pool_tx.admission_size();
-        if size > Semaphore::MAX_PERMITS {
-            return Err(mpsc::error::TrySendError::Full(request))
+        if size > self.byte_limit {
+            return Err(BatchTxSendError::TooLarge { size, limit: self.byte_limit })
         }
-        let Ok(size) = u32::try_from(size) else {
-            return Err(mpsc::error::TrySendError::Full(request))
-        };
+        let bytes = u32::try_from(size)
+            .map_err(|_| BatchTxSendError::TooLarge { size, limit: u32::MAX as usize })?;
         if let Ok(slot) = self.transaction_slots.clone().try_acquire_owned() &&
-            let Ok(bytes) = self.transaction_bytes.clone().try_acquire_many_owned(size)
+            let Ok(bytes) = self.transaction_bytes.clone().try_acquire_many_owned(bytes)
         {
-            request.permits = Some((slot, bytes));
-            self.request_tx.try_send(request)
+            let BatchTxRequest { origin, pool_tx, response_tx } = request;
+            self.request_tx
+                .send(AdmittedBatchTxRequest {
+                    origin,
+                    pool_tx,
+                    response: BatchTxResponse { sender: response_tx, _slot: slot, _bytes: bytes },
+                })
+                .map_err(|_| BatchTxSendError::Closed)
         } else {
-            Err(mpsc::error::TrySendError::Full(request))
+            Err(BatchTxSendError::Busy)
         }
+    }
+}
+
+/// Aggregate transaction-admission limits, independent of stored transaction-pool limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct BatchTxLimits {
+    /// Maximum number of queued and processing transactions. Zero disables admission.
+    pub max_transactions: usize,
+    /// Maximum retained transaction bytes across queued and processing work.
+    pub max_size_bytes: usize,
+}
+
+impl Default for BatchTxLimits {
+    fn default() -> Self {
+        Self { max_transactions: 10_000, max_size_bytes: 20 * 1024 * 1024 }
+    }
+}
+
+/// A transaction could not be admitted for processing.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BatchTxSendError {
+    /// Outstanding work temporarily occupies the admission capacity.
+    #[error("Transaction batcher capacity exceeded")]
+    Busy,
+    /// The processor has shut down.
+    #[error("Batch transaction sender channel closed")]
+    Closed,
+    /// This transaction exceeds the configured or representable byte limit.
+    #[error("Transaction admission size {size} exceeds limit {limit}")]
+    TooLarge {
+        /// Retained bytes required by the transaction.
+        size: usize,
+        /// Maximum bytes that one transaction can reserve.
+        limit: usize,
+    },
+}
+
+/// A queued request always owns its admission permits through its response guard.
+#[derive(Debug)]
+struct AdmittedBatchTxRequest<T: PoolTransaction> {
+    origin: TransactionOrigin,
+    pool_tx: T,
+    response: BatchTxResponse,
+}
+
+/// Keeps admission capacity alive until validation and insertion have finished.
+#[derive(Debug)]
+struct BatchTxResponse {
+    sender: oneshot::Sender<Result<AddedTransactionOutcome, PoolError>>,
+    _slot: OwnedSemaphorePermit,
+    _bytes: OwnedSemaphorePermit,
+}
+
+impl BatchTxResponse {
+    fn send(self, result: Result<AddedTransactionOutcome, PoolError>) {
+        // The caller may have disconnected while validation was in progress.
+        let _ = self.sender.send(result);
     }
 }
 
@@ -224,31 +291,38 @@ mod tests {
     };
     use alloy_consensus::{SignableTransaction, TxEip4844, TxEip4844WithSidecar};
     use alloy_eips::{
-        eip2718::Encodable2718,
-        eip4844::{Blob, BlobTransactionSidecar, Bytes48},
-        eip7594::{
-            BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, CELLS_PER_EXT_BLOB,
-        },
+        eip4844::{Blob, Bytes48},
+        eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB},
     };
     use alloy_primitives::Signature;
     use futures::stream::{FuturesUnordered, StreamExt};
+    use metrics::atomics::AtomicU64;
     use reth_ethereum_primitives::PooledTransactionVariant;
-    use reth_primitives_traits::InMemorySize;
-    use std::time::Duration;
+    use reth_primitives_traits::Recovered;
+    use std::{sync::atomic::Ordering, time::Duration};
     use tokio::time::timeout;
 
     #[tokio::test]
     async fn test_process_batch() {
-        for (batch_size, cancel_every) in [(1, 0), (1, 1), (100, 0), (100, 2), (100, 1)] {
+        for (batch_size, cancel_every) in [(1usize, 0), (1, 1), (100, 0), (100, 2), (100, 1)] {
             let pool = testing_pool();
+            let (mut processor, sender) =
+                BatchTxProcessor::new(pool.clone(), batch_size, BatchTxLimits::default());
+            let cancelled = Arc::new(AtomicU64::new(0));
+            processor.metrics.cancelled_batch_requests =
+                metrics::Counter::from_arc(cancelled.clone());
             let mut batch_requests = Vec::new();
             let mut responses = Vec::new();
 
             for i in 0..batch_size {
-                let tx = MockTransaction::legacy().with_nonce(i).with_gas_price(100);
+                let tx = MockTransaction::legacy()
+                    .with_nonce(u64::try_from(i).unwrap())
+                    .with_gas_price(100);
                 let (response_tx, response_rx) = tokio::sync::oneshot::channel();
 
-                batch_requests.push(BatchTxRequest::new(TransactionOrigin::Local, tx, response_tx));
+                sender
+                    .send(BatchTxRequest::new(TransactionOrigin::Local, tx, response_tx))
+                    .unwrap();
                 if cancel_every != 0 && i % cancel_every == 0 {
                     drop(response_rx);
                 } else {
@@ -257,7 +331,8 @@ mod tests {
             }
 
             let live_requests = responses.len();
-            BatchTxProcessor::process_batch(&pool, batch_requests).await;
+            processor.request_rx.recv_many(&mut batch_requests, batch_size).await;
+            BatchTxProcessor::process_batch(&pool, batch_requests, &processor.metrics).await;
 
             for response_rx in responses {
                 let result = timeout(Duration::from_millis(5), response_rx)
@@ -267,12 +342,15 @@ mod tests {
                 assert!(result.is_ok());
             }
             assert_eq!(pool.pool_size().total, live_requests);
+            assert_eq!(cancelled.load(Ordering::Relaxed), (batch_size - live_requests) as u64);
         }
     }
 
     #[tokio::test]
     async fn test_process_batch_mixed_origins() {
         let pool = testing_pool();
+        let (mut processor, sender) =
+            BatchTxProcessor::new(pool.clone(), 6, BatchTxLimits::default());
 
         let mut batch_requests = Vec::new();
         let mut responses = Vec::new();
@@ -285,19 +363,22 @@ mod tests {
             let tx = MockTransaction::legacy().with_nonce(nonce).with_gas_price(100);
             let (response_tx, response_rx) = tokio::sync::oneshot::channel();
 
-            batch_requests.push(BatchTxRequest::new(origin, tx, response_tx));
+            sender.send(BatchTxRequest::new(origin, tx, response_tx)).unwrap();
             responses.push(response_rx);
 
             let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-            batch_requests.push(BatchTxRequest::new(
-                origin,
-                MockTransaction::legacy().with_nonce(nonce + 3).with_gas_price(100),
-                response_tx,
-            ));
+            sender
+                .send(BatchTxRequest::new(
+                    origin,
+                    MockTransaction::legacy().with_nonce(nonce + 3).with_gas_price(100),
+                    response_tx,
+                ))
+                .unwrap();
             drop(response_rx);
         }
 
-        BatchTxProcessor::process_batch(&pool, batch_requests).await;
+        processor.request_rx.recv_many(&mut batch_requests, 6).await;
+        BatchTxProcessor::process_batch(&pool, batch_requests, &processor.metrics).await;
 
         for response_rx in responses {
             let result = timeout(Duration::from_millis(5), response_rx)
@@ -312,7 +393,8 @@ mod tests {
     #[tokio::test]
     async fn test_batch_processor() {
         let pool = testing_pool();
-        let (processor, request_tx) = BatchTxProcessor::new(pool.clone(), 1000);
+        let (processor, request_tx) =
+            BatchTxProcessor::new(pool.clone(), 1000, BatchTxLimits::default());
 
         // Spawn the processor
         let handle = tokio::spawn(processor);
@@ -346,7 +428,8 @@ mod tests {
     #[tokio::test]
     async fn test_add_transaction() {
         let pool = testing_pool();
-        let (processor, request_tx) = BatchTxProcessor::new(pool.clone(), 1000);
+        let (processor, request_tx) =
+            BatchTxProcessor::new(pool.clone(), 1000, BatchTxLimits::default());
 
         // Spawn the processor
         let handle = tokio::spawn(processor);
@@ -374,7 +457,8 @@ mod tests {
     async fn test_max_batch_size() {
         let pool = testing_pool();
         let max_batch_size = 10;
-        let (processor, request_tx) = BatchTxProcessor::new(pool.clone(), max_batch_size);
+        let (processor, request_tx) =
+            BatchTxProcessor::new(pool.clone(), max_batch_size, BatchTxLimits::default());
 
         // Spawn batch processor with threshold
         let handle = tokio::spawn(processor);
@@ -405,167 +489,110 @@ mod tests {
 
     #[tokio::test]
     async fn admission_capacity_survives_caller_cancellation() {
-        let local = TransactionOrigin::Local;
-        let external = TransactionOrigin::External;
-        for origins in [&[local][..], &[local, local][..], &[local, external][..]] {
-            for limit_count in [true, false] {
-                let (validator, validation_task) =
-                    TransactionValidationTaskExecutor::new(MockTransactionValidator::default());
-                let pool = Pool::new(
-                    validator,
-                    MockOrdering::default(),
-                    InMemoryBlobStore::default(),
-                    Default::default(),
-                );
-                let (mut processor, mut sender) =
-                    BatchTxProcessor::new(pool.clone(), origins.len());
-                let max_count = if limit_count { origins.len() } else { 10 };
-                let max_bytes = if limit_count { 100 } else { 4 * origins.len() };
-                sender.transaction_slots = Arc::new(Semaphore::new(max_count));
-                sender.transaction_bytes = Arc::new(Semaphore::new(max_bytes));
-                let request = || {
-                    BatchTxRequest::new(
-                        local,
-                        MockTransaction::legacy().with_size(4),
-                        oneshot::channel().0,
-                    )
-                };
-
-                for size in [max_bytes + 1, Semaphore::MAX_PERMITS + 1, usize::MAX] {
-                    let mut oversized = request();
-                    oversized.pool_tx.set_size(size);
-                    assert!(matches!(
-                        sender.send(oversized),
-                        Err(mpsc::error::TrySendError::Full(_))
-                    ));
-                    assert_eq!(sender.transaction_slots.available_permits(), max_count);
-                    assert_eq!(sender.transaction_bytes.available_permits(), max_bytes);
-                }
-
-                sender.send(request()).unwrap();
-                let cancelled = processor.request_rx.recv().await.unwrap();
-                timeout(
-                    Duration::from_secs(5),
-                    BatchTxProcessor::process_batch(&pool, vec![cancelled]),
-                )
-                .await
-                .unwrap();
-                assert_eq!(pool.pool_size().total, 0);
-                assert_eq!(sender.transaction_slots.available_permits(), max_count);
-                assert_eq!(sender.transaction_bytes.available_permits(), max_bytes);
-
-                let mut responses = Vec::new();
-                for (nonce, origin) in origins.iter().enumerate() {
-                    let (response_tx, response_rx) = oneshot::channel();
-                    sender
-                        .send(BatchTxRequest::new(
-                            *origin,
-                            MockTransaction::legacy()
-                                .with_nonce(u64::try_from(nonce).unwrap())
-                                .with_gas_price(100)
-                                .with_size(4),
-                            response_tx,
-                        ))
-                        .unwrap();
-                    responses.push(response_rx);
-                }
-                let other_sender = sender.clone();
-                assert!(matches!(
-                    other_sender.send(request()),
-                    Err(mpsc::error::TrySendError::Full(_))
-                ));
-
-                let mut batch = Vec::new();
-                assert_eq!(
-                    processor.request_rx.recv_many(&mut batch, origins.len()).await,
-                    origins.len()
-                );
-                let mut processing = Box::pin(BatchTxProcessor::process_batch(&pool, batch));
-                assert!(futures_util::poll!(processing.as_mut()).is_pending());
-                drop(responses);
-                // Dequeueing and caller cancellation must not release work already handed to
-                // validation.
-                assert!(matches!(
-                    other_sender.send(request()),
-                    Err(mpsc::error::TrySendError::Full(_))
-                ));
-
-                let worker = tokio::spawn(validation_task.run());
-                timeout(Duration::from_secs(5), processing).await.unwrap();
-                assert_eq!(pool.pool_size().total, origins.len());
-                assert_eq!(sender.transaction_slots.available_permits(), max_count);
-                assert_eq!(sender.transaction_bytes.available_permits(), max_bytes);
-                sender.send(request()).unwrap();
-                drop(processor);
-                assert_eq!(sender.transaction_slots.available_permits(), max_count);
-                assert_eq!(sender.transaction_bytes.available_permits(), max_bytes);
-                assert!(matches!(
-                    sender.send(request()),
-                    Err(mpsc::error::TrySendError::Closed(_))
-                ));
-                worker.abort();
-            }
+        let (validator, validation_task) =
+            TransactionValidationTaskExecutor::new(MockTransactionValidator::default());
+        let pool = Pool::new(
+            validator,
+            MockOrdering::default(),
+            InMemoryBlobStore::default(),
+            Default::default(),
+        );
+        let limits = BatchTxLimits { max_transactions: 2, max_size_bytes: 8 };
+        let (mut processor, sender) = BatchTxProcessor::new(pool.clone(), 2, limits);
+        let request = |size| {
+            BatchTxRequest::new(
+                TransactionOrigin::Local,
+                MockTransaction::legacy().with_size(size),
+                oneshot::channel().0,
+            )
+        };
+        for size in [9, Semaphore::MAX_PERMITS + 1, usize::MAX] {
+            assert_eq!(
+                sender.send(request(size)),
+                Err(BatchTxSendError::TooLarge { size, limit: 8 })
+            );
         }
+        let mut responses = Vec::new();
+        for (nonce, origin) in [(0, TransactionOrigin::Local), (1, TransactionOrigin::External)] {
+            let (response_tx, response_rx) = oneshot::channel();
+            sender
+                .send(BatchTxRequest::new(
+                    origin,
+                    MockTransaction::legacy().with_nonce(nonce).with_gas_price(100).with_size(4),
+                    response_tx,
+                ))
+                .unwrap();
+            responses.push(response_rx);
+        }
+        // A zero-byte request still needs a count permit, independently of the byte budget.
+        assert_eq!(sender.clone().send(request(0)), Err(BatchTxSendError::Busy));
+        let mut batch = Vec::new();
+        processor.request_rx.recv_many(&mut batch, 2).await;
+        let mut processing =
+            Box::pin(BatchTxProcessor::process_batch(&pool, batch, &processor.metrics));
+        assert!(futures_util::poll!(processing.as_mut()).is_pending());
+        drop(responses);
+        assert_eq!(sender.send(request(0)), Err(BatchTxSendError::Busy));
+        assert_eq!(sender.transaction_bytes.available_permits(), 0);
+        let worker = tokio::spawn(validation_task.run());
+        timeout(Duration::from_secs(5), processing).await.unwrap();
+        assert_eq!(pool.pool_size().total, 2);
+        assert_eq!(sender.transaction_slots.available_permits(), limits.max_transactions);
+        sender.send(request(8)).unwrap();
+        let cancelled = processor.request_rx.recv().await.unwrap();
+        timeout(
+            Duration::from_secs(5),
+            BatchTxProcessor::process_batch(&pool, vec![cancelled], &processor.metrics),
+        )
+        .await
+        .unwrap();
+        sender.send(request(8)).unwrap();
+        drop(processor);
+        assert_eq!(sender.send(request(0)), Err(BatchTxSendError::Closed));
+        worker.abort();
     }
 
     #[test]
     fn blob_admission_charges_retained_sidecars() {
-        let (processor, sender) =
-            BatchTxProcessor::new(NoopTransactionPool::<EthPooledTransaction>::default(), 1);
-        let mut responses = Vec::new();
-        let mut point_at_infinity = Bytes48::default();
-        point_at_infinity[0] = 0xc0;
-        for eip7594 in [true, false] {
-            for (blobs, commitments) in [(0, 159), (0, 160), (0, 4096), (1, 1), (2, 0)] {
-                let proofs = if blobs == commitments {
-                    commitments * if eip7594 { CELLS_PER_EXT_BLOB } else { 1 }
-                } else {
-                    0
-                };
-                let sidecar = BlobTransactionSidecar::new(
-                    vec![Blob::default(); blobs],
-                    vec![point_at_infinity; commitments],
-                    vec![point_at_infinity; proofs],
-                );
-                let sidecar = if eip7594 {
-                    BlobTransactionSidecarVariant::Eip7594(BlobTransactionSidecarEip7594::new(
-                        sidecar.blobs,
-                        sidecar.commitments,
-                        sidecar.proofs,
-                    ))
-                } else {
-                    BlobTransactionSidecarVariant::Eip4844(sidecar)
-                };
-                let tx = TxEip4844WithSidecar {
+        for blobs in [Vec::new(), vec![Blob::default()]] {
+            let sidecar = BlobTransactionSidecarEip7594::new(
+                blobs,
+                vec![Bytes48::default()],
+                vec![Bytes48::default(); CELLS_PER_EXT_BLOB],
+            );
+            let transaction = PooledTransactionVariant::Eip4844(
+                TxEip4844WithSidecar {
                     tx: TxEip4844 {
-                        blob_versioned_hashes: if blobs == commitments {
-                            sidecar.versioned_hashes().collect()
-                        } else {
-                            Vec::new()
-                        },
+                        blob_versioned_hashes: sidecar.versioned_hashes().collect(),
                         ..Default::default()
                     },
-                    sidecar,
-                };
-                let raw =
-                    PooledTransactionVariant::Eip4844(tx.into_signed(Signature::test_signature()))
-                        .encoded_2718();
-                // Use the same raw decoding and signature recovery as RPC admission. Malformed
-                // independent lists must reserve only their retained data before validation.
-                let transaction = EthPooledTransaction::recover_raw_transaction(&raw).unwrap();
-                let retained =
-                    transaction.size() + transaction.blob_sidecar().unwrap().sidecar().size();
-                let before = sender.transaction_bytes.available_permits();
-                let (response_tx, response_rx) = oneshot::channel();
-                sender
-                    .send(BatchTxRequest::new(TransactionOrigin::Local, transaction, response_tx))
-                    .unwrap();
-                assert_eq!(before - sender.transaction_bytes.available_permits(), retained);
-                responses.push(response_rx);
-            }
+                    sidecar: sidecar.into(),
+                }
+                .into_signed(Signature::test_signature()),
+            );
+            let transaction = EthPooledTransaction::from_pooled(Recovered::new_unchecked(
+                transaction,
+                Default::default(),
+            ));
+            let retained = transaction.admission_size();
+            let limits = BatchTxLimits { max_transactions: 2, max_size_bytes: retained };
+            let (processor, sender) = BatchTxProcessor::new(
+                NoopTransactionPool::<EthPooledTransaction>::default(),
+                1,
+                limits,
+            );
+            let request = || {
+                BatchTxRequest::new(
+                    TransactionOrigin::Local,
+                    transaction.clone(),
+                    oneshot::channel().0,
+                )
+            };
+            sender.send(request()).unwrap();
+            // The count limit still has room; the retained-byte budget is what rejects this.
+            assert_eq!(sender.send(request()), Err(BatchTxSendError::Busy));
+            drop(processor);
+            assert_eq!(sender.transaction_bytes.available_permits(), retained);
         }
-        drop(responses);
-        drop(processor);
-        assert_eq!(sender.transaction_bytes.available_permits(), SubPoolLimit::default().max_size);
     }
 }

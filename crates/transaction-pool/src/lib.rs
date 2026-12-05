@@ -279,7 +279,7 @@
 pub use imbl::OrdMap;
 
 pub use crate::{
-    batcher::{BatchTxProcessor, BatchTxRequest, BatchTxSender},
+    batcher::{BatchTxLimits, BatchTxProcessor, BatchTxRequest, BatchTxSendError, BatchTxSender},
     blobstore::{BlobStore, BlobStoreError},
     config::{
         LocalTransactionConfig, PoolConfig, PriceBumpConfig, SubPoolLimit,
