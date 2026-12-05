@@ -24,7 +24,7 @@ use jsonrpsee::{
     core::RpcResult, PendingSubscriptionSink, ResponseSink, ResponseStream, SubscriptionMessage,
 };
 use parking_lot::RwLock;
-use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
+use reth_chainspec::{chain_config, ChainSpecProvider, EthereumHardforks};
 use reth_consensus::ConsensusError;
 use reth_engine_primitives::ConsensusEngineEvent;
 use reth_errors::RethError;
@@ -1581,7 +1581,7 @@ where
     }
 
     async fn debug_chain_config(&self) -> RpcResult<ChainConfig> {
-        Ok(crate::chain_config::chain_config(&*self.provider().chain_spec()))
+        Ok(chain_config(&*self.provider().chain_spec()))
     }
 
     async fn debug_chaindb_property(&self, _property: String) -> RpcResult<()> {
