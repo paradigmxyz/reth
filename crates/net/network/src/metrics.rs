@@ -296,6 +296,10 @@ pub struct TransactionFetcherMetrics {
     /// Total number of tracked hashes dropped because no candidate remains or the bounded
     /// fetch-attempt budget was exhausted.
     pub(crate) hashes_dropped_no_candidate_peers: Counter,
+    /// Total number of [`PooledTransactions`](reth_eth_wire::PooledTransactions) responses that
+    /// held a transaction not matching the type or size its peer announced. Each one disconnects
+    /// the peer's session.
+    pub(crate) announcement_mismatches: Counter,
 }
 
 /// Measures the duration of executing the given code block. The duration is added to the given

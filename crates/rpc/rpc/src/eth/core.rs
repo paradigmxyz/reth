@@ -536,7 +536,10 @@ mod tests {
     use super::*;
     use alloy_consensus::{Block, BlockBody, Header, TxLegacy};
     use alloy_eips::{
-        eip4844::DATA_GAS_PER_BLOB, eip7702::Authorization, BlockId, BlockNumberOrTag,
+        eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE},
+        eip4844::DATA_GAS_PER_BLOB,
+        eip7702::Authorization,
+        BlockId, BlockNumberOrTag,
     };
     use alloy_genesis::{Genesis, GenesisAccount};
     use alloy_network::TransactionBuilder;
@@ -594,7 +597,7 @@ mod tests {
     use reth_tasks::cancel::{is_cancelled, CancelOnDrop};
     use reth_testing_utils::generators::{self, random_block, random_receipt, BlockParams};
     use reth_transaction_pool::test_utils::{testing_pool, MockTransaction, TestPool};
-    use std::time::Duration;
+    use std::{collections::BTreeMap, time::Duration};
 
     type FakeEthApi<P = MockEthProvider> = EthApi<
         RpcNodeCoreAdapter<P, TestPool, NoopNetwork, EthEvmConfig>,
@@ -2143,8 +2146,10 @@ mod tests {
         let added = Address::repeat_byte(0xbb);
         let absent = Address::repeat_byte(0xcc);
         let slot = |n: u64| B256::from(U256::from(n));
-        let genesis =
-            Genesis::default().with_gas_limit(30_000_000).with_base_fee(Some(0)).extend_accounts([
+        let genesis = Genesis::default()
+            .with_gas_limit(30_000_000)
+            .with_base_fee(Some(0))
+            .extend_accounts([
                 (sender, GenesisAccount::default().with_balance(U256::from(1_000_000))),
                 (
                     contract,
@@ -2152,7 +2157,14 @@ mod tests {
                         .with_nonce(Some(1))
                         .with_storage(Some([(slot(0), slot(1)), (slot(1), slot(2))].into())),
                 ),
-            ]);
+            ])
+            // Enough unrelated accounts for the trie to have branch nodes that a root can reuse.
+            .extend_accounts((0..1024u64).map(|i| {
+                (
+                    Address::from_word(B256::from(U256::from(0x10000 + i))),
+                    GenesisAccount::default().with_balance(U256::ONE),
+                )
+            }));
         let chain_spec = Arc::new(
             ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis.clone()).build(),
         );
@@ -2169,7 +2181,7 @@ mod tests {
         .build();
         // The first block leaves the overridden accounts untouched. The second replaces storage
         // (including a slot introduced by the first override), then execution overwrites slot zero.
-        // The third executes against the same account again without overriding it.
+        // The final requested block executes against the same account again after two fillers.
         let code = alloy_primitives::bytes!("600960005500");
         let first = SimBlock {
             state_overrides: Some(StateOverride::from_iter([
@@ -2208,14 +2220,19 @@ mod tests {
                 .with_gas_limit(100_000)
                 .with_gas_price(0),
         );
-        let third = SimBlock::default().call(
-            TransactionRequest::default()
-                .with_from(sender)
-                .with_to(contract)
-                .with_nonce(1)
-                .with_gas_limit(100_000)
-                .with_gas_price(0),
-        );
+        let third = SimBlock::default()
+            .with_block_overrides(BlockOverrides {
+                number: Some(U256::from(5)),
+                ..Default::default()
+            })
+            .call(
+                TransactionRequest::default()
+                    .with_from(sender)
+                    .with_to(contract)
+                    .with_nonce(1)
+                    .with_gas_limit(100_000)
+                    .with_gas_price(0),
+            );
         let blocks = EthCall::simulate_v1(
             &api,
             SimulatePayload {
@@ -2228,13 +2245,18 @@ mod tests {
         .await
         .unwrap();
         assert!(blocks[1].calls[0].status);
-        assert!(blocks[2].calls[0].status);
+        assert_eq!(blocks.len(), 5);
+        assert!(blocks[2].calls.is_empty());
+        assert!(blocks[3].calls.is_empty());
+        assert!(blocks[4].calls[0].status);
 
         // Genesis trie construction supplies an independent root for the expected full state.
-        for (index, storage) in [
-            [(slot(0), slot(1)), (slot(1), slot(2)), (slot(2), slot(3))].into_iter().collect(),
-            std::iter::once((slot(0), slot(9))).collect(),
-            std::iter::once((slot(0), slot(9))).collect(),
+        for (index, (nonce, storage)) in [
+            (0, [(slot(0), slot(1)), (slot(1), slot(2)), (slot(2), slot(3))].into_iter().collect()),
+            (1, std::iter::once((slot(0), slot(9))).collect()),
+            (1, std::iter::once((slot(0), slot(9))).collect()),
+            (1, std::iter::once((slot(0), slot(9))).collect()),
+            (2, std::iter::once((slot(0), slot(9))).collect()),
         ]
         .into_iter()
         .enumerate()
@@ -2244,7 +2266,7 @@ mod tests {
                     sender,
                     GenesisAccount::default()
                         .with_balance(U256::from(1_000_000))
-                        .with_nonce(Some(index as u64)),
+                        .with_nonce(Some(nonce)),
                 ),
                 (
                     contract,
@@ -2513,5 +2535,83 @@ mod tests {
         );
         let err = module.raw_json_request(&request, 1).await.unwrap_err();
         assert_eq!(err.classify(), serde_json::error::Category::Syntax);
+    }
+
+    #[reth_concurrency::test]
+    async fn simulate_roots_include_system_changes_in_filler_blocks() {
+        let overridden = Address::repeat_byte(0xbb);
+        // Slots the simulation never writes, so the storage trie has reusable branch nodes too.
+        let existing = (0..1024)
+            .map(|i| (B256::from(U256::from(20_000 + i)), B256::with_last_byte(1)))
+            .collect::<BTreeMap<_, _>>();
+        let genesis = Genesis::default()
+            .with_gas_limit(30_000_000)
+            .with_base_fee(Some(0))
+            .extend_accounts([(
+                BEACON_ROOTS_ADDRESS,
+                GenesisAccount::default()
+                    .with_nonce(Some(1))
+                    .with_code(Some(BEACON_ROOTS_CODE.clone()))
+                    .with_storage(Some(existing.clone())),
+            )])
+            // Enough unrelated accounts for the trie to have branch nodes that a root can reuse.
+            .extend_accounts((0..1024u64).map(|i| {
+                (
+                    Address::from_word(B256::from(U256::from(0x10000 + i))),
+                    GenesisAccount::default().with_balance(U256::ONE),
+                )
+            }));
+        for settings in [StorageSettings::v1(), StorageSettings::v2()] {
+            let chain_spec = Arc::new(
+                ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis.clone()).build(),
+            );
+            let factory = create_test_provider_factory_with_chain_spec(chain_spec);
+            init_genesis_with_settings(&factory, settings).unwrap();
+            let provider = BlockchainProvider::new(factory).unwrap();
+            let api = EthApiBuilder::new(
+                provider.clone(),
+                testing_pool(),
+                NoopNetwork::default(),
+                EthEvmConfig::new(provider.chain_spec()),
+            )
+            .compute_state_root_for_eth_simulate(true)
+            .build();
+            let blocks = EthCall::simulate_v1(
+                &api,
+                SimulatePayload {
+                    block_state_calls: vec![
+                        SimBlock::default().with_state_overrides(StateOverride::from_iter([(
+                            overridden,
+                            AccountOverride::default().with_balance(U256::ONE),
+                        )])),
+                        SimBlock::default().with_block_overrides(BlockOverrides {
+                            number: Some(U256::from(8)),
+                            ..Default::default()
+                        }),
+                    ],
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(blocks.len(), 8);
+
+            let mut storage = existing.clone();
+            for block in blocks {
+                // The beacon root is zero, so only the timestamp slot is non-zero.
+                let timestamp = B256::from(U256::from(block.inner.header.timestamp));
+                storage.insert(timestamp, timestamp);
+                let mut expected = genesis.clone().extend_accounts([(
+                    overridden,
+                    GenesisAccount::default().with_balance(U256::ONE),
+                )]);
+                expected.alloc.get_mut(&BEACON_ROOTS_ADDRESS).unwrap().storage =
+                    Some(storage.clone());
+                let expected =
+                    ChainSpecBuilder::mainnet().cancun_activated().genesis(expected).build();
+                assert_eq!(block.inner.header.state_root, expected.genesis_header().state_root);
+            }
+        }
     }
 }
