@@ -15,7 +15,7 @@ use alloy_dyn_abi::TypedData;
 use alloy_eip7928::bal::DecodedBal;
 use alloy_eips::{eip2718::Encodable2718, BlockId};
 use alloy_network::{TransactionBuilder, TransactionBuilder4844};
-use alloy_primitives::{Address, Bytes, TxHash, B256, U256};
+use alloy_primitives::{Address, Bytes, TxHash, TxKind, B256, U256};
 use alloy_rpc_types_eth::{state::EvmOverrides, TransactionInfo, TransactionRequest};
 use evm2::evm::Bal as EvmBal;
 use futures::{Future, StreamExt};
@@ -613,6 +613,17 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
     {
         async move {
             ensure_no_conflicting_fee_fields(request.as_ref())?;
+
+            if matches!(request.as_ref().kind(), None | Some(TxKind::Create)) {
+                let input = request.as_ref().input.unique_input().map_err(EthApiError::from)?;
+                if input.is_none_or(|input| input.is_empty()) {
+                    return Err(EthApiError::InvalidParams(
+                        "contract creation without any data provided".into(),
+                    )
+                    .into())
+                }
+                request.as_mut().set_kind(TxKind::Create);
+            }
 
             if request.as_ref().value().is_none() {
                 request.as_mut().set_value(U256::ZERO);
