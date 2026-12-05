@@ -103,7 +103,8 @@ impl<'a, H: NippyJarHeader> NippyJarCursor<'a, H> {
         ))
     }
 
-    /// Returns a row by its number by using a `mask` to only read certain columns from the row.
+    /// Returns a row by its number using the column mask described by
+    /// [`Self::next_row_with_cols`].
     pub fn row_by_number_with_cols(
         &mut self,
         row: usize,
