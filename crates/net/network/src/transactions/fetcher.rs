@@ -64,7 +64,7 @@ use super::{
 use crate::metrics::TransactionFetcherMetrics;
 use alloy_consensus::transaction::PooledTransaction;
 use alloy_primitives::{
-    map::{B256Map, B256Set, Entry, FbBuildHasher, HashMap},
+    map::{B256Map, B256Set, Entry, FbBuildHasher, HashMap, HashSet},
     TxHash,
 };
 use futures::{stream::FuturesUnordered, Future, FutureExt, Stream, StreamExt};
@@ -86,6 +86,10 @@ use tracing::{trace, warn};
 
 /// Maximum live entries inspected in a global fallback eviction search.
 const MAX_EVICTION_ATTEMPTS: usize = 8;
+
+/// Queue entries that rebuilding a peer's eviction victims may scan per eviction attempt that
+/// selected the peer, amortized.
+const EVICTION_REBUILD_SCAN_PER_ATTEMPT: usize = 64;
 
 /// Fetches transactions that peers announced but that are not in the pool yet.
 ///
@@ -214,6 +218,9 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         queue.clear();
         // Entries at the front of `queue` already evicted or moved into the peer queue.
         let mut queue_start = 0;
+        // Hashes first tracked by this announcement have newer generations, and only this peer
+        // announced them.
+        let first_generation = self.next_generation;
         // Other peers can only lose tracked hashes during this announcement. Refresh their
         // heap entries lazily instead of scanning every peer for each hash at capacity.
         let mut eviction = None;
@@ -313,6 +320,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                     (hash, generation),
                     QueuePosition::Back,
                     max_per_peer,
+                    generation >= first_generation,
                 );
             }
         }
@@ -540,7 +548,8 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         if let Some(candidate) = entry.candidate_mut(key) {
             candidate.queued = true;
         }
-        peer.push_queue(&self.hashes, key, (hash, generation), position, max_per_peer);
+        let exclusive = entry.is_evictable_by(key, generation);
+        peer.push_queue(&self.hashes, key, (hash, generation), position, max_per_peer, exclusive);
     }
 
     /// Records a newly tracked hash in the eviction order.
@@ -562,10 +571,10 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
     ///
     /// Prefer the oldest exclusively announced pending hash of the peer tracking the most
     /// hashes, so a group of peers flooding the fetcher gives up its own hashes when possible. The
-    /// announcer gives way when it tracks as many hashes as the busiest peer. If the
-    /// chosen peer has no exclusively announced pending hash, the oldest pending hash overall
-    /// is evicted. Preferring exclusive hashes protects other peers' work when possible, while
-    /// the fallback prevents co-announcements from making the entire cache unevictable.
+    /// announcer gives way when it tracks as many hashes as the busiest peer. If none is found
+    /// for the chosen peer, the oldest pending hash overall is evicted. Preferring exclusive
+    /// hashes protects other peers' work when possible, while the fallback prevents
+    /// co-announcements from making the entire cache unevictable.
     ///
     /// `queued` are the hashes of the current announcement that are not in the announcer's queue
     /// yet; `queued_start` marks entries already evicted or moved into the peer queue.
@@ -583,7 +592,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                 .filter(|(key, peer)| **key != announcer && peer.tracked > 0)
                 .map(|(key, peer)| (peer.tracked, *key))
                 .collect(),
-            exclusive: Default::default(),
+            rebuilt: Default::default(),
         });
         let heap = &mut eviction.peers;
         let (mut tracked, mut key) = loop {
@@ -606,7 +615,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         if tracked == 0 {
             return self.evict_oldest_pending()
         }
-        if self.evict_oldest_pending_of(key, &mut eviction.exclusive) {
+        if self.evict_oldest_pending_of(key, &mut eviction.rebuilt) {
             return true
         }
         if key == announcer {
@@ -629,44 +638,42 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         self.evict_oldest_pending()
     }
 
-    /// Evicts the oldest pending hash announced only by this peer, if one exists.
+    /// Evicts a pending hash announced only by this peer and returns whether one was found.
     ///
-    /// Scan each selected peer's queue once per announcement. A bounded prefix can hide
-    /// exclusive victims behind shared hashes; caching avoids rescanning that prefix for every
-    /// eviction. Newly tracked hashes from the current announcement are handled by its cursor.
-    fn evict_oldest_pending_of(
-        &mut self,
-        key: PeerKey,
-        exclusive: &mut HashMap<PeerKey, VecDeque<(TxHash, u64)>>,
-    ) -> bool {
-        let candidates = exclusive.entry(key).or_insert_with(|| {
-            self.peers
-                .get(&key)
-                .into_iter()
-                .flat_map(|peer| &peer.queue)
-                .filter(|(hash, generation)| {
-                    self.hashes.get(hash).is_some_and(|entry| {
-                        entry.generation == *generation &&
-                            entry.candidates.len() == 1 &&
-                            entry.has_candidate(key) &&
-                            entry.fetching_by.is_none()
-                    })
-                })
-                .copied()
-                .collect()
-        });
-        while let Some((hash, generation)) = candidates.pop_front() {
-            if self.hashes.get(&hash).is_some_and(|entry| {
-                entry.generation == generation &&
-                    entry.candidates.len() == 1 &&
-                    entry.has_candidate(key) &&
-                    entry.fetching_by.is_none()
-            }) {
-                self.remove_hash(&hash);
-                return true
+    /// Victims are taken from the peer's evictable hashes, so an eviction costs amortized
+    /// constant time instead of a scan of the peer's queue. A hash that became exclusive after it
+    /// was queued, e.g. because another candidate failed to deliver it, is only found once the
+    /// evictable hashes run out and are rebuilt from the queue. Until then newer evictable hashes
+    /// go first, or the caller falls back. Rebuilds are throttled so that every eviction attempt
+    /// pays for at most [`EVICTION_REBUILD_SCAN_PER_ATTEMPT`] queue entries, amortized, and each
+    /// peer is rebuilt at most once per announcement, recorded in `rebuilt`. Newly tracked hashes
+    /// from the current announcement are handled by its cursor.
+    fn evict_oldest_pending_of(&mut self, key: PeerKey, rebuilt: &mut HashSet<PeerKey>) -> bool {
+        let Some(peer) = self.peers.get_mut(&key) else { return false };
+        peer.eviction_attempts += 1;
+        let victim = loop {
+            if let Some((hash, generation)) = peer.evictable.pop_front() {
+                if self
+                    .hashes
+                    .get(&hash)
+                    .is_some_and(|entry| entry.is_evictable_by(key, generation))
+                {
+                    break hash
+                }
+                continue
             }
-        }
-        false
+            if peer.eviction_attempts.saturating_mul(EVICTION_REBUILD_SCAN_PER_ATTEMPT) <
+                peer.queue.len() ||
+                !rebuilt.insert(key)
+            {
+                return false
+            }
+            // Entries that are not evictable are skipped above.
+            peer.evictable.extend(&peer.queue);
+            peer.eviction_attempts = 0;
+        };
+        self.remove_hash(&victim);
+        true
     }
 
     /// Evicts the oldest pending hash, including shared hashes, as a last resort.
@@ -748,6 +755,12 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             if hashes.len() >= max_hashes {
                 break
             }
+        }
+        // Hashes that are still evictable are queued, so drop the ones taken from the queue.
+        while peer.evictable.front().is_some_and(|(hash, generation)| {
+            !self.hashes.get(hash).is_some_and(|entry| entry.is_evictable_by(key, *generation))
+        }) {
+            peer.evictable.pop_front();
         }
 
         (hashes, announced)
@@ -1087,6 +1100,16 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                     "queue of {:#} grew beyond its bound",
                     peer.peer_id
                 );
+                assert!(
+                    peer.evictable.len() <= 2 * self.config.max_announced_hashes_per_peer as usize,
+                    "evictable hashes of {:#} grew beyond their bound",
+                    peer.peer_id
+                );
+                assert!(
+                    !peer.queue.is_empty() || peer.evictable.is_empty(),
+                    "{:#} keeps evictable hashes with an empty queue",
+                    peer.peer_id
+                );
                 (
                     *key,
                     peer.queue
@@ -1247,7 +1270,8 @@ struct PeerKey(u32);
 #[derive(Debug)]
 struct EvictionState {
     peers: BinaryHeap<(usize, PeerKey)>,
-    exclusive: HashMap<PeerKey, VecDeque<(TxHash, u64)>>,
+    /// Peers whose evictable hashes were rebuilt from their queue.
+    rebuilt: HashSet<PeerKey>,
 }
 
 /// Position for newly queued hashes or ready peers.
@@ -1309,6 +1333,15 @@ impl TxEntry {
 
     fn has_candidate(&self, key: PeerKey) -> bool {
         self.candidates.iter().any(|candidate| candidate.peer == key)
+    }
+
+    /// Whether this tracking lifetime is pending and announced only by the peer, so the peer
+    /// gives it up first when it has to make room at capacity.
+    fn is_evictable_by(&self, key: PeerKey, generation: u64) -> bool {
+        self.generation == generation &&
+            self.candidates.len() == 1 &&
+            self.has_candidate(key) &&
+            self.fetching_by.is_none()
     }
 
     /// Returns the candidates that don't have the hash queued, in the order they announced it.
@@ -1400,19 +1433,36 @@ struct PeerState {
     inflight: u8,
     /// Whether the peer is queued in the ready list.
     ready: bool,
+    /// Queued hashes that only this peer announced when they were queued, in queue order, or all
+    /// queued hashes after a rebuild. These are given up first when the peer has to make room at
+    /// capacity. Entries are checked when taken, so the list may contain hashes that are shared,
+    /// fetching or not tracked anymore.
+    evictable: VecDeque<(TxHash, u64)>,
+    /// Eviction attempts that selected this peer since `evictable` was last rebuilt.
+    eviction_attempts: usize,
 }
 
 impl PeerState {
     const fn new(peer_id: PeerId) -> Self {
-        Self { peer_id, queue: VecDeque::new(), tracked: 0, inflight: 0, ready: false }
+        Self {
+            peer_id,
+            queue: VecDeque::new(),
+            tracked: 0,
+            inflight: 0,
+            ready: false,
+            evictable: VecDeque::new(),
+            eviction_attempts: 0,
+        }
     }
 
-    /// Queues the hash at the back or the front of the queue.
+    /// Queues the hash at the back or the front of the queue, and records it as evictable as well
+    /// if only this peer announced it.
     ///
     /// Queues are bounded: once a queue holds twice `max_tracked` hashes, entries the peer is no
     /// longer a candidate for and duplicates are removed. A duplicate can occur when a hash is
     /// tracked again after it was delivered or evicted, while its old entry still lingers in the
     /// queue. Generations prevent those stale entries from selecting a newer tracking lifetime.
+    /// Evictable hashes are bounded the same way.
     fn push_queue(
         &mut self,
         hashes: &B256Map<TxEntry>,
@@ -1420,6 +1470,7 @@ impl PeerState {
         queued: (TxHash, u64),
         position: QueuePosition,
         max_tracked: usize,
+        exclusive: bool,
     ) {
         if self.queue.len() >= 2 * max_tracked {
             let mut seen = B256Set::with_capacity_and_hasher(self.tracked, Default::default());
@@ -1429,9 +1480,26 @@ impl PeerState {
                 }) && seen.insert(*hash)
             });
         }
+        if exclusive && self.evictable.len() >= 2 * max_tracked {
+            let mut seen = B256Set::with_capacity_and_hasher(self.tracked, Default::default());
+            self.evictable.retain(|(hash, generation)| {
+                hashes.get(hash).is_some_and(|entry| entry.is_evictable_by(key, *generation)) &&
+                    seen.insert(*hash)
+            });
+        }
         match position {
-            QueuePosition::Front => self.queue.push_front(queued),
-            QueuePosition::Back => self.queue.push_back(queued),
+            QueuePosition::Front => {
+                self.queue.push_front(queued);
+                if exclusive {
+                    self.evictable.push_front(queued);
+                }
+            }
+            QueuePosition::Back => {
+                self.queue.push_back(queued);
+                if exclusive {
+                    self.evictable.push_back(queued);
+                }
+            }
         }
     }
 }
@@ -2625,6 +2693,62 @@ mod tests {
         }
         assert!(rig.fetcher.candidate_peers(&hash(9)).is_empty());
         assert_eq!(rig.fetcher.candidate_peers(&hash(10)), vec![newcomer]);
+    }
+
+    #[test]
+    fn hashes_turned_exclusive_in_queue_are_evicted_after_throttled_rebuild() {
+        let mut rig = Rig::with_config(TransactionFetcherConfig {
+            max_capacity_cache_txns_pending_fetch: 131,
+            ..Default::default()
+        });
+        let early = peer(1);
+        let co = peer(2);
+        let busy = peer(3);
+        let newcomer = peer(4);
+        for p in [early, co, busy, newcomer] {
+            rig.add_peer(p);
+        }
+        rig.announce(early, &[hash(1000)]);
+        rig.announce(co, &hashes(0..130));
+        // The busy peer queues the hashes newest first, so its oldest queued hash is not the
+        // globally oldest one.
+        let shared = hashes(0..130).into_iter().rev().collect::<Vec<_>>();
+        rig.announce(busy, &shared);
+        // The hashes turn exclusive to the busy peer while staying in its queue.
+        rig.disconnect(co);
+
+        // A rebuild of 130 queue entries is paid for by three attempts, the first two fall back
+        // to the globally oldest hashes.
+        rig.announce(newcomer, &[hash(2000)]);
+        assert!(rig.fetcher.candidate_peers(&hash(1000)).is_empty());
+        rig.announce(newcomer, &[hash(2001)]);
+        assert!(rig.fetcher.candidate_peers(&hash(0)).is_empty());
+        assert_eq!(rig.fetcher.candidate_peers(&hash(129)), vec![busy]);
+        rig.announce(newcomer, &[hash(2002)]);
+        assert!(rig.fetcher.candidate_peers(&hash(129)).is_empty());
+        assert_eq!(rig.fetcher.candidate_peers(&hash(1)), vec![busy]);
+        assert_eq!(rig.fetcher.num_hashes(), 131);
+    }
+
+    #[test]
+    fn new_exclusive_hashes_are_evicted_without_rebuild() {
+        let mut rig = Rig::with_config(TransactionFetcherConfig {
+            max_capacity_cache_txns_pending_fetch: 101,
+            ..Default::default()
+        });
+        let early = peer(1);
+        let flooder = peer(2);
+        let newcomer = peer(3);
+        for p in [early, flooder, newcomer] {
+            rig.add_peer(p);
+        }
+        rig.announce(early, &[hash(1000)]);
+        // More queued hashes than a single eviction attempt pays to rebuild.
+        rig.announce(flooder, &hashes(0..100));
+
+        rig.announce(newcomer, &[hash(2000)]);
+        assert!(rig.fetcher.candidate_peers(&hash(0)).is_empty());
+        assert_eq!(rig.fetcher.candidate_peers(&hash(1000)), vec![early]);
     }
 
     #[test]
