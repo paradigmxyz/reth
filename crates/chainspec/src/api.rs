@@ -135,10 +135,9 @@ impl<H: BlockHeader> EthChainSpec for ChainSpec<H> {
 
     fn next_block_base_fee(&self, parent: &Self::Header, target_timestamp: u64) -> Option<u64> {
         // EIP-1559: the first London block has the initial base fee, as its parent has none.
-        if self
-            .ethereum_fork_activation(EthereumHardfork::London)
-            .transitions_at_block(parent.number() + 1)
-        {
+        if parent.number().checked_add(1).is_some_and(|number| {
+            self.ethereum_fork_activation(EthereumHardfork::London).transitions_at_block(number)
+        }) {
             return Some(INITIAL_BASE_FEE)
         }
         parent.next_block_base_fee(self.base_fee_params_at_timestamp(target_timestamp))
