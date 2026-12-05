@@ -1,9 +1,5 @@
-use alloy_primitives::{keccak256, B256};
-use itertools::Itertools;
-use reth_concurrency::sync::{
-    channel::mpsc::{self, Receiver},
-    rayon,
-};
+use alloy_primitives::{keccak256, Address, B256};
+use reth_concurrency::sync::rayon::{self, prelude::*};
 use reth_config::config::{EtlConfig, HashingConfig};
 use reth_db_api::{
     cursor::{DbCursorRO, DbCursorRW},
@@ -28,11 +24,14 @@ use std::{
 };
 use tracing::*;
 
-/// Maximum number of channels that can exist in memory.
-const MAXIMUM_CHANNELS: usize = 10_000;
+/// Number of plain accounts read per batch when hashing all accounts.
+///
+/// At most three batches are in memory at once: one being read, one being hashed and one being
+/// inserted into the ETL collector.
+const CLEAN_BATCH_SIZE: usize = 16 * 1024;
 
-/// Maximum number of accounts to hash per rayon worker job.
-const WORKER_CHUNK_SIZE: usize = 100;
+/// Number of addresses hashed per rayon task.
+const HASH_CHUNK_SIZE: usize = 1024;
 
 /// Account hashing stage hashes plain account.
 /// This is preparation before generating intermediate hashes and calculating Merkle tree root.
@@ -189,29 +188,8 @@ where
             let mut accounts_cursor = tx.cursor_read::<RawTable<tables::PlainAccountState>>()?;
             let mut collector =
                 Collector::new(self.etl_config.file_size, self.etl_config.dir.clone());
-            let mut channels = Vec::with_capacity(MAXIMUM_CHANNELS);
-
-            // channels used to return result of account hashing
-            for chunk in &accounts_cursor.walk(None)?.chunks(WORKER_CHUNK_SIZE) {
-                // An _unordered_ channel to receive results from a rayon job
-                let chunk = chunk.collect::<Result<Vec<_>, _>>()?;
-                let (tx, rx) = mpsc::sync_channel(chunk.len());
-                channels.push(rx);
-                // Spawn the hashing task onto the global rayon pool
-                rayon::spawn(move || {
-                    for (address, account) in chunk {
-                        let address = address.key().unwrap();
-                        let _ = tx.send((RawKey::new(keccak256(address)), account));
-                    }
-                });
-
-                // Flush to ETL when channels length reaches MAXIMUM_CHANNELS
-                if !channels.is_empty() && channels.len().is_multiple_of(MAXIMUM_CHANNELS) {
-                    collect(&mut channels, &mut collector)?;
-                }
-            }
-
-            collect(&mut channels, &mut collector)?;
+            collect_hashed_accounts(&mut accounts_cursor, &mut collector)?;
+            info!(target: "sync::stages::hashing_account", "Hashed {} entries", collector.len());
 
             let mut hashed_account_cursor =
                 tx.cursor_write::<RawTable<tables::HashedAccounts>>()?;
@@ -312,18 +290,83 @@ where
     }
 }
 
-/// Flushes channels hashes to ETL collector.
-fn collect(
-    channels: &mut Vec<Receiver<(RawKey<B256>, RawValue<Account>)>>,
-    collector: &mut Collector<RawKey<B256>, RawValue<Account>>,
-) -> Result<(), StageError> {
-    for channel in channels.iter_mut() {
-        while let Ok((key, v)) = channel.recv() {
-            collector.insert(key, v)?;
+/// A batch of raw plain accounts and the hashes of their addresses.
+#[derive(Default)]
+struct AccountBatch {
+    /// Raw `PlainAccountState` entries, in table order.
+    accounts: Vec<(RawKey<Address>, RawValue<Account>)>,
+    /// `keccak256` of each address in `accounts`, filled by [`Self::hash`].
+    hashes: Vec<B256>,
+}
+
+impl AccountBatch {
+    /// Replaces the batch with the next [`CLEAN_BATCH_SIZE`] entries of `walker`.
+    fn read<I, E>(&mut self, walker: &mut I) -> Result<(), StageError>
+    where
+        I: Iterator<Item = Result<(RawKey<Address>, RawValue<Account>), E>>,
+        StageError: From<E>,
+    {
+        self.accounts.clear();
+        for entry in walker.take(CLEAN_BATCH_SIZE) {
+            self.accounts.push(entry?);
         }
+        Ok(())
     }
-    info!(target: "sync::stages::hashing_account", "Hashed {} entries", collector.len());
-    channels.clear();
+
+    /// Hashes the addresses of the batch on the rayon pool.
+    fn hash(&mut self) {
+        self.hashes.resize(self.accounts.len(), B256::ZERO);
+        // Chunk pairs are built serially so the same code runs on the rayon pool and on the
+        // deterministic simulation backend, which has no parallel slice chunking.
+        let chunks: Vec<_> = self
+            .accounts
+            .chunks(HASH_CHUNK_SIZE)
+            .zip(self.hashes.chunks_mut(HASH_CHUNK_SIZE))
+            .collect();
+        chunks.into_par_iter().for_each(|(accounts, hashes)| {
+            for ((address, _), hash) in accounts.iter().zip(hashes) {
+                *hash = keccak256(address.raw_key());
+            }
+        });
+    }
+
+    /// Moves the hashed accounts of the batch into `collector`, leaving the batch empty.
+    fn insert_into(
+        &mut self,
+        collector: &mut Collector<B256, RawValue<Account>>,
+    ) -> Result<(), StageError> {
+        for (hash, (_, account)) in self.hashes.iter().zip(self.accounts.drain(..)) {
+            collector.insert(*hash, account)?;
+        }
+        Ok(())
+    }
+}
+
+/// Hashes every address in `PlainAccountState` and inserts it into `collector` with its raw
+/// account value.
+///
+/// Accounts are read in batches of [`CLEAN_BATCH_SIZE`]. While the rayon pool hashes one batch,
+/// this thread inserts the previous batch into `collector` and reads the next one, so reading,
+/// hashing and inserting overlap. The database is only accessed from this thread.
+fn collect_hashed_accounts<C>(
+    cursor: &mut C,
+    collector: &mut Collector<B256, RawValue<Account>>,
+) -> Result<(), StageError>
+where
+    C: DbCursorRO<RawTable<tables::PlainAccountState>>,
+{
+    let mut walker = cursor.walk(None)?.fuse();
+    let [mut hashed, mut current, mut next] = std::array::from_fn(|_| AccountBatch::default());
+    current.read(&mut walker)?;
+    while !current.accounts.is_empty() || !hashed.accounts.is_empty() {
+        rayon::in_place_scope(|scope| {
+            scope.spawn(|_| current.hash());
+            hashed.insert_into(collector)?;
+            next.read(&mut walker)
+        })?;
+        std::mem::swap(&mut hashed, &mut current);
+        std::mem::swap(&mut current, &mut next);
+    }
     Ok(())
 }
 
@@ -409,6 +452,99 @@ mod tests {
 
         // Validate the stage execution
         assert!(runner.validate_execution(input, result.ok()).is_ok(), "execution validation");
+    }
+
+    /// Hashes `num_accounts` random plain accounts, half of them contracts, from genesis with an
+    /// ETL buffer of `etl_file_size` bytes, and checks that `HashedAccounts` holds exactly the
+    /// plain accounts under their hashed addresses, with byte-identical values.
+    fn assert_clean_account_hashing(num_accounts: usize, etl_file_size: usize) {
+        use crate::test_utils::TestStageDB;
+        use reth_provider::DatabaseProviderFactory;
+        use reth_testing_utils::generators::{
+            self, random_contract_account_range, random_eoa_accounts,
+        };
+
+        let db = TestStageDB::default();
+        let mut rng = generators::rng();
+        let mut accounts = random_eoa_accounts(&mut rng, num_accounts / 2);
+        accounts.extend(random_contract_account_range(
+            &mut rng,
+            &mut (0..(num_accounts - num_accounts / 2) as u64),
+        ));
+        db.commit(|tx| {
+            for (address, account) in &accounts {
+                // Account is not Copy with every feature combination.
+                #[allow(clippy::clone_on_copy)]
+                tx.put::<tables::PlainAccountState>(*address, account.clone())?;
+            }
+            // A stale entry that the clean path must remove.
+            tx.put::<tables::HashedAccounts>(B256::random(), Account::default())?;
+            Ok(())
+        })
+        .unwrap();
+
+        let provider = db.factory.database_provider_rw().unwrap();
+        let mut stage = AccountHashingStage {
+            etl_config: EtlConfig::new(None, etl_file_size),
+            ..Default::default()
+        };
+        let output =
+            stage.execute(&provider, ExecInput { target: Some(1), checkpoint: None }).unwrap();
+        provider.commit().unwrap();
+
+        let total = db.count_entries::<tables::PlainAccountState>().unwrap() as u64;
+        assert_eq!(total, num_accounts as u64);
+        assert_eq!(
+            output,
+            ExecOutput::done(StageCheckpoint::new(1).with_account_hashing_stage_checkpoint(
+                AccountHashingCheckpoint {
+                    progress: EntitiesCheckpoint { processed: total, total },
+                    ..Default::default()
+                }
+            ))
+        );
+
+        let (mut expected, hashed) = db
+            .query(|tx| {
+                let expected = tx
+                    .cursor_read::<RawTable<tables::PlainAccountState>>()?
+                    .walk(None)?
+                    .map(|entry| {
+                        entry.map(|(address, account)| {
+                            (keccak256(address.raw_key()), account.into_value())
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let hashed = tx
+                    .cursor_read::<RawTable<tables::HashedAccounts>>()?
+                    .walk(None)?
+                    .map(|entry| {
+                        entry.map(|(key, account)| {
+                            (B256::from_slice(key.raw_key()), account.into_value())
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((expected, hashed))
+            })
+            .unwrap();
+        expected.sort_unstable();
+        assert_eq!(hashed, expected);
+    }
+
+    #[reth_concurrency::test]
+    fn execute_clean_account_hashing_empty() {
+        assert_clean_account_hashing(0, EtlConfig::default_file_size());
+    }
+
+    #[reth_concurrency::test]
+    fn execute_clean_account_hashing_many_batches() {
+        assert_clean_account_hashing(2 * CLEAN_BATCH_SIZE + 123, EtlConfig::default_file_size());
+    }
+
+    #[reth_concurrency::test]
+    fn execute_clean_account_hashing_spills() {
+        // A tiny ETL buffer spills dozens of sorted files, merged while writing the hashed table.
+        assert_clean_account_hashing(2 * CLEAN_BATCH_SIZE + 123, 64 * 1024);
     }
 
     mod test_utils {

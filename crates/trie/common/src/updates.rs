@@ -1,5 +1,9 @@
 use crate::{
-    utils::{extend_sorted_vec, kway_merge_disjoint_sorted, kway_merge_sorted},
+    sort::sort_nibbles_entries,
+    utils::{
+        extend_sorted_vec, kway_merge_disjoint_sorted_slices, kway_merge_sorted,
+        kway_merge_sorted_slices, merge_sorted_maps, merge_two_sorted,
+    },
     BranchNodeCompact, HashBuilder, Nibbles,
 };
 use alloc::{
@@ -140,15 +144,25 @@ impl TrieUpdates {
     pub fn finalize(
         &mut self,
         hash_builder: HashBuilder,
-        removed_keys: HashSet<Nibbles>,
+        mut removed_keys: HashSet<Nibbles>,
         destroyed_storage_trie_nodes: B256Map<Vec<Nibbles>>,
     ) {
         // Retrieve updated nodes from hash builder.
-        let (_, updated_nodes) = hash_builder.split();
-        self.account_nodes.extend(exclude_empty_from_pair(updated_nodes));
+        let (_, mut updated_nodes) = hash_builder.split();
+        if self.account_nodes.is_empty() {
+            updated_nodes.remove(&Nibbles::default());
+            self.account_nodes = updated_nodes;
+        } else {
+            self.account_nodes.extend(exclude_empty_from_pair(updated_nodes));
+        }
 
         // Add deleted node paths.
-        self.removed_nodes.extend(exclude_empty(removed_keys));
+        if self.removed_nodes.is_empty() {
+            removed_keys.remove(&Nibbles::default());
+            self.removed_nodes = removed_keys;
+        } else {
+            self.removed_nodes.extend(exclude_empty(removed_keys));
+        }
 
         // Add removed storage trie nodes for destroyed accounts.
         for (hashed_address, removed_nodes) in destroyed_storage_trie_nodes {
@@ -158,23 +172,12 @@ impl TrieUpdates {
     }
 
     /// Converts trie updates into [`TrieUpdatesSorted`].
-    pub fn into_sorted(mut self) -> TrieUpdatesSorted {
-        let mut account_nodes = self
-            .account_nodes
-            .drain()
-            .map(|(path, node)| {
-                // Updated nodes take precedence over removed nodes.
-                self.removed_nodes.remove(&path);
-                (path, Some(node))
-            })
-            .collect::<Vec<_>>();
-
-        account_nodes.extend(self.removed_nodes.drain().map(|path| (path, None)));
-        account_nodes.sort_unstable_by_key(|a| a.0);
+    pub fn into_sorted(self) -> TrieUpdatesSorted {
+        let account_nodes = into_sorted_nodes(self.account_nodes, self.removed_nodes);
 
         let storage_tries = self
             .storage_tries
-            .drain()
+            .into_iter()
             .map(|(hashed_address, updates)| (hashed_address, updates.into_sorted()))
             .collect();
         TrieUpdatesSorted { account_nodes, storage_tries }
@@ -196,7 +199,7 @@ impl TrieUpdates {
                 .filter(|path| !self.account_nodes.contains_key(*path))
                 .map(|path| (*path, None)),
         );
-        account_nodes.sort_unstable_by_key(|a| a.0);
+        sort_nibbles_entries(&mut account_nodes);
 
         let storage_tries = self
             .storage_tries
@@ -316,29 +319,28 @@ impl StorageTrieUpdates {
     }
 
     /// Finalize storage trie updates for by taking updates from walker and hash builder.
-    pub fn finalize(&mut self, hash_builder: HashBuilder, removed_keys: HashSet<Nibbles>) {
+    pub fn finalize(&mut self, hash_builder: HashBuilder, mut removed_keys: HashSet<Nibbles>) {
         // Retrieve updated nodes from hash builder.
-        let (_, updated_nodes) = hash_builder.split();
-        self.storage_nodes.extend(exclude_empty_from_pair(updated_nodes));
+        let (_, mut updated_nodes) = hash_builder.split();
+        if self.storage_nodes.is_empty() {
+            updated_nodes.remove(&Nibbles::default());
+            self.storage_nodes = updated_nodes;
+        } else {
+            self.storage_nodes.extend(exclude_empty_from_pair(updated_nodes));
+        }
 
         // Add deleted node paths.
-        self.removed_nodes.extend(exclude_empty(removed_keys));
+        if self.removed_nodes.is_empty() {
+            removed_keys.remove(&Nibbles::default());
+            self.removed_nodes = removed_keys;
+        } else {
+            self.removed_nodes.extend(exclude_empty(removed_keys));
+        }
     }
 
     /// Convert storage trie updates into [`StorageTrieUpdatesSorted`].
-    pub fn into_sorted(mut self) -> StorageTrieUpdatesSorted {
-        let mut storage_nodes = self
-            .storage_nodes
-            .into_iter()
-            .map(|(path, node)| {
-                // Updated nodes take precedence over removed nodes.
-                self.removed_nodes.remove(&path);
-                (path, Some(node))
-            })
-            .collect::<Vec<_>>();
-
-        storage_nodes.extend(self.removed_nodes.into_iter().map(|path| (path, None)));
-        storage_nodes.sort_unstable_by_key(|a| a.0);
+    pub fn into_sorted(self) -> StorageTrieUpdatesSorted {
+        let storage_nodes = into_sorted_nodes(self.storage_nodes, self.removed_nodes);
 
         StorageTrieUpdatesSorted { storage_nodes }
     }
@@ -359,7 +361,7 @@ impl StorageTrieUpdates {
                 .filter(|path| !self.storage_nodes.contains_key(*path))
                 .map(|path| (*path, None)),
         );
-        storage_nodes.sort_unstable_by_key(|a| a.0);
+        sort_nibbles_entries(&mut storage_nodes);
 
         StorageTrieUpdatesSorted { storage_nodes }
     }
@@ -578,6 +580,10 @@ impl TrieUpdatesSorted {
         extend_sorted_vec(&mut self.account_nodes, &other.account_nodes);
 
         // Merge storage tries
+        if self.storage_tries.is_empty() {
+            self.storage_tries.clone_from(&other.storage_tries);
+            return;
+        }
         for (hashed_address, storage_trie) in &other.storage_tries {
             self.storage_tries
                 .entry(*hashed_address)
@@ -611,60 +617,34 @@ impl TrieUpdatesSorted {
     /// For small batches, uses `extend_ref_and_sort` loop.
     /// For large batches, uses k-way merge for O(n log k) complexity.
     pub fn merge_slice<T: AsRef<Self>>(items: &[T]) -> Self {
-        const THRESHOLD: usize = 30;
-
-        let k = items.len();
-
-        if k == 0 {
-            return Self::default();
-        }
-        if k == 1 {
-            return items[0].as_ref().clone();
+        match items.len() {
+            0 => return Self::default(),
+            1 => return items[0].as_ref().clone(),
+            _ => {}
         }
 
-        if k < THRESHOLD {
-            // Small k: extend loop, oldest-to-newest so newer overrides older.
-            let mut iter = items.iter().rev();
-            let mut acc = iter.next().expect("k > 0").as_ref().clone();
-            for next in iter {
-                acc.extend_ref_and_sort(next.as_ref());
-            }
-            return acc;
-        }
-
-        Self::merge_iter(items.iter().map(AsRef::as_ref))
+        let account_nodes = if items.len() == 2 {
+            merge_two_sorted(&items[0].as_ref().account_nodes, &items[1].as_ref().account_nodes)
+        } else {
+            let mut slices: Vec<_> =
+                items.iter().map(|i| i.as_ref().account_nodes.as_slice()).collect();
+            kway_merge_sorted_slices(&mut slices)
+        };
+        let storage_tries = merge_sorted_maps(
+            items,
+            &[],
+            true,
+            |s: &Self| &s.storage_tries,
+            |s| s.storage_nodes.as_slice(),
+            |storage_nodes| StorageTrieUpdatesSorted { storage_nodes },
+        );
+        Self { account_nodes, storage_tries }
     }
 
     /// Batch-merge sorted trie updates yielded **newest to oldest**, using a k-way merge.
-    ///
-    /// Traverses the iterator separately for account and storage nodes without collecting its
-    /// inputs. The iterator is cloned for the account-node traversal.
     pub fn merge_iter<'a>(items: impl Iterator<Item = &'a Self> + Clone) -> Self {
-        let account_nodes =
-            kway_merge_sorted(items.clone().map(|item| item.account_nodes.as_slice()));
-
-        struct StorageAcc<'a> {
-            slices: Vec<&'a [(Nibbles, Option<BranchNodeCompact>)]>,
-        }
-
-        let mut acc: B256Map<StorageAcc<'_>> = B256Map::default();
-
-        for item in items {
-            for (addr, storage) in &item.storage_tries {
-                let entry = acc.entry(*addr).or_insert_with(|| StorageAcc { slices: Vec::new() });
-                entry.slices.push(storage.storage_nodes.as_slice());
-            }
-        }
-
-        let storage_tries = acc
-            .into_iter()
-            .map(|(addr, entry)| {
-                let storage_nodes = kway_merge_sorted(entry.slices);
-                (addr, StorageTrieUpdatesSorted { storage_nodes })
-            })
-            .collect();
-
-        Self { account_nodes, storage_tries }
+        let items: Vec<&'a Self> = items.collect();
+        Self::merge_slice(&items)
     }
 
     /// Merges the batch and removes overlapping keys whose mask values all differ from the merged
@@ -675,70 +655,27 @@ impl TrieUpdatesSorted {
     /// An overlapping entry is retained if any mask value is equal to the merged batch value. The
     /// order of the mask does not matter. An empty mask merges the batch without filtering.
     pub fn disjointed_merge_batch<'a>(batch: &[&'a Self], mask: &[&'a Self]) -> Self {
-        let account_node_count = batch.iter().map(|item| item.account_nodes.len()).sum();
-        let mut account_nodes = Vec::with_capacity(account_node_count);
-        account_nodes.extend(kway_merge_disjoint_sorted(
-            batch.iter().rev().map(|item| item.account_nodes.as_slice()),
-            mask.iter().map(|item| item.account_nodes.as_slice()),
-        ));
-
-        struct StorageAcc<'a> {
-            node_count: usize,
-            slices: Vec<&'a [(Nibbles, Option<BranchNodeCompact>)]>,
+        if batch.is_empty() {
+            return Self::default();
         }
 
-        #[derive(Default)]
-        struct StorageMaskAcc<'a> {
-            slices: Vec<&'a [(Nibbles, Option<BranchNodeCompact>)]>,
-        }
-
-        let mut storage_tries = B256Map::with_capacity_and_hasher(
-            batch.iter().map(|item| item.storage_tries.len()).sum(),
-            Default::default(),
+        let mut left_accounts: Vec<_> =
+            batch.iter().rev().map(|item| item.account_nodes.as_slice()).collect();
+        let account_nodes = if mask.is_empty() {
+            kway_merge_sorted_slices(&mut left_accounts)
+        } else {
+            let mut right_accounts: Vec<_> =
+                mask.iter().map(|item| item.account_nodes.as_slice()).collect();
+            kway_merge_disjoint_sorted_slices(&mut left_accounts, &mut right_accounts)
+        };
+        let storage_tries = merge_sorted_maps(
+            batch,
+            mask,
+            false,
+            |s: &Self| &s.storage_tries,
+            |s| s.storage_nodes.as_slice(),
+            |storage_nodes| StorageTrieUpdatesSorted { storage_nodes },
         );
-
-        for item in batch.iter().rev() {
-            for (hashed_address, storage_trie) in &item.storage_tries {
-                let entry = storage_tries
-                    .entry(*hashed_address)
-                    .or_insert_with(|| StorageAcc { node_count: 0, slices: Vec::new() });
-                entry.slices.push(storage_trie.storage_nodes.as_slice());
-                entry.node_count += storage_trie.storage_nodes.len();
-            }
-        }
-
-        let mut storage_masks: B256Map<StorageMaskAcc<'a>> = B256Map::with_capacity_and_hasher(
-            mask.iter().map(|item| item.storage_tries.len()).sum(),
-            Default::default(),
-        );
-        for item in mask {
-            for (hashed_address, storage_trie) in &item.storage_tries {
-                let entry = storage_masks.entry(*hashed_address).or_default();
-                entry.slices.push(storage_trie.storage_nodes.as_slice());
-            }
-        }
-
-        let storage_tries = storage_tries
-            .into_iter()
-            .filter_map(|(hashed_address, entry)| {
-                let node_count = entry.node_count;
-                let storage_nodes = match storage_masks.get(&hashed_address) {
-                    Some(mask_entry) => {
-                        let mut storage_nodes = Vec::with_capacity(node_count);
-                        storage_nodes.extend(kway_merge_disjoint_sorted(
-                            entry.slices,
-                            mask_entry.slices.iter().copied(),
-                        ));
-                        storage_nodes
-                    }
-                    None => kway_merge_sorted(entry.slices),
-                };
-
-                (!storage_nodes.is_empty() || mask.is_empty())
-                    .then_some((hashed_address, StorageTrieUpdatesSorted { storage_nodes }))
-            })
-            .collect();
-
         Self::new(account_nodes, storage_tries)
     }
 }
@@ -819,6 +756,23 @@ impl StorageTrieUpdatesSorted {
             storage_nodes: kway_merge_sorted(updates.iter().map(|u| u.storage_nodes.as_slice())),
         }
     }
+}
+
+/// Converts updated and removed trie nodes into a vector sorted by path.
+///
+/// Updated nodes take precedence over removed nodes. Only removed paths are probed against the
+/// updated nodes, since there are usually far fewer of them.
+fn into_sorted_nodes(
+    updated: HashMap<Nibbles, BranchNodeCompact>,
+    removed: HashSet<Nibbles>,
+) -> Vec<(Nibbles, Option<BranchNodeCompact>)> {
+    let mut nodes = Vec::with_capacity(updated.len() + removed.len());
+    nodes.extend(
+        removed.into_iter().filter(|path| !updated.contains_key(path)).map(|path| (path, None)),
+    );
+    nodes.extend(updated.into_iter().map(|(path, node)| (path, Some(node))));
+    sort_nibbles_entries(&mut nodes);
+    nodes
 }
 
 /// Excludes empty nibbles from the given iterator.

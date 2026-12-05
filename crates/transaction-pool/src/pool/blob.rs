@@ -5,12 +5,7 @@ use crate::{
     traits::BestTransactionsAttributes,
     PoolTransaction, SubPoolLimit, ValidPoolTransaction,
 };
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
-    ops::Bound::Unbounded,
-    sync::Arc,
-};
+use std::{cmp::Ordering, collections::BTreeMap, ops::Bound::Unbounded, sync::Arc};
 
 /// A set of validated blob transactions in the pool that are __not pending__.
 ///
@@ -27,9 +22,12 @@ pub struct BlobTransactions<T: PoolTransaction> {
     submission_id: u64,
     /// _All_ Transactions that are currently inside the pool grouped by their identifier.
     by_id: BTreeMap<TransactionId, BlobTransaction<T>>,
-    /// _All_ transactions sorted by blob priority.
-    all: BTreeSet<BlobTransaction<T>>,
-    /// Keeps track of the current fees, so transaction priority can be calculated on insertion.
+    /// _All_ transactions sorted by blob priority, see [`BlobOrd`].
+    ///
+    /// This is only needed for eviction, so it is built on the first truncation and dropped when
+    /// the pending fees change, instead of being kept sorted on every insert and fee update.
+    eviction_order: Option<BTreeMap<BlobOrd, TransactionId>>,
+    /// Keeps track of the current fees, which determine the priority of each transaction.
     pending_fees: PendingFees,
     /// Keeps track of the size of this pool.
     ///
@@ -55,11 +53,11 @@ impl<T: PoolTransaction> BlobTransactions<T> {
         // keep track of size
         self.size_of += tx.size();
 
-        // set transaction, which will also calculate priority based on current pending fees
-        let transaction = BlobTransaction::new(tx, submission_id, &self.pending_fees);
-
-        self.by_id.insert(id, transaction.clone());
-        self.all.insert(transaction);
+        let transaction = BlobTransaction { transaction: tx, submission_id };
+        if let Some(order) = &mut self.eviction_order {
+            order.insert(transaction.ord(&self.pending_fees), id);
+        }
+        self.by_id.insert(id, transaction);
     }
 
     const fn next_id(&mut self) -> u64 {
@@ -93,7 +91,9 @@ impl<T: PoolTransaction> BlobTransactions<T> {
         // remove from queues
         let tx = self.by_id.remove(id)?;
 
-        self.all.remove(&tx);
+        if let Some(order) = &mut self.eviction_order {
+            order.remove(&tx.ord(&self.pending_fees));
+        }
 
         // keep track of size
         self.size_of -= tx.transaction.size();
@@ -188,22 +188,19 @@ impl<T: PoolTransaction> BlobTransactions<T> {
         transactions
     }
 
-    /// Resorts the transactions in the pool based on the pool's current [`PendingFees`].
-    pub(crate) fn reprioritize(&mut self) {
-        // mem::take to modify without allocating, then collect to rebuild the BTreeSet
-        self.all = std::mem::take(&mut self.all)
-            .into_iter()
-            .map(|mut tx| {
-                tx.update_priority(&self.pending_fees);
-                tx
-            })
-            .collect();
-
-        // we need to update `by_id` as well because removal from `all` can only happen if the
-        // `BlobTransaction`s in each struct are consistent
-        for tx in self.by_id.values_mut() {
-            tx.update_priority(&self.pending_fees);
+    /// Sets the [`PendingFees`] of the pool, which determine the priority of its transactions.
+    fn set_pending_fees(&mut self, pending_fees: PendingFees) {
+        if self.pending_fees != pending_fees {
+            self.pending_fees = pending_fees;
+            self.eviction_order = None;
         }
+    }
+
+    /// Returns all transactions sorted by eviction order, building the order if needed.
+    fn eviction_order(&mut self) -> &mut BTreeMap<BlobOrd, TransactionId> {
+        self.eviction_order.get_or_insert_with(|| {
+            self.by_id.iter().map(|(id, tx)| (tx.ord(&self.pending_fees), *id)).collect()
+        })
     }
 
     /// Removes all transactions (and their descendants) which:
@@ -224,9 +221,7 @@ impl<T: PoolTransaction> BlobTransactions<T> {
             .map(|id| self.remove_transaction(&id).expect("transaction exists"))
             .collect();
 
-        // Update pending fees and reprioritize
-        self.pending_fees = *pending_fees;
-        self.reprioritize();
+        self.set_pending_fees(*pending_fees);
 
         removed
     }
@@ -241,8 +236,7 @@ impl<T: PoolTransaction> BlobTransactions<T> {
         let mut removed = Vec::new();
 
         while self.exceeds(&limit) {
-            let tx = self.all.last().expect("pool is not empty");
-            let id = *tx.transaction.id();
+            let (_, &id) = self.eviction_order().last_key_value().expect("pool is not empty");
             removed.push(self.remove_transaction(&id).expect("transaction exists"));
         }
 
@@ -259,10 +253,24 @@ impl<T: PoolTransaction> BlobTransactions<T> {
         self.by_id.get(id)
     }
 
-    /// Asserts that the bijection between `by_id` and `all` is valid.
+    /// Asserts that `by_id` is keyed by transaction id and, if the eviction order is built, that
+    /// it is a bijection with `by_id` under the current pending fees.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn assert_invariants(&self) {
-        assert_eq!(self.by_id.len(), self.all.len(), "by_id.len() != all.len()");
+        for (id, tx) in &self.by_id {
+            assert_eq!(id, tx.transaction.id(), "by_id key does not match transaction id");
+            assert!(tx.transaction.is_eip4844(), "transaction is not a blob tx");
+            if let Some(order) = &self.eviction_order {
+                assert_eq!(
+                    order.get(&tx.ord(&self.pending_fees)),
+                    Some(id),
+                    "eviction order is out of sync with by_id"
+                );
+            }
+        }
+        if let Some(order) = &self.eviction_order {
+            assert_eq!(self.by_id.len(), order.len(), "by_id.len() != eviction_order.len()");
+        }
     }
 }
 
@@ -271,74 +279,38 @@ impl<T: PoolTransaction> Default for BlobTransactions<T> {
         Self {
             submission_id: 0,
             by_id: Default::default(),
-            all: Default::default(),
+            eviction_order: None,
             size_of: Default::default(),
             pending_fees: Default::default(),
         }
     }
 }
 
-/// A transaction that is ready to be included in a block.
+/// A blob transaction in the pool.
 #[derive(Debug)]
 struct BlobTransaction<T: PoolTransaction> {
     /// Actual blob transaction.
     transaction: Arc<ValidPoolTransaction<T>>,
-    /// The value that determines the order of this transaction.
-    ord: BlobOrd,
+    /// Identifier that tags when transaction was submitted in the pool.
+    submission_id: u64,
 }
 
 impl<T: PoolTransaction> BlobTransaction<T> {
-    /// Creates a new blob transaction, based on the pool transaction, submission id, and current
-    /// pending fees.
-    pub(crate) fn new(
-        transaction: Arc<ValidPoolTransaction<T>>,
-        submission_id: u64,
-        pending_fees: &PendingFees,
-    ) -> Self {
+    /// Returns the eviction order of the transaction, based on the given pending fees.
+    fn ord(&self, pending_fees: &PendingFees) -> BlobOrd {
         let priority = blob_tx_priority(
-            transaction.max_fee_per_blob_gas().unwrap_or_default(),
-            pending_fees.blob_fee,
-            transaction.max_fee_per_gas(),
-            pending_fees.base_fee as u128,
-        );
-        let ord = BlobOrd { priority, submission_id };
-        Self { transaction, ord }
-    }
-
-    /// Updates the priority for the transaction based on the current pending fees.
-    pub(crate) fn update_priority(&mut self, pending_fees: &PendingFees) {
-        self.ord.priority = blob_tx_priority(
             self.transaction.max_fee_per_blob_gas().unwrap_or_default(),
             pending_fees.blob_fee,
             self.transaction.max_fee_per_gas(),
             pending_fees.base_fee as u128,
         );
+        BlobOrd { priority, submission_id: self.submission_id }
     }
 }
 
 impl<T: PoolTransaction> Clone for BlobTransaction<T> {
     fn clone(&self) -> Self {
-        Self { transaction: self.transaction.clone(), ord: self.ord.clone() }
-    }
-}
-
-impl<T: PoolTransaction> Eq for BlobTransaction<T> {}
-
-impl<T: PoolTransaction> PartialEq<Self> for BlobTransaction<T> {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == Ordering::Equal
-    }
-}
-
-impl<T: PoolTransaction> PartialOrd<Self> for BlobTransaction<T> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<T: PoolTransaction> Ord for BlobTransaction<T> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.ord.cmp(&other.ord)
+        Self { transaction: self.transaction.clone(), submission_id: self.submission_id }
     }
 }
 
@@ -662,15 +634,15 @@ mod tests {
             }
 
             // update fees and resort the pool
-            pool.pending_fees = ordering.network_fees;
-            pool.reprioritize();
+            pool.set_pending_fees(ordering.network_fees);
+            let order = pool.eviction_order().values().copied().collect::<Vec<_>>();
 
             // now iterate through the pool and make sure they're in the same order as the original
             // fees - map to TransactionFees so it's easier to compare the ordering without having
             // to see irrelevant fields
-            let actual_txs = pool
-                .all
+            let actual_txs = order
                 .iter()
+                .map(|id| &pool.by_id[id])
                 .map(|tx| TransactionFees {
                     max_blob_fee: tx.transaction.max_fee_per_blob_gas().unwrap_or_default(),
                     max_priority_fee_per_gas: tx.transaction.priority_fee_or_price(),
@@ -793,6 +765,38 @@ mod tests {
         assert_eq!(removed.len(), 1);
         assert_eq!(pool.len(), 2);
         assert!(pool.size() <= limit.max_size);
+    }
+
+    #[test]
+    fn test_eviction_order_kept_in_sync() {
+        let mut factory = MockTransactionFactory::default();
+        let mut pool = BlobTransactions::default();
+        let fees = [(500, 700), (1_000, 1_500), (2_000, 300), (100, 2_500)];
+        for (blob_fee, max_fee) in fees {
+            let tx = MockTransaction::eip4844().with_blob_fee(blob_fee).with_max_fee(max_fee);
+            pool.add_transaction(factory.validated_arc(tx));
+        }
+        pool.set_pending_fees(PendingFees { base_fee: 1_000, blob_fee: 1_000 });
+
+        // Truncating builds the eviction order, which is then updated on inserts and removals.
+        assert_eq!(pool.truncate_pool(SubPoolLimit { max_txs: 3, max_size: usize::MAX }).len(), 1);
+        assert!(pool.eviction_order.is_some());
+        let tx = MockTransaction::eip4844().with_blob_fee(50).with_max_fee(4_000);
+        pool.add_transaction(factory.validated_arc(tx));
+        let id = *pool.by_id.keys().next().unwrap();
+        pool.remove_transaction(&id).unwrap();
+        pool.assert_invariants();
+
+        let mut rebuilt = pool.clone();
+        rebuilt.eviction_order = None;
+        assert_eq!(pool.eviction_order().clone(), *rebuilt.eviction_order());
+
+        // A fee change drops the order, an unchanged fee keeps it.
+        pool.set_pending_fees(pool.pending_fees);
+        assert!(pool.eviction_order.is_some());
+        pool.set_pending_fees(PendingFees { base_fee: 2_000, blob_fee: 100 });
+        assert!(pool.eviction_order.is_none());
+        pool.assert_invariants();
     }
 
     #[test]
