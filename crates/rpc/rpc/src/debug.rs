@@ -1182,11 +1182,24 @@ fn send_trace(
         return sink.send_json(prefix, &result)
     };
     let logs = std::mem::replace(&mut frame.struct_logs, RawValue::from_string("[]".to_owned())?);
+    let output = std::mem::take(&mut frame.return_value);
+    let write_frame = |head: &mut Vec<_>, frame: &_| {
+        serde_json::to_writer(head, &TraceResult::<_, String>::Success { result: frame, tx_hash })
+    };
     let mut head = prefix.to_vec();
-    serde_json::to_writer(
-        &mut head,
-        &TraceResult::<_, String>::Success { result: DebugTrace::RawDefault(frame), tx_hash },
-    )?;
+    write_frame(&mut head, &frame)?;
+    // The fixed fields already include the empty hex string and the empty struct log array.
+    // Check the whole trace before hex-encoding the output or queuing any of its parts.
+    let hex_len = output.len().saturating_mul(2);
+    let trace_len =
+        (head.len() - b"[]".len()).saturating_add(logs.get().len()).saturating_add(hex_len);
+    sink.ensure_capacity(trace_len).map_err(serde_json::Error::io)?;
+    if !output.is_empty() {
+        frame.return_value = output;
+        head.reserve_exact(hex_len);
+        head.truncate(prefix.len());
+        write_frame(&mut head, &frame)?;
+    }
     let Some(at) = head.windows(EMPTY_LOGS.len()).rposition(|field| field == EMPTY_LOGS) else {
         return Err(serde_json::Error::io(io::Error::other("struct logs not found in the trace")))
     };
@@ -1982,7 +1995,10 @@ mod tests {
     use alloy_rpc_types_trace::geth::{CallConfig, GethTrace};
     use evm2::{bytecode::Bytecode, evm::AccountInfo};
     use evm2_inspectors::tracing::RawDefaultFrame;
-    use jsonrpsee::{types::ErrorCode, RpcModule};
+    use jsonrpsee::{
+        types::{error::OVERSIZED_RESPONSE_CODE, ErrorCode, Id, Params},
+        ConnectionId, MethodCallback, RpcModule,
+    };
     use reth_chainspec::{ChainSpec, ChainSpecBuilder};
     use reth_db_api::{tables, transaction::DbTxMut};
     use reth_db_common::init::init_genesis;
@@ -2565,22 +2581,25 @@ mod tests {
 
     #[reth_concurrency::test]
     async fn send_trace_matches_serialized_traces() {
-        let frame = |gas_used| {
+        let frame = |gas_used, return_value| {
             DebugTrace::RawDefault(RawDefaultFrame {
                 failed: false,
                 gas: 21_000,
                 execution_gas_used: gas_used,
                 state_gas_used: gas_used,
                 gas_refund: gas_used,
-                return_value: bytes!("c0ffee"),
+                return_value,
                 struct_logs: RawValue::from_string(r#"[{"pc":0,"op":"STOP"}]"#.to_owned()).unwrap(),
             })
         };
         // Struct logs with and without the EIP-8037 gas fields and a transaction hash, and a trace
         // of another tracer.
         let traces = vec![
-            TraceResult::Success { result: frame(None), tx_hash: Some(B256::repeat_byte(1)) },
-            TraceResult::Success { result: frame(Some(7)), tx_hash: None },
+            TraceResult::Success {
+                result: frame(None, bytes!("c0ffee")),
+                tx_hash: Some(B256::repeat_byte(1)),
+            },
+            TraceResult::Success { result: frame(Some(7), Bytes::new()), tx_hash: None },
             TraceResult::Success {
                 result: DebugTrace::Geth(GethTrace::NoopTracer(Default::default())),
                 tx_hash: Some(B256::repeat_byte(2)),
@@ -2613,5 +2632,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response, expected);
+    }
+
+    #[tokio::test]
+    async fn send_trace_checks_raw_frame_size_before_sending() {
+        let trace = TraceResult::<_, String>::Success {
+            result: DebugTrace::RawDefault(RawDefaultFrame {
+                failed: false,
+                gas: 21_000,
+                execution_gas_used: None,
+                state_gas_used: None,
+                gas_refund: None,
+                return_value: vec![0xab; 512 * 1024].into(),
+                struct_logs: RawValue::from_string(r#"[{"op":"RETURN"}]"#.to_owned()).unwrap(),
+            }),
+            tx_hash: None,
+        };
+        let expected = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"result":[{}]}}"#,
+            serde_json::to_string(&trace).unwrap()
+        );
+        let mut module = RpcModule::new(trace);
+        let MethodCallback::Async(call) = module
+            .register_streaming_method("trace", |_, trace| async move {
+                Ok(ResponseStream::new(move |sink| async move {
+                    send_trace(&sink, b"[", (*trace).clone())
+                        .map_err(|_| ErrorCode::InternalError)?;
+                    sink.send("]".into()).map_err(|_| ErrorCode::InternalError)
+                }))
+            })
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let call = |limit| call(Id::Number(1), Params::new(None), ConnectionId::IN_PROCESS, limit);
+        // The header alone crosses the streaming threshold. If it were queued before the logs
+        // were accounted for, HTTP would already have committed a successful response.
+        let response = call(expected.len() - b"]}".len() - 1).await;
+        assert_eq!(response.as_error_code(), Some(OVERSIZED_RESPONSE_CODE));
+        assert_eq!(call(expected.len()).await.buffer().await.into_json(), expected);
     }
 }
