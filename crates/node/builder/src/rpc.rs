@@ -1417,6 +1417,7 @@ impl<'a, N: FullNodeComponents<Types: NodeTypes<ChainSpec: Hardforks + EthereumH
         .proof_permits(self.config.proof_permits)
         .gas_oracle_config(self.config.gas_oracle)
         .max_batch_size(self.config.max_batch_size)
+        .tx_admission_limits(self.config.tx_admission_limits)
         .max_blocking_io_requests(self.config.max_blocking_io_requests)
         .pending_block_kind(self.config.pending_block_kind)
         .raw_tx_forwarder(self.config.raw_tx_forwarder)
