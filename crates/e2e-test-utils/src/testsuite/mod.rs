@@ -36,6 +36,8 @@ where
     pub beacon_engine_handle: Option<ConsensusEngineHandle<Payload>>,
     /// Local payload builder used to wait for an in-progress build before requesting it over RPC.
     pub(crate) payload_builder: Option<PayloadBuilderHandle<Payload>>,
+    /// URL used for raw JSON-RPC HTTP requests.
+    rpc_url: Url,
     /// Alloy provider for interacting with the node
     provider: Arc<dyn Provider + Send + Sync>,
     /// Opens read-only views of the node's database, if the node runs in-process.
@@ -48,13 +50,14 @@ where
 {
     /// Instantiates a new [`NodeClient`] with the given handles and RPC URL
     pub fn new(rpc: RpcClient, engine: AuthServerHandle, url: Url) -> Self {
-        let provider =
-            Arc::new(ProviderBuilder::new().connect_http(url)) as Arc<dyn Provider + Send + Sync>;
+        let provider = Arc::new(ProviderBuilder::new().connect_http(url.clone()))
+            as Arc<dyn Provider + Send + Sync>;
         Self {
             rpc,
             engine,
             beacon_engine_handle: None,
             payload_builder: None,
+            rpc_url: url,
             provider,
             database: None,
         }
@@ -67,13 +70,14 @@ where
         url: Url,
         beacon_engine_handle: ConsensusEngineHandle<Payload>,
     ) -> Self {
-        let provider =
-            Arc::new(ProviderBuilder::new().connect_http(url)) as Arc<dyn Provider + Send + Sync>;
+        let provider = Arc::new(ProviderBuilder::new().connect_http(url.clone()))
+            as Arc<dyn Provider + Send + Sync>;
         Self {
             rpc,
             engine,
             beacon_engine_handle: Some(beacon_engine_handle),
             payload_builder: None,
+            rpc_url: url,
             provider,
             database: None,
         }
@@ -113,6 +117,11 @@ where
         let open =
             self.database.as_ref().ok_or_else(|| eyre::eyre!("Node database is not accessible"))?;
         Ok(open()?)
+    }
+
+    /// Returns the HTTP endpoint for requests that must preserve their original JSON encoding.
+    pub const fn rpc_url(&self) -> &Url {
+        &self.rpc_url
     }
 }
 

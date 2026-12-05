@@ -10388,6 +10388,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "reth-rpc-compat-tests"
+version = "2.11.0"
+dependencies = [
+ "alloy-genesis",
+ "boa_engine",
+ "clap",
+ "eyre",
+ "futures-util",
+ "glob",
+ "reqwest",
+ "reth-chainspec",
+ "reth-e2e-test-utils",
+ "reth-fs-util",
+ "reth-node-api",
+ "reth-node-core",
+ "reth-node-ethereum",
+ "reth-rpc-e2e-tests",
+ "reth-rpc-server-types",
+ "reth-tracing",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "walkdir",
+]
+
+[[package]]
 name = "reth-rpc-convert"
 version = "2.11.0"
 dependencies = [
@@ -10410,15 +10437,23 @@ dependencies = [
 name = "reth-rpc-e2e-tests"
 version = "2.11.0"
 dependencies = [
+ "alloy-eips",
  "alloy-genesis",
+ "alloy-primitives",
  "alloy-rpc-types-engine",
+ "alloy-rpc-types-eth",
+ "alloy-rpc-types-trace",
+ "alloy-rpc-types-txpool",
  "eyre",
  "futures-util",
  "reth-chainspec",
  "reth-e2e-test-utils",
  "reth-node-api",
  "reth-node-ethereum",
+ "reth-rpc-api",
+ "reth-rpc-eth-types",
  "reth-tracing",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

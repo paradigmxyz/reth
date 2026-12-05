@@ -1,0 +1,43 @@
+[package]
+name = "reth-rpc-compat-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Execution APIs compatibility tests against embedded Reth"
+
+[lints]
+workspace = true
+
+[dependencies]
+reth-chainspec.workspace = true
+reth-e2e-test-utils.workspace = true
+reth-fs-util.workspace = true
+reth-node-api.workspace = true
+reth-node-core.workspace = true
+reth-node-ethereum.workspace = true
+reth-rpc-e2e-tests.workspace = true
+reth-rpc-server-types.workspace = true
+reth-tracing.workspace = true
+
+alloy-genesis.workspace = true
+boa_engine.workspace = true
+clap = { workspace = true, features = ["derive"] }
+eyre.workspace = true
+futures-util.workspace = true
+glob.workspace = true
+reqwest.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+walkdir.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
+
+[[bin]]
+name = "reth-rpc-compat"
+path = "src/main.rs"
