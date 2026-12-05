@@ -354,10 +354,10 @@ mod tests {
         let runner = TransactionLookupTestRunner { chunk_size: 1, ..Default::default() };
         let input = ExecInput { target: Some(5), checkpoint: None };
 
-        // Block 3 holds both transactions, so the first chunk already ends with the last one.
+        // Block 1 fills a non-final chunk, then block 3's chunk ends with the last transaction.
         let blocks = (0..=input.target())
             .map(|number| {
-                let tx_count = Some(if number == 3 { 2 } else { 0 });
+                let tx_count = Some(if number == 1 || number == 3 { 2 } else { 0 });
                 random_block(&mut rng, number, BlockParams { tx_count, ..Default::default() })
             })
             .collect::<Vec<_>>();
@@ -373,7 +373,8 @@ mod tests {
         );
 
         let provider = runner.db.factory.provider().unwrap();
-        for (tx_id, transaction) in blocks[3].body().transactions.iter().enumerate() {
+        let transactions = blocks.iter().flat_map(|block| &block.body().transactions);
+        for (tx_id, transaction) in transactions.enumerate() {
             assert_eq!(
                 provider.transaction_id(*transaction.tx_hash()).unwrap(),
                 Some(tx_id as u64)
