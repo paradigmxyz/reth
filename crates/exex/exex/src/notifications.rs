@@ -1,5 +1,6 @@
 use crate::{
-    BackfillJobFactory, ExExEvent, ExExNotification, RevertReceipt, StreamBackfillJob, WalHandle,
+    event::RevertReceiptKind, BackfillJobFactory, ExExEvent, ExExNotification, RevertReceipt,
+    StreamBackfillJob, WalHandle,
 };
 use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
@@ -376,7 +377,7 @@ where
     E: ConfigureEvm,
 {
     /// Creates a new [`ExExNotificationsWithHead`].
-    const fn new(
+    fn new(
         node_head: BlockNumHash,
         provider: P,
         evm_config: E,
@@ -384,6 +385,7 @@ where
         wal_handle: WalHandle<E::Primitives>,
         exex_head: ExExHead,
     ) -> Self {
+        notifications.send_receipt(RevertReceiptKind::HeadCheckStarted);
         Self {
             initial_local_head: node_head,
             provider,
@@ -412,10 +414,14 @@ where
         self
     }
 
-    /// Drops the notifications buffered during backfill, acknowledging them to the manager.
+    /// Drops the notifications buffered during backfill and an unfinished head check,
+    /// acknowledging them to the manager.
     ///
     /// Called when the stream is reconfigured, which discards its state.
     fn drop_pending_notifications(&mut self) {
+        if self.pending_check_canonical {
+            self.notifications.send_receipt(RevertReceiptKind::Received);
+        }
         for notification in self.pending_notifications.drain(..) {
             self.notifications.acknowledge(&notification);
         }
@@ -584,9 +590,15 @@ impl<N: NodePrimitives> ManagerNotifications<N> {
     /// Must be called once for every received notification, when the stream yields it to the
     /// `ExEx`, skips it or drops it, so that the receipt precedes the `ExEx`'s next events.
     fn acknowledge(&self, notification: &ExExNotification<N>) {
+        if notification.reverted_chain().is_some() {
+            self.send_receipt(RevertReceiptKind::Received);
+        }
+    }
+
+    // Sends a receipt if the manager tracks them.
+    fn send_receipt(&self, kind: RevertReceiptKind) {
         if let Some(events) = &self.revert_receipts &&
-            notification.reverted_chain().is_some() &&
-            events.send(ExExEvent::RevertReceived(RevertReceipt(()))).is_err()
+            events.send(ExExEvent::RevertReceived(RevertReceipt(kind))).is_err()
         {
             debug!(target: "exex::notifications", "ExEx manager is gone, revert receipt not sent");
         }
@@ -610,6 +622,7 @@ where
             }
 
             // ExEx head is on the canonical chain, we no longer need to check it
+            this.notifications.send_receipt(RevertReceiptKind::Received);
             this.pending_check_canonical = false;
         }
 
@@ -720,7 +733,7 @@ mod tests {
     use std::collections::BTreeMap;
     use tokio::sync::mpsc;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_behind_head_canonical() -> eyre::Result<()> {
         let mut rng = generators::rng();
 
@@ -796,7 +809,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn catch_up_with_head_after_pause_backfills_missed_blocks() -> eyre::Result<()> {
         let mut rng = generators::rng();
 
@@ -894,7 +907,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_same_head_canonical() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -948,7 +961,7 @@ mod tests {
 
     /// A reorg replacing the ExEx head block at the same height must be delivered, even though
     /// its new tip is not above the ExEx head.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_same_head_reorg_at_head() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -982,7 +995,7 @@ mod tests {
 
     /// A revert of the ExEx head buffered during backfill must move the ExEx head, so that a later
     /// commit of the new branch at the height of the old head is delivered.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_commit_after_revert_buffered_during_backfill() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -1028,10 +1041,22 @@ mod tests {
             panic!("expected the backfill of A2")
         };
         assert_eq!(new.tip().num_hash(), a2.num_hash());
+        // Only the finished head check is acknowledged so far.
+        assert_eq!(
+            events_rx.try_recv()?,
+            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadCheckStarted))
+        );
+        assert_eq!(
+            events_rx.try_recv()?,
+            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
+        );
         assert!(events_rx.try_recv().is_err());
         // The revert is acknowledged once it is yielded from the buffer.
         assert_eq!(notifications.next().await.transpose()?, Some(revert));
-        assert_eq!(events_rx.try_recv()?, ExExEvent::RevertReceived(RevertReceipt(())));
+        assert_eq!(
+            events_rx.try_recv()?,
+            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
+        );
 
         notifications_tx.send(commit.clone()).await?;
         drop(notifications_tx);
@@ -1043,7 +1068,7 @@ mod tests {
 
     /// Reconfiguring the stream drops the notifications buffered during backfill, so it must
     /// acknowledge their reverts, or the manager would ignore the ExEx's finished heights forever.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_acknowledge_reverts_dropped_on_reconfiguration() -> eyre::Result<()>
     {
         for reconfiguration in ["catch_up_with_head", "set_with_head", "set_without_head"] {
@@ -1074,6 +1099,14 @@ mod tests {
                 notifications.next().await.transpose()?,
                 Some(ExExNotification::ChainCommitted { .. })
             ));
+            assert_eq!(
+                events_rx.try_recv()?,
+                ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadCheckStarted))
+            );
+            assert_eq!(
+                events_rx.try_recv()?,
+                ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
+            );
             assert!(events_rx.try_recv().is_err());
 
             match reconfiguration {
@@ -1083,9 +1116,20 @@ mod tests {
             }
             assert_eq!(
                 events_rx.try_recv(),
-                Ok(ExExEvent::RevertReceived(RevertReceipt(()))),
+                Ok(ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))),
                 "{reconfiguration}"
             );
+            // A new head starts a new head check.
+            if reconfiguration != "set_without_head" {
+                assert_eq!(
+                    events_rx.try_recv(),
+                    Ok(ExExEvent::RevertReceived(RevertReceipt(
+                        RevertReceiptKind::HeadCheckStarted
+                    ))),
+                    "{reconfiguration}"
+                );
+            }
+            assert!(events_rx.try_recv().is_err(), "{reconfiguration}");
         }
 
         Ok(())
@@ -1169,16 +1213,25 @@ mod tests {
         stream.notifications.revert_receipts = Some(events_tx);
         let yielded = stream.with_head(ExExHead { block: exex_head }).try_collect().await?;
 
+        // The head check announces itself first and is acknowledged among the receipts.
+        assert_eq!(
+            events_rx.try_recv()?,
+            ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::HeadCheckStarted))
+        );
         let mut receipts = 0;
-        while events_rx.try_recv().is_ok() {
+        while let Ok(event) = events_rx.try_recv() {
+            assert_eq!(
+                event,
+                ExExEvent::RevertReceived(RevertReceipt(RevertReceiptKind::Received))
+            );
             receipts += 1;
         }
-        Ok((yielded, receipts))
+        Ok((yielded, receipts - 1))
     }
 
     /// A queued reorg whose new chain ends at the ExEx head was already applied by the ExEx, so it
     /// is skipped, but still acknowledged.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_same_head_skips_reorg_to_head() -> eyre::Result<()> {
         let (provider, head_block, sibling_block) = same_head_setup()?;
         let head = head_block.num_hash();
@@ -1197,7 +1250,7 @@ mod tests {
 
     /// An ExEx that restored a checkpoint past a queued reorg and revert has their resulting chains
     /// and none of their reverted blocks, so they must not be replayed, but still acknowledged.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_skip_reverts_behind_restored_head() -> eyre::Result<()> {
         let (provider, a1, b1) = same_head_setup()?;
         let mut rng = generators::rng();
@@ -1224,7 +1277,7 @@ mod tests {
 
     /// A queued revert of blocks below the ExEx head must be delivered, because the ExEx has them,
     /// even though a later notification commits them again.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_deliver_revert_of_head_ancestors() -> eyre::Result<()> {
         let (provider, a1, _) = same_head_setup()?;
         let a2 = block(&mut generators::rng(), 2, a1.hash())?;
@@ -1243,7 +1296,7 @@ mod tests {
 
     /// A reorg to a chain that is no longer canonical must be delivered, because the canonical
     /// chain can't prove that the ExEx head is on it.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_deliver_reorg_to_non_canonical_chain() -> eyre::Result<()> {
         let (provider, a1, b1) = same_head_setup()?;
         let mut rng = generators::rng();
@@ -1263,7 +1316,7 @@ mod tests {
     /// The backlog a paused ExEx catches up on can hold a reorg that happened before the node
     /// head was captured. The backfill already delivers its new branch, so neither the reorg nor
     /// the commits after it may be delivered again.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_skip_backlog_applied_by_backfill() -> eyre::Result<()> {
         let (provider, b1, a1) = same_head_setup()?;
         let genesis = BlockNumHash::new(0, b1.parent_hash());
@@ -1284,7 +1337,7 @@ mod tests {
 
     /// Every delivered notification moves the ExEx head, so a later revert of the blocks it
     /// delivered is delivered too, even though the canonical chain doesn't have them.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_deliver_reverts_of_delivered_blocks() -> eyre::Result<()> {
         let (provider, a1, b1) = same_head_setup()?;
         let c1 = block(&mut generators::rng(), 1, a1.parent_hash())?;
@@ -1307,7 +1360,7 @@ mod tests {
 
     /// A reorg whose canonical new chain ends above the ExEx head must be delivered, even though
     /// the ExEx has none of the reverted blocks.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_deliver_reorg_past_head() -> eyre::Result<()> {
         let (provider, a1, _) = same_head_setup()?;
         let mut rng = generators::rng();
@@ -1327,7 +1380,7 @@ mod tests {
 
     /// A commit that follows a revert buffered during backfill is on the new branch, which the
     /// backfill doesn't cover, so it must be delivered although it is below the node head.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_commit_buffered_after_revert_during_backfill() -> eyre::Result<()> {
         let (provider, a1, b1) = same_head_setup()?;
         let a2 = block(&mut generators::rng(), 2, a1.hash())?;
@@ -1348,7 +1401,7 @@ mod tests {
 
     /// The canonical chain can't show which blocks a non-canonical ExEx head descends from, so a
     /// revert of non-canonical blocks below it must be delivered.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_deliver_revert_below_non_canonical_head() -> eyre::Result<()> {
         let (provider, a1, c1) = same_head_setup()?;
         let c2 = block(&mut generators::rng(), 2, c1.hash())?;
@@ -1364,7 +1417,7 @@ mod tests {
 
     /// A reorg whose new chain extends past the ExEx head must be delivered, because the ExEx
     /// does not have the blocks above its head.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_same_head_reorg_above_head() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -1405,7 +1458,7 @@ mod tests {
 
     /// After a revert of the ExEx head is forwarded, a commit of the new branch at the height of
     /// the ExEx head must be delivered.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_same_head_commit_after_revert() -> eyre::Result<()> {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();
@@ -1439,7 +1492,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_same_head_non_canonical() -> eyre::Result<()> {
         let mut rng = generators::rng();
 
@@ -1529,7 +1582,7 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_notifications_ahead_of_head() -> eyre::Result<()> {
         reth_tracing::init_test_tracing();
         let mut rng = generators::rng();
@@ -1615,7 +1668,7 @@ mod tests {
     /// proves the channel was drained during the backfill poll. Without the
     /// fix this `try_send` fails because the notification is still sitting in
     /// the channel.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn exex_notifications_backfill_drains_channel() -> eyre::Result<()> {
         let mut rng = generators::rng();
 

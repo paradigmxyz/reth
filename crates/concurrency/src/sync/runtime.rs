@@ -16,8 +16,9 @@ tokio::task_local! {
 
 /// Runs a workload using the backend selected by the `fuzz` feature and `dst` cfg.
 ///
-/// Runtime construction exposes no scheduler configuration. Simulation runs one
-/// fixed round-robin execution; every spawned task must finish before returning.
+/// Runtime construction exposes no scheduler configuration. [`Runtime::run`] simulates one fixed
+/// round-robin execution, and [`Runtime::explore`] can also search random schedules; every spawned
+/// task must finish before returning.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Runtime;
 
@@ -60,6 +61,24 @@ impl Runtime {
         }
     }
 
+    /// Runs `work` like [`Self::run`]. In simulation with `RETH_DST_ITERATIONS` set, it reruns
+    /// `work` under that many seeded random schedules instead and prints `RETH_DST_SEED`, which
+    /// replays the same schedules.
+    pub fn explore<F, T>(&self, work: F) -> T
+    where
+        F: Fn() -> T + Send + Sync + 'static,
+        T: Send + 'static,
+    {
+        #[cfg(not(all(feature = "fuzz", dst)))]
+        {
+            work()
+        }
+        #[cfg(all(feature = "fuzz", dst))]
+        {
+            deterministic::explore(work)
+        }
+    }
+
     /// Runs an in-process async test. Construct the fixture in `work` so its resources live
     /// within one execution. The future itself may be non-`Send`.
     ///
@@ -73,24 +92,17 @@ impl Runtime {
         F: Future<Output = T>,
         T: Send + 'static,
     {
-        self.run(move || {
-            let mut builder = tokio::runtime::Builder::new_current_thread();
-            #[cfg(all(feature = "fuzz", dst))]
-            builder.start_paused(true);
-            let runtime = builder.enable_all().build().unwrap();
-            #[cfg(not(all(feature = "fuzz", dst)))]
-            {
-                runtime.block_on(async move { work().await })
-            }
-            #[cfg(all(feature = "fuzz", dst))]
-            {
-                let _entered = runtime.enter();
-                let services = Rc::new(LocalSet::new());
-                SERVICES.sync_scope((runtime.handle().id(), services.clone()), || {
-                    shuttle::future::block_on(services.run_until(work()))
-                })
-            }
-        })
+        self.run(move || block_on_async(work))
+    }
+
+    /// Runs an async test like [`Self::run_async`], exploring schedules like [`Self::explore`].
+    #[cfg(feature = "async-test")]
+    pub fn explore_async<F, T>(&self, work: impl Fn() -> F + Send + Sync + 'static) -> T
+    where
+        F: Future<Output = T>,
+        T: Send + 'static,
+    {
+        self.explore(move || block_on_async(&work))
     }
 
     /// Returns the service executor for `handle` inside its active async simulation.
@@ -101,6 +113,42 @@ impl Runtime {
             .try_with(|(id, services)| (*id == handle.id()).then(|| Rc::clone(services)))
             .ok()
             .flatten()
+    }
+
+    /// Spawns `future` as its own task inside [`Self::run_async`]. Simulation schedules it as
+    /// a separate Shuttle task, so its polls interleave with the test and other spawned tasks.
+    #[cfg(feature = "async-test")]
+    pub fn spawn<F>(future: F) -> impl Future<Output = F::Output> + use<F>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        #[cfg(all(feature = "fuzz", dst))]
+        let task = shuttle::future::spawn(future);
+        #[cfg(not(all(feature = "fuzz", dst)))]
+        let task = tokio::spawn(future);
+        async move { task.await.expect("spawned task panicked") }
+    }
+}
+
+// Builds a Tokio runtime for one execution and blocks on the future `work` creates.
+#[cfg(feature = "async-test")]
+fn block_on_async<F: Future>(work: impl FnOnce() -> F) -> F::Output {
+    let mut builder = tokio::runtime::Builder::new_current_thread();
+    #[cfg(all(feature = "fuzz", dst))]
+    builder.start_paused(true);
+    let runtime = builder.enable_all().build().unwrap();
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    {
+        runtime.block_on(async move { work().await })
+    }
+    #[cfg(all(feature = "fuzz", dst))]
+    {
+        let _entered = runtime.enter();
+        let services = Rc::new(LocalSet::new());
+        SERVICES.sync_scope((runtime.handle().id(), services.clone()), || {
+            shuttle::future::block_on(services.run_until(work()))
+        })
     }
 }
 

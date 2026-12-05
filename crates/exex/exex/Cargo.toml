@@ -50,6 +50,7 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-db-common.workspace = true
 reth-evm-ethereum = { workspace = true, features = ["test-utils"] }
 reth-execution-types.workspace = true
@@ -68,6 +69,15 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-provider/fuzz",
+    "reth-tasks/fuzz",
+    "reth-chain-state/fuzz",
+    "reth-evm/fuzz",
+    "reth-evm-ethereum/fuzz",
+    "reth-trie-common/fuzz",
+]
 serde = [
     "reth-exex-types/serde",
     "alloy-consensus/serde",

@@ -4,16 +4,18 @@ use proc_macro::TokenStream;
 use quote::quote;
 use syn::{parse_macro_input, spanned::Spanned, Error, ItemFn};
 
-/// Marks a test that runs inside `reth_concurrency::sync::Runtime::run`.
+/// Marks a test that runs inside `reth_concurrency::sync::Runtime::explore`.
 ///
-/// Expands to a `#[test]` whose body moves into a `Runtime::run` closure, so the test runs
-/// inline by default and under simulation with both the `fuzz` feature and `--cfg dst`. Other
+/// Expands to a `#[test]` whose body moves into a `Runtime::explore` closure, so the test runs
+/// inline by default and under simulation with both the `fuzz` feature and `--cfg dst`. Set
+/// `RETH_DST_ITERATIONS` to rerun the body under that many random schedules. Other
 /// attributes, such as `#[should_panic]`, are kept. Inside `proptest!`, it replaces `#[test]` and
 /// runs every case, including input generation, in one runtime.
 ///
 /// Async tests require the `async-test` feature. They run on current-thread Tokio natively.
 /// In simulation their future and blocking workers run under Shuttle. See
-/// `reth_concurrency::sync::Runtime::run_async` for supported wakeups.
+/// `reth_concurrency::sync::Runtime::run_async` for supported wakeups. Spawn futures with
+/// `reth_concurrency::sync::Runtime::spawn` to interleave them with the test.
 #[proc_macro_attribute]
 pub fn test(args: TokenStream, item: TokenStream) -> TokenStream {
     if !args.is_empty() {
@@ -34,9 +36,9 @@ pub fn test(args: TokenStream, item: TokenStream) -> TokenStream {
     }
 
     let body = if sig.asyncness.take().is_some() {
-        quote!(::reth_concurrency::sync::Runtime::new().run_async(move || async move #block))
+        quote!(::reth_concurrency::sync::Runtime::new().explore_async(move || async move #block))
     } else {
-        quote!(::reth_concurrency::sync::Runtime::new().run(move || #block))
+        quote!(::reth_concurrency::sync::Runtime::new().explore(move || #block))
     };
 
     quote! {
