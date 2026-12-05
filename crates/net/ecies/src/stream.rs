@@ -1,7 +1,8 @@
 //! The ECIES Stream implementation which wraps over [`AsyncRead`] and [`AsyncWrite`].
 
 use crate::{
-    codec::ECIESCodec, error::ECIESErrorImpl, ECIESError, EgressECIESValue, IngressECIESValue,
+    algorithm::FrameSizeWidth, codec::ECIESCodec, error::ECIESErrorImpl, ECIESError,
+    EgressECIESValue, IngressECIESValue,
 };
 use alloy_primitives::{
     bytes::{Bytes, BytesMut},
@@ -153,6 +154,25 @@ impl<Io> ECIESStream<Io> {
     pub fn set_backpressure_boundary(&mut self, boundary: usize) {
         self.stream.set_backpressure_boundary(boundary);
     }
+
+    /// Sets the maximum frame body size in bytes, which defaults to `16 MiB - 1`. The limit takes
+    /// effect up to the most an `RLPx` frame header of the configured [`FrameSizeWidth`] can
+    /// describe.
+    ///
+    /// The limit applies to every frame sent and to every frame received after the first, which
+    /// is capped at 2 KiB instead. An incoming frame over the limit fails at its header, so it
+    /// also bounds how much a peer can make the stream buffer for a single frame.
+    pub fn set_max_frame_size(&mut self, max_frame_size: usize) {
+        self.stream.codec_mut().set_max_frame_size(max_frame_size);
+    }
+
+    /// Sets the width of the `frame-size` field in `RLPx` frame headers, which defaults to
+    /// [`FrameSizeWidth::Standard`].
+    ///
+    /// Both peers must use the same width, and set it before sending or receiving any frame.
+    pub fn set_frame_size_width(&mut self, width: FrameSizeWidth) {
+        self.stream.codec_mut().set_frame_size_width(width);
+    }
 }
 
 impl<Io> Stream for ECIESStream<Io>
@@ -289,6 +309,8 @@ mod tests {
             ECIESStream::connect(outgoing, client_key, server_id).await.unwrap();
         let mut server_stream = handle.await.unwrap();
 
+        // A larger limit does not lift the cap of the frame header.
+        client_stream.set_max_frame_size(usize::MAX);
         let err = client_stream.send(Bytes::from(vec![0; MAX_FRAME_SIZE + 1])).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(
@@ -320,5 +342,41 @@ mod tests {
 
         let err = ECIESStream::incoming(incoming, server_key).await.unwrap_err();
         assert!(matches!(err.inner(), ECIESErrorImpl::UnreadableStream), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn rejects_incoming_frame_over_max_frame_size() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_key = SecretKey::new(&mut rand::rng());
+
+        let handle = tokio::spawn(async move {
+            let (incoming, _) = listener.accept().await.unwrap();
+            ECIESStream::incoming(incoming, server_key).await.unwrap()
+        });
+
+        let server_id = pk2id(&server_key.public_key());
+        let client_key = SecretKey::new(&mut rand::rng());
+        let outgoing = TcpStream::connect(addr).await.unwrap();
+        let mut client_stream =
+            ECIESStream::connect(outgoing, client_key, server_id).await.unwrap();
+        let mut server_stream = handle.await.unwrap();
+        server_stream.set_max_frame_size(64);
+
+        // The first frame is capped at the initial handshake size instead.
+        let message = Bytes::from(vec![0; 128]);
+        client_stream.send(message.clone()).await.unwrap();
+        assert_eq!(server_stream.try_next().await.unwrap().unwrap(), message);
+
+        client_stream.send(message).await.unwrap();
+        let err = server_stream.try_next().await.unwrap_err();
+        let source = err.get_ref().and_then(|source| source.downcast_ref::<ECIESError>());
+        assert!(
+            matches!(
+                source.map(ECIESError::inner),
+                Some(ECIESErrorImpl::FrameTooLarge { size: 128, max_size: 64 })
+            ),
+            "{err:?}"
+        );
     }
 }

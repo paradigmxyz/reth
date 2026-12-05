@@ -7,10 +7,12 @@ use crate::{
 };
 use alloy_primitives::bytes::{Bytes, BytesMut};
 use futures::{stream::BoxStream, SinkExt, StreamExt};
+use rand::Rng;
 use reth_chainspec::MAINNET;
+use reth_ecies::ECIESErrorImpl;
 use reth_eth_wire::{
     capability::SharedCapabilities,
-    errors::P2PStreamError,
+    errors::{P2PHandshakeError, P2PStreamError},
     handshake::EthHandshake,
     multiplex::ProtocolConnection,
     protocol::{Protocol, ProtocolIngressLimits},
@@ -160,6 +162,7 @@ async fn incoming_hello_with_spoofed_identity_is_rejected() {
             Arc::new(EthHandshake::default()),
             MAX_MESSAGE_SIZE,
             MAX_PAYLOAD_SIZE,
+            FrameSizeWidth::Standard,
             disconnect_rx,
             SessionId(0),
             incoming,
@@ -218,6 +221,7 @@ async fn outgoing_hello_with_spoofed_identity_is_rejected() {
             Arc::new(EthHandshake::default()),
             MAX_MESSAGE_SIZE,
             MAX_PAYLOAD_SIZE,
+            FrameSizeWidth::Standard,
             disconnect_rx,
             events_tx,
             SessionId(0),
@@ -260,6 +264,7 @@ async fn matching_identity_establishes_session() {
             Arc::new(EthHandshake::default()),
             MAX_MESSAGE_SIZE,
             MAX_PAYLOAD_SIZE,
+            FrameSizeWidth::Standard,
             disconnect_rx,
             SessionId(0),
             incoming,
@@ -343,6 +348,7 @@ async fn extra_protocol_waits_for_status_handshake() {
                 Arc::new(EthHandshake::default()),
                 MAX_MESSAGE_SIZE,
                 MAX_PAYLOAD_SIZE,
+                FrameSizeWidth::Standard,
                 disconnect_rx,
                 SessionId(0),
                 incoming,
@@ -418,6 +424,14 @@ async fn extra_protocol_waits_for_status_handshake() {
 }
 
 fn session_manager() -> SessionManager<EthNetworkPrimitives> {
+    session_manager_with(MAX_PAYLOAD_SIZE, FrameSizeWidth::Standard)
+}
+
+/// A session manager with the given `p2p` payload limit and `RLPx` frame size width.
+fn session_manager_with(
+    p2p_max_payload_size: usize,
+    rlpx_frame_size_width: FrameSizeWidth,
+) -> SessionManager<EthNetworkPrimitives> {
     let (key, id) = new_peer();
     SessionManager::new(
         key,
@@ -429,7 +443,8 @@ fn session_manager() -> SessionManager<EthNetworkPrimitives> {
         RlpxSubProtocols::default(),
         Arc::new(EthHandshake::default()),
         MAX_MESSAGE_SIZE,
-        MAX_PAYLOAD_SIZE,
+        p2p_max_payload_size,
+        rlpx_frame_size_width,
         false,
     )
 }
@@ -516,6 +531,7 @@ async fn cancellation_interrupts_stalled_ecies() {
         Arc::new(EthHandshake::default()),
         MAX_MESSAGE_SIZE,
         MAX_PAYLOAD_SIZE,
+        FrameSizeWidth::Standard,
         disconnect_rx,
         events,
         stream,
@@ -539,8 +555,14 @@ async fn cancellation_interrupts_stalled_ecies() {
 
 async fn pending_connection_pair(
 ) -> (SessionManager<EthNetworkPrimitives>, SessionManager<EthNetworkPrimitives>) {
-    let mut incoming = session_manager();
-    let mut outgoing = session_manager();
+    pending_connection_between(session_manager(), session_manager()).await
+}
+
+/// Dials `incoming` from `outgoing` and hands the accepted connection to `incoming`.
+async fn pending_connection_between(
+    mut incoming: SessionManager<EthNetworkPrimitives>,
+    mut outgoing: SessionManager<EthNetworkPrimitives>,
+) -> (SessionManager<EthNetworkPrimitives>, SessionManager<EthNetworkPrimitives>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     outgoing.dial_outbound(listener.local_addr().unwrap(), incoming.hello_message.id);
     let (stream, addr) =
@@ -657,4 +679,101 @@ async fn silent_rejected_inbound_releases_disconnect_slot() {
     assert_eq!(Arc::strong_count(&sessions.disconnections_counter.0), 2);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(Arc::strong_count(&sessions.disconnections_counter.0), 1);
+}
+
+/// A frame over the worst-case compressed size of a `p2p_max_payload_size` payload fails at its
+/// `RLPx` frame header.
+#[tokio::test]
+async fn frame_over_payload_limit_is_rejected_at_header() {
+    let max_payload_size = 1024;
+    let (mut incoming, mut outgoing) = pending_connection_between(
+        session_manager_with(max_payload_size, FrameSizeWidth::Standard),
+        session_manager(),
+    )
+    .await;
+    let event = tokio::time::timeout(Duration::from_secs(5), outgoing.pending_session_rx.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let PendingSessionEvent::Established { conn, .. } = event else {
+        panic!("expected established")
+    };
+    let event = tokio::time::timeout(Duration::from_secs(5), incoming.pending_session_rx.next())
+        .await
+        .unwrap()
+        .unwrap();
+    let PendingSessionEvent::Established { conn: remote, .. } = event else {
+        panic!("expected established")
+    };
+    let (mut conn, mut remote) = (conn.into_inner(), remote.into_inner());
+
+    // Random bytes do not compress, so their frame exceeds the incoming limit.
+    let mut message = vec![0u8; 2 * max_payload_size];
+    rand::rng().fill(&mut message[1..]);
+    conn.send(Bytes::from(message)).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), remote.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    let P2PStreamError::Io(error) = error else { panic!("unexpected error {error:?}") };
+    let source = error.get_ref().and_then(|source| source.downcast_ref::<ECIESError>());
+    assert!(
+        matches!(
+            source.map(ECIESError::inner),
+            Some(ECIESErrorImpl::FrameTooLarge { max_size, .. })
+                if *max_size == max_frame_size_for_payload(max_payload_size)
+        ),
+        "{error:?}"
+    );
+}
+
+/// Sessions whose `RLPx` frame headers both use the wide frame size field connect.
+#[tokio::test]
+async fn wide_frame_size_establishes_session() {
+    let (mut incoming, mut outgoing) = pending_connection_between(
+        session_manager_with(MAX_PAYLOAD_SIZE, FrameSizeWidth::Wide),
+        session_manager_with(MAX_PAYLOAD_SIZE, FrameSizeWidth::Wide),
+    )
+    .await;
+    for sessions in [&mut outgoing, &mut incoming] {
+        let event =
+            tokio::time::timeout(Duration::from_secs(5), sessions.pending_session_rx.next())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(matches!(event, PendingSessionEvent::Established { .. }), "{event:?}");
+    }
+}
+
+/// A rejected inbound connection receives its disconnect reason in frames of the configured
+/// width.
+#[tokio::test]
+async fn rejected_inbound_disconnect_uses_frame_size_width() {
+    let incoming = session_manager_with(MAX_PAYLOAD_SIZE, FrameSizeWidth::Wide);
+    let mut outgoing = session_manager_with(MAX_PAYLOAD_SIZE, FrameSizeWidth::Wide);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    outgoing.dial_outbound(listener.local_addr().unwrap(), incoming.hello_message.id);
+    let (stream, _) =
+        tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+    incoming.try_disconnect_incoming_connection(stream, DisconnectReason::TooManyPeers);
+
+    let event = tokio::time::timeout(Duration::from_secs(5), outgoing.pending_session_rx.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            event,
+            PendingSessionEvent::Disconnected {
+                error: Some(PendingSessionHandshakeError::Eth(EthStreamError::P2PStreamError(
+                    P2PStreamError::HandshakeError(P2PHandshakeError::Disconnected(
+                        DisconnectReason::TooManyPeers
+                    ))
+                ))),
+                ..
+            }
+        ),
+        "{event:?}"
+    );
 }

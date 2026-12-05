@@ -1378,7 +1378,7 @@ mod tests {
     use alloy_primitives::{B128, B256};
     use futures::task::noop_waker;
     use reth_chainspec::MAINNET;
-    use reth_ecies::stream::ECIESStream;
+    use reth_ecies::{algorithm::FrameSizeWidth, stream::ECIESStream};
     use reth_eth_wire::{
         handshake::EthHandshake, protocol::Protocol, BlockBodies, BlockHeaders,
         EthNetworkPrimitives, EthStream, GetBlockAccessLists, GetBlockBodies,
@@ -1473,6 +1473,7 @@ mod tests {
                 Arc::new(EthHandshake::default()),
                 MAX_MESSAGE_SIZE,
                 MAX_PAYLOAD_SIZE,
+                FrameSizeWidth::Standard,
                 disconnect_rx,
                 session_id,
                 stream,

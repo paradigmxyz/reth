@@ -1,6 +1,9 @@
 //! This contains the main codec for `RLPx` ECIES messages
 
-use crate::{algorithm::ECIES, ECIESError, ECIESErrorImpl, EgressECIESValue, IngressECIESValue};
+use crate::{
+    algorithm::{FrameSizeWidth, ECIES},
+    ECIESError, ECIESErrorImpl, EgressECIESValue, IngressECIESValue,
+};
 use alloy_primitives::{bytes::BytesMut, B512 as PeerId};
 use secp256k1::SecretKey;
 use std::{fmt::Debug, io};
@@ -10,14 +13,15 @@ use tracing::{instrument, trace};
 /// The max size that the initial handshake packet can be. Currently 2KiB.
 const MAX_INITIAL_HANDSHAKE_SIZE: usize = 2048;
 
-/// The largest frame body the 24-bit size field of an `RLPx` frame header can describe.
-pub(crate) const MAX_FRAME_SIZE: usize = (1 << 24) - 1;
+/// The largest frame body the standard 24-bit size field of an `RLPx` frame header can describe.
+pub(crate) const MAX_FRAME_SIZE: usize = FrameSizeWidth::Standard.max_frame_size();
 
 /// Tokio codec for ECIES
 #[derive(Debug)]
 pub struct ECIESCodec {
     ecies: ECIES,
     state: ECIESState,
+    max_frame_size: usize,
 }
 
 /// Current ECIES state of a connection
@@ -48,12 +52,39 @@ pub enum ECIESState {
 impl ECIESCodec {
     /// Create a new server codec using the given secret key
     pub(crate) fn new_server(secret_key: SecretKey) -> Result<Self, ECIESError> {
-        Ok(Self { ecies: ECIES::new_server(secret_key)?, state: ECIESState::Auth })
+        Ok(Self {
+            ecies: ECIES::new_server(secret_key)?,
+            state: ECIESState::Auth,
+            max_frame_size: MAX_FRAME_SIZE,
+        })
     }
 
     /// Create a new client codec using the given secret key and the server's public id
     pub(crate) fn new_client(secret_key: SecretKey, remote_id: PeerId) -> Result<Self, ECIESError> {
-        Ok(Self { ecies: ECIES::new_client(secret_key, remote_id)?, state: ECIESState::Auth })
+        Ok(Self {
+            ecies: ECIES::new_client(secret_key, remote_id)?,
+            state: ECIESState::Auth,
+            max_frame_size: MAX_FRAME_SIZE,
+        })
+    }
+
+    /// Sets the maximum frame body size, which takes effect up to the most a frame header of the
+    /// configured width can describe.
+    ///
+    /// The limit applies to every frame sent and to every frame received after the first, which
+    /// is capped at [`MAX_INITIAL_HANDSHAKE_SIZE`] instead.
+    pub(crate) const fn set_max_frame_size(&mut self, max_frame_size: usize) {
+        self.max_frame_size = max_frame_size;
+    }
+
+    /// Sets the width of the `frame-size` field in frame headers.
+    pub(crate) const fn set_frame_size_width(&mut self, width: FrameSizeWidth) {
+        self.ecies.set_frame_size_width(width);
+    }
+
+    /// Returns the maximum frame body size, capped at what a frame header can describe.
+    fn effective_max_frame_size(&self) -> usize {
+        self.max_frame_size.min(self.ecies.frame_size_width().max_frame_size())
     }
 }
 
@@ -129,7 +160,16 @@ impl Decoder for ECIESCodec {
                         return Ok(None)
                     }
 
-                    self.ecies.read_header(&mut buf.split_to(ECIES::header_len()))?;
+                    let body_size =
+                        self.ecies.read_header(&mut buf.split_to(ECIES::header_len()))?;
+
+                    let max_size = self.effective_max_frame_size();
+                    if body_size > max_size {
+                        trace!(?body_size, max=?max_size, "Body exceeds max frame size");
+                        return Err(
+                            ECIESErrorImpl::FrameTooLarge { size: body_size, max_size }.into()
+                        )
+                    }
 
                     self.state = ECIESState::Body;
                 }
@@ -168,12 +208,13 @@ impl Encoder<EgressECIESValue> for ECIESCodec {
                 self.ecies.write_ack(buf);
             }
             EgressECIESValue::Message(data) => {
-                if data.len() > MAX_FRAME_SIZE {
+                let max_size = self.effective_max_frame_size();
+                if data.len() > max_size {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         ECIESError::from(ECIESErrorImpl::FrameTooLarge {
                             size: data.len(),
-                            max_size: MAX_FRAME_SIZE,
+                            max_size,
                         }),
                     ))
                 }
@@ -182,5 +223,20 @@ impl Encoder<EgressECIESValue> for ECIESCodec {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_size_width_caps_max_frame_size() {
+        let mut codec = ECIESCodec::new_server(SecretKey::new(&mut rand::rng())).unwrap();
+        codec.set_max_frame_size(usize::MAX);
+        assert_eq!(codec.effective_max_frame_size(), MAX_FRAME_SIZE);
+
+        codec.set_frame_size_width(FrameSizeWidth::Wide);
+        assert_eq!(codec.effective_max_frame_size(), FrameSizeWidth::Wide.max_frame_size());
     }
 }

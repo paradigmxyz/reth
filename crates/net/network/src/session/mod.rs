@@ -23,12 +23,12 @@ use futures::{
     future::{self, Either},
     io, stream, FutureExt, StreamExt,
 };
-use reth_ecies::{stream::ECIESStream, ECIESError};
+use reth_ecies::{algorithm::FrameSizeWidth, stream::ECIESStream, ECIESError};
 use reth_eth_wire::{
-    errors::EthStreamError, handshake::EthRlpxHandshake, multiplex::RlpxProtocolMultiplexer,
-    BlockRangeUpdate, Capabilities, DisconnectReason, EthSnapStream, EthStream, EthVersion,
-    HelloMessageWithProtocols, NetworkPrimitives, UnauthedP2PStream, UnifiedStatus,
-    HANDSHAKE_TIMEOUT,
+    errors::EthStreamError, handshake::EthRlpxHandshake, max_frame_size_for_payload,
+    multiplex::RlpxProtocolMultiplexer, BlockRangeUpdate, Capabilities, DisconnectReason,
+    EthSnapStream, EthStream, EthVersion, HelloMessageWithProtocols, NetworkPrimitives,
+    UnauthedP2PStream, UnifiedStatus, HANDSHAKE_TIMEOUT,
 };
 use reth_ethereum_forks::{ForkFilter, ForkId, ForkTransition, Head};
 use reth_metrics::common::mpsc::MeteredPollSender;
@@ -133,6 +133,8 @@ pub struct SessionManager<N: NetworkPrimitives> {
     eth_max_message_size: usize,
     /// Maximum uncompressed size of a message payload on the `p2p` stream.
     p2p_max_payload_size: usize,
+    /// Width of the `frame-size` field in `RLPx` frame headers.
+    rlpx_frame_size_width: FrameSizeWidth,
     /// Shared local range information that gets propagated to active sessions.
     /// This represents the range of blocks that this node can serve to other peers.
     local_range_info: BlockRangeInfo,
@@ -157,6 +159,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
         handshake: Arc<dyn EthRlpxHandshake>,
         eth_max_message_size: usize,
         p2p_max_payload_size: usize,
+        rlpx_frame_size_width: FrameSizeWidth,
         reject_block_announcements: bool,
     ) -> Self {
         let (pending_sessions_tx, pending_sessions_rx) = mpsc::channel(config.session_event_buffer);
@@ -195,6 +198,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
             handshake,
             eth_max_message_size,
             p2p_max_payload_size,
+            rlpx_frame_size_width,
             local_range_info,
             reject_block_announcements,
         }
@@ -328,6 +332,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                 self.handshake.clone(),
                 self.eth_max_message_size,
                 self.p2p_max_payload_size,
+                self.rlpx_frame_size_width,
                 disconnect_rx,
                 session_id,
                 stream,
@@ -383,6 +388,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                 self.handshake.clone(),
                 self.eth_max_message_size,
                 self.p2p_max_payload_size,
+                self.rlpx_frame_size_width,
                 disconnect_rx,
                 pending_events,
                 session_id,
@@ -495,6 +501,8 @@ impl<N: NetworkPrimitives> SessionManager<N> {
 
         let guard = self.disconnections_counter.clone();
         let secret_key = self.secret_key;
+        let p2p_max_payload_size = self.p2p_max_payload_size;
+        let rlpx_frame_size_width = self.rlpx_frame_size_width;
 
         self.spawn(async move {
             trace!(
@@ -502,7 +510,14 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                 "gracefully disconnecting incoming connection"
             );
             let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
-                if let Ok(stream) = get_ecies_stream(stream, secret_key, Direction::Incoming).await
+                if let Ok(stream) = get_ecies_stream(
+                    stream,
+                    secret_key,
+                    Direction::Incoming,
+                    p2p_max_payload_size,
+                    rlpx_frame_size_width,
+                )
+                .await
                 {
                     let mut unauth = UnauthedP2PStream::new(stream);
                     let _ = unauth.send_disconnect(reason).await;
@@ -1045,6 +1060,7 @@ pub(crate) async fn start_pending_incoming_session<N: NetworkPrimitives>(
     handshake: Arc<dyn EthRlpxHandshake>,
     eth_max_message_size: usize,
     p2p_max_payload_size: usize,
+    rlpx_frame_size_width: FrameSizeWidth,
     disconnect_rx: oneshot::Receiver<()>,
     session_id: SessionId,
     stream: TcpStream,
@@ -1060,6 +1076,7 @@ pub(crate) async fn start_pending_incoming_session<N: NetworkPrimitives>(
         handshake,
         eth_max_message_size,
         p2p_max_payload_size,
+        rlpx_frame_size_width,
         disconnect_rx,
         events,
         stream,
@@ -1082,6 +1099,7 @@ async fn start_pending_outbound_session<N: NetworkPrimitives>(
     handshake: Arc<dyn EthRlpxHandshake>,
     eth_max_message_size: usize,
     p2p_max_payload_size: usize,
+    rlpx_frame_size_width: FrameSizeWidth,
     mut disconnect_rx: oneshot::Receiver<()>,
     events: mpsc::Sender<PendingSessionEvent<N>>,
     session_id: SessionId,
@@ -1128,6 +1146,7 @@ async fn start_pending_outbound_session<N: NetworkPrimitives>(
         handshake,
         eth_max_message_size,
         p2p_max_payload_size,
+        rlpx_frame_size_width,
         disconnect_rx,
         events,
         stream,
@@ -1149,6 +1168,7 @@ async fn authenticate<N: NetworkPrimitives>(
     handshake: Arc<dyn EthRlpxHandshake>,
     eth_max_message_size: usize,
     p2p_max_payload_size: usize,
+    rlpx_frame_size_width: FrameSizeWidth,
     disconnect_rx: oneshot::Receiver<()>,
     events: mpsc::Sender<PendingSessionEvent<N>>,
     stream: TcpStream,
@@ -1163,7 +1183,15 @@ async fn authenticate<N: NetworkPrimitives>(
 ) {
     let local_addr = stream.local_addr().ok();
     let auth = async move {
-        let stream = match get_ecies_stream(stream, secret_key, direction).await {
+        let stream = match get_ecies_stream(
+            stream,
+            secret_key,
+            direction,
+            p2p_max_payload_size,
+            rlpx_frame_size_width,
+        )
+        .await
+        {
             Ok(stream) => stream,
             Err(error) => {
                 return PendingSessionEvent::EciesAuthError {
@@ -1213,17 +1241,25 @@ async fn authenticate<N: NetworkPrimitives>(
 
 /// Returns an [`ECIESStream`] if it can be built. If not, send a
 /// [`PendingSessionEvent::EciesAuthError`] and returns `None`
+///
+/// The stream uses `rlpx_frame_size_width` frame size fields and rejects frames larger than the
+/// worst-case compressed size of a `p2p_max_payload_size` payload.
 async fn get_ecies_stream<Io: AsyncRead + AsyncWrite + Unpin>(
     stream: Io,
     secret_key: SecretKey,
     direction: Direction,
+    p2p_max_payload_size: usize,
+    rlpx_frame_size_width: FrameSizeWidth,
 ) -> Result<ECIESStream<Io>, ECIESError> {
-    match direction {
-        Direction::Incoming => ECIESStream::incoming(stream, secret_key).await,
+    let mut stream = match direction {
+        Direction::Incoming => ECIESStream::incoming(stream, secret_key).await?,
         Direction::Outgoing(remote_peer_id) => {
-            ECIESStream::connect(stream, secret_key, remote_peer_id).await
+            ECIESStream::connect(stream, secret_key, remote_peer_id).await?
         }
-    }
+    };
+    stream.set_frame_size_width(rlpx_frame_size_width);
+    stream.set_max_frame_size(max_frame_size_for_payload(p2p_max_payload_size));
+    Ok(stream)
 }
 
 /// Authenticate the stream via handshake
