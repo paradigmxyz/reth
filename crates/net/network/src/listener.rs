@@ -38,9 +38,16 @@ impl ConnectionListener {
     pub fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<ListenerEvent> {
         let this = self.get_mut();
         match ready!(this.incoming.poll_next_unpin(cx)) {
-            Some(Ok((stream, remote_addr))) => {
+            Some(Ok((stream, mut remote_addr))) => {
                 if let Err(err) = stream.set_nodelay(true) {
                     tracing::warn!(target: "net", "set nodelay failed: {:?}", err);
+                }
+                // Dual-stack listeners report IPv4 peers as IPv4-mapped IPv6 addresses. Native
+                // IPv6 addresses keep their scope id and flow info.
+                if let SocketAddr::V6(v6) = remote_addr &&
+                    let Some(v4) = v6.ip().to_ipv4_mapped()
+                {
+                    remote_addr = SocketAddr::from((v4, v6.port()));
                 }
                 Poll::Ready(ListenerEvent::Incoming { stream, remote_addr })
             }
@@ -102,8 +109,9 @@ impl Stream for TcpListenerStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use socket2::{Domain, Protocol, Socket, Type};
     use std::{
-        net::{Ipv4Addr, SocketAddrV4},
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4},
         pin::pin,
     };
     use tokio::macros::support::poll_fn;
@@ -127,5 +135,28 @@ mod tests {
         });
 
         let _ = TcpStream::connect(local_addr).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_incoming_ipv4_on_dual_stack_listener() {
+        // Disable IPV6_V6ONLY so the test doesn't depend on the host's default.
+        let socket = Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        socket.set_only_v6(false).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into()).unwrap();
+        socket.listen(128).unwrap();
+        let listener = TcpListener::from_std(socket.into()).unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let listener = ConnectionListener::new(listener, local_addr);
+        let port = local_addr.port();
+        let _stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap();
+
+        let mut listener = pin!(listener);
+        let ListenerEvent::Incoming { remote_addr, .. } =
+            poll_fn(|cx| listener.as_mut().poll(cx)).await
+        else {
+            panic!("unexpected event")
+        };
+        assert_eq!(remote_addr.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
     }
 }
