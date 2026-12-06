@@ -16,6 +16,9 @@ pub const DEFAULT_MAX_BLOCKS_PER_FILTER: u64 = 100_000;
 /// The default maximum number of filters that can be installed at the same time.
 pub const DEFAULT_MAX_ACTIVE_FILTERS: usize = 10_000;
 
+/// The default maximum number of addresses or alternatives in one log-filter topic position.
+pub const DEFAULT_MAX_LOG_FILTER_VALUES: usize = 1_000;
+
 /// The default maximum of logs in a single response.
 pub const DEFAULT_MAX_LOGS_PER_RESPONSE: usize = 20_000;
 
