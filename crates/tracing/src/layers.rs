@@ -71,6 +71,7 @@ pub(crate) const DEFAULT_ENV_FILTER_DIRECTIVES: [&str; 11] = [
 #[derive(Default)]
 pub struct Layers {
     inner: Vec<BoxedLayer<Registry>>,
+    skip_stdout: bool,
 }
 
 impl fmt::Debug for Layers {
@@ -112,6 +113,11 @@ impl Layers {
         Ok(())
     }
 
+    /// Skips installing the built-in stdout layer when initializing the tracer.
+    pub const fn disable_stdout(&mut self) {
+        self.skip_stdout = true;
+    }
+
     /// Adds a stdout layer with specified formatting and filtering.
     ///
     /// # Arguments
@@ -133,6 +139,9 @@ impl Layers {
         color: Option<String>,
         reloadable: bool,
     ) -> eyre::Result<Option<LogFilterReloadHandle>> {
+        if self.skip_stdout {
+            return Ok(None)
+        }
         let filter = build_env_filter(Some(default_directive), filters)?;
 
         // When reloadable, always show target since the user may switch to DEBUG/TRACE

@@ -249,6 +249,16 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
         Ok(self.get(tx)?.and_then(|sidecar| sidecar.as_eip7594().map(without_blobs)))
     }
 
+    /// Returns the stored sample for `tx` with its cells and their column mask.
+    ///
+    /// Returns `None` if no sample is stored. Stores without support for samples use this default.
+    fn get_cell_sidecar(
+        &self,
+        _tx: B256,
+    ) -> Result<Option<BlobTransactionCellSidecar>, BlobStoreError> {
+        Ok(None)
+    }
+
     /// Checks if the given transaction hash is in the blob store.
     ///
     /// This is also true for a transaction stored only as cells, even if [`Self::get`] cannot

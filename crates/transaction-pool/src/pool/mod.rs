@@ -602,8 +602,8 @@ where
     /// Returns the outcome and optionally metadata to be processed after the pool lock is
     /// released.
     ///
-    /// Note: this is only used internally by [`Self::add_transactions()`], all new transaction(s)
-    /// come in through that function, either as a batch or `std::iter::once`.
+    /// All new transactions pass through [`Self::add_transactions_with_origins_inner`], either
+    /// individually or in a batch.
     fn add_transaction(
         &self,
         pool: &mut RwLockWriteGuard<'_, TxPool<T>>,
@@ -678,15 +678,19 @@ where
         origin: TransactionOrigin,
         tx: TransactionValidationOutcome<T::Transaction>,
     ) -> PoolResult<TransactionEvents> {
-        let listener = {
-            let mut listener = self.event_listener.write();
-            let events = listener.subscribe(tx.tx_hash());
-            self.mark_event_listener_installed();
-            events
-        };
-        let mut results = self.add_transactions(origin, std::iter::once(tx));
+        let tx_hash = tx.tx_hash();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let mut sender = Some(sender);
+        // Install the listener under the pool lock, before insertion notifications can run.
+        let mut results = self.add_transactions_with_origins_inner([(origin, tx)], |added| {
+            if let Some(sender) = sender.take() {
+                let mut listener = self.event_listener.write();
+                listener.subscribe_with_sender(added.hash, sender);
+                self.mark_event_listener_installed();
+            }
+        });
         results.pop().expect("result length is the same as the input")?;
-        Ok(listener)
+        Ok(TransactionEvents::new(tx_hash, receiver))
     }
 
     /// Adds all transactions in the iterator to the pool, returning a list of results.
@@ -709,6 +713,17 @@ where
             Item = (TransactionOrigin, TransactionValidationOutcome<T::Transaction>),
         >,
     ) -> Vec<PoolResult<AddedTransactionOutcome>> {
+        self.add_transactions_with_origins_inner(transactions, |_| {})
+    }
+
+    /// Runs `on_inserted` for each admitted transaction before releasing the pool lock.
+    fn add_transactions_with_origins_inner(
+        &self,
+        transactions: impl IntoIterator<
+            Item = (TransactionOrigin, TransactionValidationOutcome<T::Transaction>),
+        >,
+        mut on_inserted: impl FnMut(&AddedTransactionOutcome),
+    ) -> Vec<PoolResult<AddedTransactionOutcome>> {
         let transactions = transactions.into_iter();
         let mut added_metas = Vec::with_capacity(transactions.size_hint().0);
 
@@ -722,9 +737,10 @@ where
                     let (result, meta) = self.add_transaction(&mut pool, origin, tx, timestamp);
 
                     // Only collect metadata for successful insertions
-                    if result.is_ok() &&
+                    if let Ok(added) = &result &&
                         let Some(meta) = meta
                     {
+                        on_inserted(added);
                         added_metas.push(meta);
                     }
 
@@ -2359,5 +2375,65 @@ mod tests {
             ),
             full[..1]
         );
+    }
+
+    #[tokio::test]
+    async fn rejected_subscriptions_preserve_live_subscriber() {
+        let pool = testing_pool();
+        let transaction = MockTransaction::eip1559();
+        let hash = *transaction.get_hash();
+        let mut events = pool
+            .add_transaction_and_subscribe(TransactionOrigin::External, transaction.clone())
+            .await
+            .unwrap();
+        assert_eq!(events.next().now_or_never(), Some(Some(TransactionEvent::Pending)));
+        let mut listener = pool.transaction_event_listener(hash).unwrap();
+
+        let err = pool
+            .add_transaction_and_subscribe(TransactionOrigin::External, transaction.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.hash, hash);
+        assert!(matches!(err.kind, PoolErrorKind::AlreadyImported));
+        assert!(events.next().now_or_never().is_none());
+
+        let rejected = transaction.rng_hash();
+        let rejected_hash = *rejected.get_hash();
+        let err = pool
+            .add_transaction_and_subscribe(TransactionOrigin::External, rejected)
+            .await
+            .unwrap_err();
+        assert_eq!(err.hash, rejected_hash);
+        assert!(matches!(err.kind, PoolErrorKind::ReplacementUnderpriced));
+        assert!(events.next().now_or_never().is_none());
+        assert_eq!(pool.pool_size().total, 1);
+        assert!(pool.contains(&hash));
+
+        assert_eq!(pool.remove_transactions(vec![hash]).len(), 1);
+        assert_eq!(events.next().now_or_never(), Some(Some(TransactionEvent::Discarded)));
+        assert_eq!(events.next().now_or_never(), Some(None));
+        assert_eq!(listener.next().now_or_never(), Some(Some(TransactionEvent::Discarded)));
+        assert_eq!(listener.next().now_or_never(), Some(None));
+        assert!(pool.pool.event_listener.read().is_empty());
+        assert!(!pool.pool.has_event_listeners());
+    }
+
+    #[tokio::test]
+    async fn rejected_subscriptions_discarded_on_insert_are_removed() {
+        let pool = TestPoolBuilder::default().with_config(PoolConfig {
+            pending_limit: SubPoolLimit::new(0, usize::MAX),
+            ..Default::default()
+        });
+        let transaction = MockTransaction::eip1559();
+        let hash = *transaction.get_hash();
+        let err = pool
+            .add_transaction_and_subscribe(TransactionOrigin::External, transaction)
+            .await
+            .unwrap_err();
+        assert_eq!(err.hash, hash);
+        assert!(matches!(err.kind, PoolErrorKind::DiscardedOnInsert));
+        assert_eq!(pool.pool_size().total, 0);
+        assert!(pool.pool.event_listener.read().is_empty());
+        assert!(!pool.pool.has_event_listeners());
     }
 }

@@ -506,6 +506,16 @@ RPC:
 
           [default: 10000]
 
+      --rpc.max-filter-addresses <COUNT>
+          Maximum number of distinct addresses in a log query, installed filter, or log subscription. (0 = no limit)
+
+          [default: 1000]
+
+      --rpc.max-filter-topics <COUNT>
+          Maximum number of distinct alternatives per topic position in a log query, installed filter, or log subscription. (0 = no limit)
+
+          [default: 1000]
+
       --rpc.gascap <GAS_CAP>
           Maximum gas limit for `eth_call`, `eth_estimateGas`, and call tracing RPC methods.
 
