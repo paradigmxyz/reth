@@ -3,15 +3,16 @@
 use std::time::Duration;
 
 use crate::{
-    EthStateCacheConfig, FeeHistoryCacheConfig, ForwardConfig, GasPriceOracleConfig,
+    EthApiError, EthStateCacheConfig, FeeHistoryCacheConfig, ForwardConfig, GasPriceOracleConfig,
     RPC_DEFAULT_GAS_CAP,
 };
+use alloy_rpc_types_eth::Filter;
 use reqwest::Url;
 use reth_rpc_server_types::constants::{
     default_max_tracing_requests, DEFAULT_ETH_PROOF_WINDOW, DEFAULT_MAX_ACTIVE_FILTERS,
     DEFAULT_MAX_BLOCKING_IO_REQUEST, DEFAULT_MAX_BLOCKS_PER_FILTER, DEFAULT_MAX_LOGS_PER_RESPONSE,
-    DEFAULT_MAX_SIMULATE_BLOCKS, DEFAULT_MAX_TRACE_FILTER_BLOCKS, DEFAULT_PROOF_PERMITS,
-    RPC_DEFAULT_SEND_RAW_TX_SYNC_TIMEOUT_SECS,
+    DEFAULT_MAX_LOG_FILTER_VALUES, DEFAULT_MAX_SIMULATE_BLOCKS, DEFAULT_MAX_TRACE_FILTER_BLOCKS,
+    DEFAULT_PROOF_PERMITS, RPC_DEFAULT_SEND_RAW_TX_SYNC_TIMEOUT_SECS,
 };
 use reth_transaction_pool::BatchTxLimits;
 use serde::{Deserialize, Serialize};
@@ -131,6 +132,9 @@ pub struct EthConfig {
     /// If `None`, the number of filters is unlimited.
     #[serde(default = "default_max_active_filters")]
     pub max_active_filters: Option<usize>,
+    /// Address and topic limits for public log queries, installed filters, and subscriptions.
+    #[serde(default)]
+    pub log_filter_limits: LogFilterLimits,
 }
 
 /// The serde default of [`EthConfig::max_active_filters`], so that configs written before the
@@ -148,6 +152,7 @@ impl EthConfig {
             .stale_filter_ttl(self.stale_filter_ttl)
             .max_response_size(self.max_response_size)
             .max_active_filters(self.max_active_filters)
+            .log_filter_limits(self.log_filter_limits)
     }
 }
 
@@ -178,6 +183,7 @@ impl Default for EthConfig {
             force_blob_sidecar_upcasting: false,
             max_response_size: None,
             max_active_filters: Some(DEFAULT_MAX_ACTIVE_FILTERS),
+            log_filter_limits: LogFilterLimits::default(),
         }
     }
 }
@@ -318,6 +324,12 @@ impl EthConfig {
         self.max_active_filters = max;
         self
     }
+
+    /// Sets the address and per-topic limits for public log filters.
+    pub const fn log_filter_limits(mut self, limits: LogFilterLimits) -> Self {
+        self.log_filter_limits = limits;
+        self
+    }
 }
 
 /// Config for the filter
@@ -344,6 +356,8 @@ pub struct EthFilterConfig {
     ///
     /// If `None` then no limit is enforced.
     pub max_active_filters: Option<usize>,
+    /// Address and topic limits checked before querying or installing a log filter.
+    pub log_filter_limits: LogFilterLimits,
 }
 
 impl EthFilterConfig {
@@ -379,6 +393,12 @@ impl EthFilterConfig {
         self.max_active_filters = max;
         self
     }
+
+    /// Sets the address and per-topic limits checked before querying or installing a filter.
+    pub const fn log_filter_limits(mut self, limits: LogFilterLimits) -> Self {
+        self.log_filter_limits = limits;
+        self
+    }
 }
 
 impl Default for EthFilterConfig {
@@ -390,7 +410,47 @@ impl Default for EthFilterConfig {
             stale_filter_ttl: DEFAULT_STALE_FILTER_TTL,
             max_response_size: None,
             max_active_filters: Some(DEFAULT_MAX_ACTIVE_FILTERS),
+            log_filter_limits: LogFilterLimits::default(),
         }
+    }
+}
+
+/// Independent limits on the address set and each topic position of a public log filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogFilterLimits {
+    /// Maximum number of distinct addresses, or `None` for no limit.
+    pub max_addresses: Option<usize>,
+    /// Maximum number of distinct alternatives per topic position, or `None` for no limit.
+    pub max_topics: Option<usize>,
+}
+
+impl Default for LogFilterLimits {
+    fn default() -> Self {
+        Self {
+            max_addresses: Some(DEFAULT_MAX_LOG_FILTER_VALUES),
+            max_topics: Some(DEFAULT_MAX_LOG_FILTER_VALUES),
+        }
+    }
+}
+
+impl LogFilterLimits {
+    /// Rejects an oversized address or topic set with an invalid-params error before bloom
+    /// matching.
+    pub fn ensure_valid(&self, filter: &Filter) -> Result<(), EthApiError> {
+        if let Some(max) = self.max_addresses &&
+            filter.address.len() > max
+        {
+            return Err(EthApiError::InvalidParams(format!("query exceeds max addresses {max}")))
+        }
+        if let Some(max) = self.max_topics &&
+            filter.topics.iter().any(|topic| topic.len() > max)
+        {
+            return Err(EthApiError::InvalidParams(format!(
+                "query exceeds max topics per position {max}"
+            )))
+        }
+        Ok(())
     }
 }
 
@@ -409,11 +469,15 @@ mod tests {
         );
         config.as_object_mut().unwrap().remove("max_active_filters").unwrap();
         config.as_object_mut().unwrap().remove("tx_admission_limits").unwrap();
+        config.as_object_mut().unwrap().remove("log_filter_limits").unwrap();
 
         let config = serde_json::from_value::<EthConfig>(config).unwrap();
         assert_eq!(config.tx_admission_limits, BatchTxLimits::default());
         assert_eq!(config.max_active_filters, Some(DEFAULT_MAX_ACTIVE_FILTERS));
         assert_eq!(config.filter_config().max_active_filters, Some(DEFAULT_MAX_ACTIVE_FILTERS));
         assert_eq!(EthFilterConfig::default().max_active_filters, Some(DEFAULT_MAX_ACTIVE_FILTERS));
+        assert_eq!(config.log_filter_limits, LogFilterLimits::default());
+        assert_eq!(config.filter_config().log_filter_limits, LogFilterLimits::default());
+        assert_eq!(EthFilterConfig::default().log_filter_limits, LogFilterLimits::default());
     }
 }

@@ -13,7 +13,8 @@ pub(super) enum StoreError {
     /// The body's input is larger than the pool accepts by default.
     #[error("body larger than the pool accepts")]
     TooLarge,
-    /// The body doesn't fit in the room left for its sender in the fetcher's buffer.
-    #[error("no room left for the body")]
-    NoRoom,
+    /// The body doesn't fit in the room left for its sender in the fetcher's buffer, holding the
+    /// bytes it needs.
+    #[error("no room left for the body, which needs {0} bytes")]
+    NoRoom(usize),
 }

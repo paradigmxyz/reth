@@ -1531,7 +1531,7 @@ pub trait PoolTransaction:
     }
 
     /// Returns the transaction as served to eth/72 peers, without its blobs, or `None` if it can't
-    /// be served. Must return `Some` exactly when [`Self::encoded_length_eth72`] does.
+    /// be served. Must return `Some` whenever [`Self::encoded_length_eth72`] does.
     fn pooled_without_blobs(pooled: Self::Pooled) -> Option<Self::Pooled> {
         (!pooled.is_eip4844()).then_some(pooled)
     }
@@ -1856,7 +1856,11 @@ impl PoolTransaction for EthPooledTransaction {
 
     fn encoded_length_eth72(&self) -> Option<usize> {
         if self.is_eip4844() {
-            self.blobless_encoded_length.map(NonZeroUsize::get)
+            self.blobless_encoded_length
+                .filter(|_| {
+                    self.blob_cell_availability().is_some_and(|cells| cells.get().bits() != 0)
+                })
+                .map(NonZeroUsize::get)
         } else {
             Some(self.encoded_length)
         }
