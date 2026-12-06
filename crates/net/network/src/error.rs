@@ -5,7 +5,7 @@ use reth_dns_discovery::resolver::NetError;
 use reth_ecies::ECIESErrorImpl;
 use reth_eth_wire::{
     errors::{EthHandshakeError, EthStreamError, P2PHandshakeError, P2PStreamError},
-    DisconnectReason,
+    DisconnectReason, ProtocolVersion,
 };
 use reth_network_types::BackoffKind;
 use std::{fmt, io, io::ErrorKind, net::SocketAddr};
@@ -63,6 +63,9 @@ pub enum NetworkError {
     /// See also [`DnsResolver`](reth_dns_discovery::DnsResolver::from_system_conf)
     #[error("failed to configure DNS resolver: {0}")]
     DnsResolver(#[from] NetError),
+    /// The configured hello announces a `p2p` version below 5, which sessions cannot speak.
+    #[error("local p2p protocol version {0} is below {min}", min = ProtocolVersion::V5)]
+    UnsupportedProtocolVersion(ProtocolVersion),
 }
 
 impl NetworkError {

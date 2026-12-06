@@ -155,7 +155,7 @@ pub enum P2PHandshakeError {
     DecodeError(#[from] alloy_rlp::Error),
 
     /// Our own hello announces a `p2p` version below 5, which this stream cannot speak.
-    #[error("local p2p protocol version {0} is below v5")]
+    #[error("local p2p protocol version {0} is below {min}", min = ProtocolVersion::V5)]
     UnsupportedLocalProtocolVersion(ProtocolVersion),
 }
 
