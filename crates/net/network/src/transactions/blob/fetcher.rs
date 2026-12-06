@@ -1184,7 +1184,7 @@ mod tests {
         // A sample being checked keeps its columns, and one past the sampled custody bound is
         // fetched in full.
         fetcher.pending.get_mut(&hash).unwrap().state = State::Verifying;
-        handle.set(BlobCellMask::ALL);
+        handle.set(gained.union(BlobCellMask::from_bits(0b11 << 90)));
         fetcher.add_custody_columns();
         assert_eq!(fetcher.pending[&hash].role.target(), sampled.union(extra));
         fetcher.pending.get_mut(&hash).unwrap().state = State::Idle;
