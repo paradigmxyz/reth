@@ -1717,9 +1717,9 @@ mod tests {
         assert_eq!(estimated, U256::from(21_000));
     }
 
-    /// `eth_createAccessList` and `eth_estimateGas` take a blocking IO permit before they spawn
-    /// their blocking task and move it into that task, so dropping the request does not free the
-    /// permit.
+    /// `eth_createAccessList`, `eth_estimateGas` and the nonce lookup of `eth_fillTransaction` take
+    /// a blocking IO permit before they spawn their blocking task and move it into that task, so
+    /// dropping the request does not free the permit.
     #[test]
     fn create_access_list_permit_stays_with_blocking_task() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1799,8 +1799,24 @@ mod tests {
             release.send(()).unwrap();
             blocker.await.unwrap().unwrap();
             let estimated =
-                EthApiServer::estimate_gas(&api, request, None, None, None).await.unwrap();
+                EthApiServer::estimate_gas(&api, request.clone(), None, None, None).await.unwrap();
             assert_eq!(estimated, U256::from(21_000));
+            assert_eq!(api.blocking_io_task_guard().available_permits(), 1);
+
+            // A gas limit skips the estimate, so the permit can only come from the nonce lookup.
+            let fill = TransactionRequest {
+                from: Some(Address::repeat_byte(0xbb)),
+                gas: Some(21_000),
+                ..request
+            };
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || blocked.recv());
+            assert!(futures::FutureExt::now_or_never(EthApiServer::fill_transaction(&api, fill))
+                .is_none());
+            assert_eq!(api.blocking_io_task_guard().available_permits(), 0);
+
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
         });
     }
 
