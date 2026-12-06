@@ -274,8 +274,11 @@ struct BatchTxResponse {
 
 impl BatchTxResponse {
     fn send(self, result: Result<AddedTransactionOutcome, PoolError>) {
+        let Self { sender, _slot: slot, _bytes: bytes } = self;
+        // A woken caller can immediately submit another transaction.
+        drop((slot, bytes));
         // The caller may have disconnected while validation was in progress.
-        let _ = self.sender.send(result);
+        let _ = sender.send(result);
     }
 }
 
@@ -299,7 +302,11 @@ mod tests {
     use metrics::atomics::AtomicU64;
     use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_primitives_traits::Recovered;
-    use std::{sync::atomic::Ordering, time::Duration};
+    use std::{
+        sync::atomic::Ordering,
+        task::{Wake, Waker},
+        time::Duration,
+    };
     use tokio::time::timeout;
 
     #[tokio::test]
@@ -591,8 +598,51 @@ mod tests {
             sender.send(request()).unwrap();
             // The count limit still has room; the retained-byte budget is what rejects this.
             assert_eq!(sender.send(request()), Err(BatchTxSendError::Busy));
+            assert_eq!(sender.transaction_slots.available_permits(), 1);
             drop(processor);
             assert_eq!(sender.transaction_bytes.available_permits(), retained);
         }
+    }
+
+    #[tokio::test]
+    async fn completed_requests_release_capacity_before_waking_callers() {
+        struct SubmitOnWake {
+            sender: BatchTxSender<MockTransaction>,
+        }
+
+        impl Wake for SubmitOnWake {
+            fn wake(self: Arc<Self>) {
+                self.sender
+                    .send(BatchTxRequest::new(
+                        TransactionOrigin::Local,
+                        MockTransaction::legacy().with_gas_price(100).with_size(8),
+                        oneshot::channel().0,
+                    ))
+                    .expect("completion must release admission capacity before waking the caller");
+            }
+        }
+
+        let pool = testing_pool();
+        let (mut processor, sender) = BatchTxProcessor::new(
+            pool.clone(),
+            1,
+            BatchTxLimits { max_transactions: 1, max_size_bytes: 8 },
+        );
+        let (response_tx, mut response_rx) = oneshot::channel();
+        sender
+            .send(BatchTxRequest::new(
+                TransactionOrigin::Local,
+                MockTransaction::legacy().with_gas_price(100).with_size(8),
+                response_tx,
+            ))
+            .unwrap();
+        let request = processor.request_rx.try_recv().unwrap();
+        let waker = Waker::from(Arc::new(SubmitOnWake { sender }));
+        assert!(Pin::new(&mut response_rx).poll(&mut Context::from_waker(&waker)).is_pending());
+
+        BatchTxProcessor::process_request(&pool, request).await;
+
+        response_rx.await.unwrap().unwrap();
+        processor.request_rx.try_recv().unwrap();
     }
 }
