@@ -334,6 +334,18 @@ impl DefaultRpcServerArgs {
         self
     }
 
+    /// Set the default max addresses per log filter.
+    pub const fn with_rpc_max_filter_addresses(mut self, v: ZeroAsNoneU64) -> Self {
+        self.rpc_max_filter_addresses = v;
+        self
+    }
+
+    /// Set the default max alternatives per log filter topic position.
+    pub const fn with_rpc_max_filter_topics(mut self, v: ZeroAsNoneU64) -> Self {
+        self.rpc_max_filter_topics = v;
+        self
+    }
+
     /// Set the default gas cap
     pub const fn with_rpc_gas_cap(mut self, v: u64) -> Self {
         self.rpc_gas_cap = v;
