@@ -153,6 +153,10 @@ pub enum P2PHandshakeError {
     /// Error decoding a message during handshake.
     #[error("error decoding a message during handshake: {0}")]
     DecodeError(#[from] alloy_rlp::Error),
+
+    /// Our own hello announces a `p2p` version below 5, which this stream cannot speak.
+    #[error("local p2p protocol version {0} is below v5")]
+    UnsupportedLocalProtocolVersion(ProtocolVersion),
 }
 
 /// An error that can occur when interacting with a pinger.
