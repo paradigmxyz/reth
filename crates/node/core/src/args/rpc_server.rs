@@ -550,10 +550,12 @@ pub struct RpcServerArgs {
     /// Comma-separated list of `Host` names the HTTP server accepts requests for. Use `*` to
     /// accept any host.
     ///
-    /// IP addresses are always accepted. Defaults to `localhost`. Set this when clients or a
-    /// reverse proxy reach the server under another name, such as a Docker service name. The
-    /// list replaces the default. Names are matched without the port. Entries other than a host
-    /// with an optional port, such as URLs or `*` inside a list, fail startup.
+    /// IP addresses are always accepted. By default, a server on a loopback address accepts only
+    /// `localhost`, and a server on any other address accepts any host. Set this when clients or
+    /// a reverse proxy reach a loopback server under another name, such as
+    /// `host.docker.internal`. The list replaces the default on any address. Names are matched
+    /// without the port. Entries other than a host with an optional port, such as URLs or `*`
+    /// inside a list, fail startup.
     #[arg(long = "http.vhosts", value_name = "HOSTS", default_value = Resettable::from(DefaultRpcServerArgs::get_global().http_vhosts.as_ref().map(|v| v.to_string().into())))]
     pub http_vhosts: Option<String>,
 

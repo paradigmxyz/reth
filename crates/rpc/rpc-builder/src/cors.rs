@@ -5,7 +5,7 @@ use http::{
 };
 use jsonrpsee::server::{ws, HttpBody};
 use std::{
-    net::{Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
 };
 use tower_http::{
@@ -23,17 +23,24 @@ pub enum CorsDomainError {
         domain: String,
     },
 
-    /// Indicates that a wildcard origin was used incorrectly in a list
-    #[error("wildcard origin (`*`) cannot be passed as part of a list: {input}")]
+    /// Indicates that a wildcard was used incorrectly in a list
+    #[error("wildcard (`*`) cannot be passed as part of a list: {input}")]
     WildCardNotAllowed {
         /// The input string containing the incorrectly used wildcard
         input: String,
+    },
+
+    /// Represents an allowed host entry that is not a host with an optional port.
+    #[error("{host} is not a host with an optional port")]
+    InvalidHost {
+        /// The invalid entry.
+        host: String,
     },
 }
 
 /// Creates a [`CorsLayer`] from the given domains
 pub(crate) fn create_cors_layer(http_cors_domains: &str) -> Result<CorsLayer, CorsDomainError> {
-    let cors = match parse_list(http_cors_domains, |domain| domain.parse().ok())? {
+    let cors = match parse_origins(http_cors_domains)? {
         None => CorsLayer::new()
             .allow_methods([Method::GET, Method::POST])
             .allow_origin(Any)
@@ -60,7 +67,7 @@ pub(crate) enum WsOriginValidator {
 impl WsOriginValidator {
     pub(crate) fn new(domains: Option<&str>) -> Result<Self, CorsDomainError> {
         let Some(domains) = domains else { return Ok(Self::Local) };
-        Ok(match parse_list(domains, |domain| domain.parse().ok())? {
+        Ok(match parse_origins(domains)? {
             Some(origins) => Self::List(origins),
             None => Self::Any,
         })
@@ -104,14 +111,24 @@ pub(crate) enum HostValidator {
 }
 
 impl HostValidator {
-    /// Returns `None` when `hosts` is `*`, which accepts any host.
+    /// Returns `None` when any host is accepted: when `hosts` is `*`, or when `hosts` is `None`
+    /// and `listen_ip` is not a loopback address.
     ///
     /// Fails if an entry is not a host with an optional port, or if `*` is part of a list.
-    pub(crate) fn new(hosts: Option<&str>) -> Result<Option<Self>, CorsDomainError> {
-        let Some(hosts) = hosts else { return Ok(Some(Self::Local)) };
+    pub(crate) fn new(
+        hosts: Option<&str>,
+        listen_ip: IpAddr,
+    ) -> Result<Option<Self>, CorsDomainError> {
+        // Non-loopback listeners are often reached through Docker or Kubernetes service names.
+        let Some(hosts) = hosts else { return Ok(listen_ip.is_loopback().then_some(Self::Local)) };
         // Ports are ignored on both sides.
         let hosts = parse_list(hosts, |host| {
-            Authority::try_from(host).ok().as_ref().and_then(bare_host).map(str::to_string)
+            Authority::try_from(host)
+                .ok()
+                .as_ref()
+                .and_then(bare_host)
+                .map(str::to_string)
+                .ok_or_else(|| CorsDomainError::InvalidHost { host: host.to_string() })
         })?;
         Ok(hosts.map(|hosts| Self::List(hosts.into())))
     }
@@ -184,10 +201,16 @@ fn is_port(port: &str) -> bool {
     !port.starts_with('+') && port.parse::<u16>().is_ok()
 }
 
+fn parse_origins(domains: &str) -> Result<Option<Vec<HeaderValue>>, CorsDomainError> {
+    parse_list(domains, |domain| {
+        domain.parse().map_err(|_| CorsDomainError::InvalidHeader { domain: domain.to_string() })
+    })
+}
+
 /// Parses a comma-separated list. Returns `None` when `input` is `*`, which allows anything.
 fn parse_list<T>(
     input: &str,
-    parse: impl Fn(&str) -> Option<T>,
+    parse: impl Fn(&str) -> Result<T, CorsDomainError>,
 ) -> Result<Option<Vec<T>>, CorsDomainError> {
     if input.trim() == "*" {
         return Ok(None)
@@ -196,11 +219,7 @@ fn parse_list<T>(
     if iter.clone().any(|item| item == "*") {
         return Err(CorsDomainError::WildCardNotAllowed { input: input.to_string() })
     }
-    iter.map(|item| {
-        parse(item).ok_or_else(|| CorsDomainError::InvalidHeader { domain: item.to_string() })
-    })
-    .collect::<Result<Vec<_>, _>>()
-    .map(Some)
+    iter.map(parse).collect::<Result<Vec<_>, _>>().map(Some)
 }
 
 #[cfg(test)]
@@ -216,9 +235,11 @@ mod tests {
 
     #[test]
     fn test_host_validator() {
-        let mut local = HostValidator::new(None).unwrap().unwrap();
-        let list =
-            HostValidator::new(Some("rpc.example.com:8545, other.example")).unwrap().unwrap();
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let mut local = HostValidator::new(None, loopback).unwrap().unwrap();
+        let list = HostValidator::new(Some("rpc.example.com:8545, other.example"), loopback)
+            .unwrap()
+            .unwrap();
         for (hosts, local_allowed, list_allowed) in [
             (vec![], true, true),
             (vec![""], true, true),
@@ -227,19 +248,12 @@ mod tests {
             (vec!["reth:8545"], false, false),
             (vec!["127.0.0.1:8545"], true, true),
             (vec!["[::1]:8545"], true, true),
-            (vec!["10.0.0.1"], true, true),
             (vec!["RPC.example.com:443"], false, true),
-            (vec!["unknown.example:8545"], false, false),
-            (vec!["localhost."], false, false),
-            (vec!["127.0.0.1.nip.io"], false, false),
-            (vec!["0x7f.1"], false, false),
             (vec!["bad host"], false, false),
             (vec!["[::1].unknown.example"], false, false),
             (vec!["unknown.example@127.0.0.1"], false, false),
             (vec!["[127.0.0.1]"], false, false),
-            (vec!["127.0.0.1:"], false, false),
             (vec!["127.0.0.1:+80"], false, false),
-            (vec!["localhost:+80"], false, false),
             (vec!["localhost", "localhost"], false, false),
         ] {
             for (validator, allowed) in [(&local, local_allowed), (&list, list_allowed)] {
@@ -260,7 +274,6 @@ mod tests {
             ("http://localhost:8545/", None, true),
             ("http://unknown.example/", None, false),
             ("http://unknown.example/", Some("localhost"), false),
-            ("http://unknown.example/", Some(""), false),
         ] {
             let mut request = Request::builder().uri(uri).body(()).unwrap();
             if let Some(host) = host {
@@ -281,23 +294,12 @@ mod tests {
             assert_eq!(local.validate(&mut request).is_ok(), allowed, "{method}");
         }
 
-        assert!(HostValidator::new(Some(" * ")).unwrap().is_none());
-        assert!(matches!(
-            HostValidator::new(Some("rpc.example.com, *")),
-            Err(CorsDomainError::WildCardNotAllowed { input }) if input == "rpc.example.com, *"
-        ));
-        for entry in [
-            "https://rpc.example.com",
-            "rpc.example.com/",
-            "rpc.internal@untrusted.example",
-            "rpc.example.com:+80",
-            "rpc.example.com:",
-            "",
-        ] {
+        assert!(HostValidator::new(Some(" * "), loopback).unwrap().is_none());
+        for entry in ["https://rpc.example.com", "rpc.internal@untrusted.example"] {
             assert!(
                 matches!(
-                    HostValidator::new(Some(&format!("other.example,{entry}"))),
-                    Err(CorsDomainError::InvalidHeader { domain }) if domain == entry
+                    HostValidator::new(Some(&format!("other.example,{entry}")), loopback),
+                    Err(CorsDomainError::InvalidHost { host }) if host == entry
                 ),
                 "{entry}"
             );

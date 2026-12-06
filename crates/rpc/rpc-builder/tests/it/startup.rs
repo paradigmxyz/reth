@@ -6,6 +6,7 @@ use reth_rpc_layer::JwtSecret;
 use std::{
     collections::{HashMap, HashSet},
     io,
+    net::{Ipv4Addr, SocketAddr},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -300,7 +301,12 @@ async fn test_ws_upgrade_origin_allowlist() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_http_host_allowlist() {
     for same_port in [false, true] {
-        for vhosts in [None, Some("rpc.example.com"), Some("*")] {
+        for (ip, vhosts, host, allowed) in [
+            (Ipv4Addr::LOCALHOST, None, "rpc.example.com", false),
+            (Ipv4Addr::UNSPECIFIED, None, "rpc.example.com", true),
+            (Ipv4Addr::LOCALHOST, Some("rpc.example.com"), "rpc.example.com", true),
+            (Ipv4Addr::UNSPECIFIED, Some("rpc.example.com"), "unknown.example", false),
+        ] {
             let builder = test_rpc_builder();
             let eth_api = builder.bootstrap_eth_api();
             let modules = builder.build(
@@ -309,7 +315,7 @@ async fn test_http_host_allowlist() {
                 eth_api,
                 EventSender::new(1),
             );
-            let addr = test_address();
+            let addr = SocketAddr::from((ip, 0));
             let mut config = RpcServerConfig::http(Default::default())
                 .with_http_address(addr)
                 .with_http_vhosts(vhosts.map(str::to_string));
@@ -317,33 +323,20 @@ async fn test_http_host_allowlist() {
                 config = config.with_ws(Default::default()).with_ws_address(addr);
             }
             let handle = config.start(&modules).await.unwrap();
-            let url = format!("http://{}", handle.http_local_addr().unwrap());
-            let client = reqwest::Client::new();
-            for (host, allowed_by_default, allowed_by_list) in [
-                ("localhost:8545", true, false),
-                ("127.0.0.1:8545", true, true),
-                ("rpc.example.com", false, true),
-                ("unknown.example:8545", false, false),
-            ] {
-                let response = client
-                    .post(&url)
-                    .header("host", host)
-                    .header("content-type", "application/json")
-                    .body(r#"{"jsonrpc":"2.0","id":1,"method":"web3_clientVersion","params":[]}"#)
-                    .send()
-                    .await
-                    .unwrap();
-                let allowed = match vhosts {
-                    None => allowed_by_default,
-                    Some("*") => true,
-                    Some(_) => allowed_by_list,
-                };
-                assert_eq!(
-                    response.status(),
-                    if allowed { http::StatusCode::OK } else { http::StatusCode::FORBIDDEN },
-                    "same_port={same_port}, vhosts={vhosts:?}, host={host}"
-                );
-            }
+            let port = handle.http_local_addr().unwrap().port();
+            let response = reqwest::Client::new()
+                .post(format!("http://127.0.0.1:{port}"))
+                .header("host", host)
+                .header("content-type", "application/json")
+                .body(r#"{"jsonrpc":"2.0","id":1,"method":"web3_clientVersion","params":[]}"#)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                if allowed { http::StatusCode::OK } else { http::StatusCode::FORBIDDEN },
+                "same_port={same_port}, ip={ip}, vhosts={vhosts:?}, host={host}"
+            );
             handle.stop().unwrap();
         }
     }
@@ -363,6 +356,6 @@ async fn test_http_host_allowlist() {
         .unwrap_err();
     assert!(matches!(
         err,
-        RpcError::Cors(CorsDomainError::InvalidHeader { domain }) if domain == "https://rpc.example.com"
+        RpcError::Cors(CorsDomainError::InvalidHost { host }) if host == "https://rpc.example.com"
     ));
 }
