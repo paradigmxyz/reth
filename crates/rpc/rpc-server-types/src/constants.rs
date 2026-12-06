@@ -104,7 +104,8 @@ pub mod gas_oracle {
     /// The default maximum number of blocks to use for the gas price oracle.
     pub const MAX_HEADER_HISTORY: u64 = 1024;
 
-    /// The default maximum number of allowed reward percentiles
+    /// The default maximum number of allowed reward percentiles, and the fixed cap
+    /// `eth_feeHistory` applies while decoding them.
     pub const MAX_REWARD_PERCENTILE_COUNT: u64 = 100;
 
     /// Number of recent blocks to check for gas price
