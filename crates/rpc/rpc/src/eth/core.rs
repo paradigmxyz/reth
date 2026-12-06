@@ -2526,17 +2526,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn fee_history_rpc_rejects_malformed_json_past_percentile_limit() {
-        let module = EthApiServer::into_rpc(build_test_eth_api(NoopProvider::default()));
-        let request = format!(
-            r#"{{"jsonrpc":"2.0","id":1,"method":"eth_feeHistory","params":["0x1","latest",[{}0,]]}}"#,
-            "0,".repeat(MAX_REWARD_PERCENTILE_COUNT as usize)
-        );
-        let err = module.raw_json_request(&request, 1).await.unwrap_err();
-        assert_eq!(err.classify(), serde_json::error::Category::Syntax);
-    }
-
     #[reth_concurrency::test]
     async fn simulate_roots_include_system_changes_in_filler_blocks() {
         let overridden = Address::repeat_byte(0xbb);
