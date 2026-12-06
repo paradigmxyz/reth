@@ -533,6 +533,9 @@ pub trait LoadState:
     /// nonce in the pool + 1
     ///
     /// The provided request must have a from address set.
+    ///
+    /// Waits for a blocking IO permit, which the blocking task holds until the lookup is done,
+    /// even if the returned future is dropped.
     fn next_available_nonce_for(
         &self,
         request: &RpcTxReq<Self::NetworkTypes>,
