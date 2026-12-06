@@ -16,6 +16,9 @@ pub const DEFAULT_MAX_BLOCKS_PER_FILTER: u64 = 100_000;
 /// The default maximum number of filters that can be installed at the same time.
 pub const DEFAULT_MAX_ACTIVE_FILTERS: usize = 10_000;
 
+/// The default maximum number of addresses or alternatives in one log-filter topic position.
+pub const DEFAULT_MAX_LOG_FILTER_VALUES: usize = 1_000;
+
 /// The default maximum of logs in a single response.
 pub const DEFAULT_MAX_LOGS_PER_RESPONSE: usize = 20_000;
 
@@ -101,7 +104,8 @@ pub mod gas_oracle {
     /// The default maximum number of blocks to use for the gas price oracle.
     pub const MAX_HEADER_HISTORY: u64 = 1024;
 
-    /// The default maximum number of allowed reward percentiles
+    /// The default maximum number of allowed reward percentiles, and the fixed cap
+    /// `eth_feeHistory` applies while decoding them.
     pub const MAX_REWARD_PERCENTILE_COUNT: u64 = 100;
 
     /// Number of recent blocks to check for gas price
