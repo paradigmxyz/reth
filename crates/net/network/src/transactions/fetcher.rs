@@ -756,11 +756,10 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                 break
             }
         }
-        // Hashes that are still evictable are queued, so drop the ones taken from the queue.
-        while peer.evictable.front().is_some_and(|(hash, generation)| {
-            !self.hashes.get(hash).is_some_and(|entry| entry.is_evictable_by(key, *generation))
-        }) {
-            peer.evictable.pop_front();
+        // Hashes that are still evictable are queued, so an empty queue leaves none behind. A
+        // partial drain leaves its entries to be checked when taken, which bounds the work here.
+        if peer.queue.is_empty() {
+            peer.evictable.clear();
         }
 
         (hashes, announced)
