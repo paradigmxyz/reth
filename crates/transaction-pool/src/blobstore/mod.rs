@@ -1,14 +1,20 @@
 //! Storage for blob data of EIP4844 transactions.
 
+pub use alloy_eips::eip7594::BlobTransactionCellSidecar;
 use alloy_eips::{
-    eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
-    eip7594::{BlobCellMask, BlobTransactionSidecarVariant, Cell},
+    eip4844::{env_settings::EnvKzgSettings, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
+    eip7594::{
+        BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell,
+        BYTES_PER_CELL, CELLS_PER_EXT_BLOB,
+    },
 };
-use alloy_primitives::{TxHash, B256};
+use alloy_primitives::{map::FbBuildHasher, TxHash, B256};
 pub use converter::BlobSidecarConverter;
 pub use disk::{DiskFileBlobStore, DiskFileBlobStoreConfig, OpenDiskFileBlobStore};
 pub use mem::InMemoryBlobStore;
 pub use noop::NoopBlobStore;
+use parking_lot::Mutex;
+use reth_lru::LruMap;
 use std::{
     fmt,
     ops::Deref,
@@ -16,14 +22,32 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
+    time::{Duration, Instant},
 };
+use tracing::error;
 pub use tracker::{BlobStoreCanonTracker, BlobStoreUpdates};
 
+pub(crate) mod cells;
 mod converter;
 pub mod disk;
 mod mem;
 mod noop;
 mod tracker;
+
+/// Most bytes of sidecars rebuilt from cells to keep in memory.
+const MAX_REBUILT_SIDECARS_SIZE: usize = 64 * 1024 * 1024;
+
+/// Most bytes of cells computed from full sidecars to keep in memory.
+const MAX_COMPUTED_CELLS_SIZE: usize = 64 * 1024 * 1024;
+
+/// Most blobs to compute cells for at once, ~60 ms of work at ~1.9 ms per blob.
+const MAX_COMPUTED_CELL_BLOBS: u32 = 32;
+
+/// Refill of one blob to compute, ~15 ms of work a second at ~1.9 ms per blob.
+const COMPUTED_CELL_BLOB_REFILL: Duration = Duration::from_millis(125);
+
+/// The first half of the columns, whose cells are the blob itself.
+pub const DATA_COLUMNS: BlobCellMask = BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2);
 
 /// Blob cell availability stored for a transaction.
 ///
@@ -36,15 +60,21 @@ impl BlobCellAvailability {
     const LOW_WORD: usize = 0;
     const HIGH_WORD: usize = 1;
 
+    /// Creates availability for the cells in `mask`.
+    pub fn new(mask: BlobCellMask) -> Self {
+        let bits = mask.bits();
+        Self(Arc::new([AtomicU64::new(bits as u64), AtomicU64::new((bits >> 64) as u64)]))
+    }
+
     /// Returns full availability for all blob cells.
     pub fn full() -> Self {
-        Self(Arc::new([AtomicU64::new(u64::MAX), AtomicU64::new(u64::MAX)]))
+        Self::new(BlobCellMask::ALL)
     }
 
     /// Returns a snapshot of the available cells.
     ///
-    /// The two words are loaded independently. Future writers must only add availability bits so
-    /// that a concurrent snapshot can understate availability but never overstate it.
+    /// The two words are loaded independently. After publication, writers only add bits so a
+    /// concurrent snapshot can understate availability but never overstate it.
     pub fn get(&self) -> BlobCellMask {
         let low = self.0[Self::LOW_WORD].load(Ordering::Relaxed) as u128;
         let high = self.0[Self::HIGH_WORD].load(Ordering::Relaxed) as u128;
@@ -53,7 +83,19 @@ impl BlobCellAvailability {
 
     /// Returns true if all blob cells are available.
     pub fn is_full(&self) -> bool {
-        self.get().bits() == u128::MAX
+        self.get() == BlobCellMask::ALL
+    }
+
+    /// Marks every cell as available, once the missing cells were rebuilt.
+    pub fn set_full(&self) {
+        self.set(BlobCellMask::ALL);
+    }
+
+    // Sets availability before pool publication or after storing cells.
+    pub(crate) fn set(&self, mask: BlobCellMask) {
+        let bits = mask.bits();
+        self.0[Self::LOW_WORD].store(bits as u64, Ordering::Relaxed);
+        self.0[Self::HIGH_WORD].store((bits >> 64) as u64, Ordering::Relaxed);
     }
 }
 
@@ -66,10 +108,14 @@ impl PartialEq for BlobCellAvailability {
 impl Eq for BlobCellAvailability {}
 
 /// A blob sidecar paired with its shared cell availability.
+///
+/// A sidecar fetched as cells keeps them in [`Self::cells`] until validation turns them into a
+/// full sidecar, or keeps them as they are for a sampler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PooledBlobSidecar {
     sidecar: BlobTransactionSidecarVariant,
     availability: BlobCellAvailability,
+    cells: Option<Arc<BlobTransactionCellSidecar>>,
 }
 
 impl PooledBlobSidecar {
@@ -78,7 +124,17 @@ impl PooledBlobSidecar {
         sidecar: BlobTransactionSidecarVariant,
         availability: BlobCellAvailability,
     ) -> Self {
-        Self { sidecar, availability }
+        Self { sidecar, availability, cells: None }
+    }
+
+    /// Creates a sidecar from fetched cells. Validation keeps the full sidecar they rebuild, or
+    /// keeps a sampler's cells as they are.
+    pub fn from_cells(cells: BlobTransactionCellSidecar) -> Self {
+        Self {
+            sidecar: cells.without_blobs().into(),
+            availability: BlobCellAvailability::new(cells.mask()),
+            cells: Some(Arc::new(cells)),
+        }
     }
 
     /// Returns the wrapped sidecar.
@@ -99,6 +155,22 @@ impl PooledBlobSidecar {
     /// Consumes the wrapper and returns the sidecar.
     pub fn into_sidecar(self) -> BlobTransactionSidecarVariant {
         self.sidecar
+    }
+
+    /// Returns the fetched cells, if this sidecar was created with [`Self::from_cells`].
+    pub fn cells(&self) -> Option<&BlobTransactionCellSidecar> {
+        self.cells.as_deref()
+    }
+
+    // Takes the fetched cells out, leaving none.
+    pub(crate) const fn take_cells(&mut self) -> Option<Arc<BlobTransactionCellSidecar>> {
+        self.cells.take()
+    }
+
+    // Replaces the fetched cells with the full sidecar they rebuild, which still needs validation.
+    pub(crate) fn set_full_sidecar(&mut self, sidecar: BlobTransactionSidecarEip7594) {
+        self.sidecar = BlobTransactionSidecarVariant::Eip7594(sidecar);
+        self.cells = None;
     }
 }
 
@@ -130,6 +202,26 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
     /// Inserts multiple blob sidecars into the store
     fn insert_all(&self, txs: Vec<(B256, PooledBlobSidecar)>) -> Result<(), BlobStoreError>;
 
+    /// Inserts a validated sidecar that keeps only some cells, preserving any full sidecar and
+    /// replacing an earlier sample for the same transaction.
+    ///
+    /// The default rebuilds the blobs and inserts the full sidecar, so it fails with too few cells.
+    /// A store meant to hold samples must override it, because a sample the store rejects stays
+    /// pooled but is never announced or included.
+    fn insert_cells(
+        &self,
+        tx: B256,
+        data: BlobTransactionCellSidecar,
+    ) -> Result<(), BlobStoreError> {
+        if self.contains(tx)? {
+            return Ok(())
+        }
+        let sidecar = data
+            .recover(EnvKzgSettings::Default.get())
+            .map_err(|err| BlobStoreError::Other(Box::new(err)))?;
+        self.insert(tx, BlobTransactionSidecarVariant::Eip7594(sidecar).into())
+    }
+
     /// Deletes the blob sidecar from the store
     fn delete(&self, tx: B256) -> Result<(), BlobStoreError>;
 
@@ -146,7 +238,31 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
     /// Retrieves the decoded blob data for the given transaction hash.
     fn get(&self, tx: B256) -> Result<Option<Arc<BlobTransactionSidecarVariant>>, BlobStoreError>;
 
+    /// Retrieves the EIP-7594 sidecar of `tx` without its blobs, as served to eth/72 peers.
+    ///
+    /// Unlike [`Self::get`], this also returns sidecars stored only as cells. Returns `None` if
+    /// `tx` is missing or has a legacy sidecar.
+    fn get_without_blobs(
+        &self,
+        tx: B256,
+    ) -> Result<Option<BlobTransactionSidecarEip7594>, BlobStoreError> {
+        Ok(self.get(tx)?.and_then(|sidecar| sidecar.as_eip7594().map(without_blobs)))
+    }
+
+    /// Returns the stored sample for `tx` with its cells and their column mask.
+    ///
+    /// Returns `None` if no sample is stored. Stores without support for samples use this default.
+    fn get_cell_sidecar(
+        &self,
+        _tx: B256,
+    ) -> Result<Option<BlobTransactionCellSidecar>, BlobStoreError> {
+        Ok(None)
+    }
+
     /// Checks if the given transaction hash is in the blob store.
+    ///
+    /// This is also true for a transaction stored only as cells, even if [`Self::get`] cannot
+    /// rebuild its blobs.
     fn contains(&self, tx: B256) -> Result<bool, BlobStoreError>;
 
     /// Retrieves all decoded blob data for the given transaction hashes.
@@ -212,14 +328,16 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
 
     /// Return whether each requested blob versioned hash is available.
     ///
-    /// The response is always the same length and order as the request.
+    /// A blob stored only as cells counts as available only if enough of them are kept to rebuild
+    /// it. The response is always the same length and order as the request.
     fn has_versioned_hashes(&self, versioned_hashes: &[B256]) -> Result<Vec<bool>, BlobStoreError>;
 
     /// Returns all requested cells for all blobs belonging to the transaction.
     ///
     /// The `cell_mask` is applied independently to every blob in the tx.
     ///
-    /// Returned cells are flattened in blob order, then cell-index order.
+    /// Returned cells are flattened in blob order, then cell-index order. Returns `None` if the
+    /// transaction isn't stored or its cells can't be computed within the budget.
     ///
     /// Example:
     /// If the tx contains blobs `[blob0, blob1]` and the requested indices are
@@ -317,6 +435,227 @@ impl PartialEq for BlobStoreSize {
     }
 }
 
+/// Returns `sidecar` with its commitments and cell proofs, but no blobs.
+fn without_blobs(sidecar: &BlobTransactionSidecarEip7594) -> BlobTransactionSidecarEip7594 {
+    BlobTransactionSidecarEip7594::new(
+        Vec::new(),
+        sidecar.commitments.clone(),
+        sidecar.cell_proofs.clone(),
+    )
+}
+
+/// Sidecars rebuilt from stored cells, so reads don't rebuild them on every call.
+///
+/// Evicts the least recently used sidecars past [`MAX_REBUILT_SIDECARS_SIZE`].
+#[derive(Debug)]
+pub(crate) struct RebuiltSidecars {
+    cache: Mutex<RebuiltCache>,
+    // Most bytes to keep, [`MAX_REBUILT_SIDECARS_SIZE`] outside tests.
+    max_size: usize,
+}
+
+impl RebuiltSidecars {
+    /// Returns the cached sidecar, or rebuilds it outside the lock if `cells` is recoverable.
+    pub(crate) fn get_or_rebuild(
+        &self,
+        tx: TxHash,
+        cells: &BlobTransactionCellSidecar,
+    ) -> Option<Arc<BlobTransactionSidecarVariant>> {
+        if let Some(sidecar) = self.cache.lock().sidecars.get(&tx) {
+            return Some(Arc::clone(sidecar))
+        }
+        if !cells.is_recoverable() {
+            return None
+        }
+        let sidecar = match cells.recover(EnvKzgSettings::Default.get()) {
+            Ok(sidecar) => Arc::new(BlobTransactionSidecarVariant::Eip7594(sidecar)),
+            Err(err) => {
+                // Stored cells are validated, so this is a local fault.
+                error!(target: "txpool::blob", %err, ?tx, "Failed to rebuild blobs from cells");
+                return None
+            }
+        };
+        let cache = &mut *self.cache.lock();
+        // A concurrent read may have rebuilt it first.
+        if let Some(cached) = cache.sidecars.get(&tx) {
+            return Some(Arc::clone(cached))
+        }
+        cache.size += sidecar.size();
+        cache.sidecars.insert(tx, Arc::clone(&sidecar));
+        while cache.size > self.max_size &&
+            let Some((_, evicted)) = cache.sidecars.pop_oldest()
+        {
+            cache.size -= evicted.size();
+        }
+        Some(sidecar)
+    }
+
+    /// Drops the rebuilt sidecar of `tx`, if any.
+    pub(crate) fn remove(&self, tx: &TxHash) {
+        let cache = &mut *self.cache.lock();
+        if let Some(evicted) = cache.sidecars.remove(tx) {
+            cache.size -= evicted.size();
+        }
+    }
+}
+
+impl Default for RebuiltSidecars {
+    fn default() -> Self {
+        Self {
+            cache: Mutex::new(RebuiltCache {
+                sidecars: LruMap::with_hasher(u32::MAX, Default::default()),
+                size: 0,
+            }),
+            max_size: MAX_REBUILT_SIDECARS_SIZE,
+        }
+    }
+}
+
+// The rebuilt sidecars, least recently used first out, and their total size.
+#[derive(Debug)]
+struct RebuiltCache {
+    sidecars: LruMap<TxHash, Arc<BlobTransactionSidecarVariant>, FbBuildHasher<32>>,
+    size: usize,
+}
+
+/// Every cell of the full sidecars whose parity cells were requested, so serving them to several
+/// peers computes them once.
+///
+/// Computing cells is charged to one budget shared by all peers.
+///
+/// Evicts the least recently used cells past [`MAX_COMPUTED_CELLS_SIZE`]. A transaction hash
+/// commits to its versioned hashes, which full sidecars are checked against when stored, so cached
+/// cells never go stale. Cells of a deleted transaction can be cached again by a request racing the
+/// delete, or by one the disk store serves from its blob cache, and stay until evicted.
+#[derive(Debug)]
+pub(crate) struct ComputedCells {
+    cache: Mutex<ComputedCache>,
+    // Most bytes to keep, [`MAX_COMPUTED_CELLS_SIZE`] outside tests.
+    max_size: usize,
+}
+
+impl ComputedCells {
+    /// Returns the cells of `sidecar` at the columns in `cell_mask`. Data cells are copied from the
+    /// blobs, any parity cell computes every cell of `tx` outside the lock unless they are cached.
+    /// Returns `None` if they aren't cached and the budget is used up.
+    pub(crate) fn matching_cells(
+        &self,
+        tx: TxHash,
+        sidecar: &BlobTransactionSidecarEip7594,
+        cell_mask: BlobCellMask,
+    ) -> Result<Option<Vec<Cell>>, BlobStoreError> {
+        self.matching_cells_with_clock(tx, sidecar, cell_mask, Instant::now)
+    }
+
+    // Sample the clock only when a cache miss needs to reserve computation time.
+    fn matching_cells_with_clock(
+        &self,
+        tx: TxHash,
+        sidecar: &BlobTransactionSidecarEip7594,
+        cell_mask: BlobCellMask,
+        now: impl FnOnce() -> Instant,
+    ) -> Result<Option<Vec<Cell>>, BlobStoreError> {
+        if cell_mask.is_subset_of(DATA_COLUMNS) {
+            let mut cells = Vec::with_capacity(sidecar.blobs.len() * cell_mask.count());
+            for blob in &sidecar.blobs {
+                let data = blob.as_chunks::<BYTES_PER_CELL>().0;
+                cells.extend(cell_mask.selected_indices().map(|index| Cell::from(data[index])));
+            }
+            return Ok(Some(cells))
+        }
+        let cached = {
+            let cache = &mut *self.cache.lock();
+            let cached = cache.cells.get(&tx).cloned();
+            // Any peer can ask for uncached cells, so computing them shares one budget. Past it
+            // they're skipped, as EIP-8070 allows.
+            if cached.is_none() && !cache.spend(now(), sidecar.blobs.len()) {
+                return Ok(None)
+            }
+            cached
+        };
+        let cells = match cached {
+            Some(cells) => cells,
+            None => {
+                let cells: Arc<[Cell]> = sidecar
+                    .compute_cells()
+                    .map_err(|err| BlobStoreError::Other(Box::new(err)))?
+                    .into();
+                let cache = &mut *self.cache.lock();
+                // A concurrent request may have computed them first. Empty cells add no size, so
+                // caching them would escape the eviction.
+                if !cells.is_empty() && !cache.cells.contains(&tx) {
+                    cache.size += size_of_val(&*cells);
+                    cache.cells.insert(tx, Arc::clone(&cells));
+                    while cache.size > self.max_size &&
+                        let Some((_, evicted)) = cache.cells.pop_oldest()
+                    {
+                        cache.size -= size_of_val(&*evicted);
+                    }
+                }
+                cells
+            }
+        };
+        Ok(cell_mask.matching_cells_from_computed_cells(&cells))
+    }
+
+    /// Whether the cells of `tx` at `cell_mask` are free to serve or fit in the budget.
+    pub(crate) fn can_compute(&self, tx: &TxHash, cell_mask: BlobCellMask) -> bool {
+        if cell_mask.is_subset_of(DATA_COLUMNS) {
+            return true
+        }
+        let cache = self.cache.lock();
+        cache.cells.contains(tx) || cache.has_budget(Instant::now())
+    }
+
+    /// Drops the computed cells of `tx`, if any.
+    pub(crate) fn remove(&self, tx: &TxHash) {
+        let cache = &mut *self.cache.lock();
+        if let Some(evicted) = cache.cells.remove(tx) {
+            cache.size -= size_of_val(&*evicted);
+        }
+    }
+}
+
+impl Default for ComputedCells {
+    fn default() -> Self {
+        Self {
+            cache: Mutex::new(ComputedCache {
+                cells: LruMap::with_hasher(u32::MAX, Default::default()),
+                size: 0,
+                full_at: Instant::now(),
+            }),
+            max_size: MAX_COMPUTED_CELLS_SIZE,
+        }
+    }
+}
+
+// The computed cells, least recently used first out, their total size, and when the compute budget
+// is full again.
+#[derive(Debug)]
+struct ComputedCache {
+    cells: LruMap<TxHash, Arc<[Cell]>, FbBuildHasher<32>>,
+    size: usize,
+    full_at: Instant,
+}
+
+impl ComputedCache {
+    /// Spends `blobs` of the compute budget at `now`, or returns `false` if none is left.
+    fn spend(&mut self, now: Instant, blobs: usize) -> bool {
+        if !self.has_budget(now) {
+            return false
+        }
+        self.full_at = self.full_at.max(now) +
+            COMPUTED_CELL_BLOB_REFILL * u32::try_from(blobs).unwrap_or(u32::MAX);
+        true
+    }
+
+    /// Whether any of the compute budget is left at `now`.
+    fn has_budget(&self, now: Instant) -> bool {
+        self.full_at.saturating_duration_since(now) <=
+            COMPUTED_CELL_BLOB_REFILL * (MAX_COMPUTED_CELL_BLOBS - 1)
+    }
+}
+
 /// Statistics for the cleanup operation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlobStoreCleanupStat {
@@ -329,6 +668,38 @@ pub struct BlobStoreCleanupStat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blobstore::cells::tests::{fixture, subset};
+    use alloy_eips::eip4844::Blob;
+
+    // A store with the sizes it counts for a cell sidecar and for the full sidecar.
+    struct TestStore {
+        store: Box<dyn BlobStore>,
+        cells_size: usize,
+        full_size: usize,
+        _dir: Option<tempfile::TempDir>,
+    }
+
+    // An in-memory and a disk store for `cells`.
+    fn stores(cells: &BlobTransactionCellSidecar) -> Vec<TestStore> {
+        let (full, _) = fixture();
+        let full = BlobTransactionSidecarVariant::Eip7594(full.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskFileBlobStore::open(dir.path(), Default::default()).unwrap();
+        vec![
+            TestStore {
+                store: Box::new(InMemoryBlobStore::default()),
+                cells_size: cells.size(),
+                full_size: full.size(),
+                _dir: None,
+            },
+            TestStore {
+                store: Box::new(disk),
+                cells_size: disk::encode_cells(cells).len(),
+                full_size: full.rlp_encoded_fields_length(),
+                _dir: Some(dir),
+            },
+        ]
+    }
 
     #[expect(dead_code)]
     struct DynStore {
@@ -344,5 +715,292 @@ mod tests {
         assert!(mask.contains(0));
         assert!(mask.contains(65));
         assert_eq!(mask.count(), 2);
+    }
+
+    #[test]
+    fn set_full_marks_every_cell_for_every_clone() {
+        let availability = BlobCellAvailability::new(BlobCellMask::from_bits(1));
+        let shared = availability.clone();
+        availability.set_full();
+        assert!(shared.is_full());
+    }
+
+    #[test]
+    fn rebuilt_sidecars_are_cached_within_their_size() {
+        let (full, _) = fixture();
+        let full = Arc::new(BlobTransactionSidecarVariant::Eip7594(full.clone()));
+        let half = subset(BlobCellMask::from_bits(u128::MAX / 3));
+        let too_few = subset(BlobCellMask::from_bits(1));
+        let (first, second) = (B256::random(), B256::random());
+
+        let rebuilt = RebuiltSidecars { max_size: full.size(), ..Default::default() };
+        assert_eq!(rebuilt.get_or_rebuild(first, &too_few), None);
+        assert_eq!(rebuilt.get_or_rebuild(first, &half), Some(full.clone()));
+        // A cached sidecar is returned without rebuilding, even from unrecoverable cells.
+        assert_eq!(rebuilt.get_or_rebuild(first, &too_few), Some(full.clone()));
+
+        // Caching a second one goes over the size, so the first is evicted.
+        assert_eq!(rebuilt.get_or_rebuild(second, &half), Some(full.clone()));
+        assert_eq!(rebuilt.get_or_rebuild(first, &too_few), None);
+        assert_eq!(rebuilt.get_or_rebuild(second, &too_few), Some(full));
+        rebuilt.remove(&second);
+        let cache = rebuilt.cache.lock();
+        assert!(cache.sidecars.is_empty());
+        assert_eq!(cache.size, 0);
+    }
+
+    #[test]
+    fn data_cells_are_copied_from_the_blobs() {
+        // Distinct bytes in every field element, whose first byte keeps it below the modulus.
+        let mut blob = Blob::default();
+        for (index, byte) in blob.iter_mut().enumerate() {
+            if index % 32 != 0 {
+                *byte = index as u8 ^ (index >> 8) as u8;
+            }
+        }
+        let full =
+            BlobTransactionSidecarEip7594::try_from_blobs(vec![blob, Blob::default()]).unwrap();
+        let all = full.compute_cells().unwrap();
+        let computed = ComputedCells::default();
+
+        for mask in [DATA_COLUMNS, BlobCellMask::from_bits(0b1011 << 60)] {
+            let expected = mask.matching_cells_from_computed_cells(&all);
+            assert_eq!(computed.matching_cells(B256::ZERO, &full, mask).unwrap(), expected);
+        }
+        // No parity cell was asked for, so nothing was computed.
+        assert!(computed.cache.lock().cells.is_empty());
+    }
+
+    #[test]
+    fn computed_cells_are_cached_within_their_size() {
+        let (full, all) = fixture();
+        // A parity column, so the cells are computed.
+        let mask = BlobCellMask::from_bits(0b101 << 63);
+        let expected = all.matching_cells(mask);
+        // No blobs to compute cells from, so only cached cells can be returned for it.
+        let empty = BlobTransactionSidecarEip7594::default();
+        let (first, second) = (B256::random(), B256::random());
+
+        let computed = ComputedCells { max_size: size_of_val(all.cells()), ..Default::default() };
+        assert_eq!(computed.matching_cells(first, full, mask).unwrap(), expected);
+        assert_eq!(computed.matching_cells(first, &empty, mask).unwrap(), expected);
+
+        // Caching a second one goes over the size, so the first is evicted.
+        assert_eq!(computed.matching_cells(second, full, mask).unwrap(), expected);
+        assert_eq!(computed.matching_cells(first, &empty, mask).unwrap(), Some(Vec::new()));
+        assert_eq!(computed.matching_cells(second, &empty, mask).unwrap(), expected);
+        // Empty cells are not cached.
+        let third = B256::random();
+        assert_eq!(computed.matching_cells(third, &empty, mask).unwrap(), Some(Vec::new()));
+        assert!(!computed.cache.lock().cells.contains(&third));
+        computed.remove(&first);
+        computed.remove(&second);
+        let cache = computed.cache.lock();
+        assert!(cache.cells.is_empty());
+        assert_eq!(cache.size, 0);
+    }
+
+    #[test]
+    fn computed_cells_resume_at_budget_refill() {
+        let (full, all) = fixture();
+        let parity = BlobCellMask::from_bits(1 << 64);
+        let empty = BlobTransactionSidecarEip7594::default();
+        let (cached, uncached) = (B256::random(), B256::random());
+        let computed = ComputedCells::default();
+        let start = Instant::now();
+        let expected = all.matching_cells(parity);
+        assert_eq!(
+            computed.matching_cells_with_clock(cached, full, parity, || start).unwrap(),
+            expected
+        );
+
+        let remaining = MAX_COMPUTED_CELL_BLOBS as usize - full.blobs.len();
+        assert!(computed.cache.lock().spend(start, remaining));
+        let refill = start + COMPUTED_CELL_BLOB_REFILL;
+        let before_refill = refill - Duration::from_nanos(1);
+        assert_eq!(
+            computed.matching_cells_with_clock(uncached, full, parity, || before_refill).unwrap(),
+            None
+        );
+        // Cached cells and data cells cost nothing to serve.
+        assert_eq!(
+            computed.matching_cells_with_clock(cached, &empty, parity, || before_refill).unwrap(),
+            expected
+        );
+        assert_eq!(
+            computed
+                .matching_cells_with_clock(uncached, full, DATA_COLUMNS, || before_refill)
+                .unwrap(),
+            all.matching_cells(DATA_COLUMNS)
+        );
+        assert_eq!(
+            computed.matching_cells_with_clock(uncached, full, parity, || refill).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn compute_budget_refills_one_blob_per_interval_up_to_the_cap() {
+        let start = Instant::now();
+        let max = MAX_COMPUTED_CELL_BLOBS as usize;
+        let budget = &mut ComputedCells::default().cache.into_inner();
+        budget.full_at = start;
+        assert!(budget.spend(start, max - 1));
+        // One blob left still computes a whole transaction.
+        assert!(budget.spend(start, 4));
+        assert!(!budget.spend(start, 1));
+        // The 3 blobs computed past the budget are paid back first.
+        assert!(!budget.spend(start + COMPUTED_CELL_BLOB_REFILL * 3, 1));
+        assert!(budget.spend(start + COMPUTED_CELL_BLOB_REFILL * 4, 1));
+
+        // A full budget doesn't save up idle time.
+        let later = start + COMPUTED_CELL_BLOB_REFILL * 1000;
+        budget.full_at = start;
+        assert!(budget.spend(later, max));
+        assert!(!budget.spend(later, 1));
+    }
+
+    #[test]
+    fn stores_rebuild_blobs_from_half_of_the_cells() {
+        let (full, all) = fixture();
+        let hash = all.versioned_hashes().next().unwrap();
+        let expected = BlobAndProofV2 {
+            blob: Box::new(full.blobs[0]),
+            proofs: full.cell_proofs[..CELLS_PER_EXT_BLOB].to_vec(),
+        };
+        let full = Arc::new(BlobTransactionSidecarVariant::Eip7594(full.clone()));
+        let (cells, proofs) = (all.cells(), all.proofs());
+        // Every other column.
+        let half = subset(BlobCellMask::from_bits(u128::MAX / 3));
+
+        for TestStore { store, cells_size, full_size, _dir } in stores(&half) {
+            let tx = B256::random();
+            store.insert_cells(tx, half.clone()).unwrap();
+            assert!(store.contains(tx).unwrap());
+            assert_eq!((store.blobs_len(), store.data_size_hint()), (1, Some(cells_size)));
+
+            let rebuilt = store.get(tx).unwrap().unwrap();
+            assert_eq!(rebuilt, full);
+            // Rebuilt once, then served from the cache.
+            assert!(Arc::ptr_eq(&rebuilt, &store.get(tx).unwrap().unwrap()));
+            assert_eq!(store.get_all(vec![tx, B256::ZERO]).unwrap(), vec![(tx, full.clone())]);
+            assert_eq!(store.get_exact(vec![tx]).unwrap(), vec![full.clone()]);
+            assert_eq!(
+                store.get_by_versioned_hashes_v3(&[hash, B256::ZERO]).unwrap(),
+                vec![Some(expected.clone()), None]
+            );
+            assert_eq!(store.has_versioned_hashes(&[hash, B256::ZERO]).unwrap(), vec![true, false]);
+
+            // Cells are served from the kept ones without rebuilding.
+            assert_eq!(
+                store.get_cells(tx, BlobCellMask::from_bits(0b101)).unwrap(),
+                Some(vec![cells[0], cells[2], cells[128], cells[130]])
+            );
+            assert_eq!(store.get_cells(tx, BlobCellMask::from_bits(0b110)).unwrap(), None);
+            assert_eq!(
+                store.get_by_versioned_hashes_v4(&[hash], BlobCellMask::from_bits(0b110)).unwrap(),
+                vec![Some(BlobCellsAndProofsV1 {
+                    blob_cells: vec![None, Some(cells[2])],
+                    proofs: vec![None, Some(proofs[2])],
+                })]
+            );
+
+            // A full sidecar replaces the cells, and later cells are ignored.
+            store.insert(tx, (*full).clone().into()).unwrap();
+            store.insert_cells(tx, half.clone()).unwrap();
+            assert_eq!(store.get(tx).unwrap(), Some(full.clone()));
+            assert_eq!(store.get_without_blobs(tx).unwrap(), Some(half.without_blobs()));
+            assert_eq!((store.blobs_len(), store.data_size_hint()), (1, Some(full_size)));
+            let other = B256::random();
+            store.insert_cells(other, half.clone()).unwrap();
+            store.insert_all(vec![(other, (*full).clone().into())]).unwrap();
+            assert_eq!((store.blobs_len(), store.data_size_hint()), (2, Some(2 * full_size)));
+        }
+    }
+
+    #[test]
+    fn stores_serve_cells_they_cannot_rebuild() {
+        let (_, all) = fixture();
+        let hash = all.versioned_hashes().next().unwrap();
+        let (cells, proofs) = (all.cells(), all.proofs());
+        let kept = BlobCellMask::from_bits(0b1011);
+        let partial = subset(kept);
+
+        for TestStore { store, cells_size, _dir, .. } in stores(&partial) {
+            let tx = B256::random();
+            store.insert_cells(tx, partial.clone()).unwrap();
+            assert_eq!((store.blobs_len(), store.data_size_hint()), (1, Some(cells_size)));
+            assert_eq!(store.get(tx).unwrap(), None);
+            assert!(matches!(
+                store.get_exact(vec![tx]),
+                Err(BlobStoreError::MissingSidecar(missing)) if missing == tx
+            ));
+            assert_eq!(store.get_by_versioned_hashes_v3(&[hash]).unwrap(), vec![None]);
+            assert_eq!(store.has_versioned_hashes(&[hash]).unwrap(), vec![false]);
+            // Its body can still be served without blobs.
+            assert_eq!(store.get_without_blobs(tx).unwrap(), Some(partial.without_blobs()));
+            assert_eq!(
+                store.get_cells(tx, kept).unwrap(),
+                Some(vec![cells[0], cells[1], cells[3], cells[128], cells[129], cells[131]])
+            );
+            assert_eq!(
+                store.get_by_versioned_hashes_v4(&[hash], BlobCellMask::from_bits(0b110)).unwrap(),
+                vec![Some(BlobCellsAndProofsV1 {
+                    blob_cells: vec![Some(cells[1]), None],
+                    proofs: vec![Some(proofs[1]), None],
+                })]
+            );
+
+            store.delete(tx).unwrap();
+            store.cleanup();
+            assert!(!store.contains(tx).unwrap());
+            assert_eq!((store.blobs_len(), store.data_size_hint()), (0, Some(0)));
+            assert_eq!(store.get_cells(tx, kept).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn stores_rebuild_blobs_from_a_later_cell_sidecar() {
+        let (full, all) = fixture();
+        let hash = all.versioned_hashes().next().unwrap();
+        let expected = BlobAndProofV2 {
+            blob: Box::new(full.blobs[0]),
+            proofs: full.cell_proofs[..CELLS_PER_EXT_BLOB].to_vec(),
+        };
+        let one_column = subset(BlobCellMask::from_bits(1));
+
+        for TestStore { store, _dir, .. } in stores(&one_column) {
+            store.insert_cells(B256::random(), one_column.clone()).unwrap();
+            store
+                .insert_cells(B256::random(), subset(BlobCellMask::from_bits(u128::MAX / 3)))
+                .unwrap();
+
+            assert_eq!(store.has_versioned_hashes(&[hash]).unwrap(), vec![true]);
+            assert_eq!(
+                store.get_by_versioned_hashes_v3(&[hash]).unwrap(),
+                vec![Some(expected.clone())]
+            );
+        }
+    }
+
+    #[test]
+    fn stores_merge_cells_of_one_blob_from_different_sidecars() {
+        let (_, all) = fixture();
+        let hash = all.versioned_hashes().next().unwrap();
+        let (cells, proofs) = (all.cells(), all.proofs());
+        let first = subset(BlobCellMask::from_bits(0b01));
+
+        for TestStore { store, _dir, .. } in stores(&first) {
+            store.insert_cells(B256::random(), first.clone()).unwrap();
+            store.insert_cells(B256::random(), subset(BlobCellMask::from_bits(0b10))).unwrap();
+
+            assert_eq!(
+                store.get_by_versioned_hashes_v4(&[hash], BlobCellMask::from_bits(0b11)).unwrap(),
+                vec![Some(BlobCellsAndProofsV1 {
+                    blob_cells: vec![Some(cells[0]), Some(cells[1])],
+                    proofs: vec![Some(proofs[0]), Some(proofs[1])],
+                })]
+            );
+        }
     }
 }

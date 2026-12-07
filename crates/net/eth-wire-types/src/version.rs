@@ -43,6 +43,8 @@ pub enum EthVersion {
     /// support by extending `NewPooledTransactionHashes` with `cell_mask` and adding
     /// `GetCells` and `Cells`.
     Eth72 = 72,
+    /// Indexed cell requests and responses ([EIP-8408](https://eips.ethereum.org/EIPS/eip-8408)).
+    Eth73 = 73,
 }
 
 impl EthVersion {
@@ -70,7 +72,10 @@ impl EthVersion {
 
     /// Returns true if the version carries eth/68 transaction announcement metadata.
     pub const fn has_eth68_metadata(&self) -> bool {
-        matches!(self, Self::Eth68 | Self::Eth69 | Self::Eth70 | Self::Eth71 | Self::Eth72)
+        matches!(
+            self,
+            Self::Eth68 | Self::Eth69 | Self::Eth70 | Self::Eth71 | Self::Eth72 | Self::Eth73
+        )
     }
 
     /// Returns true if the version is eth/69
@@ -93,13 +98,23 @@ impl EthVersion {
         matches!(self, Self::Eth72)
     }
 
+    /// Returns true if the version is eth/73.
+    pub const fn is_eth73(&self) -> bool {
+        matches!(self, Self::Eth73)
+    }
+
     /// Returns true if the version is eth/69 or newer.
     pub const fn is_eth69_or_newer(&self) -> bool {
-        matches!(self, Self::Eth69 | Self::Eth70 | Self::Eth71 | Self::Eth72)
+        matches!(self, Self::Eth69 | Self::Eth70 | Self::Eth71 | Self::Eth72 | Self::Eth73)
+    }
+
+    /// Returns true if the version is eth/72 or newer.
+    pub const fn is_eth72_or_newer(&self) -> bool {
+        *self as u8 >= Self::Eth72 as u8
     }
 }
 
-/// RLP encodes `EthVersion` as a single byte (66-72).
+/// RLP encodes `EthVersion` as a single byte (66-73).
 impl Encodable for EthVersion {
     fn encode(&self, out: &mut dyn BufMut) {
         (*self as u8).encode(out)
@@ -111,7 +126,7 @@ impl Encodable for EthVersion {
 }
 
 /// RLP decodes a single byte into `EthVersion`.
-/// Returns error if byte is not a valid version (66-72).
+/// Returns error if byte is not a valid version (66-73).
 impl Decodable for EthVersion {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let version = u8::decode(buf)?;
@@ -141,6 +156,7 @@ impl TryFrom<&str> for EthVersion {
             "70" => Ok(Self::Eth70),
             "71" => Ok(Self::Eth71),
             "72" => Ok(Self::Eth72),
+            "73" => Ok(Self::Eth73),
             _ => Err(ParseVersionError(s.to_string())),
         }
     }
@@ -168,6 +184,7 @@ impl TryFrom<u8> for EthVersion {
             70 => Ok(Self::Eth70),
             71 => Ok(Self::Eth71),
             72 => Ok(Self::Eth72),
+            73 => Ok(Self::Eth73),
             _ => Err(ParseVersionError(u.to_string())),
         }
     }
@@ -200,6 +217,7 @@ impl From<EthVersion> for &'static str {
             EthVersion::Eth70 => "70",
             EthVersion::Eth71 => "71",
             EthVersion::Eth72 => "72",
+            EthVersion::Eth73 => "73",
         }
     }
 }
@@ -233,12 +251,16 @@ impl Encodable for ProtocolVersion {
     }
 }
 
+/// RLP decodes a single byte into `ProtocolVersion`.
+///
+/// A version above 5 decodes as [`ProtocolVersion::V5`], the highest version spoken here: the
+/// devp2p spec requires ignoring any difference in protocol version for forward compatibility.
 impl Decodable for ProtocolVersion {
     fn decode(buf: &mut &[u8]) -> alloy_rlp::Result<Self> {
         let version = u8::decode(buf)?;
         match version {
             4 => Ok(Self::V4),
-            5 => Ok(Self::V5),
+            5.. => Ok(Self::V5),
             _ => Err(RlpError::Custom("unknown p2p protocol version")),
         }
     }
@@ -246,30 +268,23 @@ impl Decodable for ProtocolVersion {
 
 #[cfg(test)]
 mod tests {
-    use super::EthVersion;
-    use alloy_rlp::{Decodable, Encodable, Error as RlpError};
-    use bytes::BytesMut;
+    use super::*;
+    use alloy_rlp::{Decodable, Error as RlpError};
+    use test_case::test_case;
 
-    #[test]
-    fn test_eth_version_try_from_str() {
-        assert_eq!(EthVersion::Eth66, EthVersion::try_from("66").unwrap());
-        assert_eq!(EthVersion::Eth67, EthVersion::try_from("67").unwrap());
-        assert_eq!(EthVersion::Eth68, EthVersion::try_from("68").unwrap());
-        assert_eq!(EthVersion::Eth69, EthVersion::try_from("69").unwrap());
-        assert_eq!(EthVersion::Eth70, EthVersion::try_from("70").unwrap());
-        assert_eq!(EthVersion::Eth71, EthVersion::try_from("71").unwrap());
-        assert_eq!(EthVersion::Eth72, EthVersion::try_from("72").unwrap());
-    }
-
-    #[test]
-    fn test_eth_version_from_str() {
-        assert_eq!(EthVersion::Eth66, "66".parse().unwrap());
-        assert_eq!(EthVersion::Eth67, "67".parse().unwrap());
-        assert_eq!(EthVersion::Eth68, "68".parse().unwrap());
-        assert_eq!(EthVersion::Eth69, "69".parse().unwrap());
-        assert_eq!(EthVersion::Eth70, "70".parse().unwrap());
-        assert_eq!(EthVersion::Eth71, "71".parse().unwrap());
-        assert_eq!(EthVersion::Eth72, "72".parse().unwrap());
+    #[test_case("66" => EthVersion::Eth66)]
+    #[test_case("67" => EthVersion::Eth67)]
+    #[test_case("68" => EthVersion::Eth68)]
+    #[test_case("69" => EthVersion::Eth69)]
+    #[test_case("70" => EthVersion::Eth70)]
+    #[test_case("71" => EthVersion::Eth71)]
+    #[test_case("72" => EthVersion::Eth72)]
+    #[test_case("73" => EthVersion::Eth73)]
+    fn test_eth_version_from_str(s: &str) -> EthVersion {
+        let version = EthVersion::try_from(s).unwrap();
+        assert_eq!(s.parse(), Ok(version));
+        assert_eq!(<&str>::from(version), s);
+        version
     }
 
     #[test]
@@ -281,48 +296,42 @@ mod tests {
         assert!(EthVersion::Eth70.has_eth68_metadata());
         assert!(EthVersion::Eth71.has_eth68_metadata());
         assert!(EthVersion::Eth72.has_eth68_metadata());
+        assert!(EthVersion::Eth73.has_eth68_metadata());
     }
 
     #[test]
-    fn test_eth_version_rlp_encode() {
-        let versions = [
-            EthVersion::Eth66,
-            EthVersion::Eth67,
-            EthVersion::Eth68,
-            EthVersion::Eth69,
-            EthVersion::Eth70,
-            EthVersion::Eth71,
-            EthVersion::Eth72,
-        ];
-
-        for version in versions {
-            let mut encoded = BytesMut::new();
-            version.encode(&mut encoded);
-
-            assert_eq!(encoded.len(), 1);
-            assert_eq!(encoded[0], version as u8);
-        }
+    fn test_is_eth72_or_newer() {
+        assert!(!EthVersion::Eth71.is_eth72_or_newer());
+        assert!(EthVersion::Eth72.is_eth72_or_newer());
+        assert!(EthVersion::Eth73.is_eth72_or_newer());
+        assert!(EthVersion::Eth73.is_eth73());
+        assert!(EthVersion::Eth73.is_eth69_or_newer());
     }
-    #[test]
-    fn test_eth_version_rlp_decode() {
-        let test_cases = [
-            (66_u8, Ok(EthVersion::Eth66)),
-            (67_u8, Ok(EthVersion::Eth67)),
-            (68_u8, Ok(EthVersion::Eth68)),
-            (69_u8, Ok(EthVersion::Eth69)),
-            (70_u8, Ok(EthVersion::Eth70)),
-            (71_u8, Ok(EthVersion::Eth71)),
-            (72_u8, Ok(EthVersion::Eth72)),
-            (65_u8, Err(RlpError::Custom("invalid eth version"))),
-        ];
 
-        for (input, expected) in test_cases {
-            let mut encoded = BytesMut::new();
-            input.encode(&mut encoded);
-
-            let mut slice = encoded.as_ref();
-            let result = EthVersion::decode(&mut slice);
-            assert_eq!(result, expected);
+    #[test_case(65 => Err(RlpError::Custom("invalid eth version")))]
+    #[test_case(66 => Ok(EthVersion::Eth66))]
+    #[test_case(67 => Ok(EthVersion::Eth67))]
+    #[test_case(68 => Ok(EthVersion::Eth68))]
+    #[test_case(69 => Ok(EthVersion::Eth69))]
+    #[test_case(70 => Ok(EthVersion::Eth70))]
+    #[test_case(71 => Ok(EthVersion::Eth71))]
+    #[test_case(72 => Ok(EthVersion::Eth72))]
+    #[test_case(73 => Ok(EthVersion::Eth73))]
+    fn test_eth_version_rlp(version: u8) -> alloy_rlp::Result<EthVersion> {
+        let decoded = EthVersion::decode(&mut &alloy_rlp::encode(version)[..]);
+        // A known version encodes back to the single byte it was decoded from.
+        if let Ok(decoded) = decoded {
+            assert_eq!(alloy_rlp::encode(decoded), [version]);
         }
+        decoded
+    }
+
+    #[test_case(3 => Err(RlpError::Custom("unknown p2p protocol version")); "below v4")]
+    #[test_case(4 => Ok(ProtocolVersion::V4); "v4")]
+    #[test_case(5 => Ok(ProtocolVersion::V5); "v5")]
+    #[test_case(6 => Ok(ProtocolVersion::V5); "v6")]
+    #[test_case(u8::MAX => Ok(ProtocolVersion::V5); "max")]
+    fn test_protocol_version_rlp_decode(version: u8) -> alloy_rlp::Result<ProtocolVersion> {
+        ProtocolVersion::decode(&mut &alloy_rlp::encode(version)[..])
     }
 }

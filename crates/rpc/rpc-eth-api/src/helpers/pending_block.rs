@@ -113,6 +113,23 @@ pub trait LoadPendingBlock:
         Ok(self.pending_env_builder().pending_env_attributes(parent, None)?)
     }
 
+    /// Returns the EVM environment of the block after `parent`.
+    ///
+    /// `block_overrides` that select its rules, such as the timestamp, are applied before the
+    /// environment is built; callers apply the others to the returned environment.
+    fn next_evm_env_with_overrides(
+        &self,
+        parent: &SealedHeader<ProviderHeader<Self::Provider>>,
+        block_overrides: Option<&BlockOverrides>,
+    ) -> Result<EvmEnvFor<Self::Evm>, Self::Error> {
+        let attributes =
+            self.pending_env_builder().pending_env_attributes(parent, block_overrides)?;
+        self.evm_config()
+            .next_evm_env(parent, &attributes)
+            .map_err(RethError::other)
+            .map_err(Self::Error::from_eth_err)
+    }
+
     /// Returns a [`StateProviderBox`] on a mem-pool built pending block overlaying latest.
     ///
     /// This is used by `state_at_block_id` and, by default, by
@@ -560,8 +577,13 @@ impl<H: BlockHeader> BuildPendingEnv<H> for NextBlockEnvAttributes {
             prev_randao: B256::random(),
             gas_limit: parent.gas_limit(),
             parent_beacon_block_root: parent.parent_beacon_block_root().map(|_| B256::ZERO),
-            withdrawals: parent.withdrawals_root().map(|_| Default::default()),
-            extra_data: parent.extra_data().clone(),
+            // Execution and block building ignore withdrawals before Shanghai, so an override is
+            // passed even when the parent predates it.
+            withdrawals: block_overrides
+                .and_then(|overrides| overrides.withdrawals.clone())
+                .or_else(|| parent.withdrawals_root().map(|_| Default::default())),
+            // The parent's extra data (e.g. a builder tag) doesn't belong to the next block.
+            extra_data: Default::default(),
             slot_number: parent.slot_number().map(|slot| slot.saturating_add(1)),
         };
 
@@ -592,6 +614,16 @@ mod tests {
         let attrs = NextBlockEnvAttributes::build_pending_env(&sealed, None);
 
         assert_eq!(attrs.parent_beacon_block_root, Some(B256::ZERO));
+    }
+
+    #[test]
+    fn pending_env_does_not_copy_parent_extra_data() {
+        let header = Header { extra_data: b"builder".into(), ..Default::default() };
+        let sealed = SealedHeader::new(header, B256::ZERO);
+
+        let attrs = NextBlockEnvAttributes::build_pending_env(&sealed, None);
+
+        assert!(attrs.extra_data.is_empty());
     }
 
     #[test]

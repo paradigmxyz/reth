@@ -266,6 +266,13 @@ Networking:
 
           [default: 1073741824]
 
+      --tx-blob-fetch-probability <PERCENT>
+          Probability, in percent, of fetching an eth/72 blob transaction in full instead of sampling the consensus client's custody columns, at least EIP-8070's minimum of 15.
+
+          A sampled transaction can't be included in a locally built block, so block builders should set this to 100.
+
+          [default: 15]
+
       --net-if.experimental <IF_NAME>
           Name of network interface used to communicate with peers.
 
@@ -361,6 +368,11 @@ RPC:
       --http.corsdomain <HTTP_CORSDOMAIN>
           Http Corsdomain to allow request from
 
+      --http.vhosts <HOSTS>
+          Comma-separated list of `Host` names the HTTP server accepts requests for. Use `*` to accept any host.
+
+          IP addresses are always accepted. By default, a server on a loopback address accepts only `localhost`, and a server on any other address accepts any host. Set this when clients or a reverse proxy reach a loopback server under another name, such as `host.docker.internal`. The list replaces the default on any address. Names are matched without the port. Entries other than a host with an optional port, such as URLs or `*` inside a list, fail startup.
+
       --ws
           Enable the WS-RPC server
 
@@ -375,7 +387,9 @@ RPC:
           [default: 8546]
 
       --ws.origins <ws.origins>
-          Origins from which to accept `WebSocket` requests
+          Allowed `WebSocket` origins. Defaults to HTTP(S) origins on `localhost`, `127.0.0.1`, or `[::1]` at any port. Use `*` to allow any origin.
+
+          When HTTP and `WebSocket` share a listener, either `--http.corsdomain` or `--ws.origins` sets the allowed origins for both. If both flags are set, their values must match.
 
       --ws.api <WS_API>
           Rpc Modules to be configured for the WS server
@@ -492,6 +506,21 @@ RPC:
 
           [default: 20000]
 
+      --rpc.max-active-filters <COUNT>
+          Maximum number of filters that can be installed at the same time, across all `eth_newFilter`, `eth_newBlockFilter` and `eth_newPendingTransactionFilter` filters. (0 = no limit)
+
+          [default: 10000]
+
+      --rpc.max-filter-addresses <COUNT>
+          Maximum number of distinct addresses in a log query, installed filter, or log subscription. (0 = no limit)
+
+          [default: 1000]
+
+      --rpc.max-filter-topics <COUNT>
+          Maximum number of distinct alternatives per topic position in a log query, installed filter, or log subscription. (0 = no limit)
+
+          [default: 1000]
+
       --rpc.gascap <GAS_CAP>
           Maximum gas limit for `eth_call`, `eth_estimateGas`, and call tracing RPC methods.
 
@@ -500,9 +529,9 @@ RPC:
           [default: 50000000]
 
       --rpc.evm-memory-limit <MEMORY_LIMIT>
-          Maximum memory the EVM can allocate per RPC request
+          Maximum memory the EVM can allocate per call frame in an RPC request
 
-          [default: 4294967295]
+          [default: 104857600]
 
       --rpc.txfeecap <TX_FEE_CAP>
           Maximum eth transaction fee (in ether) that can be sent via the RPC APIs (0 = no cap)
@@ -515,7 +544,9 @@ RPC:
           [default: 256]
 
       --rpc.max-trace-bytes <BYTES>
-          Max bytes a traced tx may record, defaults to 2x `--rpc.max-response-size`, 0 is unlimited
+          Max bytes a traced tx may record, defaults to 2x `--rpc.max-response-size`, 0 is unlimited.
+
+          The default struct logs of a debug trace response are limited to `--rpc.max-response-size` as well, whatever this value is.
 
       --rpc.compute-state-root-for-eth-simulate
           Compute state roots for `eth_simulateV1` responses

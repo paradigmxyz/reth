@@ -3,15 +3,16 @@
 use std::time::Duration;
 
 use crate::{
-    EthStateCacheConfig, FeeHistoryCacheConfig, ForwardConfig, GasPriceOracleConfig,
+    EthApiError, EthStateCacheConfig, FeeHistoryCacheConfig, ForwardConfig, GasPriceOracleConfig,
     RPC_DEFAULT_GAS_CAP,
 };
+use alloy_rpc_types_eth::Filter;
 use reqwest::Url;
 use reth_rpc_server_types::constants::{
-    default_max_tracing_requests, DEFAULT_ETH_PROOF_WINDOW, DEFAULT_MAX_BLOCKING_IO_REQUEST,
-    DEFAULT_MAX_BLOCKS_PER_FILTER, DEFAULT_MAX_LOGS_PER_RESPONSE, DEFAULT_MAX_SIMULATE_BLOCKS,
-    DEFAULT_MAX_TRACE_FILTER_BLOCKS, DEFAULT_PROOF_PERMITS,
-    RPC_DEFAULT_SEND_RAW_TX_SYNC_TIMEOUT_SECS,
+    default_max_tracing_requests, DEFAULT_ETH_PROOF_WINDOW, DEFAULT_MAX_ACTIVE_FILTERS,
+    DEFAULT_MAX_BLOCKING_IO_REQUEST, DEFAULT_MAX_BLOCKS_PER_FILTER, DEFAULT_MAX_LOGS_PER_RESPONSE,
+    DEFAULT_MAX_LOG_FILTER_VALUES, DEFAULT_MAX_SIMULATE_BLOCKS, DEFAULT_MAX_TRACE_FILTER_BLOCKS,
+    DEFAULT_PROOF_PERMITS, RPC_DEFAULT_SEND_RAW_TX_SYNC_TIMEOUT_SECS,
 };
 use serde::{Deserialize, Serialize};
 
@@ -109,13 +110,33 @@ pub struct EthConfig {
     pub raw_tx_forwarder: ForwardConfig,
     /// Timeout duration for `send_raw_transaction_sync` RPC method.
     pub send_raw_transaction_sync_timeout: Duration,
-    /// Maximum memory the EVM can allocate per RPC request.
+    /// Maximum memory the EVM can allocate per call frame in an RPC request.
     pub rpc_evm_memory_limit: u64,
     /// Whether to force upcasting EIP-4844 blob sidecars to EIP-7594 format when Osaka is active.
     ///
     /// This is disabled by default, allowing blob transactions with EIP-4844 sidecars to be
     /// submitted without automatic conversion.
     pub force_blob_sidecar_upcasting: bool,
+    /// The RPC server's response size limit in bytes. It also bounds the logs a multi-block
+    /// `eth_getLogs` query collects before its response is built.
+    ///
+    /// If `None`, only the log count bounds these queries.
+    #[serde(default)]
+    pub max_response_size: Option<usize>,
+    /// Maximum number of filters that can be installed at the same time, across all filter kinds.
+    ///
+    /// If `None`, the number of filters is unlimited.
+    #[serde(default = "default_max_active_filters")]
+    pub max_active_filters: Option<usize>,
+    /// Address and topic limits for public log queries, installed filters, and subscriptions.
+    #[serde(default)]
+    pub log_filter_limits: LogFilterLimits,
+}
+
+/// The serde default of [`EthConfig::max_active_filters`], so that configs written before the
+/// field existed get the default cap rather than no cap.
+const fn default_max_active_filters() -> Option<usize> {
+    Some(DEFAULT_MAX_ACTIVE_FILTERS)
 }
 
 impl EthConfig {
@@ -125,6 +146,9 @@ impl EthConfig {
             .max_blocks_per_filter(self.max_blocks_per_filter)
             .max_logs_per_response(self.max_logs_per_response)
             .stale_filter_ttl(self.stale_filter_ttl)
+            .max_response_size(self.max_response_size)
+            .max_active_filters(self.max_active_filters)
+            .log_filter_limits(self.log_filter_limits)
     }
 }
 
@@ -150,8 +174,11 @@ impl Default for EthConfig {
             pending_block_kind: PendingBlockKind::Full,
             raw_tx_forwarder: ForwardConfig::default(),
             send_raw_transaction_sync_timeout: RPC_DEFAULT_SEND_RAW_TX_SYNC_TIMEOUT_SECS,
-            rpc_evm_memory_limit: (1 << 32) - 1,
+            rpc_evm_memory_limit: 100 * 1024 * 1024,
             force_blob_sidecar_upcasting: false,
+            max_response_size: None,
+            max_active_filters: Some(DEFAULT_MAX_ACTIVE_FILTERS),
+            log_filter_limits: LogFilterLimits::default(),
         }
     }
 }
@@ -262,7 +289,7 @@ impl EthConfig {
         self
     }
 
-    /// Configures the maximum memory the EVM can allocate per RPC request.
+    /// Configures the maximum memory the EVM can allocate per call frame in an RPC request.
     pub const fn rpc_evm_memory_limit(mut self, memory_limit: u64) -> Self {
         self.rpc_evm_memory_limit = memory_limit;
         self
@@ -271,6 +298,25 @@ impl EthConfig {
     /// Configures whether to force upcasting EIP-4844 blob sidecars to EIP-7594 format.
     pub const fn force_blob_sidecar_upcasting(mut self, force: bool) -> Self {
         self.force_blob_sidecar_upcasting = force;
+        self
+    }
+
+    /// Configures the RPC server's response size limit in bytes.
+    pub const fn max_response_size(mut self, size: usize) -> Self {
+        self.max_response_size = Some(size);
+        self
+    }
+
+    /// Configures the maximum number of filters that can be installed at the same time, or
+    /// disables the limit with `None`.
+    pub const fn max_active_filters(mut self, max: Option<usize>) -> Self {
+        self.max_active_filters = max;
+        self
+    }
+
+    /// Sets the address and per-topic limits for public log filters.
+    pub const fn log_filter_limits(mut self, limits: LogFilterLimits) -> Self {
+        self.log_filter_limits = limits;
         self
     }
 }
@@ -291,6 +337,16 @@ pub struct EthFilterConfig {
     /// A filter is considered stale if it has not been polled for longer than this duration and
     /// will be removed.
     pub stale_filter_ttl: Duration,
+    /// Maximum JSON size in bytes of the logs a multi-block `eth_getLogs` query collects.
+    ///
+    /// If `None` then no limit is enforced.
+    pub max_response_size: Option<usize>,
+    /// Maximum number of filters that can be installed at the same time, across all filter kinds.
+    ///
+    /// If `None` then no limit is enforced.
+    pub max_active_filters: Option<usize>,
+    /// Address and topic limits checked before querying or installing a log filter.
+    pub log_filter_limits: LogFilterLimits,
 }
 
 impl EthFilterConfig {
@@ -312,6 +368,26 @@ impl EthFilterConfig {
         self.stale_filter_ttl = duration;
         self
     }
+
+    /// Sets the maximum JSON size in bytes of the logs a multi-block `eth_getLogs` query collects,
+    /// or disables the limit with `None`.
+    pub const fn max_response_size(mut self, size: Option<usize>) -> Self {
+        self.max_response_size = size;
+        self
+    }
+
+    /// Sets the maximum number of filters that can be installed at the same time, or disables the
+    /// limit with `None`.
+    pub const fn max_active_filters(mut self, max: Option<usize>) -> Self {
+        self.max_active_filters = max;
+        self
+    }
+
+    /// Sets the address and per-topic limits checked before querying or installing a filter.
+    pub const fn log_filter_limits(mut self, limits: LogFilterLimits) -> Self {
+        self.log_filter_limits = limits;
+        self
+    }
 }
 
 impl Default for EthFilterConfig {
@@ -321,6 +397,68 @@ impl Default for EthFilterConfig {
             max_logs_per_response: None,
             // 5min
             stale_filter_ttl: DEFAULT_STALE_FILTER_TTL,
+            max_response_size: None,
+            max_active_filters: Some(DEFAULT_MAX_ACTIVE_FILTERS),
+            log_filter_limits: LogFilterLimits::default(),
         }
+    }
+}
+
+/// Independent limits on the address set and each topic position of a public log filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogFilterLimits {
+    /// Maximum number of distinct addresses, or `None` for no limit.
+    pub max_addresses: Option<usize>,
+    /// Maximum number of distinct alternatives per topic position, or `None` for no limit.
+    pub max_topics: Option<usize>,
+}
+
+impl Default for LogFilterLimits {
+    fn default() -> Self {
+        Self {
+            max_addresses: Some(DEFAULT_MAX_LOG_FILTER_VALUES),
+            max_topics: Some(DEFAULT_MAX_LOG_FILTER_VALUES),
+        }
+    }
+}
+
+impl LogFilterLimits {
+    /// Rejects an oversized address or topic set with an invalid-params error before bloom
+    /// matching.
+    pub fn ensure_valid(&self, filter: &Filter) -> Result<(), EthApiError> {
+        if let Some(max) = self.max_addresses &&
+            filter.address.len() > max
+        {
+            return Err(EthApiError::InvalidParams(format!("query exceeds max addresses {max}")))
+        }
+        if let Some(max) = self.max_topics &&
+            filter.topics.iter().any(|topic| topic.len() > max)
+        {
+            return Err(EthApiError::InvalidParams(format!(
+                "query exceeds max topics per position {max}"
+            )))
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_filter_limits_deserialize_to_the_default_caps() {
+        let mut config = serde_json::to_value(EthConfig::default()).unwrap();
+        config.as_object_mut().unwrap().remove("max_active_filters").unwrap();
+        config.as_object_mut().unwrap().remove("log_filter_limits").unwrap();
+
+        let config = serde_json::from_value::<EthConfig>(config).unwrap();
+        assert_eq!(config.max_active_filters, Some(DEFAULT_MAX_ACTIVE_FILTERS));
+        assert_eq!(config.filter_config().max_active_filters, Some(DEFAULT_MAX_ACTIVE_FILTERS));
+        assert_eq!(EthFilterConfig::default().max_active_filters, Some(DEFAULT_MAX_ACTIVE_FILTERS));
+        assert_eq!(config.log_filter_limits, LogFilterLimits::default());
+        assert_eq!(config.filter_config().log_filter_limits, LogFilterLimits::default());
+        assert_eq!(EthFilterConfig::default().log_filter_limits, LogFilterLimits::default());
     }
 }

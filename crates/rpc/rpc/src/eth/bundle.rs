@@ -1,9 +1,10 @@
 //! `Eth` bundle implementation and helpers.
 
 use crate::eth::sim_bundle::{DEFAULT_SIM_TIMEOUT, MAX_SIM_TIMEOUT};
-use alloy_consensus::{transaction::TxHashRef, EnvKzgSettings, Transaction as _};
+use alloy_consensus::{transaction::TxHashRef, BlockHeader as _, EnvKzgSettings, Transaction as _};
 use alloy_eips::eip7840::BlobParams;
 use alloy_primitives::{uint, Keccak256, U256};
+use alloy_rpc_types_eth::BlockOverrides;
 use alloy_rpc_types_mev::{EthCallBundle, EthCallBundleResponse, EthCallBundleTransactionResult};
 use evm2::evm::DynDatabase;
 use jsonrpsee::core::RpcResult;
@@ -19,7 +20,7 @@ use reth_rpc_eth_types::{
 use reth_storage_api::BlockReaderIdExt;
 use reth_tasks::{cancel::is_cancelled, pool::BlockingTaskGuard};
 use reth_transaction_pool::{
-    EthBlobTransactionSidecar, EthPoolTransaction, PoolPooledTx, PoolTransaction, TransactionPool,
+    EthBlobTransactionSidecar, EthPoolTransaction, PoolTransaction, TransactionPool,
 };
 use std::{
     sync::Arc,
@@ -101,18 +102,22 @@ where
             .map(Duration::from_millis)
             .map_or(DEFAULT_SIM_TIMEOUT, |timeout| timeout.min(MAX_SIM_TIMEOUT));
 
-        let transactions =
-            self.eth_api().recover_raw_transactions::<PoolPooledTx<Eth::Pool>>(txs)?;
+        let transactions = self.eth_api().recover_raw_pooled_transactions(txs)?;
 
         let block_id: alloy_rpc_types_eth::BlockId = state_block_number.into();
         // Note: the block number is considered the `parent` block: <https://github.com/flashbots/mev-geth/blob/fddf97beec5877483f879a77b7dea2e58a58d653/internal/ethapi/api.go#L2104>
         let (mut evm_env, at, parent) = if block_id.is_pending() {
-            let PendingBlockEnv { evm_env, origin } = self.eth_api().pending_block_env_and_cfg()?;
+            let PendingBlockEnv { mut evm_env, origin } =
+                self.eth_api().pending_block_env_and_cfg()?;
             let at = origin.state_block_id();
             let parent = match origin {
                 PendingBlockEnvOrigin::ActualPending(block, _) => block.clone_sealed_header(),
                 PendingBlockEnvOrigin::DerivedFromLatest(header) => header,
             };
+            // need to adjust the timestamp for the next block
+            if timestamp.is_none() {
+                evm_env.block_env_mut().timestamp += uint!(12_U256);
+            }
             (evm_env, at, parent)
         } else {
             let parent = self
@@ -121,7 +126,16 @@ where
                 .sealed_header_by_id(block_id)
                 .map_err(Eth::Error::from_eth_err)?
                 .ok_or(EthApiError::HeaderNotFound(block_id))?;
-            let evm_env = self.eth_api().evm_env_for_header(&parent)?;
+            // The bundle runs in the block after the state block, so it uses that block's fork
+            // rules. The timestamp selects them, so it is applied before the environment is built.
+            let mut evm_env = self.eth_api().next_evm_env_with_overrides(
+                &parent,
+                Some(&BlockOverrides { time: timestamp, ..Default::default() }),
+            )?;
+            // The next block's randomness is unknown, so keep the state block's as before.
+            evm_env.block_env_mut().prevrandao =
+                parent.mix_hash().map(|hash| U256::from_be_bytes(hash.0)).unwrap_or_default();
+            evm_env.block_env_mut().difficulty = parent.difficulty();
             (evm_env, parent.hash().into(), parent)
         };
 
@@ -129,11 +143,8 @@ where
             evm_env.block_env_mut().beneficiary = coinbase;
         }
 
-        // need to adjust the timestamp for the next block
         if let Some(timestamp) = timestamp {
             evm_env.block_env_mut().timestamp = U256::from(timestamp);
-        } else {
-            evm_env.block_env_mut().timestamp += uint!(12_U256);
         }
 
         if let Some(difficulty) = difficulty {
@@ -176,7 +187,7 @@ where
             evm_env.block_env_mut().basefee = U256::from(next_base_fee);
         }
 
-        let state_block_number = evm_env.block_env().number;
+        let state_block_number = parent.number();
         // use the block number of the request
         evm_env.block_env_mut().number = U256::from(block_number);
 
@@ -308,7 +319,7 @@ where
                     eth_sent_to_coinbase,
                     gas_fees: total_gas_fees,
                     results,
-                    state_block_number: state_block_number.to(),
+                    state_block_number,
                     total_gas_used,
                 };
 
@@ -425,15 +436,19 @@ mod tests {
     use alloy_eips::{eip1559::INITIAL_BASE_FEE, eip2718::Encodable2718, BlockNumberOrTag};
     use alloy_genesis::{Genesis, GenesisAccount};
     use alloy_primitives::{Address, TxKind};
-    use reth_chain_state::ExecutedBlock;
-    use reth_chainspec::ChainSpecBuilder;
+    use reth_chain_state::{CanonicalInMemoryStateWriter, ExecutedBlock};
+    use reth_chainspec::{ChainSpecBuilder, EthereumHardfork, ForkCondition};
     use reth_db_common::init::init_genesis;
     use reth_ethereum_primitives::Block as EthBlock;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
     use reth_primitives_traits::RecoveredBlock;
     use reth_provider::{
-        providers::BlockchainProvider, test_utils::create_test_provider_factory_with_chain_spec,
+        providers::BlockchainProvider,
+        test_utils::{
+            create_test_provider_factory_with_chain_spec,
+            create_test_provider_factory_with_in_memory_state_writer,
+        },
     };
     use reth_rpc_eth_api::helpers::SpawnBlocking;
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
@@ -470,9 +485,17 @@ mod tests {
             )]);
         let chain_spec =
             Arc::new(ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis).build());
-        let factory = create_test_provider_factory_with_chain_spec(chain_spec);
+        let (factory, in_memory_state_writer) =
+            create_test_provider_factory_with_in_memory_state_writer(chain_spec);
         init_genesis(&factory).unwrap();
-        let provider = BlockchainProvider::new(factory).unwrap();
+        let mut canonical_in_memory_state_writer = CanonicalInMemoryStateWriter::new(
+            factory.chain_info_headers().unwrap(),
+            in_memory_state_writer,
+        );
+        let provider = BlockchainProvider::with_canonical_in_memory_state(
+            factory,
+            canonical_in_memory_state_writer.canonical_in_memory_state().clone(),
+        );
 
         let eth_api = EthApiBuilder::new(
             provider.clone(),
@@ -500,6 +523,7 @@ mod tests {
                 let expected_tip =
                     (next_base_fee + 1) as u128 - base_fee.unwrap_or(next_base_fee as u128);
                 assert_bundle_fees(&response, expected_tip);
+                assert_eq!(response.state_block_number, 0);
             }
         }
 
@@ -529,7 +553,7 @@ mod tests {
             )),
             ..Default::default()
         };
-        provider.canonical_in_memory_state().set_pending_block(pending_block);
+        canonical_in_memory_state_writer.set_pending_block(pending_block);
         let pending_next_base_fee = next_base_fee - next_base_fee / 8;
         for base_fee in [None, Some((pending_next_base_fee - 1) as u128)] {
             let response = api
@@ -745,6 +769,66 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    /// A bundle on the last pre-London state runs in the first London block, so it accepts
+    /// EIP-1559 transactions and pays the coinbase only the tip.
+    #[reth_concurrency::test]
+    async fn call_bundle_uses_next_block_fork_rules() {
+        let mut rng = generators::rng();
+        let key = generate_key(&mut rng);
+        let tip = INITIAL_BASE_FEE as u128;
+        let tx = sign_tx_with_key_pair(
+            key,
+            reth_ethereum_primitives::Transaction::Eip1559(TxEip1559 {
+                chain_id: 1,
+                nonce: 0,
+                gas_limit: 21_000,
+                // Covers the tip whether or not the first London block gets the initial base fee.
+                max_fee_per_gas: 2 * tip,
+                max_priority_fee_per_gas: tip,
+                to: TxKind::Call(Address::random()),
+                ..Default::default()
+            }),
+        );
+        let sender = tx.recover_signer().unwrap();
+
+        let genesis = Genesis::default().with_gas_limit(30_000_000).extend_accounts([(
+            sender,
+            GenesisAccount::default().with_balance(U256::from(10u128.pow(18))),
+        )]);
+        let chain_spec = Arc::new(
+            ChainSpecBuilder::mainnet()
+                .berlin_activated()
+                .with_fork(EthereumHardfork::London, ForkCondition::Block(1))
+                .genesis(genesis)
+                .build(),
+        );
+        let factory = create_test_provider_factory_with_chain_spec(chain_spec);
+        init_genesis(&factory).unwrap();
+        let provider = BlockchainProvider::new(factory).unwrap();
+
+        let eth_api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let api = EthBundle::new(eth_api, BlockingTaskGuard::new(4));
+
+        let response = api
+            .call_bundle(EthCallBundle {
+                txs: vec![tx.encoded_2718().into()],
+                block_number: 1,
+                state_block_number: BlockNumberOrTag::Number(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_bundle_fees(&response, tip);
+        assert_eq!(response.results[0].eth_sent_to_coinbase, U256::ZERO);
+        assert_eq!(response.state_block_number, 0);
     }
 
     /// A pre-Cancun transaction can selfdestruct the coinbase; later fees must then be counted

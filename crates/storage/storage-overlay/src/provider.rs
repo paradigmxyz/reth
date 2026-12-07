@@ -39,12 +39,11 @@ use reth_trie::{
     updates::TrieUpdates,
     witness::TrieWitness,
     AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState,
-    HashedPostStateSorted, HashedStorage, KeccakKeyHasher, MultiProof, MultiProofTargets,
-    MultiProofTargetsV2, StateRoot, StorageMultiProof, StorageProof, StorageRoot, TrieInput,
-    TrieInputSorted,
+    HashedPostStateSorted, HashedStorage, KeccakKeyHasher, MultiProofTargetsV2, StateRoot,
+    StorageMultiProof, StorageProof, StorageRoot, TrieInputSorted,
 };
 use reth_trie_db::{
-    DatabaseAccountTrieCursor, DatabaseHashedCursorFactory, DatabaseProof, DatabaseStateRoot,
+    DatabaseAccountTrieCursor, DatabaseHashedCursorFactory, DatabaseStateRoot,
     DatabaseStorageProof, DatabaseStorageRoot, DatabaseStorageTrieCursor,
     DatabaseTrieCursorFactory, LegacyKeyAdapter, PackedAccountsTrie, PackedKeyAdapter,
     PackedStoragesTrie,
@@ -85,6 +84,11 @@ pub struct OverlayStateProviderFactory<F, N: NodePrimitives = EthPrimitives> {
 
 impl<F, N: NodePrimitives> OverlayStateProviderFactory<F, N> {
     /// Create a new overlay state provider factory.
+    ///
+    /// `factory` opens each database provider inside
+    /// [`InMemoryState::snapshot_during`](reth_chain_state::InMemoryState::snapshot_during), whose
+    /// last attempt holds the in-memory read lock, so its `database_provider_ro` must not read the
+    /// overlay manager's in-memory state.
     pub fn new(factory: F, overlay_builder: OverlayBuilder<N>) -> Self {
         let manager = overlay_builder.overlay_manager();
         Self {
@@ -142,19 +146,23 @@ where
     ) -> ProviderResult<OverlayStateProvider<OwnedProvider<F::Provider>, N>> {
         let overall_start = Instant::now();
 
-        // Get a read-only provider
-        let provider = {
-            let start = Instant::now();
-            let res = self.factory.database_provider_ro()?;
-            self.metrics.create_provider_duration.record(start.elapsed());
-            res
-        };
+        // Get a read-only provider, with the in-memory blocks tracked while its transaction opened,
+        // which the builder resolves in-memory blocks against.
+        let start = Instant::now();
+        let (provider, in_memory) = self
+            .overlay_builder
+            .overlay_manager()
+            .in_memory_state()
+            .snapshot_during(|| self.factory.database_provider_ro())
+            .transpose()?
+            .into_parts();
+        self.metrics.create_provider_duration.record(start.elapsed());
 
         let is_v2 = provider.cached_storage_settings().is_v2();
         self.metrics.database_provider_ro_duration.record(overall_start.elapsed());
         Ok(OverlayStateProvider::from_parts(
             OwnedProvider(provider),
-            Some(self.overlay_builder.clone()),
+            Some(self.overlay_builder.pinned(in_memory)),
             Some(Arc::clone(&self.state_trie_overlay_cache)),
             self.metrics.clone(),
             self.proof_cursor_metrics.clone(),
@@ -196,12 +204,18 @@ where
     state_trie_overlay: OnceCell<StateTrieOverlay>,
     state_trie_overlay_with_trie_changesets: OnceCell<StateTrieOverlay>,
     execution_overlay: OnceCell<CachedExecutionOverlay>,
+    /// The `storage_v2` storage setting, read once when the provider is created. It selects the
+    /// v2 trie tables and, as `use_hashed_state`, the hashed state tables, so reads do not take
+    /// the factory's shared settings lock.
     is_v2: bool,
 }
 
 impl<Provider: DBProvider, N: NodePrimitives> OverlayStateProvider<OwnedProvider<Provider>, N> {
     /// Creates an overlay state provider over an already-open database provider.
-    pub fn new(provider: Provider, overlay_builder: OverlayBuilder<N>) -> Self
+    ///
+    /// The builder must resolve in-memory blocks against blocks that belong to `provider`'s
+    /// database view, see [`OverlayBuilder::into_provider`].
+    pub(crate) fn new(provider: Provider, overlay_builder: OverlayBuilder<N>) -> Self
     where
         Provider: StorageSettingsCache,
     {
@@ -245,7 +259,7 @@ impl<Provider: DBProvider, N: NodePrimitives> OverlayStateProvider<OwnedProvider
 
 impl<'a, Provider: DBProvider, N: NodePrimitives> OverlayStateProvider<&'a Provider, N> {
     /// Creates an overlay state provider over a borrowed database provider.
-    pub fn new_ref(provider: &'a Provider, overlay_builder: OverlayBuilder<N>) -> Self
+    pub(crate) fn new_ref(provider: &'a Provider, overlay_builder: OverlayBuilder<N>) -> Self
     where
         Provider: StorageSettingsCache,
     {
@@ -509,7 +523,6 @@ where
     Provider: Deref,
     Provider::Target: DBProvider
         + HistoryReader
-        + StorageSettingsCache
         + StageCheckpointReader
         + PruneCheckpointReader
         + ChangeSetReader
@@ -548,10 +561,10 @@ where
 impl<Provider, N: NodePrimitives> OverlayStateProvider<Provider, N>
 where
     Provider: Deref,
-    Provider::Target: DBProvider + StorageSettingsCache,
+    Provider::Target: DBProvider,
 {
     fn basic_account_from_db(&self, address: &Address) -> ProviderResult<Option<Account>> {
-        if self.provider().cached_storage_settings().use_hashed_state() {
+        if self.is_v2 {
             let hashed_address = alloy_primitives::keccak256(address);
             self.provider()
                 .tx()
@@ -648,16 +661,6 @@ where
         })
     }
 
-    fn state_root_from_nodes(&self, input: TrieInput) -> ProviderResult<B256> {
-        reth_trie_db::with_adapter!(self.provider(), |A| {
-            let input = self.build_overlay(TrieInputSorted::from_unsorted(input), false)?;
-            Ok(<DbStateRoot<'_, _, A> as DatabaseStateRoot<_>>::overlay_root_from_nodes(
-                self.provider().tx(),
-                input,
-            )?)
-        })
-    }
-
     fn state_root_with_updates(
         &self,
         hashed_state: HashedPostState,
@@ -674,17 +677,20 @@ where
 
     fn state_root_from_nodes_with_updates(
         &self,
-        input: TrieInput,
+        mut input: TrieInputSorted,
     ) -> ProviderResult<(B256, TrieUpdates)> {
-        reth_trie_db::with_adapter!(self.provider(), |A| {
-            let input = self.build_overlay(TrieInputSorted::from_unsorted(input), true)?;
-            Ok(
-                <DbStateRoot<'_, _, A> as DatabaseStateRoot<_>>::overlay_root_from_nodes_with_updates(
-                    self.provider().tx(),
-                    input,
-                )?,
-            )
-        })
+        let overlay = self.state_trie_overlay(true)?;
+        if overlay.skipped_for_reused_sparse_trie() {
+            return Err(ProviderError::UnsupportedProvider)
+        }
+        input.prefix_sets.extend_ref(&overlay.input().prefix_sets);
+        // Layer cursor factories to avoid copying the accumulated simulation overlay each block.
+        Ok(StateRoot::new(
+            InMemoryTrieCursorFactory::new(self, &input.nodes),
+            HashedPostStateCursorFactory::new(self, &input.state),
+        )
+        .with_prefix_sets(input.prefix_sets.freeze())
+        .root_with_updates()?)
     }
 }
 
@@ -766,28 +772,24 @@ where
         + BlockNumReader
         + StorageSettingsCache,
 {
-    fn proof(
-        &self,
-        input: TrieInput,
-        address: Address,
-        slots: &[B256],
-    ) -> ProviderResult<AccountProof> {
+    fn proof(&self, address: Address, slots: &[B256]) -> ProviderResult<AccountProof> {
         reth_trie_db::with_adapter!(self.provider(), |A| {
-            let input = self.build_overlay(TrieInputSorted::from_unsorted(input), false)?;
-            let proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(self.provider().tx());
-            proof.overlay_account_proof(input, address, slots).map_err(ProviderError::from)
-        })
-    }
-
-    fn multiproof(
-        &self,
-        input: TrieInput,
-        targets: MultiProofTargets,
-    ) -> ProviderResult<MultiProof> {
-        reth_trie_db::with_adapter!(self.provider(), |A| {
-            let input = self.build_overlay(TrieInputSorted::from_unsorted(input), false)?;
-            let proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(self.provider().tx());
-            proof.overlay_multiproof(input, targets).map_err(ProviderError::from)
+            let TrieInputSorted { nodes, state, prefix_sets } =
+                self.build_overlay(TrieInputSorted::default(), false)?;
+            let tx = self.provider().tx();
+            Proof::new(
+                InMemoryTrieCursorFactory::new(
+                    DatabaseTrieCursorFactory::<_, A>::new(tx),
+                    nodes.as_ref(),
+                ),
+                HashedPostStateCursorFactory::new(
+                    DatabaseHashedCursorFactory::new(tx),
+                    state.as_ref(),
+                ),
+            )
+            .with_prefix_sets_mut(prefix_sets)
+            .account_proof(address, slots)
+            .map_err(ProviderError::from)
         })
     }
 
@@ -829,13 +831,12 @@ where
 
     fn witness(
         &self,
-        input: TrieInput,
         target: HashedPostState,
         mode: ExecutionWitnessMode,
     ) -> ProviderResult<Vec<alloy_primitives::Bytes>> {
         reth_trie_db::with_adapter!(self.provider(), |A| {
             let TrieInputSorted { nodes, state, prefix_sets } =
-                self.build_overlay(TrieInputSorted::from_unsorted(input), false)?;
+                self.build_overlay(TrieInputSorted::default(), false)?;
             let witness = TrieWitness::new(
                 InMemoryTrieCursorFactory::new(
                     DatabaseTrieCursorFactory::<_, A>::new(self.provider().tx()),
@@ -947,7 +948,7 @@ where
 impl<Provider, N: NodePrimitives> OverlayStateProvider<Provider, N>
 where
     Provider: Deref,
-    Provider::Target: DBProvider + StorageSettingsCache,
+    Provider::Target: DBProvider,
 {
     fn storage_from_db(
         &self,
@@ -955,7 +956,7 @@ where
         storage_key: alloy_primitives::StorageKey,
         zero_if_missing: bool,
     ) -> ProviderResult<Option<alloy_primitives::StorageValue>> {
-        if self.provider().cached_storage_settings().use_hashed_state() {
+        if self.is_v2 {
             let hashed_address = alloy_primitives::keccak256(address);
             let hashed_slot = alloy_primitives::keccak256(storage_key);
             let mut cursor = self.hashed_storage_cursor.borrow_mut();
@@ -1114,8 +1115,6 @@ type DbStorageRoot<'a, TX, A> =
     StorageRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
 type DbStorageProof<'a, TX, A> =
     TrieStorageProof<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
-type DbProof<'a, TX, A> =
-    Proof<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
 
 #[doc(hidden)]
 #[derive(Debug)]
@@ -1158,11 +1157,14 @@ fn cached_dup_cursor<'a, TX: DbTx, T: DupSort>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{test_utils::canonical_state_for, ExecutionOverlay, OverlayManager};
+    use crate::{
+        test_utils::{assert_same_overlay, overlay_manager_with_writer},
+        ExecutionOverlay, OverlayManager,
+    };
     use alloy_eips::BlockNumHash;
     use alloy_primitives::{keccak256, Address, U256};
     use evm2::{bytecode::Bytecode, evm::AccountInfo};
-    use reth_chain_state::{test_utils::TestBlockBuilder, ExecutedBlock};
+    use reth_chain_state::{test_utils::TestBlockBuilder, ExecutedBlock, NewCanonicalChain};
     use reth_db_api::{
         models::{
             storage_sharded_key::StorageShardedKey, AccountBeforeTx, BlockNumberAddress, ShardedKey,
@@ -1253,13 +1255,38 @@ mod tests {
         overlay.input().nodes.account_nodes_ref().iter().map(|(path, _)| *path).collect()
     }
 
-    #[test]
+    #[reth_concurrency::test]
+    fn provider_keeps_the_blocks_tracked_when_it_opened() {
+        // The engine removes the chain from Finish down to the state trie tip after the provider
+        // opened, before the overlay is built.
+        let (factory, blocks) = setup_frontiers(1, 3);
+        let (manager, mut in_memory_state_writer) = overlay_manager_with_writer();
+        let parent_hash = blocks[1].recovered_block().hash();
+        let state_provider_factory =
+            OverlayStateProviderFactory::new(factory, manager.overlay_builder(parent_hash));
+        in_memory_state_writer
+            .update_chain(NewCanonicalChain::Commit { new: blocks[2..=4].to_vec() });
+        let expected = state_provider_factory
+            .database_provider_ro()
+            .unwrap()
+            .state_trie_overlay(false)
+            .unwrap()
+            .clone();
+        state_provider_factory.state_trie_overlay_cache.clear();
+
+        let provider = state_provider_factory.database_provider_ro().unwrap();
+        let persisted = blocks[3].recovered_block().num_hash();
+        in_memory_state_writer.on_blocks_persisted(persisted, persisted, None);
+
+        assert_same_overlay(provider.state_trie_overlay(false).unwrap(), &expected);
+    }
+
+    #[reth_concurrency::test]
     fn overlay_cache_is_keyed_by_both_durable_frontiers() {
         let (factory, blocks) = setup_frontiers(1, 3);
-        let manager = OverlayManager::default();
-        let canonical_state = canonical_state_for(&manager);
+        let (manager, mut in_memory_state_writer) = overlay_manager_with_writer();
         for block in &blocks[2..=3] {
-            canonical_state.insert_executed(block.clone());
+            in_memory_state_writer.insert_executed(block.clone());
         }
         let state_provider_factory = OverlayStateProviderFactory::new(
             factory.clone(),
@@ -1289,13 +1316,12 @@ mod tests {
         assert_eq!(state_provider_factory.state_trie_overlay_cache.len(), 2);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn overlays_are_computed_lazily() {
         let (factory, blocks) = setup_frontiers(1, 3);
-        let manager = OverlayManager::default();
-        let canonical_state = canonical_state_for(&manager);
+        let (manager, mut in_memory_state_writer) = overlay_manager_with_writer();
         for block in &blocks[2..=3] {
-            canonical_state.insert_executed(block.clone());
+            in_memory_state_writer.insert_executed(block.clone());
         }
         let state_provider_factory = OverlayStateProviderFactory::new(
             factory,
@@ -1317,13 +1343,12 @@ mod tests {
         assert_eq!(state_provider_factory.state_trie_overlay_cache.len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn state_trie_overlay_cache_is_keyed_by_trie_changesets() {
         let (factory, blocks) = setup_frontiers(1, 3);
-        let manager = OverlayManager::default();
-        let canonical_state = canonical_state_for(&manager);
+        let (manager, mut in_memory_state_writer) = overlay_manager_with_writer();
         for block in &blocks[2..=3] {
-            canonical_state.insert_executed(block.clone());
+            in_memory_state_writer.insert_executed(block.clone());
         }
         let state_provider_factory = OverlayStateProviderFactory::new(
             factory,
@@ -1337,7 +1362,7 @@ mod tests {
         assert_eq!(state_provider_factory.state_trie_overlay_cache.len(), 2);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn supplied_state_trie_overlay_is_available_in_both_modes() {
         let (factory, _) = setup_frontiers(1, 1);
         let provider = factory.provider().unwrap();
@@ -1351,13 +1376,12 @@ mod tests {
         assert!(provider.state_trie_overlay(true).is_ok());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn lazy_overlays_survive_manager_block_removal() {
         let (factory, blocks) = setup_frontiers(1, 1);
-        let manager = OverlayManager::default();
-        let canonical_state = canonical_state_for(&manager);
+        let (manager, mut in_memory_state_writer) = overlay_manager_with_writer();
         for block in &blocks[2..=3] {
-            canonical_state.insert_executed(block.clone());
+            in_memory_state_writer.insert_executed(block.clone());
         }
         let state_provider_factory = OverlayStateProviderFactory::new(
             factory,
@@ -1365,7 +1389,7 @@ mod tests {
         );
         let provider = state_provider_factory.database_provider_ro().unwrap();
 
-        canonical_state.clear_state();
+        in_memory_state_writer.clear_state();
         for block in &blocks[2..=3] {
             let hash = block.recovered_block().hash();
             assert!(manager.in_memory_state().state_by_hash(hash).is_none());
@@ -1382,12 +1406,11 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn skipped_state_trie_overlay_is_not_cached_or_used_for_state_roots() {
         let (factory, blocks) = setup_frontiers(3, 3);
-        let manager = OverlayManager::default();
-        let canonical_state = canonical_state_for(&manager);
-        canonical_state.insert_executed(blocks[4].clone());
+        let (manager, mut in_memory_state_writer) = overlay_manager_with_writer();
+        in_memory_state_writer.insert_executed(blocks[4].clone());
         let state_provider_factory = OverlayStateProviderFactory::new(
             factory,
             manager
@@ -1402,10 +1425,14 @@ mod tests {
             provider.state_root(HashedPostState::default()),
             Err(ProviderError::UnsupportedProvider)
         ));
+        assert!(matches!(
+            provider.state_root_from_nodes_with_updates(TrieInputSorted::default()),
+            Err(ProviderError::UnsupportedProvider)
+        ));
         assert!(state_provider_factory.state_trie_overlay_cache.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn execution_overlay_readers_use_overlay_first() {
         let (factory, _) = setup_frontiers(1, 3);
         let address = Address::with_last_byte(1);
@@ -1441,7 +1468,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     #[allow(clippy::clone_on_copy)]
     fn historical_execution_reads_use_history_indexes() {
         let (factory, blocks) = setup_frontiers(1, 3);
@@ -1508,7 +1535,7 @@ mod tests {
         assert_eq!(provider.storage(address, storage_key).unwrap(), Some(storage));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     #[allow(clippy::clone_on_copy)]
     fn history_starts_above_lowest_changeset_file() {
         let (factory, blocks) = setup_frontiers(2, 3);

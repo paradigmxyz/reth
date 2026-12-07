@@ -9,9 +9,7 @@ use alloy_primitives::{
 };
 use alloy_trie::BranchNodeCompact;
 use reth_execution_errors::SparseTrieResult;
-use reth_trie_common::{
-    BranchNodeMasks, Nibbles, ProofTrieNodeV2, ProofV2TargetParent, TrieNodeV2,
-};
+use reth_trie_common::{Nibbles, ProofTrieNode, ProofV2TargetParent};
 
 /// Modification epoch assigned to cached sparse trie nodes.
 ///
@@ -68,27 +66,21 @@ impl LeafUpdate {
 /// This trait provides a unified interface for the core trie operations needed by
 /// `RevealableSparseTrie`.
 pub trait SparseTrie: Sized + Debug + Send + Sync {
-    /// Configures the trie to have the given root node revealed.
+    /// Reveals the root from a batch produced by the V2 proof calculator.
     ///
-    /// # Arguments
+    /// `nodes` must contain a node at the empty path.
+    /// Root nodes may be consumed; remaining nodes can be passed to [`Self::reveal_nodes`].
+    /// `retain_updates` controls whether trie updates should be tracked.
     ///
-    /// * `root` - The root node to reveal
-    /// * `masks` - Trie masks for root branch node
-    /// * `retain_updates` - Whether to track updates
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` if successful, or an error if revealing fails. Implementations may reject
-    /// unsupported root variants. The arena implementation requires extensions to be merged
-    /// into branch nodes and returns an error for standalone [`TrieNodeV2::Extension`] roots.
+    /// Returns an error if the root cannot be revealed.
     ///
     /// # Panics
     ///
-    /// May panic if the trie is not new/cleared, and has already revealed nodes.
+    /// May panic if the trie is not new/cleared, and has already revealed nodes, or if the batch
+    /// does not contain a root at the empty path.
     fn set_root(
         &mut self,
-        root: TrieNodeV2,
-        masks: Option<BranchNodeMasks>,
+        nodes: &mut [ProofTrieNode],
         retain_updates: bool,
     ) -> SparseTrieResult<()>;
 
@@ -105,9 +97,9 @@ pub trait SparseTrie: Sized + Debug + Send + Sync {
 
     /// Reveals one or more trie nodes if they have not been revealed before.
     ///
-    /// Attaches supplied nodes where their paths identify blinded nodes in the current trie.
-    /// Nodes already revealed, paths diverging from the trie, and paths naming absent children
-    /// may be skipped.
+    /// The batch must come from the V2 proof calculator. Attaches nodes where their paths
+    /// identify blinded nodes in the current trie. Nodes already revealed, paths diverging from
+    /// the trie, and paths naming absent children may be skipped.
     ///
     /// # Arguments
     ///
@@ -122,8 +114,8 @@ pub trait SparseTrie: Sized + Debug + Send + Sync {
     /// # Note
     ///
     /// The implementation may modify the input nodes. A common thing to do is [`std::mem::replace`]
-    /// each node with [`TrieNodeV2::EmptyRoot`] to avoid cloning.
-    fn reveal_nodes(&mut self, nodes: &mut [ProofTrieNodeV2]) -> SparseTrieResult<()>;
+    /// each node with [`reth_trie_common::TrieNode::EmptyRoot`] to avoid cloning.
+    fn reveal_nodes(&mut self, nodes: &mut [ProofTrieNode]) -> SparseTrieResult<()>;
 
     /// Calculates and returns the root hash of the trie at the provided epoch.
     ///
@@ -235,8 +227,8 @@ pub trait SparseTrie: Sized + Debug + Send + Sync {
     ///
     /// The callback receives `(key, parent)` where `key` is the full 32-byte hashed key
     /// (right-padded with zeros from the blinded path) and `parent` identifies the revealed logical
-    /// parent branch. No known parent indicates that the trie is entirely blind and the proof
-    /// must include the root.
+    /// parent branch. No known parent requests a root-inclusive proof, including when a revealed
+    /// root extension has an opaque backing branch. It does not imply that the trie is blind.
     ///
     /// The callback may be invoked multiple times for the same target across retry loops.
     /// Callers should deduplicate if needed.

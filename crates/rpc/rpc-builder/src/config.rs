@@ -1,7 +1,7 @@
 use jsonrpsee::server::ServerConfigBuilder;
 use reth_node_core::{args::RpcServerArgs, utils::get_or_create_jwt_secret_from_path};
 use reth_rpc::ValidationApiConfig;
-use reth_rpc_eth_types::{EthConfig, EthStateCacheConfig, GasPriceOracleConfig};
+use reth_rpc_eth_types::{EthConfig, EthStateCacheConfig, GasPriceOracleConfig, LogFilterLimits};
 use reth_rpc_layer::{JwtError, JwtSecret};
 use reth_rpc_server_types::RpcModuleSelection;
 use std::{net::SocketAddr, path::PathBuf};
@@ -101,6 +101,19 @@ impl RethRpcServerConfig for RpcServerArgs {
             .max_trace_filter_blocks(self.rpc_max_trace_filter_blocks)
             .max_blocks_per_filter(self.rpc_max_blocks_per_filter.unwrap_or_max())
             .max_logs_per_response(self.rpc_max_logs_per_response.unwrap_or_max() as usize)
+            .max_active_filters(
+                self.rpc_max_active_filters.0.map(|max| usize::try_from(max).unwrap_or(usize::MAX)),
+            )
+            .log_filter_limits(LogFilterLimits {
+                max_addresses: self
+                    .rpc_max_filter_addresses
+                    .0
+                    .map(|max| usize::try_from(max).unwrap_or(usize::MAX)),
+                max_topics: self
+                    .rpc_max_filter_topics
+                    .0
+                    .map(|max| usize::try_from(max).unwrap_or(usize::MAX)),
+            })
             .eth_proof_window(self.rpc_eth_proof_window)
             .rpc_gas_cap(self.rpc_gas_cap)
             .rpc_max_simulate_blocks(self.rpc_max_simulate_blocks)
@@ -113,6 +126,7 @@ impl RethRpcServerConfig for RpcServerArgs {
             .raw_tx_forwarder(self.rpc_forwarder.clone())
             .rpc_evm_memory_limit(self.rpc_evm_memory_limit)
             .force_blob_sidecar_upcasting(self.rpc_force_blob_sidecar_upcasting)
+            .max_response_size(self.rpc_max_response_size_bytes() as usize)
     }
 
     fn flashbots_config(&self) -> ValidationApiConfig {
@@ -223,6 +237,7 @@ impl RethRpcServerConfig for RpcServerArgs {
                 .with_http_address(socket_address)
                 .with_http(self.http_ws_server_builder())
                 .with_http_cors(self.http_corsdomain.clone())
+                .with_http_vhosts(self.http_vhosts.clone())
                 .with_http_disable_compression(self.http_disable_compression)
                 .with_http_compression_algorithms(self.http_compression_algorithms.clone())
                 .with_http_decompression(
@@ -286,6 +301,7 @@ impl RethRpcServerConfig for RpcServerArgs {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use clap::{Args, Parser};
     use reth_node_core::args::RpcServerArgs;
     use reth_rpc::ValidationApiConfig;
@@ -296,8 +312,6 @@ mod tests {
         net::{Ipv4Addr, SocketAddr, SocketAddrV4},
         time::Duration,
     };
-
-    use crate::config::RethRpcServerConfig;
 
     /// A helper type to parse Args more easily
     #[derive(Parser)]
@@ -520,12 +534,23 @@ mod tests {
             "0",
             "--rpc-max-logs-per-response",
             "0",
+            "--rpc-max-active-filters",
+            "0",
+            "--rpc-max-filter-addresses",
+            "0",
+            "--rpc-max-filter-topics",
+            "0",
         ])
         .args;
 
         let config = args.eth_config().filter_config();
         assert_eq!(config.max_blocks_per_filter, Some(u64::MAX));
         assert_eq!(config.max_logs_per_response, Some(usize::MAX));
+        assert_eq!(config.max_active_filters, None);
+        assert_eq!(
+            config.log_filter_limits,
+            LogFilterLimits { max_addresses: None, max_topics: None }
+        );
     }
 
     #[test]
@@ -536,12 +561,26 @@ mod tests {
             "100",
             "--rpc-max-logs-per-response",
             "200",
+            "--rpc-max-active-filters",
+            "300",
+            "--rpc.max-filter-addresses",
+            "400",
+            "--rpc.max-filter-topics",
+            "500",
+            "--rpc.max-response-size",
+            "5",
         ])
         .args;
 
         let config = args.eth_config().filter_config();
         assert_eq!(config.max_blocks_per_filter, Some(100));
         assert_eq!(config.max_logs_per_response, Some(200));
+        assert_eq!(config.max_active_filters, Some(300));
+        assert_eq!(
+            config.log_filter_limits,
+            LogFilterLimits { max_addresses: Some(400), max_topics: Some(500) }
+        );
+        assert_eq!(config.max_response_size, Some(5 * 1024 * 1024));
     }
 
     #[test]

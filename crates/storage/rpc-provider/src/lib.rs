@@ -30,7 +30,6 @@ use alloy_network::{primitives::HeaderResponse, BlockResponse};
 use alloy_primitives::{Address, BlockHash, BlockNumber, StorageKey, TxHash, TxNumber, B256, U256};
 use alloy_provider::{ext::DebugApi, network::Network, Provider};
 use alloy_rpc_types::BlockId;
-use alloy_rpc_types_engine::ForkchoiceState;
 use alloy_rpc_types_eth::AccountInfo;
 use dashmap::DashMap;
 use reth_chain_state::ExecutedBlock;
@@ -60,9 +59,7 @@ use reth_storage_api::{
     BlockBodyIndicesProvider, BlockReaderIdExt, BlockSource, DBProvider, DbTxProvider,
     NodePrimitivesProvider, ReceiptProviderIdExt, StatsReader,
 };
-use reth_trie::{
-    updates::TrieUpdates, AccountProof, HashedPostState, KeccakKeyHasher, MultiProof, TrieInput,
-};
+use reth_trie::{updates::TrieUpdates, AccountProof, HashedPostState, KeccakKeyHasher};
 pub use rpc_response::{EthRpcConverter, RpcResponseConverter};
 use std::{
     collections::BTreeMap,
@@ -71,7 +68,7 @@ use std::{
     sync::Arc,
 };
 use tokio::{runtime::Handle, sync::broadcast};
-use tracing::{trace, warn};
+use tracing::trace;
 
 /// Configuration for `RpcBlockchainProvider`
 #[derive(Debug, Clone)]
@@ -855,25 +852,8 @@ where
     N: Network,
     Node: NodeTypes,
 {
-    type Header = alloy_consensus::Header;
-    fn on_forkchoice_update_received(&self, _update: &ForkchoiceState) {
-        // No-op for RPC provider
-    }
-
     fn last_received_update_timestamp(&self) -> Option<std::time::Instant> {
         None
-    }
-
-    fn set_canonical_head(&self, _header: SealedHeader<Self::Header>) {
-        // No-op for RPC provider
-    }
-
-    fn set_safe(&self, _header: SealedHeader<Self::Header>) {
-        // No-op for RPC provider
-    }
-
-    fn set_finalized(&self, _header: SealedHeader<Self::Header>) {
-        // No-op for RPC provider
     }
 }
 
@@ -1191,11 +1171,6 @@ where
         self.state_root_with_updates(hashed_state).map(|(root, _)| root)
     }
 
-    fn state_root_from_nodes(&self, _input: TrieInput) -> Result<B256, ProviderError> {
-        warn!("state_root_from_nodes is not implemented and will return zero");
-        Ok(B256::ZERO)
-    }
-
     fn state_root_with_updates(
         &self,
         hashed_state: HashedPostState,
@@ -1214,14 +1189,6 @@ where
                 .await
                 .map_err(ProviderError::other)
         })
-    }
-
-    fn state_root_from_nodes_with_updates(
-        &self,
-        _input: TrieInput,
-    ) -> Result<(B256, TrieUpdates), ProviderError> {
-        warn!("state_root_from_nodes_with_updates is not implemented and will return zero");
-        Ok((B256::ZERO, TrieUpdates::default()))
     }
 }
 
@@ -1247,13 +1214,6 @@ where
         }
 
         Ok(results)
-    }
-
-    fn changed_storages_with_range(
-        &self,
-        _range: RangeInclusive<BlockNumber>,
-    ) -> Result<BTreeMap<Address, std::collections::BTreeSet<StorageKey>>, ProviderError> {
-        Ok(BTreeMap::new())
     }
 
     fn changed_storages_and_blocks_with_range(
@@ -1304,20 +1264,7 @@ where
     N: Network,
     Node: NodeTypes,
 {
-    fn proof(
-        &self,
-        _input: TrieInput,
-        _address: Address,
-        _slots: &[B256],
-    ) -> Result<AccountProof, ProviderError> {
-        Err(ProviderError::UnsupportedProvider)
-    }
-
-    fn multiproof(
-        &self,
-        _input: TrieInput,
-        _targets: reth_trie::MultiProofTargets,
-    ) -> Result<MultiProof, ProviderError> {
+    fn proof(&self, _address: Address, _slots: &[B256]) -> Result<AccountProof, ProviderError> {
         Err(ProviderError::UnsupportedProvider)
     }
 
@@ -1331,7 +1278,6 @@ where
 
     fn witness(
         &self,
-        _input: TrieInput,
         _target: HashedPostState,
         _mode: reth_trie::ExecutionWitnessMode,
     ) -> Result<Vec<alloy_primitives::Bytes>, ProviderError> {

@@ -187,14 +187,12 @@ impl RunRpcCompatTests {
                 })
             }
             Err(err) => {
-                // RPC error - build error response
+                let error =
+                    err.as_error_resp().ok_or_else(|| eyre!("RPC request failed: {err}"))?;
                 serde_json::json!({
                     "jsonrpc": "2.0",
                     "id": test_case.request.get("id").cloned().unwrap_or(Value::Null),
-                    "error": {
-                        "code": -32000, // Generic error code
-                        "message": err.to_string()
-                    }
+                    "error": error
                 })
             }
         };
@@ -216,11 +214,11 @@ impl RunRpcCompatTests {
                     return Err(eyre!("Expected success response but got neither result nor error"));
                 }
             }
-            (None, Some(_)) => {
-                // Expected error response - just check that we got an error
-                if actual_error.is_none() {
-                    return Err(eyre!("Expected error response but got success"));
-                }
+            (None, Some(expected)) => {
+                let actual =
+                    actual_error.ok_or_else(|| eyre!("Expected error response but got success"))?;
+                // Hive ignores error message wording, but the error code must match.
+                Self::compare_json_values(&actual["code"], &expected["code"], "error.code")?;
                 debug!("Both responses are errors (expected behavior)");
             }
             _ => {

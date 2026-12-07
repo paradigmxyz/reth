@@ -4,7 +4,9 @@ use crate::{
     backfill::{BackfillAction, BackfillSyncState},
     engine::{DownloadRequest, EngineApiEvent, FromEngine},
     tree::{
-        error::{InsertBlockFatalError, InsertBlockProcessingError, InsertPayloadError},
+        error::{
+            InsertBlockError, InsertBlockFatalError, InsertBlockProcessingError, InsertPayloadError,
+        },
         payload_validator::EngineValidator,
         BlockStatus, EngineApiTreeHandler, InsertPayloadOk, TreeAction, TreeEvent, WaitForCaches,
     },
@@ -17,11 +19,11 @@ use reth_errors::ProviderResult;
 use reth_evm::ConfigureEvm;
 use reth_network_p2p::full_block::SealedBlockWithAccessList;
 use reth_payload_primitives::{BuiltPayload, PayloadTypes};
-use reth_primitives_traits::NodePrimitives;
+use reth_primitives_traits::{NodePrimitives, SealedHeader};
 use reth_provider::{
-    BalProvider, BlockReader, ChangeSetReader, DatabaseProviderFactory, PruneCheckpointReader,
-    StageCheckpointReader, StateProviderFactory, StateReader, StorageChangeSetReader,
-    StorageSettingsCache,
+    BalProvider, BlockReader, ChangeSetReader, DatabaseProviderFactory, HeaderProvider,
+    PruneCheckpointReader, StageCheckpointReader, StateProviderFactory, StateReader,
+    StorageChangeSetReader, StorageSettingsCache,
 };
 use reth_stages_api::ControlFlow;
 use tracing::{debug, instrument, trace, warn};
@@ -92,8 +94,13 @@ where
     /// This will also do the necessary housekeeping of the in-memory state, this includes:
     ///  - removing all blocks below the backfill height
     ///  - moving the remaining canonical in-memory blocks to the non-canonical section
+    ///  - making the backfill block the canonical head
     ///
     /// In case backfill resulted in an unwind, this will remove all in-memory blocks.
+    ///
+    /// If the header of the backfill block is not found in the database, the in-memory blocks, the
+    /// canonical head and the persisted block stay as they are. An error reading it is returned
+    /// at the same point.
     pub(super) fn on_backfill_sync_finished(
         &mut self,
         ctrl: ControlFlow,
@@ -119,28 +126,30 @@ where
 
         // state house keeping after backfill sync
         // remove all executed blocks below the backfill height
-        let Some(backfill_num_hash) = self
-            .provider
-            .block_hash(backfill_height)?
-            .map(|hash| BlockNumHash { hash, number: backfill_height })
+        //
+        // The header is read from the database, because the provider prefers the canonical
+        // in-memory blocks, which can still hold a block that backfill replaced at this height.
+        let Some(backfill_head) =
+            self.provider.database_provider_ro()?.sealed_header(backfill_height)?
         else {
             debug!(target: "engine::tree", ?ctrl, "Backfill block not found");
             return Ok(())
         };
+        let backfill_num_hash = backfill_head.num_hash();
 
         if ctrl.is_unwind() {
             // the node reset so we need to clear everything above that height so that backfill
             // height is the new canonical block.
             self.state.set_pending_sparse_trie_prune(false);
             self.state.tree_state.set_canonical_head(backfill_num_hash);
-            self.canonical_in_memory_state_writer.clear_state();
+            self.canonical_in_memory_state_writer.clear_state(backfill_head);
         } else {
             // The in-memory state drops the blocks up to the backfill height and the blocks that
             // conflict with the backfill block. The other executed blocks stay in it, but none of
             // them is canonical.
             self.canonical_in_memory_state_writer.on_backfill_finished(
                 self.persistence_state.last_persisted_block.hash,
-                backfill_num_hash,
+                backfill_head,
             );
         }
 
@@ -151,21 +160,16 @@ where
         self.state.buffer.remove_old_blocks(backfill_height);
         self.purge_timing_stats(backfill_height, None);
 
-        if let Ok(Some(new_head)) = self.provider.sealed_header(backfill_height) {
-            // update the tracked chain height, after backfill sync both the canonical height and
-            // persisted height are the same
-            self.state.tree_state.set_canonical_head(new_head.num_hash());
-            self.persistence_state.finish(new_head.num_hash(), new_head.num_hash());
+        // update the tracked chain height, after backfill sync both the canonical height and
+        // persisted height are the same
+        self.state.tree_state.set_canonical_head(backfill_num_hash);
+        self.persistence_state.finish(backfill_num_hash, backfill_num_hash);
 
-            // update the tracked canonical head
-            self.canonical_in_memory_state_writer.set_canonical_head(new_head);
-
-            // If the pipeline reached the head of the syncing FCU, apply its safe and finalized
-            // blocks now that the head is canonical. An unwind must wait for a new FCU because the
-            // supplied sync target may have been invalidated.
-            if !ctrl.is_unwind() {
-                self.on_canonicalized_sync_target(backfill_num_hash.hash);
-            }
+        // If the pipeline reached the head of the syncing FCU, apply its safe and finalized
+        // blocks now that the head is canonical. An unwind must wait for a new FCU because the
+        // supplied sync target may have been invalidated.
+        if !ctrl.is_unwind() {
+            self.on_canonicalized_sync_target(backfill_num_hash.hash);
         }
 
         // check if we need to run backfill again by comparing the most recent backfill target
@@ -204,6 +208,12 @@ where
             return Ok(())
         };
 
+        // A head on a rejected block has nothing left to download.
+        let lowest_ancestor = self.lowest_buffered_ancestor_or(sync_target_state.head_block_hash);
+        if self.state.invalid_headers.get(&lowest_ancestor).is_some() {
+            return self.try_connect_buffered_blocks(self.state.tree_state.current_canonical_head)
+        }
+
         // Check if there are more blocks to sync between current head and FCU target
         if let Some(lowest_buffered) =
             self.state.buffer.lowest_ancestor(&sync_target_state.head_block_hash)
@@ -223,7 +233,7 @@ where
                 );
 
                 self.emit_event(EngineApiEvent::Download(
-                    DownloadRequest::block_range(lowest_buffered.parent_hash(), distance)
+                    DownloadRequest::block_range(lowest_buffered.parent_num_hash(), distance)
                         .with_access_lists(self.should_download_access_lists()),
                 ));
                 return Ok(());
@@ -462,7 +472,7 @@ where
             self.distance_from_local_tip(head.number, missing_parent.number)
         {
             trace!(target: "engine::tree", %distance, missing=?missing_parent, "downloading missing parent block range");
-            DownloadRequest::block_range(missing_parent.hash, distance)
+            DownloadRequest::block_range(missing_parent, distance)
         } else {
             trace!(target: "engine::tree", missing=?missing_parent, "downloading missing parent block");
             // This happens when the missing parent is on an outdated
@@ -570,5 +580,40 @@ where
             }
         }
         Ok(None)
+    }
+
+    /// Rejects the buffered children of `parent` that do not validate against it, after a range
+    /// download found `parent` at a number they do not imply.
+    pub(super) fn on_start_number_mismatch(&mut self, parent: SealedHeader<N::BlockHeader>) {
+        let children = self
+            .state
+            .buffer
+            .parent_to_child
+            .get(&parent.hash())
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        for hash in children {
+            if let Some(child) = self.state.buffer.block(&hash) &&
+                let Err(err) =
+                    self.consensus.validate_header_against_parent(child.sealed_header(), &parent)
+            {
+                // Descendants go back into the buffer, where the invalid child rejects them.
+                let mut blocks = self.state.buffer.remove_block_with_children(&hash).into_iter();
+                if let Some(child) = blocks.next() &&
+                    let Err(InsertBlockProcessingError::Fatal(fatal)) = self
+                        .on_insert_block_error(InsertBlockError::consensus_error(
+                            err,
+                            child.split().0,
+                        ))
+                {
+                    warn!(target: "engine::tree", %fatal, "fatal error occurred while rejecting buffered block");
+                }
+                for block in blocks {
+                    self.state.buffer.insert_block(block);
+                }
+            }
+        }
     }
 }
