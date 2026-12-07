@@ -34,6 +34,16 @@ impl<N: NodeTypesWithDB> DbTool<N> {
     /// [`ListFilter`] can be used to further
     /// filter down the desired results. (eg. List only rows which include `0xd3adbeef`)
     pub fn list<T: Table>(&self, filter: &ListFilter) -> Result<(Vec<TableRow<T>>, usize)> {
+        self.list_page::<T>(filter, 0)
+    }
+
+    /// Lists rows after skipping `filter.skip` raw entries and then `skip_matches` matching rows.
+    /// The returned count includes matching rows skipped within the filtered result.
+    pub fn list_page<T: Table>(
+        &self,
+        filter: &ListFilter,
+        skip_matches: usize,
+    ) -> Result<(Vec<TableRow<T>>, usize)> {
         let bmb = Rc::new(BMByte::from(&filter.search));
         if bmb.is_none() && filter.has_search() {
             eyre::bail!("Invalid search.");
@@ -59,8 +69,8 @@ impl<N: NodeTypesWithDB> DbTool<N> {
                         return None
                     }
 
-                    let result = || {
-                        if filter.only_count {
+                    let result = |hits: usize| {
+                        if hits <= skip_matches || filter.only_count {
                             return None
                         }
                         Some((
@@ -75,12 +85,12 @@ impl<N: NodeTypesWithDB> DbTool<N> {
                                 searcher.find_first_in(&key).is_some()
                             {
                                 hits += 1;
-                                return result()
+                                return result(hits)
                             }
                         }
                         None => {
                             hits += 1;
-                            return result()
+                            return result(hits)
                         }
                     }
                 }
@@ -194,5 +204,41 @@ impl ListFilter {
     pub const fn update_page(&mut self, skip: usize, len: usize) {
         self.skip = skip;
         self.len = len;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reth_db_api::tables::CanonicalHeaders;
+    use reth_provider::test_utils::create_test_provider_factory;
+
+    #[test]
+    fn pages_skip_matching_rows_in_walk_order() {
+        let tool = DbTool::new(create_test_provider_factory()).unwrap();
+        let tx = tool.provider_factory.db_ref().tx_mut().unwrap();
+        for number in 1..=12 {
+            tx.put::<CanonicalHeaders>(number, [if number % 3 == 0 { 0xff } else { 0 }; 32].into())
+                .unwrap();
+        }
+        tx.commit().unwrap();
+
+        let mut filter = ListFilter {
+            skip: 0,
+            len: 2,
+            search: vec![0xff],
+            min_row_size: 0,
+            min_key_size: 0,
+            min_value_size: 0,
+            reverse: false,
+            only_count: false,
+        };
+        for (reverse, expected) in [(false, [3, 6, 9, 12]), (true, [12, 9, 6, 3])] {
+            filter.reverse = reverse;
+            let mut rows = tool.list_page::<CanonicalHeaders>(&filter, 0).unwrap().0;
+            rows.extend(tool.list_page::<CanonicalHeaders>(&filter, 2).unwrap().0);
+            assert_eq!(rows.iter().map(|(number, _)| *number).collect::<Vec<_>>(), expected);
+            assert!(tool.list_page::<CanonicalHeaders>(&filter, 4).unwrap().0.is_empty());
+        }
     }
 }

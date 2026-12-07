@@ -85,7 +85,7 @@ impl<'a> DbListTUI<'a> {
         self.list_state.select(Some(
             self.list_state
                 .selected()
-                .map(|i| if i >= self.entries.len() - 1 { 0 } else { i + 1 })
+                .map(|i| if i >= self.entries.len().saturating_sub(1) { 0 } else { i + 1 })
                 .unwrap_or(0),
         ));
     }
@@ -95,7 +95,7 @@ impl<'a> DbListTUI<'a> {
         self.list_state.select(Some(
             self.list_state
                 .selected()
-                .map(|i| if i == 0 { self.entries.len() - 1 } else { i - 1 })
+                .map(|i| if i == 0 { self.entries.len().saturating_sub(1) } else { i - 1 })
                 .unwrap_or(0),
         ));
     }
@@ -106,7 +106,7 @@ impl<'a> DbListTUI<'a> {
 
     /// Fetch the next page of items
     fn next_page(&mut self) {
-        if self.skip + self.count < self.total_entries {
+        if self.skip.saturating_add(self.count) < self.total_entries {
             self.skip += self.count;
             self.fetch_page();
         }
@@ -122,7 +122,7 @@ impl<'a> DbListTUI<'a> {
 
     /// Go to a specific page.
     fn go_to_page(&mut self, page: usize) {
-        self.skip = (self.count * page).min(self.total_entries - self.count);
+        self.skip = self.count * page.min(self.total_entries.saturating_sub(1) / self.count);
         self.fetch_page();
     }
 
@@ -265,7 +265,7 @@ fn ui(f: &mut Frame<'_>, app: &mut DbListTUI<'_>) {
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(outer_chunks[0]);
 
-        let key_length = format!("{}", (app.skip + app.count).saturating_sub(1)).len();
+        let key_length = format!("{}", app.skip.saturating_add(app.count).saturating_sub(1)).len();
 
         let formatted_keys = app
             .entries
@@ -307,7 +307,7 @@ fn ui(f: &mut Frame<'_>, app: &mut DbListTUI<'_>) {
         ),
         ViewMode::GoToPage => Paragraph::new(format!(
             "Go to page (max {}): {}",
-            app.total_entries / app.count,
+            app.total_entries.saturating_sub(1) / app.count,
             app.input
         )),
     }
