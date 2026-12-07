@@ -139,8 +139,8 @@ pub const PENDING_TX_LISTENER_BUFFER_SIZE: usize = 2048;
 /// Bound on number of new transactions from `reth_network::TransactionsManager` to buffer.
 pub const NEW_TX_LISTENER_BUFFER_SIZE: usize = 1024;
 
-/// Blobs after which one eth/72 response reads no more sidecars. The transaction that crosses it
-/// is still read, so a response can read a few more.
+/// Served blobs after which one eth/72 response reads no more sidecars. Failed reads have their
+/// own budget of the same size. The transaction that crosses either is still read.
 pub const MAX_SIDECAR_BLOBS_SERVE: usize = 128;
 
 const BLOB_SIDECAR_LISTENER_BUFFER_SIZE: usize = 512;
@@ -435,19 +435,18 @@ where
     {
         let transactions = self.get_all_propagatable(tx_hashes);
         let mut size = 0;
-        let mut blobs = 0;
+        let (mut served, mut failed) = (0, 0);
         for transaction in transactions {
-            // Counted before the read, so sidecars that can't be served count too.
+            let blobs = transaction.transaction.blob_versioned_hashes().map_or(0, |h| h.len());
             if encoding == BlobSidecarEncoding::WithoutBlobs &&
-                let Some(hashes) = transaction.transaction.blob_versioned_hashes()
+                blobs > 0 &&
+                served.max(failed) >= MAX_SIDECAR_BLOBS_SERVE
             {
-                if blobs >= MAX_SIDECAR_BLOBS_SERVE {
-                    break
-                }
-                blobs += hashes.len();
+                break
             }
             let encoded_len = transaction.encoded_length();
             let Some(pooled) = self.to_pooled_transaction(transaction, encoding) else {
+                failed += blobs;
                 continue;
             };
 
@@ -455,6 +454,8 @@ where
                 BlobSidecarEncoding::WithBlobs => encoded_len,
                 BlobSidecarEncoding::WithoutBlobs => pooled.encode_2718_len(),
             };
+            // Only served blobs count toward the cap, so the requester can tell it was reached.
+            served += blobs;
             out.push(pooled.into_inner());
 
             if limit.exceeds(size) {
@@ -2558,7 +2559,7 @@ mod tests {
         };
         let read = MAX_SIDECAR_BLOBS_SERVE.div_ceil(blobs);
         let mut hashes = vec![with_sidecar(&legacy)];
-        hashes.extend((1..=read).map(|_| with_sidecar(&sidecar)));
+        hashes.extend((0..=read).map(|_| with_sidecar(&sidecar)));
         hashes.push(add(ValidTransaction::new(MockTransaction::eip1559(), None)));
 
         let served = pool
@@ -2570,8 +2571,20 @@ mod tests {
             .iter()
             .map(|tx| *tx.hash())
             .collect::<Vec<_>>();
-        // The response stops at the cap, so it stays a prefix the fetcher reads as truncated.
-        assert_eq!(served, hashes[1..read]);
+        // The unservable legacy sidecar doesn't count, so the served blobs reach the cap.
+        assert_eq!(served, hashes[1..=read]);
+        assert_eq!(pool.blob_store().reads.load(Ordering::Relaxed), read + 1);
+
+        // Failed reads stop at their own budget.
+        let failed = (0..=read).map(|_| with_sidecar(&legacy)).collect();
+        pool.blob_store().reads.store(0, Ordering::Relaxed);
+        assert!(pool
+            .get_pooled_transaction_elements(
+                failed,
+                GetPooledTransactionLimit::None,
+                BlobSidecarEncoding::WithoutBlobs,
+            )
+            .is_empty());
         assert_eq!(pool.blob_store().reads.load(Ordering::Relaxed), read);
     }
 

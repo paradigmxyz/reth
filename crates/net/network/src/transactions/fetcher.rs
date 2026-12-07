@@ -2148,9 +2148,10 @@ mod tests {
         rig.announce(peer_a, &hashes);
         rig.dispatch();
 
-        // Fewer than half are served, but the blob cap keeps the tail retryable.
-        rig.respond(peer_a, txs[..served].to_vec());
-        assert_eq!(rig.fetcher.queued_hashes(&peer_a), hashes[served..]);
+        // Fewer than half are served, with a skipped sidecar, but the blob cap keeps the tail.
+        rig.respond(peer_a, txs[1..=served].to_vec());
+        assert!(rig.fetcher.candidate_peers(&hashes[0]).is_empty());
+        assert_eq!(rig.fetcher.queued_hashes(&peer_a), hashes[served + 1..]);
     }
 
     #[test]
