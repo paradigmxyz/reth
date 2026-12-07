@@ -1,6 +1,7 @@
 use crate::{
     error::{Eip4844PoolTransactionError, InvalidPoolTransactionError},
     identifier::{SenderId, TransactionId},
+    ordering::effective_tip_per_gas_with_blob_fee,
     pool::pending::PendingTransaction,
     PoolTransaction, Priority, TransactionOrdering, ValidPoolTransaction,
 };
@@ -68,7 +69,14 @@ impl<T: TransactionOrdering> Iterator for BestTransactionsWithFees<T> {
                 best.transaction
                     .max_fee_per_blob_gas()
                     .is_none_or(|fee| fee >= self.base_fee_per_blob_gas as u128);
-            if best.transaction.max_fee_per_gas() >= self.base_fee as u128 && blob_fee_satisfied {
+            if effective_tip_per_gas_with_blob_fee(
+                &best.transaction,
+                self.base_fee,
+                self.base_fee_per_blob_gas.into(),
+            )
+            .is_some() &&
+                blob_fee_satisfied
+            {
                 return Some(best);
             }
             crate::traits::BestTransactions::mark_invalid(

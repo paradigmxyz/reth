@@ -382,11 +382,18 @@ impl<T> ExecutionOutcome<T> {
     ///
     /// This method filters the accounts to return only those that have undergone changes
     /// and maps them into `ChangedAccount` instances, which include the address, nonce, and
-    /// balance.
+    /// balance. Deleted accounts are reported with zero nonce and balance.
     pub fn changed_accounts(&self) -> impl Iterator<Item = ChangedAccount> + '_ {
-        self.accounts_iter().filter_map(|(addr, acc)| acc.map(|acc| (addr, acc))).map(
-            |(address, acc)| ChangedAccount { address, nonce: acc.nonce, balance: acc.balance },
-        )
+        self.bundle_accounts_iter().filter_map(|(address, account)| {
+            if account.info.is_none() && account.original_info.is_none() {
+                return None;
+            }
+            Some(ChangedAccount {
+                address,
+                nonce: account.info.as_ref().map_or(0, |acc| acc.nonce),
+                balance: account.info.as_ref().map_or(U256::ZERO, |acc| acc.balance),
+            })
+        })
     }
 }
 
@@ -922,6 +929,7 @@ mod tests {
         let address1 = Address::random();
         let address2 = Address::random();
         let address3 = Address::random();
+        let deleted = Address::random();
 
         // Set up account info with some changes
         let account_info1 = AccountInfo {
@@ -970,6 +978,19 @@ mod tests {
                 status: Default::default(),
             },
         );
+        bundle_state.state.insert(
+            deleted,
+            BundleAccount {
+                info: None,
+                original_info: Some(AccountInfo {
+                    nonce: 3,
+                    balance: U256::from(300),
+                    ..Default::default()
+                }),
+                storage: Default::default(),
+                status: Default::default(),
+            },
+        );
 
         let execution_outcome: ExecutionOutcome = ExecutionOutcome {
             bundle: bundle_state,
@@ -982,7 +1003,12 @@ mod tests {
         let changed_accounts: Vec<ChangedAccount> = execution_outcome.changed_accounts().collect();
 
         // Assert that the changed accounts match the expected ones
-        assert_eq!(changed_accounts.len(), 2);
+        assert_eq!(changed_accounts.len(), 3);
+        assert!(changed_accounts.contains(&ChangedAccount {
+            address: deleted,
+            nonce: 0,
+            balance: U256::ZERO
+        }));
 
         assert!(changed_accounts.contains(&ChangedAccount {
             address: address1,

@@ -2,9 +2,11 @@
 
 use crate::{
     identifier::{SenderId, TransactionId},
+    ordering::effective_tip_per_gas_with_blob_fee,
     pool::{
         best::{BestTransactions, BestTransactionsWithFees},
         size::SizeTracker,
+        txpool::PendingFees,
     },
     Priority, SubPoolLimit, TransactionOrdering, ValidPoolTransaction,
 };
@@ -27,6 +29,8 @@ use tokio::sync::broadcast;
 pub struct PendingPool<T: TransactionOrdering> {
     /// How to order transactions.
     ordering: T,
+    /// Fees used to compute the cached priorities.
+    pending_fees: PendingFees,
     /// Keeps track of transactions inserted in the pool.
     ///
     /// This way we can determine when transactions were submitted to the pool.
@@ -61,6 +65,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
         let (new_transaction_notifier, _) = broadcast::channel(buffer_capacity);
         Self {
             ordering,
+            pending_fees: Default::default(),
             submission_id: 0,
             by_id: Default::default(),
             independent_transactions: Default::default(),
@@ -141,7 +146,11 @@ impl<T: TransactionOrdering> PendingPool<T> {
         let mut best = self.best();
         for (submission_id, tx) in (self.submission_id + 1..).zip(unlocked) {
             debug_assert!(!best.all.contains_key(tx.id()), "transaction already included");
-            let priority = self.ordering.priority(&tx.transaction, base_fee);
+            let priority = self.ordering.priority_with_blob_fee(
+                &tx.transaction,
+                base_fee,
+                base_fee_per_blob_gas.into(),
+            );
             let tx_id = *tx.id();
             let transaction = PendingTransaction { submission_id, transaction: tx, priority };
             if best.ancestor(&tx_id).is_none() {
@@ -173,16 +182,23 @@ impl<T: TransactionOrdering> PendingPool<T> {
         &mut self,
         blob_fee: u128,
     ) -> Vec<Arc<ValidPoolTransaction<T::Transaction>>> {
+        self.pending_fees.blob_fee = blob_fee;
         // Create a collection for removed transactions.
         let mut removed = Vec::new();
 
         // Drain and iterate over all transactions.
         let mut transactions_iter = self.clear_transactions().into_iter().peekable();
         let mut highest: Option<TransactionId> = None;
-        while let Some((id, tx)) = transactions_iter.next() {
+        while let Some((id, mut tx)) = transactions_iter.next() {
             self.flush_highest_nonce(&mut highest, Some(id.sender));
             if tx.transaction.is_blob_transaction() &&
-                tx.transaction.max_fee_per_blob_gas() < Some(blob_fee)
+                (tx.transaction.max_fee_per_blob_gas() < Some(blob_fee) ||
+                    effective_tip_per_gas_with_blob_fee(
+                        &tx.transaction.transaction,
+                        self.pending_fees.base_fee,
+                        blob_fee,
+                    )
+                    .is_none())
             {
                 // Add this tx to the removed collection since it no longer satisfies the blob fee
                 // condition. Decrease the total pool size.
@@ -198,6 +214,11 @@ impl<T: TransactionOrdering> PendingPool<T> {
                     transactions_iter.next();
                 }
             } else {
+                tx.priority = self.ordering.priority_with_blob_fee(
+                    &tx.transaction.transaction,
+                    self.pending_fees.base_fee,
+                    blob_fee,
+                );
                 self.size_of += tx.transaction.size();
                 if highest.is_none() {
                     // first kept transaction of this sender, hence the independent one
@@ -225,6 +246,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
         &mut self,
         base_fee: u64,
     ) -> Vec<Arc<ValidPoolTransaction<T::Transaction>>> {
+        self.pending_fees.base_fee = base_fee;
         // Create a collection for removed transactions.
         let mut removed = Vec::new();
 
@@ -233,7 +255,13 @@ impl<T: TransactionOrdering> PendingPool<T> {
         let mut highest: Option<TransactionId> = None;
         while let Some((id, mut tx)) = transactions_iter.next() {
             self.flush_highest_nonce(&mut highest, Some(id.sender));
-            if tx.transaction.max_fee_per_gas() < base_fee as u128 {
+            if effective_tip_per_gas_with_blob_fee(
+                &tx.transaction.transaction,
+                base_fee,
+                self.pending_fees.blob_fee,
+            )
+            .is_none()
+            {
                 // Add this tx to the removed collection since it no longer satisfies the base fee
                 // condition. Decrease the total pool size.
                 removed.push(Arc::clone(&tx.transaction));
@@ -249,7 +277,11 @@ impl<T: TransactionOrdering> PendingPool<T> {
                 }
             } else {
                 // Re-insert the transaction with new priority.
-                tx.priority = self.ordering.priority(&tx.transaction.transaction, base_fee);
+                tx.priority = self.ordering.priority_with_blob_fee(
+                    &tx.transaction.transaction,
+                    base_fee,
+                    self.pending_fees.blob_fee,
+                );
 
                 self.size_of += tx.transaction.size();
                 if highest.is_none() {
@@ -332,7 +364,12 @@ impl<T: TransactionOrdering> PendingPool<T> {
         let tx_id = *tx.id();
 
         let submission_id = self.next_id();
-        let priority = self.ordering.priority(&tx.transaction, base_fee);
+        self.pending_fees.base_fee = base_fee;
+        let priority = self.ordering.priority_with_blob_fee(
+            &tx.transaction,
+            base_fee,
+            self.pending_fees.blob_fee,
+        );
         let tx = PendingTransaction { submission_id, transaction: tx, priority };
 
         self.update_independents_and_highest_nonces(&tx);

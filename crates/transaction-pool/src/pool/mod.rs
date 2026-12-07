@@ -86,8 +86,8 @@ use crate::{
     validate::{
         FrameDependencies, TransactionValidationOutcome, ValidPoolTransaction, ValidTransaction,
     },
-    CanonicalStateUpdate, EthPoolTransaction, PoolConfig, SubPoolLimit, TransactionOrdering,
-    TransactionValidator,
+    CanonicalStateUpdate, EthPoolTransaction, PoolConfig, PoolUpdateKind, SubPoolLimit,
+    TransactionOrdering, TransactionValidator,
 };
 use alloy_consensus::Transaction;
 
@@ -103,7 +103,7 @@ use alloy_eips::{
     eip2718::Encodable2718,
     eip7594::{BlobSidecarEncoding, BlobTransactionSidecarVariant},
 };
-use reth_primitives_traits::Recovered;
+use reth_primitives_traits::{AlloyBlockHeader, Recovered};
 use rustc_hash::FxHashMap;
 use std::{
     fmt,
@@ -219,7 +219,7 @@ where
     ///
     /// This will also notify subscribers about any transactions that were promoted to the pending
     /// pool due to fee changes.
-    /// A head change withdraws public frames until [`Self::revalidate_frame_transactions`] runs.
+    /// Affected public frames wait here until [`Self::revalidate_frame_transactions`] runs.
     pub fn set_block_info(&self, info: BlockInfo) {
         let outcome = {
             let mut pool = self.pool.write();
@@ -580,7 +580,7 @@ where
     }
 
     /// Updates the entire pool after a new block was executed.
-    /// Public frames are withdrawn atomically with advancing the canonical head.
+    /// Affected public frames are withdrawn atomically with advancing the canonical head.
     pub fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, V::Block>) {
         trace!(target: "txpool", ?update, "updating pool on canonical state change");
 
@@ -588,15 +588,34 @@ where
         let CanonicalStateUpdate {
             new_tip, changed_accounts, mined_transactions, update_kind, ..
         } = update;
+        let rules_changed = self.validator.frame_validation_rules_changed(new_tip);
         self.validator.on_new_head_block(new_tip);
 
+        let dependencies = FrameDependencies {
+            accounts: changed_accounts.iter().map(|account| account.address).collect(),
+            ..Default::default()
+        };
         let changed_senders = self.changed_senders(changed_accounts.into_iter());
 
         // update the pool
         let outcome = {
             let mut pool = self.pool.write();
-            // Recheck fork-dependent wire validity even when no selected nonce changed.
-            let affected = pool.frame_transaction_hashes();
+            let previous = pool.block_info();
+            let affected = if rules_changed ||
+                update_kind == PoolUpdateKind::Reorg ||
+                new_tip.parent_hash() != previous.last_seen_block_hash ||
+                new_tip.gas_limit() != previous.block_gas_limit
+            {
+                pool.frame_transaction_hashes()
+            } else {
+                pool.affected_frame_transactions(
+                    &dependencies,
+                    new_tip.timestamp(),
+                    new_tip.slot_number().and_then(|slot| slot.checked_add(1)),
+                )
+                .into_iter()
+                .collect()
+            };
             let mut queue = self.frame_revalidation.lock();
             let mut discarded = Vec::new();
             for hash in &mined_transactions {
@@ -2426,6 +2445,7 @@ mod tests {
     struct FrameRevalidationValidator {
         outcomes: Mutex<VecDeque<TransactionValidationOutcome<EthPooledTransaction>>>,
         gate: Mutex<Option<oneshot::Receiver<()>>>,
+        rules_changed: AtomicBool,
     }
 
     impl TransactionValidator for FrameRevalidationValidator {
@@ -2442,6 +2462,10 @@ mod tests {
                 gate.await.unwrap();
             }
             self.outcomes.lock().pop_front().expect("one scripted validation per maintenance pass")
+        }
+
+        fn frame_validation_rules_changed(&self, _: &SealedBlock<Self::Block>) -> bool {
+            self.rules_changed.load(Ordering::Relaxed)
         }
     }
 
@@ -2571,6 +2595,74 @@ mod tests {
                 std::mem::size_of::<RecentRootDependency>();
         assert_eq!(transaction.size(), original_size + allocation);
         assert_eq!(transaction.encoded_length(), wire_size);
+    }
+
+    #[test]
+    fn canonical_updates_only_withdraw_affected_frames_unless_rules_or_chain_change() {
+        for reason in ["unrelated", "helper", "rules", "reorg", "drift", "gas limit"] {
+            let pool = PoolInner::new(
+                FrameRevalidationValidator::default(),
+                CoinbaseTipOrdering::default(),
+                InMemoryBlobStore::default(),
+                PoolConfig::default(),
+            );
+            let helper = Address::repeat_byte(0x42);
+            for sender in [1, 2] {
+                let mut transaction = frame_revalidation_transaction(
+                    B256::ZERO,
+                    100,
+                    Address::repeat_byte(sender),
+                    0,
+                );
+                if sender == 1 {
+                    Arc::make_mut(transaction.frame_validation.as_mut().unwrap())
+                        .dependencies
+                        .code
+                        .push(helper);
+                }
+                pool.add_transactions(
+                    TransactionOrigin::External,
+                    [frame_revalidation_outcome(transaction, B256::ZERO)],
+                )
+                .pop()
+                .unwrap()
+                .unwrap();
+            }
+            pool.validator.rules_changed.store(reason == "rules", Ordering::Relaxed);
+            let previous = pool.block_info();
+            let mut block = reth_ethereum_primitives::Block::default();
+            block.header.number = 1;
+            block.header.parent_hash = if reason == "drift" {
+                B256::repeat_byte(9)
+            } else {
+                previous.last_seen_block_hash
+            };
+            block.header.gas_limit = previous.block_gas_limit + u64::from(reason == "gas limit");
+            let new_tip = SealedBlock::seal_slow(block);
+            pool.on_canonical_state_change(CanonicalStateUpdate {
+                new_tip: &new_tip,
+                pending_block_base_fee: previous.pending_basefee,
+                pending_block_blob_fee: previous.pending_blob_fee,
+                changed_accounts: vec![ChangedAccount {
+                    address: if reason == "helper" { helper } else { Address::repeat_byte(3) },
+                    nonce: 0,
+                    balance: U256::MAX,
+                }],
+                mined_transactions: vec![],
+                update_kind: if reason == "reorg" {
+                    PoolUpdateKind::Reorg
+                } else {
+                    PoolUpdateKind::Commit
+                },
+            });
+            let affected = match reason {
+                "unrelated" => 0,
+                "helper" => 1,
+                _ => 2,
+            };
+            assert_eq!(pool.frame_revalidation.lock().snapshot().len(), affected, "{reason}");
+            assert_eq!(pool.pool.read().frame_transaction_hashes().len(), 2 - affected, "{reason}");
+        }
     }
 
     #[tokio::test]
@@ -2826,7 +2918,11 @@ mod tests {
                         new_tip: &new_tip,
                         pending_block_base_fee: pool.block_info().pending_basefee,
                         pending_block_blob_fee: pool.block_info().pending_blob_fee,
-                        changed_accounts: vec![],
+                        changed_accounts: vec![ChangedAccount {
+                            address: new.sender(),
+                            nonce: 1,
+                            balance: U256::MAX,
+                        }],
                         mined_transactions: vec![],
                         update_kind: PoolUpdateKind::Commit,
                     });

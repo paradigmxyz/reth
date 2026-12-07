@@ -317,6 +317,10 @@ where
     fn on_new_head_block(&self, new_tip_block: &SealedBlock<Self::Block>) {
         self.validator.on_new_head_block(new_tip_block)
     }
+
+    fn frame_validation_rules_changed(&self, new_tip_block: &SealedBlock<Self::Block>) -> bool {
+        self.validator.frame_validation_rules_changed(new_tip_block)
+    }
 }
 
 /// Decrements the pending-send count even if the send future is cancelled.

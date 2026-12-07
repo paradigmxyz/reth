@@ -442,7 +442,8 @@ pub trait EstimateCall: Call {
                     this.prepare_call_env(evm_env, request.clone(), &mut db, overrides)?;
                 request.as_mut().nonce.get_or_insert_with(|| tx.nonce());
                 let mut probes = 0;
-                let mut probe = |candidate, last_frame, probes: &mut usize| {
+                let mut work_remaining = combined_cap.saturating_mul(MAX_FRAME_GAS_WORK_MULTIPLIER);
+                let mut probe = |candidate, last_frame, probes: &mut usize, work_remaining: &mut u64| {
                     if is_cancelled() {
                         return Err(EthApiError::InternalEthError.into());
                     }
@@ -451,9 +452,23 @@ pub trait EstimateCall: Call {
                     }
                     *probes += 1;
                     let tx = this.converter().tx_env(candidate, &env)?;
+                    let frame = tx.frame_transaction().ok_or_else(|| invalid("missing frame transaction"))?;
+                    let gas = FrameGas::calculate(frame, env.version())
+                        .map_err(reth_evm::execute::map_handler_error)
+                        .map_err(Self::Error::from_evm_err)?;
+                    if gas.maximum > work_remaining.saturating_sub(combined_cap) {
+                        return Err(invalid("frame gas estimation exceeded its work budget"));
+                    }
+                    *work_remaining -= gas.maximum;
                     let mut inspector = FrameGasProbe::new(frame_count);
                     let mut evm = this.evm_config().evm_with_env(&mut db, env.clone());
                     let result = evm.transact_result_with_inspector(&tx, &mut inspector);
+                    // Completed failing frames emit receipts too. Before the first receipt, keep
+                    // the full reservation charged rather than assuming no work occurred.
+                    if result.is_ok() || inspector.completed_frames != 0 {
+                        let used = gas.intrinsic.saturating_add(inspector.gas_used);
+                        *work_remaining = work_remaining.saturating_add(gas.maximum.saturating_sub(used));
+                    }
                     let frame_error = match result {
                         Ok(_) => None,
                         Err(error)
@@ -507,7 +522,7 @@ pub trait EstimateCall: Call {
                         ));
                     }
                 }
-                let (feasible_seed, _) = probe(seed.clone(), frame_count - 1, &mut probes)?;
+                let (feasible_seed, _) = probe(seed.clone(), frame_count - 1, &mut probes, &mut work_remaining)?;
                 if feasible_seed {
                     request = seed;
                 }
@@ -542,7 +557,7 @@ pub trait EstimateCall: Call {
                         }
                         // Each dimension starts at its own bound. The final reservation must fit
                         // the combined cap after both dimensions have been minimized.
-                        let (succeeds, error) = probe(request.clone(), index, &mut probes)?;
+                        let (succeeds, error) = probe(request.clone(), index, &mut probes, &mut work_remaining)?;
                         if !succeeds {
                             return Err(error.map_or_else(
                                 || invalid("frame transaction does not succeed within the gas cap"),
@@ -551,6 +566,18 @@ pub trait EstimateCall: Call {
                         }
                     }
                     let last_frame = if feasible_seed { frame_count - 1 } else { index };
+                    if state_missing && probes < MAX_FRAME_GAS_PROBES &&
+                        (!feasible_seed || work_remaining > combined_cap.saturating_mul(2))
+                    {
+                        let mut candidate = request.clone();
+                        let frame = candidate.as_mut().frames.as_mut()
+                            .and_then(|frames| frames.get_mut(index))
+                            .ok_or(EthApiError::InternalEthError)?;
+                        frame.state_gas = Some(0);
+                        if probe(candidate.clone(), last_frame, &mut probes, &mut work_remaining)?.0 {
+                            request = candidate;
+                        }
+                    }
                     for state in [false, true] {
                         if !missing.contains(&(index, state)) {
                             continue;
@@ -563,7 +590,10 @@ pub trait EstimateCall: Call {
                         let mut high = if state { frame.state_gas } else { frame.execution_gas }
                             .ok_or(EthApiError::InternalEthError)?;
                         let mut low = 0;
-                        while low < high && probes < MAX_FRAME_GAS_PROBES {
+                        // Keep room for another bound probe, a zero-state check and final verification.
+                        while low < high && probes < MAX_FRAME_GAS_PROBES &&
+                            work_remaining > combined_cap.saturating_mul(4)
+                        {
                             let middle = low + (high - low) / 2;
                             let mut candidate = request.clone();
                             let frame = candidate
@@ -577,7 +607,7 @@ pub trait EstimateCall: Call {
                             } else {
                                 frame.execution_gas = Some(middle);
                             }
-                            if probe(candidate, last_frame, &mut probes)?.0 {
+                            if probe(candidate, last_frame, &mut probes, &mut work_remaining)?.0 {
                                 high = middle;
                             } else {
                                 low = middle + 1;
@@ -709,16 +739,20 @@ pub fn update_estimated_gas_range<EvmTypes: evm2::EvmTypes>(
 }
 
 const MAX_FRAME_GAS_PROBES: usize = 512;
+// Includes one final verification run; the caller's eventual execution has its own RPC gas cap.
+const MAX_FRAME_GAS_WORK_MULTIPLIER: u64 = 16;
 
 /// Tracks executed frame outcomes even when a VERIFY failure rejects the transaction.
 #[derive(Debug)]
 struct FrameGasProbe {
     frames: Vec<bool>,
+    gas_used: u64,
+    completed_frames: usize,
 }
 
 impl FrameGasProbe {
     fn new(frame_count: usize) -> Self {
-        Self { frames: vec![false; frame_count] }
+        Self { frames: vec![false; frame_count], gas_used: 0, completed_frames: 0 }
     }
 
     fn succeeded_through(&self, last_frame: usize) -> bool {
@@ -736,6 +770,11 @@ impl<T: EvmTypes> Inspector<T> for FrameGasProbe {
         _: &mut T::Host<'_>,
     ) {
         let success = receipt.status == FrameStatus::Success && stop.is_success();
+        self.completed_frames += 1;
+        self.gas_used = self
+            .gas_used
+            .saturating_add(receipt.gas_used.execution)
+            .saturating_add(receipt.gas_used.state);
         if let Some(frame) = self.frames.get_mut(index) {
             *frame = success;
         }

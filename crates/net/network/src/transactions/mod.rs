@@ -82,7 +82,10 @@ use reth_primitives_traits::{InMemorySize, SignedTransaction};
 use reth_tokio_util::EventStream;
 use reth_transaction_pool::{
     blobstore::BlobCellAvailability,
-    error::{PoolError, PoolResult},
+    error::{
+        Eip8141PoolTransactionError, InvalidPoolTransactionError, PoolError, PoolErrorKind,
+        PoolResult,
+    },
     AddedTransactionOutcome, GetPooledTransactionLimit, PoolTransaction, PropagateKind,
     PropagatedTransactions, TransactionPool, ValidPoolTransaction,
 };
@@ -104,6 +107,10 @@ use tracing::{debug, trace};
 /// Resolves with the result of each transaction import.
 pub type PoolImportFuture =
     Pin<Box<dyn Future<Output = Vec<PoolResult<AddedTransactionOutcome>>> + Send + 'static>>;
+
+type HeadPoolImportFuture = Pin<
+    Box<dyn Future<Output = (B256, Vec<PoolResult<AddedTransactionOutcome>>)> + Send + 'static>,
+>;
 
 /// Api to interact with [`TransactionsManager`] task.
 ///
@@ -374,11 +381,14 @@ pub struct TransactionsManager<Pool, N: NetworkPrimitives = EthNetworkPrimitives
     /// Once the new transaction reaches the __pending__ state it will be emitted by the pool via
     /// [`TransactionPool::pending_transactions_listener`] and arrive at the `pending_transactions`
     /// receiver.
-    pool_imports: FuturesUnordered<PoolImportFuture>,
+    pool_imports: FuturesUnordered<HeadPoolImportFuture>,
     /// Stats on pending pool imports that help the node self-monitor.
     pending_pool_imports_info: PendingPoolImportsInfo,
     /// Bad imports.
     bad_imports: LruCache<TxHash, FbBuildHasher<32>>,
+    /// Public-prefix rejections, reusable only against the same canonical head.
+    policy_rejections: LruCache<TxHash, FbBuildHasher<32>>,
+    policy_rejection_head: B256,
     /// All the connected peers.
     peers: HashMap<PeerId, PeerMetadata<N>, FbBuildHasher<64>>,
     /// Send half for the command channel.
@@ -478,6 +488,11 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             pool_imports: Default::default(),
             pending_pool_imports_info,
             bad_imports: LruCache::with_hasher(DEFAULT_MAX_COUNT_BAD_IMPORTS, Default::default()),
+            policy_rejections: LruCache::with_hasher(
+                DEFAULT_MAX_COUNT_BAD_IMPORTS,
+                Default::default(),
+            ),
+            policy_rejection_head: B256::ZERO,
             peers: Default::default(),
             command_tx,
             command_rx: UnboundedReceiverStream::new(command_rx),
@@ -685,16 +700,41 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
 
 impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
     /// Processes a batch import results.
-    fn on_batch_import_result(&mut self, batch_results: Vec<PoolResult<AddedTransactionOutcome>>) {
+    fn on_batch_import_result(
+        &mut self,
+        (head, batch_results): (B256, Vec<PoolResult<AddedTransactionOutcome>>),
+    ) {
+        self.refresh_policy_rejection_head();
         for res in batch_results {
             match res {
                 Ok(AddedTransactionOutcome { hash, .. }) => {
                     self.on_good_import(hash);
                 }
                 Err(err) => {
+                    if head == self.policy_rejection_head &&
+                        matches!(
+                            &err.kind,
+                            PoolErrorKind::InvalidTransaction(
+                                InvalidPoolTransactionError::Eip8141(
+                                    Eip8141PoolTransactionError::PublicMempoolPolicy(_)
+                                )
+                            )
+                        )
+                    {
+                        self.policy_rejections.insert(err.hash);
+                    }
                     self.on_bad_import(err);
                 }
             }
+        }
+    }
+
+    fn refresh_policy_rejection_head(&mut self) {
+        let head = self.pool.block_info().last_seen_block_hash;
+        if head != self.policy_rejection_head {
+            self.policy_rejections =
+                LruCache::with_hasher(DEFAULT_MAX_COUNT_BAD_IMPORTS, Default::default());
+            self.policy_rejection_head = head;
         }
     }
 
@@ -704,6 +744,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         peer_id: PeerId,
         msg: NewPooledTransactionHashes,
     ) {
+        self.refresh_policy_rejection_head();
         // If the node is initially syncing, ignore transactions
         if self.network.is_initially_syncing() {
             return
@@ -773,7 +814,8 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
 
         announcement.retain(|tx| {
             if self.transactions_by_peers.contains_key(&tx.hash) ||
-                self.bad_imports.contains(&tx.hash)
+                self.bad_imports.contains(&tx.hash) ||
+                self.policy_rejections.contains(&tx.hash)
             {
                 return false
             }
@@ -1405,6 +1447,7 @@ where
         };
         let is_broadcast = source.is_broadcast();
         let mut transactions = transactions.0;
+        self.refresh_policy_rejection_head();
 
         // Fetched batches may exceed the soft limit: their request size is bounded, and the
         // caller stops consuming responses until capacity becomes available again.
@@ -1493,7 +1536,7 @@ where
                 has_bad_transactions = true;
                 return false;
             }
-            true
+            !self.policy_rejections.contains(tx.tx_hash())
         });
 
         // 2. filter out txns already inserted into pool
@@ -1561,7 +1604,8 @@ where
                 self.pending_pool_imports_info.pending_pool_imports_bytes.clone();
 
             trace!(target: "net::tx::propagation", new_txs_len=?new_txs.len(), "Importing new transactions");
-            let import = Box::pin(async move {
+            let head = self.policy_rejection_head;
+            let import: HeadPoolImportFuture = Box::pin(async move {
                 let added = new_txs.len();
                 let res = pool.add_external_transactions(new_txs).await;
 
@@ -1572,7 +1616,7 @@ where
                 tx_manager_info_pending_pool_imports.fetch_sub(added, Ordering::Relaxed);
                 tx_manager_info_pending_pool_imports_bytes.fetch_sub(bytes, Ordering::Relaxed);
 
-                res
+                (head, res)
             });
 
             self.pool_imports.push(import);
@@ -2518,7 +2562,8 @@ mod tests {
             testing_pool, MockTransaction, MockTransactionFactory, OkValidator, TestPool,
             TransactionGenerator,
         },
-        CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin, ValidPoolTransaction,
+        CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin, TransactionPoolExt,
+        ValidPoolTransaction,
     };
     use secp256k1::SecretKey;
     use std::{
@@ -3047,6 +3092,50 @@ mod tests {
         tx_manager.on_bad_import(err);
 
         assert!(!tx_manager.bad_imports.contains(&hash));
+    }
+
+    #[tokio::test]
+    async fn frame_policy_rejections_are_cached_only_at_the_admission_head() {
+        let (mut manager, _) = new_tx_manager().await;
+        let head = manager.pool.block_info().last_seen_block_hash;
+        let rejected = B256::repeat_byte(1);
+        let reservation = B256::repeat_byte(2);
+        manager.on_batch_import_result((
+            head,
+            vec![
+                Err(PoolError::new(
+                    rejected,
+                    InvalidPoolTransactionError::Eip8141(
+                        Eip8141PoolTransactionError::PublicMempoolPolicy("validation failed"),
+                    ),
+                )),
+                Err(PoolError::new(
+                    reservation,
+                    InvalidPoolTransactionError::Eip8141(
+                        Eip8141PoolTransactionError::PublicMempoolReservation(
+                            "payer capacity exceeded",
+                        ),
+                    ),
+                )),
+            ],
+        ));
+        assert!(manager.policy_rejections.contains(&rejected));
+        assert!(!manager.policy_rejections.contains(&reservation));
+        assert!(!manager.bad_imports.contains(&rejected));
+        manager.pool.set_block_info(reth_transaction_pool::BlockInfo {
+            last_seen_block_hash: B256::repeat_byte(3),
+            ..manager.pool.block_info()
+        });
+        manager.on_batch_import_result((
+            head,
+            vec![Err(PoolError::new(
+                rejected,
+                InvalidPoolTransactionError::Eip8141(
+                    Eip8141PoolTransactionError::PublicMempoolPolicy("stale validation"),
+                ),
+            ))],
+        ));
+        assert!(!manager.policy_rejections.contains(&rejected));
     }
 
     #[tokio::test(flavor = "multi_thread")]

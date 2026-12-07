@@ -1180,6 +1180,12 @@ where
     fn on_new_head_block(&self, new_tip_block: &SealedBlock<Self::Block>) {
         Self::on_new_head_block(self, new_tip_block.header())
     }
+
+    fn frame_validation_rules_changed(&self, new_tip_block: &SealedBlock<Self::Block>) -> bool {
+        self.evm_config.evm_env(new_tip_block.header()).map_or(true, |env| {
+            *env.version() != self.transaction_validation_gas_rules.load().version
+        })
+    }
 }
 
 /// A builder for [`EthTransactionValidator`] and [`TransactionValidationTaskExecutor`]

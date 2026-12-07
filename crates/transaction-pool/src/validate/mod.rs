@@ -248,6 +248,12 @@ pub trait TransactionValidator: Debug + Send + Sync {
     ///
     /// This can be used to update fork specific values (timestamp).
     fn on_new_head_block(&self, _new_tip_block: &SealedBlock<Self::Block>) {}
+
+    /// Whether a new head changes validation rules beyond tracked state dependencies.
+    /// Called before `on_new_head_block`; unknown validators conservatively revalidate all frames.
+    fn frame_validation_rules_changed(&self, _new_tip_block: &SealedBlock<Self::Block>) -> bool {
+        true
+    }
 }
 
 impl<A, B> TransactionValidator for Either<A, B>
@@ -295,6 +301,13 @@ where
         match self {
             Self::Left(v) => v.on_new_head_block(new_tip_block),
             Self::Right(v) => v.on_new_head_block(new_tip_block),
+        }
+    }
+
+    fn frame_validation_rules_changed(&self, new_tip_block: &SealedBlock<Self::Block>) -> bool {
+        match self {
+            Self::Left(v) => v.frame_validation_rules_changed(new_tip_block),
+            Self::Right(v) => v.frame_validation_rules_changed(new_tip_block),
         }
     }
 }

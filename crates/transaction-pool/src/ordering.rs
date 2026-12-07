@@ -56,6 +56,17 @@ pub trait TransactionOrdering: Debug + Send + Sync + 'static {
         transaction: &Self::Transaction,
         base_fee: u64,
     ) -> Priority<Self::PriorityValue>;
+
+    /// Returns priority with the pending blob base fee, which shares frame transactions' fee
+    /// budget. Custom orderings that do not use blob fees retain their existing score.
+    fn priority_with_blob_fee(
+        &self,
+        transaction: &Self::Transaction,
+        base_fee: u64,
+        _blob_fee: u128,
+    ) -> Priority<Self::PriorityValue> {
+        self.priority(transaction, base_fee)
+    }
 }
 
 /// Default ordering for the pool.
@@ -83,6 +94,35 @@ where
     ) -> Priority<Self::PriorityValue> {
         transaction.effective_tip_per_gas_u256(base_fee).into()
     }
+
+    fn priority_with_blob_fee(
+        &self,
+        transaction: &Self::Transaction,
+        base_fee: u64,
+        blob_fee: u128,
+    ) -> Priority<Self::PriorityValue> {
+        effective_tip_per_gas_with_blob_fee(transaction, base_fee, blob_fee).into()
+    }
+}
+
+/// Frame execution and blob fees draw from the same signed budget.
+pub(crate) fn effective_tip_per_gas_with_blob_fee<T: PoolTransaction>(
+    transaction: &T,
+    base_fee: u64,
+    blob_fee: u128,
+) -> Option<U256> {
+    let Some(frame) = transaction.frame_transaction() else {
+        return transaction.effective_tip_per_gas_u256(base_fee);
+    };
+    let blob_cost =
+        U256::from(blob_fee) * U256::from(transaction.blob_gas_used().unwrap_or_default());
+    frame
+        .fees
+        .max_fee
+        .checked_sub(blob_cost)
+        .and_then(|budget| budget.checked_div(U256::from(transaction.gas_limit())))
+        .and_then(|price| price.checked_sub(U256::from(base_fee)))
+        .map(|tip| tip.min(frame.fees.max_priority_fee_per_gas))
 }
 
 impl<T> Default for CoinbaseTipOrdering<T> {
@@ -152,7 +192,7 @@ mod tests {
         pool::{pending::PendingTransaction, BasefeeOrd, QueuedOrd},
         EthPooledTransaction, PriceBumpConfig, ValidPoolTransaction,
     };
-    use alloy_consensus::{SignableTransaction, TxEip8141, TxLegacy};
+    use alloy_consensus::{SignableTransaction, Transaction as _, TxEip8141, TxLegacy};
     use alloy_eips::eip8141::{Frame, FrameLimits, TransactionFees};
     use alloy_primitives::{Address, Sealable, Signature};
     use std::sync::Arc;
@@ -240,6 +280,23 @@ mod tests {
             Priority::Value(U256::from(7))
         );
         assert_eq!(ordering.priority(&frame(U256::from(1), U256::from(1)), 2), Priority::None);
+
+        let blob = frame_with_blobs(U256::ZERO, U256::MAX, true);
+        let budget = U256::from(blob.gas_limit()) * U256::from(19) +
+            U256::from(blob.blob_gas_used().unwrap()) * U256::from(3);
+        let blob = Arc::new(valid(frame_with_blobs(budget, U256::MAX, true)));
+        let mut plain = valid(frame(gas * U256::from(18), U256::MAX));
+        plain.transaction_id.sender = crate::identifier::SenderId::from(1);
+        let plain = Arc::new(plain);
+        let mut pool = crate::pool::PendingPool::new(ordering);
+        pool.update_blob_fee(3);
+        pool.add_transaction(blob.clone(), 2);
+        pool.add_transaction(plain.clone(), 2);
+        assert_eq!(pool.best().next().unwrap().hash(), blob.hash());
+        assert!(pool.update_blob_fee(4).is_empty());
+        assert_eq!(pool.best().next().unwrap().hash(), plain.hash());
+        assert!(pool.update_blob_fee(3).is_empty());
+        assert_eq!(pool.best().next().unwrap().hash(), blob.hash());
     }
 
     #[test]

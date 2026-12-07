@@ -1,6 +1,7 @@
 use super::txpool::PendingFees;
 use crate::{
     identifier::{SenderId, TransactionId},
+    ordering::effective_tip_per_gas_with_blob_fee,
     pool::size::SizeTracker,
     traits::BestTransactionsAttributes,
     PoolTransaction, SubPoolLimit, ValidPoolTransaction,
@@ -171,7 +172,12 @@ impl<T: PoolTransaction> BlobTransactions<T> {
 
             while let Some((id, tx)) = iter.next() {
                 if tx.transaction.max_fee_per_blob_gas() < Some(pending_fees.blob_fee) ||
-                    tx.transaction.max_fee_per_gas() < pending_fees.base_fee as u128
+                    effective_tip_per_gas_with_blob_fee(
+                        &tx.transaction.transaction,
+                        pending_fees.base_fee,
+                        pending_fees.blob_fee,
+                    )
+                    .is_none()
                 {
                     // still parked in blob pool -> skip descendant transactions
                     'this: while let Some((peek, _)) = iter.peek() {

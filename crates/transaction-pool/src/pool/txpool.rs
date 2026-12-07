@@ -8,6 +8,7 @@ use crate::{
     },
     identifier::{SenderId, TransactionId},
     metrics::{AllTransactionsMetrics, TxPoolMetrics},
+    ordering::effective_tip_per_gas_with_blob_fee,
     pool::{
         best::BestTransactions,
         blob::BlobTransactions,
@@ -249,67 +250,23 @@ impl<T: TransactionOrdering> TxPool<T> {
         F: FnMut(&Arc<ValidPoolTransaction<T::Transaction>>),
     {
         std::mem::swap(&mut self.all_transactions.pending_fees.blob_fee, &mut pending_blob_fee);
-        match (self.all_transactions.pending_fees.blob_fee.cmp(&pending_blob_fee), base_fee_update)
-        {
-            (Ordering::Equal, Ordering::Equal | Ordering::Greater) => {
-                // fee unchanged, nothing to update
+        let blob_fee_update = self.all_transactions.pending_fees.blob_fee.cmp(&pending_blob_fee);
+        if blob_fee_update != Ordering::Equal {
+            let removed =
+                self.pending_pool.update_blob_fee(self.all_transactions.pending_fees.blob_fee);
+            for tx in removed {
+                let to = {
+                    let tx = self.all_transactions.txs.get_mut(tx.id()).expect("tx exists in set");
+                    tx.state.remove(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK);
+                    tx.subpool = tx.state.into();
+                    tx.subpool
+                };
+                self.add_transaction_to_subpool(to, tx);
             }
-            (Ordering::Greater, Ordering::Equal | Ordering::Greater) => {
-                // increased blob fee: recheck pending pool and remove all that are no longer valid
-                let removed =
-                    self.pending_pool.update_blob_fee(self.all_transactions.pending_fees.blob_fee);
-                for tx in removed {
-                    let to = {
-                        let tx =
-                            self.all_transactions.txs.get_mut(tx.id()).expect("tx exists in set");
-
-                        // the blob fee is too high now, unset the blob fee cap block flag
-                        tx.state.remove(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK);
-                        tx.subpool = tx.state.into();
-                        tx.subpool
-                    };
-                    self.add_transaction_to_subpool(to, tx);
-                }
-            }
-            (Ordering::Greater, Ordering::Less) => {
-                // The blob fee increased while the base fee decreased, so this update must both
-                // park transactions that no longer cover the blob fee and promote transactions
-                // that now cover both fees. Demote first so the promotion check sees the final
-                // fee state.
-                let removed =
-                    self.pending_pool.update_blob_fee(self.all_transactions.pending_fees.blob_fee);
-                for tx in removed {
-                    let to = {
-                        let tx =
-                            self.all_transactions.txs.get_mut(tx.id()).expect("tx exists in set");
-
-                        tx.state.remove(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK);
-                        tx.subpool = tx.state.into();
-                        tx.subpool
-                    };
-                    self.add_transaction_to_subpool(to, tx);
-                }
-
-                let removed =
-                    self.blob_pool.enforce_pending_fees(&self.all_transactions.pending_fees);
-                for tx in removed {
-                    let subpool = {
-                        let tx_meta =
-                            self.all_transactions.txs.get_mut(tx.id()).expect("tx exists in set");
-                        tx_meta.state.insert(TxState::ENOUGH_BLOB_FEE_CAP_BLOCK);
-                        tx_meta.state.insert(TxState::ENOUGH_FEE_CAP_BLOCK);
-                        tx_meta.subpool = tx_meta.state.into();
-                        tx_meta.subpool
-                    };
-
-                    if subpool.is_pending() {
-                        on_promoted(&tx);
-                    }
-
-                    self.add_transaction_to_subpool(subpool, tx);
-                }
-            }
-            (Ordering::Less, _) | (Ordering::Equal, Ordering::Less) => {
+        }
+        match (blob_fee_update, base_fee_update) {
+            (Ordering::Equal | Ordering::Greater, Ordering::Equal | Ordering::Greater) => {}
+            (Ordering::Greater | Ordering::Equal, Ordering::Less) | (Ordering::Less, _) => {
                 // decreased blob/base fee: recheck blob pool and promote all that are now valid
                 let removed =
                     self.blob_pool.enforce_pending_fees(&self.all_transactions.pending_fees);
@@ -342,28 +299,25 @@ impl<T: TransactionOrdering> TxPool<T> {
         F: FnMut(&Arc<ValidPoolTransaction<T::Transaction>>),
     {
         std::mem::swap(&mut self.all_transactions.pending_fees.base_fee, &mut pending_basefee);
+        if self.all_transactions.pending_fees.base_fee != pending_basefee {
+            let removed =
+                self.pending_pool.update_base_fee(self.all_transactions.pending_fees.base_fee);
+            for tx in removed {
+                let to = {
+                    let tx = self.all_transactions.txs.get_mut(tx.id()).expect("tx exists in set");
+                    tx.state.remove(TxState::ENOUGH_FEE_CAP_BLOCK);
+                    tx.subpool = tx.state.into();
+                    tx.subpool
+                };
+                self.add_transaction_to_subpool(to, tx);
+            }
+        }
         match self.all_transactions.pending_fees.base_fee.cmp(&pending_basefee) {
             Ordering::Equal => {
                 // fee unchanged, nothing to update
                 Ordering::Equal
             }
-            Ordering::Greater => {
-                // increased base fee: recheck pending pool and remove all that are no longer valid
-                let removed =
-                    self.pending_pool.update_base_fee(self.all_transactions.pending_fees.base_fee);
-                for tx in removed {
-                    let to = {
-                        let tx =
-                            self.all_transactions.txs.get_mut(tx.id()).expect("tx exists in set");
-                        tx.state.remove(TxState::ENOUGH_FEE_CAP_BLOCK);
-                        tx.subpool = tx.state.into();
-                        tx.subpool
-                    };
-                    self.add_transaction_to_subpool(to, tx);
-                }
-
-                Ordering::Greater
-            }
+            Ordering::Greater => Ordering::Greater,
             Ordering::Less => {
                 // Base fee decreased: recheck BaseFee and promote.
                 // Invariants:
@@ -922,7 +876,8 @@ impl<T: TransactionOrdering> TxPool<T> {
                         Err(PoolError::new(
                             *transaction.hash(),
                             PoolErrorKind::InvalidTransaction(
-                                Eip8141PoolTransactionError::PublicMempoolPolicy(reason).into(),
+                                Eip8141PoolTransactionError::PublicMempoolReservation(reason)
+                                    .into(),
                             ),
                         ))
                     }
@@ -1878,14 +1833,15 @@ impl<T: PoolTransaction> AllTransactions<T> {
 
     /// Rechecks the transaction's dynamic fee conditions.
     fn update_tx_fees(pending_fees: PendingFees, tx: &mut PoolInternalTransaction<T>) {
-        match tx.transaction.max_fee_per_gas().cmp(&(pending_fees.base_fee as u128)) {
-            Ordering::Greater | Ordering::Equal => {
-                tx.state.insert(TxState::ENOUGH_FEE_CAP_BLOCK);
-            }
-            Ordering::Less => {
-                tx.state.remove(TxState::ENOUGH_FEE_CAP_BLOCK);
-            }
-        }
+        tx.state.set(
+            TxState::ENOUGH_FEE_CAP_BLOCK,
+            effective_tip_per_gas_with_blob_fee(
+                &tx.transaction.transaction,
+                pending_fees.base_fee,
+                pending_fees.blob_fee,
+            )
+            .is_some(),
+        );
 
         if tx.transaction.is_blob_transaction() {
             match tx.transaction.max_fee_per_blob_gas() {
@@ -2288,7 +2244,13 @@ impl<T: PoolTransaction> AllTransactions<T> {
         if fee_cap < self.minimal_protocol_basefee as u128 {
             return Err(InsertErr::FeeCapBelowMinimumProtocolFeeCap { transaction, fee_cap })
         }
-        if fee_cap >= self.pending_fees.base_fee as u128 {
+        if effective_tip_per_gas_with_blob_fee(
+            &transaction.transaction,
+            self.pending_fees.base_fee,
+            self.pending_fees.blob_fee,
+        )
+        .is_some()
+        {
             state.insert(TxState::ENOUGH_FEE_CAP_BLOCK);
         }
 
@@ -3011,7 +2973,7 @@ mod tests {
             assert!(matches!(
                 error.kind,
                 PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Eip8141(
-                    Eip8141PoolTransactionError::PublicMempoolPolicy(
+                    Eip8141PoolTransactionError::PublicMempoolReservation(
                         "sender nonce already reserved"
                     )
                 ))

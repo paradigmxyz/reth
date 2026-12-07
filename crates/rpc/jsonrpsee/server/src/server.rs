@@ -1050,39 +1050,35 @@ fn parse_batch(body: &[u8], max_len: usize) -> Result<Batch<'_>, MethodResponse>
     // Most batches hold only valid requests, so the entries are decoded as they are read. Once an
     // entry doesn't decode, the batch is read again from that entry on, classifying each raw entry
     // to answer the invalid ones in place.
-    for raw in [false, true] {
-        let mut deserializer = serde_json::Deserializer::from_slice(body);
-        let read = BatchSeed { max_len, too_big: &mut too_big, entries: &mut entries, raw }
-            .deserialize(&mut deserializer)
-            .and_then(|()| deserializer.end());
-
-        if read.is_ok() {
-            return Ok(Batch::from(entries));
-        }
-        // The seed stops reading as soon as the batch exceeds the limit, which surfaces as a
-        // deserialization error.
-        if too_big {
-            return Err(MethodResponse::error(Id::Null, reject_too_big_batch_request(max_len)));
-        }
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let read = BatchSeed { max_len, too_big: &mut too_big, entries: &mut entries }
+        .deserialize(&mut deserializer)
+        .and_then(|()| deserializer.end());
+    if read.is_ok() {
+        return Ok(Batch::from(entries));
+    }
+    if too_big {
+        return Err(MethodResponse::error(Id::Null, reject_too_big_batch_request(max_len)));
     }
 
-    Err(MethodResponse::error(Id::Null, ErrorObject::from(ErrorCode::ParseError)))
+    read_raw_batch(body, max_len, &mut entries)?;
+    Ok(Batch::from(entries))
 }
 
 /// Classifies a raw batch entry as a call, a notification or an invalid request.
-fn parse_batch_entry(call: &JsonRawValue) -> Result<BatchEntry<'_>, BatchEntryErr<'_>> {
+fn parse_batch_entry(call: &str) -> Result<BatchEntry<'_>, BatchEntryErr<'_>> {
     // The derived `Deserialize` impls below also accept a JSON array holding the fields in
     // order, so only objects may reach them.
-    if !call.get().starts_with('{') {
+    if !call.starts_with('{') {
         return Err(BatchEntryErr::new(Id::Null, ErrorCode::InvalidRequest.into()));
     }
 
-    if let Ok(req) = serde_json::from_str(call.get()) {
+    if let Ok(req) = serde_json::from_str(call) {
         Ok(BatchEntry::Call(req))
-    } else if let Ok(notif) = deserialize_notification(call.get().as_bytes()) {
+    } else if let Ok(notif) = deserialize_notification(call.as_bytes()) {
         Ok(BatchEntry::Notification(notif))
     } else {
-        let id = match serde_json::from_str::<jsonrpsee_types::InvalidRequest>(call.get()) {
+        let id = match serde_json::from_str::<jsonrpsee_types::InvalidRequest>(call) {
             Ok(err) => err.id,
             Err(_) => Id::Null,
         };
@@ -1150,16 +1146,12 @@ impl<'de> Visitor<'de> for ValidBatchEntrySeed {
 
 /// Reads a JSON array of batch entries into `entries`.
 ///
-/// Entries are decoded as they are read, or, if `raw`, classified from their raw JSON, after
-/// skipping the entries that `entries` already holds.
-///
 /// Stops with an error as soon as an entry beyond `max_len` is read and sets `too_big`, so an
 /// oversized batch is never collected.
 struct BatchSeed<'a, 'de> {
     max_len: usize,
     too_big: &'a mut bool,
     entries: &'a mut Vec<Result<BatchEntry<'de>, BatchEntryErr<'de>>>,
-    raw: bool,
 }
 
 impl<'de> DeserializeSeed<'de> for BatchSeed<'_, 'de> {
@@ -1178,12 +1170,6 @@ impl<'de> Visitor<'de> for BatchSeed<'_, 'de> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        if self.raw {
-            for _ in 0..self.entries.len() {
-                seq.next_element::<IgnoredAny>()?;
-            }
-        }
-
         loop {
             if self.entries.len() == self.max_len {
                 // Read the excess entry without decoding or allocating its fields.
@@ -1194,11 +1180,7 @@ impl<'de> Visitor<'de> for BatchSeed<'_, 'de> {
                 return Ok(());
             }
 
-            let entry = if self.raw {
-                seq.next_element::<&'de JsonRawValue>()?.map(parse_batch_entry)
-            } else {
-                seq.next_element_seed(ValidBatchEntrySeed)?.map(|entry| Ok(entry.into()))
-            };
+            let entry = seq.next_element_seed(ValidBatchEntrySeed)?.map(|entry| Ok(entry.into()));
             let Some(entry) = entry else { return Ok(()) };
 
             // Not preallocated from the size hint, which the input controls.
@@ -1207,10 +1189,61 @@ impl<'de> Visitor<'de> for BatchSeed<'_, 'de> {
     }
 }
 
+/// Frames JSON values without applying `RawValue`'s private-token restriction to the envelope.
+fn read_raw_batch<'a>(
+    body: &'a [u8],
+    max_len: usize,
+    entries: &mut Vec<Result<BatchEntry<'a>, BatchEntryErr<'a>>>,
+) -> Result<(), MethodResponse> {
+    let parse_error = || MethodResponse::error(Id::Null, ErrorCode::ParseError);
+    let Some(mut remaining) = trim_json_whitespace(body).strip_prefix(b"[") else {
+        return Err(parse_error());
+    };
+    remaining = trim_json_whitespace(remaining);
+    let mut index = 0;
+    if !remaining.starts_with(b"]") {
+        loop {
+            let mut stream =
+                serde_json::Deserializer::from_slice(remaining).into_iter::<IgnoredAny>();
+            if !matches!(stream.next(), Some(Ok(_))) {
+                return Err(parse_error());
+            }
+            let end = stream.byte_offset();
+            let raw = std::str::from_utf8(&remaining[..end]).map_err(|_| parse_error())?;
+            if index == max_len {
+                return Err(MethodResponse::error(Id::Null, reject_too_big_batch_request(max_len)));
+            }
+            if index == entries.len() {
+                entries.push(parse_batch_entry(raw));
+            }
+            index += 1;
+            remaining = trim_json_whitespace(&remaining[end..]);
+            match remaining.split_first() {
+                Some((b',', rest)) => remaining = trim_json_whitespace(rest),
+                Some((b']', _)) => break,
+                _ => return Err(parse_error()),
+            }
+        }
+    }
+    // Check the enclosing array too, including its recursion limit and trailing bytes.
+    serde_json::from_slice::<IgnoredAny>(body).map_err(|_| parse_error())?;
+    Ok(())
+}
+
+fn trim_json_whitespace(input: &[u8]) -> &[u8] {
+    let start = input
+        .iter()
+        .position(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+        .unwrap_or(input.len());
+    &input[start..]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use futures_util::future;
+    use jsonrpsee_core::server::RpcModule;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use test_case::test_case;
 
     const CALL: &str = r#"{"jsonrpc":"2.0","method":"m","params":[1],"id":1}"#;
@@ -1219,13 +1252,8 @@ mod tests {
 
     /// Classifies every entry of `body` from its raw JSON.
     fn classify_raw_batch(body: &str, max_len: usize) -> Option<String> {
-        let (mut entries, mut too_big) = (Vec::new(), false);
-        let mut deserializer = serde_json::Deserializer::from_str(body);
-        BatchSeed { max_len, too_big: &mut too_big, entries: &mut entries, raw: true }
-            .deserialize(&mut deserializer)
-            .and_then(|()| deserializer.end())
-            .ok()
-            .map(|()| format!("{entries:?}"))
+        let mut entries = Vec::new();
+        read_raw_batch(body.as_bytes(), max_len, &mut entries).ok().map(|()| format!("{entries:?}"))
     }
 
     #[tokio::test]
@@ -1279,6 +1307,42 @@ mod tests {
             [Ok(BatchEntry::Call(call)), Ok(BatchEntry::Notification(notification))]
                 if call.id == Id::Null && call.method == "a" && notification.method == "b"
         ));
+    }
+
+    #[tokio::test]
+    async fn batch_private_tokens_are_classified_per_entry() {
+        for (member, expected_calls) in [("extension", 2), ("params", 1)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&calls);
+            let mut module = RpcModule::new(());
+            module
+                .register_method("m", move |_, _| {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    "ok"
+                })
+                .unwrap();
+            let service = RpcService::without_subscriptions(
+                module.into(),
+                usize::MAX,
+                ConnectionId::default(),
+            );
+            let body = format!(
+                r#"[{CALL},{{"jsonrpc":"2.0","method":"m","id":2,"{member}":{{"$serde_json::private::RawValue":null}}}}]"#
+            );
+            let response = handle_rpc_call(
+                body.as_bytes(),
+                false,
+                BatchRequestConfig::Unlimited,
+                u32::MAX,
+                &service,
+            )
+            .await;
+            assert!(response.is_batch());
+            assert_eq!(calls.load(Ordering::Relaxed), expected_calls);
+            let entries: Vec<serde_json::Value> =
+                serde_json::from_str(&response.into_json()).unwrap();
+            assert_eq!(entries.len(), 2);
+        }
     }
 
     #[test_case(&[CALL.as_bytes(), CALL.as_bytes(), b"\"\xff\""], 1, reject_too_big_batch_request(1); "invalid utf8 after excess call")]

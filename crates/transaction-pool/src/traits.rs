@@ -1077,6 +1077,7 @@ pub struct CanonicalStateUpdate<'a, B: Block> {
     /// Only after Cancun
     pub pending_block_blob_fee: Option<u128>,
     /// A set of changed accounts across a range of blocks.
+    /// Includes storage/code changes and deletions even if nonce and balance did not change.
     pub changed_accounts: Vec<ChangedAccount>,
     /// All mined transactions in the block range.
     pub mined_transactions: Vec<B256>,

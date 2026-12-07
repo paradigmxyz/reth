@@ -841,6 +841,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn frame_gas_filling_keeps_a_feasible_bound_when_the_work_budget_stops_search() {
+        let sender = Address::repeat_byte(0x11);
+        let target = Address::repeat_byte(0xbb);
+        let cap = 200_000;
+        let accounts = AddressMap::from_iter([
+            (sender, ExtendedAccount::new(0, U256::MAX).with_bytecode(bytes!("60035f5faa00"))),
+            // Burn the supplied gas until fewer than 100 units remain, then succeed.
+            (target, ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("5b60645a115f5700"))),
+        ]);
+        let api =
+            mock_eth_api_builder(accounts, ChainSpecBuilder::mainnet().bogota_activated().build())
+                .gas_cap(GasCap(cap))
+                .build();
+        let mut frames = vec![FrameRequest {
+            mode: FrameMode::Verify,
+            flags: 3,
+            execution_gas: Some(4_000),
+            state_gas: Some(0),
+            ..Default::default()
+        }];
+        frames.extend((0..8).map(|_| FrameRequest {
+            mode: FrameMode::Default,
+            target: target.into(),
+            state_gas: Some(0),
+            ..Default::default()
+        }));
+        let filled = api
+            .fill_transaction(TransactionRequest {
+                from: Some(sender),
+                frames: Some(frames),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let tx = filled.tx.frame_transaction().unwrap();
+        assert!(tx.frames.last().unwrap().limits.execution > 8_000);
+        assert!(tx.calculate_gas_limit() <= cap);
+    }
+
+    #[tokio::test]
     async fn fill_frame_transaction_preserves_state_between_frames() {
         let sender = Address::random();
         let target = Address::random();

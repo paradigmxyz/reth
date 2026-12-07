@@ -4,9 +4,10 @@
 
 use crate::{
     common::DownloadContext, BlockWithAccessListHash, CatchUpProgress, SnapAttemptStore,
-    SnapBytecodeStore, SnapCatchUpStore, SnapSyncError, SnapWrite,
+    SnapBytecodeStore, SnapCatchUpStore, SnapSyncError, SnapWrite, DEFAULT_CODE_HASHES,
 };
 use alloy_eips::eip7928::bal::DecodedBal;
+use alloy_primitives::map::B256Set;
 use reth_db_api::transaction::DbTxMut;
 use reth_downloaders::snap::{
     BlockAccessListDownloader, BlockAccessListOutcome, BytecodeDownloader, BytecodeOutcome,
@@ -127,9 +128,49 @@ where
             match result {
                 Ok(progress) => break progress,
                 Err(SnapSyncError::MissingCode { hash }) => {
+                    let lists = Arc::clone(&applied);
+                    // Fetch other missing adoptions in this verified run before replaying it.
+                    // The hash required by the failed commit stays first in each bounded batch.
+                    let hashes = self
+                        .context
+                        .read(move |provider| {
+                            let mut candidates =
+                                std::iter::once(hash).chain(lists.iter().flat_map(|(_, list)| {
+                                    list.as_bal()
+                                        .iter()
+                                        .flat_map(|account| account.code_changes())
+                                        .filter_map(|change| change.adopted_code_hash())
+                                }));
+                            let mut seen = B256Set::default();
+                            let mut hashes = Vec::with_capacity(DEFAULT_CODE_HASHES);
+                            while hashes.len() < DEFAULT_CODE_HASHES {
+                                let chunk = candidates
+                                    .by_ref()
+                                    .filter(|hash| !seen.contains(hash))
+                                    .take(DEFAULT_CODE_HASHES)
+                                    .collect::<Vec<_>>();
+                                if chunk.is_empty() {
+                                    break;
+                                }
+                                for hash in provider.missing_code(
+                                    write,
+                                    &chunk,
+                                    DEFAULT_CODE_HASHES - hashes.len(),
+                                )? {
+                                    if seen.insert(hash) {
+                                        hashes.push(hash);
+                                    }
+                                }
+                            }
+                            Ok(hashes)
+                        })
+                        .await?;
+                    if hashes.is_empty() {
+                        continue;
+                    }
                     let request = GetByteCodesMessage {
                         request_id: self.context.next_request_id(),
-                        hashes: vec![hash],
+                        hashes,
                         response_bytes: self.context.response_bytes(),
                     };
                     let downloader = BytecodeDownloader::new(
@@ -137,7 +178,7 @@ where
                         request,
                         self.context.runtime().clone(),
                     )
-                    .expect("one missing adopted code hash");
+                    .expect("nonempty bounded batch of missing adopted code hashes");
                     let codes = match downloader.await? {
                         BytecodeOutcome::Verified(verified) => verified.into_codes(),
                         BytecodeOutcome::Unavailable { peer_id } => {
@@ -785,40 +826,54 @@ mod tests {
     async fn missing_adopted_code_is_fetched_before_the_atomic_batch_is_retried() {
         let code = bytes!("600100");
         let hash = keccak256(&code);
-        let source = (1..=u8::MAX)
+        let other_code = bytes!("600200");
+        let other_hash = keccak256(&other_code);
+        let sources = (1..=u8::MAX)
             .map(Address::repeat_byte)
-            .find(|address| keccak256(address) > keccak256(CHANGED))
-            .unwrap();
+            .filter(|address| keccak256(address) > keccak256(CHANGED))
+            .take(2)
+            .collect::<Vec<_>>();
+        let source = sources[0];
         let mut adoption = vec![
             AccountChanges::new(source),
             AccountChanges::new(CHANGED)
                 .with_code_change(CodeChange::new_hash(BlockAccessIndex::new(1), hash)),
         ];
         adoption.sort_by_key(AccountChanges::address);
-        let chain = BalChain::new(PIVOT, [credit(10), adoption]);
+        let mut second_adoption = vec![
+            AccountChanges::new(sources[1]),
+            AccountChanges::new(CHANGED)
+                .with_code_change(CodeChange::new_hash(BlockAccessIndex::new(1), other_hash)),
+        ];
+        second_adoption.sort_by_key(AccountChanges::address);
+        let chain = BalChain::new(PIVOT, [credit(10), adoption, second_adoption]);
         // The source's range has not been downloaded; the adopter's old range has.
         let mut initial = accounts();
         let mut source_account = account(1);
         source_account.code_hash = hash;
         initial.push((keccak256(source), source_account));
+        let mut other_source_account = account(1);
+        other_source_account.code_hash = other_hash;
+        initial.push((keccak256(sources[1]), other_source_account));
         initial.sort_by_key(|(key, _)| *key);
         let served = initial.iter().position(|(key, _)| *key == keccak256(CHANGED)).unwrap() + 1;
         assert!(initial[served..].iter().any(|(key, _)| *key == keccak256(source)));
         let (factory, write) = partially_downloaded(&chain, &initial, served);
         let mut target = initial.clone();
-        target.iter_mut().find(|(key, _)| *key == keccak256(CHANGED)).unwrap().1.code_hash = hash;
+        target.iter_mut().find(|(key, _)| *key == keccak256(CHANGED)).unwrap().1.code_hash =
+            other_hash;
         target.iter_mut().find(|(key, _)| *key == keccak256(CHANGED)).unwrap().1.balance =
             U256::from(10);
         let tip = chain.tip().number;
         let chain = chain.with_state_roots(&[(tip, state_root(&target))]);
         chain.replace_after(&factory, PIVOT);
-        let write = advance(&factory, write, &chain, 2, &target);
+        let write = advance(&factory, write, &chain, 3, &target);
         let (client, mut catch_up) = catch_up(
-            [chain.response(1, [Some(1), Some(2)]), byte_codes(2, std::slice::from_ref(&code))],
+            [chain.response(1, [Some(1), Some(2), Some(3)]), byte_codes(2, &[code, other_code])],
             factory.clone(),
         );
-        assert_eq!(applied(&mut catch_up, write, PIVOT + 2).await.applied(), chain.tip());
-        assert_eq!(*client.code_requests(), [vec![hash]]);
+        assert_eq!(applied(&mut catch_up, write, PIVOT + 3).await.applied(), chain.tip());
+        assert_eq!(*client.code_requests(), [vec![hash, other_hash]]);
         assert_eq!(balance(&factory), U256::from(10));
         let provider = factory.database_provider_ro().unwrap();
         assert_eq!(
@@ -828,8 +883,9 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .bytecode_hash,
-            Some(hash)
+            Some(other_hash)
         );
         assert!(provider.tx_ref().get::<tables::Bytecodes>(hash).unwrap().is_some());
+        assert!(provider.tx_ref().get::<tables::Bytecodes>(other_hash).unwrap().is_some());
     }
 }
