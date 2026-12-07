@@ -84,7 +84,9 @@ impl<H: Sealable + Send + Sync + Unpin + 'static> TaskDownloader<H> {
     // old one, and returns the sender for the task. The downloader keeps the progress of an
     // unchanged target, so its results are kept too.
     fn replace_results(&mut self, target: &SyncTarget) -> Option<HeadersSender<H>> {
-
+        if self.sync_target.as_ref() == Some(target) {
+            return None
+        }
         self.sync_target = Some(target.clone());
         let (headers_tx, headers_rx) = mpsc::channel(HEADERS_TASK_BUFFER_SIZE);
         self.from_downloader = ReceiverStream::new(headers_rx);
