@@ -2,8 +2,7 @@ use crate::proof_v2::DeferredValueEncoder;
 use alloy_rlp::Encodable;
 use reth_execution_errors::trie::StateProofError;
 use reth_trie_common::{
-    BranchNode, BranchNodeMasks, ExtensionNode, ExtensionNodeRef, LeafNode, LeafNodeRef, Nibbles,
-    ProofTrieNode, RlpNode, TrieMask, TrieNode,
+    BranchNode, BranchNodeMasks, ExtensionNodeRef, LeafNodeRef, Nibbles, RlpNode, TrieMask,
 };
 
 /// A trie node which is the child of a branch in the trie.
@@ -29,9 +28,8 @@ pub(crate) enum ProofTrieBranchChild<RF> {
     RlpNode {
         /// The RLP-encoded node.
         node: RlpNode,
-        /// The path from the parent branch's child nibble to the encoded node. This field can only
-        /// be set if `node` was sourced from the hashes of a cached branch, and therefore we know
-        /// that it is a blinded branch.
+        /// The extension key to the encoded branch, if the branch is blinded or has been yielded
+        /// separately from its extension.
         short_key: Nibbles,
         /// Whether this node contributes to its parent's hash mask when it is a direct child.
         hash_mask_bit: bool,
@@ -82,75 +80,15 @@ impl<RF: DeferredValueEncoder> ProofTrieBranchChild<RF> {
                 ExtensionNodeRef::new(&short_key, branch_rlp.as_slice()).encode(buf);
                 Ok((RlpNode::from_rlp(buf), Some(node.stack)))
             }
-            Self::RlpNode { node, short_key, hash_mask_bit, .. } => {
+            Self::RlpNode { node, short_key, .. } => {
                 if short_key.is_empty() {
                     return Ok((node, None))
                 }
 
-                // Only branch hashes sourced from a cached hash mask can have an external short
-                // key. Other committed nodes already encode their key internally.
-                debug_assert!(hash_mask_bit);
                 ExtensionNodeRef::new(&short_key, node.as_slice()).encode(buf);
                 Ok((RlpNode::from_rlp(buf), None))
             }
         }
-    }
-
-    /// Converts this child into a proof node and its separate child branch, if any.
-    ///
-    /// The optional branch precedes the returned extension in depth-first order.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StateProofError::TrieInconsistency`] if called on a [`Self::RlpNode`].
-    pub(crate) fn into_proof_trie_node(
-        self,
-        path: Nibbles,
-        buf: &mut Vec<u8>,
-    ) -> Result<(ProofTrieNode, Option<ProofTrieNode>), StateProofError> {
-        let (node, masks) = match self {
-            Self::Leaf { short_key, value } => {
-                value.encode(buf)?;
-                // Counter-intuitively a clone is better here than a `core::mem::take`. If we take
-                // the buffer then future RLP-encodes will need to re-allocate a new one, and
-                // RLP-encodes after those may need a bigger buffer and therefore re-alloc again.
-                //
-                // By cloning here we do a single allocation of exactly the size we need to take
-                // this value, and the passed in buffer can remain with whatever large capacity it
-                // already has.
-                let rlp_val = buf.clone();
-                (TrieNode::Leaf(LeafNode::new(short_key, rlp_val)), None)
-            }
-            Self::Branch { node, short_key, masks } => {
-                if short_key.is_empty() {
-                    (TrieNode::Branch(node), masks)
-                } else {
-                    node.encode(buf);
-                    let child = RlpNode::from_rlp(buf);
-                    let branch = ProofTrieNode {
-                        path: path.join(&short_key),
-                        node: TrieNode::Branch(node),
-                        masks,
-                    };
-                    let extension = ProofTrieNode {
-                        path,
-                        node: TrieNode::Extension(ExtensionNode::new(short_key, child)),
-                        masks: None,
-                    };
-                    return Ok((extension, Some(branch)));
-                }
-            }
-            // Cached hashes cannot be retained as proof nodes: targeted children are recalculated,
-            // while untargeted children are either combined into a branch or discarded. Reaching
-            // this arm means inconsistent cached trie data left a blinded node as the local root.
-            Self::RlpNode { .. } => {
-                return Err(StateProofError::TrieInconsistency(
-                    "cannot convert RLP node to proof node".to_string(),
-                ))
-            }
-        };
-
-        Ok((ProofTrieNode { node, path, masks }, None))
     }
 
     /// Returns the child's short key.
@@ -217,52 +155,6 @@ pub(crate) fn trim_nibbles_prefix(n: &Nibbles, len: usize) -> Nibbles {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proof_v2::value::StorageDeferredValueEncoder;
-    use alloy_primitives::B256;
-
-    #[test]
-    fn branch_proofs_keep_extensions_separate() {
-        for stack in [
-            vec![RlpNode::from_rlp(&[0xc2, 0x20, 0x01]); 2],
-            vec![RlpNode::word_rlp(&B256::repeat_byte(0x11)); 2],
-        ] {
-            let node = BranchNode::new(stack, TrieMask::new(0b11));
-            let encoded_branch = alloy_rlp::encode(&node);
-            let branch_rlp = RlpNode::from_rlp(&encoded_branch);
-            let key = Nibbles::from_nibbles([2, 3]);
-            let extension = ExtensionNode::new(key, branch_rlp);
-            let masks =
-                Some(BranchNodeMasks { hash_mask: TrieMask::new(1), tree_mask: TrieMask::new(2) });
-            let child = ProofTrieBranchChild::<StorageDeferredValueEncoder>::Branch {
-                node: node.clone(),
-                short_key: key,
-                masks,
-            };
-            let path = Nibbles::from_nibbles([1]);
-            let (proof, branch) = child.into_proof_trie_node(path, &mut Vec::new()).unwrap();
-
-            assert_eq!(
-                proof,
-                ProofTrieNode { path, node: TrieNode::Extension(extension.clone()), masks: None }
-            );
-            assert_eq!(
-                branch,
-                Some(ProofTrieNode {
-                    path: path.join(&key),
-                    node: TrieNode::Branch(node.clone()),
-                    masks,
-                })
-            );
-            let child = ProofTrieBranchChild::<StorageDeferredValueEncoder>::Branch {
-                node,
-                short_key: key,
-                masks,
-            };
-            let (rlp, freed) = child.into_rlp(&mut Vec::new()).unwrap();
-            assert_eq!(rlp, RlpNode::from_rlp(&alloy_rlp::encode(extension)));
-            assert_eq!(freed.unwrap().len(), 2);
-        }
-    }
 
     #[test]
     fn test_trim_nibbles_prefix_basic() {
