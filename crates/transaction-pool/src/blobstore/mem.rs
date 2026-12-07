@@ -8,7 +8,7 @@ use alloy_eips::{
     eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell},
 };
 use alloy_primitives::{map::B256Map, B256};
-use parking_lot::RwLock;
+use reth_concurrency::sync::parking_lot::RwLock;
 use std::sync::Arc;
 
 /// An in-memory blob store.
@@ -449,11 +449,7 @@ mod tests {
             BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, CELLS_PER_EXT_BLOB,
         },
     };
-    use std::{
-        sync::mpsc,
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::{sync::mpsc, thread, time::Duration};
 
     fn eip7594_single_blob_sidecar() -> (BlobTransactionSidecarVariant, B256, BlobAndProofV2) {
         let blob = Blob::default();
@@ -635,6 +631,8 @@ mod tests {
         completed.unwrap();
     }
 
+    // Relies on parking_lot's timed write lock, which the simulated lock does not provide.
+    #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn mem_snapshot_keeps_promoted_cells() {
         let store = InMemoryBlobStore::default();
@@ -652,7 +650,7 @@ mod tests {
         let cells_guard = store.inner.cells.write();
         let reader = store.clone();
         let lookup = thread::spawn(move || reader.inner.snapshot());
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         while Arc::strong_count(&sidecar) == references && start.elapsed() < Duration::from_secs(5)
         {
             thread::yield_now();

@@ -9,7 +9,10 @@ use alloy_primitives::{BlockNumber, B256};
 use alloy_rpc_types_engine::ForkchoiceState;
 use futures::Stream;
 use reth_cli_util::parsers::format_duration;
-use reth_concurrency::_async::{time, time::Interval};
+use reth_concurrency::{
+    _async::{time, time::Interval},
+    sync::time::{Instant, SystemTime, UNIX_EPOCH},
+};
 use reth_engine_primitives::{ConsensusEngineEvent, ForkchoiceStatus, SlowBlockInfo};
 use reth_network_api::PeersInfo;
 use reth_primitives_traits::{format_gas, format_gas_throughput, BlockBody, NodePrimitives};
@@ -21,7 +24,7 @@ use std::{
     future::Future,
     pin::Pin,
     task::{Context, Poll},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tracing::{debug, info, warn};
 

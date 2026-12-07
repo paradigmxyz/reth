@@ -22,6 +22,7 @@ use jsonrpsee::{
 };
 use reth_chain_state::{CanonicalInMemoryStateWriter, InMemoryState};
 use reth_chainspec::{ChainSpec, EthChainSpec};
+use reth_concurrency::sync::{thread, time::Instant, Mutex};
 use reth_db::{
     init_db,
     mdbx::{DatabaseArguments, SyncMode},
@@ -62,7 +63,7 @@ use std::{
     fs,
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
@@ -232,12 +233,10 @@ impl Cleanup {
     /// Sweeps until everything is cleaned up or [`ENGINE_SHUTDOWN_TIMEOUT`] passes, then clears
     /// what is left and reports the datadirs that could not be removed.
     fn finish(mut self) -> Result<(), Error> {
-        let deadline = std::time::Instant::now() + ENGINE_SHUTDOWN_TIMEOUT;
+        let deadline = Instant::now() + ENGINE_SHUTDOWN_TIMEOUT;
         self.sweep();
-        while !(self.remains.is_empty() && self.datadirs.is_empty()) &&
-            std::time::Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(10));
+        while !(self.remains.is_empty() && self.datadirs.is_empty()) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
             self.sweep();
         }
         let unreleased = self.remains.len();

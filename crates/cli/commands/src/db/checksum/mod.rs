@@ -5,6 +5,7 @@ use crate::{
 use alloy_primitives::map::foldhash::fast::FixedState;
 use clap::Parser;
 use reth_chainspec::EthereumHardforks;
+use reth_concurrency::sync::time::Instant;
 use reth_db::{
     static_file::{iter_static_files, StaticFileEntry},
     DatabaseEnv,
@@ -28,7 +29,7 @@ use reth_static_file_types::{ChangesetOffset, SegmentRangeInclusive, StaticFileS
 use std::{
     hash::{BuildHasher, Hasher},
     ops::{Bound, Range},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tracing::{info, warn};
 

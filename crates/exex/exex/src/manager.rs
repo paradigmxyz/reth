@@ -7,6 +7,7 @@ use futures::StreamExt;
 use itertools::Itertools;
 use metrics::Gauge;
 use reth_chain_state::ForkChoiceStream;
+use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
 use reth_ethereum_primitives::EthPrimitives;
 use reth_evm::ConfigureEvm;
 use reth_metrics::{metrics::Counter, Metrics};
@@ -19,10 +20,7 @@ use std::{
     future::{poll_fn, Future},
     ops::Not,
     pin::Pin,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
+    sync::Arc,
     task::{ready, Context, Poll},
 };
 use tokio::sync::{

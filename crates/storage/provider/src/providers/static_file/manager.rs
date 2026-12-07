@@ -17,10 +17,14 @@ use alloy_consensus::{
 use alloy_eips::BlockHashOrNumber;
 use alloy_primitives::{b256, Address, BlockHash, BlockNumber, TxHash, TxNumber, B256};
 
-use parking_lot::RwLock;
 use reth_chain_state::ExecutedBlock;
 use reth_chainspec::{ChainInfo, ChainSpecProvider, EthChainSpec, NamedChain};
-use reth_concurrency::sync::{channel::mpsc, rayon};
+use reth_concurrency::sync::{
+    atomic::{AtomicU64, Ordering},
+    channel::mpsc,
+    parking_lot::RwLock,
+    rayon,
+};
 use reth_db::{
     lockfile::StorageLock,
     static_file::{
@@ -60,10 +64,7 @@ use std::{
     fmt::Debug,
     ops::{Deref, Range, RangeBounds, RangeInclusive},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::Arc,
 };
 use tracing::{debug, info, info_span, instrument, trace, warn};
 

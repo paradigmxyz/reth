@@ -2,11 +2,14 @@
 
 use crate::{segments, segments::Segment, StaticFileProducerEvent};
 use alloy_primitives::BlockNumber;
-use parking_lot::Mutex;
 use reth_codecs::Compact;
-use reth_concurrency::sync::rayon::prelude::*;
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
+use reth_concurrency::sync::{parking_lot::Mutex, rayon::prelude::*};
 use reth_db_api::table::Value;
-use reth_primitives_traits::{FastInstant as Instant, NodePrimitives};
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_primitives_traits::FastInstant as Instant;
+use reth_primitives_traits::NodePrimitives;
 use reth_provider::{
     providers::StaticFileWriter, BlockReader, ChainStateBlockReader, DBProvider,
     DatabaseProviderFactory, StageCheckpointReader, StaticFileProviderFactory,

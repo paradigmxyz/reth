@@ -13,17 +13,13 @@ pub use converter::BlobSidecarConverter;
 pub use disk::{DiskFileBlobStore, DiskFileBlobStoreConfig, OpenDiskFileBlobStore};
 pub use mem::InMemoryBlobStore;
 pub use noop::NoopBlobStore;
-use parking_lot::Mutex;
-use reth_lru::LruMap;
-use std::{
-    fmt,
-    ops::Deref,
-    sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-        Arc,
-    },
-    time::{Duration, Instant},
+use reth_concurrency::sync::{
+    atomic::{AtomicU64, AtomicUsize, Ordering},
+    parking_lot::Mutex,
+    time::Instant,
 };
+use reth_lru::LruMap;
+use std::{fmt, ops::Deref, sync::Arc, time::Duration};
 use tracing::error;
 pub use tracker::{BlobStoreCanonTracker, BlobStoreUpdates};
 

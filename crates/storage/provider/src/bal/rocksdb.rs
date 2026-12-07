@@ -2,7 +2,7 @@ use crate::providers::RocksDBProvider;
 use alloy_eip7928::BAL_RETENTION_PERIOD_SLOTS;
 use alloy_eips::NumHash;
 use alloy_primitives::{map::B256Map, BlockHash, BlockNumber, Bytes};
-use parking_lot::RwLock;
+use reth_concurrency::sync::parking_lot::RwLock;
 use reth_db_api::{
     models::{StoredBlockAccessList, StoredBlockAccessListKey},
     table::{Decode, Decompress},

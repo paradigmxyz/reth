@@ -2,12 +2,13 @@
 
 use crate::result::{CaseResult, Error};
 use rayon::{prelude::*, ThreadPool, ThreadPoolBuilder};
+use reth_concurrency::sync::{thread, Mutex};
 use serde::de::DeserializeOwned;
 use std::{
     fmt::Debug,
     fs,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex},
+    sync::LazyLock,
 };
 
 /// Stack size of the worker threads that run test cases.
@@ -76,9 +77,9 @@ pub(crate) fn run_workers(
 ) {
     let workers = workers.max(1).min(files.len());
     let files = Mutex::new(files.into_iter());
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         for _ in 0..workers {
-            std::thread::Builder::new()
+            thread::Builder::new()
                 .stack_size(WORKER_STACK_SIZE)
                 .spawn_scoped(scope, || {
                     let mut files = std::iter::from_fn(|| files.lock().unwrap().next());

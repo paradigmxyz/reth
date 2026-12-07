@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["std"] }
 # reth
 reth-codecs.workspace = true
 reth-primitives-traits.workspace = true

@@ -16,6 +16,7 @@ workspace = true
 reth-db-models.workspace = true
 reth-chainspec.workspace = true
 reth-chain-state = { workspace = true, optional = true }
+reth-concurrency = { workspace = true, optional = true }
 reth-db-api = { workspace = true, optional = true }
 reth-execution-types.workspace = true
 reth-primitives-traits.workspace = true
@@ -41,6 +42,7 @@ alloy-primitives = { workspace = true, features = ["getrandom"] }
 [features]
 default = ["std"]
 std = [
+    "dep:reth-concurrency",
     "reth-chainspec/std",
     "alloy-consensus/std",
     "alloy-eips/std",

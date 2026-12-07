@@ -16,7 +16,7 @@ use alloy_primitives::{
     TxHash, B256,
 };
 use alloy_rlp::{Decodable, Encodable, Header};
-use parking_lot::{Mutex, RwLock};
+use reth_concurrency::sync::parking_lot::{Mutex, RwLock};
 use reth_lru::LruMap;
 use std::{
     fmt, fs, io,
@@ -1157,7 +1157,8 @@ mod tests {
         DATA_COLUMNS,
     };
     use alloy_primitives::{b256, hex, keccak256};
-    use std::{sync::atomic::Ordering, time::Instant};
+    use reth_concurrency::sync::time::Instant;
+    use std::sync::atomic::Ordering;
 
     fn tmp_store() -> (DiskFileBlobStore, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();

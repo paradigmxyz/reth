@@ -1,8 +1,12 @@
 //! Executor metrics.
 use alloy_consensus::BlockHeader;
 use metrics::{Counter, Gauge, Histogram};
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
 use reth_metrics::Metrics;
-use reth_primitives_traits::{Block, FastInstant as Instant, RecoveredBlock};
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_primitives_traits::FastInstant as Instant;
+use reth_primitives_traits::{Block, RecoveredBlock};
 
 /// Executor metrics.
 #[derive(Metrics, Clone)]

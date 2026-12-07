@@ -1,7 +1,7 @@
 use alloy_eip7928::BAL_RETENTION_PERIOD_SLOTS;
 use alloy_eips::NumHash;
 use alloy_primitives::{map::B256Map, BlockHash, BlockNumber, Bytes};
-use parking_lot::RwLock;
+use reth_concurrency::sync::parking_lot::RwLock;
 use reth_prune_types::PruneMode;
 use reth_storage_api::{BalStore, GetBlockAccessListLimit, RawBal};
 use reth_storage_errors::provider::ProviderResult;

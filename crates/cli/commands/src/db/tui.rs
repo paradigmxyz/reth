@@ -10,10 +10,8 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
     Frame, Terminal,
 };
-use std::{
-    io,
-    time::{Duration, Instant},
-};
+use reth_concurrency::sync::time::Instant;
+use std::{io, time::Duration};
 use tracing::error;
 
 /// Available keybindings for the [`DbListTUI`]

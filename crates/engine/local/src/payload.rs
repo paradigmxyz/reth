@@ -38,8 +38,10 @@ where
     ChainSpec: EthChainSpec + EthereumHardforks + 'static,
 {
     fn build(&self, parent: &SealedHeader<ChainSpec::Header>) -> EthPayloadAttributes {
-        let mut timestamp =
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let mut timestamp = reth_concurrency::sync::time::SystemTime::now()
+            .duration_since(reth_concurrency::sync::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
 
         if self.enforce_increasing_timestamp {
             timestamp = std::cmp::max(parent.timestamp().saturating_add(1), timestamp);

@@ -1,4 +1,5 @@
 use alloy_primitives::{map::B256Map, B256};
+use reth_concurrency::sync::atomic::{AtomicU64, Ordering};
 use reth_ethereum_primitives::BlockBody;
 use reth_network_p2p::{
     bodies::client::{BodiesClient, BodiesFut},
@@ -6,15 +7,7 @@ use reth_network_p2p::{
     priority::Priority,
 };
 use reth_network_peers::PeerId;
-use std::{
-    fmt::Debug,
-    ops::RangeInclusive,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{fmt::Debug, ops::RangeInclusive, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
 /// A [`BodiesClient`] for testing.
