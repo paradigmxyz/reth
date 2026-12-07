@@ -184,11 +184,12 @@ where
     /// first.
     multiproof_calculator:
         RefCell<Option<CachedMultiProofCalculator<<Provider::Target as DbTxProvider>::Tx>>>,
-    /// Storage cursors reused across [`StateProvider::storage`] reads, so slot-heavy callers
-    /// such as `eth_call` don't open and close a cursor per slot.
+    /// Hashed storage cursor reused across [`StateProvider::storage`] reads on v2 storage, so
+    /// slot-heavy callers such as `eth_call` don't open and close a cursor per slot.
     hashed_storage_cursor: RefCell<
         Option<DupCursorTy<<Provider::Target as DbTxProvider>::Tx, tables::HashedStorages>>,
     >,
+    /// Plain storage cursor reused the same way on v1 storage.
     plain_storage_cursor: RefCell<
         Option<DupCursorTy<<Provider::Target as DbTxProvider>::Tx, tables::PlainStorageState>>,
     >,
@@ -978,6 +979,18 @@ where
     }
 }
 
+/// Returns the cursor cached in `slot`, opening one on `tx` the first time.
+fn cached_dup_cursor<'a, TX: DbTx, T: DupSort>(
+    slot: &'a mut Option<TX::DupCursor<T>>,
+    tx: &TX,
+) -> Result<&'a mut TX::DupCursor<T>, DatabaseError> {
+    let cursor = match slot.take() {
+        Some(cursor) => cursor,
+        None => tx.cursor_dup_read::<T>()?,
+    };
+    Ok(slot.insert(cursor))
+}
+
 impl<Provider, N: NodePrimitives> TrieCursorFactory for OverlayStateProvider<Provider, N>
 where
     Provider: Deref,
@@ -1140,18 +1153,6 @@ fn into_database_error(error: ProviderError) -> DatabaseError {
         ProviderError::Database(error) => error,
         error => DatabaseError::Other(error.to_string()),
     }
-}
-
-/// Returns the cursor cached in `slot`, opening one on `tx` the first time.
-fn cached_dup_cursor<'a, TX: DbTx, T: DupSort>(
-    slot: &'a mut Option<TX::DupCursor<T>>,
-    tx: &TX,
-) -> Result<&'a mut TX::DupCursor<T>, DatabaseError> {
-    let cursor = match slot.take() {
-        Some(cursor) => cursor,
-        None => tx.cursor_dup_read::<T>()?,
-    };
-    Ok(slot.insert(cursor))
 }
 
 #[cfg(test)]
