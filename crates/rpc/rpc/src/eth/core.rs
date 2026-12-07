@@ -1194,7 +1194,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn call_many_methods_apply_block_override_to_every_call() {
         let provider = MockEthProvider::default();
         let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
