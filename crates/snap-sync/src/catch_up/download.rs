@@ -814,7 +814,7 @@ mod tests {
         chain.replace_after(&factory, PIVOT);
         let write = advance(&factory, write, &chain, 2, &target);
         let (client, mut catch_up) = catch_up(
-            [chain.response(1, [Some(1), Some(2)]), byte_codes(2, &[code.clone()])],
+            [chain.response(1, [Some(1), Some(2)]), byte_codes(2, std::slice::from_ref(&code))],
             factory.clone(),
         );
         assert_eq!(applied(&mut catch_up, write, PIVOT + 2).await.applied(), chain.tip());

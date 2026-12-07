@@ -1,10 +1,7 @@
 //! Transaction pool arguments
 
 use crate::cli::config::RethTransactionPoolConfig;
-use alloy_eips::{
-    eip1559::{ETHEREUM_BLOCK_GAS_LIMIT_30M, MIN_PROTOCOL_BASE_FEE},
-    eip8141::MAX_VERIFY_GAS,
-};
+use alloy_eips::eip1559::{ETHEREUM_BLOCK_GAS_LIMIT_30M, MIN_PROTOCOL_BASE_FEE};
 use alloy_primitives::Address;
 use clap::{
     builder::{RangedU64ValueParser, Resettable},
@@ -25,6 +22,9 @@ use std::{path::PathBuf, sync::OnceLock, time::Duration};
 
 /// Global static transaction pool defaults
 static TXPOOL_DEFAULTS: OnceLock<DefaultTxPoolValues> = OnceLock::new();
+
+/// Default configured validation budget, clamped to the active specification's cap.
+const DEFAULT_MAX_VERIFY_GAS: u64 = 300_000;
 
 /// Default values for transaction pool that can be customized
 ///
@@ -429,7 +429,7 @@ pub struct TxPoolArgs {
 
     /// Max execution gas of an EIP-8141 public-pool validation prefix, including PROOF
     /// verification. Values above the spec cap are lowered to it.
-    #[arg(long = "txpool.max-verify-gas", default_value_t = MAX_VERIFY_GAS)]
+    #[arg(long = "txpool.max-verify-gas", default_value_t = DEFAULT_MAX_VERIFY_GAS)]
     pub max_verify_gas: u64,
     /// Reject transactions whose nonce is below the sender nonce tracked from canonical updates.
     ///
@@ -524,7 +524,7 @@ impl Default for TxPoolArgs {
             transactions_backup_path,
             disable_transactions_backup,
             max_batch_size,
-            max_verify_gas: MAX_VERIFY_GAS,
+            max_verify_gas: DEFAULT_MAX_VERIFY_GAS,
             enforce_tracked_nonce,
         }
     }
@@ -598,6 +598,7 @@ mod tests {
         let default_args = TxPoolArgs::default();
         let args = CommandParser::<TxPoolArgs>::parse_from(["reth"]).args;
         assert_eq!(args, default_args);
+        assert_eq!(args.max_verify_gas, 300_000);
     }
 
     #[test]

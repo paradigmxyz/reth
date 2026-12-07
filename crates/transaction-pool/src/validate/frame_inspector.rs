@@ -13,7 +13,7 @@ use alloy_primitives::{Address, Bytes, B256, KECCAK256_EMPTY, U256};
 use evm2::{
     evm::AccountInfo,
     interpreter::{op, opcode::OpCode, GasTracker, InstrStop, Interpreter, Message, MessageResult},
-    DatabaseError, Evm, EvmTypes, Inspector,
+    DatabaseError, Evm, EvmFeatures, EvmTypes, Inspector,
 };
 use reth_evm::FrameValidationResult;
 use std::{collections::BTreeSet, sync::Arc};
@@ -187,11 +187,12 @@ impl FrameValidationInspector {
             self.reject("validation accessed delegated code");
             return false
         }
-        if !(sender_entry && address == self.sender) {
+        if self.current_proof || !(sender_entry && address == self.sender) {
             let mut instructions = code.original_byte_slice();
             while let Some((&opcode, rest)) = instructions.split_first() {
-                if opcode == op::SETCODEFROM {
-                    self.mutable_code.insert(address);
+                if opcode == op::SETCODEFROM && host.feature(EvmFeatures::EIP8298) {
+                    self.reject("validation accessed mutable code");
+                    return false
                 }
                 if matches!(opcode, op::DELEGATECALL | op::CALLCODE) {
                     self.mutable_code.insert(address);
@@ -697,15 +698,16 @@ mod tests {
     }
 
     #[test]
-    fn mutable_code_scan_indexes_adoption_without_executing_it() {
+    fn mutable_code_scan_skips_immediates_and_allows_only_non_proof_sender_entry() {
         let sender = Address::repeat_byte(1);
         let helper = Address::repeat_byte(2);
-        for (bytes, mutable) in [
-            (vec![op::SETCODEFROM], true),
-            (vec![op::STOP, op::SETCODEFROM], true),
-            (vec![op::PUSH1, op::SETCODEFROM, op::STOP], false),
-            (vec![op::PUSH32, op::SETCODEFROM], false),
-            (vec![op::PUSH1, 0, op::SETCODEFROM], true),
+        for (bytes, mutable, spec) in [
+            (vec![op::SETCODEFROM], true, SpecId::BOGOTA),
+            (vec![op::STOP, op::SETCODEFROM], true, SpecId::BOGOTA),
+            (vec![op::PUSH1, op::SETCODEFROM, op::STOP], false, SpecId::BOGOTA),
+            (vec![op::PUSH32, op::SETCODEFROM], false, SpecId::BOGOTA),
+            (vec![op::PUSH1, 0, op::SETCODEFROM], true, SpecId::BOGOTA),
+            (vec![op::STOP, op::SETCODEFROM], false, SpecId::AMSTERDAM),
         ] {
             for (address, entry) in
                 [(sender, true), (sender, false), (helper, true), (helper, false)]
@@ -716,27 +718,29 @@ mod tests {
                     AccountInfo::default().with_code(Bytecode::new_legacy(bytes.clone().into())),
                 );
                 let mut evm = Evm::<BaseEvmTypes>::new(
-                    SpecId::BOGOTA,
+                    spec,
                     BlockEnvExt::default(),
-                    ethereum_tx_registry(SpecId::BOGOTA),
+                    ethereum_tx_registry(spec),
                     db,
-                    Precompiles::base(SpecId::BOGOTA),
+                    Precompiles::base(spec),
                 );
-                let mut inspector = FrameValidationInspector::new(sender, policy());
-                let indexed = mutable && !(address == sender && entry);
-                assert!(inspector.check_code(&mut evm, address, false, entry));
-                assert_eq!(inspector.error(), None);
-                assert_eq!(
-                    inspector.dependencies().mutable_code,
-                    if indexed { vec![address] } else { vec![] }
-                );
-                assert_eq!(inspector.dependencies().code, vec![address]);
+                for proof in [false, true] {
+                    let mut inspector = FrameValidationInspector::new(sender, policy());
+                    inspector.current_proof = proof;
+                    let rejected = mutable && (proof || !(address == sender && entry));
+                    assert_eq!(inspector.check_code(&mut evm, address, false, entry), !rejected);
+                    assert_eq!(
+                        inspector.error(),
+                        rejected.then_some("validation accessed mutable code")
+                    );
+                    assert_eq!(inspector.dependencies().code, vec![address]);
+                }
             }
         }
     }
 
     #[test]
-    fn delegated_sender_indexes_mutable_target_code() {
+    fn delegated_sender_cannot_hide_mutable_target_code() {
         let sender = Address::repeat_byte(1);
         let helper = Address::repeat_byte(2);
         let mut db = InMemoryDB::default();
@@ -757,9 +761,8 @@ mod tests {
             Precompiles::base(SpecId::BOGOTA),
         );
         let mut inspector = FrameValidationInspector::new(sender, policy());
-        assert!(inspector.check_code(&mut evm, sender, false, true));
-        assert_eq!(inspector.error(), None);
-        assert_eq!(inspector.dependencies().mutable_code, vec![helper]);
+        assert!(!inspector.check_code(&mut evm, sender, false, true));
+        assert_eq!(inspector.error(), Some("validation accessed mutable code"));
         assert_eq!(inspector.dependencies().code, vec![sender, helper]);
     }
 
