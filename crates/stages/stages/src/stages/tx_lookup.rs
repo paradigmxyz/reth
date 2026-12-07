@@ -260,10 +260,7 @@ where
         // Every transaction up to the checkpoint block is either indexed or pruned. Count them from
         // the block body indices, because on storage v2 `TransactionHashNumbers` lives in
         // `RocksDB` and its MDBX table stays empty.
-        processed: provider
-            .block_body_indices(block)?
-            .ok_or(ProviderError::BlockBodyIndicesNotFound(block))?
-            .next_tx_num(),
+        processed: provider.next_tx_num_after_block(block)?,
         // Count only static files entries. If we count the database entries too, we may have
         // duplicates. We're sure that the static files have all entries that database has,
         // because we run the `StaticFileProducer` before starting the pipeline.
