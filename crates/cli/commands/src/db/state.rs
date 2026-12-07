@@ -15,12 +15,13 @@ use reth_db_api::{
 use reth_db_common::DbTool;
 use reth_provider::{
     providers::{BlockchainProvider, ProviderNodeTypes},
-    PruneCheckpointReader, RocksDBProviderFactory, StaticFileProviderFactory,
+    DatabaseProviderRO, ProviderError, PruneCheckpointReader, RocksDBProviderFactory,
+    StaticFileProviderFactory,
 };
 use reth_prune_types::PruneSegment;
 use reth_stages_types::StageId;
 use reth_storage_api::{
-    BlockNumReader, StageCheckpointReader, StateProvider, StateProviderFactory,
+    BlockHashReader, BlockNumReader, StageCheckpointReader, StorageChangeSetReader,
     StorageSettingsCache,
 };
 use reth_tasks::spawn_scoped_thread;
@@ -143,13 +144,17 @@ impl Command {
         block: BlockNumber,
         limit: usize,
     ) -> eyre::Result<()> {
-        let provider = BlockchainProvider::new(tool.provider_factory.clone())?
-            .history_by_block_number(block)?;
+        let view = BlockchainProvider::new(tool.provider_factory.clone())?
+            .long_read_consistent_provider()?;
+        let hash =
+            view.block_hash(block)?.ok_or_else(|| ProviderError::HeaderNotFound(block.into()))?;
+        let indexed_keys = indexed_storage_keys(view.database_provider(), address, block)?;
+        let provider = view.state_by_hash(hash, false)?;
 
         // Get account info at that block
         let account = provider.basic_account(&address)?;
 
-        let storage_keys = if let Some(keys) = indexed_storage_keys(tool, address)? {
+        let storage_keys = if let Some(keys) = indexed_keys {
             keys
         } else {
             let mut keys = BTreeSet::new();
@@ -464,17 +469,19 @@ pub enum OutputFormat {
 
 /// Returns the address's candidate slots, or `None` if discovery needs the changesets.
 fn indexed_storage_keys<N: ProviderNodeTypes>(
-    tool: &DbTool<N>,
+    provider: &DatabaseProviderRO<N::DB, N>,
     address: Address,
+    block: BlockNumber,
 ) -> eyre::Result<Option<BTreeSet<B256>>> {
-    let provider = tool.provider_factory.provider()?;
     let tip = provider.best_block_number()?;
-    // The changeset scan covers the whole chain, even for a query near genesis.
-    if tip == 0 ||
+    // At the tip and with truncated history, the state provider can return a current value
+    // for a slot missing from the index, e.g. after a partial history-stage rebuild.
+    if block >= tip ||
         provider
             .get_stage_checkpoint(StageId::IndexStorageHistory)?
             .is_none_or(|checkpoint| checkpoint.block_number != tip) ||
-        provider.get_prune_checkpoint(PruneSegment::StorageHistory)?.is_some()
+        provider.get_prune_checkpoint(PruneSegment::StorageHistory)?.is_some() ||
+        provider.lowest_storage_changeset_block()?.is_some()
     {
         return Ok(None);
     }
@@ -513,10 +520,13 @@ fn indexed_storage_keys<N: ProviderNodeTypes>(
 mod tests {
     use super::*;
     use alloy_primitives::address;
-    use reth_db_api::transaction::DbTxMut;
-    use reth_provider::{test_utils::create_test_provider_factory, StageCheckpointWriter};
+    use reth_db_api::{models::StorageBeforeTx, transaction::DbTxMut};
+    use reth_provider::{
+        test_utils::create_test_provider_factory, StageCheckpointWriter, StaticFileWriter,
+    };
     use reth_prune_types::PruneCheckpoint;
     use reth_stages_types::StageCheckpoint;
+    use reth_static_file_types::StaticFileSegment;
     use reth_storage_api::{PruneCheckpointWriter, StorageSettings};
 
     #[test]
@@ -544,7 +554,6 @@ mod tests {
         for settings in [StorageSettings::v1(), StorageSettings::v2()] {
             let factory = create_test_provider_factory();
             factory.set_storage_settings_cache(settings);
-            let tool = DbTool::new(factory.clone())?;
             let address = Address::with_last_byte(1);
             let other = Address::with_last_byte(2);
             let last = B256::repeat_byte(0xff);
@@ -553,7 +562,7 @@ mod tests {
             rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(2))?;
             rw.save_stage_checkpoint(StageId::IndexStorageHistory, StageCheckpoint::new(2))?;
             rw.commit()?;
-            assert_eq!(indexed_storage_keys(&tool, address)?, None);
+            assert_eq!(indexed_storage_keys(&factory.provider()?, address, 1)?, None);
 
             let rw = factory.provider_rw()?;
             for (owner, slot, boundary, block) in [
@@ -572,15 +581,21 @@ mod tests {
             }
             rw.commit()?;
             assert_eq!(
-                indexed_storage_keys(&tool, address)?,
+                indexed_storage_keys(&factory.provider()?, address, 1)?,
                 Some(BTreeSet::from([B256::ZERO, last]))
             );
-            assert_eq!(indexed_storage_keys(&tool, Address::ZERO)?, Some(BTreeSet::new()));
+            assert_eq!(
+                indexed_storage_keys(&factory.provider()?, Address::ZERO, 1)?,
+                Some(BTreeSet::new())
+            );
+
+            // A nonempty index with a matching checkpoint can omit slots present at the tip.
+            assert_eq!(indexed_storage_keys(&factory.provider()?, address, 2)?, None);
 
             let rw = factory.provider_rw()?;
             rw.save_stage_checkpoint(StageId::IndexStorageHistory, StageCheckpoint::new(1))?;
             rw.commit()?;
-            assert_eq!(indexed_storage_keys(&tool, address)?, None);
+            assert_eq!(indexed_storage_keys(&factory.provider()?, address, 1)?, None);
 
             let rw = factory.provider_rw()?;
             rw.save_stage_checkpoint(StageId::IndexStorageHistory, StageCheckpoint::new(2))?;
@@ -589,8 +604,43 @@ mod tests {
                 PruneCheckpoint::pruned_through(0),
             )?;
             rw.commit()?;
-            assert_eq!(indexed_storage_keys(&tool, address)?, None);
+            assert_eq!(indexed_storage_keys(&factory.provider()?, address, 1)?, None);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_slots_fall_back_above_a_changeset_floor() -> eyre::Result<()> {
+        let factory = create_test_provider_factory();
+        factory.set_storage_settings_cache(StorageSettings::v2());
+        let files = factory.static_file_provider();
+        let segment = StaticFileSegment::StorageChangeSets;
+        let first_block = files.find_fixed_range(segment, 0).end() + 1;
+        let address = Address::with_last_byte(1);
+        let slot = B256::with_last_byte(2);
+        let rw = factory.provider_rw()?;
+        rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(first_block + 1))?;
+        rw.save_stage_checkpoint(
+            StageId::IndexStorageHistory,
+            StageCheckpoint::new(first_block + 1),
+        )?;
+        rw.rocksdb_provider().put::<tables::StoragesHistory>(
+            StorageShardedKey::last(address, slot),
+            &tables::BlockNumberList::new([first_block])?,
+        )?;
+        rw.commit()?;
+        assert_eq!(
+            indexed_storage_keys(&factory.provider()?, address, first_block)?,
+            Some(BTreeSet::from([slot]))
+        );
+
+        let mut writer = files.get_writer(first_block, segment)?;
+        writer.append_storage_changeset(
+            vec![StorageBeforeTx { address, key: slot, value: U256::ZERO }],
+            first_block,
+        )?;
+        writer.commit()?;
+        assert_eq!(indexed_storage_keys(&factory.provider()?, address, first_block)?, None);
         Ok(())
     }
 }

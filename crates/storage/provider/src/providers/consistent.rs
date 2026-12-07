@@ -108,8 +108,8 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         self.storage_provider.snapshot()
     }
 
-    /// Returns the database provider of this view.
-    pub(crate) fn database_provider(&self) -> &DatabaseProviderRO<N::DB, N> {
+    /// Returns the database provider pinned to this view, including its read transaction.
+    pub fn database_provider(&self) -> &DatabaseProviderRO<N::DB, N> {
         &self.storage_provider
     }
 
