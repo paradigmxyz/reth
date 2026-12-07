@@ -16,7 +16,7 @@ pub(super) fn test_reveal_nodes_empty_slice<T: SparseTrie>(new_trie: fn() -> T) 
         BTreeMap::from([(key_a, U256::ONE), (key_b, U256::from(2))]);
 
     let harness = SuiteTestHarness::new(storage);
-    let mut root_nodes = harness.root_nodes();
+    let mut root_nodes = vec![harness.root_node()];
     let mut trie = (new_trie)();
     trie.set_root(&mut root_nodes, true).expect("set_root should succeed");
 
@@ -195,7 +195,7 @@ pub(super) fn test_reveal_nodes_filters_unreachable_boundary_leaves<T: SparseTri
     let harness = SuiteTestHarness::new(storage);
 
     // Initialize trie with root and reveal ONLY group A keys.
-    let mut root_nodes = harness.root_nodes();
+    let mut root_nodes = vec![harness.root_node()];
     let mut trie = (new_trie)();
     trie.set_root(&mut root_nodes, false).expect("set_root should succeed");
 

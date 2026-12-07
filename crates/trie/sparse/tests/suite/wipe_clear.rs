@@ -64,7 +64,7 @@ pub(super) fn test_clear_then_reuse_trie<T: SparseTrie>(new_trie: fn() -> T) {
     let mut harness_2 = SuiteTestHarness::new(storage_2.clone());
 
     // Re-initialize the trie with the new root and reveal all proof nodes.
-    let mut root_nodes_2 = harness_2.root_nodes();
+    let mut root_nodes_2 = vec![harness_2.root_node()];
     trie.set_root(&mut root_nodes_2, false).expect("set_root should succeed on cleared trie");
 
     let keys_2: Vec<B256> = storage_2.keys().copied().collect();

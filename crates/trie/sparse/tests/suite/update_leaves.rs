@@ -1052,7 +1052,7 @@ pub(super) fn test_remove_leaf_marks_ancestors_dirty_unconditionally<T: SparseTr
     let harness = SuiteTestHarness::new(storage.clone());
 
     // Initialize trie: set root and reveal all proofs.
-    let mut root_nodes = harness.root_nodes();
+    let mut root_nodes = vec![harness.root_node()];
     let mut trie = (new_trie)();
     trie.set_root(&mut root_nodes, false).expect("set_root should succeed");
 

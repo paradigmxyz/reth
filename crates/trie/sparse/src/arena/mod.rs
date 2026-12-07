@@ -3619,7 +3619,7 @@ mod tests {
             let mut harness = ArenaTrieTestHarness::new(initial);
 
             // Initialize the APST from the harness root node.
-            let mut root_nodes = harness.root_nodes();
+            let mut root_nodes = vec![harness.root_node()];
             let mut apst = ArenaParallelSparseTrie::default().with_parallelism_thresholds(
             ArenaParallelismThresholds {
                 min_dirty_leaves: 3,

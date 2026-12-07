@@ -29,7 +29,7 @@ pub(super) fn test_set_root_with_leaf_node<T: SparseTrie>(new_trie: fn() -> T) {
     let storage: BTreeMap<B256, U256> = BTreeMap::from([(B256::ZERO, U256::from(42))]);
 
     let harness = SuiteTestHarness::new(storage);
-    let mut root_nodes = harness.root_nodes();
+    let mut root_nodes = vec![harness.root_node()];
     let mut trie = (new_trie)();
     trie.set_root(&mut root_nodes, true).expect("set_root should succeed");
     let root = trie.root(epoch(0));

@@ -39,7 +39,7 @@ fn extension_branch_pair_preserves_updates<T: SparseTrie>(
     let (mut nodes, _) =
         harness.proof_v2(&mut [ProofV2Target::new(B256::right_padding_from(&[0x12, 0x30]))]);
     if nonroot {
-        partial.set_root(&mut harness.root_nodes(), true).unwrap();
+        partial.set_root(&mut [harness.root_node()], true).unwrap();
         nodes.retain(|node| !node.path.is_empty());
     }
 

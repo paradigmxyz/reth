@@ -124,7 +124,7 @@ impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> MultiProofCalcu
             for (hashed_address, mut targets) in storage_targets {
                 let calculator = storage_calculator.calculator_for(hashed_address);
                 let nodes = if targets.is_empty() {
-                    calculator.storage_root_nodes(hashed_address)?
+                    vec![calculator.storage_root_node(hashed_address)?]
                 } else {
                     calculator.storage_proof(hashed_address, &mut targets)?
                 };
@@ -309,7 +309,7 @@ mod tests {
                 })
                 .unwrap();
             let nodes = proof.storage_proofs.get_mut(&hashed_address).unwrap();
-            assert_eq!(nodes, &harness.root_nodes());
+            assert_eq!(nodes, &vec![harness.root_node()]);
             assert_eq!(nodes.len(), 1);
             assert!(nodes[0].path.is_empty());
             assert!(matches!(nodes[0].node, TrieNode::Extension(_)));
@@ -348,7 +348,7 @@ mod tests {
                 })
                 .unwrap();
             let nodes = proof.storage_proofs.get_mut(&hashed_address).unwrap();
-            assert_eq!(nodes, &harness.root_nodes());
+            assert_eq!(nodes, &vec![harness.root_node()]);
             assert_eq!(nodes.len(), 1);
 
             let mut trie = <RevealableSparseTrie>::default();

@@ -1528,21 +1528,10 @@ where
     /// Calculates the root node of the trie.
     ///
     /// This method does not accept targets or retain descendant proofs. Returns the standard root
-    /// node, which can be used to compute the root hash via [`Self::compute_root_hash`].
+    /// node, even for an empty trie, which can be used to compute the root hash via
+    /// [`Self::compute_root_hash`].
     #[instrument(target = TRACE_TARGET, level = "trace", skip(self, value_encoder))]
     pub fn root_node(&mut self, value_encoder: &mut VE) -> Result<ProofTrieNode, StateProofError> {
-        self.root_nodes(value_encoder)?.pop().ok_or_else(|| {
-            StateProofError::TrieInconsistency("root calculation returned no root node".to_string())
-        })
-    }
-
-    /// Calculates the root without retaining descendant proofs.
-    ///
-    /// Returns a single root node, even for an empty trie.
-    pub fn root_nodes(
-        &mut self,
-        value_encoder: &mut VE,
-    ) -> Result<Vec<ProofTrieNode>, StateProofError> {
         self.trie_cursor.reset();
         self.hashed_cursor.reset();
 
@@ -1569,7 +1558,9 @@ where
             return Err(err);
         }
 
-        Ok(core::mem::take(&mut self.retained_proofs))
+        self.retained_proofs.pop().ok_or_else(|| {
+            StateProofError::TrieInconsistency("root calculation returned no root node".to_string())
+        })
     }
 }
 
@@ -1627,30 +1618,17 @@ where
     /// Calculates the root node of a storage trie.
     ///
     /// This method does not accept targets or retain descendant proofs. Returns the standard root
-    /// node, which can be used to compute the root hash via [`Self::compute_root_hash`].
+    /// node, even for an empty trie, which can be used to compute the root hash via
+    /// [`Self::compute_root_hash`].
     #[instrument(target = TRACE_TARGET, level = "trace", skip(self))]
     pub fn storage_root_node(
         &mut self,
         hashed_address: B256,
     ) -> Result<ProofTrieNode, StateProofError> {
-        self.storage_root_nodes(hashed_address)?.pop().ok_or_else(|| {
-            StateProofError::TrieInconsistency(
-                "storage root calculation returned no root node".to_string(),
-            )
-        })
-    }
-
-    /// Calculates the storage root without retaining descendant proofs.
-    ///
-    /// Returns a single root node, even for an empty trie.
-    pub fn storage_root_nodes(
-        &mut self,
-        hashed_address: B256,
-    ) -> Result<Vec<ProofTrieNode>, StateProofError> {
         self.hashed_cursor.set_hashed_address(hashed_address);
 
         if self.hashed_cursor.is_storage_empty()? {
-            return Ok(vec![ProofTrieNode::empty()]);
+            return Ok(ProofTrieNode::empty());
         }
 
         // Don't call `set_hashed_address` on the trie cursor until after the previous shortcut has
@@ -1659,7 +1637,7 @@ where
 
         // Create a mutable storage value encoder
         let mut storage_value_encoder = StorageValueEncoder;
-        self.root_nodes(&mut storage_value_encoder)
+        self.root_node(&mut storage_value_encoder)
     }
 
     /// Calculates the storage root hash of the account at `hashed_address`.
