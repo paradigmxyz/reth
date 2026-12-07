@@ -213,6 +213,11 @@ where
     deterministic::now();
     let (sender, result) = oneshot::channel();
     let task = shuttle_tokio::task::spawn(async move {
+        // Abort can yield before cancellation takes effect. Never poll user work after
+        // shutdown starts, including work spawned by another task's destructor.
+        if deterministic::async_shutting_down() {
+            std::future::pending::<()>().await;
+        }
         // Drop detached output as soon as this task finishes, even if no other task is spawned.
         if let Err(output) = sender.send(future.await) {
             drop(output);

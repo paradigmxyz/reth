@@ -14,6 +14,7 @@ use alloy_rlp::{Decodable, Encodable, Error as RlpError, EMPTY_LIST_CODE};
 use futures::{Sink, SinkExt, StreamExt};
 use pin_project::pin_project;
 use reth_codecs::add_arbitrary_tests;
+use reth_concurrency::sync::time::Instant;
 use reth_metrics::metrics::counter;
 use reth_primitives_traits::GotExpected;
 use std::{
@@ -22,7 +23,7 @@ use std::{
     io,
     pin::Pin,
     task::{ready, Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio_stream::Stream;
 use tracing::{debug, trace};
@@ -1308,7 +1309,7 @@ mod tests {
         assert_eq!(stream.outgoing_messages.front().unwrap().as_ref(), SNAPPY_PONG_MESSAGE);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn ping_token_bucket_limits_bursts_and_refills() {
         let now = Instant::now();
         let mut bucket = PingTokenBucket::new(now);

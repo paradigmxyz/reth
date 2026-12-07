@@ -1353,6 +1353,13 @@ impl PeersManager {
         if candidates.is_empty() {
             return
         }
+        #[cfg(all(feature = "fuzz", dst))]
+        let candidates = {
+            // A seeded index must not depend on the map's randomized iteration order.
+            let mut candidates = candidates;
+            candidates.sort_unstable();
+            candidates
+        };
         let peer_id = candidates[crate::rng().random_range(0..candidates.len())];
 
         trace!(target: "net::peers", ?peer_id, "rotating peer to open slot for new nodes");

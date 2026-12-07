@@ -1025,8 +1025,10 @@ impl Runtime {
         // finish before the outer execution returns.
         #[cfg(all(feature = "fuzz", dst))]
         {
-            self.graceful_shutdown_with_timeout(timeout);
-            self.0.tokio_runtime.lock().unwrap().take();
+            let runtime = self.0.tokio_runtime.lock().unwrap().take();
+            if let Some(_runtime) = runtime {
+                self.graceful_shutdown_with_timeout(timeout);
+            }
         }
     }
 
