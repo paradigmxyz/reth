@@ -702,7 +702,7 @@ mod tests {
         store: Box<dyn BlobStore>,
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn blob_cell_availability_uses_cell_index_bit_order() {
         let availability =
             BlobCellAvailability(Arc::new([AtomicU64::new(1), AtomicU64::new(1 << 1)]));
@@ -713,7 +713,7 @@ mod tests {
         assert_eq!(mask.count(), 2);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn set_full_marks_every_cell_for_every_clone() {
         let availability = BlobCellAvailability::new(BlobCellMask::from_bits(1));
         let shared = availability.clone();
@@ -721,7 +721,7 @@ mod tests {
         assert!(shared.is_full());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn rebuilt_sidecars_are_cached_within_their_size() {
         let (full, _) = fixture();
         let full = Arc::new(BlobTransactionSidecarVariant::Eip7594(full.clone()));
@@ -745,7 +745,7 @@ mod tests {
         assert_eq!(cache.size, 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn data_cells_are_copied_from_the_blobs() {
         // Distinct bytes in every field element, whose first byte keeps it below the modulus.
         let mut blob = Blob::default();
@@ -767,7 +767,7 @@ mod tests {
         assert!(computed.cache.lock().cells.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn computed_cells_are_cached_within_their_size() {
         let (full, all) = fixture();
         // A parity column, so the cells are computed.
@@ -796,7 +796,7 @@ mod tests {
         assert_eq!(cache.size, 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn computed_cells_resume_at_budget_refill() {
         let (full, all) = fixture();
         let parity = BlobCellMask::from_bits(1 << 64);
@@ -835,7 +835,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn compute_budget_refills_one_blob_per_interval_up_to_the_cap() {
         let start = Instant::now();
         let max = MAX_COMPUTED_CELL_BLOBS as usize;
@@ -856,7 +856,7 @@ mod tests {
         assert!(!budget.spend(later, 1));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn stores_rebuild_blobs_from_half_of_the_cells() {
         let (full, all) = fixture();
         let hash = all.versioned_hashes().next().unwrap();
@@ -914,7 +914,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn stores_serve_cells_they_cannot_rebuild() {
         let (_, all) = fixture();
         let hash = all.versioned_hashes().next().unwrap();
@@ -955,7 +955,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn stores_rebuild_blobs_from_a_later_cell_sidecar() {
         let (full, all) = fixture();
         let hash = all.versioned_hashes().next().unwrap();
@@ -979,7 +979,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn stores_merge_cells_of_one_blob_from_different_sidecars() {
         let (_, all) = fixture();
         let hash = all.versioned_hashes().next().unwrap();

@@ -479,7 +479,7 @@ mod tests {
         (BlobTransactionSidecarVariant::Eip4844(sidecar), versioned_hash)
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_has_blobs_returns_ordered_availability() {
         let store = InMemoryBlobStore::default();
 
@@ -492,7 +492,7 @@ mod tests {
         assert_eq!(store.has_versioned_hashes(&request).unwrap(), vec![true, false, true, true]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_get_blobs_v3_returns_partial_results() {
         let store = InMemoryBlobStore::default();
         let (sidecar, hash, expected) = eip7594_single_blob_sidecar();
@@ -512,7 +512,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_get_blobs_v4_returns_requested_cells() {
         let store = InMemoryBlobStore::default();
 
@@ -533,7 +533,7 @@ mod tests {
         assert_eq!(cells_and_proofs.proofs, vec![Some(Bytes48::default()); 2]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_get_cells_returns_requested_cells() {
         let store = InMemoryBlobStore::default();
 
@@ -556,7 +556,7 @@ mod tests {
         assert_eq!(store.get_cells(tx_hash, cell_mask).unwrap(), Some(expected));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_deletes_drop_computed_cells() {
         let store = InMemoryBlobStore::default();
         let (sidecar, _, _) = eip7594_single_blob_sidecar();
@@ -575,7 +575,7 @@ mod tests {
         assert!(store.inner.computed.cache.lock().cells.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_get_blobs_v3_rebuilds_a_shared_blob_once() {
         let store = InMemoryBlobStore::default();
         let (_, all) = fixture();
@@ -588,7 +588,7 @@ mod tests {
         assert_eq!(store.inner.rebuilt.cache.lock().sidecars.len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_get_blobs_v1_preserves_order_and_duplicates() {
         let store = InMemoryBlobStore::default();
         let (sidecar, hash) = eip4844_single_blob_sidecar();
@@ -605,7 +605,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_empty_lookups_do_not_lock_the_store() {
         let store = InMemoryBlobStore::default();
         let store_guard = store.inner.store.write();
@@ -673,7 +673,7 @@ mod tests {
         assert_eq!(&*captured_cells, &half);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_new_sample_replaces_earlier_cells() {
         let store = InMemoryBlobStore::default();
         let tx = B256::random();

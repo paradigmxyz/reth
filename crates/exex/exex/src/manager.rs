@@ -922,7 +922,7 @@ mod tests {
         assert_eq!(exex_manager.next_id, 2);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_update_capacity() {
         let temp_dir = tempfile::tempdir().unwrap();
         let wal = Wal::new(temp_dir.path()).unwrap();

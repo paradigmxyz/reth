@@ -147,7 +147,7 @@ impl PruneLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread::sleep;
+    use reth_concurrency::sync::thread::sleep;
 
     #[test]
     fn test_prune_deleted_entries_limit_initial_state() {
@@ -175,7 +175,7 @@ mod tests {
         assert!(limit_tracker.is_limit_reached());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_time_limit_initial_state() {
         let time_limit = PruneTimeLimit::new(Duration::from_secs(10));
         // The limit should be set correctly
@@ -186,16 +186,16 @@ mod tests {
         assert!(!time_limit.is_limit_reached());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_time_limit_is_limit_reached() {
         let time_limit = PruneTimeLimit::new(Duration::from_millis(50));
 
         // Simulate waiting for some time (less than the limit)
-        std::thread::sleep(Duration::from_millis(30));
+        sleep(Duration::from_millis(30));
         assert!(!time_limit.is_limit_reached());
 
         // Simulate waiting for time greater than the limit
-        std::thread::sleep(Duration::from_millis(30));
+        sleep(Duration::from_millis(30));
         assert!(time_limit.is_limit_reached());
     }
 
@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(limiter.deleted_entries_limit_left(), None); // Should be None
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_set_time_limit() {
         // Create a PruneLimiter instance with no time limit set
         let mut limiter = PruneLimiter::default();
@@ -350,7 +350,7 @@ mod tests {
         assert!(time_limit.start.elapsed() < Duration::new(1, 0));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_is_time_limit_reached() {
         // Create a PruneLimiter instance and set a time limit of 10 milliseconds
         let mut limiter = PruneLimiter::default();
@@ -369,7 +369,7 @@ mod tests {
         assert!(limiter.is_time_limit_reached(), "Time limit should be reached now");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_is_limit_reached() {
         // Create a PruneLimiter instance
         let mut limiter = PruneLimiter::default();

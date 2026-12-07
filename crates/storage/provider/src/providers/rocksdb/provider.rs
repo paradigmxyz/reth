@@ -3521,7 +3521,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_with_real_table() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path())
@@ -3758,7 +3758,7 @@ mod tests {
         assert_eq!(last, Some((20, b"value_20".to_vec())));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_owned_history_snapshot_outlives_provider() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -3785,7 +3785,7 @@ mod tests {
         drop(provider);
 
         // Move the owner with populated iterator caches, then seek both forwards and backwards.
-        std::thread::spawn(move || {
+        reth_concurrency::sync::thread::spawn(move || {
             let snapshot = owned.as_snapshot();
             for (block, expected) in [
                 (400, HistoryInfo::InPlainState),
@@ -3806,7 +3806,7 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_history_snapshot_cached_and_private_iterators_keep_same_view() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -3841,7 +3841,7 @@ mod tests {
         // Force another thread to use private iterators after the database has changed.
         let _accounts = snapshot.accounts_history_iter.lock();
         let _storages = snapshot.storages_history_iter.lock();
-        std::thread::scope(|scope| {
+        reth_concurrency::sync::thread::scope(|scope| {
             scope.spawn(|| check(snapshot, HistoryInfo::InChangeset(200))).join().unwrap();
         });
     }
@@ -3850,7 +3850,7 @@ mod tests {
     ///
     /// State queries reject this before the `RocksDB` lookup, so this verifies the low-level
     /// behavior directly.
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_info_pruned_before_first_entry() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -3872,7 +3872,7 @@ mod tests {
     }
 
     /// Verifies that a read-only (secondary) provider can catch up with primary writes.
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_info_read_only_and_catch_up() {
         let temp_dir = TempDir::new().unwrap();
         let address = Address::repeat_byte(0x42);
@@ -3922,7 +3922,7 @@ mod tests {
         assert_eq!(result, HistoryInfo::InChangeset(500));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_info_ignores_blocks_above_visible_tip() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -3946,7 +3946,7 @@ mod tests {
         assert_eq!(result, HistoryInfo::InPlainState);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_info_mixed_shard_respects_visible_tip() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
@@ -3966,7 +3966,7 @@ mod tests {
         assert_eq!(result, HistoryInfo::InPlainState);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_history_info_only_stale_entries_use_fallback() {
         let temp_dir = TempDir::new().unwrap();
         let provider = RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();

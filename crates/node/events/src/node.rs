@@ -683,7 +683,7 @@ impl Display for Eta {
 mod tests {
     use super::*;
 
-    #[test]
+    #[reth_concurrency::test]
     fn eta_display_no_milliseconds() {
         let eta = Eta {
             last_checkpoint_time: Some(Instant::now()),

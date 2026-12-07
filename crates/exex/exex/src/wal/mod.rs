@@ -280,7 +280,7 @@ mod tests {
             .collect()
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_wal() -> eyre::Result<()> {
         reth_tracing::init_test_tracing();
 
@@ -539,7 +539,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_finalize_with_sparse_file_ids() -> eyre::Result<()> {
         let mut rng = generators::rng();
 

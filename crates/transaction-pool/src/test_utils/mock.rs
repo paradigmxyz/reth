@@ -1820,7 +1820,7 @@ mod tests {
     use alloy_consensus::Transaction;
     use alloy_primitives::U256;
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_mock_transaction_factory() {
         let mut factory = MockTransactionFactory::default();
 

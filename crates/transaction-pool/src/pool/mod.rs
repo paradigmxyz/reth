@@ -2276,7 +2276,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn late_full_sidecar_write_is_kept() {
         let sidecar = BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar::new(
             vec![Blob::repeat_byte(1)],

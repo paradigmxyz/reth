@@ -327,6 +327,7 @@ mod tests {
         FoldWhile::{Continue, Done},
         Itertools,
     };
+    use reth_concurrency::sync::thread::sleep;
     use reth_db_api::{models::StorageSettings, tables};
     use reth_provider::{
         DBProvider, DatabaseProviderFactory, PruneCheckpointReader, RocksDBProviderFactory,
@@ -340,7 +341,7 @@ mod tests {
     use reth_static_file_types::{StaticFileSegment, DEFAULT_BLOCKS_PER_STATIC_FILE};
     use reth_storage_api::StorageSettingsCache;
     use reth_testing_utils::generators::{self, random_block_range, BlockRangeParams};
-    use std::{ops::Sub, thread::sleep, time::Duration};
+    use std::{ops::Sub, time::Duration};
 
     #[test]
     fn prune_transaction_zero_after_empty_genesis() {

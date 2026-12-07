@@ -3702,7 +3702,7 @@ mod tests {
         assert_eq!(tx.propagation_size(), expected_size);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_blob_transactions_are_announced_with_their_cells() {
         let sidecar = BlobTransactionSidecarEip7594::new(
             vec![Blob::repeat_byte(1)],
@@ -3774,7 +3774,7 @@ mod tests {
         assert_eq!(msg.hashes, vec![*provider.hash()]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_blob_transaction_announced_size_matches_served_body() {
         let sidecar = BlobTransactionSidecarEip7594::new(
             vec![Blob::repeat_byte(1); 2],
@@ -3817,7 +3817,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_transaction_builder_empty() {
         let mut builder = PropagateTransactionsBuilder::pooled(EthVersion::Eth68, 0);
         assert!(builder.is_empty());
@@ -3834,7 +3834,7 @@ mod tests {
         assert_eq!(txs.len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_pooled_propagation_transaction_encoder_length_matches_network_encoding() {
         let mut tx_gen = TransactionGenerator::new(rand::rng());
         let tx = valid_eth_pool_transaction(tx_gen.gen_eip1559_pooled());
@@ -3857,7 +3857,7 @@ mod tests {
         assert!(encoded.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_transaction_builder_large() {
         let mut builder = PropagateTransactionsBuilder::full(EthVersion::Eth68, 0);
         assert!(builder.is_empty());
@@ -3884,7 +3884,7 @@ mod tests {
         assert_eq!(txs.len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_transaction_builder_eip4844() {
         let mut builder = PropagateTransactionsBuilder::full(EthVersion::Eth68, 0);
         assert!(builder.is_empty());
@@ -4023,7 +4023,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_eth72_hashes_without_a_cell_sidecar() {
         let mut tx_gen = TransactionGenerator::new(rand::rng());
 

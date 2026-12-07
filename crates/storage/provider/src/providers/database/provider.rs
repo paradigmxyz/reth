@@ -4448,6 +4448,10 @@ mod tests {
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    #[cfg_attr(
+        all(feature = "fuzz", dst),
+        ignore = "MDBX blocks the commit on a native lock that simulated threads cannot release"
+    )]
     fn unwind_commit_waits_for_pre_commit_readers() {
         let factory = create_test_provider_factory();
 

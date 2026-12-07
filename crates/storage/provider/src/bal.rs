@@ -189,7 +189,7 @@ mod tests {
     use super::*;
     use alloy_primitives::B256;
 
-    #[test]
+    #[reth_concurrency::test]
     fn insert_and_lookup_by_hash() {
         let store = InMemoryBalStore::default();
         let hash = B256::random();
@@ -201,7 +201,7 @@ mod tests {
         assert_eq!(store.get_by_hashes(&[hash, missing]).unwrap(), vec![Some(bal), None]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn insert_many_and_lookup_by_hash() {
         let store = InMemoryBalStore::default();
         let hash0 = B256::random();
@@ -229,7 +229,7 @@ mod tests {
         store.flush(&[]).unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn limited_lookup_returns_prefix() {
         let store = InMemoryBalStore::default();
         let hash0 = B256::random();
@@ -253,7 +253,7 @@ mod tests {
         assert_eq!(limited, vec![Some(bal0), Some(bal1)]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn default_retention_prunes_old_bals() {
         let store = InMemoryBalStore::default();
         let old_hash = B256::random();
@@ -283,7 +283,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn prune_uses_chain_tip() {
         let store =
             InMemoryBalStore::new(BalConfig::with_in_memory_retention(PruneMode::Distance(2)));
@@ -302,7 +302,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn insert_prunes_from_highest_inserted_block() {
         let store =
             InMemoryBalStore::new(BalConfig::with_in_memory_retention(PruneMode::Distance(2)));
@@ -322,7 +322,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn unbounded_retention_keeps_old_bals() {
         let store = InMemoryBalStore::new(BalConfig::unbounded());
         let old_hash = B256::random();
@@ -345,7 +345,7 @@ mod tests {
         assert_eq!(store.prune(BAL_RETENTION_PERIOD_SLOTS + 2).unwrap(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn in_memory_retention_distance_prunes_old_bals() {
         let store = InMemoryBalStore::new(BalConfig::with_in_memory_retention_distance(2));
         let old_hash = B256::random();
@@ -365,7 +365,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn reinserting_hash_updates_number_index() {
         let store =
             InMemoryBalStore::new(BalConfig::with_in_memory_retention(PruneMode::Before(2)));
