@@ -20,7 +20,7 @@ on:
   workflow_dispatch:
     inputs:
       rev:
-        description: "alloy-rs/evm2 commit to pin as a git dependency (default: latest main, if Cargo.toml pins a rev)"
+        description: "alloy-rs/evm2 main commit to pin as a git dependency (default: latest main, if Cargo.toml pins a rev)"
         required: false
         type: string
       version:
@@ -138,6 +138,12 @@ jobs:
               exit 1
             fi
             NEW=$(gh api "repos/alloy-rs/evm2/commits/$INPUT_REV" --jq '.sha')
+            # GitHub resolves commits from any fork of evm2 here: only take one on evm2's own main.
+            STATUS=$(gh api "repos/alloy-rs/evm2/compare/main...$NEW" --jq '.status')
+            if [ "$STATUS" != behind ] && [ "$STATUS" != identical ]; then
+              echo "::error::evm2 rev $NEW is not on alloy-rs/evm2 main"
+              exit 1
+            fi
           elif [ -n "$INPUT_VERSION" ]; then
             KIND=version
             NEW="$INPUT_VERSION"
