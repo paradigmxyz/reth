@@ -7,7 +7,7 @@ use alloy_primitives::{
 };
 use itertools::Itertools;
 use metrics::Label;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use reth_chain_state::ExecutedBlock;
 use reth_concurrency::sync::rayon::prelude::*;
 use reth_db_api::{
@@ -38,6 +38,10 @@ use std::{
     sync::Arc,
 };
 use tracing::instrument;
+
+/// Highest storage changeset block removed from the `RocksDB` index. The default column family
+/// keeps this marker out of typed history iteration.
+const STORAGE_HISTORY_PRUNED_THROUGH: &[u8] = b"StoragesHistory/pruned-through";
 
 /// Returns [`WriteOptions`] with WAL sync enabled for crash durability.
 fn synced_write_options() -> WriteOptions {
@@ -481,6 +485,7 @@ impl RocksDBBuilder {
                 db,
                 metrics,
                 secondary_path,
+                catch_up: RwLock::default(),
             })))
         } else {
             // Use OptimisticTransactionDB for MDBX-like transaction semantics (read-your-writes,
@@ -537,6 +542,8 @@ enum RocksDBProviderInner {
         metrics: Option<RocksDBMetrics>,
         /// Temporary directory for secondary LOG files, removed on drop.
         secondary_path: PathBuf,
+        /// Pairs a new storage iterator with the prune boundary from the same secondary view.
+        catch_up: RwLock<()>,
     },
 }
 
@@ -882,7 +889,8 @@ impl RocksDBProvider {
     /// For secondary providers, this incrementally syncs with the primary's latest state.
     pub fn try_catch_up_with_primary(&self) -> ProviderResult<()> {
         match self.0.as_ref() {
-            RocksDBProviderInner::Secondary { db, .. } => {
+            RocksDBProviderInner::Secondary { db, catch_up, .. } => {
+                let _guard = catch_up.write();
                 db.try_catch_up_with_primary().map_err(|e| {
                     ProviderError::Database(DatabaseError::Read(DatabaseErrorInfo {
                         message: e.to_string().into(),
@@ -941,6 +949,7 @@ impl RocksDBProvider {
             inner: WriteBatchWithTransaction::<true>::default(),
             buf: Vec::with_capacity(DEFAULT_COMPRESS_BUF_CAPACITY),
             auto_commit_threshold: None,
+            storage_history_pruned_through: None,
         }
     }
 
@@ -955,6 +964,7 @@ impl RocksDBProvider {
             inner: WriteBatchWithTransaction::<true>::default(),
             buf: Vec::with_capacity(DEFAULT_COMPRESS_BUF_CAPACITY),
             auto_commit_threshold: Some(DEFAULT_AUTO_COMMIT_THRESHOLD),
+            storage_history_pruned_through: None,
         }
     }
 
@@ -1088,6 +1098,15 @@ impl RocksDBProvider {
                 code: -1,
             }))
         })?;
+
+        if T::NAME == tables::StoragesHistory::NAME {
+            self.0.db_rw().delete(STORAGE_HISTORY_PRUNED_THROUGH).map_err(|err| {
+                DatabaseError::Delete(DatabaseErrorInfo {
+                    message: err.to_string().into(),
+                    code: -1,
+                })
+            })?;
+        }
 
         Ok(())
     }
@@ -1691,13 +1710,18 @@ pub struct RocksReadSnapshot<'db> {
     /// Raw iterator reused across account history lookups.
     ///
     /// Declared before `inner` so it is dropped before the snapshot it reads from.
-    accounts_history_iter: Mutex<Option<RocksDBRawIterEnum<'db>>>,
+    accounts_history_iter: Mutex<Option<HistoryIterator<'db>>>,
     /// Raw iterator reused across storage history lookups.
     ///
     /// Declared before `inner` so it is dropped before the snapshot it reads from.
-    storages_history_iter: Mutex<Option<RocksDBRawIterEnum<'db>>>,
+    storages_history_iter: Mutex<Option<HistoryIterator<'db>>>,
     inner: RocksReadSnapshotInner<'db>,
     provider: &'db RocksDBProviderInner,
+}
+
+struct HistoryIterator<'db> {
+    iter: RocksDBRawIterEnum<'db>,
+    pruned_through: Option<BlockNumber>,
 }
 
 /// Inner enum to hold the snapshot for either read-write or secondary mode.
@@ -1741,6 +1765,17 @@ impl<'db> RocksReadSnapshot<'db> {
                 RocksDBRawIterEnum::ReadOnly((*db).raw_iterator_cf(cf))
             }
         }
+    }
+
+    fn storage_history_pruned_through(&self) -> ProviderResult<Option<BlockNumber>> {
+        let value = match &self.inner {
+            RocksReadSnapshotInner::ReadWrite(snap) => snap.get(STORAGE_HISTORY_PRUNED_THROUGH),
+            RocksReadSnapshotInner::Secondary(db) => db.get(STORAGE_HISTORY_PRUNED_THROUGH),
+        }
+        .map_err(|err| {
+            DatabaseError::Read(DatabaseErrorInfo { message: err.to_string().into(), code: -1 })
+        })?;
+        value.map(|bytes| BlockNumber::decode(&bytes).map_err(Into::into)).transpose()
     }
 
     /// Gets a value from the specified table.
@@ -1832,7 +1867,7 @@ impl<'db> RocksReadSnapshot<'db> {
     #[expect(clippy::too_many_arguments)]
     fn history_info<T>(
         &self,
-        iter_cache: &Mutex<Option<RocksDBRawIterEnum<'db>>>,
+        iter_cache: &Mutex<Option<HistoryIterator<'db>>>,
         encoded_key: &[u8],
         block_number: BlockNumber,
         lowest_available_block_number: Option<BlockNumber>,
@@ -1843,28 +1878,50 @@ impl<'db> RocksReadSnapshot<'db> {
     where
         T: Table<Value = BlockNumberList>,
     {
-        let is_maybe_pruned = lowest_available_block_number.is_some();
+        let cf = self.cf_handle::<T>()?;
+        let open_iter = || -> ProviderResult<_> {
+            // Secondary databases have no snapshots. Catch-up must not separate a new storage
+            // iterator from its boundary, including when an index rebuild clears both.
+            let _guard = match self.provider {
+                RocksDBProviderInner::Secondary { catch_up, .. }
+                    if T::NAME == tables::StoragesHistory::NAME =>
+                {
+                    Some(catch_up.read())
+                }
+                _ => None,
+            };
+            let iter = self.new_raw_iterator_cf(cf);
+            let pruned_through = if T::NAME == tables::StoragesHistory::NAME {
+                self.storage_history_pruned_through()?
+            } else {
+                None
+            };
+            Ok(HistoryIterator { iter, pruned_through })
+        };
+        let mut guard = iter_cache.try_lock();
+        let mut private_iter;
+        let cursor = if let Some(cached) = guard.as_mut() {
+            match &mut **cached {
+                Some(cursor) => cursor,
+                None => cached.insert(open_iter()?),
+            }
+        } else {
+            private_iter = open_iter()?;
+            &mut private_iter
+        };
+        if cursor.pruned_through.is_some_and(|block| block_number <= block) {
+            return Err(ProviderError::StateAtBlockPruned(block_number));
+        }
+        let lowest_available_block_number = lowest_available_block_number
+            .max(cursor.pruned_through.map(|block| block.saturating_add(1)));
         let fallback = || {
-            Ok(if is_maybe_pruned {
+            Ok(if lowest_available_block_number.is_some() {
                 HistoryInfo::MaybeInPlainState
             } else {
                 HistoryInfo::NotYetWritten
             })
         };
-
-        let cf = self.cf_handle::<T>()?;
-        // A lookup on another thread may be holding the cached iterator; a private iterator costs
-        // what every lookup used to cost, whereas waiting would serialize the two lookups.
-        let mut guard = iter_cache.try_lock();
-        let mut private_iter;
-        let iter = match guard.as_mut() {
-            Some(cached) => cached.get_or_insert_with(|| self.new_raw_iterator_cf(cf)),
-            None => {
-                private_iter = self.new_raw_iterator_cf(cf);
-                &mut private_iter
-            }
-        };
-
+        let iter = &mut cursor.iter;
         iter.seek(encoded_key);
         iter.status().map_err(|e| {
             ProviderError::Database(DatabaseError::Read(DatabaseErrorInfo {
@@ -2006,6 +2063,8 @@ pub struct RocksDBBatch<'a> {
     buf: Vec<u8>,
     /// If set, batch auto-commits when size exceeds this threshold (in bytes).
     auto_commit_threshold: Option<usize>,
+    /// Highest storage prune boundary already on disk or included in this batch.
+    storage_history_pruned_through: Option<BlockNumber>,
 }
 
 impl fmt::Debug for RocksDBBatch<'_> {
@@ -2531,9 +2590,37 @@ impl<'a> RocksDBBatch<'a> {
         to_block: BlockNumber,
     ) -> ProviderResult<PruneShardOutcome> {
         let shards = self.provider.storage_history_shards(address, storage_key)?;
+        self.prune_storage_history_shards(address, storage_key, shards, true, to_block)
+    }
+
+    fn prune_storage_history_shards(
+        &mut self,
+        address: Address,
+        storage_key: B256,
+        shards: Vec<(StorageShardedKey, BlockNumberList)>,
+        shards_complete: bool,
+        to_block: BlockNumber,
+    ) -> ProviderResult<PruneShardOutcome> {
+        // The pruner holds the MDBX writer, but its checkpoint commits after these deletions.
+        // Publish the boundary with the first affected shard and preserve it across retries.
+        if self.storage_history_pruned_through.is_none_or(|prior| prior < to_block) &&
+            shards
+                .first()
+                .and_then(|(_, blocks)| blocks.iter().next())
+                .is_some_and(|first| first <= to_block)
+        {
+            let previous = match self.storage_history_pruned_through {
+                Some(block) => Some(block),
+                None => self.provider.snapshot().storage_history_pruned_through()?,
+            };
+            if previous.is_none_or(|block| block < to_block) {
+                self.inner.put(STORAGE_HISTORY_PRUNED_THROUGH, to_block.to_be_bytes());
+            }
+            self.storage_history_pruned_through = previous.max(Some(to_block));
+        }
         self.prune_history_shards_inner(
             shards,
-            true,
+            shards_complete,
             to_block,
             |key| key.sharded_key.highest_block_number,
             |key| key.sharded_key.highest_block_number == u64::MAX,
@@ -2654,16 +2741,12 @@ impl<'a> RocksDBBatch<'a> {
                 })?;
             }
 
-            // Use existing prune_history_shards_inner logic
-            match self.prune_history_shards_inner(
+            match self.prune_storage_history_shards(
+                *address,
+                *storage_key,
                 shards,
                 shards_complete,
                 *to_block,
-                |key| key.sharded_key.highest_block_number,
-                |key| key.sharded_key.highest_block_number == u64::MAX,
-                |batch, key| batch.delete::<tables::StoragesHistory>(key),
-                |batch, key, value| batch.put::<tables::StoragesHistory>(key, value),
-                || StorageShardedKey::last(*address, *storage_key),
             )? {
                 PruneShardOutcome::Deleted => outcomes.deleted += 1,
                 PruneShardOutcome::Updated => outcomes.updated += 1,
@@ -3870,6 +3953,53 @@ mod tests {
 
     /// Verifies that a read-only (secondary) provider can catch up with primary writes.
     #[test]
+    fn secondary_storage_prune_boundary_follows_its_iterator() -> ProviderResult<()> {
+        let dir = TempDir::new().unwrap();
+        let rw = RocksDBBuilder::new(dir.path()).with_default_tables().build()?;
+        let address = Address::ZERO;
+        let key = B256::ZERO;
+        rw.put::<tables::StoragesHistory>(
+            StorageShardedKey::last(address, key),
+            &BlockNumberList::new_pre_sorted([5]),
+        )?;
+        let ro =
+            RocksDBBuilder::new(dir.path()).with_default_tables().with_read_only(true).build()?;
+        let old = ro.snapshot();
+        assert_eq!(
+            old.storage_history_info(address, key, 5, None, 8)?,
+            HistoryInfo::InChangeset(5)
+        );
+        let mut batch = rw.batch();
+        batch.prune_storage_history_to(address, key, 5)?;
+        batch.commit()?;
+        ro.try_catch_up_with_primary()?;
+        assert_eq!(
+            old.storage_history_info(address, key, 5, None, 8)?,
+            HistoryInfo::InChangeset(5)
+        );
+        let pruned = ro.snapshot();
+        assert!(matches!(
+            pruned.storage_history_info(address, key, 5, None, 8),
+            Err(ProviderError::StateAtBlockPruned(5))
+        ));
+        assert_eq!(
+            pruned.storage_history_info(address, key, 6, None, 8)?,
+            HistoryInfo::MaybeInPlainState
+        );
+        rw.clear::<tables::StoragesHistory>()?;
+        ro.try_catch_up_with_primary()?;
+        assert!(matches!(
+            pruned.storage_history_info(address, key, 5, None, 8),
+            Err(ProviderError::StateAtBlockPruned(5))
+        ));
+        assert_eq!(
+            ro.snapshot().storage_history_info(address, key, 5, None, 8)?,
+            HistoryInfo::NotYetWritten
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_account_history_info_read_only_and_catch_up() {
         let temp_dir = TempDir::new().unwrap();
         let address = Address::repeat_byte(0x42);
@@ -4462,6 +4592,7 @@ mod tests {
             inner: WriteBatchWithTransaction::<true>::default(),
             buf: Vec::new(),
             auto_commit_threshold: Some(1024), // 1KB
+            storage_history_pruned_through: None,
         };
 
         // Write entries until we exceed threshold multiple times

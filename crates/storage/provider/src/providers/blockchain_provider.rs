@@ -1111,7 +1111,13 @@ mod tests {
         NewCanonicalChain,
     };
     use reth_chainspec::{ChainSpec, MAINNET};
-    use reth_db_api::models::{AccountBeforeTx, SnapAttempt, StoredBlockBodyIndices};
+    use reth_db_api::{
+        models::{
+            storage_sharded_key::StorageShardedKey, AccountBeforeTx, SnapAttempt, StorageBeforeTx,
+            StoredBlockBodyIndices,
+        },
+        tables, BlockNumberList,
+    };
     use reth_errors::ProviderError;
     use reth_ethereum_primitives::{Block, Receipt};
     use reth_execution_types::{
@@ -4283,6 +4289,62 @@ mod tests {
         for result in [provider.latest(), provider.pending(), provider.state_by_block_hash(hash)] {
             assert!(matches!(result, Err(ProviderError::StateUnavailableDuringSync)));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn historical_storage_during_first_rocksdb_prune() -> eyre::Result<()> {
+        let factory = create_test_provider_factory();
+        factory.set_storage_settings_cache(StorageSettings::v2());
+        let rw = factory.provider_rw()?;
+        let address = Address::with_last_byte(1);
+        let stable = B256::with_last_byte(1);
+        let changed = B256::with_last_byte(2);
+        let change = |key, value| StorageBeforeTx { address, key, value: U256::from(value) };
+        let mut rng = generators::rng();
+        for block in random_block_range(
+            &mut rng,
+            0..=3,
+            BlockRangeParams { tx_count: 0..1, ..Default::default() },
+        ) {
+            rw.insert_block(&block.try_recover()?)?;
+        }
+        for (block, changes) in [
+            (0, vec![]),
+            (1, vec![change(stable, 0), change(changed, 0)]),
+            (2, vec![]),
+            (3, vec![change(changed, 4)]),
+        ] {
+            rw.get_static_file_writer(block, StaticFileSegment::StorageChangeSets)?
+                .append_storage_changeset(changes, block)?;
+        }
+        rw.insert_storage_for_hashing([(
+            address,
+            [StorageEntry::new(stable, U256::from(3)), StorageEntry::new(changed, U256::from(5))],
+        )])?;
+        rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(3))?;
+        rw.commit()?;
+        let rocks = factory.rocksdb_provider();
+        for (key, blocks) in [(stable, vec![1]), (changed, vec![1, 3])] {
+            rocks.put::<tables::StoragesHistory>(
+                StorageShardedKey::last(address, key),
+                &BlockNumberList::new_pre_sorted(blocks),
+            )?;
+        }
+        let chain = BlockchainProvider::new(factory)?;
+        let state = chain.history_by_block_number(1)?;
+        let genesis = chain.history_by_block_number(0)?;
+        let mut batch = rocks.batch();
+        batch.prune_storage_history_batch(&[((address, stable), 1), ((address, changed), 1)])?;
+        batch.commit()?;
+
+        // These readers still see the MDBX checkpoint from before the first prune.
+        assert_eq!(state.storage(address, stable)?, Some(U256::from(3)));
+        assert_eq!(state.storage(address, changed)?, Some(U256::from(4)));
+        assert!(matches!(
+            genesis.storage(address, stable),
+            Err(ProviderError::StateAtBlockPruned(1))
+        ));
         Ok(())
     }
 }
