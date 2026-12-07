@@ -4045,6 +4045,22 @@ mod tests {
                 "reject_in_between={reject_in_between}"
             );
         }
+
+        // A fee-only update recomputes the costs from nonce 0 while the validator already reports
+        // nonce 1, so the ancestor's cost includes nonce 0 again, also once it is pruned.
+        for prune in [false, true] {
+            let mut pool = TxPool::new(MockOrdering::default(), Default::default());
+            pool.add_transaction(txs[0].clone(), U256::MAX, 0, None).unwrap();
+            pool.add_transaction(txs[1].clone(), U256::MAX, 1, None).unwrap();
+            pool.add_transaction(txs[2].clone(), U256::MAX, 1, None).unwrap();
+            pool.all_transactions.pending_fees.base_fee += 1;
+            pool.update_accounts(Default::default());
+            if prune {
+                pool.prune_transactions(vec![*txs[0].hash()]);
+            }
+            let affordable = pool.add_transaction(tx(3), cost * U256::from(3), 1, None).unwrap();
+            assert!(affordable.as_pending().is_some(), "prune={prune}");
+        }
     }
 
     #[test]
