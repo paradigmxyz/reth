@@ -231,9 +231,9 @@ pub fn validate_payload_timestamp(
 
 /// Validates the presence of the `block access list` field for the engine method version.
 ///
-/// `engine_newPayloadV5` takes an `ExecutionPayloadV4`, so the field must be [Some]; every other
-/// method must leave it [None]. Presence does not depend on the payload timestamp, so a well-formed
-/// payload outside the method's fork reaches the fork check in
+/// `engine_newPayloadV5` and `engine_getPayloadV6` use an `ExecutionPayloadV4`, so the field must
+/// be [Some]; every other method must leave it [None]. Presence does not depend on the payload
+/// timestamp, so a well-formed payload outside the method's fork reaches the fork check in
 /// [`validate_payload_timestamp`] and fails with `-38005: Unsupported fork`.
 pub fn validate_block_access_list_presence(
     version: EngineApiMessageVersion,
@@ -251,7 +251,7 @@ pub fn validate_block_access_list_presence(
             }
         }
 
-        EngineApiMessageVersion::V5 | EngineApiMessageVersion::V6 => {
+        EngineApiMessageVersion::V5 => {
             if message_validation_kind == MessageValidationKind::Payload {
                 if !has_block_access_list {
                     return Err(message_validation_kind
@@ -262,6 +262,13 @@ pub fn validate_block_access_list_presence(
                     .to_error(VersionSpecificValidationError::BlockAccessListNotSupported))
             }
         }
+
+        EngineApiMessageVersion::V6 => {
+            if !has_block_access_list {
+                return Err(message_validation_kind
+                    .to_error(VersionSpecificValidationError::NoBlockAccessListPostAmsterdam))
+            }
+        }
     };
 
     Ok(())
@@ -269,11 +276,10 @@ pub fn validate_block_access_list_presence(
 
 /// Validates the presence of the `slot number` field for the engine method version.
 ///
-/// `engine_newPayloadV5` and `engine_forkchoiceUpdatedV4` carry the field, so it must be [Some]
-/// for them; every other method must leave it [None]. Presence does not depend on the payload
-/// timestamp, so a well-formed request outside the method's fork reaches the fork check in
-/// [`validate_payload_timestamp`] and
-/// fails with `-38005: Unsupported fork`.
+/// `engine_newPayloadV5`, `engine_forkchoiceUpdatedV4` and `engine_getPayloadV6` carry the field,
+/// so it must be [Some] for them; every other method must leave it [None]. Presence does not depend
+/// on the payload timestamp, so a well-formed request outside the method's fork reaches the fork
+/// check in [`validate_payload_timestamp`] and fails with `-38005: Unsupported fork`.
 pub fn validate_slot_number_presence(
     version: EngineApiMessageVersion,
     message_validation_kind: MessageValidationKind,
@@ -299,7 +305,7 @@ pub fn validate_slot_number_presence(
             }
         }
 
-        EngineApiMessageVersion::V5 | EngineApiMessageVersion::V6 => {
+        EngineApiMessageVersion::V5 => {
             if message_validation_kind == MessageValidationKind::Payload {
                 if !has_slot_number {
                     return Err(message_validation_kind
@@ -308,6 +314,13 @@ pub fn validate_slot_number_presence(
             } else if has_slot_number {
                 return Err(message_validation_kind
                     .to_error(VersionSpecificValidationError::SlotNumberNotSupported))
+            }
+        }
+
+        EngineApiMessageVersion::V6 => {
+            if !has_slot_number {
+                return Err(message_validation_kind
+                    .to_error(VersionSpecificValidationError::NoSlotNumberPostAmsterdam))
             }
         }
     };
@@ -847,19 +860,16 @@ mod tests {
         );
         assert_matches!(res, Ok(()));
 
-        let res = validate_slot_number_presence(
-            EngineApiMessageVersion::V5,
-            MessageValidationKind::Payload,
-            true,
-        );
-        assert_matches!(res, Ok(()));
+        for (version, kind) in [
+            (EngineApiMessageVersion::V5, MessageValidationKind::Payload),
+            (EngineApiMessageVersion::V6, MessageValidationKind::GetPayload),
+        ] {
+            let res = validate_slot_number_presence(version, kind, true);
+            assert_matches!(res, Ok(()));
 
-        let res = validate_block_access_list_presence(
-            EngineApiMessageVersion::V5,
-            MessageValidationKind::Payload,
-            true,
-        );
-        assert_matches!(res, Ok(()));
+            let res = validate_block_access_list_presence(version, kind, true);
+            assert_matches!(res, Ok(()));
+        }
     }
 
     #[test]
@@ -929,28 +939,25 @@ mod tests {
         assert_matches!(res, Ok(()));
 
         // Missing fields are structural errors.
-        let res = validate_block_access_list_presence(
-            EngineApiMessageVersion::V5,
-            MessageValidationKind::Payload,
-            false,
-        );
-        assert_matches!(
-            res,
-            Err(EngineObjectValidationError::Payload(
-                VersionSpecificValidationError::NoBlockAccessListPostAmsterdam
-            ))
-        );
-        let res = validate_slot_number_presence(
-            EngineApiMessageVersion::V5,
-            MessageValidationKind::Payload,
-            false,
-        );
-        assert_matches!(
-            res,
-            Err(EngineObjectValidationError::Payload(
-                VersionSpecificValidationError::NoSlotNumberPostAmsterdam
-            ))
-        );
+        for (version, kind) in [
+            (EngineApiMessageVersion::V5, MessageValidationKind::Payload),
+            (EngineApiMessageVersion::V6, MessageValidationKind::GetPayload),
+        ] {
+            let res = validate_block_access_list_presence(version, kind, false);
+            assert_matches!(
+                res,
+                Err(EngineObjectValidationError::Payload(
+                    VersionSpecificValidationError::NoBlockAccessListPostAmsterdam
+                ))
+            );
+            let res = validate_slot_number_presence(version, kind, false);
+            assert_matches!(
+                res,
+                Err(EngineObjectValidationError::Payload(
+                    VersionSpecificValidationError::NoSlotNumberPostAmsterdam
+                ))
+            );
+        }
         let res = validate_slot_number_presence(
             EngineApiMessageVersion::V4,
             MessageValidationKind::PayloadAttributes,
