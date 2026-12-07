@@ -295,6 +295,14 @@ fn unpack_archive<R: Read>(
         if !is_managed_snapshot_path(&path, directory) {
             continue
         }
+        // A manifest-backed archive installs only its declared files, so it cannot add a config
+        // or overwrite files another archive already verified.
+        if !directory &&
+            let Some(hasher) = hasher &&
+            !hasher.borrow().is_declared_output(&entry, target_dir, static_files_dir)?
+        {
+            continue
+        }
         let hashing = match hasher {
             Some(hasher) => {
                 hasher.borrow_mut().start_entry(&entry, target_dir, static_files_dir)?
@@ -408,11 +416,22 @@ impl FileHasher {
         }
     }
 
+    /// Returns whether `entry` extracts to one of the archive's declared output paths.
+    fn is_declared_output<R: Read>(
+        &self,
+        entry: &tar::Entry<'_, R>,
+        target_dir: &Path,
+        static_files_dir: Option<&Path>,
+    ) -> Result<bool> {
+        Ok(entry_destination_path(entry, target_dir, static_files_dir)?
+            .is_some_and(|path| self.outputs.contains(&path)))
+    }
+
     /// Starts hashing `entry` if it is a regular file at a declared output path, and returns
     /// whether it did.
     ///
-    /// Other entries, such as links, sparse files and undeclared paths, get no hash, so their
-    /// outputs are verified by reading them back.
+    /// Other entries, such as links and sparse files, get no hash, so their outputs are verified
+    /// by reading them back.
     fn start_entry<R: Read>(
         &mut self,
         entry: &tar::Entry<'_, R>,
@@ -1174,6 +1193,7 @@ mod tests {
         header.set_cksum();
         archive.append_data(&mut header, "./db/data", data.as_slice()).unwrap();
         archive.append_data(&mut header, "db/extra", data.as_slice()).unwrap();
+        archive.append_data(&mut header, "reth.toml", data.as_slice()).unwrap();
         let tar = zstd::encode_all(archive.into_inner().unwrap().as_slice(), 0).unwrap();
         let target = tempfile::tempdir().unwrap();
 
@@ -1187,6 +1207,9 @@ mod tests {
             || {},
         )
         .unwrap();
+        // Entries the manifest does not declare are not installed.
+        assert!(!target.path().join("db/extra").exists());
+        assert!(!target.path().join("reth.toml").exists());
 
         // A file the archive did not write has no extraction hash, so it is read back.
         fs::write(target.path().join("db/other"), &data).unwrap();
@@ -1200,7 +1223,7 @@ mod tests {
         );
 
         // Corrupt the files on disk: the extracted declared file keeps its extraction hash, while
-        // the other file and the undeclared entry are read back and see the corruption.
+        // files the archive did not write are read back and see the corruption.
         let mut corrupt = data.clone();
         corrupt[7] ^= 1;
         fs::write(target.path().join("db/data"), &corrupt).unwrap();
