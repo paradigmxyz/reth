@@ -313,7 +313,10 @@ pub struct StaticFileProviderInner<N> {
     map: DashMap<(BlockNumber, StaticFileSegment), LoadedJar>,
     /// Incremented before clearing the jar cache so in-flight loads cannot repopulate it with a
     /// snapshot from before the invalidation.
-    cache_generation: AtomicU64,
+    ///
+    /// Kept native like `map`: it is read inside the map's shard-lock closure, where a simulated
+    /// atomic would yield while the native shard lock is held.
+    cache_generation: std::sync::atomic::AtomicU64,
     /// Indexes per segment.
     indexes: RwLock<StaticFileMap<StaticFileSegmentIndex>>,
     /// This is an additional index that tracks the expired height, this will track the highest
