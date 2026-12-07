@@ -1262,18 +1262,16 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_hello_and_reserved_ids_before_decompression() {
-        // Snappy headers advertising a 16 MiB payload, with no compressed body behind them.
-        let mut stream = stream_with_incoming(BytesMut::from(
-            [P2PMessageID::Hello as u8, 0x80, 0x80, 0x80, 0x08].as_slice(),
-        ));
+        // Truncated snappy headers: rejecting these ids must not depend on the payload.
+        let mut stream =
+            stream_with_incoming(BytesMut::from([P2PMessageID::Hello as u8, 0x80].as_slice()));
         assert!(matches!(
             stream.next().await.unwrap().unwrap_err(),
             P2PStreamError::HandshakeError(P2PHandshakeError::HelloNotInHandshake)
         ));
 
-        let mut stream = stream_with_incoming(BytesMut::from(
-            [MAX_RESERVED_MESSAGE_ID, 0x80, 0x80, 0x80, 0x08].as_slice(),
-        ));
+        let mut stream =
+            stream_with_incoming(BytesMut::from([MAX_RESERVED_MESSAGE_ID, 0x80].as_slice()));
         assert!(matches!(
             stream.next().await.unwrap().unwrap_err(),
             P2PStreamError::UnknownReservedMessageId(MAX_RESERVED_MESSAGE_ID)
