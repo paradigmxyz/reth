@@ -490,7 +490,8 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         let blob_fetcher = BlobFetcher::new(
             reth_network_api::NetworkInfo::cell_custody(&network).clone(),
             transactions_manager_config.blob_fetch_probability,
-        );
+        )
+        .with_max_input_bytes(transactions_manager_config.max_tx_input_bytes);
 
         Self {
             pool,

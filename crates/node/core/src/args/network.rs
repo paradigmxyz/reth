@@ -47,6 +47,7 @@ use reth_network::{
 };
 use reth_network_peers::{mainnet_nodes, TrustedPeer};
 use reth_tasks::Runtime;
+use reth_transaction_pool::validate::DEFAULT_MAX_TX_INPUT_BYTES;
 use secp256k1::SecretKey;
 use std::str::FromStr;
 use tracing::error;
@@ -563,6 +564,7 @@ impl NetworkArgs {
             ingress_policy: self.tx_ingress_policy,
             tx_channel_memory_limit_bytes: self.tx_channel_memory_limit_bytes,
             blob_fetch_probability: self.blob_fetch_probability,
+            max_tx_input_bytes: DEFAULT_MAX_TX_INPUT_BYTES,
         }
     }
 

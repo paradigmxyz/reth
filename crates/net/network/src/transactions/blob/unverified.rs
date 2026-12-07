@@ -10,7 +10,6 @@ use alloy_rlp::Encodable;
 use reth_network_peers::PeerId;
 use reth_transaction_pool::{
     blobstore::{BlobTransactionCellSidecar, PooledBlobSidecar, DATA_COLUMNS},
-    validate::DEFAULT_MAX_TX_INPUT_BYTES,
     PoolTransaction,
 };
 
@@ -76,8 +75,14 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
     }
 
     /// Stores the body of `tx` sent by `peer` if it and its data columns' cells fit in `room`
-    /// bytes, keeping the first body. Returns the bytes charged.
-    pub(super) fn body(&mut self, peer: PeerId, tx: T, room: usize) -> Result<usize, StoreError> {
+    /// bytes and its input in `max_input_bytes`, keeping the first body. Returns the bytes charged.
+    pub(super) fn body(
+        &mut self,
+        peer: PeerId,
+        tx: T,
+        room: usize,
+        max_input_bytes: usize,
+    ) -> Result<usize, StoreError> {
         let Some(sidecar) = tx.blob_sidecar().and_then(|sidecar| sidecar.as_eip7594()) else {
             return Err(StoreError::Invalid)
         };
@@ -93,12 +98,12 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         {
             return Err(StoreError::Invalid)
         }
-        // The pool refuses larger blob transactions by default, measured as it does, so such a body
-        // would only take room. It isn't malformed, since a pool can be set to accept it.
+        // The pool refuses larger blob transactions, measured as it does, so such a body would only
+        // take room. It isn't malformed, since another pool can be set to accept it.
         let input = tx.input().len().saturating_add(
             tx.access_list().map(|access_list| access_list.length()).unwrap_or_default(),
         );
-        if input > DEFAULT_MAX_TX_INPUT_BYTES {
+        if input > max_input_bytes {
             return Err(StoreError::TooLarge)
         }
         if self.body.is_some() {
@@ -203,7 +208,7 @@ mod tests {
         let (tx, cells) = blob_tx_without_blobs(1);
         let peer = PeerId::random();
         let mut unverified = UnverifiedBlobTx::default();
-        unverified.body(peer, tx, usize::MAX).unwrap();
+        unverified.body(peer, tx, usize::MAX, usize::MAX).unwrap();
         assert!(!unverified.is_ready(DATA_COLUMNS));
         let data = cells.matching_cells(DATA_COLUMNS).unwrap();
         assert_eq!(unverified.cells(DATA_COLUMNS, data), Ok(()));
@@ -219,7 +224,7 @@ mod tests {
         let (kept, dropped) = (BlobCellMask::from_bits(0b0011), BlobCellMask::from_bits(0b0100));
         let verify = |dropped_cells| {
             let mut unverified = UnverifiedBlobTx::default();
-            unverified.body(PeerId::random(), tx.clone(), usize::MAX).unwrap();
+            unverified.body(PeerId::random(), tx.clone(), usize::MAX, usize::MAX).unwrap();
             unverified.cells(kept, cells.matching_cells(kept).unwrap()).unwrap();
             unverified.cells(dropped, dropped_cells).unwrap();
             unverified.verify(kept)
@@ -233,7 +238,7 @@ mod tests {
     fn cells_of_several_blobs_from_several_replies_are_merged() {
         let (tx, cells) = blob_tx_without_blobs(3);
         let mut unverified = UnverifiedBlobTx::default();
-        unverified.body(PeerId::random(), tx, usize::MAX).unwrap();
+        unverified.body(PeerId::random(), tx, usize::MAX, usize::MAX).unwrap();
         let (low, high) = (BlobCellMask::from_bits(0b0011), BlobCellMask::from_bits(0b1100));
         assert_eq!(unverified.cells(high, cells.matching_cells(high).unwrap()), Ok(()));
         assert_eq!(unverified.cells(low, cells.matching_cells(low).unwrap()), Ok(()));
@@ -256,7 +261,7 @@ mod tests {
             BlobTransactionSidecarVariant::Eip7594(full)
         )));
         assert_eq!(
-            unverified.body(PeerId::random(), with_blobs, usize::MAX),
+            unverified.body(PeerId::random(), with_blobs, usize::MAX, usize::MAX),
             Err(StoreError::Invalid)
         );
         // Commitments must match the versioned hashes.
@@ -267,13 +272,13 @@ mod tests {
             BlobTransactionSidecarVariant::Eip7594(sidecar)
         )));
         assert_eq!(
-            unverified.body(PeerId::random(), wrong_commitment, usize::MAX),
+            unverified.body(PeerId::random(), wrong_commitment, usize::MAX, usize::MAX),
             Err(StoreError::Invalid)
         );
         // A body with more blobs than a transaction can carry.
         let (too_many, _) = blob_tx_without_blobs(MAX_BLOBS_PER_TX_FUSAKA as u8 + 1);
         assert_eq!(
-            unverified.body(PeerId::random(), too_many, usize::MAX),
+            unverified.body(PeerId::random(), too_many, usize::MAX, usize::MAX),
             Err(StoreError::Invalid)
         );
         assert_eq!(unverified.blobs(), None);
@@ -284,8 +289,8 @@ mod tests {
         let (tx, _) = blob_tx_without_blobs(1);
         let (first, second) = (PeerId::random(), PeerId::random());
         let mut unverified = UnverifiedBlobTx::default();
-        unverified.body(first, tx.clone(), usize::MAX).unwrap();
-        assert_eq!(unverified.body(second, tx, usize::MAX), Err(StoreError::Duplicate));
+        unverified.body(first, tx.clone(), usize::MAX, usize::MAX).unwrap();
+        assert_eq!(unverified.body(second, tx, usize::MAX, usize::MAX), Err(StoreError::Duplicate));
         assert_eq!(unverified.body.unwrap().0, first);
     }
 
@@ -294,7 +299,7 @@ mod tests {
         let (tx, cells) = blob_tx_without_blobs(1);
         let mask = BlobCellMask::from_bits(1);
         let mut unverified = UnverifiedBlobTx::default();
-        unverified.body(PeerId::random(), tx, usize::MAX).unwrap();
+        unverified.body(PeerId::random(), tx, usize::MAX, usize::MAX).unwrap();
         assert_eq!(unverified.cells(mask, cells.matching_cells(mask).unwrap()), Ok(()));
         assert_eq!(
             unverified.cells(mask, cells.matching_cells(mask).unwrap()),
@@ -314,7 +319,7 @@ mod tests {
             unverified.cells(mask, cells.matching_cells(mask).unwrap()),
             Err(StoreError::Invalid)
         );
-        unverified.body(PeerId::random(), tx, usize::MAX).unwrap();
+        unverified.body(PeerId::random(), tx, usize::MAX, usize::MAX).unwrap();
         assert_eq!(
             unverified.cells(mask, single.matching_cells(mask).unwrap()),
             Err(StoreError::Invalid)
@@ -328,15 +333,16 @@ mod tests {
         let (tx, cells) = blob_tx_without_blobs(1);
         let mut unverified = UnverifiedBlobTx::default();
         // The body is charged with its data columns' cells up front, so it needs room for both.
-        let size =
-            UnverifiedBlobTx::default().body(PeerId::random(), tx.clone(), usize::MAX).unwrap();
+        let size = UnverifiedBlobTx::default()
+            .body(PeerId::random(), tx.clone(), usize::MAX, usize::MAX)
+            .unwrap();
         assert!(size > DATA_COLUMNS.count() * BYTES_PER_CELL);
         assert_eq!(
-            unverified.body(PeerId::random(), tx.clone(), size - 1),
+            unverified.body(PeerId::random(), tx.clone(), size - 1, usize::MAX),
             Err(StoreError::NoRoom(size))
         );
         assert_eq!(unverified.bytes(), 0);
-        assert_eq!(unverified.body(PeerId::random(), tx, size), Ok(size));
+        assert_eq!(unverified.body(PeerId::random(), tx, size, usize::MAX), Ok(size));
         let mut data = cells.matching_cells(DATA_COLUMNS).unwrap();
         data.reserve(data.len());
         assert_eq!(unverified.cells(DATA_COLUMNS, data), Ok(()));

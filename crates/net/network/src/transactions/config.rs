@@ -21,6 +21,7 @@ use alloy_primitives::B256;
 use derive_more::Display;
 use reth_eth_wire::NetworkPrimitives;
 use reth_network_types::peers::kind::PeerKind;
+use reth_transaction_pool::validate::DEFAULT_MAX_TX_INPUT_BYTES;
 
 /// Configuration for managing transactions within the network.
 #[derive(Debug, Clone)]
@@ -55,6 +56,14 @@ pub struct TransactionsManagerConfig {
     /// sampling it, at least [`MIN_BLOB_FETCH_PROBABILITY`].
     #[cfg_attr(feature = "serde", serde(default = "default_blob_fetch_probability"))]
     pub blob_fetch_probability: u8,
+    /// Largest transaction input the pool accepts, so the eth/72 blob fetcher skips larger bodies.
+    #[cfg_attr(feature = "serde", serde(default = "default_max_tx_input_bytes"))]
+    pub max_tx_input_bytes: usize,
+}
+
+#[cfg(feature = "serde")]
+const fn default_max_tx_input_bytes() -> usize {
+    DEFAULT_MAX_TX_INPUT_BYTES
 }
 
 #[cfg(feature = "serde")]
@@ -88,6 +97,7 @@ impl Default for TransactionsManagerConfig {
             ingress_policy: TransactionIngressPolicy::default(),
             tx_channel_memory_limit_bytes: DEFAULT_TX_MANAGER_CHANNEL_MEMORY_LIMIT_BYTES,
             blob_fetch_probability: MIN_BLOB_FETCH_PROBABILITY,
+            max_tx_input_bytes: DEFAULT_MAX_TX_INPUT_BYTES,
         }
     }
 }

@@ -891,7 +891,10 @@ impl<Node: FullNodeTypes> BuilderContext<Node> {
         self.start_network_with(
             builder,
             pool,
-            self.config().network.transactions_manager_config(),
+            TransactionsManagerConfig {
+                max_tx_input_bytes: self.config().txpool.max_tx_input_bytes,
+                ..self.config().network.transactions_manager_config()
+            },
             self.config().network.tx_propagation_policy,
         )
     }

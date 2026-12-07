@@ -34,7 +34,9 @@ use reth_metrics::{metrics::Counter, Metrics};
 use reth_network_api::{CellCustody, PeerRequest};
 use reth_network_peers::PeerId;
 use reth_network_types::session::config::INITIAL_REQUEST_TIMEOUT;
-use reth_transaction_pool::{blobstore::DATA_COLUMNS, PoolTransaction};
+use reth_transaction_pool::{
+    blobstore::DATA_COLUMNS, validate::DEFAULT_MAX_TX_INPUT_BYTES, PoolTransaction,
+};
 use std::{
     cmp::Reverse,
     pin::Pin,
@@ -127,6 +129,8 @@ pub(crate) struct BlobFetcher<T> {
     custody: CellCustody,
     // Probability, in percent, of fetching a transaction in full rather than sampling it.
     fetch_probability: u8,
+    // Largest input, plus access list, of a body worth storing, as the pool measures it.
+    max_input_bytes: usize,
     // Wakes the transaction manager at the earliest outstanding body refetch deadline.
     refetch_timer: Option<Pin<Box<Sleep>>>,
     metrics: BlobFetcherMetrics,
@@ -157,9 +161,16 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             last_custody: custody.get(),
             custody,
             fetch_probability: fetch_probability.max(MIN_BLOB_FETCH_PROBABILITY),
+            max_input_bytes: DEFAULT_MAX_TX_INPUT_BYTES,
             refetch_timer: None,
             metrics: Default::default(),
         }
+    }
+
+    /// Sets the largest input the pool accepts, so larger bodies aren't stored.
+    pub(crate) const fn with_max_input_bytes(mut self, max_input_bytes: usize) -> Self {
+        self.max_input_bytes = max_input_bytes;
+        self
     }
 
     /// Records the blob transactions in an eth/72 `announcement` from `peer`, with the cells it
@@ -193,7 +204,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             return true
         }
         let sent = self.bytes_by_peer.get(&peer).copied().unwrap_or_default();
-        match pending.tx.body(peer, tx, MAX_BUFFERED_BYTES_PER_PEER - sent) {
+        match pending.tx.body(peer, tx, MAX_BUFFERED_BYTES_PER_PEER - sent, self.max_input_bytes) {
             Ok(size) => {
                 pending.declined = None;
                 self.bytes += size;
@@ -882,7 +893,7 @@ mod tests {
     use reth_primitives_traits::SignerRecoverable;
     use reth_transaction_pool::{
         blobstore::BlobTransactionCellSidecar, test_utils::blob_tx_without_blobs,
-        validate::DEFAULT_MAX_TX_INPUT_BYTES, EthPooledTransaction,
+        EthPooledTransaction,
     };
     use std::sync::Arc;
     use tokio::sync::{mpsc, Notify};
@@ -1510,6 +1521,28 @@ mod tests {
 
     #[test]
     fn oversized_body_stops_the_fetch() {
+        let tx = oversized_blob_tx();
+        let id = PeerId::random();
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
+        // The body isn't malformed, so its peer isn't reported.
+        assert!(fetcher.body(id, tx.clone()));
+        assert!(!fetcher.pending.contains_key(tx.hash()));
+    }
+
+    #[test]
+    fn raised_input_limit_keeps_the_body() {
+        let tx = oversized_blob_tx();
+        let id = PeerId::random();
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY)
+            .with_max_input_bytes(2 * DEFAULT_MAX_TX_INPUT_BYTES);
+        fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
+        assert!(fetcher.body(id, tx.clone()));
+        assert!(fetcher.pending[tx.hash()].tx.blobs().is_some());
+    }
+
+    // A blob transaction whose input is one byte over the default limit.
+    fn oversized_blob_tx() -> EthPooledTransaction {
         let (_, cells) = blob_tx_without_blobs(1);
         let tx = TxEip4844 {
             blob_versioned_hashes: cells.versioned_hashes().collect(),
@@ -1521,13 +1554,7 @@ mod tests {
             Signature::test_signature(),
         );
         let pooled = PooledTransactionVariant::Eip4844(tx).try_into_recovered().unwrap();
-        let tx = EthPooledTransaction::from_pooled(pooled);
-        let id = PeerId::random();
-        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
-        fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
-        // The body isn't malformed, so its peer isn't reported.
-        assert!(fetcher.body(id, tx.clone()));
-        assert!(!fetcher.pending.contains_key(tx.hash()));
+        EthPooledTransaction::from_pooled(pooled)
     }
 
     #[test]
@@ -1651,7 +1678,8 @@ mod tests {
             assert!(fetcher.body(id, tx.clone()));
             fetcher.pending[tx.hash()].tx.bytes()
         });
-        let new_size = UnverifiedBlobTx::default().body(id, new.clone(), usize::MAX).unwrap();
+        let new_size =
+            UnverifiedBlobTx::default().body(id, new.clone(), usize::MAX, usize::MAX).unwrap();
         let others = MAX_BUFFERED_BYTES - sizes.iter().sum::<usize>() - new_size + 1;
         fetcher.bytes += others;
         fetcher.announce(*new.hash(), id, BlobCellMask::ALL);
@@ -1680,7 +1708,8 @@ mod tests {
         pending.created -= Duration::from_secs(1);
         pending.state = State::Requested(0, DATA_COLUMNS);
         fetcher.on_response(hash, holder, 0, Some(reply(hash, &cells, DATA_COLUMNS)));
-        let new_size = UnverifiedBlobTx::default().body(other, new.clone(), usize::MAX).unwrap();
+        let new_size =
+            UnverifiedBlobTx::default().body(other, new.clone(), usize::MAX, usize::MAX).unwrap();
         let others = MAX_BUFFERED_BYTES - fetcher.bytes - new_size + 1;
         fetcher.bytes += others;
         fetcher.announce(*new.hash(), other, BlobCellMask::ALL);
@@ -1699,7 +1728,8 @@ mod tests {
         fetcher.announce(*incomplete.hash(), holder, BlobCellMask::ALL);
         assert!(fetcher.body(holder, incomplete.clone()));
         // The bytes stand for assembled fetches, which eviction keeps, so no eviction makes room.
-        let new_size = UnverifiedBlobTx::default().body(other, new.clone(), usize::MAX).unwrap();
+        let new_size =
+            UnverifiedBlobTx::default().body(other, new.clone(), usize::MAX, usize::MAX).unwrap();
         let others = MAX_BUFFERED_BYTES - new_size + 1;
         fetcher.bytes += others;
         fetcher.announce(*new.hash(), other, BlobCellMask::ALL);
