@@ -14,9 +14,6 @@ use alloy_trie::TrieMask;
 use reth_trie_common::{Nibbles, ProofTrieNode, RlpNode};
 use tracing::{instrument, trace};
 
-#[cfg(reth_sparse_trie_coverage)]
-use super::sparse_guidance::observe_proof_target;
-
 /// A subtrie within the arena-based parallel sparse trie.
 ///
 /// Each subtrie owns its own arena, allowing parallel mutations across subtries.
@@ -307,15 +304,6 @@ impl ArenaSparseSubtrie {
                 } else {
                     key
                 };
-                #[cfg(reth_sparse_trie_coverage)]
-                let logical_len = self.buffers.cursor.head_logical_branch_path_len(&self.arena);
-                #[cfg(reth_sparse_trie_coverage)]
-                observe_proof_target(
-                    &self.arena,
-                    self.buffers.cursor.head().map(|entry| (entry.index, logical_len)),
-                    full_path,
-                    &[],
-                );
                 self.required_proofs.push((
                     idx,
                     ArenaRequiredProof {

@@ -67,12 +67,6 @@ mod nodes;
 mod subtrie;
 mod trie;
 
-// Require an explicit cfg: ordinary `--all-features` Clippy, udeps, doctests and private
-// docs must not instantiate the 28,674-function coverage bank. Enable explicitly with
-// `RUSTFLAGS="--cfg reth_sparse_trie_coverage"`; the `fuzz` feature is not required.
-#[cfg(reth_sparse_trie_coverage)]
-mod sparse_guidance;
-
 use branch_child_idx::{BranchChildIdx, BranchChildIter};
 use cursor::{branch_idx, ArenaCursor, NextResult, SeekResult};
 use node_arena::{BranchChild, NodeArena, NodeIndex};
