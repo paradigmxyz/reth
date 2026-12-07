@@ -5809,7 +5809,6 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "reth-concurrency",
  "syn 2.0.119",
  "tokio",
 ]

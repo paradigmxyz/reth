@@ -40,7 +40,7 @@ tower = { workspace = true, optional = true }
 pin-project = { workspace = true, optional = true }
 
 [features]
-fuzz = ["reth-concurrency?/fuzz"]
+fuzz = ["reth-concurrency?/fuzz", "jsonrpsee-types/fuzz"]
 default = []
 http-helpers = ["bytes", "futures-util", "http-body", "http-body-util", "http"]
 server = [
@@ -58,7 +58,6 @@ server = [
 ]
 
 [dev-dependencies]
-reth-concurrency = { workspace = true, features = ["async-test"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["macros", "rt"] }
 jsonrpsee = { path = "../jsonrpsee", features = ["server", "macros"] }

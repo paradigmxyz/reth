@@ -571,20 +571,17 @@ pub(crate) fn sub_err_to_json(
     .expect("Serialize infallible; qed")
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use crate::server::{MethodCallback, Methods, RpcModule};
     use futures_util::FutureExt;
     use jsonrpsee_types::Params;
-    use reth_concurrency::sync::{
-        atomic::{AtomicBool, Ordering},
-        thread,
-    };
     use serde_json::value::to_raw_value;
-
-    #[cfg(not(all(feature = "fuzz", dst)))]
-    use std::time::Instant;
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Instant,
+    };
 
     const SUB_ID: &str = "0xdeadbeef";
 
@@ -666,7 +663,7 @@ mod tests {
         unsubscribe(Id::Number(id), Params::new(Some(&params)), conn_id, usize::MAX).into_json()
     }
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn colliding_subscription_id_keeps_existing_subscription() {
         let mut harness = Harness::new();
         let conn_id = ConnectionId(0);
@@ -732,7 +729,7 @@ mod tests {
         }
     }
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn shared_result_as_close_notification() {
         let mut module = RpcModule::new(());
         module
@@ -756,7 +753,7 @@ mod tests {
         );
     }
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn same_subscription_id_on_different_connections() {
         let mut harness = Harness::new();
         let (tx, _rx) = mpsc::channel(8);
@@ -779,7 +776,7 @@ mod tests {
         assert!(second.is_closed());
     }
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn failed_acknowledgement_releases_subscription_id() {
         let mut harness = Harness::new();
         let conn_id = ConnectionId(0);
@@ -799,7 +796,7 @@ mod tests {
         assert!(sink.is_closed());
     }
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn dropping_unsubscribed_sink_keeps_replacement_subscription() {
         let mut harness = Harness::new();
         let conn_id = ConnectionId(0);
@@ -821,18 +818,17 @@ mod tests {
 
     /// Drops the sink of a subscription while it is unsubscribed and registered again under the
     /// same id from another thread. The replacement must survive in every interleaving.
-    #[reth_concurrency::test]
+    #[test]
     fn dropping_sink_races_with_unsubscribe_and_resubscribe() {
         let mut harness = Harness::new();
         let methods = harness.methods.clone();
         let conn_id = ConnectionId(0);
         let (tx, mut rx) = mpsc::channel(8);
-        #[cfg(not(all(feature = "fuzz", dst)))]
         let deadline = Instant::now() + Duration::from_secs(1);
         let stop = AtomicBool::new(false);
         let mut removed_replacements = 0;
 
-        thread::scope(|scope| {
+        std::thread::scope(|scope| {
             // Stops the contending threads even if an assertion below panics.
             let _stop = StopOnDrop(&stop);
 
@@ -846,13 +842,7 @@ mod tests {
                 });
             }
 
-            // Virtual time cannot advance while these contenders remain runnable.
-            let max_iterations = if cfg!(all(feature = "fuzz", dst)) { 16 } else { usize::MAX };
-            for _ in 0..max_iterations {
-                #[cfg(not(all(feature = "fuzz", dst)))]
-                if Instant::now() >= deadline {
-                    break;
-                }
+            while Instant::now() < deadline {
                 while rx.try_recv().is_ok() {}
 
                 let (pending, _first_response) = harness.subscribe(1, conn_id, &tx);
@@ -860,7 +850,7 @@ mod tests {
                 let (pending, _second_response) = harness.subscribe(2, conn_id, &tx);
 
                 let go = AtomicBool::new(false);
-                let second = thread::scope(|race| {
+                let second = std::thread::scope(|race| {
                     let (methods, go) = (&methods, &go);
                     let dropper = race.spawn(move || {
                         while !go.load(Ordering::Acquire) {

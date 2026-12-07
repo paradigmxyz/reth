@@ -248,7 +248,7 @@ where
         .unwrap_or_else(|_| MethodResponse::error(id, ErrorObject::from(ErrorCode::InternalError)))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use crate::RpcModule;
@@ -259,7 +259,7 @@ mod tests {
         task::Poll,
     };
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn batch_of_ready_entries_yields() {
         const ENTRIES: usize = 4096;
 

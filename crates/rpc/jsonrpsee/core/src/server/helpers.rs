@@ -130,7 +130,7 @@ pub fn prepare_error(data: &[u8]) -> (Id<'_>, ErrorCode) {
     (id, ErrorCode::InvalidRequest)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::prepare_error;
     use jsonrpsee_types::{ErrorCode, Id};

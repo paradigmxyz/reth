@@ -1,7 +1,3 @@
-use crate::{RpcModule, ServerBuilder, ServerHandle};
-use jsonrpsee_core::{DeserializeOwned, RpcResult, SubscriptionError};
-use jsonrpsee_test_utils::TimeoutFutureExt;
-use jsonrpsee_types::{error::ErrorCode, ErrorObject, ErrorObjectOwned, Response, ResponseSuccess};
 use std::{
     fmt,
     net::SocketAddr,
@@ -10,6 +6,12 @@ use std::{
         Arc,
     },
 };
+
+use crate::{RpcModule, ServerBuilder, ServerHandle};
+
+use jsonrpsee_core::{DeserializeOwned, RpcResult, SubscriptionError};
+use jsonrpsee_test_utils::TimeoutFutureExt;
+use jsonrpsee_types::{error::ErrorCode, ErrorObject, ErrorObjectOwned, Response, ResponseSuccess};
 use tracing_subscriber::{EnvFilter, FmtSubscriber};
 
 pub(crate) struct TestContext;
@@ -40,7 +42,7 @@ impl TestContext {
 /// Spawns a dummy JSON-RPC server.
 pub(crate) async fn server() -> SocketAddr {
     let (addr, handle) = server_with_handles().await;
-    reth_concurrency::_async::spawn(handle.stopped());
+    tokio::spawn(handle.stopped());
     addr
 }
 
@@ -120,7 +122,7 @@ pub(crate) async fn server_with_handles() -> (SocketAddr, ServerHandle) {
 
                 loop {
                     let _ = &sink;
-                    reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(30)).await;
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                 }
             },
         )
@@ -198,7 +200,7 @@ pub(crate) async fn server_with_context() -> SocketAddr {
     let addr = server.local_addr().unwrap();
     let handle = server.start(rpc_module);
 
-    reth_concurrency::_async::spawn(handle.stopped());
+    tokio::spawn(handle.stopped());
     addr
 }
 

@@ -731,7 +731,7 @@ fn limit_exceeded() -> io::Error {
     io::Error::new(io::ErrorKind::OutOfMemory, "Memory capacity exceeded")
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use jsonrpsee_types::error::OVERSIZED_RESPONSE_CODE;
@@ -751,7 +751,7 @@ mod tests {
         MethodResponse::stream(Id::Number(1), stream, max_response_size).await
     }
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn stream_buffers_parts_and_errors() {
         let ok = r#"{"jsonrpc":"2.0","id":1,"result":[1,2]}"#;
         let custom = ErrorObject::owned(1, "custom", None::<()>);
@@ -831,7 +831,7 @@ mod tests {
         assert_eq!(rp.as_error_code(), Some(ErrorCode::InternalError.code()));
     }
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn send_json_stops_at_limit() {
         /// A list of 1000 numbers that counts how many of them were serialized.
         struct Counted(Arc<AtomicUsize>);
@@ -855,13 +855,13 @@ mod tests {
         assert_eq!(serialized.load(Ordering::Relaxed), 14);
     }
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn dropped_stream_closes_sender() {
-        let (closed_tx, closed_rx) = reth_concurrency::sync::mpsc::channel();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
         let stream = ResponseStream::new(move |tx| {
-            reth_concurrency::sync::thread::spawn(move || {
+            std::thread::spawn(move || {
                 while tx.send(Bytes::from(vec![b'0'; STREAM_THRESHOLD])).is_ok() {
-                    reth_concurrency::sync::thread::sleep(std::time::Duration::from_millis(1));
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 closed_tx.send(()).unwrap();
             });

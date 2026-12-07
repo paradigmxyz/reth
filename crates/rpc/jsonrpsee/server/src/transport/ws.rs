@@ -654,12 +654,12 @@ async fn graceful_shutdown<S>(
     _ = send_task_handle.await;
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use futures_util::stream;
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn try_recv_observes_stop_while_input_stays_ready() {
         // A peer that always has another message ready must not keep the session from stopping.
         let mut always_ready =

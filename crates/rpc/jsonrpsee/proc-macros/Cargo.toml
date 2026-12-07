@@ -29,9 +29,8 @@ syn = { version = "2", default-features = false, features = ["extra-traits", "fu
 proc-macro-crate = { version = "3" }
 
 [dev-dependencies]
-reth-concurrency = { workspace = true, features = ["async-test"] }
 jsonrpsee = { path = "../jsonrpsee", features = ["server", "macros"] }
 tokio = { workspace = true, features = ["rt", "macros"] }
 
 [features]
-fuzz = ["reth-concurrency/fuzz"]
+fuzz = []

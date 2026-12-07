@@ -85,5 +85,6 @@ fuzz = [
     "reth-trie-common/fuzz",
     "jsonrpsee-core/fuzz",
     "reth-transaction-pool/fuzz",
+    "jsonrpsee-types/fuzz",
 ]
 js-tracer = ["evm2-inspectors/js-tracer"]

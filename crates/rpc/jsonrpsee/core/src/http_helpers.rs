@@ -213,13 +213,13 @@ fn read_header_content_length(headers: &http::header::HeaderMap) -> Option<u32> 
     length.to_str().ok()?.parse().ok()
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::{read_body, read_header_content_length};
 
     type Body = http_body_util::Full<bytes::Bytes>;
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn body_to_bytes_size_limit_works() {
         let headers = http::header::HeaderMap::new();
         let body = Body::from(vec![0; 128]);

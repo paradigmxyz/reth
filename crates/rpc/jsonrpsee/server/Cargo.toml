@@ -42,7 +42,6 @@ tower = { workspace = true, features = ["util"] }
 tracing = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
-reth-concurrency = { workspace = true, features = ["async-test"] }
 jsonrpsee-test-utils = { path = "../test-utils" }
 test-case.workspace = true
 tokio = { workspace = true, features = ["test-util", "io-util"] }
@@ -50,4 +49,4 @@ tower = { workspace = true, features = ["limit", "timeout"] }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 
 [features]
-fuzz = ["reth-concurrency/fuzz", "jsonrpsee-core/fuzz", "jsonrpsee-test-utils/fuzz"]
+fuzz = ["reth-concurrency/fuzz", "jsonrpsee-core/fuzz", "jsonrpsee-test-utils/fuzz", "jsonrpsee-types/fuzz"]

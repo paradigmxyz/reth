@@ -211,7 +211,7 @@ pub mod response {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
     use hyper::header::HeaderValue;

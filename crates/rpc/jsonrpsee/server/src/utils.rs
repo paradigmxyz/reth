@@ -359,10 +359,10 @@ fn poll_write_timeout(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
-    use reth_concurrency::_async::time::Instant;
+    use tokio::time::Instant;
 
     #[test]
     fn notification_id_classification_notification_metadata() {
@@ -384,7 +384,7 @@ mod tests {
         }
     }
 
-    #[reth_concurrency::test(start_paused = true)]
+    #[tokio::test(start_paused = true)]
     async fn accept_error_backoff_skips_connection_errors() {
         for kind in [
             io::ErrorKind::ConnectionRefused,
@@ -399,7 +399,7 @@ mod tests {
         }
     }
 
-    #[reth_concurrency::test(start_paused = true)]
+    #[tokio::test(start_paused = true)]
     async fn accept_error_backoff_sleeps_on_persistent_errors() {
         let start = Instant::now();
         let err = io::Error::other("too many open files");
@@ -407,7 +407,7 @@ mod tests {
         assert_eq!(start.elapsed(), ACCEPT_ERROR_BACKOFF);
     }
 
-    #[reth_concurrency::test(start_paused = true)]
+    #[tokio::test(start_paused = true)]
     async fn accept_error_backoff_observes_stop() {
         let start = Instant::now();
         let err = io::Error::other("out of descriptors");

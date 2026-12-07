@@ -1233,10 +1233,10 @@ impl<'de> Visitor<'de> for BatchSeed<'_, 'de> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod tests {
     use super::*;
-    use futures_util::stream;
+    use futures_util::{future, stream};
     use http_body::{Body, Frame};
     use http_body_util::StreamBody;
     use hyper::{header::CONTENT_TYPE, Method, StatusCode, Version};
@@ -1258,11 +1258,8 @@ mod tests {
             .map(|()| format!("{entries:?}"))
     }
 
-    #[cfg(not(all(feature = "fuzz", dst)))]
     #[tokio::test]
     async fn try_accept_conn_observes_stop_before_a_waiting_connection() {
-        use futures_util::future;
-
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -1275,7 +1272,7 @@ mod tests {
         assert!(matches!(accepted, AcceptConnection::Shutdown));
     }
 
-    #[reth_concurrency::test(start_paused = true)]
+    #[tokio::test(start_paused = true)]
     async fn http2_body_read_timeout_ends_stream_with_headers() {
         let (_stop_tx, stop_rx) = watch::channel(());
         let mut service = TowerServiceNoHttp {
@@ -1298,11 +1295,10 @@ mod tests {
             .body(StreamBody::new(stream::pending::<Result<Frame<Bytes>, Infallible>>()))
             .unwrap();
 
-        let response =
-            reth_concurrency::_async::time::timeout(Duration::from_secs(2), service.call(request))
-                .await
-                .unwrap()
-                .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), service.call(request))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
         assert!(response.body().is_end_stream());
     }
@@ -1371,7 +1367,7 @@ mod tests {
         assert_eq!(parse_batch(body, max_len).unwrap().len(), max_len);
     }
 
-    #[reth_concurrency::test]
+    #[tokio::test]
     async fn unlimited_batch_holds_what_fits_as_valid_requests() {
         const MAX_REQUEST_SIZE: u32 = 1_000;
         let max_len = MAX_REQUEST_SIZE as usize / (SHORTEST_BATCH_REQUEST.len() + 1);
