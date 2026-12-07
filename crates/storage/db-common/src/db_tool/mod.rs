@@ -12,11 +12,7 @@ use reth_db_api::{
 use reth_fs_util as fs;
 use reth_node_types::NodeTypesWithDB;
 use reth_provider::{providers::ProviderNodeTypes, ChainSpecProvider, DBProvider, ProviderFactory};
-use std::{
-    ops::{ControlFlow, Range},
-    path::Path,
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 use tracing::info;
 
 /// Wrapper over DB that implements many useful DB queries.
@@ -38,7 +34,7 @@ impl<N: NodeTypesWithDB> DbTool<N> {
     /// [`ListFilter`] can be used to further
     /// filter down the desired results. (eg. List only rows which include `0xd3adbeef`)
     pub fn list<T: Table>(&self, filter: &ListFilter) -> Result<(Vec<TableRow<T>>, usize)> {
-        self.provider_factory.db_ref().view(|tx| filter.list_page::<T>(tx, 0))?
+        self.provider_factory.db_ref().view(|tx| filter.collect_page::<T>(tx, filter.skip, 0))?
     }
 }
 
@@ -130,50 +126,29 @@ impl ListFilter {
         self.len = len;
     }
 
-    /// Returns the range of matching row indices after the initial raw `skip`, in walk order.
-    pub fn matching_range<T: Table>(&self, tx: &impl DbTx) -> Result<Range<usize>> {
-        let mut range = 0..0;
-        self.visit_matches::<T>(tx, 0, |index, _, _| {
-            if index < self.skip {
-                range.start += 1;
-            }
-            range.end += 1;
-            Ok(ControlFlow::Continue(()))
-        })?;
-        Ok(range)
-    }
-
-    /// Lists up to `len` rows from `tx` after skipping `skip` raw rows and `skip_matches` matches.
-    /// A zero `len` returns an empty page and a count of zero. For a positive `len`, the count
-    /// includes skipped matches, and count-only mode counts every match after the raw `skip`.
+    /// Reads a page in walk order, counting matches from the start of the snapshot. Rows before
+    /// the raw `skip` or the matching-row offset `skip_matches` contribute to the count but are
+    /// excluded from the page. A short page gives the exact total when `len` is positive.
+    /// Count-only mode scans to the end. A zero `len` returns no rows and a count of zero.
     pub fn list_page<T: Table>(
         &self,
         tx: &impl DbTx,
         skip_matches: usize,
     ) -> Result<(Vec<TableRow<T>>, usize)> {
-        let mut rows = Vec::new();
-        let mut hits = 0;
-        if self.len > 0 {
-            self.visit_matches::<T>(tx, self.skip, |_, key, value| {
-                hits += 1;
-                if hits > skip_matches && !self.only_count {
-                    rows.push((T::Key::decode(key)?, T::Value::decompress(value)?));
-                    if rows.len() == self.len {
-                        return Ok(ControlFlow::Break(()))
-                    }
-                }
-                Ok(ControlFlow::Continue(()))
-            })?;
-        }
-        Ok((rows, hits))
+        self.collect_page::<T>(tx, 0, skip_matches)
     }
 
-    fn visit_matches<T: Table>(
+    fn collect_page<T: Table>(
         &self,
         tx: &impl DbTx,
-        skip: usize,
-        mut visit: impl FnMut(usize, &[u8], &[u8]) -> Result<ControlFlow<()>>,
-    ) -> Result<()> {
+        walk_from: usize,
+        skip_matches: usize,
+    ) -> Result<(Vec<TableRow<T>>, usize)> {
+        let mut rows = Vec::new();
+        let mut hits = 0;
+        if self.len == 0 {
+            return Ok((rows, hits))
+        }
         let searcher = BMByte::from(&self.search);
         if searcher.is_none() && self.has_search() {
             eyre::bail!("Invalid search.");
@@ -181,7 +156,7 @@ impl ListFilter {
         let mut cursor = tx.cursor_read::<RawTable<T>>()?;
         let walker: &mut dyn Iterator<Item = _> =
             if self.reverse { &mut cursor.walk_back(None)? } else { &mut cursor.walk(None)? };
-        for (index, row) in walker.enumerate().skip(skip) {
+        for (index, row) in walker.enumerate().skip(walk_from) {
             let (key, value) = row?;
             let key = key.into_key();
             let value = value.into_value();
@@ -197,11 +172,15 @@ impl ListFilter {
             {
                 continue
             }
-            if visit(index, &key, &value)?.is_break() {
-                break
+            hits += 1;
+            if index >= self.skip && hits > skip_matches && !self.only_count {
+                rows.push((T::Key::decode(&key)?, T::Value::decompress(&value)?));
+                if rows.len() == self.len {
+                    break
+                }
             }
         }
-        Ok(())
+        Ok((rows, hits))
     }
 }
 
@@ -239,7 +218,12 @@ mod tests {
         for (reverse, start, expected) in [(false, 0, [3, 6, 9, 12]), (true, 1, [12, 9, 6, 3])] {
             filter.reverse = reverse;
             filter.skip = 2;
-            assert_eq!(filter.matching_range::<CanonicalHeaders>(&snapshot).unwrap(), start..4);
+            let (first, hits) = filter.list_page::<CanonicalHeaders>(&snapshot, 0).unwrap();
+            assert_eq!(hits, start + filter.len);
+            assert_eq!(
+                first.iter().map(|(number, _)| *number).collect::<Vec<_>>(),
+                expected[start..hits]
+            );
             filter.skip = 0;
             let mut rows = filter.list_page::<CanonicalHeaders>(&snapshot, 0).unwrap().0;
             rows.extend(filter.list_page::<CanonicalHeaders>(&snapshot, 2).unwrap().0);
@@ -253,6 +237,10 @@ mod tests {
         assert_eq!(rows.iter().map(|(number, _)| *number).collect::<Vec<_>>(), [10, 9]);
 
         filter.only_count = true;
+        filter.skip = 2;
+        // The fresh reverse walk skips blocks 13 and 12 before counting matches for --count.
+        assert_eq!(tool.list::<CanonicalHeaders>(&filter).unwrap(), (vec![], 3));
+        filter.skip = 0;
         assert_eq!(filter.list_page::<CanonicalHeaders>(&snapshot, 0).unwrap(), (vec![], 4));
         filter.len = 0;
         assert_eq!(filter.list_page::<CanonicalHeaders>(&snapshot, 0).unwrap(), (vec![], 0));

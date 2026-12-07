@@ -1,4 +1,4 @@
-use super::tui::{DbListTUI, PageEntries};
+use super::tui::{DbListTUI, Page};
 use alloy_primitives::hex;
 use clap::{builder::RangedU64ValueParser, Parser};
 use eyre::WrapErr;
@@ -7,7 +7,6 @@ use reth_db::{transaction::DbTx, DatabaseEnv};
 use reth_db_api::{database::Database, table::Table, RawValue, TableViewer, Tables};
 use reth_db_common::{DbTool, ListFilter};
 use reth_node_builder::{NodeTypes, NodeTypesWithDBAdapter};
-use std::ops::Range;
 use tracing::error;
 
 #[derive(Parser, Debug)]
@@ -101,8 +100,7 @@ impl<N: NodeTypes> ListTableViewer<'_, N> {
     fn list(
         &self,
         json: &dyn Fn(&ListFilter) -> eyre::Result<(String, usize)>,
-        matching_range: fn(&ListFilter, &ReadTx) -> eyre::Result<Range<usize>>,
-        page: &dyn Fn(&ListFilter, &ReadTx, usize) -> PageEntries,
+        page: &dyn Fn(&ListFilter, &ReadTx, usize) -> eyre::Result<Page>,
     ) -> eyre::Result<()> {
         self.tool.provider_factory.db_ref().view(|tx| {
             // We may be using the tui for a long time
@@ -138,15 +136,15 @@ impl<N: NodeTypes> ListTableViewer<'_, N> {
             } else {
                 let filtered = list_filter.has_search() || list_filter.min_row_size > 0 ||
                     list_filter.min_key_size > 0 || list_filter.min_value_size > 0;
-                let range = if filtered {
-                    matching_range(&list_filter, tx)?
+                let first = if total_entries == 0 {
+                    Page::default()
                 } else {
-                    self.args.skip..total_entries
+                    page(&list_filter, tx, 0)?
                 };
                 DbListTUI::new(Box::new(|skip, len| {
                     list_filter.update_page(0, len);
                     page(&list_filter, tx, skip)
-                }), range.start, self.args.len, range.end).run()
+                }), first, self.args.len, (!filtered).then_some(total_entries)).run()
             }
         })??;
 
@@ -173,12 +171,9 @@ impl<N: NodeTypes> TableViewer<()> for ListTableViewer<'_, N> {
                 };
                 Ok((list, count))
             },
-            ListFilter::matching_range::<T>,
             &|filter, tx, skip_matches| {
-                filter
-                    .list_page::<T>(tx, skip_matches)
-                    .unwrap()
-                    .0
+                let (rows, matched) = filter.list_page::<T>(tx, skip_matches)?;
+                let entries = rows
                     .into_iter()
                     .map(|(key, value)| {
                         let value = if self.args.raw {
@@ -193,7 +188,8 @@ impl<N: NodeTypes> TableViewer<()> for ListTableViewer<'_, N> {
                             }),
                         )
                     })
-                    .collect()
+                    .collect();
+                Ok(Page { entries, matched })
             },
         )
     }
