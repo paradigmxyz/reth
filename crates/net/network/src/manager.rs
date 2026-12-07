@@ -1453,7 +1453,7 @@ mod tests {
                 local.swarm.sessions().disconnect(remote_peer, None);
             }
 
-            tokio::time::timeout(
+            reth_concurrency::_async::time::timeout(
                 Duration::from_secs(5),
                 poll_fn(|cx| {
                     assert!(Pin::new(&mut local).poll(cx).is_pending());
@@ -1480,7 +1480,7 @@ mod tests {
             DisconnectReason::DisconnectRequested,
         ));
 
-        let closed = tokio::time::timeout(
+        let closed = reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
             poll_fn(|cx| {
                 assert!(Pin::new(&mut local).poll(cx).is_pending());
