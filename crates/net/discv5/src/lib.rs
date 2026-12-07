@@ -25,7 +25,7 @@ use reth_ethereum_forks::{EnrForkIdEntry, ForkId};
 use reth_network_peers::{NodeRecord, PeerId};
 use secp256k1::SecretKey;
 use tokio::{sync::mpsc, task};
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, error, trace};
 
 pub mod config;
 pub mod enr;
@@ -316,7 +316,7 @@ impl Discv5 {
                 // `discv5` also emits this event when a peer answers our ENR request with another
                 // node's record. That record's identity is not reachable at the peer's socket.
                 if enr.node_id() != node_id {
-                    warn!(target: "net::discv5",
+                    debug!(target: "net::discv5",
                         ?enr,
                         %socket,
                         %node_id,
