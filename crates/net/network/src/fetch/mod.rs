@@ -4,8 +4,9 @@ mod client;
 
 pub use client::FetchClient;
 
-use crate::{message::BlockRequest, session::BlockRangeInfo};
+use crate::{eth_requests::SOFT_RESPONSE_LIMIT, message::BlockRequest, session::BlockRangeInfo};
 use alloy_primitives::B256;
+use alloy_rlp::Encodable;
 use futures::StreamExt;
 use reth_eth_wire::{
     snap::SnapProtocolMessage, BlockAccessLists, Capabilities, EthNetworkPrimitives, EthVersion,
@@ -41,7 +42,12 @@ type InflightHeadersRequest<H> = Request<HeadersRequest, PeerRequestResult<Vec<H
 type InflightBodiesRequest<B> = Request<(), PeerRequestResult<Vec<B>>>;
 type InflightReceiptsRequest<R> = Request<(), PeerRequestResult<ReceiptsResponse<R>>>;
 type InflightBlockAccessListsRequest = Request<(), PeerRequestResult<BlockAccessLists>>;
-type InflightSnapRequest = Request<(), PeerRequestResult<SnapResponse>>;
+type InflightSnapRequest = Request<SnapProtocolMessage, PeerRequestResult<SnapResponse>>;
+
+/// A `snap/2` response leaving part of its request unserved is likely bad below this fraction of
+/// the byte budget. The margin covers servers estimating sizes loosely, and bounds how much a peer
+/// serving small pages can slow a download.
+const MIN_PARTIAL_SNAP_RESPONSE_DIVISOR: u64 = 8;
 
 /// Manages data fetching operations.
 ///
@@ -350,7 +356,7 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
                 BlockRequest::GetReceipts(GetReceipts(request))
             }
             DownloadRequest::GetSnap { request, response, .. } => {
-                let inflight = Request { request: (), response };
+                let inflight = Request { request: request.clone(), response };
                 self.inflight_snap_requests.insert(peer_id, inflight);
                 BlockRequest::GetSnap(Box::new(request))
             }
@@ -490,24 +496,15 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         peer_id: PeerId,
         res: RequestResult<SnapResponse>,
     ) -> Option<BlockResponseOutcome> {
-        // Unavailable data is a valid answer, but another peer should serve subsequent requests.
-        // Missing BAL entries can also block ordered catch-up despite lists later in the response.
+        let inflight = self.inflight_snap_requests.remove(&peer_id);
         let is_likely_bad_response = match &res {
-            Ok(SnapResponse::AccountRange(response)) => {
-                response.accounts.is_empty() && response.proof.is_empty()
-            }
-            Ok(SnapResponse::StorageRanges(response)) => {
-                response.slots.is_empty() && response.proof.is_empty()
-            }
-            Ok(SnapResponse::ByteCodes(response)) => response.codes.is_empty(),
-            Ok(SnapResponse::BlockAccessLists(response)) => {
-                response.block_access_lists.0.is_empty() ||
-                    response.block_access_lists.0.iter().any(Option::is_none)
+            Ok(response) => {
+                is_likely_bad_snap_response(inflight.as_ref().map(|r| &r.request), response)
             }
             Err(_) => true,
         };
 
-        if let Some(resp) = self.inflight_snap_requests.remove(&peer_id) {
+        if let Some(resp) = inflight {
             let _ = resp.response.send(res.map(|r| (peer_id, r).into()));
         }
         if let Some(peer) = self.peers.get_mut(&peer_id) {
@@ -860,16 +857,90 @@ enum BestPeerRequirements {
     SupportsSnap,
 }
 
+/// Returns whether a `snap/2` response to `request` should lower the peer's fetch priority.
+///
+/// Unavailable data is a valid answer, but another peer should serve subsequent requests. Missing
+/// BAL entries can also block ordered catch-up despite lists later in the response. A range or
+/// bytecode response that leaves part of its request unserved counts too when its payload is far
+/// below the byte budget: honest servers only stop early once the budget is spent, while a peer
+/// serving tiny pages would otherwise keep winning serial continuations.
+fn is_likely_bad_snap_response(
+    request: Option<&SnapProtocolMessage>,
+    response: &SnapResponse,
+) -> bool {
+    let (unserved, response_bytes, payload_bytes) = match (request, response) {
+        (_, SnapResponse::AccountRange(response))
+            if response.accounts.is_empty() && response.proof.is_empty() =>
+        {
+            return true
+        }
+        (_, SnapResponse::StorageRanges(response))
+            if response.slots.is_empty() && response.proof.is_empty() =>
+        {
+            return true
+        }
+        (_, SnapResponse::ByteCodes(response)) if response.codes.is_empty() => return true,
+        (_, SnapResponse::BlockAccessLists(response)) => {
+            return response.block_access_lists.0.is_empty() ||
+                response.block_access_lists.0.iter().any(Option::is_none)
+        }
+        // A proof marks a range that was cut short or ends before its limit. Telling the two
+        // apart needs the proof verified, so the byte check below only spares full pages.
+        (
+            Some(SnapProtocolMessage::GetAccountRange(request)),
+            SnapResponse::AccountRange(response),
+        ) => (
+            !response.proof.is_empty() &&
+                response
+                    .accounts
+                    .last()
+                    .is_some_and(|account| account.hash < request.limit_hash),
+            request.response_bytes,
+            response.accounts.length(),
+        ),
+        (
+            Some(SnapProtocolMessage::GetStorageRanges(request)),
+            SnapResponse::StorageRanges(response),
+        ) => {
+            // The request's limit applies only to the first account.
+            let limit = match response.slots.len() {
+                1 => request.limit_hash.unwrap_or(B256::repeat_byte(0xff)),
+                _ => B256::repeat_byte(0xff),
+            };
+            let partial = !response.proof.is_empty() &&
+                response
+                    .slots
+                    .last()
+                    .and_then(|slots| slots.last())
+                    .is_some_and(|slot| slot.hash < limit);
+            (
+                response.slots.len() < request.account_hashes.len() || partial,
+                request.response_bytes,
+                response.slots.length(),
+            )
+        }
+        (Some(SnapProtocolMessage::GetByteCodes(request)), SnapResponse::ByteCodes(response)) => (
+            response.codes.len() < request.hashes.len(),
+            request.response_bytes,
+            response.codes.length(),
+        ),
+        _ => return false,
+    };
+    let budget = response_bytes.min(SOFT_RESPONSE_LIMIT as u64);
+    unserved && (payload_bytes as u64) < budget / MIN_PARTIAL_SNAP_RESPONSE_DIVISOR
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{peers::PeersManager, PeersConfig};
     use alloy_consensus::Header;
-    use alloy_primitives::{Bytes, B512};
+    use alloy_primitives::{Bytes, B512, U256};
     use futures::task::noop_waker;
     use reth_eth_wire::Capability;
     use reth_eth_wire_types::snap::{
-        AccountRangeMessage, BlockAccessListsMessage, ByteCodesMessage, GetAccountRangeMessage,
+        AccountData, AccountRangeMessage, BlockAccessListsMessage, ByteCodesMessage,
+        GetAccountRangeMessage, GetByteCodesMessage, GetStorageRangesMessage, StorageData,
         StorageRangesMessage,
     };
     use std::{
@@ -2197,7 +2268,14 @@ mod tests {
         });
 
         let (tx, mut rx) = oneshot::channel();
-        fetcher.inflight_snap_requests.insert(peer_id, Request { request: (), response: tx });
+        let request = SnapProtocolMessage::GetAccountRange(GetAccountRangeMessage {
+            request_id: 1,
+            root_hash: B256::ZERO,
+            starting_hash: B256::ZERO,
+            limit_hash: B256::ZERO,
+            response_bytes: 0,
+        });
+        fetcher.inflight_snap_requests.insert(peer_id, Request { request, response: tx });
         fetcher.peers.get_mut(&peer_id).unwrap().state = PeerState::GetSnap;
 
         let outcome = fetcher.on_snap_response(peer_id, Ok(resp));
@@ -2305,7 +2383,14 @@ mod tests {
             }
             assert_eq!(fetcher.next_best_peer(BestPeerRequirements::SupportsSnap), Some(fast));
             let (tx, rx) = oneshot::channel();
-            fetcher.inflight_snap_requests.insert(fast, Request { request: (), response: tx });
+            let request = SnapProtocolMessage::GetAccountRange(GetAccountRangeMessage {
+                request_id: 1,
+                root_hash: B256::ZERO,
+                starting_hash: B256::ZERO,
+                limit_hash: B256::repeat_byte(0xff),
+                response_bytes: 1024,
+            });
+            fetcher.inflight_snap_requests.insert(fast, Request { request, response: tx });
             fetcher.peers.get_mut(&fast).unwrap().state = PeerState::GetSnap;
             let (followup_tx, _followup_rx) = oneshot::channel();
             fetcher.queued_requests.push_back(DownloadRequest::GetSnap {
@@ -2332,6 +2417,106 @@ mod tests {
                 PollAction::Ready(FetchAction::BlockRequest { peer_id, .. }) if peer_id == other
             ));
         }
+    }
+
+    // `starting_hash` and `limit_hash` of a one-account storage request, and the slots served.
+    fn storage(
+        from: u64,
+        limit: u64,
+        slots: impl IntoIterator<Item = u64>,
+        proof: bool,
+    ) -> (SnapProtocolMessage, SnapResponse) {
+        let key = |n: u64| B256::left_padding_from(&n.to_be_bytes());
+        let request = SnapProtocolMessage::GetStorageRanges(GetStorageRangesMessage {
+            request_id: 1,
+            root_hash: B256::ZERO,
+            account_hashes: vec![B256::repeat_byte(0x22)],
+            starting_hash: key(from).into(),
+            limit_hash: key(limit).into(),
+            response_bytes: 512 * 1024,
+        });
+        let response = SnapResponse::StorageRanges(StorageRangesMessage {
+            request_id: 1,
+            slots: vec![slots
+                .into_iter()
+                .map(|n| StorageData::from_value(key(n), U256::from(1)))
+                .collect()],
+            proof: if proof { vec![Bytes::from_static(&[0xc0])] } else { Vec::new() },
+        });
+        (request, response)
+    }
+
+    fn byte_codes(
+        requested: usize,
+        served: usize,
+        len: usize,
+    ) -> (SnapProtocolMessage, SnapResponse) {
+        let request = SnapProtocolMessage::GetByteCodes(GetByteCodesMessage {
+            request_id: 1,
+            hashes: vec![B256::random(); requested],
+            response_bytes: 512 * 1024,
+        });
+        let response = SnapResponse::ByteCodes(ByteCodesMessage {
+            request_id: 1,
+            codes: vec![Bytes::from(vec![0x60; len]); served],
+        });
+        (request, response)
+    }
+
+    #[test_case(storage(5, u64::MAX, [5], true), true; "one-slot storage continuation")]
+    #[test_case(byte_codes(128, 1, 100), true; "one of many bytecodes")]
+    #[test_case(
+        (
+            SnapProtocolMessage::GetAccountRange(GetAccountRangeMessage {
+                request_id: 1,
+                root_hash: B256::ZERO,
+                starting_hash: B256::with_last_byte(5),
+                limit_hash: B256::repeat_byte(0xff),
+                response_bytes: 512 * 1024,
+            }),
+            SnapResponse::AccountRange(AccountRangeMessage {
+                request_id: 1,
+                accounts: vec![AccountData::from_trie_account(B256::with_last_byte(5), &Default::default())],
+                proof: vec![Bytes::from_static(&[0xc0])],
+            }),
+        ),
+        true;
+        "one-account range continuation"
+    )]
+    #[test_case(storage(5, u64::MAX, 5..5 + 8193, true), false; "page cut at the byte budget")]
+    #[test_case(storage(0, u64::MAX, [5, 6], false), false; "storage trie served whole")]
+    #[test_case(storage(5, 5, [5], true), false; "range reaching its limit")]
+    #[test_case(byte_codes(2, 2, 100), false; "every bytecode")]
+    #[tokio::test]
+    async fn short_snap_responses_yield_to_another_peer(
+        (request, response): (SnapProtocolMessage, SnapResponse),
+        yields: bool,
+    ) {
+        let manager = PeersManager::new(PeersConfig::default());
+        let mut fetcher =
+            StateFetcher::<EthNetworkPrimitives>::new(manager.handle(), Default::default());
+        let fast = B512::random();
+        let other = B512::random();
+        for (peer_id, timeout) in [(fast, 10), (other, 50)] {
+            fetcher.new_active_peer(NewPeerInfo {
+                peer_id,
+                best_hash: B256::random(),
+                best_number: 100,
+                capabilities: Arc::new(Capabilities::new(vec![])),
+                timeout: Arc::new(AtomicU64::new(timeout)),
+                range_info: None,
+                supports_snap: true,
+            });
+        }
+        let (tx, rx) = oneshot::channel();
+        fetcher.inflight_snap_requests.insert(fast, Request { request, response: tx });
+        fetcher.peers.get_mut(&fast).unwrap().state = PeerState::GetSnap;
+
+        fetcher.on_snap_response(fast, Ok(response.clone()));
+
+        assert_eq!(rx.await.unwrap().unwrap().1, response);
+        let expected = if yields { other } else { fast };
+        assert_eq!(fetcher.next_best_peer(BestPeerRequirements::SupportsSnap), Some(expected));
     }
 
     #[tokio::test(start_paused = true)]
