@@ -12,6 +12,7 @@ use ratatui::{
 };
 use std::{
     io,
+    ops::Range,
     time::{Duration, Instant},
 };
 use tracing::error;
@@ -47,8 +48,8 @@ pub(crate) struct DbListTUI<'a> {
     /// The fetcher is passed the index of the first item to fetch, and the number of items to
     /// fetch from that item.
     fetch: PageFetcher<'a>,
-    /// Skip N indices of the key list in the DB.
-    skip: usize,
+    /// Row indices requested for the current page.
+    page: Range<usize>,
     /// The amount of entries to show per page
     count: usize,
     /// The total number of entries in the database
@@ -73,7 +74,7 @@ impl<'a> DbListTUI<'a> {
     ) -> Self {
         Self {
             fetch,
-            skip,
+            page: skip..skip.saturating_add(count).min(total_entries),
             count,
             total_entries,
             mode: ViewMode::Normal,
@@ -109,29 +110,36 @@ impl<'a> DbListTUI<'a> {
 
     /// Fetch the next page of items
     fn next_page(&mut self) {
-        if self.skip.saturating_add(self.count) < self.total_entries {
-            self.skip += self.count;
+        if self.page.end < self.total_entries {
+            let start = self.page.end;
+            self.page = start..start.saturating_add(self.count).min(self.total_entries);
             self.fetch_page();
         }
     }
 
     /// Fetch the previous page of items
     fn previous_page(&mut self) {
-        if self.skip > 0 {
-            self.skip = self.skip.saturating_sub(self.count);
+        if self.page.start > 0 {
+            let end = self.page.start;
+            self.page = end.saturating_sub(self.count)..end;
             self.fetch_page();
         }
     }
 
     /// Go to a specific page.
     fn go_to_page(&mut self, page: usize) {
-        self.skip = self.count * page.min(self.total_entries.saturating_sub(1) / self.count);
+        let start = self.count * page.min(self.total_entries.saturating_sub(1) / self.count);
+        self.page = start..start.saturating_add(self.count).min(self.total_entries);
         self.fetch_page();
     }
 
     /// Fetch the current page
     fn fetch_page(&mut self) {
-        self.entries = (self.fetch)(self.skip, self.count);
+        if self.page.is_empty() {
+            self.entries.clear();
+        } else {
+            self.entries = (self.fetch)(self.page.start, self.page.len());
+        }
         self.reset();
     }
 
@@ -268,22 +276,22 @@ fn ui(f: &mut Frame<'_>, app: &mut DbListTUI<'_>) {
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(outer_chunks[0]);
 
-        let key_length = format!("{}", app.skip.saturating_add(app.count).saturating_sub(1)).len();
+        let key_length = format!("{}", app.page.end.saturating_sub(1)).len();
 
         let formatted_keys = app
             .entries
             .iter()
             .enumerate()
             .map(|(i, (k, _))| {
-                ListItem::new(format!("[{:0>width$}]: {k}", i + app.skip, width = key_length))
+                ListItem::new(format!("[{:0>width$}]: {k}", i + app.page.start, width = key_length))
             })
             .collect::<Vec<_>>();
 
         let key_list = List::new(formatted_keys)
             .block(Block::default().borders(Borders::ALL).title(format!(
                 "Keys (Showing entries {}-{} out of {} entries)",
-                app.skip,
-                (app.skip + app.entries.len()).saturating_sub(1),
+                app.page.start,
+                (app.page.start + app.entries.len()).saturating_sub(1),
                 app.total_entries
             )))
             .style(Style::default().fg(Color::White))
@@ -321,4 +329,35 @@ fn ui(f: &mut Frame<'_>, app: &mut DbListTUI<'_>) {
     })
     .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
     f.render_widget(footer, outer_chunks[1]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paging_back_across_zero_restores_the_initial_page() {
+        let fetch = |skip: usize, len: usize| -> PageEntries {
+            (skip..skip + len).map(|key| (key.to_string(), String::new())).collect()
+        };
+        let mut app = DbListTUI::new(Box::new(fetch), 2, 5, 20);
+        app.fetch_page();
+        let initial = app.entries.clone();
+        assert_eq!(initial.len(), 5);
+
+        app.previous_page();
+        assert_eq!(app.entries, fetch(0, 2));
+        app.next_page();
+        assert_eq!(app.entries, initial);
+    }
+
+    #[test]
+    fn known_empty_page_skips_fetch() {
+        for skip in [0, 2] {
+            let mut app =
+                DbListTUI::new(Box::new(|_, _| panic!("fetched an empty page")), skip, 5, skip);
+            app.fetch_page();
+            assert!(app.entries.is_empty());
+        }
+    }
 }
