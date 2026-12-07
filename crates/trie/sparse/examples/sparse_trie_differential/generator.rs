@@ -36,7 +36,7 @@ pub(super) fn generate(seed: u64) -> Input {
                 true
             }
             Change::Storage { key, .. } => present.contains(key),
-            Change::Leaf { .. } => unreachable!(),
+            Change::Leaf { .. } => true,
         }),
         _ => true,
     });
@@ -62,7 +62,8 @@ fn unstructured(seed: u64, rounds: usize) -> Vec<Vec<Action>> {
     for change in &initialized {
         update_model(&mut state, change);
     }
-    let mut rounds_out = vec![vec![Action::UpdateBatch { updates: initialized }]];
+    let leaf = leaf_batch(&initialized);
+    let mut rounds_out = vec![vec![Action::UpdateBatch { updates: initialized }, leaf]];
     let mut hot = Vec::new();
     let mut remaining = 0;
     let mut account_weight = 0;
@@ -104,6 +105,7 @@ fn unstructured(seed: u64, rounds: usize) -> Vec<Vec<Action>> {
         }
         let mut rng = StdRng::seed_from_u64(seed.wrapping_add(number as u64));
         let generated = generate_updates(&mut rng, &mut state, &active, account_weight);
+        let leaf = leaf_batch(&generated);
         let mut targets = generated
             .iter()
             .map(|update| {
@@ -115,8 +117,8 @@ fn unstructured(seed: u64, rounds: usize) -> Vec<Vec<Action>> {
             })
             .collect::<Vec<_>>();
         targets.shuffle(&mut rng);
-        targets.truncate(rng.random_range(1..targets.len()));
-        // Bound the wider account/slot hints so the worst case fits the native request.
+        targets.truncate(1);
+        // Leave room for the leaf batch and an unrelated hint in the native request budget.
         // This hint deliberately misses the population, including future introductions.
         let mut key = B256::from(rng.random::<[u8; 32]>());
         while population.contains(&key) || targets.iter().any(|(target, _)| *target == key) {
@@ -142,6 +144,7 @@ fn unstructured(seed: u64, rounds: usize) -> Vec<Vec<Action>> {
                     .push(Action::UpdateBatch { updates: updates.by_ref().take(size).collect() });
             }
         }
+        actions.insert(1, leaf);
         rounds_out.push(actions);
     }
     rounds_out
@@ -161,7 +164,9 @@ fn clustered_episode(rng: &mut StdRng, rounds: usize) -> Vec<Vec<Action>> {
                     active.into_iter().map(|key| Action::Prewarm { key: key.0, slot: None }),
                 );
             }
+            let leaf = leaf_batch(&generated);
             actions.push(Action::UpdateBatch { updates: generated });
+            actions.push(leaf);
             actions
         })
         .collect()
@@ -258,6 +263,18 @@ fn generate_updates(
         .collect()
 }
 
+// Mirror one ordered account/storage change without replacing its separate workload coverage.
+fn leaf_batch(updates: &[Change]) -> Action {
+    let change = match updates[0] {
+        Change::Account { key, value, .. } | Change::Storage { key, value, .. } => {
+            Change::Leaf { key, value }
+        }
+        Change::DeleteAccount { key } => Change::Leaf { key, value: [0; 32] },
+        Change::Leaf { .. } => unreachable!("account generator only emits account/storage changes"),
+    };
+    Action::UpdateBatch { updates: vec![change] }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,10 +292,7 @@ mod tests {
             input.validate().unwrap();
             let mut state = Model::new();
             let mut removed = BTreeSet::new();
-            for change in input.rounds.iter().flatten().flat_map(|action| match action {
-                Action::UpdateBatch { updates } => updates.as_slice(),
-                _ => &[],
-            }) {
+            for change in input.rounds.iter().flat_map(|round| updates(round)) {
                 let key = B256::from(change.key());
                 match change {
                     Change::DeleteAccount { .. } => {
@@ -390,13 +404,7 @@ mod tests {
                 .iter()
                 .all(|change| matches!(change, Change::Account { nonce: 1, .. })));
             for actions in &input.rounds[1..] {
-                let changes = actions
-                    .iter()
-                    .flat_map(|action| match action {
-                        Action::UpdateBatch { updates } => updates.as_slice(),
-                        _ => &[],
-                    })
-                    .collect::<Vec<_>>();
+                let changes = self::updates(actions);
                 assert_eq!(changes.len(), UPDATES);
                 let active = changes.iter().map(|change| change.key()).collect::<BTreeSet<_>>();
                 sizes.insert(active.len());
@@ -436,7 +444,7 @@ mod tests {
                         _ => None,
                     })
                     .collect::<Vec<_>>();
-                assert!((2..=4).contains(&hints.len()));
+                assert_eq!(hints.len(), 2);
                 assert!(hints.iter().any(|key| active.contains(key)));
                 assert!(hints.iter().any(|key| !active.contains(key)));
                 reveal_before |= matches!(round.first(), Some(Action::Prewarm { .. }));
@@ -489,7 +497,7 @@ mod tests {
                         .iter()
                         .filter(|action| matches!(action, Action::UpdateBatch { .. }))
                         .count(),
-                    1
+                    2
                 );
                 let hints = round
                     .iter()
@@ -517,6 +525,7 @@ mod tests {
                 Action::UpdateBatch { updates } => updates.iter(),
                 _ => [].iter(),
             })
+            .filter(|change| !matches!(change, Change::Leaf { .. }))
             .collect()
     }
 

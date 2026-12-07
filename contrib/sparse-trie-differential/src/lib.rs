@@ -7,7 +7,7 @@ use std::{
     cell::Cell,
     ffi::c_void,
     fmt,
-    panic::{catch_unwind, AssertUnwindSafe},
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     path::Path,
     ptr, slice,
     sync::{
@@ -188,7 +188,7 @@ impl Workload {
                 }
                 // The complete input determines execution; orchestration randomness is ignored.
                 let started = Instant::now();
-                let (result, native) = run_measured(&input)?;
+                let (result, native) = run_measured(|| core::run_input(&input))?;
                 let duration = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 let result = execution_result(result, duration, native)?;
                 Ok(self.retain_execution(result))
@@ -538,10 +538,10 @@ impl CounterRegistry {
     }
 }
 
-/// Holds the registry lock across reset/run/read; `run_input` joins all target tasks before
+/// Holds the registry lock across reset/run/read. The target must join all tasks before
 /// returning or unwinding. Only the target crate is instrumented, never this adapter.
 fn run_measured(
-    input: &core::Input,
+    run: impl FnOnce() -> Result<String, core::DifferentialFailure>,
 ) -> Result<(Result<String, core::DifferentialFailure>, NativeCoverage), Error> {
     let registry = NATIVE_COUNTERS
         .lock()
@@ -555,9 +555,15 @@ fn run_measured(
     // The registry lock excludes other executions. Only target tasks touch these atomics
     // until the local pool has joined, and the adapter itself remains uninstrumented.
     registry.clear();
-    let result = core::run_input(input);
+    // Release the registry normally before the outer ABI guard handles a target panic.
+    // Only the faulting workload handle is poisoned; other handles can keep executing.
+    let result = catch_unwind(AssertUnwindSafe(run));
     let native = registry.snapshot();
-    Ok((result, native))
+    drop(registry);
+    match result {
+        Ok(result) => Ok((result, native)),
+        Err(payload) => resume_unwind(payload),
+    }
 }
 
 #[cfg(test)]
@@ -828,5 +834,39 @@ mod tests {
         assert_eq!(result["coverage"], json!([[0, 2]]));
         assert_eq!(workload.retain_execution(result.clone())["pending"], true);
         assert_eq!(workload.call(Request::Finish { admitted: false, n: 1 }).unwrap(), result);
+    }
+
+    #[test]
+    fn target_panic_only_poisons_its_handle() {
+        let mut guard = 0_u32;
+        let span_count = {
+            let mut registry = NATIVE_COUNTERS.lock().unwrap();
+            let count = registry.spans.len();
+            let start = &mut guard as *mut u32;
+            // SAFETY: The guard remains live until registration is removed below.
+            unsafe { registry.register(start, start.add(1)) };
+            count
+        };
+        let mut faulting = Workload { poisoned: false, pending: Some(json!({})) };
+        let (status, bytes) = guarded_call(&mut faulting, |_| {
+            run_measured(|| panic!("target fault")).map(|_| Vec::new())
+        });
+        assert_eq!(status, 1);
+        assert_eq!(bytes, b"workload panicked; handle poisoned: target fault");
+        assert!(faulting.poisoned);
+        assert!(faulting.pending.is_none());
+        assert!(!NATIVE_COUNTERS.is_poisoned());
+        let mut fresh = Workload { poisoned: false, pending: None };
+        let result = fresh
+            .call(Request::Execute {
+                input: input::generated(0).unwrap(),
+                seed: 0,
+                out: "/unused".to_owned(),
+            })
+            .unwrap();
+        assert_eq!(result["pending"], true);
+        assert_eq!(result["objective_signatures"], json!([]));
+        assert!(!fresh.poisoned);
+        NATIVE_COUNTERS.lock().unwrap().spans.truncate(span_count);
     }
 }

@@ -98,7 +98,7 @@ counts sum all four runs.
 
 ## Prepare on the execution machine
 
-Requirements: Linux, a C linker, Rust 1.96 or newer with LLVM SanCov support,
+Requirements: Linux, a C linker, Rust 1.100 or newer with LLVM SanCov support,
 Cargo, Git, Python 3, `ldd`, GNU `nm`, and access to public Cargo and Git dependencies. The independent Cargo workspace
 uses path dependencies into the Reth checkout containing this directory, with a checked-in lockfile and
 public dependency revisions. No private SDK, container upload or registry-hosted
@@ -138,7 +138,10 @@ functions per backend in the linked library and records counts in `build-info.js
 any missing bucket function in either backend fails preparation. These semantic target buckets are separate
 from generic native-edge hit counts and the driver's operation-count ranges. The default target directory is `target/sparse-trie-differential-sancov`.
 It retains the wrapper, library, native dependencies, source archive, hashes, toolchain versions and Git provenance
-under `$RUN_DIR/execution/`. Build and run on the same Linux machine; copying
+under `$RUN_DIR/execution/`, private to the preparing user. Only tracked source paths
+are retained; stage newly created build inputs before preparing. Preparation checks
+the archived bytes and rejects source or HEAD changes before publishing the session.
+Build and run on the same Linux machine; copying
 native libraries does not guarantee compatibility with another machine's runtime.
 
 The generated session loads the retained library. `$RUN_DIR/fuzz-session.json` is a format-version-2 pointer to the real

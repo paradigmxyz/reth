@@ -108,7 +108,9 @@ pub(crate) fn sites(input: &Input, operator: &str) -> Result<Vec<Site>, Error> {
                             "update.lifecycle"
                                 if matches!(
                                     update,
-                                    Change::Account { .. } | Change::DeleteAccount { .. }
+                                    Change::Account { .. } |
+                                        Change::DeleteAccount { .. } |
+                                        Change::Leaf { .. }
                                 ) =>
                             {
                                 paths.push(path);
@@ -241,7 +243,10 @@ pub(crate) fn mutate(
             let at = (random % (input.rounds[round].len() + 1) as u64) as usize;
             let mut generated = Input::generate(seed);
             let action = match mix(random) % 7 {
-                0 => generated.rounds[round].remove(0),
+                0 => {
+                    let actions = &mut generated.rounds[round];
+                    actions.remove((mix(random) % actions.len() as u64) as usize)
+                }
                 1 => Action::Reveal { key: [random as u8; 32] },
                 2 => Action::Prune { cutoff: mix(random) % 200 },
                 3 => Action::Snapshot,
@@ -269,13 +274,13 @@ pub(crate) fn mutate(
         }
         "update.insert" => {
             let generated = Input::generate(seed);
-            let change = generated.rounds[round]
-                .iter()
-                .find_map(|action| match action {
-                    Action::UpdateBatch { updates } => updates.first().cloned(),
-                    _ => None,
-                })
-                .ok_or(Error::Invalid("generated round has no update"))?;
+            let mut changes = generated.rounds[round].iter().flat_map(|action| match action {
+                Action::UpdateBatch { updates } => updates.as_slice(),
+                _ => &[],
+            });
+            let at = (random % changes.clone().count() as u64) as usize;
+            let change =
+                changes.nth(at).cloned().ok_or(Error::Invalid("generated round has no update"))?;
             let target = updates_mut(&mut input, path)?;
             let at = (random % (target.len() + 1) as u64) as usize;
             target.insert(at, change);
@@ -314,7 +319,17 @@ pub(crate) fn mutate(
                     nonce: 1,
                     value: alloy_primitives::U256::ONE.to_be_bytes(),
                 },
-                _ => return Err(Error::Invalid("mutation needs an account lifecycle update")),
+                Change::Leaf { key, value } => Change::Leaf {
+                    key,
+                    value: if value == [0; 32] {
+                        alloy_primitives::U256::ONE.to_be_bytes()
+                    } else {
+                        [0; 32]
+                    },
+                },
+                _ => {
+                    return Err(Error::Invalid("mutation needs an account or leaf lifecycle update"))
+                }
             };
         }
         "key.update" => {
@@ -368,6 +383,7 @@ pub(crate) fn mutate(
 mod tests {
     use super::*;
     use crate::{core, Request, MAX_REQUEST_BYTES};
+    use std::collections::BTreeMap;
 
     fn path(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| (*part).to_owned()).collect()
@@ -405,11 +421,16 @@ mod tests {
     fn largest_generated_action_shape_fits_two_input_request() {
         let change = Change::Storage { key: [255; 32], slot: [255; 32], value: [255; 32] };
         let mut input = Input::generate(u64::MAX);
-        input.rounds[0] = vec![Action::UpdateBatch { updates: vec![change.clone(); 4] }];
-        // Four separate update batches, three storage hints and one unrelated account hint.
-        let mut round = vec![Action::Prewarm { key: [255; 32], slot: Some([255; 32].into()) }; 3];
+        let leaf = Action::UpdateBatch {
+            updates: vec![Change::Leaf { key: [255; 32], value: [255; 32] }],
+        };
+        input.rounds[0] =
+            vec![Action::UpdateBatch { updates: vec![change.clone(); 4] }, leaf.clone()];
+        // Four separate account/storage batches, one leaf batch and two hints.
+        let mut round = vec![Action::Prewarm { key: [255; 32], slot: Some([255; 32].into()) }; 1];
         round.extend(vec![Action::Prewarm { key: [255; 32], slot: None }; 1]);
         round.extend(vec![Action::UpdateBatch { updates: vec![change] }; 4]);
+        round.push(leaf);
         input.rounds[1..].fill(round);
         let value = text(&input).unwrap();
         assert_eq!(parse(&value).unwrap(), input);
@@ -720,6 +741,85 @@ mod tests {
             let parsed = parse(&value).unwrap();
             let first = core::run_input(&parsed).unwrap();
             assert_eq!(first, core::run_input(&parsed).unwrap(), "{operator}");
+        }
+    }
+
+    #[test]
+    fn generated_leaf_lifecycles_reach_both_backends() {
+        let mut inserted = false;
+        let mut modified = false;
+        let mut deleted = false;
+        for seed in 0..32 {
+            let input = parse(&generated(seed).unwrap()).unwrap();
+            let before = (inserted, modified, deleted);
+            let mut leaves = BTreeMap::new();
+            for action in input.rounds.iter().flatten() {
+                if let Action::UpdateBatch { updates } = action {
+                    for change in updates {
+                        if let Change::Leaf { key, value } = change {
+                            if *value == [0; 32] {
+                                deleted |= leaves.remove(key).is_some();
+                            } else if let Some(old) = leaves.insert(*key, *value) {
+                                modified |= old != *value;
+                            } else {
+                                inserted = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if before != (inserted, modified, deleted) {
+                let report: Value =
+                    serde_json::from_str(&core::run_input(&input).unwrap()).unwrap();
+                assert_eq!(report["backends"], 2);
+                assert_eq!(report["execution_modes"], 2);
+                assert!(report["features"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|feature| feature == "schedule_mutation"));
+            }
+        }
+        assert!(inserted, "generated tapes never insert a leaf");
+        assert!(modified, "generated tapes never modify a leaf");
+        assert!(deleted, "generated tapes never delete a present leaf");
+    }
+
+    #[test]
+    fn insert_mutators_can_add_leaf_changes_to_old_tapes() {
+        let mut input = sample(0);
+        input.rounds[0] = vec![Action::UpdateBatch { updates: vec![] }];
+        for operator in ["action.insert", "update.insert"] {
+            let target = sites(&input, operator).unwrap().remove(0).path;
+            let mut reached = false;
+            for seed in 0..128 {
+                let result =
+                    parse(&mutate(input.clone(), operator, &target, seed, None).unwrap()).unwrap();
+                reached |= result.rounds[0].iter().any(|action| matches!(
+                    action, Action::UpdateBatch { updates } if updates.iter().any(|change| matches!(change, Change::Leaf { .. }))
+                ));
+            }
+            assert!(reached, "{operator} never constructs a leaf");
+        }
+    }
+
+    #[test]
+    fn leaf_lifecycle_mutation_deletes_and_recreates() {
+        let mut input = sample(0);
+        input.rounds[0] = vec![Action::UpdateBatch {
+            updates: vec![Change::Leaf {
+                key: [0x11; 32],
+                value: alloy_primitives::U256::ONE.to_be_bytes(),
+            }],
+        }];
+        let target = sites(&input, "update.lifecycle").unwrap().remove(0).path;
+        for value in [[0; 32], alloy_primitives::U256::ONE.to_be_bytes()] {
+            input = parse(&mutate(input, "update.lifecycle", &target, 0, None).unwrap()).unwrap();
+            assert_eq!(
+                updates_mut(&mut input, &target).unwrap()[0],
+                Change::Leaf { key: [0x11; 32], value }
+            );
+            core::run_input(&input).unwrap();
         }
     }
 }
