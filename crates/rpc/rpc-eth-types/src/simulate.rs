@@ -331,10 +331,11 @@ pub fn apply_precompile_overrides(
 ///
 /// Returns all executed transactions and the result of the execution.
 ///
-/// For each call without an explicit `gas` field, the remaining block gas is used as the default.
-/// The RPC gas cap is tracked as a request-wide remaining budget and caps each call before
-/// execution. This matches the spec rule `"gasLimit: blockGasLimit - soFarUsedGasInBlock"` and
-/// geth's per-call `sanitizeCall` behavior.
+/// For each call without an explicit `gas` field, the remaining block gas is used as the default,
+/// bounded by the EIP-7825 transaction gas cap from Osaka until Amsterdam. The RPC gas cap is
+/// tracked as a request-wide remaining budget and caps each call before execution. This matches the
+/// spec rule `"gasLimit: blockGasLimit - soFarUsedGasInBlock"` and geth's per-call `sanitizeCall`
+/// behavior.
 ///
 /// `call_nonce` returns the nonce for a call without one from the state before the call, or `None`
 /// to use the sender's account nonce.
@@ -388,6 +389,19 @@ where
             block_gas_limit.saturating_sub(cumulative_tx_gas_used)
         };
         let mut default_gas_limit = block_gas_remaining;
+
+        // Before Amsterdam the cap bounds the whole gas limit (EIP-7825). Check a supplied gas
+        // limit here: the RPC gas cap below can lower it to the cap.
+        if !is_amsterdam {
+            if let Some(gas_limit) = call.as_ref().gas_limit() &&
+                gas_limit > tx_gas_limit_cap
+            {
+                return Err(EthApiError::InvalidParams(format!(
+                    "transaction gas limit too high (cap: {tx_gas_limit_cap}, tx: {gas_limit})"
+                )))
+            }
+            default_gas_limit = default_gas_limit.min(tx_gas_limit_cap);
+        }
 
         if let Some(gas_limit) = call.as_ref().gas_limit() &&
             gas_limit > block_gas_remaining
