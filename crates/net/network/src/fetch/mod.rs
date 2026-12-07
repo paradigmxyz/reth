@@ -913,8 +913,11 @@ fn is_likely_bad_snap_response(
                     .last()
                     .and_then(|slots| slots.last())
                     .is_some_and(|slot| slot.hash < limit);
+            // A proof without ranges proves the first account's suffix empty, as the downloader
+            // reads it.
+            let served = response.slots.len().max(usize::from(!response.proof.is_empty()));
             (
-                response.slots.len() < request.account_hashes.len() || partial,
+                served < request.account_hashes.len() || partial,
                 request.response_bytes,
                 response.slots.length(),
             )
@@ -2486,6 +2489,18 @@ mod tests {
     #[test_case(storage(5, u64::MAX, 5..5 + 8193, true), false; "page cut at the byte budget")]
     #[test_case(storage(0, u64::MAX, [5, 6], false), false; "storage trie served whole")]
     #[test_case(storage(5, 5, [5], true), false; "range reaching its limit")]
+    #[test_case(
+        (
+            storage(5, 5, [5], true).0,
+            SnapResponse::StorageRanges(StorageRangesMessage {
+                request_id: 1,
+                slots: vec![],
+                proof: vec![Bytes::from_static(&[0xc0])],
+            }),
+        ),
+        false;
+        "proof of an empty suffix without ranges"
+    )]
     #[test_case(byte_codes(2, 2, 100), false; "every bytecode")]
     #[tokio::test]
     async fn short_snap_responses_yield_to_another_peer(
