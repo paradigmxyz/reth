@@ -247,6 +247,11 @@ mod tests {
             assert!(filter.list_page::<CanonicalHeaders>(&snapshot, 4).unwrap().0.is_empty());
         }
 
+        // In reverse order a fresh snapshot would see block 13 and shift this page by one.
+        let unfiltered = ListFilter { search: Vec::new(), reverse: true, ..filter };
+        let (rows, _) = unfiltered.list_page::<CanonicalHeaders>(&snapshot, 2).unwrap();
+        assert_eq!(rows.iter().map(|(number, _)| *number).collect::<Vec<_>>(), [10, 9]);
+
         filter.only_count = true;
         assert_eq!(filter.list_page::<CanonicalHeaders>(&snapshot, 0).unwrap(), (vec![], 4));
         filter.len = 0;

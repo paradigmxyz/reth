@@ -94,16 +94,15 @@ struct ListTableViewer<'a, N: NodeTypes> {
 }
 
 type ReadTx = <DatabaseEnv as Database>::TX;
-type ReadPage<'a> = dyn Fn(&ListFilter, Option<(&ReadTx, usize)>) -> PageEntries + 'a;
 
 impl<N: NodeTypes> ListTableViewer<'_, N> {
     /// Lists the viewed table, using `json` to dump a filtered list of rows as pretty JSON along
-    /// with the number of rows found. Filtered pages use the snapshot and offset in matching rows.
+    /// with the number of rows found. All TUI pages use matching-row offsets in one snapshot.
     fn list(
         &self,
         json: &dyn Fn(&ListFilter) -> eyre::Result<(String, usize)>,
         matching_range: fn(&ListFilter, &ReadTx) -> eyre::Result<Range<usize>>,
-        page: &ReadPage<'_>,
+        page: &dyn Fn(&ListFilter, &ReadTx, usize) -> PageEntries,
     ) -> eyre::Result<()> {
         self.tool.provider_factory.db_ref().view(|tx| {
             // We may be using the tui for a long time
@@ -145,8 +144,8 @@ impl<N: NodeTypes> ListTableViewer<'_, N> {
                     self.args.skip..total_entries
                 };
                 DbListTUI::new(Box::new(|skip, len| {
-                    list_filter.update_page(if filtered { 0 } else { skip }, len);
-                    page(&list_filter, filtered.then_some((&*tx, skip)))
+                    list_filter.update_page(0, len);
+                    page(&list_filter, tx, skip)
                 }), range.start, self.args.len, range.end).run()
             }
         })??;
@@ -175,12 +174,9 @@ impl<N: NodeTypes> TableViewer<()> for ListTableViewer<'_, N> {
                 Ok((list, count))
             },
             ListFilter::matching_range::<T>,
-            &|filter, position| {
-                let result = match position {
-                    Some((tx, skip_matches)) => filter.list_page::<T>(tx, skip_matches),
-                    None => self.tool.list::<T>(filter),
-                };
-                result
+            &|filter, tx, skip_matches| {
+                filter
+                    .list_page::<T>(tx, skip_matches)
                     .unwrap()
                     .0
                     .into_iter()
