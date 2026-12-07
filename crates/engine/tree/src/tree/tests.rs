@@ -2327,31 +2327,41 @@ fn test_on_new_payload_known_block_during_backfill() {
 }
 
 /// During backfill only blocks persisted at or below the last persisted block count as known,
-/// because backfill writes headers above it before executing their blocks.
+/// because backfill writes headers above it before executing their blocks. They also need to be
+/// executed with their state root checked, because an import without state advances the last
+/// persisted block without executing.
 #[reth_concurrency::test]
 fn test_on_new_payload_persisted_block_during_backfill() {
     reth_tracing::init_test_tracing();
 
     let blocks: Vec<_> = TestBlockBuilder::eth()
-        .get_executed_blocks(1..3)
+        .get_executed_blocks(1..4)
         .map(|block| block.recovered_block().clone())
         .collect();
-    let mut test_harness =
-        TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
-    test_harness.persist_blocks(blocks.clone());
-    test_harness.tree.persistence_state.last_persisted_block = blocks[0].num_hash();
+    for lagging in [StageId::Execution, StageId::MerkleExecute] {
+        let mut test_harness =
+            TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+        test_harness.persist_blocks(blocks.clone());
+        test_harness.tree.persistence_state.last_persisted_block = blocks[1].num_hash();
+        test_harness.provider.enable_database_provider();
+        for stage in [StageId::Execution, StageId::MerkleExecute] {
+            let block = if stage == lagging { &blocks[0] } else { &blocks[1] };
+            test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(block.number));
+        }
 
-    let persisted =
-        test_harness.tree.on_new_payload(execution_data(blocks[0].sealed_block())).unwrap();
-    let staged =
-        test_harness.tree.on_new_payload(execution_data(blocks[1].sealed_block())).unwrap();
-
-    assert_eq!(
-        persisted.outcome,
-        PayloadStatus::new(PayloadStatusEnum::Valid, Some(blocks[0].hash()))
-    );
-    assert!(staged.outcome.is_syncing());
-    assert!(test_harness.tree.state.buffer.block(&blocks[1].hash()).is_some());
+        let persisted =
+            test_harness.tree.on_new_payload(execution_data(blocks[0].sealed_block())).unwrap();
+        assert_eq!(
+            persisted.outcome,
+            PayloadStatus::new(PayloadStatusEnum::Valid, Some(blocks[0].hash()))
+        );
+        for block in &blocks[1..] {
+            let outcome =
+                test_harness.tree.on_new_payload(execution_data(block.sealed_block())).unwrap();
+            assert!(outcome.outcome.is_syncing(), "{lagging}, block {}", block.number);
+            assert!(test_harness.tree.state.buffer.block(&block.hash()).is_some());
+        }
+    }
 }
 
 /// After an unwind that leaves stages below the target, the tree resumes from the Finish
@@ -2391,6 +2401,29 @@ fn test_on_backfill_sync_finished_partial_unwind() {
     let outcome =
         test_harness.tree.on_new_payload(execution_data(blocks[1].sealed_block())).unwrap();
     assert!(outcome.outcome.is_syncing());
+
+    // When that pass finishes, a distant target on top of the rejected block gets no other pass.
+    let rejected = test_harness.block_builder.generate_random_block(
+        blocks[1].number + DEFAULT_BACKFILL_RUN_THRESHOLD + 1,
+        blocks[2].hash(),
+    );
+    test_harness.tree.state.buffer.insert_block(rejected.clone().into());
+    test_harness.tree.state.forkchoice_state_tracker.set_latest(
+        ForkchoiceState {
+            head_block_hash: rejected.hash(),
+            safe_block_hash: rejected.hash(),
+            finalized_block_hash: rejected.hash(),
+        },
+        ForkchoiceStatus::Syncing,
+    );
+    test_harness
+        .tree
+        .on_backfill_sync_finished(ControlFlow::Continue { block_number: blocks[1].number })
+        .unwrap();
+    assert!(test_harness.tree.backfill_sync_state.is_idle());
+    while let Ok(event) = test_harness.from_tree_rx.try_recv() {
+        assert!(!matches!(event, EngineApiEvent::BackfillAction(_)), "{event:?}");
+    }
 }
 
 /// Test that captures the Engine-API rule where malformed payloads report latestValidHash = None

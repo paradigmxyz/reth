@@ -26,10 +26,11 @@ use reth_network_p2p::full_block::SealedBlockWithAccessList;
 use reth_payload_primitives::{BuiltPayload, NewPayloadError, PayloadTypes};
 use reth_primitives_traits::{NodePrimitives, SealedBlock, SealedHeader};
 use reth_provider::{
-    BalProvider, BlockReader, ChangeSetReader, DatabaseProviderFactory, PruneCheckpointReader,
-    StageCheckpointReader, StateProviderFactory, StateReader, StorageChangeSetReader,
-    StorageSettingsCache,
+    BalProvider, BlockReader, ChangeSetReader, DatabaseProviderFactory, HeaderProvider,
+    PruneCheckpointReader, StageCheckpointReader, StateProviderFactory, StateReader,
+    StorageChangeSetReader, StorageSettingsCache,
 };
+use reth_stages_api::StageId;
 use tracing::{debug, error, instrument, trace, warn};
 
 impl<N, P, T, V, C> EngineApiTreeHandler<N, P, T, V, C>
@@ -251,18 +252,28 @@ where
     }
 
     /// Returns `true` if the block was already validated: it is in memory, or persisted at or
-    /// below the last persisted block.
+    /// below the last persisted block and executed with its state root checked.
     ///
     /// The last persisted block never exceeds the Finish checkpoint, the highest block every stage
-    /// processed, so a stored header at or below it belongs to a validated block. Backfill writes
-    /// headers above it before executing their blocks. A backfill run that unwinds below it ends
-    /// right away, and the last persisted block is lowered before any headers are written again.
+    /// processed. Backfill writes headers above it before executing their blocks. A backfill run
+    /// that unwinds below it ends right away, and the last persisted block is lowered before any
+    /// headers are written again. An import without state advances the Finish checkpoint without
+    /// executing, so the execution and merkle checkpoints bound the known blocks as well.
     fn is_block_known(&self, block: BlockNumHash) -> ProviderResult<bool> {
         if self.state.tree_state.contains_hash(&block.hash) {
             return Ok(true)
         }
-        Ok(block.number <= self.persistence_state.last_persisted_block.number &&
-            self.provider.sealed_header_by_hash(block.hash)?.is_some())
+        if block.number > self.persistence_state.last_persisted_block.number {
+            return Ok(false)
+        }
+        let provider = self.provider.database_provider_ro()?;
+        for stage in [StageId::Execution, StageId::MerkleExecute] {
+            if provider.get_stage_checkpoint(stage)?.unwrap_or_default().block_number < block.number
+            {
+                return Ok(false)
+            }
+        }
+        Ok(provider.sealed_header_by_hash(block.hash)?.is_some())
     }
 
     /// Return sealed block header from in-memory state or database by hash.
