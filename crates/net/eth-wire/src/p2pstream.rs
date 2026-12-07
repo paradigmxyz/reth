@@ -136,7 +136,7 @@ where
     ) -> Result<(P2PStream<S>, HelloMessage), P2PStreamError> {
         // This stream always compresses messages with snappy, which needs `p2p` version 5
         // (EIP-706), so a lower local version fails here instead of being blamed on the peer.
-        if (hello.protocol_version as u8) < ProtocolVersion::V5 as u8 {
+        if hello.protocol_version < ProtocolVersion::V5 {
             return Err(P2PStreamError::HandshakeError(
                 P2PHandshakeError::UnsupportedLocalProtocolVersion(hello.protocol_version),
             ))
@@ -202,7 +202,7 @@ where
 
         // The devp2p spec requires ignoring any difference in the `p2p` protocol version for
         // forward compatibility, but this stream cannot mimic a peer below version 5.
-        if (their_hello.protocol_version as u8) < ProtocolVersion::V5 as u8 {
+        if their_hello.protocol_version < ProtocolVersion::V5 {
             // send a disconnect message notifying the peer of the protocol version mismatch
             self.send_disconnect(DisconnectReason::IncompatibleP2PProtocolVersion).await?;
             return Err(P2PStreamError::MismatchedProtocolVersion(GotExpected {
