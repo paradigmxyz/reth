@@ -134,6 +134,14 @@ where
         mut self,
         hello: HelloMessageWithProtocols,
     ) -> Result<(P2PStream<S>, HelloMessage), P2PStreamError> {
+        // This stream always compresses messages with snappy, which needs `p2p` version 5
+        // (EIP-706), so a lower local version fails here instead of being blamed on the peer.
+        if hello.protocol_version < ProtocolVersion::V5 {
+            return Err(P2PStreamError::HandshakeError(
+                P2PHandshakeError::UnsupportedLocalProtocolVersion(hello.protocol_version),
+            ))
+        }
+
         trace!(?hello, "sending p2p hello to peer");
 
         // send our hello message with the Sink
@@ -193,11 +201,8 @@ where
         );
 
         // The devp2p spec requires ignoring any difference in the `p2p` protocol version for
-        // forward compatibility. This stream always compresses messages with snappy, which needs
-        // version 5 (EIP-706), so either side below version 5 is rejected.
-        if (hello.protocol_version as u8) < ProtocolVersion::V5 as u8 ||
-            (their_hello.protocol_version as u8) < ProtocolVersion::V5 as u8
-        {
+        // forward compatibility, but this stream cannot mimic a peer below version 5.
+        if their_hello.protocol_version < ProtocolVersion::V5 {
             // send a disconnect message notifying the peer of the protocol version mismatch
             self.send_disconnect(DisconnectReason::IncompatibleP2PProtocolVersion).await?;
             return Err(P2PStreamError::MismatchedProtocolVersion(GotExpected {
@@ -1636,19 +1641,14 @@ mod tests {
         handle.await.unwrap();
     }
 
-    #[test_case(ProtocolVersion::V5, 5 => Ok(ProtocolVersion::V5); "same version")]
-    #[test_case(ProtocolVersion::V5, 6 => Ok(ProtocolVersion::V5); "higher peer version")]
+    #[test_case(5 => Ok(ProtocolVersion::V5); "same version")]
+    #[test_case(6 => Ok(ProtocolVersion::V5); "higher peer version")]
     #[test_case(
-        ProtocolVersion::V5, 4 => Err(GotExpected { got: ProtocolVersion::V4, expected: ProtocolVersion::V5 });
+        4 => Err(GotExpected { got: ProtocolVersion::V4, expected: ProtocolVersion::V5 });
         "lower peer version"
-    )]
-    #[test_case(
-        ProtocolVersion::V4, 5 => Err(GotExpected { got: ProtocolVersion::V5, expected: ProtocolVersion::V4 });
-        "lower local version"
     )]
     #[tokio::test]
     async fn test_handshake_protocol_version(
-        local_version: ProtocolVersion,
         peer_version: u8,
     ) -> Result<ProtocolVersion, GotExpected<ProtocolVersion>> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1657,9 +1657,7 @@ mod tests {
         let handle = tokio::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = crate::PassthroughCodec::default().framed(incoming);
-            let (mut hello, _) = eth_hello();
-            hello.protocol_version = local_version;
-            UnauthedP2PStream::new(stream).handshake(hello).await
+            UnauthedP2PStream::new(stream).handshake(eth_hello().0).await
         });
 
         let outgoing = TcpStream::connect(local_addr).await.unwrap();
@@ -1681,6 +1679,33 @@ mod tests {
             assert_eq!(sink.next().await.unwrap().unwrap(), alloy_rlp::encode(disconnect));
         }
         result
+    }
+
+    #[tokio::test]
+    async fn test_handshake_local_protocol_version() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+
+        let handle = tokio::spawn(async move {
+            let (incoming, _) = listener.accept().await.unwrap();
+            let stream = crate::PassthroughCodec::default().framed(incoming);
+            let (mut hello, _) = eth_hello();
+            hello.protocol_version = ProtocolVersion::V4;
+            UnauthedP2PStream::new(stream).handshake(hello).await
+        });
+
+        let outgoing = TcpStream::connect(local_addr).await.unwrap();
+        let mut sink = crate::PassthroughCodec::default().framed(outgoing);
+
+        // A local v4 hello fails before anything is sent, so the peer only sees the stream close.
+        let err = handle.await.unwrap().unwrap_err();
+        assert!(matches!(
+            err,
+            P2PStreamError::HandshakeError(P2PHandshakeError::UnsupportedLocalProtocolVersion(
+                ProtocolVersion::V4
+            ))
+        ));
+        assert!(sink.next().await.is_none());
     }
 
     #[test]
