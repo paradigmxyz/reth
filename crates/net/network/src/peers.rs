@@ -1499,6 +1499,14 @@ impl PeersManager {
                 let now = reth_concurrency::sync::time::Instant::now();
                 let (_, unbanned_peers) = self.ban_list.evict(now);
 
+                #[cfg(all(feature = "fuzz", dst))]
+                let unbanned_peers = {
+                    // Release actions must not inherit randomized ban-list iteration order.
+                    let mut peers = unbanned_peers;
+                    peers.sort_unstable();
+                    peers
+                };
+
                 for peer_id in unbanned_peers {
                     if let Some(peer) = self.peers.get_mut(&peer_id) {
                         peer.unban();
