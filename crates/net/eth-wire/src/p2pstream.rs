@@ -4,7 +4,7 @@ use crate::{
     errors::{P2PHandshakeError, P2PStreamError},
     pinger::{Pinger, PingerEvent},
     protocol::ProtocolIngressLimits,
-    DisconnectReason, HelloMessage, HelloMessageWithProtocols,
+    DisconnectReason, HelloMessage, HelloMessageWithProtocols, ProtocolVersion,
 };
 use alloy_primitives::{
     bytes::{Buf, BufMut, Bytes, BytesMut},
@@ -192,7 +192,12 @@ where
             "validating incoming p2p hello from peer"
         );
 
-        if (hello.protocol_version as u8) != their_hello.protocol_version as u8 {
+        // The devp2p spec requires ignoring any difference in the `p2p` protocol version for
+        // forward compatibility. This stream always compresses messages with snappy, which needs
+        // version 5 (EIP-706), so either side below version 5 is rejected.
+        if (hello.protocol_version as u8) < ProtocolVersion::V5 as u8 ||
+            (their_hello.protocol_version as u8) < ProtocolVersion::V5 as u8
+        {
             // send a disconnect message notifying the peer of the protocol version mismatch
             self.send_disconnect(DisconnectReason::IncompatibleP2PProtocolVersion).await?;
             return Err(P2PStreamError::MismatchedProtocolVersion(GotExpected {
@@ -1066,9 +1071,12 @@ mod tests {
     use super::*;
     use crate::{
         capability::SharedCapability, protocol::Protocol, test_utils::eth_hello, Capability,
-        EthVersion, ProtocolVersion,
+        EthVersion,
     };
+    use alloy_rlp::RlpEncodable;
     use futures::task::noop_waker_ref;
+    use reth_network_peers::PeerId;
+    use test_case::test_case;
     use tokio::net::{TcpListener, TcpStream};
     use tokio_util::codec::Decoder;
 
@@ -1172,6 +1180,32 @@ mod tests {
         let message =
             compress_frame(&mut encoder, &mut scratch, message_id as u8, payload).unwrap();
         BytesMut::from(message.as_ref())
+    }
+
+    // Encodes the `eth_hello` hello with a raw `p2p` version.
+    fn eth_hello_with_version(version: u8) -> Bytes {
+        let hello = eth_hello().0.message();
+        let mut out = BytesMut::new();
+        (P2PMessageID::Hello as u8).encode(&mut out);
+        RawHello {
+            protocol_version: version,
+            client_version: hello.client_version,
+            capabilities: hello.capabilities,
+            port: hello.port,
+            id: hello.id,
+        }
+        .encode(&mut out);
+        out.freeze()
+    }
+
+    // A hello with a raw `p2p` version, as `ProtocolVersion` stops at 5.
+    #[derive(RlpEncodable)]
+    struct RawHello {
+        protocol_version: u8,
+        client_version: String,
+        capabilities: Vec<Capability>,
+        port: u16,
+        id: PeerId,
     }
 
     #[tokio::test]
@@ -1602,59 +1636,51 @@ mod tests {
         handle.await.unwrap();
     }
 
+    #[test_case(ProtocolVersion::V5, 5 => Ok(ProtocolVersion::V5); "same version")]
+    #[test_case(ProtocolVersion::V5, 6 => Ok(ProtocolVersion::V5); "higher peer version")]
+    #[test_case(
+        ProtocolVersion::V5, 4 => Err(GotExpected { got: ProtocolVersion::V4, expected: ProtocolVersion::V5 });
+        "lower peer version"
+    )]
+    #[test_case(
+        ProtocolVersion::V4, 5 => Err(GotExpected { got: ProtocolVersion::V5, expected: ProtocolVersion::V4 });
+        "lower local version"
+    )]
     #[tokio::test]
-    async fn test_handshake_disconnect() {
-        // create a p2p stream and server, then confirm that the two are authed
-        // create tcpstream
+    async fn test_handshake_protocol_version(
+        local_version: ProtocolVersion,
+        peer_version: u8,
+    ) -> Result<ProtocolVersion, GotExpected<ProtocolVersion>> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
 
         let handle = tokio::spawn(async move {
-            // roughly based off of the design of tokio::net::TcpListener
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = crate::PassthroughCodec::default().framed(incoming);
-
-            let (server_hello, _) = eth_hello();
-
-            let unauthed_stream = UnauthedP2PStream::new(stream);
-            match unauthed_stream.handshake(server_hello.clone()).await {
-                Ok((_, hello)) => {
-                    panic!("expected handshake to fail, instead got a successful Hello: {hello:?}")
-                }
-                Err(P2PStreamError::MismatchedProtocolVersion(GotExpected { got, expected })) => {
-                    assert_ne!(expected, got);
-                    assert_eq!(expected, server_hello.protocol_version);
-                }
-                Err(other_err) => {
-                    panic!("expected mismatched protocol version error, got {other_err:?}")
-                }
-            }
+            let (mut hello, _) = eth_hello();
+            hello.protocol_version = local_version;
+            UnauthedP2PStream::new(stream).handshake(hello).await
         });
 
         let outgoing = TcpStream::connect(local_addr).await.unwrap();
-        let sink = crate::PassthroughCodec::default().framed(outgoing);
+        let mut sink = crate::PassthroughCodec::default().framed(outgoing);
 
-        let (mut client_hello, _) = eth_hello();
+        sink.send(eth_hello_with_version(peer_version)).await.unwrap();
 
-        // modify the hello to include an incompatible p2p protocol version
-        client_hello.protocol_version = ProtocolVersion::V4;
-
-        let unauthed_stream = UnauthedP2PStream::new(sink);
-        match unauthed_stream.handshake(client_hello.clone()).await {
-            Ok((_, hello)) => {
-                panic!("expected handshake to fail, instead got a successful Hello: {hello:?}")
-            }
-            Err(P2PStreamError::MismatchedProtocolVersion(GotExpected { got, expected })) => {
-                assert_ne!(expected, got);
-                assert_eq!(expected, client_hello.protocol_version);
-            }
-            Err(other_err) => {
-                panic!("expected mismatched protocol version error, got {other_err:?}")
-            }
+        // The peer gets the local hello, then a disconnect if the versions are incompatible.
+        let response = sink.next().await.unwrap().unwrap();
+        assert!(matches!(P2PMessage::decode(&mut &response[..]), Ok(P2PMessage::Hello(_))));
+        let result = match handle.await.unwrap() {
+            Ok((_, hello)) => Ok(hello.protocol_version),
+            Err(P2PStreamError::MismatchedProtocolVersion(err)) => Err(err),
+            Err(err) => panic!("expected mismatched protocol version error, got {err:?}"),
+        };
+        if result.is_err() {
+            let disconnect =
+                P2PMessage::Disconnect(DisconnectReason::IncompatibleP2PProtocolVersion);
+            assert_eq!(sink.next().await.unwrap().unwrap(), alloy_rlp::encode(disconnect));
         }
-
-        // make sure the server receives the message and asserts before ending the test
-        handle.await.unwrap();
+        result
     }
 
     #[test]

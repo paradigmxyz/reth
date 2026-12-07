@@ -18,10 +18,11 @@ use alloy_rpc_types_engine::{
 use alloy_rpc_types_eth::{
     error::EthRpcErrorCode,
     state::{AccountOverride, StateOverride},
-    AccessListResult, TransactionRequest,
+    AccessListResult, TransactionReceipt, TransactionRequest,
 };
 use alloy_rpc_types_trace::geth::{
-    CallConfig, ChainBlockTraceResult, GethDebugTracingOptions, GethTrace,
+    CallConfig, ChainBlockTraceResult, GethDebugTracingOptions, GethDefaultTracingOptions,
+    GethTrace, TraceResult,
 };
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use reth_chain_state::ExecutedBlock;
@@ -328,6 +329,202 @@ async fn test_debug_trace_chain_subscription() -> eyre::Result<()> {
     let terminal = tokio::time::timeout(WAIT_TIMEOUT, subscription.recv()).await??;
     assert_eq!(terminal.block, U256::from(3));
     assert!(terminal.traces.is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_debug_trace_call_tracer_log_index() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Cancun)
+        .with_node_config_modifier(|mut config| {
+            config.rpc.rpc_state_cache.cache_computed_bals = true;
+            config
+        })
+        .with_rpc_modifier(|rpc| rpc.with_ws().with_ws_api(RpcModuleSelection::All))
+        .build_single()
+        .await?;
+    let provider = node.rpc_provider_with_wallet(wallet.signer(0));
+
+    // Init code made of `PUSH0 PUSH0 LOG0` repeats and `STOP` emits logs and deploys no code. Two
+    // logs in the first transaction keep log indices apart from transaction indices.
+    let emit_logs = |code: &'static [u8]| {
+        TransactionRequest::default()
+            .with_deploy_code(Bytes::from_static(code))
+            .with_gas_limit(100_000)
+    };
+    let first =
+        provider.send_transaction(emit_logs(&[0x5f, 0x5f, 0xa0, 0x5f, 0x5f, 0xa0, 0x00])).await?;
+    let second = provider.send_transaction(emit_logs(&[0x5f, 0x5f, 0xa0, 0x00])).await?;
+    node.advance_block().await?;
+    let first = first.successful_receipt().await?;
+    let second = second.successful_receipt().await?;
+    assert_eq!(first.block_hash, second.block_hash);
+    let log_indices = |receipt: &TransactionReceipt| {
+        receipt.inner.logs().iter().map(|log| log.log_index.unwrap()).collect::<Vec<_>>()
+    };
+    assert_eq!(log_indices(&first), [0, 1]);
+    assert_eq!(log_indices(&second), [2]);
+
+    let block_hash = second.block_hash.unwrap();
+    let cache = node.rpc.inner.eth_api().cache();
+    for use_bal in [false, true] {
+        if use_bal {
+            assert!(provider.get_block_access_list(block_hash.into()).await?.is_some());
+        }
+        assert_eq!(
+            cache.get_recovered_block_and_maybe_bal(block_hash).await?.unwrap().1.is_some(),
+            use_bal
+        );
+
+        for receipt in [&first, &second] {
+            let opts = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
+            let GethTrace::CallTracer(frame) =
+                provider.debug_trace_transaction(receipt.transaction_hash, opts).await?
+            else {
+                panic!("expected call trace")
+            };
+            let indices = frame.logs.iter().map(|log| log.index.unwrap()).collect::<Vec<_>>();
+            assert_eq!(indices, log_indices(receipt), "BAL: {use_bal}");
+        }
+    }
+
+    let opts = GethDebugTracingOptions::call_tracer(CallConfig::default().with_log());
+    let block_number = second.block_number.unwrap();
+    let traces = provider
+        .debug_trace_block_by_number(BlockNumberOrTag::Number(block_number), opts.clone())
+        .await?;
+    assert_eq!(traces.len(), 2);
+    for (trace, receipt) in traces.iter().zip([first, second]) {
+        let TraceResult::Success { result: GethTrace::CallTracer(frame), .. } = trace else {
+            panic!("expected call trace")
+        };
+        let indices = frame.logs.iter().map(|log| log.index.unwrap()).collect::<Vec<_>>();
+        assert_eq!(indices, log_indices(&receipt));
+    }
+
+    // `traceChain` traces the blocks after the start block with its own replay loop.
+    let client = node.inner.rpc_server_handle().ws_client().await.unwrap();
+    let mut subscribe = client.request::<_, B256>(
+        "debug_subscribe",
+        (
+            "traceChain",
+            BlockNumberOrTag::Number(block_number - 1),
+            BlockNumberOrTag::Number(block_number),
+            opts,
+        ),
+    );
+    subscribe.set_is_subscription();
+    let mut subscription =
+        client.get_subscription::<ChainBlockTraceResult>(subscribe.await?).await?;
+    let traced = tokio::time::timeout(WAIT_TIMEOUT, subscription.recv()).await??;
+    assert_eq!(traced.block, U256::from(block_number));
+    assert_eq!(traced.traces, traces.into_iter().map(Some).collect::<Vec<_>>());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_debug_trace_block_exceeds_max_response_size() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Cancun)
+        .with_rpc_modifier(|mut rpc| {
+            rpc.rpc_max_response_size = 1.into();
+            rpc
+        })
+        .build_single()
+        .await?;
+    let provider = node.rpc_provider_with_wallet(wallet.signer(0));
+
+    // The init code logs 600 KB of zero memory, which `callTracer` writes as 1.2 MB of hex. Unlike
+    // the default struct logger, the tracer does not stop at the response size. The receipt holds
+    // the log too, so it is too big to fetch.
+    let init_code = bytes!("620927c06000a000");
+    let _ = provider
+        .send_transaction(
+            TransactionRequest::default().with_deploy_code(init_code).with_gas_limit(10_000_000),
+        )
+        .await?;
+    node.advance_block().await?;
+
+    let with_log = CallConfig { with_log: Some(true), ..Default::default() };
+    let err = provider
+        .debug_trace_block_by_number(
+            BlockNumberOrTag::Latest,
+            GethDebugTracingOptions::call_tracer(with_log),
+        )
+        .await
+        .unwrap_err();
+    let err = err.as_error_resp().unwrap();
+    assert_eq!(err.code, -32008);
+    assert_eq!(err.message, "Response is too big");
+
+    let traces = provider
+        .debug_trace_block_by_number(
+            BlockNumberOrTag::Latest,
+            GethDebugTracingOptions::call_tracer(CallConfig::default()),
+        )
+        .await?;
+    assert_eq!(traces.len(), 1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_debug_trace_block_streams_large_response() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (mut node, wallet) =
+        EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
+    let provider = node.rpc_provider_with_wallet(wallet.signer(0));
+
+    // The init code logs 600 KB of zero memory. The default struct logger writes the memory and
+    // `callTracer` the log as 1.2 MB of hex, more than the 1 MiB of a result the server buffers.
+    let init_code = bytes!("620927c06000a000");
+    let _ = provider
+        .send_transaction(
+            TransactionRequest::default().with_deploy_code(init_code).with_gas_limit(10_000_000),
+        )
+        .await?;
+    node.advance_block().await?;
+    let raw_block = provider.debug_get_raw_block(BlockNumberOrTag::Latest.into()).await?;
+
+    let client = reqwest::Client::new();
+    for opts in [
+        GethDebugTracingOptions {
+            config: GethDefaultTracingOptions::default().enable_memory(),
+            ..Default::default()
+        },
+        GethDebugTracingOptions::call_tracer(CallConfig {
+            with_log: Some(true),
+            ..Default::default()
+        }),
+    ] {
+        let call = |method: &str, block: serde_json::Value| {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": [block, opts],
+            });
+            client
+                .post(node.rpc_url())
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(request.to_string())
+                .send()
+        };
+
+        // `debug_traceBlock` traces the same block, but returns the traces as a whole response.
+        let whole = call("debug_traceBlock", serde_json::json!(raw_block)).await?;
+        assert!(whole.headers().contains_key(reqwest::header::CONTENT_LENGTH));
+        let whole = whole.bytes().await?;
+
+        let streamed = call("debug_traceBlockByNumber", serde_json::json!("latest")).await?;
+        assert_eq!(streamed.headers().get(reqwest::header::TRANSFER_ENCODING).unwrap(), "chunked");
+        assert!(streamed.bytes().await? == whole, "streamed traces differ from the whole ones");
+    }
 
     Ok(())
 }

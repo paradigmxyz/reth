@@ -367,6 +367,13 @@ Networking:
 
           [default: 1073741824]
 
+      --tx-blob-fetch-probability <PERCENT>
+          Probability, in percent, of fetching an eth/72 blob transaction in full instead of sampling the consensus client's custody columns, at least EIP-8070's minimum of 15.
+
+          A sampled transaction can't be included in a locally built block, so block builders should set this to 100.
+
+          [default: 15]
+
       --net-if.experimental <IF_NAME>
           Name of network interface used to communicate with peers.
 
