@@ -825,13 +825,23 @@ fn forkchoice_notifies_active_backfill_of_a_new_head() {
     assert!(harness.tree.validate_forkchoice_state(state).unwrap().is_some());
     assert!(matches!(
         harness.from_tree_rx.try_recv().unwrap(),
-        EngineApiEvent::BackfillAction(BackfillAction::UpdateTarget(target)) if target == head
+        EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { head: target, backfill_target })
+            if target == head && backfill_target == finalized
     ));
     assert!(matches!(
         harness.from_tree_rx.try_recv().unwrap(),
         EngineApiEvent::BackfillAction(BackfillAction::UpdateFinalized(hash)) if hash == finalized
     ));
     assert!(harness.tree.backfill_sync_state.is_active());
+
+    // On the op stack the backfill target is the head.
+    harness.tree.engine_kind = EngineApiKind::OpStack;
+    assert!(harness.tree.validate_forkchoice_state(state).unwrap().is_some());
+    assert!(matches!(
+        harness.from_tree_rx.try_recv().unwrap(),
+        EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { backfill_target, .. })
+            if backfill_target == head
+    ));
 }
 
 #[reth_concurrency::test]

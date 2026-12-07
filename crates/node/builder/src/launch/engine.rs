@@ -17,7 +17,7 @@ use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_db::{database_metrics::DatabaseMetrics, Database};
 use reth_engine_tree::{
     chain::{ChainEvent, FromOrchestrator},
-    engine::{EngineApiRequest, EngineRequestHandler},
+    engine::{EngineApiKind, EngineApiRequest, EngineRequestHandler},
     launch::EngineOrchestratorBuilder,
     tree::TreeConfig,
 };
@@ -283,7 +283,7 @@ impl<B> EngineNodeLauncher<B> {
             // during this run.
             .maybe_store_messages(node_config.debug.engine_api_store.clone());
 
-        let engine_kind = crate::sync::engine_kind(&*ctx.chain_spec());
+        let engine_kind = engine_kind(&*ctx.chain_spec());
 
         let (backfill_client, backfill_factory) =
             (network_client.clone(), ctx.provider_factory().clone());
@@ -522,5 +522,15 @@ where
 
     fn launch_node(self, target: NodeBuilderWithComponents<T, CB, AO>) -> Self::Future {
         Box::pin(self.launch_node(target))
+    }
+}
+
+/// Returns the kind of engine API the chain uses: [`EngineApiKind::OpStack`] for op stack chains,
+/// [`EngineApiKind::Ethereum`] otherwise.
+pub fn engine_kind(chain_spec: &impl EthChainSpec) -> EngineApiKind {
+    if chain_spec.is_optimism() {
+        EngineApiKind::OpStack
+    } else {
+        EngineApiKind::Ethereum
     }
 }

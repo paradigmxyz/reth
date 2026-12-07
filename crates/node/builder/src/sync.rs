@@ -1,13 +1,9 @@
 //! Backfill the engine runs while the node is far behind the chain.
 
 use crate::components::NodeComponents;
-use reth_chainspec::EthChainSpec;
-use reth_engine_tree::{
-    backfill::{BackfillSync, PipelineSync},
-    engine::EngineApiKind,
-};
+use reth_engine_tree::backfill::{BackfillSync, PipelineSync};
 use reth_network_api::BlockDownloaderProvider;
-use reth_provider::{providers::ProviderNodeTypes, ChainSpecProvider, ProviderFactory};
+use reth_provider::{providers::ProviderNodeTypes, ProviderFactory};
 use reth_stages::Pipeline;
 use reth_tasks::Runtime;
 
@@ -81,18 +77,8 @@ impl<N: ProviderNodeTypes, C> BackfillSyncBuilder<N, C> for PipelineBackfill {
     type Backfill = PipelineSync<N>;
 
     fn build(self, ctx: BackfillContext<N, C>) -> eyre::Result<Self::Backfill> {
-        let engine_kind = engine_kind(&*ctx.provider_factory().chain_spec());
         let runtime = ctx.runtime().clone();
-        Ok(PipelineSync::new(ctx.into_pipeline(), runtime, engine_kind))
-    }
-}
-
-/// Returns the kind of engine API the chain uses.
-pub(crate) fn engine_kind(chain_spec: &impl EthChainSpec) -> EngineApiKind {
-    if chain_spec.is_optimism() {
-        EngineApiKind::OpStack
-    } else {
-        EngineApiKind::Ethereum
+        Ok(PipelineSync::new(ctx.into_pipeline(), runtime))
     }
 }
 

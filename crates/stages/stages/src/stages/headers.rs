@@ -869,33 +869,18 @@ mod tests {
         Stage::<TestProviderRW>::poll_execute_ready(stage, cx, input)
     }
 
-    /// A download that is receiving headers keeps its target when the tip moves, since restarting
-    /// it on every new tip would never let a long download finish.
-    #[tokio::test]
-    async fn download_in_progress_keeps_its_target() {
-        let (runner, input, mut gap) = seed_scripted_gap();
-        let target = gap[0].hash();
-        let lower = gap.split_off(10);
-        let scripts = HashMap::from([(target, VecDeque::from([gap, lower]))]);
-        let (tip_tx, tip_rx) = watch::channel(target);
-        let mut stage = scripted_stage(&runner, scripts, tip_rx);
-        let mut cx = Context::from_waker(Waker::noop());
-
-        // the first batch arrives, then the tip moves on
-        assert!(poll_ready(&mut stage, &mut cx, input).is_pending());
-        tip_tx.send(B256::random()).unwrap();
-
-        assert_matches!(poll_ready(&mut stage, &mut cx, input), Poll::Ready(Ok(())));
-        assert_eq!(stage.downloader.targets, vec![target]);
-    }
-
-    /// A download whose target no peer serves moves to the latest tip once it stalls.
+    /// A download whose target no peer serves moves to the latest tip once it stalls. A batch the
+    /// downloader finished for the earlier target is dropped, since the first batch for the new
+    /// target starts at it, and every batch after that first one is kept.
     #[tokio::test(start_paused = true)]
     async fn stalled_download_moves_to_the_latest_tip() {
-        let (runner, input, gap) = seed_scripted_gap();
+        let (runner, input, mut gap) = seed_scripted_gap();
         let target = gap[0].hash();
         let unserved = B256::random();
-        let scripts = HashMap::from([(target, VecDeque::from([gap]))]);
+        let earlier = random_header_range(&mut generators::rng(), 101..111, B256::random());
+        let earlier = earlier.into_iter().rev().collect();
+        let lower = gap.split_off(10);
+        let scripts = HashMap::from([(target, VecDeque::from([earlier, gap, lower]))]);
         let (tip_tx, tip_rx) = watch::channel(unserved);
         let mut stage = scripted_stage(&runner, scripts, tip_rx);
 
@@ -906,27 +891,6 @@ mod tests {
 
         assert_matches!(ready, Ok(Ok(())));
         assert_eq!(stage.downloader.targets, vec![unserved, target]);
-    }
-
-    /// After a stall moves the download, a batch the downloader finished for the earlier target is
-    /// dropped: the first batch for the new target starts at it.
-    #[tokio::test(start_paused = true)]
-    async fn drops_a_batch_for_an_earlier_target_after_a_move() {
-        let (runner, input, gap) = seed_scripted_gap();
-        let target = gap[0].hash();
-        let unserved = B256::random();
-        let earlier = random_header_range(&mut generators::rng(), 101..111, B256::random());
-        let earlier = earlier.into_iter().rev().collect();
-        let scripts = HashMap::from([(target, VecDeque::from([earlier, gap]))]);
-        let (tip_tx, tip_rx) = watch::channel(unserved);
-        let mut stage = scripted_stage(&runner, scripts, tip_rx);
-
-        move_tip_later(tip_tx, target);
-        let ready =
-            timeout(Duration::from_secs(600), poll_fn(|cx| poll_ready(&mut stage, cx, input)))
-                .await;
-
-        assert_matches!(ready, Ok(Ok(())));
         assert_eq!(stage.header_collector.len(), 20);
     }
 

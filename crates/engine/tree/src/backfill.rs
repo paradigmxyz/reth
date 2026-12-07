@@ -7,7 +7,6 @@
 //!
 //! These modes are mutually exclusive and the node can only be in one mode at a time.
 
-use crate::engine::EngineApiKind;
 use alloy_primitives::B256;
 use futures::FutureExt;
 use reth_provider::providers::ProviderNodeTypes;
@@ -68,9 +67,16 @@ pub trait BackfillSync: Send {
 pub enum BackfillAction {
     /// Start backfilling with the given target.
     Start(PipelineTarget),
-    /// Moves the target of a running backfill to the new forkchoice head, without starting another
-    /// run. It may arrive when no run is active, in which case it should be ignored.
-    UpdateTarget(B256),
+    /// Moves the targets of a running backfill after a new forkchoice update, without starting
+    /// another run. It may arrive when no run is active, in which case it should be ignored.
+    UpdateTargets {
+        /// The new forkchoice head.
+        head: B256,
+        /// The target the engine would start the next run with: the head on the op stack, the
+        /// finalized block otherwise. Zero if the forkchoice has no finalized block yet, so a
+        /// running pipeline keeps its target.
+        backfill_target: B256,
+    },
     /// Reports the new finalized block, which a backfill may anchor irreversible work to.
     /// Backfills that use finality retain it while idle so the next run can use it.
     UpdateFinalized(B256),
@@ -103,24 +109,16 @@ pub struct PipelineSync<N: ProviderNodeTypes> {
     /// Moves the tip of a running pipeline, so the headers stage can move a stalled download to
     /// the latest target.
     tip_tx: Option<watch::Sender<B256>>,
-    /// Picks the target a running pipeline follows: the forkchoice head on the OP Stack, the
-    /// finalized block otherwise, matching the backfill target the engine picks.
-    engine_kind: EngineApiKind,
 }
 
 impl<N: ProviderNodeTypes> PipelineSync<N> {
     /// Create a new instance.
-    pub fn new(
-        pipeline: Pipeline<N>,
-        pipeline_task_spawner: Runtime,
-        engine_kind: EngineApiKind,
-    ) -> Self {
+    pub fn new(pipeline: Pipeline<N>, pipeline_task_spawner: Runtime) -> Self {
         Self {
             pipeline_task_spawner,
             tip_tx: pipeline.tip_sender(),
             pipeline_state: PipelineState::Idle(Some(Box::new(pipeline))),
             pending_pipeline_target: None,
-            engine_kind,
         }
     }
 
@@ -174,10 +172,19 @@ impl<N: ProviderNodeTypes> PipelineSync<N> {
                 let (tx, rx) = oneshot::channel();
 
                 let pipeline = pipeline.take().expect("exists");
+                // Set the tip before the run counts as active, so the task cannot overwrite a
+                // target update that arrives before it starts.
+                let run_target = match target {
+                    PipelineTarget::Sync(tip) => {
+                        pipeline.set_tip(tip);
+                        None
+                    }
+                    PipelineTarget::Unwind(_) => Some(target),
+                };
                 self.pipeline_task_spawner.spawn_critical_blocking_task(
                     "pipeline task",
                     async move {
-                        let result = pipeline.run_as_fut(Some(target)).await;
+                        let result = pipeline.run_as_fut(run_target).await;
                         let _ = tx.send(result);
                     },
                 );
@@ -219,13 +226,10 @@ impl<N: ProviderNodeTypes> BackfillSync for PipelineSync<N> {
             BackfillAction::Start(target) => self.set_pipeline_sync_target(target),
             // A run finishes its current range before the engine re-evaluates FCU, unless its
             // header download stalls: then the headers stage moves to the latest target.
-            BackfillAction::UpdateTarget(head) if self.engine_kind.is_opstack() => {
-                self.update_running_target(head)
+            BackfillAction::UpdateTargets { backfill_target, .. } => {
+                self.update_running_target(backfill_target)
             }
-            BackfillAction::UpdateFinalized(finalized) if !self.engine_kind.is_opstack() => {
-                self.update_running_target(finalized)
-            }
-            BackfillAction::UpdateTarget(_) | BackfillAction::UpdateFinalized(_) => {}
+            BackfillAction::UpdateFinalized(_) => {}
         }
     }
 
@@ -324,8 +328,7 @@ mod tests {
                 ))]))
                 .build(chain_spec);
 
-            let pipeline_sync =
-                PipelineSync::new(pipeline, Runtime::test(), EngineApiKind::Ethereum);
+            let pipeline_sync = PipelineSync::new(pipeline, Runtime::test());
             let client = TestFullBlockClient::default();
             let header = Header {
                 base_fee_per_gas: Some(7),
@@ -411,7 +414,7 @@ mod tests {
     async fn target_updates_do_not_start_the_pipeline() {
         let TestHarness { mut pipeline_sync, tip } = TestHarness::new(10, 5);
 
-        pipeline_sync.on_action(BackfillAction::UpdateTarget(tip));
+        pipeline_sync.on_action(BackfillAction::UpdateTargets { head: tip, backfill_target: tip });
 
         assert_matches!(poll!(poll_fn(|cx| pipeline_sync.poll(cx))), Poll::Pending);
         assert!(pipeline_sync.is_pipeline_idle());
@@ -443,47 +446,36 @@ mod tests {
         (pipeline, tip_rx)
     }
 
-    /// A running pipeline follows the target the engine would start the next run with, so a
-    /// header download that stalls can move to it. Off the OP Stack that is the finalized block.
+    /// A running pipeline follows the backfill target the engine sends, so a header download that
+    /// stalls can move to it. The head and finalized block are for other backfills.
     #[tokio::test]
-    async fn running_pipeline_follows_the_finalized_block() {
-        let (pipeline, mut tip_rx) = pipeline_with_tip();
-        let mut pipeline_sync =
-            PipelineSync::new(pipeline, Runtime::test(), EngineApiKind::Ethereum);
+    async fn running_pipeline_follows_the_backfill_target() {
+        let (pipeline, tip_rx) = pipeline_with_tip();
+        let mut pipeline_sync = PipelineSync::new(pipeline, Runtime::test());
         start_run(&mut pipeline_sync).await;
-        tip_rx.wait_for(|tip| *tip == B256::repeat_byte(1)).await.unwrap();
 
-        let finalized = B256::repeat_byte(3);
-        pipeline_sync.on_action(BackfillAction::UpdateFinalized(finalized));
-        pipeline_sync.on_action(BackfillAction::UpdateTarget(B256::repeat_byte(2)));
-
-        assert_eq!(*tip_rx.borrow(), finalized);
-    }
-
-    /// On the OP Stack a running pipeline follows the forkchoice head.
-    #[tokio::test]
-    async fn running_op_pipeline_follows_the_head() {
-        let (pipeline, mut tip_rx) = pipeline_with_tip();
-        let mut pipeline_sync =
-            PipelineSync::new(pipeline, Runtime::test(), EngineApiKind::OpStack);
-        start_run(&mut pipeline_sync).await;
-        tip_rx.wait_for(|tip| *tip == B256::repeat_byte(1)).await.unwrap();
-
+        // Sent before the pipeline task starts, which must not set the initial tip over it.
+        let target = B256::repeat_byte(4);
         let head = B256::repeat_byte(2);
-        pipeline_sync.on_action(BackfillAction::UpdateTarget(head));
+        pipeline_sync.on_action(BackfillAction::UpdateTargets { head, backfill_target: target });
         pipeline_sync.on_action(BackfillAction::UpdateFinalized(B256::repeat_byte(3)));
+        // Without a backfill target the pipeline keeps its current one.
+        pipeline_sync
+            .on_action(BackfillAction::UpdateTargets { head, backfill_target: B256::ZERO });
+        assert_matches!(poll_fn(|cx| pipeline_sync.poll(cx)).await, BackfillEvent::Finished(Ok(_)));
 
-        assert_eq!(*tip_rx.borrow(), head);
+        assert_eq!(*tip_rx.borrow(), target);
     }
 
     /// Target updates leave the tip of an idle pipeline alone: the next run sets its own.
     #[tokio::test]
     async fn idle_pipeline_ignores_target_updates() {
         let (pipeline, tip_rx) = pipeline_with_tip();
-        let mut pipeline_sync =
-            PipelineSync::new(pipeline, Runtime::test(), EngineApiKind::OpStack);
+        let mut pipeline_sync = PipelineSync::new(pipeline, Runtime::test());
 
-        pipeline_sync.on_action(BackfillAction::UpdateTarget(B256::repeat_byte(2)));
+        let target = B256::repeat_byte(2);
+        pipeline_sync
+            .on_action(BackfillAction::UpdateTargets { head: target, backfill_target: target });
 
         assert_eq!(*tip_rx.borrow(), B256::ZERO);
     }
@@ -492,7 +484,7 @@ mod tests {
     fn only_a_new_backfill_run_clears_downloads() {
         let head = B256::repeat_byte(1);
         let actions = VecDeque::from([
-            BackfillAction::UpdateTarget(head),
+            BackfillAction::UpdateTargets { head, backfill_target: head },
             BackfillAction::Start(PipelineTarget::Sync(head)),
         ]);
         let downloader = CountedClears::default();
@@ -503,7 +495,7 @@ mod tests {
 
         assert!(matches!(
             ChainHandler::poll(&mut handler, &mut cx),
-            Poll::Ready(HandlerEvent::BackfillAction(BackfillAction::UpdateTarget(_)))
+            Poll::Ready(HandlerEvent::BackfillAction(BackfillAction::UpdateTargets { .. }))
         ));
         assert_eq!(clears.load(Ordering::Relaxed), 0);
 
