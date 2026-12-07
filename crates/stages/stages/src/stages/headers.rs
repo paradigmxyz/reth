@@ -123,10 +123,10 @@ where
     }
 
     // Polls the stall timer of a pending download. When it fires and the download made no progress
-    // since the last check, warns, and drops the target if the tip moved so the next poll moves.
+    // since the last check, warns, and moves the download to the latest tip if the tip moved.
     fn poll_stall(&mut self, cx: &mut Context<'_>) -> Poll<()>
     where
-        Downloader::Header: BlockHeader,
+        Downloader::Header: BlockHeader + Clone,
     {
         let timer = self.stall_timer.get_or_insert_with(|| Box::pin(sleep(STALL_TIMEOUT)));
         ready!(timer.as_mut().poll(cx));
@@ -149,10 +149,25 @@ where
             return Poll::Ready(())
         }
 
-        // Headers collected for the old target may be on another fork, so they go too.
+        // Headers collected for the old target may be on another fork, so they go too. The
+        // downloader switches in the same step, so a tip that moves back cannot resume it.
         warn!(target: "sync::stages::headers", ?target, %latest, head, "Header download stalled, moving it to the latest tip");
+        let gap =
+            HeaderSyncGap { local_head: gap.local_head.clone(), target: SyncTarget::Tip(latest) };
         self.clear_etl_state();
+        self.set_sync_gap(gap);
         Poll::Ready(())
+    }
+
+    // Points the download at `gap`, and starts its stall tracking over.
+    fn set_sync_gap(&mut self, gap: HeaderSyncGap<Downloader::Header>)
+    where
+        Downloader::Header: Clone,
+    {
+        self.downloader.update_sync_gap(gap.local_head.clone(), gap.target.clone());
+        self.sync_gap = Some(gap);
+        self.stall_timer = None;
+        self.last_progress = None;
     }
 
     /// Write downloaded headers to storage from ETL.
@@ -294,10 +309,7 @@ where
 
         // let the downloader know what to sync
         if self.sync_gap != Some(gap.clone()) {
-            self.sync_gap = Some(gap.clone());
-            self.downloader.update_sync_gap(gap.local_head, gap.target);
-            self.stall_timer = None;
-            self.last_progress = None;
+            self.set_sync_gap(gap);
         }
 
         // We only want to stop once we have all the headers on ETL filespace (disk).
@@ -479,6 +491,7 @@ mod tests {
         future::poll_fn,
         pin::Pin,
         sync::Arc,
+        task::Waker,
         time::Duration,
     };
     use test_runner::HeadersTestRunner;
@@ -867,7 +880,14 @@ mod tests {
         // the first check sees the fork batch as progress, the second moves the download
         wait_pending(&mut stage, input, 30).await;
         assert_eq!(stage.downloader.targets, vec![reorged]);
-        wait_pending(&mut stage, input, 30).await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(poll_ready(&mut stage, &mut cx, input).is_pending());
+        assert_eq!(stage.downloader.targets, vec![reorged, target]);
+
+        // a tip that moves back before the next poll does not resume the old download
+        tip_tx.send_replace(reorged);
+        assert!(poll_ready(&mut stage, &mut cx, input).is_pending());
         assert_eq!(stage.downloader.targets, vec![reorged, target]);
 
         // the new target's progress is not measured against the old one's
