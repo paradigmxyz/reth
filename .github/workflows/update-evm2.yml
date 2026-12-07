@@ -104,6 +104,42 @@ jobs:
           INPUT_REV: ${{ inputs.rev }}
           INPUT_VERSION: ${{ inputs.version }}
         run: |
+          # Checks that Cargo.toml and Cargo.lock pin exactly evm2 <kind> <value>: the crates.io
+          # release (version) or the alloy-rs/evm2 commit (rev), for evm2, evm2-inspectors and
+          # evm2-jit. Later steps run it too.
+          cat > "$RUNNER_TEMP/evm2_pin_check.py" <<'EOF'
+          import sys, tomllib
+
+          CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
+          kind, new = sys.argv[1:3]
+          manifest = tomllib.load(open("Cargo.toml", "rb"))
+          lock = tomllib.load(open("Cargo.lock", "rb"))
+          errors = []
+          for name in ("evm2", "evm2-inspectors", "evm2-jit"):
+              patch = manifest.get("patch", {}).get("crates-io", {}).get(name)
+              dep = manifest["workspace"]["dependencies"].get(name, {})
+              if kind == "version":
+                  if not isinstance(dep, dict) or set(dep) - {"version", "default-features", "features"}                           or dep.get("version") != new:
+                      errors.append(f"Cargo.toml {name} = {dep}")
+                  if patch is not None:
+                      errors.append(f"Cargo.toml patches {name} = {patch}")
+              elif patch != {"git": "https://github.com/alloy-rs/evm2", "rev": new}:
+                  errors.append(f"Cargo.toml patches {name} = {patch}")
+              locked = [p for p in lock["package"] if p["name"] == name]
+              if not locked:
+                  errors.append(f"Cargo.lock has no {name}")
+              for p in locked:
+                  source = p.get("source", "")
+                  if kind == "version":
+                      ok = p["version"] == new and source == CRATES_IO
+                  else:
+                      ok = source.startswith("git+https://github.com/alloy-rs/evm2?") and source.endswith("#" + new)
+                  if not ok:
+                      errors.append(f"Cargo.lock {name} {p['version']} from {source or 'path'}")
+          print("; ".join(errors) if errors else f"evm2 is pinned to {kind} {new}")
+          sys.exit(1 if errors else 0)
+          EOF
+
           # Prints "rev <sha>" when Cargo.toml patches evm2 with a git rev, else "version <version>"
           # for the evm2 workspace dependency.
           evm2_pin() {
@@ -121,6 +157,10 @@ jobs:
           label() { if [ "$1" = rev ]; then echo "${2:0:7}"; else echo "$2"; fi; }
 
           read -r BASE_KIND BASE_VALUE <<< "$(git show origin/main:Cargo.toml | evm2_pin)"
+          if [ "$BASE_KIND" = version ]; then
+            # The requirement is a caret range: compare from the release main's Cargo.lock holds.
+            BASE_VALUE=$(git show origin/main:Cargo.lock | python3 -c               'import sys, tomllib; print(next(p["version"] for p in tomllib.loads(sys.stdin.read())["package"] if p["name"] == "evm2"))')
+          fi
           read -r CURRENT_KIND CURRENT_VALUE <<< "$(evm2_pin < Cargo.toml)"
           echo "evm2 on main: $BASE_KIND $BASE_VALUE"
           echo "evm2 on $BRANCH: $CURRENT_KIND $CURRENT_VALUE"
@@ -177,7 +217,7 @@ jobs:
           fi
           echo "Target evm2: $KIND $NEW"
 
-          if [ "$KIND" = "$CURRENT_KIND" ] && [ "$NEW" = "$CURRENT_VALUE" ]; then
+          if python3 "$RUNNER_TEMP/evm2_pin_check.py" "$KIND" "$NEW" > /dev/null; then
             echo "bumped=false" >> "$GITHUB_OUTPUT"
             echo "Already on evm2 $KIND $NEW."
             exit 0
@@ -298,13 +338,12 @@ jobs:
             for c in evm2 evm2-inspectors evm2-jit; do
               cargo update -p "$c" --precise "$NEW_VALUE"
             done
-            LOCKED=$(cargo metadata --format-version 1 | jq -r --arg v "$NEW_VALUE" \
-              '[.packages[] | select(.name == "evm2" or .name == "evm2-inspectors" or .name == "evm2-jit")
-                | select(.version != $v) | "\(.name) \(.version)"] | join(", ")')
-            if [ -n "$LOCKED" ]; then
-              echo "::error::Cargo.lock does not lock evm2 $NEW_VALUE: $LOCKED"
-              exit 1
-            fi
+          fi
+          # Fail before building if Cargo.lock doesn't take the new evm2, such as a rev whose
+          # version doesn't match the workspace requirement, which leaves its patch unused.
+          if ! out=$(python3 "$RUNNER_TEMP/evm2_pin_check.py" "$KIND" "$NEW_VALUE"); then
+            echo "::error::Cargo.lock does not resolve evm2 $KIND $NEW_VALUE (for a rev, check its version matches the workspace requirement): $out"
+            exit 1
           fi
           git add -A
           git commit -m "deps: bump evm2 to ${NEW_LABEL} ($(date -u +%Y-%m-%d))"
@@ -388,39 +427,11 @@ jobs:
           KIND: ${{ steps.update.outputs.kind }}
           NEW_VALUE: ${{ steps.update.outputs.new_value }}
         run: |
-          python3 - <<'EOF'
-          import os, sys, tomllib
-
-          kind, new = os.environ["KIND"], os.environ["NEW_VALUE"]
-          manifest = tomllib.load(open("Cargo.toml", "rb"))
-          lock = tomllib.load(open("Cargo.lock", "rb"))
-          errors = []
-          for name in ("evm2", "evm2-inspectors", "evm2-jit"):
-              patch = manifest.get("patch", {}).get("crates-io", {}).get(name)
-              if kind == "version":
-                  dep = manifest["workspace"]["dependencies"].get(name, {})
-                  if dep.get("version") != new or "git" in dep:
-                      errors.append(f"Cargo.toml {name} = {dep}")
-                  if patch is not None:
-                      errors.append(f"Cargo.toml patches {name} = {patch}")
-              elif patch != {"git": "https://github.com/alloy-rs/evm2", "rev": new}:
-                  errors.append(f"Cargo.toml patches {name} = {patch}")
-              locked = [p for p in lock["package"] if p["name"] == name]
-              if not locked:
-                  errors.append(f"Cargo.lock has no {name}")
-              for p in locked:
-                  source = p.get("source", "")
-                  if kind == "version":
-                      ok = p["version"] == new and source.startswith("registry+")
-                  else:
-                      ok = source.startswith("git+https://github.com/alloy-rs/evm2?") and source.endswith("#" + new)
-                  if not ok:
-                      errors.append(f"Cargo.lock {name} {p['version']} from {source or 'path'}")
-          if errors:
-              print(f"::error::The tree no longer pins evm2 {kind} {new}: " + "; ".join(errors))
-              sys.exit(1)
-          print(f"evm2 is pinned to {kind} {new}")
-          EOF
+          if ! out=$(python3 "$RUNNER_TEMP/evm2_pin_check.py" "$KIND" "$NEW_VALUE"); then
+            echo "::error::The tree no longer pins evm2 $KIND $NEW_VALUE: $out"
+            exit 1
+          fi
+          echo "$out"
 
       - name: Write PR body
         if: steps.update.outputs.bumped == 'true'
