@@ -1262,9 +1262,8 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_hello_and_reserved_ids_before_decompression() {
-        // Truncated snappy headers: rejecting these ids must not depend on the payload.
-        // This is the raw 0x00 id. A Hello encoded as reth sends it carries the RLP id 0x80, which
-        // these capabilities reject earlier as an unknown subprotocol id.
+        // Truncated snappy headers, so rejection can't depend on the payload. 0x00 is the raw
+        // Hello id; an RLP-encoded Hello (0x80) is rejected earlier as an unknown subprotocol.
         let mut stream =
             stream_with_incoming(BytesMut::from([P2PMessageID::Hello as u8, 0x80].as_slice()));
         assert!(matches!(
