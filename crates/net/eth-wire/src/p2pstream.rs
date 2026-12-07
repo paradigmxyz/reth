@@ -430,6 +430,16 @@ impl<S> P2PStream<S> {
         }
     }
 
+    /// Rejects `eth` frames larger than `max_message_size` before they are decompressed, instead of
+    /// after, when the `eth` codec checks the same limit.
+    pub fn set_eth_max_message_size(&mut self, max_message_size: usize) {
+        if max_message_size > 0 &&
+            let Ok(eth) = self.shared_capabilities.eth().cloned()
+        {
+            self.set_protocol_ingress_limits(&eth, ProtocolIngressLimits::new(max_message_size));
+        }
+    }
+
     fn inbound_protocol_limit(&self, message_id: u8) -> Option<&InboundProtocolLimit> {
         self.inbound_protocol_limits.iter().find(|limit| limit.contains(message_id))
     }
@@ -1075,8 +1085,8 @@ fn compress_frame(
 mod tests {
     use super::*;
     use crate::{
-        capability::SharedCapability, protocol::Protocol, test_utils::eth_hello, Capability,
-        EthVersion,
+        capability::SharedCapability, message::MAX_MESSAGE_SIZE, protocol::Protocol,
+        test_utils::eth_hello, Capability, EthVersion,
     };
     use alloy_rlp::RlpEncodable;
     use futures::task::noop_waker_ref;
@@ -1388,6 +1398,24 @@ mod tests {
                 message_size: 5,
                 max_size: 4,
             } if capability == cap
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_eth_frame_over_max_message_size_before_decompression() {
+        // A snappy header advertising a 16 MiB payload, with no compressed body behind it.
+        let eth_id = MAX_RESERVED_MESSAGE_ID + 1;
+        let mut stream =
+            stream_with_incoming(BytesMut::from([eth_id, 0x80, 0x80, 0x80, 0x08].as_slice()));
+        stream.set_eth_max_message_size(MAX_MESSAGE_SIZE);
+
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap_err(),
+            P2PStreamError::SubprotocolMessageTooBig {
+                message_size,
+                max_size: MAX_MESSAGE_SIZE,
+                ..
+            } if message_size == MAX_PAYLOAD_SIZE + 1
         ));
     }
 
