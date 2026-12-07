@@ -3975,6 +3975,121 @@ mod tests {
                 prop_assert_eq!(metadata(&pool), expected);
             }
         }
+
+        /// Every operation leaves the pool as a pool whose inserts always walk from the on chain
+        /// nonce does, while the validator's nonce and balance move across a block and fee updates,
+        /// discards, prunes and account updates change the cached states in between.
+        #[test]
+        fn insert_matches_walk_from_on_chain_nonce(
+            ops in proptest::collection::vec(
+                (0..10u8, 0..2usize, 0..6u64, 0..3usize, 0..3u64, any::<bool>(), any::<bool>()),
+                1..60,
+            )
+        ) {
+            let mut f = MockTransactionFactory::default();
+            let mut pool = TxPool::new(MockOrdering::default(), Default::default());
+            let mut reference = TxPool::new(MockOrdering::default(), Default::default());
+            let senders = [Address::with_last_byte(1), Address::with_last_byte(2)];
+            let sender_ids = senders.map(|sender| f.ids.sender_id_or_create(sender));
+            let on_chain_nonces = [0, 3];
+            let snapshot = |pool: &TxPool<MockOrdering>| {
+                let txs = pool
+                    .all_transactions
+                    .txs
+                    .iter()
+                    .map(|(id, tx)| (*id, tx.state, tx.subpool, tx.cumulative_cost))
+                    .collect::<Vec<_>>();
+                (txs, pool.pending_pool.len(), pool.basefee_pool.len(), pool.queued_pool.len())
+            };
+            let hashes = |txs: &[Arc<ValidPoolTransaction<MockTransaction>>]| {
+                txs.iter().map(|tx| *tx.hash()).collect::<Vec<_>>()
+            };
+
+            for (op, sender, nonce, level, value, low_balance, after_block) in ops {
+                let id = TransactionId::new(sender_ids[sender], on_chain_nonces[sender] + nonce);
+                let on_chain_nonce = on_chain_nonces[sender] + after_block as u64;
+                let balance = if low_balance { U256::from(100) } else { U256::MAX };
+                let hash = pool.all_transactions.txs.get(&id).map(|tx| *tx.transaction.hash());
+                match op {
+                    // Discard a transaction, which parks its descendants.
+                    0 => {
+                        let (actual, expected) = (
+                            pool.remove_transactions(hash.into_iter().collect()),
+                            reference.remove_transactions(hash.into_iter().collect()),
+                        );
+                        prop_assert_eq!(hashes(&actual), hashes(&expected));
+                    }
+                    // Prune a transaction as mined, which keeps its descendants' states.
+                    1 => {
+                        let (actual, expected) = (
+                            pool.prune_transactions(hash.into_iter().collect()),
+                            reference.prune_transactions(hash.into_iter().collect()),
+                        );
+                        prop_assert_eq!(hashes(&actual), hashes(&expected));
+                    }
+                    // Move the base fee across the transactions' fee caps without an account
+                    // update.
+                    2 => {
+                        let mut block_info = pool.block_info();
+                        block_info.pending_basefee = [0, 15, 25][level];
+                        let (actual, expected) = (
+                            pool.set_block_info(block_info),
+                            reference.set_block_info(block_info),
+                        );
+                        prop_assert_eq!(hashes(&actual.promoted), hashes(&expected.promoted));
+                    }
+                    // Update the sender's account.
+                    3 => {
+                        let changed = FxHashMap::from_iter([(
+                            sender_ids[sender],
+                            SenderInfo { state_nonce: on_chain_nonce, balance },
+                        )]);
+                        let (actual, expected) = (
+                            pool.update_accounts(changed.clone()),
+                            reference.update_accounts(changed),
+                        );
+                        prop_assert_eq!(hashes(&actual.promoted), hashes(&expected.promoted));
+                        prop_assert_eq!(hashes(&actual.discarded), hashes(&expected.discarded));
+                    }
+                    // Insert a new or replacement transaction.
+                    _ => {
+                        if id.nonce < on_chain_nonce {
+                            continue
+                        }
+                        let tx = f.validated(
+                            MockTransaction::eip1559()
+                                .with_sender(senders[sender])
+                                .with_nonce(id.nonce)
+                                .with_max_fee([10, 20, 30][level])
+                                .with_priority_fee([1, 2, 3][level])
+                                .with_gas_limit(1)
+                                .with_value(U256::from(value * 10)),
+                        );
+                        let summary = |added: AddedTransaction<MockTransaction>| match added {
+                            AddedTransaction::Pending(pending) => (
+                                None,
+                                hashes(&pending.promoted),
+                                hashes(&pending.discarded),
+                            ),
+                            AddedTransaction::Parked { subpool, .. } => {
+                                (Some(subpool), Vec::new(), Vec::new())
+                            }
+                        };
+                        reference.all_transactions.walk_nonces.clear();
+                        let expected = reference
+                            .add_transaction(tx.clone(), balance, on_chain_nonce, None)
+                            .map(summary)
+                            .map_err(|err| err.to_string());
+                        let actual = pool
+                            .add_transaction(tx, balance, on_chain_nonce, None)
+                            .map(summary)
+                            .map_err(|err| err.to_string());
+                        prop_assert_eq!(actual, expected);
+                    }
+                }
+                prop_assert_eq!(snapshot(&pool), snapshot(&reference));
+            }
+        }
     }
 
     #[test]
