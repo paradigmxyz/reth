@@ -2364,6 +2364,39 @@ fn test_on_new_payload_persisted_block_during_backfill() {
     }
 }
 
+/// After an unwind that leaves every stage at the target, the target becomes the canonical and
+/// persisted head without another backfill run.
+#[reth_concurrency::test]
+fn test_on_backfill_sync_finished_full_unwind() {
+    reth_tracing::init_test_tracing();
+
+    let blocks: Vec<_> = TestBlockBuilder::eth()
+        .get_executed_blocks(1..5)
+        .map(|block| block.recovered_block().clone())
+        .collect();
+    let mut test_harness =
+        TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+    test_harness.persist_blocks(blocks.clone());
+    test_harness.tree.persistence_state.last_persisted_block = blocks[3].num_hash();
+    test_harness.provider.enable_database_provider();
+    test_harness.provider.add_stage_checkpoint(StageId::Finish, StageCheckpoint::new(2));
+
+    test_harness
+        .tree
+        .on_backfill_sync_finished(ControlFlow::Unwind {
+            target: 2,
+            bad_block: Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash())),
+        })
+        .unwrap();
+
+    assert_eq!(test_harness.tree.persistence_state.last_persisted_block, blocks[1].num_hash());
+    assert_eq!(test_harness.tree.state.tree_state.canonical_head(), &blocks[1].num_hash());
+    assert!(test_harness.tree.backfill_sync_state.is_idle());
+    while let Ok(event) = test_harness.from_tree_rx.try_recv() {
+        assert!(!matches!(event, EngineApiEvent::BackfillAction(_)), "{event:?}");
+    }
+}
+
 /// After an unwind that leaves stages below the target, the tree resumes from the Finish
 /// checkpoint and reruns backfill to the target instead of treating unprocessed blocks as valid.
 #[reth_concurrency::test]

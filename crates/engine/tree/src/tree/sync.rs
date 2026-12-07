@@ -15,7 +15,7 @@ use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::ForkchoiceState;
-use reth_errors::ProviderResult;
+use reth_errors::{ProviderError, ProviderResult};
 use reth_evm::ConfigureEvm;
 use reth_network_p2p::full_block::SealedBlockWithAccessList;
 use reth_payload_primitives::{BuiltPayload, PayloadTypes};
@@ -185,9 +185,15 @@ where
         // The database holds blocks up to the unwind target that not every stage has processed.
         // Run the lagging stages up to it before the tree executes or persists on top of them.
         if let ControlFlow::Unwind { target, .. } = &ctrl &&
-            backfill_height < *target &&
-            let Some(hash) = self.provider.block_hash(*target)?
+            backfill_height < *target
         {
+            let hash = self
+                .provider
+                .block_hash(*target)?
+                .ok_or_else(|| ProviderError::HeaderNotFound((*target).into()))?;
+            // Unlike `emit_event`, this doesn't defer for payload jobs, persistence or state trie
+            // catch-up: no payload job or persistence runs during backfill, and
+            // `persistence_state.finish` above made the persisted and state trie blocks equal.
             self.dispatch_backfill_action(BackfillAction::Start(hash.into()));
             return Ok(())
         }
