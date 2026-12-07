@@ -549,8 +549,10 @@ where
                 let now =
                     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
 
-                // Only log status if we haven't logged recently
-                if now.saturating_sub(this.state.last_status_log_time.unwrap_or(0)) > 60 {
+                // Only log status if we haven't logged recently. The first status is always
+                // logged, since the dst clock starts at the epoch.
+                if this.state.last_status_log_time.is_none_or(|last| now.saturating_sub(last) > 60)
+                {
                     if let Some(latest_block) = this.state.latest_block {
                         info!(
                             target: "reth::cli",
