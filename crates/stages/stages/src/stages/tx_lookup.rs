@@ -1,5 +1,5 @@
 use alloy_consensus::transaction::TxHashRef;
-use alloy_primitives::{TxHash, TxNumber};
+use alloy_primitives::{BlockNumber, TxHash, TxNumber};
 use num_traits::Zero;
 use reth_config::config::{EtlConfig, TransactionLookupConfig};
 use reth_db_api::{
@@ -11,9 +11,9 @@ use reth_db_api::{
 use reth_etl::Collector;
 use reth_primitives_traits::{NodePrimitives, SignedTransaction};
 use reth_provider::{
-    DBProvider, EitherWriter, PruneCheckpointReader, PruneCheckpointWriter, RocksDBProviderFactory,
-    StaticFileProviderFactory, StatsReader, StorageSettingsCache, TransactionsProvider,
-    TransactionsProviderExt,
+    BlockBodyIndicesProvider, DBProvider, EitherWriter, PruneCheckpointReader,
+    PruneCheckpointWriter, RocksDBProviderFactory, StaticFileProviderFactory, StatsReader,
+    StorageSettingsCache, TransactionsProvider, TransactionsProviderExt,
 };
 use reth_prune_types::{PruneCheckpoint, PruneMode, PrunePurpose, PruneSegment};
 use reth_stages_api::{
@@ -130,10 +130,10 @@ where
             let Some(range_output) =
                 input.next_block_range_with_transaction_threshold(provider, self.chunk_size)?
             else {
-                input.checkpoint = Some(
-                    StageCheckpoint::new(input.target())
-                        .with_entities_stage_checkpoint(stage_checkpoint(provider)?),
-                );
+                input.checkpoint =
+                    Some(StageCheckpoint::new(input.target()).with_entities_stage_checkpoint(
+                        stage_checkpoint(provider, input.target())?,
+                    ));
                 break;
             };
 
@@ -147,7 +147,7 @@ where
 
             input.checkpoint = Some(
                 StageCheckpoint::new(end_block)
-                    .with_entities_stage_checkpoint(stage_checkpoint(provider)?),
+                    .with_entities_stage_checkpoint(stage_checkpoint(provider, end_block)?),
             );
 
             if range_output.is_final_range {
@@ -204,7 +204,7 @@ where
 
         Ok(ExecOutput::done(
             StageCheckpoint::new(input.target())
-                .with_entities_stage_checkpoint(stage_checkpoint(provider)?),
+                .with_entities_stage_checkpoint(stage_checkpoint(provider, input.target())?),
         ))
     }
 
@@ -244,27 +244,23 @@ where
 
         Ok(UnwindOutput {
             checkpoint: StageCheckpoint::new(unwind_to)
-                .with_entities_stage_checkpoint(stage_checkpoint(provider)?),
+                .with_entities_stage_checkpoint(stage_checkpoint(provider, unwind_to)?),
         })
     }
 }
 
-fn stage_checkpoint<Provider>(provider: &Provider) -> Result<EntitiesCheckpoint, StageError>
+fn stage_checkpoint<Provider>(
+    provider: &Provider,
+    block: BlockNumber,
+) -> Result<EntitiesCheckpoint, StageError>
 where
-    Provider: PruneCheckpointReader + StaticFileProviderFactory + StatsReader,
+    Provider: BlockBodyIndicesProvider + StaticFileProviderFactory,
 {
-    let pruned_entries = provider
-        .get_prune_checkpoint(PruneSegment::TransactionLookup)?
-        .and_then(|checkpoint| checkpoint.tx_number)
-        // `+1` is needed because `TxNumber` is 0-indexed
-        .map(|tx_number| tx_number + 1)
-        .unwrap_or_default();
     Ok(EntitiesCheckpoint {
-        // If `TransactionHashNumbers` table was pruned, we will have a number of entries in it not
-        // matching the actual number of processed transactions. To fix that, we add the
-        // number of pruned `TransactionHashNumbers` entries.
-        processed: provider.count_entries::<tables::TransactionHashNumbers>()? as u64 +
-            pruned_entries,
+        // Every transaction up to the checkpoint block is either indexed or pruned. Count them from
+        // the block body indices, because on storage v2 `TransactionHashNumbers` lives in
+        // `RocksDB` and its MDBX table stays empty.
+        processed: provider.block_body_indices(block)?.map_or(0, |indices| indices.next_tx_num()),
         // Count only static files entries. If we count the database entries too, we may have
         // duplicates. We're sure that the static files have all entries that database has,
         // because we run the `StaticFileProducer` before starting the pipeline.
@@ -478,7 +474,7 @@ mod tests {
 
         let provider = db.factory.database_provider_rw().unwrap();
         assert_eq!(
-            stage_checkpoint(&provider).expect("stage checkpoint"),
+            stage_checkpoint(&provider, max_processed_block as u64).expect("stage checkpoint"),
             EntitiesCheckpoint {
                 processed: blocks[..=max_processed_block]
                     .iter()
@@ -679,6 +675,13 @@ mod tests {
             let rx = runner.execute(input);
             let result = rx.await.unwrap();
             assert!(result.is_ok(), "stage execution failed: {:?}", result);
+
+            // Progress must count the hashes written to RocksDB.
+            let tx_count = expected_tx_count as u64;
+            assert_eq!(
+                result.unwrap().checkpoint.entities(),
+                Some(EntitiesCheckpoint { processed: tx_count, total: tx_count })
+            );
 
             // Verify MDBX table is empty (data should be in RocksDB)
             let mdbx_count = runner.db.count_entries::<tables::TransactionHashNumbers>().unwrap();
