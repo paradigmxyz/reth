@@ -43,6 +43,7 @@ alloy-primitives = { workspace = true, features = ["getrandom"] }
 default = ["std"]
 std = [
     "dep:reth-concurrency",
+    "reth-concurrency/std",
     "reth-chainspec/std",
     "alloy-consensus/std",
     "alloy-eips/std",
