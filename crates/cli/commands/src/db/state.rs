@@ -1,5 +1,6 @@
 use alloy_primitives::{keccak256, Address, BlockNumber, B256, U256};
 use clap::Parser;
+use itertools::Either;
 use reth_concurrency::sync::{
     parking_lot::Mutex,
     thread,
@@ -11,6 +12,7 @@ use reth_db_api::{
     models::storage_sharded_key::StorageShardedKey,
     tables,
     transaction::DbTx,
+    RawTable,
 };
 use reth_db_common::DbTool;
 use reth_provider::{
@@ -153,8 +155,32 @@ impl Command {
         let db = view.database_provider();
         let use_index = prepare_storage_history_index(db, block)?;
         let account = provider.basic_account(&address)?;
-        let storage_keys = if use_index {
-            indexed_storage_keys(db, address)?
+        let mut entries = Vec::new();
+        let mut scanned = 0usize;
+        let mut last_log = Instant::now();
+        let mut read_slot = |key| {
+            if let Ok(Some(value)) = provider.storage(address, key) &&
+                !value.is_zero()
+            {
+                entries.push((key, value));
+            }
+            scanned += 1;
+            if last_log.elapsed() >= LOG_INTERVAL {
+                info!(
+                    target: "reth::cli",
+                    %address,
+                    block,
+                    slots_scanned = scanned,
+                    slots_found = entries.len(),
+                    "Scanning historical storage slots"
+                );
+                last_log = Instant::now();
+            }
+            entries.len() < limit
+        };
+
+        if use_index {
+            visit_indexed_storage_keys(db, address, read_slot)?;
         } else {
             let mut keys = BTreeSet::new();
             if tool.provider_factory.cached_storage_settings().storage_v2 {
@@ -162,45 +188,10 @@ impl Command {
             } else {
                 self.collect_mdbx_storage_keys_parallel(tool, address, &mut keys)?;
             }
-            keys
-        };
-
-        info!(
-            target: "reth::cli",
-            address = %address,
-            block = block,
-            total_keys = storage_keys.len(),
-            "Found storage keys to query"
-        );
-
-        // Now query each key at the historical block using the StateProvider
-        // This handles both MDBX and RocksDB backends transparently
-        let mut entries = Vec::new();
-        let mut last_log = Instant::now();
-
-        for (idx, key) in storage_keys.iter().enumerate() {
-            match provider.storage(address, *key) {
-                Ok(Some(value)) if !value.is_zero() => {
-                    entries.push((*key, value));
+            for key in keys {
+                if !read_slot(key) {
+                    break;
                 }
-                _ => {}
-            }
-
-            if entries.len() >= limit {
-                break;
-            }
-
-            if last_log.elapsed() >= LOG_INTERVAL {
-                info!(
-                    target: "reth::cli",
-                    address = %address,
-                    block = block,
-                    keys_total = storage_keys.len(),
-                    slots_scanned = idx,
-                    slots_found = entries.len(),
-                    "Scanning historical storage slots"
-                );
-                last_log = Instant::now();
             }
         }
 
@@ -489,35 +480,47 @@ fn prepare_storage_history_index<N: ProviderNodeTypes>(
     if provider.cached_storage_settings().storage_v2 {
         let rocksdb = provider.rocksdb_provider();
         rocksdb.try_catch_up_with_primary()?;
-        Ok(rocksdb.first::<tables::StoragesHistory>()?.is_some())
+        Ok(rocksdb.first::<RawTable<tables::StoragesHistory>>()?.is_some())
     } else {
         Ok(provider.tx_ref().entries::<tables::StoragesHistory>()? != 0)
     }
 }
 
-/// Collects distinct candidate slots for the address from the storage history index.
-fn indexed_storage_keys<N: ProviderNodeTypes>(
+/// Visits distinct slots in key order until `visit` returns false.
+fn visit_indexed_storage_keys<N: ProviderNodeTypes>(
     provider: &DatabaseProviderRO<N::DB, N>,
     address: Address,
-) -> eyre::Result<BTreeSet<B256>> {
-    let start = StorageShardedKey::new(address, B256::ZERO, 0);
-    let mut keys = BTreeSet::new();
-    if provider.cached_storage_settings().storage_v2 {
-        for row in provider.rocksdb_provider().iter_from::<tables::StoragesHistory>(start)? {
-            let (key, _) = row?;
-            if key.address != address {
+    mut visit: impl FnMut(B256) -> bool,
+) -> eyre::Result<()> {
+    // Slot discovery only needs the keys. The first row beyond the address can belong to
+    // another account whose history value is unreadable.
+    type History = RawTable<tables::StoragesHistory>;
+    let start = StorageShardedKey::new(address, B256::ZERO, 0).into();
+    let rocksdb;
+    let mut cursor;
+    let rows = if provider.cached_storage_settings().storage_v2 {
+        rocksdb = provider.rocksdb_provider();
+        Either::Left(rocksdb.iter_from::<History>(start)?)
+    } else {
+        cursor = provider.tx_ref().cursor_read::<History>()?;
+        Either::Right(cursor.walk(Some(start))?.map(|row| row.map_err(ProviderError::from)))
+    };
+
+    let mut previous = None;
+    for row in rows {
+        let (key, _) = row?;
+        if !key.raw_key().starts_with(address.as_slice()) {
+            break;
+        }
+        let slot = key.key()?.sharded_key.key;
+        if previous != Some(slot) {
+            if !visit(slot) {
                 break;
             }
-            keys.insert(key.sharded_key.key);
-        }
-    } else {
-        let mut cursor = provider.tx_ref().cursor_read::<tables::StoragesHistory>()?;
-        let end = StorageShardedKey::last(address, B256::repeat_byte(0xff));
-        for row in cursor.walk_range(start..=end)? {
-            keys.insert(row?.0.sharded_key.key);
+            previous = Some(slot);
         }
     }
-    Ok(keys)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -525,7 +528,9 @@ mod tests {
     use super::*;
     use alloy_consensus::{Block, Header};
     use alloy_primitives::address;
-    use reth_db_api::{models::StorageBeforeTx, transaction::DbTxMut, RawTable, RawValue};
+    use reth_db_api::{
+        models::StorageBeforeTx, table::Encode, transaction::DbTxMut, RawKey, RawValue,
+    };
     use reth_primitives_traits::Block as _;
     use reth_provider::{
         test_utils::create_test_provider_factory, BlockWriter, StageCheckpointWriter,
@@ -554,6 +559,18 @@ mod tests {
         let cmd = Command::try_parse_from(["state", "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045"])
             .unwrap();
         assert_eq!(cmd.block, None);
+    }
+
+    fn indexed_storage_keys<N: ProviderNodeTypes>(
+        provider: &DatabaseProviderRO<N::DB, N>,
+        address: Address,
+    ) -> eyre::Result<Vec<B256>> {
+        let mut slots = Vec::new();
+        visit_indexed_storage_keys(provider, address, |slot| {
+            slots.push(slot);
+            true
+        })?;
+        Ok(slots)
     }
 
     #[test]
@@ -588,10 +605,7 @@ mod tests {
             }
             rw.commit()?;
             assert!(prepare_storage_history_index(&factory.provider()?, 1)?);
-            assert_eq!(
-                indexed_storage_keys(&factory.provider()?, address)?,
-                BTreeSet::from([B256::ZERO, last])
-            );
+            assert_eq!(indexed_storage_keys(&factory.provider()?, address)?, [B256::ZERO, last]);
             assert!(indexed_storage_keys(&factory.provider()?, Address::ZERO)?.is_empty());
 
             // A nonempty index with a matching checkpoint can omit slots present at the tip.
@@ -610,6 +624,61 @@ mod tests {
             )?;
             rw.commit()?;
             assert!(!prepare_storage_history_index(&factory.provider()?, 1)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_slots_ignore_neighboring_history_values() -> eyre::Result<()> {
+        for settings in [StorageSettings::v1(), StorageSettings::v2()] {
+            let factory = create_test_provider_factory();
+            factory.set_storage_settings_cache(settings);
+            let address = Address::with_last_byte(1);
+            let rw = factory.provider_rw()?;
+            rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(2))?;
+            rw.save_stage_checkpoint(StageId::IndexStorageHistory, StageCheckpoint::new(2))?;
+            let key = StorageShardedKey::last(Address::with_last_byte(2), B256::ZERO).into();
+            let value = RawValue::from_vec(vec![]);
+            if settings.storage_v2 {
+                rw.rocksdb_provider().put::<RawTable<tables::StoragesHistory>>(key, &value)?;
+            } else {
+                rw.tx_ref().put::<RawTable<tables::StoragesHistory>>(key, value)?;
+            }
+            rw.commit()?;
+            assert!(prepare_storage_history_index(&factory.provider()?, 1)?);
+            assert!(indexed_storage_keys(&factory.provider()?, address)?.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn indexed_slots_stop_at_the_last_requested_slot() -> eyre::Result<()> {
+        for settings in [StorageSettings::v1(), StorageSettings::v2()] {
+            let factory = create_test_provider_factory();
+            factory.set_storage_settings_cache(settings);
+            let rw = factory.provider_rw()?;
+            let first = StorageShardedKey::last(Address::ZERO, B256::ZERO);
+            // The next row sorts after the first slot, but cannot decode as a shard key.
+            let mut following = first.clone().encode().to_vec();
+            following.push(0);
+            for key in [first.into(), RawKey::from_vec(following)] {
+                let value = RawValue::new(tables::BlockNumberList::new([1])?);
+                if settings.storage_v2 {
+                    rw.rocksdb_provider().put::<RawTable<tables::StoragesHistory>>(key, &value)?;
+                } else {
+                    rw.tx_ref().put::<RawTable<tables::StoragesHistory>>(key, value)?;
+                }
+            }
+            rw.commit()?;
+            let db = factory.provider()?;
+            let mut visited = Vec::new();
+            visit_indexed_storage_keys(&db, Address::ZERO, |slot| {
+                visited.push(slot);
+                false
+            })?;
+            assert_eq!(visited, [B256::ZERO]);
+            let error = indexed_storage_keys(&db, Address::ZERO).unwrap_err();
+            assert!(matches!(error.downcast_ref(), Some(reth_db_api::DatabaseError::Decode)));
         }
         Ok(())
     }
@@ -635,7 +704,7 @@ mod tests {
         )?;
         rw.commit()?;
         assert!(prepare_storage_history_index(&factory.provider()?, first_block)?);
-        assert_eq!(indexed_storage_keys(&factory.provider()?, address)?, BTreeSet::from([slot]));
+        assert_eq!(indexed_storage_keys(&factory.provider()?, address)?, [slot]);
 
         let mut writer = files.get_writer(first_block, segment)?;
         writer.append_storage_changeset(
@@ -663,7 +732,7 @@ mod tests {
         rw.save_stage_checkpoint(StageId::Execution, StageCheckpoint::new(2))?;
         // Decoding this row would fail if slot discovery ran before the sync check.
         rw.tx_ref().put::<RawTable<tables::StoragesHistory>>(
-            StorageShardedKey::last(Address::ZERO, B256::ZERO).into(),
+            RawKey::from_vec(vec![0; StorageShardedKey::default().encode().len() + 1]),
             RawValue::from_vec(vec![]),
         )?;
         rw.commit()?;
