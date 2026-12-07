@@ -1232,8 +1232,17 @@ mod tests {
 
     #[tokio::test]
     async fn simulate_frame_transaction_classifies_recent_root_prefix() {
-        for slot in [0, 1] {
+        for (slot, with_proof, sponsored) in [
+            (0, false, false),
+            (1, false, false),
+            (0, true, false),
+            (1, true, false),
+            (0, true, true),
+            (1, true, true),
+        ] {
             let sender = Address::repeat_byte(0x11);
+            let verifier = Address::repeat_byte(0x33);
+            let paymaster = Address::repeat_byte(0x22);
             let reference = RecentRootReference {
                 source_id: B256::repeat_byte(1),
                 slot,
@@ -1244,7 +1253,16 @@ mod tests {
                 (
                     sender,
                     ExtendedAccount::new(0, U256::from(10_000_000_000_000_000_000u64))
-                        .with_bytecode(bytes!("60035f5faa00")),
+                        .with_bytecode(if sponsored {
+                            bytes!("60025f5faa00")
+                        } else {
+                            bytes!("60035f5faa00")
+                        }),
+                ),
+                (verifier, ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("00"))),
+                (
+                    paymaster,
+                    ExtendedAccount::new(0, U256::MAX).with_bytecode(bytes!("60015f5faa00")),
                 ),
                 (
                     RECENT_ROOT_ADDRESS,
@@ -1259,7 +1277,7 @@ mod tests {
             let mut reference_data = reference.source_id.to_vec();
             reference_data.extend_from_slice(&reference.slot.to_be_bytes());
             reference_data.extend_from_slice(reference.root.as_slice());
-            let transaction = TxEip8141 {
+            let mut transaction = TxEip8141 {
                 chain_id: 1,
                 sender,
                 nonce_keys: Some(vec![]),
@@ -1273,7 +1291,7 @@ mod tests {
                     },
                     Frame {
                         mode: FrameMode::Verify,
-                        flags: 3,
+                        flags: if sponsored { 2 } else { 3 },
                         limits: FrameLimits { execution: 20_000, state: 0 },
                         ..Default::default()
                     },
@@ -1284,6 +1302,21 @@ mod tests {
                 },
                 ..Default::default()
             };
+            if with_proof {
+                let mut proof = proof_frame(sender, &[]);
+                proof.target = verifier.into();
+                proof.limits.execution = 4_000;
+                transaction.frames.insert(0, proof);
+            }
+            if sponsored {
+                transaction.frames.push(Frame {
+                    mode: FrameMode::Verify,
+                    flags: 1,
+                    target: paymaster.into(),
+                    limits: FrameLimits { execution: 20_000, state: 0 },
+                    ..Default::default()
+                });
+            }
             let available_permits = api.blocking_io_task_guard().available_permits();
             let result = EthCall::simulate_frame_transaction(
                 &api,
@@ -1293,8 +1326,15 @@ mod tests {
             .await
             .unwrap();
             assert!(result.valid, "{:?}", result.violation);
-            assert_eq!(result.prefix_shape, Some(FrameSimulationPrefixShape::SelfVerify));
-            assert_eq!(result.payer, Some(sender));
+            assert_eq!(
+                result.prefix_shape,
+                Some(if sponsored {
+                    FrameSimulationPrefixShape::OnlyVerifyPay
+                } else {
+                    FrameSimulationPrefixShape::SelfVerify
+                })
+            );
+            assert_eq!(result.payer, Some(if sponsored { paymaster } else { sender }));
             assert_eq!(result.frames.unwrap().len(), transaction.frames.len());
             assert_eq!(api.blocking_io_task_guard().available_permits(), available_permits);
             api.blocking_io_task_guard().close();

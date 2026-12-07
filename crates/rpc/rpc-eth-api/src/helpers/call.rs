@@ -364,8 +364,10 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
             };
             let prefix_shape = Some(
                 FrameSimulationPrefixShape::from_validation_prefix(
-                    // Recent-root verification does not change the sender/payer approval shape.
-                    policy.prefix_end.saturating_sub(usize::from(policy.recent_root.is_some())),
+                    // Proofs and recent-root verification do not change the approval shape.
+                    policy.prefix_end -
+                        frame.frames.iter().take_while(|frame| frame.mode.is_proof()).count() -
+                        usize::from(policy.recent_root.is_some()),
                     policy.deploy_index,
                     policy.expiry_index,
                 )

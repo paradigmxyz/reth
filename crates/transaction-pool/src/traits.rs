@@ -58,7 +58,8 @@ use crate::{
         TransactionListenerKind,
     },
     validate::{
-        FrameValidation, TransactionValidationOutcome, TransactionValidator, ValidPoolTransaction,
+        FrameSignerDependency, FrameValidation, RecentRootDependency, TransactionValidationOutcome,
+        TransactionValidator, ValidPoolTransaction,
     },
     AddedTransactionOutcome, AllTransactionsEvents, PriceBumpConfig, TxEip8141ValidationError,
 };
@@ -1920,7 +1921,7 @@ impl PoolTransaction for EthPooledTransaction {
     }
 
     fn encoded_length_eth72(&self) -> Option<usize> {
-        if self.is_eip4844() {
+        if self.is_blob_transaction() {
             self.blobless_encoded_length.map(NonZeroUsize::get)
         } else {
             Some(self.encoded_length)
@@ -1963,9 +1964,12 @@ impl<T: InMemorySize> InMemorySize for EthPooledTransaction<T> {
                     2 * std::mem::size_of::<usize>() +
                     metadata.dependencies.accounts.capacity() * std::mem::size_of::<Address>() +
                     metadata.dependencies.code.capacity() * std::mem::size_of::<Address>() +
-                    metadata.dependencies.mutable_code.capacity() * std::mem::size_of::<Address>() +
                     metadata.dependencies.storage.capacity() *
-                        std::mem::size_of::<(Address, U256)>()
+                        std::mem::size_of::<(Address, U256)>() +
+                    metadata.dependencies.signers.capacity() *
+                        std::mem::size_of::<FrameSignerDependency>() +
+                    metadata.recent_root_dependencies.capacity() *
+                        std::mem::size_of::<RecentRootDependency>()
             })
     }
 }

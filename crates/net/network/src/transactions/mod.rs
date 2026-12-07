@@ -1,6 +1,6 @@
 //! Transactions management for the p2p network.
 
-use alloy_consensus::{constants::EIP4844_TX_TYPE_ID, transaction::TxHashRef};
+use alloy_consensus::{constants::EIP4844_TX_TYPE_ID, transaction::TxHashRef, Transaction as _};
 use reth_concurrency::sync::rayon::iter::{IntoParallelIterator, ParallelIterator};
 use smallvec::SmallVec;
 
@@ -1450,13 +1450,16 @@ where
             }
         }
 
-        // Eth/72 and later `PooledTransactions` responses elide blob payloads from type 3
+        // Eth/72 and later `PooledTransactions` responses elide blob payloads from blob-carrying
         // transactions per EIP-8070, so their sidecars can never validate. Drop them before
         // touching the pool; geth equivalently diverts these bodies into a buffer that is
         // completed with cells fetched via `GetCells`, which is not implemented yet.
         if version >= EthVersion::Eth72 {
             let len_before = transactions.len();
-            transactions.retain(|tx| !tx.is_eip4844());
+            transactions.retain(|tx| {
+                !tx.is_eip4844() &&
+                    tx.blob_versioned_hashes().is_none_or(|hashes| hashes.is_empty())
+            });
             let dropped = len_before - transactions.len();
             if dropped > 0 {
                 trace!(target: "net::tx",
@@ -1861,7 +1864,7 @@ impl PropagateTransaction {
         Self {
             is_broadcastable_in_full,
             propagation_size,
-            propagation_size_without_blobs: (!transaction.is_eip4844()).then_some(propagation_size),
+            propagation_size_without_blobs: is_broadcastable_in_full.then_some(propagation_size),
             cell_mask: None,
             transaction: LazyEncoded::new(transaction),
         }
@@ -2176,7 +2179,7 @@ impl PooledTransactionsHashesBuilder {
             Self::Eth72(messages) => {
                 let Some(size) = eth72_size else { return };
                 // The mask only describes blob transactions, so others join any announcement.
-                let cell_mask = (ty == EIP4844_TX_TYPE_ID).then(|| {
+                let cell_mask = (cell_mask.is_some() || ty == EIP4844_TX_TYPE_ID).then(|| {
                     cell_mask.map_or(NewPooledTransactionHashes72::ALL_CELLS_MASK, encode_cell_mask)
                 });
                 let index = messages
@@ -2486,8 +2489,8 @@ mod tests {
         NetworkConfigBuilder, NetworkManager,
     };
     use alloy_consensus::{
-        transaction::{Recovered, TxEip4844WithSidecar},
-        SignableTransaction, Transaction as _, TxEip1559, TxEip4844, TxEip8141, TxLegacy,
+        transaction::{Recovered, TxEip4844WithSidecar, TxEip8141WithSidecar},
+        SignableTransaction, TxEip1559, TxEip4844, TxEip8141, TxLegacy,
     };
     use alloy_eips::{
         eip2718::Encodable2718,
@@ -3471,36 +3474,49 @@ mod tests {
         let full = PooledTransactionVariant::Eip4844(
             TxEip4844WithSidecar {
                 tx: TxEip4844 { blob_versioned_hashes: vec![B256::ZERO; 2], ..Default::default() },
-                sidecar: sidecar.into(),
+                sidecar: sidecar.clone().into(),
             }
             .into_signed(Signature::test_signature()),
         );
-        let mut without_blobs = full.clone();
-        without_blobs.clear_eip7594_blobs();
-        let pool_tx = valid_eth_pool_transaction(EthPooledTransaction::from_pooled(
-            Recovered::new_unchecked(full.clone(), Address::ZERO),
-        ));
-        let tx = PropagateTransaction::pool_tx(pool_tx.clone());
+        let frame = TxEip8141WithSidecar::new(
+            TxEip8141 {
+                blob_versioned_hashes: vec![B256::repeat_byte(1); 2],
+                ..Default::default()
+            },
+            sidecar,
+        )
+        .into();
+        for full in [full, frame] {
+            let mut without_blobs = full.clone();
+            without_blobs.clear_eip7594_blobs();
+            let pool_tx = valid_eth_pool_transaction(EthPooledTransaction::from_pooled(
+                Recovered::new_unchecked(full.clone(), Address::ZERO),
+            ));
+            let tx = PropagateTransaction::pool_tx(pool_tx.clone());
 
-        // eth/72 peers are served blob transactions without their blobs, both in gossip and in the
-        // announcement sent when a session is established.
-        for (version, served) in [
-            (EthVersion::Eth71, &full),
-            (EthVersion::Eth72, &without_blobs),
-            (EthVersion::Eth73, &without_blobs),
-        ] {
-            let mut builder = PooledTransactionsHashesBuilder::new(version);
-            builder.push(&tx);
-            builder.push_pooled(pool_tx.clone());
-            let sizes = match &builder.build()[..] {
-                [NewPooledTransactionHashes::Eth68(msg)] => msg.sizes.clone(),
-                [NewPooledTransactionHashes::Eth72(msg)] => {
-                    assert_eq!(msg.cell_mask, Some(NewPooledTransactionHashes72::ALL_CELLS_MASK));
-                    msg.sizes.clone()
-                }
-                msgs => panic!("unexpected announcements {msgs:?}"),
-            };
-            assert_eq!(sizes, vec![served.encode_2718_len(); 2]);
+            // eth/72 peers are served blob transactions without their blobs, both in gossip and in
+            // the announcement sent when a session is established.
+            for (version, served) in [
+                (EthVersion::Eth71, &full),
+                (EthVersion::Eth72, &without_blobs),
+                (EthVersion::Eth73, &without_blobs),
+            ] {
+                let mut builder = PooledTransactionsHashesBuilder::new(version);
+                builder.push(&tx);
+                builder.push_pooled(pool_tx.clone());
+                let sizes = match &builder.build()[..] {
+                    [NewPooledTransactionHashes::Eth68(msg)] => msg.sizes.clone(),
+                    [NewPooledTransactionHashes::Eth72(msg)] => {
+                        assert_eq!(
+                            msg.cell_mask,
+                            Some(NewPooledTransactionHashes72::ALL_CELLS_MASK)
+                        );
+                        msg.sizes.clone()
+                    }
+                    msgs => panic!("unexpected announcements {msgs:?}"),
+                };
+                assert_eq!(sizes, vec![served.encode_2718_len(); 2]);
+            }
         }
     }
 
@@ -3639,6 +3655,38 @@ mod tests {
         assert!(manager.transactions_by_peers.contains_key(&blobless_hash));
         assert!(!manager.transactions_by_peers.contains_key(&blob_hash));
         assert!(!manager.bad_imports.contains(&blob_hash));
+    }
+
+    #[tokio::test]
+    async fn sparse_blob_frames_do_not_reach_pool_import() {
+        for version in [EthVersion::Eth72, EthVersion::Eth73] {
+            let (mut manager, _network) = new_eth_tx_manager().await;
+            manager.network.update_sync_state(SyncState::Idle);
+            let peer_id = PeerId::repeat_byte(1);
+            let blobless: PooledTransactionVariant = frame_transaction(false).try_into().unwrap();
+            let blob: PooledTransactionVariant = TxEip8141WithSidecar::new(
+                TxEip8141 {
+                    blob_versioned_hashes: vec![B256::repeat_byte(1)],
+                    ..Default::default()
+                },
+                BlobTransactionSidecarEip7594::new(
+                    vec![],
+                    vec![Bytes48::ZERO],
+                    vec![Bytes48::ZERO; CELLS_PER_EXT_BLOB],
+                ),
+            )
+            .into();
+            let blobless_hash = *blobless.tx_hash();
+            let blob_hash = *blob.tx_hash();
+            manager.import_transactions(
+                peer_id,
+                PooledTransactions(vec![blobless, blob]),
+                TransactionSource::Response { version, client_version: Default::default() },
+            );
+            assert!(manager.transactions_by_peers.contains_key(&blobless_hash));
+            assert!(!manager.transactions_by_peers.contains_key(&blob_hash));
+            assert!(!manager.bad_imports.contains(&blob_hash));
+        }
     }
 
     #[test]

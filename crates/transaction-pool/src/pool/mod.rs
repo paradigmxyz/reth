@@ -662,8 +662,12 @@ where
                 if !self.frame_revalidation.lock().take_current(&candidate) {
                     continue
                 }
-                let (result, meta) =
-                    self.add_transaction(&mut pool, candidate.origin, validation, Instant::now());
+                let (result, meta) = self.add_transaction(
+                    &mut pool,
+                    candidate.origin,
+                    validation,
+                    candidate.timestamp,
+                );
                 let discarded = match result {
                     Ok(_) => {
                         let discarded = pool.discard_worst();
@@ -1987,7 +1991,10 @@ mod tests {
         test_utils::{
             testing_pool, MockTransaction, MockTransactionFactory, TestPool, TestPoolBuilder,
         },
-        validate::{FrameValidation, FrameValidationError, ValidTransaction},
+        validate::{
+            FrameSignerDependency, FrameValidation, FrameValidationError, RecentRootDependency,
+            ValidTransaction,
+        },
         BlockInfo, CoinbaseTipOrdering, EthPooledTransaction, FullTransactionEvent,
         GetPooledTransactionLimit, PoolConfig, PoolUpdateKind, SubPool, SubPoolLimit,
         TransactionEvent, TransactionListenerKind, TransactionOrigin, TransactionPool,
@@ -2006,7 +2013,7 @@ mod tests {
     use alloy_primitives::{Address, Sealable, B256};
     use futures_util::{FutureExt, StreamExt};
     use reth_ethereum_primitives::TransactionSigned;
-    use reth_primitives_traits::SealedBlock;
+    use reth_primitives_traits::{InMemorySize, SealedBlock};
     use std::{collections::VecDeque, sync::Arc};
     use tokio::sync::{mpsc::error::TryRecvError, oneshot};
 
@@ -2534,9 +2541,42 @@ mod tests {
         (pool, transaction)
     }
 
+    #[test]
+    fn frame_dependency_allocations_count_toward_pool_size() {
+        let mut transaction =
+            frame_revalidation_transaction(B256::ZERO, 100, Address::repeat_byte(1), 0);
+        let original_size = transaction.size();
+        let wire_size = transaction.encoded_length();
+        let metadata = Arc::make_mut(transaction.frame_validation.as_mut().unwrap());
+        metadata.dependencies.signers = vec![
+            FrameSignerDependency {
+                address: Address::repeat_byte(2),
+                canonical: true,
+                paymaster: None,
+                permitted: true,
+            };
+            3
+        ];
+        metadata.recent_root_dependencies = vec![
+            RecentRootDependency {
+                storage_key: U256::ZERO,
+                entry_hash: B256::ZERO,
+                expires_at_slot: 1,
+            };
+            2
+        ];
+        let allocation = metadata.dependencies.signers.capacity() *
+            std::mem::size_of::<FrameSignerDependency>() +
+            metadata.recent_root_dependencies.capacity() *
+                std::mem::size_of::<RecentRootDependency>();
+        assert_eq!(transaction.size(), original_size + allocation);
+        assert_eq!(transaction.encoded_length(), wire_size);
+    }
+
     #[tokio::test]
     async fn frame_revalidation_retries_provider_head_ahead_of_pool() {
         let (pool, transaction) = frame_revalidation_pool(PoolConfig::default());
+        let admitted_at = pool.frame_revalidation.lock().snapshot()[0].timestamp;
         let mut events = pool.add_all_transactions_event_listener();
         let provider_head = B256::repeat_byte(2);
         pool.validator
@@ -2556,7 +2596,7 @@ mod tests {
             .lock()
             .push_back(frame_revalidation_outcome(transaction.clone(), provider_head));
         pool.revalidate_frame_transactions().await;
-        assert!(pool.get(transaction.hash()).is_some());
+        assert_eq!(pool.get(transaction.hash()).unwrap().timestamp, admitted_at);
         assert!(pool.frame_revalidation.lock().snapshot().is_empty());
         assert!(pool.blob_store.get(*transaction.hash()).unwrap().is_some());
         assert!(

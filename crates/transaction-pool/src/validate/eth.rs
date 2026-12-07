@@ -541,10 +541,6 @@ where
             EIP1559_TX_TYPE_ID if !self.eip1559 => {
                 return Err(InvalidTransactionError::Eip1559Disabled.into())
             }
-            // Reject blob transactions.
-            EIP4844_TX_TYPE_ID if !self.eip4844 => {
-                return Err(InvalidTransactionError::Eip4844Disabled.into())
-            }
             // Reject EIP-7702 transactions.
             EIP7702_TX_TYPE_ID if !self.eip7702 => {
                 return Err(InvalidTransactionError::Eip7702Disabled.into())
@@ -563,6 +559,10 @@ where
 
             _ => {}
         };
+
+        if transaction.is_blob_transaction() && !self.eip4844 {
+            return Err(InvalidTransactionError::Eip4844Disabled.into())
+        }
 
         if transaction.is_eip8141() {
             transaction
@@ -2078,6 +2078,18 @@ mod tests {
         ));
         let validator = validator.with_frame_validation();
         validator.validate_stateless(TransactionOrigin::External, &transaction).unwrap();
+
+        let validator = EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config())
+            .set_bogota(true)
+            .no_eip4844()
+            .build(InMemoryBlobStore::default())
+            .with_frame_validation();
+        validator.validate_stateless(TransactionOrigin::External, &transaction).unwrap();
+        let blob = eip8141_tx_with_blobs(validator.chain_id(), transaction.sender(), 1);
+        assert!(matches!(
+            validator.validate_stateless(TransactionOrigin::External, &blob),
+            Err(InvalidPoolTransactionError::Consensus(InvalidTransactionError::Eip4844Disabled))
+        ));
     }
 
     #[test]
