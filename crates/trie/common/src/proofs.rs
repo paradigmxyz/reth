@@ -678,17 +678,6 @@ fn fill_storage_proofs(
     nodes: &[ProofTrieNode],
     proofs: &mut [StorageProof],
 ) -> Result<(), alloy_rlp::Error> {
-    // For a few slots in a large shared multiproof, scanning avoids a binary search on
-    // every node, most of which belong to other slots.
-    if proofs.len() <= 2 || (proofs.len() <= 4 && nodes.len() >= 128) {
-        for proof in proofs {
-            let terminal = nodes.iter().find(|node| proof.nibbles.starts_with(&node.path));
-            proof.value = storage_value(terminal, &proof.nibbles)?;
-            proof.proof = encode_path_proof_nodes(nodes, &proof.nibbles);
-        }
-        return Ok(())
-    }
-
     // Index the requested paths. Each node covers a contiguous range in this order, while the
     // output and leaf decoding stay in request order, including repeated slots.
     let mut terminals = alloc::vec![None; proofs.len()];
@@ -714,22 +703,13 @@ fn fill_storage_proofs(
         }
     }
     for (proof, terminal) in proofs.iter_mut().zip(terminals) {
-        proof.value = storage_value(terminal, &proof.nibbles)?;
+        if let Some(ProofTrieNode { node: TrieNode::Leaf(leaf), .. }) = terminal &&
+            proof.nibbles.ends_with(&leaf.key)
+        {
+            proof.value = U256::decode(&mut &leaf.value[..])?;
+        }
     }
     Ok(())
-}
-
-fn storage_value(
-    terminal: Option<&ProofTrieNode>,
-    path: &Nibbles,
-) -> Result<U256, alloy_rlp::Error> {
-    if let Some(ProofTrieNode { node: TrieNode::Leaf(leaf), .. }) = terminal &&
-        path.ends_with(&leaf.key)
-    {
-        U256::decode(&mut &leaf.value[..])
-    } else {
-        Ok(U256::ZERO)
-    }
 }
 
 impl From<DecodedMultiProof> for DecodedMultiProofV2 {
@@ -2174,13 +2154,23 @@ mod tests {
             builder.take_proof_nodes().try_into().unwrap(),
             &Default::default(),
         );
+        let expected = slots.map(|slot| {
+            let proof = StorageProof::new(slot);
+            StorageProof {
+                value: U256::ONE,
+                proof: encode_path_proof_nodes(&nodes, &proof.nibbles),
+                ..proof
+            }
+        });
         let proof = DecodedMultiProofV2 {
             storage_proofs: B256Map::from_iter([(keccak256(Address::ZERO), nodes)]),
             ..Default::default()
         };
-        let expected = slots.map(|slot| {
-            proof.account_proof(Address::ZERO, &[slot]).unwrap().storage_proofs.pop().unwrap()
-        });
-        assert_eq!(proof.account_proof(Address::ZERO, &slots).unwrap().storage_proofs, expected);
+        for len in 1..=slots.len() {
+            assert_eq!(
+                proof.account_proof(Address::ZERO, &slots[..len]).unwrap().storage_proofs,
+                expected[..len]
+            );
+        }
     }
 }
