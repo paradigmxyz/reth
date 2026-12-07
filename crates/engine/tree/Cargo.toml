@@ -118,6 +118,8 @@ fuzz = [
     "reth-prune/fuzz",
     "reth-e2e-test-utils/fuzz",
     "reth-node-ethereum/fuzz",
+    "reth-db-common/fuzz",
+    "reth-network-p2p/fuzz",
 ]
 asm-keccak = [
     "reth-evm/asm-keccak",

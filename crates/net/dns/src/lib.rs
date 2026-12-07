@@ -22,7 +22,10 @@ use crate::{
 pub use config::DnsDiscoveryConfig;
 use enr::Enr;
 pub use error::ParseDnsEntryError;
-use reth_concurrency::_async::{task::JoinHandle, time::Interval};
+use reth_concurrency::{
+    _async::{task::JoinHandle, time::Interval},
+    sync::time::Instant,
+};
 use reth_ethereum_forks::{EnrForkIdEntry, ForkId};
 use reth_lru::LruMap;
 use reth_network_peers::NodeRecord;
@@ -32,7 +35,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{ready, Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use sync::SyncTree;
 use tokio::{
@@ -460,7 +463,8 @@ mod tests {
         BASE32_NOPAD.encode(&keccak256(entry_txt.as_bytes()).as_slice()[..16])
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_convert_enr_node_record() {
         // rig
         let secret_key = SecretKey::new(&mut secp256k1::rand::rng());
@@ -482,7 +486,8 @@ mod tests {
         assert_eq!(node_record_update.enr, enr);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_decode_and_convert_enr_node_record() {
         // rig
 

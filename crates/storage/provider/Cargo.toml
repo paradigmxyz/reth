@@ -91,6 +91,7 @@ fuzz = [
     "reth-concurrency/fuzz",
     "reth-storage-overlay/fuzz",
     "reth-db/fuzz",
+    "reth-trie-db/fuzz",
 ]
 test-utils = [
     "dep:evm2",

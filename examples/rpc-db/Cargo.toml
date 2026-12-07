@@ -16,4 +16,8 @@ eyre.workspace = true
 [lints]
 
 [features]
-fuzz = ["reth-storage-overlay/fuzz", "reth-concurrency/fuzz"]
+fuzz = [
+    "reth-storage-overlay/fuzz",
+    "reth-concurrency/fuzz",
+    "jsonrpsee/fuzz",
+]

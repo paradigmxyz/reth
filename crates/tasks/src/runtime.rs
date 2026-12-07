@@ -601,10 +601,15 @@ impl Runtime {
         self.spawn_task_as(fut.boxed(), TaskKind::Blocking)
     }
 
-    /// Spawns a shutdown-aware blocking task whose result is delivered separately. An async
-    /// simulation polls it on an independent Shuttle task. Otherwise it uses the blocking pool.
+    /// Spawns a shutdown-aware blocking task whose result is delivered separately.
     pub fn spawn_blocking_task_detached(&self, fut: impl Future<Output = ()> + Send + 'static) {
+        #[cfg(not(all(feature = "fuzz", dst)))]
         self.spawn_blocking_task(fut);
+        #[cfg(all(feature = "fuzz", dst))]
+        self.spawn_blocking_task(async move {
+            // Detached cache workers report a panic through their response drop guard.
+            let _ = std::panic::AssertUnwindSafe(fut).catch_unwind().await;
+        });
     }
 
     /// Spawns a blocking closure directly on the tokio runtime, bypassing shutdown

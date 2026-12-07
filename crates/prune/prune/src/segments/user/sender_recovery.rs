@@ -159,7 +159,8 @@ mod tests {
     use reth_testing_utils::generators::{self, random_block_range, BlockRangeParams};
     use std::{ops::Sub, thread::sleep, time::Duration};
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn prune() {
         let db = TestStageDB::default();
         let mut rng = generators::rng();

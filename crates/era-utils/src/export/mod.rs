@@ -404,7 +404,8 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("exceeds ERA1 limit"));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn export_range_uses_the_canonical_header_tip() {
         let factory = create_test_provider_factory();
         let mut parent_hash = B256::ZERO;

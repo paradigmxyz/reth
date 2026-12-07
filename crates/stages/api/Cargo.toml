@@ -64,6 +64,7 @@ fuzz = [
     "reth-db/fuzz",
     "reth-storage-overlay/fuzz",
     "reth-tasks/fuzz",
+    "reth-network-p2p/fuzz",
 ]
 test-utils = [
     "reth-chainspec/test-utils",

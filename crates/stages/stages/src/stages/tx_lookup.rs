@@ -430,7 +430,8 @@ mod tests {
         assert!(runner.validate_execution(input, result.ok()).is_ok(), "execution validation");
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn stage_checkpoint_pruned() {
         let db = TestStageDB::default();
         let mut rng = generators::rng();

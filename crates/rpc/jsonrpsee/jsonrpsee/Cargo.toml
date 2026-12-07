@@ -30,6 +30,12 @@ tracing = { workspace = true, features = ["std"], optional = true }
 tokio = { workspace = true, optional = true }
 
 [features]
+fuzz = [
+    "jsonrpsee-core?/fuzz",
+    "jsonrpsee-server?/fuzz",
+    "jsonrpsee-types?/fuzz",
+    "jsonrpsee-proc-macros?/fuzz",
+]
 macros = ["jsonrpsee-proc-macros", "jsonrpsee-types", "server-core", "tracing"]
 
 server = ["jsonrpsee-server", "server-core", "jsonrpsee-types", "tokio"]

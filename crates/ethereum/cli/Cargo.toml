@@ -32,11 +32,14 @@ eyre.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["std"] }
+
 # fs
 tempfile.workspace = true
 
 [features]
 fuzz = [
+    "reth-concurrency/fuzz",
     "reth-cli-commands/fuzz",
     "reth-cli-runner/fuzz",
     "reth-db/fuzz",

@@ -37,4 +37,8 @@ brotli.workspace = true
 zstd.workspace = true
 
 [features]
-fuzz = ["reth-concurrency/fuzz", "jsonrpsee-server/fuzz"]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "jsonrpsee-server/fuzz",
+    "jsonrpsee/fuzz",
+]

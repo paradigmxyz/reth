@@ -420,7 +420,8 @@ async fn test_debug_trace_call_tracer_log_index() -> eyre::Result<()> {
     subscribe.set_is_subscription();
     let mut subscription =
         client.get_subscription::<ChainBlockTraceResult>(subscribe.await?).await?;
-    let traced = tokio::time::timeout(WAIT_TIMEOUT, subscription.recv()).await??;
+    let traced =
+        reth_concurrency::_async::time::timeout(WAIT_TIMEOUT, subscription.recv()).await??;
     assert_eq!(traced.block, U256::from(block_number));
     assert_eq!(traced.traces, traces.into_iter().map(Some).collect::<Vec<_>>());
 

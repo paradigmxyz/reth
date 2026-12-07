@@ -4151,7 +4151,8 @@ mod tests {
         assert_eq!(poll.await.unwrap().unwrap(), FilterChanges::Hashes(Vec::new()));
     }
 
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn log_filter_value_limits() {
         let values = (0..=1_000).map(|value| B256::from(U256::from(value))).collect::<Vec<_>>();
         let addresses = values.iter().copied().map(Address::from_word).collect::<Vec<_>>();

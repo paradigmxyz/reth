@@ -58,6 +58,7 @@ fuzz = [
     "reth-concurrency/fuzz",
     "reth-provider/fuzz",
     "reth-storage-overlay/fuzz",
+    "reth-db-common/fuzz",
 ]
 default = ["metrics"]
 metrics = ["reth-metrics", "dep:metrics"]

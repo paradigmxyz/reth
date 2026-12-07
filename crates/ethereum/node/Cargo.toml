@@ -145,6 +145,9 @@ fuzz = [
     "reth-tasks/fuzz",
     "reth-transaction-pool/fuzz",
     "reth-trie-common/fuzz",
+    "jsonrpsee/fuzz",
+    "reth-db-common/fuzz",
+    "reth-network-p2p/fuzz",
 ]
 default = []
 gmp = ["evm2/gmp", "reth-evm/gmp", "reth-evm-ethereum/gmp"]

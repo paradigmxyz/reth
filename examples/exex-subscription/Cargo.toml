@@ -26,4 +26,7 @@ tracing.workspace = true
 [lints]
 
 [features]
-fuzz = ["reth-concurrency/fuzz"]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "jsonrpsee/fuzz",
+]

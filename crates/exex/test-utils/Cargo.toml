@@ -63,4 +63,5 @@ fuzz = [
     "reth-tasks/fuzz",
     "reth-transaction-pool/fuzz",
     "reth-concurrency/fuzz",
+    "reth-db-common/fuzz",
 ]

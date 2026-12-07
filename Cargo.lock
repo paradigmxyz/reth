@@ -8512,6 +8512,7 @@ dependencies = [
  "eyre",
  "reth-chainspec",
  "reth-codecs",
+ "reth-concurrency",
  "reth-config",
  "reth-db",
  "reth-db-api",
@@ -9117,6 +9118,7 @@ dependencies = [
  "reth-cli",
  "reth-cli-commands",
  "reth-cli-runner",
+ "reth-concurrency",
  "reth-db",
  "reth-node-api",
  "reth-node-builder",
@@ -9558,6 +9560,7 @@ version = "2.11.0"
 dependencies = [
  "alloy-primitives",
  "ipnet",
+ "reth-concurrency",
 ]
 
 [[package]]
@@ -9634,6 +9637,7 @@ dependencies = [
  "rustc-hash",
  "secp256k1 0.33.1",
  "serde",
+ "shuttle",
  "smallvec",
  "socket2",
  "test-case",
@@ -9719,6 +9723,7 @@ version = "2.11.0"
 dependencies = [
  "alloy-eip2124",
  "jiff",
+ "reth-concurrency",
  "reth-net-banlist",
  "reth-network-peers",
  "serde",

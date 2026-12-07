@@ -70,4 +70,5 @@ fuzz = [
     "reth-provider/fuzz",
     "reth-stages/fuzz",
     "reth-stages-api/fuzz",
+    "reth-network-p2p/fuzz",
 ]

@@ -311,7 +311,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn verify_entry_hash_accepts_eip_1459_vectors() {
         let entries = [
             (
@@ -333,7 +334,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn verify_entry_hash_rejects_mismatched_or_invalid_hashes() {
         let entry = "enrtree-branch:YNEGZIWHOM7TOOSUATAPTM";
         let hash = entry_hash(entry);

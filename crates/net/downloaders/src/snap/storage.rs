@@ -649,7 +649,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn empty_storage_roots_must_be_filtered_before_submission() {
         let accounts = vec![
             (key(100), account(B256::repeat_byte(0xaa))),
@@ -754,7 +755,8 @@ mod tests {
         assert_eq!(*client.priorities(), [Priority::Normal, Priority::High]);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn a_request_that_does_not_match_its_accounts_is_refused() {
         let accounts = vec![(key(100), account(EMPTY_ROOT_HASH))];
         let client = TestSnapClient::new([]);
@@ -787,7 +789,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn a_request_for_another_state_root_is_refused() {
         let accounts = vec![(key(100), account(EMPTY_ROOT_HASH))];
         let client = TestSnapClient::new([]);
@@ -965,7 +968,8 @@ mod tests {
         assert_eq!(origins, vec![B256::ZERO, key(2), key(3)]);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn a_zero_origin_limited_request_must_not_carry_several_accounts() {
         let accounts = vec![
             (key(100), account(B256::repeat_byte(0xaa))),
@@ -984,7 +988,8 @@ mod tests {
 
     // Servers answering several accounts whole would send the slots below a starting slot, which
     // the first account's verification rejects, so only a single account may resume part way.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn a_resumed_request_must_carry_a_single_account() {
         let accounts = vec![
             (key(100), account(B256::repeat_byte(0xaa))),

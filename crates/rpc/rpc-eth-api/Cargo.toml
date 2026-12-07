@@ -76,6 +76,7 @@ fuzz = [
     "reth-transaction-pool/fuzz",
     "reth-trie-common/fuzz",
     "jsonrpsee-types/fuzz",
+    "jsonrpsee/fuzz",
 ]
 js-tracer = ["evm2-inspectors/js-tracer", "reth-rpc-eth-types/js-tracer"]
 account-ext = [

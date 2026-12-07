@@ -937,7 +937,8 @@ mod tests {
         assert_eq!(added.hash, hash);
     }
 
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn reorg_reinserts_a_sample_with_its_stored_mask() {
         let (transaction, all_cells) = blob_tx_without_blobs(1);
         let hash = *transaction.hash();

@@ -335,7 +335,8 @@ mod tests {
     use reth_net_nat::NatResolver;
     use std::net::{IpAddr, Ipv4Addr};
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_config_builder() {
         let mut builder = Discv4Config::builder();
         let _ = builder

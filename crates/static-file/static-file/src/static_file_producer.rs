@@ -286,7 +286,8 @@ mod tests {
         (provider_factory, db.temp_static_files_dir)
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn run() {
         let (provider_factory, _temp_static_files_dir) = setup();
 
@@ -328,7 +329,8 @@ mod tests {
     }
 
     /// Tests that a cloneable [`StaticFileProducer`] type is not susceptible to any race condition.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn only_one() {
         let (provider_factory, _temp_static_files_dir) = setup();
 

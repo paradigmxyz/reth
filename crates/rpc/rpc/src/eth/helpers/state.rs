@@ -145,7 +145,8 @@ mod tests {
         assert!(account.is_none());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_get_proof_key_cap() {
         let eth_api = noop_eth_api();
         let address = Address::random();
@@ -159,7 +160,8 @@ mod tests {
         assert_eq!(err.to_string(), "storage key count 1025 exceeds limit 1024");
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_get_multi_proof_cap() {
         let eth_api = noop_eth_api();
         let address = Address::random();

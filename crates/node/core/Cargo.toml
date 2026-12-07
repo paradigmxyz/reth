@@ -86,6 +86,9 @@ fuzz = [
     "reth-rpc-server-types/fuzz",
     "reth-tasks/fuzz",
     "reth-transaction-pool/fuzz",
+    "reth-net-banlist/fuzz",
+    "reth-discv4/fuzz",
+    "reth-network-p2p/fuzz",
 ]
 jemalloc = ["reth-cli-util/jemalloc"]
 asm-keccak = [

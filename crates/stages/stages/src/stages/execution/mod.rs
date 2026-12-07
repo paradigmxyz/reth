@@ -824,7 +824,8 @@ mod tests {
         )
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn destroyed_storage_is_materialized_without_reverts() {
         let factory = create_test_provider_factory();
         let provider = factory.database_provider_rw().unwrap();
@@ -867,7 +868,8 @@ mod tests {
         assert!(state.bundle.reverts.is_empty());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn execution_checkpoint_matches() {
         let factory = create_test_provider_factory();
 

@@ -2239,7 +2239,8 @@ mod tests {
         assert_eq!(request.headers[1].hash(), header.parent_hash);
     }
 
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn download_full_block_range_rejects_wrong_start_number() {
         let client = TestFullBlockClient::default();
         let (header, _) = insert_headers_into_client(&client, 0..5);

@@ -481,7 +481,8 @@ mod tests {
         assert_matches!(runner.validate_unwind(input), Ok(_), "unwind validation");
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn ensure_consistency_heals_to_the_highest_db_block() {
         for empty in [false, true] {
             let db = TestStageDB::default();
@@ -519,7 +520,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn ensure_consistency_heals_to_the_checkpoint_without_stored_bodies() {
         const CHECKPOINT: u64 = 10;
         for empty in [false, true] {

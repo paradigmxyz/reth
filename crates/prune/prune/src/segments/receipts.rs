@@ -168,7 +168,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn prune_legacy() {
         let mut db = TestStageDB::default();
         // Configure the factory to use database for receipts by enabling receipt pruning.

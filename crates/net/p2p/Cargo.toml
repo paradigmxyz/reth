@@ -45,6 +45,10 @@ parking_lot.workspace = true
 test-case.workspace = true
 
 [features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-network-types/fuzz",
+]
 default = ["std"]
 test-utils = [
     "reth-consensus/test-utils",

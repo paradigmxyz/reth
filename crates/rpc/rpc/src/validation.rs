@@ -1078,7 +1078,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn recover_payload_without_cache_uses_validator_override() {
         let api = ValidationApi::new(
             MockEthProvider::default(),
@@ -1244,7 +1245,8 @@ mod tests {
     /// balance-delta branch already lets one through whenever the fee recipient's balance does
     /// not fall -- but a fee recipient that merely sends a transaction of its own in the same
     /// block ends it poorer, drops through to the last-transaction fallback and is rejected.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_zero_value_bid_is_accepted_when_the_fee_recipient_spends() {
         let (provider, block, mut message) = payment_free_submission();
         message.value = U256::ZERO;

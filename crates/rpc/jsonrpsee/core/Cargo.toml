@@ -40,7 +40,11 @@ tower = { workspace = true, optional = true }
 pin-project = { workspace = true, optional = true }
 
 [features]
-fuzz = ["reth-concurrency?/fuzz", "jsonrpsee-types/fuzz"]
+fuzz = [
+    "reth-concurrency?/fuzz",
+    "jsonrpsee-types/fuzz",
+    "jsonrpsee/fuzz",
+]
 default = []
 http-helpers = ["bytes", "futures-util", "http-body", "http-body-util", "http"]
 server = [

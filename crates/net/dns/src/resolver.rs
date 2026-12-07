@@ -214,7 +214,8 @@ mod tests {
         )
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn txt_entry_joins_character_strings() {
         let entry = long_branch_entry();
         let strings = character_strings(&entry);
@@ -238,7 +239,8 @@ mod tests {
         Record::from_rdata(Name::root(), 60, RData::TXT(TXT::new(vec![entry.to_string()])))
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn find_txt_entry_skips_unrelated_records() {
         let entry = "enrtree-root:v1 e=enr-root l=link-root seq=1 sig=signature";
         let records = [

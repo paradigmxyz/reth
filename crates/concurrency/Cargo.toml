@@ -30,11 +30,13 @@ shuttle-parking_lot = { workspace = true, optional = true, features = ["send_gua
 futures = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true, features = ["rt"] }
-shuttle-tokio = { workspace = true, optional = true, features = ["rt", "macros"] }
 tokio = { workspace = true, optional = true, features = ["rt", "sync", "time", "macros"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio = { workspace = true, optional = true, features = ["rt-multi-thread"] }
+
+[target.'cfg(dst)'.dependencies]
+shuttle-tokio = { workspace = true, optional = true, features = ["rt", "macros"] }
 
 [features]
 default = ["std"]

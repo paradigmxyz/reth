@@ -1019,13 +1019,20 @@ mod tests {
         TransactionVariant, TransactionsProvider,
     };
     use std::{
-        sync::{
-            atomic::{AtomicUsize, Ordering},
-            mpsc::{self, Receiver, SyncSender},
-            Mutex,
-        },
+        sync::atomic::{AtomicUsize, Ordering},
         task::{Wake, Waker},
         time::Duration,
+    };
+
+    #[cfg(all(feature = "fuzz", dst))]
+    use reth_concurrency::sync::{
+        mpsc::{self, Receiver, SyncSender},
+        Mutex,
+    };
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    use std::sync::{
+        mpsc::{self, Receiver, SyncSender},
+        Mutex,
     };
 
     #[derive(Default)]

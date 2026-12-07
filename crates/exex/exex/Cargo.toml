@@ -80,6 +80,7 @@ fuzz = [
     "reth-concurrency/fuzz",
     "reth-evm-ethereum/fuzz",
     "reth-trie-common/fuzz",
+    "reth-db-common/fuzz",
 ]
 serde = [
     "reth-exex-types/serde",

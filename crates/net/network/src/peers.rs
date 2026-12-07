@@ -79,9 +79,9 @@ pub struct PeersManager {
     /// Tracks unwanted ips/peer ids.
     ban_list: BanList,
     /// Bounded recent-source throttle, separate from security bans.
-    incoming_ip_throttle: LruMap<IpAddr, std::time::Instant>,
+    incoming_ip_throttle: LruMap<IpAddr, reth_concurrency::sync::time::Instant>,
     /// Tracks currently backed off peers.
-    backed_off_peers: HashMap<PeerId, std::time::Instant, FbBuildHasher<64>>,
+    backed_off_peers: HashMap<PeerId, reth_concurrency::sync::time::Instant, FbBuildHasher<64>>,
     /// Interval at which to check for peers to unban and release from the backoff map.
     release_interval: Interval,
     /// How long to ban bad peers.
@@ -362,7 +362,7 @@ impl PeersManager {
         if self.ban_list.is_banned_ip(&addr) ||
             self.incoming_ip_throttle
                 .get(&addr)
-                .is_some_and(|until| *until > std::time::Instant::now())
+                .is_some_and(|until| *until > reth_concurrency::sync::time::Instant::now())
         {
             return Err(InboundConnectionError::IpBanned)
         }
@@ -536,13 +536,15 @@ impl PeersManager {
             self.ban_duration
         };
 
-        self.ban_list.ban_peer_until(peer_id, std::time::Instant::now() + ban_duration);
+        self.ban_list
+            .ban_peer_until(peer_id, reth_concurrency::sync::time::Instant::now() + ban_duration);
         self.queued_actions.push_back(PeerAction::BanPeer { peer_id });
     }
 
     /// Bans the IP temporarily with the configured ban timeout
     fn ban_ip(&mut self, ip: IpAddr) {
-        self.ban_list.ban_ip_until(ip, std::time::Instant::now() + self.ban_duration);
+        self.ban_list
+            .ban_ip_until(ip, reth_concurrency::sync::time::Instant::now() + self.ban_duration);
     }
 
     /// Rate limits recent global sources without allowing the throttle state to grow unbounded.
@@ -550,13 +552,19 @@ impl PeersManager {
         if is_global(&ip) {
             // Evict the least recently used throttle when full. Security bans are never evicted,
             // and a new source still gets throttled without blocking unrelated admissions.
-            self.incoming_ip_throttle
-                .insert(ip, std::time::Instant::now() + self.incoming_ip_throttle_duration);
+            self.incoming_ip_throttle.insert(
+                ip,
+                reth_concurrency::sync::time::Instant::now() + self.incoming_ip_throttle_duration,
+            );
         }
     }
 
     /// Temporarily puts the peer in timeout by inserting it into the backedoff peers set
-    fn backoff_peer_until(&mut self, peer_id: PeerId, until: std::time::Instant) {
+    fn backoff_peer_until(
+        &mut self,
+        peer_id: PeerId,
+        until: reth_concurrency::sync::time::Instant,
+    ) {
         trace!(target: "net::peers", ?peer_id, "backing off");
 
         if let Some(peer) = self.peers.get_mut(&peer_id) {
@@ -779,7 +787,8 @@ impl PeersManager {
                     peer.backed_off = true;
                     self.backed_off_peers.insert(
                         peer_id,
-                        std::time::Instant::now() + self.incoming_ip_throttle_duration,
+                        reth_concurrency::sync::time::Instant::now() +
+                            self.incoming_ip_throttle_duration,
                     );
                     trace!(target: "net::peers", ?peer_id, kind=?peer.kind, duration=?self.incoming_ip_throttle_duration, "backing off on gracefully closed session");
                 }
@@ -908,7 +917,8 @@ impl PeersManager {
                         // connection throttle that peer has in place, because this peer might not
                         // have us registered as a trusted peer.
                         let backoff = self.backoff_durations.low;
-                        backoff_until = Some(std::time::Instant::now() + backoff);
+                        backoff_until =
+                            Some(reth_concurrency::sync::time::Instant::now() + backoff);
                         trace!(target: "net::peers", ?peer_id, ?backoff, "backing off trusted peer");
                     } else {
                         // This backoff replaces any escalated one, so a later reset must not
@@ -1320,7 +1330,7 @@ impl PeersManager {
             return
         }
 
-        let now = std::time::Instant::now();
+        let now = reth_concurrency::sync::time::Instant::now();
 
         let candidates = self
             .peers
@@ -1343,7 +1353,7 @@ impl PeersManager {
         if candidates.is_empty() {
             return
         }
-        let peer_id = candidates[rand::rng().random_range(0..candidates.len())];
+        let peer_id = candidates[crate::rng().random_range(0..candidates.len())];
 
         trace!(target: "net::peers", ?peer_id, "rotating peer to open slot for new nodes");
 
@@ -1471,7 +1481,7 @@ impl PeersManager {
             }
 
             if self.release_interval.poll_tick(cx).is_ready() {
-                let now = std::time::Instant::now();
+                let now = reth_concurrency::sync::time::Instant::now();
                 let (_, unbanned_peers) = self.ban_list.evict(now);
 
                 for peer_id in unbanned_peers {
@@ -1725,7 +1735,7 @@ impl BackoffReason {
 fn jitter_rotation_interval(mean: Duration) -> Duration {
     let min_nanos = (mean * 3 / 5).as_nanos() as u64;
     let max_nanos = (mean * 7 / 5).as_nanos() as u64;
-    Duration::from_nanos(rand::rng().random_range(min_nanos..=max_nanos))
+    Duration::from_nanos(crate::rng().random_range(min_nanos..=max_nanos))
 }
 
 #[cfg(test)]
@@ -1787,7 +1797,7 @@ mod tests {
     fn set_connected_at(
         peers: &mut PeersManager,
         peer_id: PeerId,
-        connected_at: std::time::Instant,
+        connected_at: reth_concurrency::sync::time::Instant,
     ) {
         peers.peers.get_mut(&peer_id).expect("peer exists").connected_at = Some(connected_at);
     }
@@ -1926,8 +1936,9 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
 
-        let (_, unbanned_peers) =
-            peers.ban_list.evict(std::time::Instant::now() + Duration::from_secs(1));
+        let (_, unbanned_peers) = peers
+            .ban_list
+            .evict(reth_concurrency::sync::time::Instant::now() + Duration::from_secs(1));
         assert!(unbanned_peers.is_empty());
     }
 
@@ -2095,7 +2106,7 @@ mod tests {
             .backoff_durations
             .backoff_until(BackoffKind::Low, peer_struct.severe_backoff_counter);
 
-        let expected = std::time::Instant::now() + peers.backoff_durations.low;
+        let expected = reth_concurrency::sync::time::Instant::now() + peers.backoff_durations.low;
         assert!(backoff_timestamp <= expected);
     }
 
@@ -2111,7 +2122,7 @@ mod tests {
         // Simulate a peer that was already backed off once
         peer_struct.severe_backoff_counter = 1;
 
-        let now = std::time::Instant::now();
+        let now = reth_concurrency::sync::time::Instant::now();
 
         // Simulate the increment that happens in on_connection_failure
         peer_struct.severe_backoff_counter += 1;
@@ -2493,6 +2504,9 @@ mod tests {
 
         // unbanned after timeout
         time::sleep(ban_duration).await;
+        // Expiry uses a strict comparison; virtual time has no wall-clock overshoot.
+        #[cfg(all(feature = "fuzz", dst))]
+        time::sleep(Duration::from_nanos(1)).await;
 
         poll_fn(|cx| {
             let _ = peers.poll(cx);
@@ -3533,6 +3547,9 @@ mod tests {
 
         // After throttle duration, the backoff should be cleared
         time::sleep(throttle_duration).await;
+        // Expiry uses a strict comparison; virtual time has no wall-clock overshoot.
+        #[cfg(all(feature = "fuzz", dst))]
+        time::sleep(Duration::from_nanos(1)).await;
 
         poll_fn(|cx| {
             let _ = peers.poll(cx);
@@ -4149,7 +4166,7 @@ mod tests {
         set_connected_at(
             &mut peers,
             peer,
-            std::time::Instant::now() - Duration::from_secs(11 * 60),
+            reth_concurrency::sync::time::Instant::now() - Duration::from_secs(11 * 60),
         );
 
         time::sleep(Duration::from_millis(100)).await;
@@ -4186,7 +4203,7 @@ mod tests {
         set_connected_at(
             &mut peers,
             peer,
-            std::time::Instant::now() - Duration::from_secs(11 * 60),
+            reth_concurrency::sync::time::Instant::now() - Duration::from_secs(11 * 60),
         );
 
         time::sleep(Duration::from_millis(100)).await;
@@ -4249,7 +4266,7 @@ mod tests {
         set_connected_at(
             &mut peers,
             peer,
-            std::time::Instant::now() - Duration::from_secs(11 * 60),
+            reth_concurrency::sync::time::Instant::now() - Duration::from_secs(11 * 60),
         );
 
         time::sleep(Duration::from_millis(100)).await;
@@ -4314,7 +4331,7 @@ mod tests {
         set_connected_at(
             &mut peers,
             peer,
-            std::time::Instant::now() - Duration::from_secs(11 * 60),
+            reth_concurrency::sync::time::Instant::now() - Duration::from_secs(11 * 60),
         );
 
         time::sleep(Duration::from_millis(100)).await;
@@ -4350,7 +4367,7 @@ mod tests {
         set_connected_at(
             &mut peers,
             peer,
-            std::time::Instant::now() - Duration::from_secs(11 * 60),
+            reth_concurrency::sync::time::Instant::now() - Duration::from_secs(11 * 60),
         );
 
         time::sleep(Duration::from_millis(100)).await;
@@ -4677,13 +4694,13 @@ mod tests {
         let addr = "8.8.8.8:30303".parse::<SocketAddr>().unwrap();
         peers.add_and_connect_kind(peer_id, PeerKind::Basic, PeerAddr::from_tcp(addr), None);
         peers.peers.get_mut(&peer_id).unwrap().severe_backoff_counter = 3;
-        let before = std::time::Instant::now();
+        let before = reth_concurrency::sync::time::Instant::now();
         peers.on_outgoing_pending_session_dropped(
             &addr,
             &peer_id,
             &PendingSessionHandshakeError::Timeout,
         );
-        let after = std::time::Instant::now();
+        let after = reth_concurrency::sync::time::Instant::now();
         let until = peers.backed_off_peers[&peer_id];
         assert!(until >= before + Duration::from_secs(1));
         assert!(until <= after + Duration::from_secs(1));
@@ -4700,13 +4717,13 @@ mod tests {
             peers.peers.get_mut(&peer_id).unwrap().state = PeerConnectionState::PendingOut;
             peers.connection_info.inc_pending_out();
             let remote_addr = peers.peers[&peer_id].addr.tcp();
-            let before = std::time::Instant::now();
+            let before = reth_concurrency::sync::time::Instant::now();
             peers.on_outgoing_pending_session_dropped(
                 &remote_addr,
                 &peer_id,
                 &PendingSessionHandshakeError::Timeout,
             );
-            let after = std::time::Instant::now();
+            let after = reth_concurrency::sync::time::Instant::now();
             let until = peers.backed_off_peers[&peer_id];
             let backoff = Duration::from_secs(secs);
             assert!(until >= before + backoff && until <= after + backoff);
@@ -4751,7 +4768,8 @@ mod tests {
         let new_addr = PeerAddr::from_tcp("8.8.4.4:30303".parse().unwrap());
         peers.add_peer_kind(peer_id, None, new_addr, None);
         assert!(
-            peers.backed_off_peers[&peer_id] <= std::time::Instant::now() + Duration::from_secs(10)
+            peers.backed_off_peers[&peer_id] <=
+                reth_concurrency::sync::time::Instant::now() + Duration::from_secs(10)
         );
         assert_eq!(peers.peers[&peer_id].unauthenticated_dial_failures, 0);
 
@@ -4770,7 +4788,8 @@ mod tests {
         assert_backoff_after_failure(&mut peers, peer_id, 20);
         peers.add_trusted_peer_id(peer_id);
         assert!(
-            peers.backed_off_peers[&peer_id] <= std::time::Instant::now() + Duration::from_secs(10)
+            peers.backed_off_peers[&peer_id] <=
+                reth_concurrency::sync::time::Instant::now() + Duration::from_secs(10)
         );
 
         for (kind, trusted_id) in

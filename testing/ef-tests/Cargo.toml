@@ -31,6 +31,10 @@ fuzz = [
     "reth-transaction-pool/fuzz",
     "reth-trie/fuzz",
     "reth-concurrency/fuzz",
+    "jsonrpsee/fuzz",
+    "reth-db-common/fuzz",
+    "reth-network-p2p/fuzz",
+    "reth-trie-db/fuzz",
 ]
 ef-tests = []
 asm-keccak = [

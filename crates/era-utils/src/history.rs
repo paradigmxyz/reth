@@ -6,6 +6,7 @@ use alloy_primitives::{BlockHash, BlockNumber, Bloom, U256};
 use alloy_rlp::Decodable;
 use futures_util::{FutureExt, Stream, StreamExt};
 use reth_codecs::Compact;
+use reth_concurrency::sync::mpsc;
 use reth_db_api::{
     cursor::{DbCursorRO, DbCursorRW},
     table::Value,
@@ -38,7 +39,7 @@ use reth_storage_api::{
     BlockBodyIndicesProvider, BlockHashReader, DBProvider, DatabaseProviderFactory,
     NodePrimitivesProvider, StageCheckpointReader, StageCheckpointWriter, StorageSettingsCache,
 };
-use std::{collections::Bound, error::Error, ops::RangeBounds, sync::mpsc};
+use std::{collections::Bound, error::Error, ops::RangeBounds};
 use tracing::info;
 
 /// A decoded ERA block: header, body, and optionally its receipts.
@@ -1823,7 +1824,8 @@ mod tests {
         assert!(verify_receipts(&Header::default(), &receipts, false).is_err());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn export_rejects_status_receipt_for_post_state_root() {
         let provider = MockEthProvider::default().with_genesis_block();
         let (header, body, receipt) = block_with_one_receipt(1);

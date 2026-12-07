@@ -431,7 +431,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             // A new sample takes the custody the others were last widened to, so a custody that
             // changes back before the next poll still widens it.
             self.add_custody_columns();
-            let role = fetch_role(self.last_custody, self.fetch_probability, &mut rand::rng());
+            let role = fetch_role(self.last_custody, self.fetch_probability, &mut crate::rng());
             if matches!(role, Role::Sampler { .. }) {
                 self.metrics.sampled.increment(1);
             }
@@ -568,7 +568,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             return
         }
         self.last_custody = custody;
-        let mut rng = rand::rng();
+        let mut rng = crate::rng();
         for pending in self.pending.values_mut() {
             let sampled = pending.role;
             if let Role::Sampler { available, .. } = sampled &&
@@ -614,7 +614,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     ) -> (bool, Option<Instant>) {
         let mut queued = false;
         let mut sample_deadline: Option<Instant> = None;
-        let mut rng = rand::rng();
+        let mut rng = crate::rng();
         let now = Instant::now();
         for (&hash, pending) in &mut self.pending {
             if self.requests.len() >= MAX_INFLIGHT_REQUESTS {
@@ -1325,7 +1325,7 @@ mod tests {
             let pending = &fetcher.pending[&hash];
             assert_eq!(pending.role, Role::Provider);
             assert_eq!(pending.tx.columns(), BlobCellMask::default());
-            let candidates = pending.candidates(&mut rand::rng()).collect::<Vec<_>>();
+            let candidates = pending.candidates(&mut crate::rng()).collect::<Vec<_>>();
             assert_eq!(candidates, [(low_peer, low), (high_peer, high)]);
         }
 
@@ -1921,7 +1921,7 @@ mod tests {
         fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(1, custody);
         fetcher.on_response(hash, sampler, 1, Some(reply(hash, &cells, custody)));
         fetcher.drop_peer(&first);
-        let candidates = fetcher.pending[&hash].candidates(&mut rand::rng()).collect::<Vec<_>>();
+        let candidates = fetcher.pending[&hash].candidates(&mut crate::rng()).collect::<Vec<_>>();
         assert_eq!(candidates, [(second, extra)]);
         fetcher.pending.get_mut(&hash).unwrap().state = State::Requested(2, extra);
         fetcher.on_response(hash, second, 2, Some(reply(hash, &cells, extra)));

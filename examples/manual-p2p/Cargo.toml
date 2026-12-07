@@ -24,4 +24,7 @@ eyre.workspace = true
 [lints]
 
 [features]
-fuzz = ["reth-concurrency/fuzz"]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-discv4/fuzz",
+]

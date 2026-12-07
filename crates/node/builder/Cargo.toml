@@ -132,6 +132,9 @@ fuzz = [
     "reth-tasks/fuzz",
     "reth-tokio-util/fuzz",
     "reth-transaction-pool/fuzz",
+    "jsonrpsee/fuzz",
+    "reth-db-common/fuzz",
+    "reth-network-p2p/fuzz",
 ]
 default = []
 js-tracer = [

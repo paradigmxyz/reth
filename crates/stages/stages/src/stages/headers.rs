@@ -495,6 +495,7 @@ mod tests {
     use alloy_primitives::B256;
     use assert_matches::assert_matches;
     use futures_util::Stream;
+    use reth_concurrency::_async::time::{sleep, timeout};
     use reth_network_p2p::{
         headers::error::HeadersDownloaderResult, test_utils::TestHeaderDownloader,
     };
@@ -513,7 +514,6 @@ mod tests {
         time::Duration,
     };
     use test_runner::HeadersTestRunner;
-    use tokio::time::{sleep, timeout};
 
     mod test_runner {
         use super::*;
@@ -853,7 +853,7 @@ mod tests {
 
     /// Moves the tip a second from now, while the stage waits on its download.
     fn move_tip_later(tip_tx: watch::Sender<B256>, tip: B256) {
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             sleep(Duration::from_secs(1)).await;
             tip_tx.send_replace(tip);
         });
@@ -870,7 +870,8 @@ mod tests {
     /// A download whose target no peer serves moves to the latest tip once it stalls. A batch the
     /// downloader finished for the earlier target is dropped, since the first batch for the new
     /// target starts at it, and every batch after that first one is kept.
-    #[tokio::test(start_paused = true)]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(start_paused = true))]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(start_paused = true))]
     async fn stalled_download_moves_to_the_latest_tip() {
         let (runner, input, mut gap) = seed_scripted_gap();
         let target = gap[0].hash();
@@ -894,7 +895,8 @@ mod tests {
 
     /// Without a move, a batch that does not start at the target is kept, like a download that
     /// resumes part way down the range.
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn keeps_a_batch_below_the_target_without_a_move() {
         let (runner, input, mut gap) = seed_scripted_gap();
         let target = gap[0].hash();
@@ -910,7 +912,8 @@ mod tests {
 
     /// A target at or below the local head leaves nothing to collect, so a stall can still move
     /// the download to the latest tip.
-    #[tokio::test(start_paused = true)]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(start_paused = true))]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(start_paused = true))]
     async fn stalled_download_moves_past_a_target_below_the_head() {
         let (runner, input, gap) = seed_scripted_gap();
         let target = gap[0].hash();
@@ -944,7 +947,8 @@ mod tests {
 
     /// Each move to a new tip doubles the time until the next one, up to five minutes, so a
     /// download that is only slow gets to deliver its first batch.
-    #[tokio::test(start_paused = true)]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(start_paused = true))]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(start_paused = true))]
     async fn stall_timeout_doubles_after_each_move() {
         let (runner, input, _) = seed_scripted_gap();
         let (tip_tx, tip_rx) = watch::channel(B256::random());
@@ -963,7 +967,8 @@ mod tests {
     }
 
     /// A stalled download keeps its target while the tip stays, as there is nothing to move to.
-    #[tokio::test(start_paused = true)]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(start_paused = true))]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(start_paused = true))]
     async fn stalled_download_keeps_its_target_while_the_tip_stays() {
         let (runner, input, _) = seed_scripted_gap();
         let tip = B256::random();
@@ -975,7 +980,8 @@ mod tests {
     }
 
     /// Until a tip is set there is no target to keep, so the stage takes the first tip at once.
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn takes_the_first_tip_without_a_stall() {
         let (runner, input, gap) = seed_scripted_gap();
         let target = gap[0].hash();
@@ -992,7 +998,8 @@ mod tests {
 
     /// A stalled download that has received headers keeps its target, since the stage could only
     /// drop them by restarting the downloader as well.
-    #[tokio::test(start_paused = true)]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(start_paused = true))]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(start_paused = true))]
     async fn stalled_download_keeps_a_target_it_has_headers_for() {
         let (runner, input, mut gap) = seed_scripted_gap();
         let target = gap[0].hash();

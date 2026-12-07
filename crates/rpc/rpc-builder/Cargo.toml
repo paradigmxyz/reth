@@ -112,4 +112,6 @@ fuzz = [
     "reth-tokio-util/fuzz",
     "reth-transaction-pool/fuzz",
     "reth-trie-common/fuzz",
+    "jsonrpsee/fuzz",
+    "reth-db-common/fuzz",
 ]

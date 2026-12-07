@@ -2800,7 +2800,8 @@ mod tests {
         (transactions, network)
     }
 
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn blob_fetcher_samples_the_custody_set_on_the_network_handle() {
         let (mut manager, _network) = new_eth_tx_manager(OkValidator::default()).await;
         let custody = BlobCellMask::from_bits(0b1111 << 70);
@@ -3968,7 +3969,8 @@ mod tests {
         assert!(propagated.is_empty());
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(flavor = "multi_thread"))]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(flavor = "multi_thread"))]
     async fn broadcast_announces_blob_transactions_from_the_pool() {
         let sidecar = BlobTransactionSidecarEip7594::new(
             vec![Blob::default()],

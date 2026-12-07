@@ -347,7 +347,8 @@ mod tests {
         assert_eq!(*client.priorities(), [Priority::Normal, Priority::High, Priority::High]);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn a_request_without_hashes_is_rejected_before_submission() {
         let client = Arc::new(TestSnapClient::new(std::iter::empty()));
         let mut empty = request(&[code(1)]);

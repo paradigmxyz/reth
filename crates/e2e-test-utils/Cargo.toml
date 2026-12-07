@@ -106,6 +106,9 @@ fuzz = [
     "reth-trie/fuzz",
     "reth-transaction-pool/fuzz",
     "reth-concurrency/fuzz",
+    "reth-db-common/fuzz",
+    "reth-network-p2p/fuzz",
+    "reth-trie-db/fuzz",
 ]
 default = ["chain-import"]
 # Chain import setup (`setup_import`, `Setup::apply_with_import`). It launches an `EthereumNode`

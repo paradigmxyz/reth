@@ -1905,7 +1905,8 @@ mod tests {
         assert_eq!(nonces(&pool.get_transactions_by_sender(sender)), [0, 1, 9]);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn subscribe_transaction_events_without_pool_residency() {
         let test_pool = testing_pool();
         let pool = &test_pool.pool;
@@ -1922,7 +1923,8 @@ mod tests {
         assert_eq!(events.next().now_or_never(), Some(Some(TransactionEvent::Pending)));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn queued_insertion_notifies_older_promotions() {
         let test_pool = testing_pool();
         let pool = &test_pool.pool;
@@ -2005,7 +2007,8 @@ mod tests {
         assert!(events.next().now_or_never().is_none());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn queued_insertion_promotions_respect_propagation_filter() {
         let test_pool = testing_pool();
         let pool = &test_pool.pool;
@@ -2054,7 +2057,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn pending_insertion_notifies_older_promotions() {
         let test_pool = testing_pool();
         let pool = &test_pool.pool;
@@ -2081,7 +2085,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_discard_blobs_on_blob_tx_eviction() {
         // A zero blob, whose commitment and proof are the point at infinity, is a valid sidecar
         // that doesn't need the KZG trusted setup.
@@ -2148,7 +2153,8 @@ mod tests {
         assert_eq!(*test_pool.blob_store(), blob_store);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_auths_stored_in_identifiers() {
         // Create a test pool with default configuration.
         let test_pool = &TestPoolBuilder::default().with_config(Default::default()).pool;
@@ -2172,7 +2178,8 @@ mod tests {
         assert_eq!(identifiers.sender_id(&auth), Some(SenderId::from(1)));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn sender_queries_do_not_allocate_ids_for_unknown_addresses() {
         let test_pool = &TestPoolBuilder::default().with_config(Default::default()).pool;
         let sender = Address::repeat_byte(9);
@@ -2188,7 +2195,8 @@ mod tests {
         assert_eq!(test_pool.sender_id(&sender), None);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn sampled_blob_tx_stores_only_its_cells() {
         let mask = BlobCellMask::from_bits(0b11 | 1 << 100);
         let cells = BlobTransactionCellSidecar::new(
@@ -2287,7 +2295,8 @@ mod tests {
         assert_eq!(pool.blob_store().get(hash).unwrap(), Some(Arc::new(sidecar)));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_pooled_transaction_elements_without_blobs() {
         let sidecar = BlobTransactionSidecarVariant::Eip7594(BlobTransactionSidecarEip7594::new(
             vec![Blob::repeat_byte(1)],
@@ -2377,7 +2386,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn rejected_subscriptions_preserve_live_subscriber() {
         let pool = testing_pool();
         let transaction = MockTransaction::eip1559();
@@ -2418,7 +2428,8 @@ mod tests {
         assert!(!pool.pool.has_event_listeners());
     }
 
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn rejected_subscriptions_discarded_on_insert_are_removed() {
         let pool = TestPoolBuilder::default().with_config(PoolConfig {
             pending_limit: SubPoolLimit::new(0, usize::MAX),

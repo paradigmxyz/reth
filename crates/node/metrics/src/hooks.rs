@@ -321,7 +321,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn background_collections_do_not_overlap() {
         let runtime = Runtime::test();
         let active = Arc::new(AtomicUsize::new(0));
@@ -360,7 +361,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn panicking_background_hook_does_not_block_collection() {
         let runtime = Runtime::test();
         let collections = Arc::new(AtomicUsize::new(0));

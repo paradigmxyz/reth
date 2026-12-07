@@ -60,4 +60,5 @@ fuzz = [
     "reth-trie/fuzz",
     "reth-concurrency/fuzz",
     "reth-evm-ethereum/fuzz",
+    "jsonrpsee/fuzz",
 ]

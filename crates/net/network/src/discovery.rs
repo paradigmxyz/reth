@@ -6,7 +6,7 @@ use crate::{
 };
 use enr::Enr;
 use futures::{FutureExt, StreamExt};
-use reth_concurrency::_async::task::JoinHandle;
+use reth_concurrency::{_async::task::JoinHandle, sync::time::Instant};
 use reth_discv4::{DiscoveryUpdate, Discv4, Discv4Config};
 use reth_discv5::{DiscoveredPeer, Discv5};
 use reth_dns_discovery::{
@@ -25,7 +25,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{ready, Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{net::UdpSocket, sync::mpsc};
 use tokio_stream::{wrappers::ReceiverStream, Stream};

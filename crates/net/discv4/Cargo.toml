@@ -49,6 +49,11 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 reth-tracing.workspace = true
 
 [features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-net-banlist/fuzz",
+    "reth-net-nat/fuzz",
+]
 default = ["serde"]
 serde = [
     "dep:serde",

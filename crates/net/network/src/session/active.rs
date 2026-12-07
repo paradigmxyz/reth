@@ -1,7 +1,7 @@
 //! Represents an established session.
 
 use core::sync::atomic::Ordering;
-use reth_concurrency::_async::time;
+use reth_concurrency::{_async::time, sync::time::Instant};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -12,7 +12,7 @@ use std::{
         Arc,
     },
     task::{ready, Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use crate::{

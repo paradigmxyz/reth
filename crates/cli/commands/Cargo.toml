@@ -139,6 +139,10 @@ fuzz = [
     "reth-node-events/fuzz",
     "reth-node-metrics/fuzz",
     "reth-ethereum-cli/fuzz",
+    "reth-db-common/fuzz",
+    "reth-discv4/fuzz",
+    "reth-network-p2p/fuzz",
+    "reth-trie-db/fuzz",
 ]
 arbitrary = [
     "secp256k1/arbitrary",

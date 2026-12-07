@@ -51,6 +51,7 @@ fuzz = [
     "reth-tasks/fuzz",
     "reth-concurrency/fuzz",
     "reth-node-ethereum/fuzz",
+    "reth-discv4/fuzz",
 ]
 serde = [
     "dep:serde",

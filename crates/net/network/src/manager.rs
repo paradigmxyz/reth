@@ -1414,7 +1414,8 @@ mod tests {
         assert_eq!(f64::from_bits(total_pending.load(Ordering::Relaxed)), 0.0);
     }
 
-    #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
     async fn queued_disconnect_only_closes_its_target_session() {
         let config = || {
             NetworkConfigBuilder::<EthNetworkPrimitives>::new(

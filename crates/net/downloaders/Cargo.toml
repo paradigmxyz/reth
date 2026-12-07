@@ -78,6 +78,7 @@ fuzz = [
     "reth-concurrency/fuzz",
     "reth-trie-common/fuzz",
     "reth-provider/fuzz",
+    "reth-network-p2p/fuzz",
 ]
 default = []
 file-client = ["dep:async-compression", "dep:itertools"]

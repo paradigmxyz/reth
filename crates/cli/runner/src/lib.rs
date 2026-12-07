@@ -20,7 +20,10 @@ use std::{
     pin::{pin, Pin},
     time::Duration,
 };
-use tracing::{debug, error, info};
+use tracing::{debug, error};
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use tracing::info;
 
 /// Executes CLI commands.
 ///
@@ -336,41 +339,48 @@ where
     F: Future<Output = Result<(), E>>,
     E: Send + Sync + 'static + From<std::io::Error>,
 {
-    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(all(feature = "fuzz", dst))]
+    return fut.await;
 
-    #[cfg(unix)]
+    #[cfg(not(all(feature = "fuzz", dst)))]
     {
-        let mut stream = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        let sigterm = stream.recv();
-        let sigterm = pin!(sigterm);
-        let ctrl_c = pin!(ctrl_c);
-        let fut = pin!(fut);
+        let ctrl_c = tokio::signal::ctrl_c();
 
-        reth_concurrency::_async::select! {
-            _ = ctrl_c => {
-                info!(target: "reth::cli", "Received ctrl-c");
-            },
-            _ = sigterm => {
-                info!(target: "reth::cli", "Received SIGTERM");
-            },
-            res = fut => res?,
+        #[cfg(unix)]
+        {
+            let mut stream =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            let sigterm = stream.recv();
+            let sigterm = pin!(sigterm);
+            let ctrl_c = pin!(ctrl_c);
+            let fut = pin!(fut);
+
+            reth_concurrency::_async::select! {
+                _ = ctrl_c => {
+                    info!(target: "reth::cli", "Received ctrl-c");
+                },
+                _ = sigterm => {
+                    info!(target: "reth::cli", "Received SIGTERM");
+                },
+                res = fut => res?,
+            }
         }
-    }
 
-    #[cfg(not(unix))]
-    {
-        let ctrl_c = pin!(ctrl_c);
-        let fut = pin!(fut);
+        #[cfg(not(unix))]
+        {
+            let ctrl_c = pin!(ctrl_c);
+            let fut = pin!(fut);
 
-        reth_concurrency::_async::select! {
-            _ = ctrl_c => {
-                info!(target: "reth::cli", "Received ctrl-c");
-            },
-            res = fut => res?,
+            reth_concurrency::_async::select! {
+                _ = ctrl_c => {
+                    info!(target: "reth::cli", "Received ctrl-c");
+                },
+                res = fut => res?,
+            }
         }
-    }
 
-    Ok(())
+        Ok(())
+    }
 }
 
 /// Default timeout for waiting on the tokio runtime to shut down.

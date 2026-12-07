@@ -605,7 +605,8 @@ mod tests {
         assert!(witness.keys.contains(&Bytes::copy_from_slice(B256::from(slot).as_slice())));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_validate_bundle_state_matching() {
         let (hook, output_dir, _temp_dir) = create_test_hook();
         for state in [BundleState::default(), create_bundle_state()] {
@@ -614,7 +615,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_validate_bundle_state_mismatch() {
         let (hook, output_dir, _temp_dir) = create_test_hook();
         let original_state = create_bundle_state();
@@ -660,7 +662,8 @@ mod tests {
         TrieUpdates { account_nodes, removed_nodes, storage_tries: HashMap::default() }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_validate_state_root_and_trie_with_trie_updates() {
         let (hook, output_dir, _temp_dir) = create_test_hook();
         let bundle_state = create_bundle_state();
@@ -687,7 +690,8 @@ mod tests {
         assert!(output_dir.join(format!("{block_prefix}.trie_updates.re_executed.json")).exists());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_validate_bundle_state_with_different_contract_counts() {
         let (hook, output_dir, _temp_dir) = create_test_hook();
         let state1 = create_bundle_state();
@@ -709,7 +713,8 @@ mod tests {
         assert!(diff_file.exists());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_save_diff() {
         let (hook, _output_dir, _temp_dir) = create_test_hook();
         for (new, expected) in [(1, ""), (2, "--- original\n+++ new\n@@ -1 +1 @@\n-1\n+2\n")] {
@@ -718,7 +723,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_validate_state_root_and_trie_without_trie_updates() {
         let (hook, output_dir, _temp_dir) = create_test_hook();
         let bundle_state = create_bundle_state();
@@ -740,7 +746,8 @@ mod tests {
         assert_eq!(output_dir.read_dir().unwrap().count(), 0);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_save_diff_large_bundle_state() {
         const ACCOUNTS: usize = 3_000;
         let (hook, _output_dir, _temp_dir) = create_test_hook();

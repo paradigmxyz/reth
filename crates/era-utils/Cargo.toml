@@ -63,4 +63,5 @@ fuzz = [
     "reth-etl/fuzz",
     "reth-provider/fuzz",
     "reth-concurrency/fuzz",
+    "reth-db-common/fuzz",
 ]

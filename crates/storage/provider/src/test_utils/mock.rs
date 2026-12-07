@@ -18,9 +18,12 @@ use alloy_primitives::{
     map::{AddressMap, B256Map, HashMap},
     Address, BlockHash, BlockNumber, Bytes, StorageKey, StorageValue, TxHash, TxNumber, B256, U256,
 };
+#[cfg(not(all(feature = "fuzz", dst)))]
 use parking_lot::Mutex;
 use reth_chain_state::{CanonStateNotifications, CanonStateSubscriptions, ExecutedBlock};
 use reth_chainspec::{ChainInfo, EthChainSpec};
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::parking_lot::Mutex;
 use reth_db::transaction::DbTx;
 use reth_db_api::{
     mock::{DatabaseMock, TxMock},
@@ -1406,7 +1409,8 @@ mod tests {
     use alloy_primitives::BlockHash;
     use reth_ethereum_primitives::Receipt;
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_mock_provider_receipts() {
         let provider = MockEthProvider::<EthPrimitives>::new();
 
@@ -1437,7 +1441,8 @@ mod tests {
         assert_eq!(empty_range, Vec::<Vec<Receipt>>::new());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_mock_provider_receipts_multiple_blocks() {
         let provider = MockEthProvider::<EthPrimitives>::new();
 

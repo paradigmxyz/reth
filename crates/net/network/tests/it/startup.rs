@@ -185,7 +185,8 @@ async fn test_node_record_address_with_nat_disable_discovery() {
     assert_eq!(record.address, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(flavor = "multi_thread"))]
+#[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(flavor = "multi_thread"))]
 async fn test_unsupported_protocol_version() {
     let builder = NetworkConfigBuilder::eth(rng_secret_key(), Runtime::test())
         .disable_discovery()

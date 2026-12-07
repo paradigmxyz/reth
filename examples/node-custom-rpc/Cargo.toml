@@ -21,4 +21,7 @@ alloy-rpc-client = { workspace = true, features = ["reqwest", "ws"] }
 [lints]
 
 [features]
-fuzz = ["reth-concurrency/fuzz"]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "jsonrpsee/fuzz",
+]

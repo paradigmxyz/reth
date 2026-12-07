@@ -33,4 +33,4 @@ jsonrpsee = { path = "../jsonrpsee", features = ["server", "macros"] }
 tokio = { workspace = true, features = ["rt", "macros"] }
 
 [features]
-fuzz = []
+fuzz = ["jsonrpsee/fuzz"]

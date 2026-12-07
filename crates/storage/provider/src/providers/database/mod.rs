@@ -1096,13 +1096,15 @@ mod tests {
     use reth_testing_utils::generators::{self, random_block, random_header, BlockParams};
     use std::{ops::RangeInclusive, sync::Arc};
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn common_history_provider() {
         let factory = create_test_provider_factory();
         let _ = factory.latest();
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn default_chain_info() {
         let factory = create_test_provider_factory();
         let provider = factory.provider().unwrap();
@@ -1112,7 +1114,8 @@ mod tests {
         assert_eq!(chain_info.best_hash, B256::ZERO);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn provider_flow() {
         let factory = create_test_provider_factory();
         let provider = factory.provider().unwrap();
@@ -1122,7 +1125,8 @@ mod tests {
         provider.block_hash(0).unwrap();
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn provider_factory_with_database_path() {
         let chain_spec = ChainSpecBuilder::mainnet().build();
         let (_static_dir, static_dir_path) = create_test_static_files_dir();
@@ -1277,7 +1281,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn header_sync_gap_lookup() {
         let factory = create_test_provider_factory();
         let provider = factory.provider_rw().unwrap();
@@ -1308,7 +1313,8 @@ mod tests {
         assert_eq!(local_head, head);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn anchored_static_files_resume_after_the_pivot() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
@@ -1322,7 +1328,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn anchored_static_files_expire_history_below_the_pivot() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
@@ -1341,7 +1348,8 @@ mod tests {
         assert_eq!(static_files.earliest_history_height(), 10);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn anchoring_static_files_requires_storage_v2() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v1());
@@ -1354,7 +1362,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn rejected_unwind_below_the_anchor_leaves_the_database_untouched() {
         for segment in StaticFileSegment::iter().filter(|segment| !segment.is_headers()) {
             let factory = create_test_provider_factory();
@@ -1391,7 +1400,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn a_sync_the_database_cannot_continue_is_refused() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
@@ -1433,7 +1443,8 @@ mod tests {
         assert!(factory.database_provider_ro().unwrap().ensure_sync_mode(false).is_ok());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn the_legacy_layout_refuses_snap_until_execution_passes_genesis() {
         // Databases from before stored settings fall back to the legacy layout.
         let factory = create_test_provider_factory_with_genesis_block_number(5);
@@ -1469,7 +1480,8 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn a_database_without_an_execution_checkpoint_needs_the_snap_layout() {
         // Startup checks run after genesis, so a missing checkpoint counts as nothing executed.
         let factory = create_test_provider_factory();
@@ -1482,7 +1494,8 @@ mod tests {
         assert!(factory.database_provider_ro().unwrap().ensure_sync_mode(true).is_ok());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn receipt_availability_preserves_prune_checkpoints() {
         let moved = PruneCheckpoint {
             block_number: Some(7),
@@ -1527,7 +1540,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn receipt_availability_requires_body_indices() {
         let stored = PruneCheckpoint {
             block_number: Some(7),

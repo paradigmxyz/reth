@@ -619,7 +619,8 @@ mod tests {
         assert_eq!(*client.priorities(), [Priority::Normal, Priority::High, Priority::High]);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn requests_that_cannot_be_authenticated_are_rejected_before_submission() {
         let headers = headers(&[Some(bal())]);
         let client = Arc::new(TestSnapClient::new(std::iter::empty()));

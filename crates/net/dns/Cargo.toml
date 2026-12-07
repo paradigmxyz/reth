@@ -51,6 +51,10 @@ reth-tracing.workspace = true
 rand.workspace = true
 
 [features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-tokio-util/fuzz",
+]
 serde = [
     "dep:serde",
     "dep:serde_with",

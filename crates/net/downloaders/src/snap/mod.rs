@@ -386,7 +386,8 @@ mod tests {
         AccountRangeDownloader::new(client, request, Runtime::test())
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn verifies_and_decodes_without_an_ambient_runtime() {
         let accounts = vec![(key(1), account(7)), (key(2), account(8))];
         let root_hash = root(&accounts);
@@ -402,7 +403,7 @@ mod tests {
         let client = Arc::new(TestSnapClient::new([response(peer, message)]));
 
         let downloader = downloader(Arc::clone(&client), request(root_hash)).unwrap();
-        let outcome = futures::executor::block_on(downloader).unwrap();
+        let outcome = reth_concurrency::_async::block_on(downloader).unwrap();
 
         assert_eq!(
             outcome,
@@ -519,7 +520,8 @@ mod tests {
         assert_eq!(batch.range(1..3), None);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn invalid_request_range_is_rejected_before_submission() {
         let client = Arc::new(TestSnapClient::new(std::iter::empty()));
         let mut request = request(B256::repeat_byte(0x11));

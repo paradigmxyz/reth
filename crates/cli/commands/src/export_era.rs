@@ -205,7 +205,8 @@ mod tests {
     use reth_db::models::StoredBlockBodyIndices;
     use reth_provider::test_utils::MockEthProvider;
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn checks_only_transactions_in_the_pre_byzantium_part_of_the_range() {
         let provider = MockEthProvider::default().with_genesis_block();
         // Only block 2 has a transaction. Block 3 is the last available block.

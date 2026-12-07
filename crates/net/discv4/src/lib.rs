@@ -41,9 +41,12 @@ use enr::Enr;
 use itertools::Itertools;
 use parking_lot::Mutex;
 use proto::{EnrRequest, EnrResponse};
-use reth_concurrency::_async::{
-    task::{JoinHandle, JoinSet},
-    time::Interval,
+use reth_concurrency::{
+    _async::{
+        task::{JoinHandle, JoinSet},
+        time::Interval,
+    },
+    sync::time::Instant,
 };
 use reth_ethereum_forks::ForkId;
 use reth_network_peers::{pk2id, PeerId};
@@ -57,7 +60,7 @@ use std::{
     rc::Rc,
     sync::Arc,
     task::{ready, Context, Poll},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     net::UdpSocket,
@@ -2941,7 +2944,8 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(IngressEvent::Packet(_, _))));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_ip_counters_are_bounded() {
         let mut cache = ReceiveCache::default();
         let tick = MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP / 2;
@@ -3126,7 +3130,8 @@ mod tests {
         assert_eq!(&buf[..read], b"v6");
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_enr_forkid_entry_decode() {
         let raw: [u8; 8] = [0xc7, 0xc6, 0x84, 0xdc, 0xe9, 0x6c, 0x2d, 0x80];
         let decoded = EnrForkIdEntry::decode(&mut &raw[..]).unwrap();
@@ -3136,7 +3141,8 @@ mod tests {
         assert_eq!(expected, decoded);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_enr_forkid_entry_encode() {
         let original = EnrForkIdEntry {
             fork_id: ForkId { hash: ForkHash([0xdc, 0xe9, 0x6c, 0x2d]), next: 0 },
@@ -3184,7 +3190,8 @@ mod tests {
         assert!(service.pending_enr_requests.contains_key(&id));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_local_rotator() {
         let id = PeerId::random();
         let mut rotator = LookupTargetRotator::local_only();
@@ -3192,7 +3199,8 @@ mod tests {
         assert_eq!(rotator.next(&id), id);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_rotator() {
         let id = PeerId::random();
         let mut rotator = LookupTargetRotator::default();
@@ -3928,7 +3936,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_insert() {
         let local_node_record = rng_record(&mut rand::rng());
         let mut kbuckets: KBucketsTable<NodeKey, NodeEntry> = KBucketsTable::new(
