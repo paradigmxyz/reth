@@ -647,7 +647,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn syncing_skips_storage_history_scan() -> eyre::Result<()> {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v1());
