@@ -139,7 +139,8 @@ pub const PENDING_TX_LISTENER_BUFFER_SIZE: usize = 2048;
 /// Bound on number of new transactions from `reth_network::TransactionsManager` to buffer.
 pub const NEW_TX_LISTENER_BUFFER_SIZE: usize = 1024;
 
-/// Maximum number of blobs whose sidecars are read for one eth/72 response.
+/// Blobs after which one eth/72 response reads no more sidecars. The transaction that crosses it
+/// is still read, so a response can read a few more.
 pub const MAX_SIDECAR_BLOBS_SERVE: usize = 128;
 
 const BLOB_SIDECAR_LISTENER_BUFFER_SIZE: usize = 512;
@@ -441,7 +442,7 @@ where
                 let Some(hashes) = transaction.transaction.blob_versioned_hashes()
             {
                 if blobs >= MAX_SIDECAR_BLOBS_SERVE {
-                    continue
+                    break
                 }
                 blobs += hashes.len();
             }
@@ -1818,11 +1819,15 @@ impl<T: PoolTransaction> OnNewCanonicalStateOutcome<T> {
 mod tests {
     use super::*;
     use crate::{
-        blobstore::{BlobTransactionCellSidecar, DiskFileBlobStore, InMemoryBlobStore},
+        blobstore::{
+            BlobStoreCleanupStat, BlobStoreError, BlobTransactionCellSidecar, DiskFileBlobStore,
+            InMemoryBlobStore,
+        },
         identifier::SenderId,
+        noop::MockTransactionValidator,
         test_utils::{
-            testing_pool, MockTransaction, MockTransactionFactory, OkValidator, TestPool,
-            TestPoolBuilder,
+            testing_pool, MockOrdering, MockTransaction, MockTransactionFactory, OkValidator,
+            TestPool, TestPoolBuilder,
         },
         CoinbaseTipOrdering, EthPooledTransaction, SubPoolLimit, TransactionPool,
         TransactionPoolExt,
@@ -1832,7 +1837,10 @@ mod tests {
     };
     use alloy_eips::{
         eip1559::MIN_PROTOCOL_BASE_FEE,
-        eip4844::{Blob, BlobTransactionSidecar, Bytes48, BYTES_PER_BLOB},
+        eip4844::{
+            Blob, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1, BlobTransactionSidecar,
+            Bytes48, BYTES_PER_BLOB,
+        },
         eip7594::{
             BlobCellMask, BlobSidecarEncoding, BlobTransactionSidecarEip7594,
             BlobTransactionSidecarVariant, Cell, CELLS_PER_EXT_BLOB, MAX_BLOBS_PER_TX_FUSAKA,
@@ -1841,7 +1849,122 @@ mod tests {
     use alloy_primitives::{Signature, U256};
     use futures_util::{FutureExt, StreamExt};
     use reth_ethereum_primitives::PooledTransactionVariant;
+    use std::sync::atomic::AtomicUsize;
     use tokio::sync::mpsc::error::TryRecvError;
+
+    // Counts the sidecars read for responses without blobs.
+    #[derive(Debug, Default)]
+    struct CountingBlobStore {
+        inner: InMemoryBlobStore,
+        reads: AtomicUsize,
+    }
+
+    impl BlobStore for CountingBlobStore {
+        fn insert(&self, tx: B256, data: PooledBlobSidecar) -> Result<(), BlobStoreError> {
+            self.inner.insert(tx, data)
+        }
+
+        fn insert_all(&self, txs: Vec<(B256, PooledBlobSidecar)>) -> Result<(), BlobStoreError> {
+            self.inner.insert_all(txs)
+        }
+
+        fn delete(&self, tx: B256) -> Result<(), BlobStoreError> {
+            self.inner.delete(tx)
+        }
+
+        fn delete_all(&self, txs: Vec<B256>) -> Result<(), BlobStoreError> {
+            self.inner.delete_all(txs)
+        }
+
+        fn cleanup(&self) -> BlobStoreCleanupStat {
+            self.inner.cleanup()
+        }
+
+        fn get(
+            &self,
+            tx: B256,
+        ) -> Result<Option<Arc<BlobTransactionSidecarVariant>>, BlobStoreError> {
+            self.inner.get(tx)
+        }
+
+        fn get_without_blobs(
+            &self,
+            tx: B256,
+        ) -> Result<Option<BlobTransactionSidecarEip7594>, BlobStoreError> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            self.inner.get_without_blobs(tx)
+        }
+
+        fn contains(&self, tx: B256) -> Result<bool, BlobStoreError> {
+            self.inner.contains(tx)
+        }
+
+        fn get_all(
+            &self,
+            txs: Vec<B256>,
+        ) -> Result<Vec<(B256, Arc<BlobTransactionSidecarVariant>)>, BlobStoreError> {
+            self.inner.get_all(txs)
+        }
+
+        fn get_exact(
+            &self,
+            txs: Vec<B256>,
+        ) -> Result<Vec<Arc<BlobTransactionSidecarVariant>>, BlobStoreError> {
+            self.inner.get_exact(txs)
+        }
+
+        fn get_by_versioned_hashes_v1(
+            &self,
+            versioned_hashes: &[B256],
+        ) -> Result<Vec<Option<BlobAndProofV1>>, BlobStoreError> {
+            self.inner.get_by_versioned_hashes_v1(versioned_hashes)
+        }
+
+        fn get_by_versioned_hashes_v2(
+            &self,
+            versioned_hashes: &[B256],
+        ) -> Result<Option<Vec<BlobAndProofV2>>, BlobStoreError> {
+            self.inner.get_by_versioned_hashes_v2(versioned_hashes)
+        }
+
+        fn get_by_versioned_hashes_v3(
+            &self,
+            versioned_hashes: &[B256],
+        ) -> Result<Vec<Option<BlobAndProofV2>>, BlobStoreError> {
+            self.inner.get_by_versioned_hashes_v3(versioned_hashes)
+        }
+
+        fn get_by_versioned_hashes_v4(
+            &self,
+            versioned_hashes: &[B256],
+            cell_mask: BlobCellMask,
+        ) -> Result<Vec<Option<BlobCellsAndProofsV1>>, BlobStoreError> {
+            self.inner.get_by_versioned_hashes_v4(versioned_hashes, cell_mask)
+        }
+
+        fn has_versioned_hashes(
+            &self,
+            versioned_hashes: &[B256],
+        ) -> Result<Vec<bool>, BlobStoreError> {
+            self.inner.has_versioned_hashes(versioned_hashes)
+        }
+
+        fn get_cells(
+            &self,
+            tx_hash: TxHash,
+            cell_mask: BlobCellMask,
+        ) -> Result<Option<Vec<Cell>>, BlobStoreError> {
+            self.inner.get_cells(tx_hash, cell_mask)
+        }
+
+        fn data_size_hint(&self) -> Option<usize> {
+            self.inner.data_size_hint()
+        }
+
+        fn blobs_len(&self) -> usize {
+            self.inner.blobs_len()
+        }
+    }
 
     /// Inserts a transaction with an explicit validator snapshot, without running maintenance.
     fn insert_with_state_nonce(pool: &TestPool, nonce: u64, state_nonce: u64, propagate: bool) {
@@ -2392,10 +2515,10 @@ mod tests {
     }
 
     #[test]
-    fn pooled_transaction_elements_without_blobs_skip_blob_txs_past_cap() {
+    fn pooled_transaction_elements_without_blobs_stop_reading_at_cap() {
         let blobs = MAX_BLOBS_PER_TX_FUSAKA as usize;
         let commitments = (0..blobs as u8).map(Bytes48::repeat_byte).collect::<Vec<_>>();
-        // Legacy sidecars are read but can't be served without blobs.
+        // A legacy sidecar is read but can't be served without blobs.
         let legacy = BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar::new(
             vec![Blob::repeat_byte(1); blobs],
             commitments.clone(),
@@ -2406,10 +2529,15 @@ mod tests {
             commitments,
             vec![Bytes48::repeat_byte(3); blobs * CELLS_PER_EXT_BLOB],
         ));
-        let test_pool = &TestPoolBuilder::default().pool;
+        let pool = PoolInner::new(
+            MockTransactionValidator::default(),
+            MockOrdering::default(),
+            CountingBlobStore::default(),
+            Default::default(),
+        );
         let add = |transaction: ValidTransaction<MockTransaction>| {
             let hash = *transaction.hash();
-            test_pool.add_transactions(
+            pool.add_transactions(
                 TransactionOrigin::External,
                 [TransactionValidationOutcome::Valid {
                     balance: U256::from(1_000),
@@ -2428,26 +2556,23 @@ mod tests {
                 Some(PooledBlobSidecar::from(sidecar.clone())),
             ))
         };
-        let mut hashes = (0..MAX_SIDECAR_BLOBS_SERVE.div_ceil(blobs))
-            .map(|_| with_sidecar(&legacy))
-            .collect::<Vec<_>>();
-        hashes.push(with_sidecar(&sidecar));
-        let plain = add(ValidTransaction::new(MockTransaction::eip1559(), None));
-        hashes.push(plain);
+        let read = MAX_SIDECAR_BLOBS_SERVE.div_ceil(blobs);
+        let mut hashes = vec![with_sidecar(&legacy)];
+        hashes.extend((1..=read).map(|_| with_sidecar(&sidecar)));
+        hashes.push(add(ValidTransaction::new(MockTransaction::eip1559(), None)));
 
-        let served = |encoding| {
-            test_pool
-                .get_pooled_transaction_elements(
-                    hashes.clone(),
-                    GetPooledTransactionLimit::None,
-                    encoding,
-                )
-                .iter()
-                .map(|tx| *tx.hash())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(served(BlobSidecarEncoding::WithoutBlobs), [plain]);
-        assert_eq!(served(BlobSidecarEncoding::WithBlobs), hashes);
+        let served = pool
+            .get_pooled_transaction_elements(
+                hashes.clone(),
+                GetPooledTransactionLimit::None,
+                BlobSidecarEncoding::WithoutBlobs,
+            )
+            .iter()
+            .map(|tx| *tx.hash())
+            .collect::<Vec<_>>();
+        // The response stops at the cap, so it stays a prefix the fetcher reads as truncated.
+        assert_eq!(served, hashes[1..read]);
+        assert_eq!(pool.blob_store().reads.load(Ordering::Relaxed), read);
     }
 
     #[tokio::test]
