@@ -859,6 +859,19 @@ fn forkchoice_notifies_active_backfill_of_a_new_head() {
         ));
         assert!(harness.from_tree_rx.try_recv().is_err());
     }
+
+    // No run starts for a block the node already has, so it is no target to move to.
+    harness.provider.add_header(finalized, Default::default());
+    assert!(harness.tree.validate_forkchoice_state(state).unwrap().is_some());
+    assert!(matches!(
+        harness.from_tree_rx.try_recv().unwrap(),
+        EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { head: target, backfill_target })
+            if target == head && backfill_target.is_zero()
+    ));
+    assert!(matches!(
+        harness.from_tree_rx.try_recv().unwrap(),
+        EngineApiEvent::BackfillAction(BackfillAction::UpdateFinalized(hash)) if hash == finalized
+    ));
 }
 
 #[reth_concurrency::test]

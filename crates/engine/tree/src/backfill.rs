@@ -74,6 +74,7 @@ pub enum BackfillAction {
         head: B256,
         /// The target the engine would start the next run with: the head on the op stack, the
         /// finalized block otherwise, or the head while the forkchoice has no finalized block.
+        /// Zero if the node already has that block, as no run starts for it.
         backfill_target: B256,
     },
     /// Reports the new finalized block, which a backfill may anchor irreversible work to.

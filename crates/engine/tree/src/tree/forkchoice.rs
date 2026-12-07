@@ -117,7 +117,13 @@ where
                 // Without finality a run starts at the head (optimistic sync), so it follows the
                 // head too.
                 let target = self.backfill_target_hash(state);
-                let backfill_target = if target.is_zero() { state.head_block_hash } else { target };
+                let mut backfill_target =
+                    if target.is_zero() { state.head_block_hash } else { target };
+                // The engine starts no run for a block the node already has, so a running one
+                // keeps its target.
+                if self.provider.header_by_hash_or_number(backfill_target.into())?.is_some() {
+                    backfill_target = B256::ZERO;
+                }
                 self.send_event(EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets {
                     head: state.head_block_hash,
                     backfill_target,
