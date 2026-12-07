@@ -1,9 +1,9 @@
 # Nightly (and on-demand) workflow to update evm2.
 #
-# Bumps the workspace evm2 dependencies to a given alloy-rs/evm2 git rev (`rev` input) or crates.io
-# version (`version` input). With neither input it bumps to the latest of whichever kind
-# Cargo.toml pins today: the latest evm2 main commit for a git rev, or the latest crates.io release
-# for a version. Nightly runs take no inputs and finish quietly when there is nothing to bump.
+# Bumps evm2 to a given crates.io version (`version` input), or patches it with a given
+# alloy-rs/evm2 main commit (`rev` input, as a [patch.crates-io] git rev). With neither input it
+# bumps to the latest of whichever kind Cargo.toml pins today: the latest evm2 main commit for a
+# git rev patch, or the latest crates.io release for a version. Nightly runs take no inputs and finish quietly when there is nothing to bump.
 # Otherwise it has Amp fix what breaks, and opens or updates a PR from the
 # evm2-auto-bump branch. If evm2-auto-bump already exists, it is rebased onto main first so earlier
 # fixes are kept.
@@ -20,11 +20,11 @@ on:
   workflow_dispatch:
     inputs:
       rev:
-        description: "alloy-rs/evm2 main commit to pin as a git dependency (default: latest main, if Cargo.toml pins a rev)"
+        description: "alloy-rs/evm2 main commit to patch evm2 with (default: latest main, if Cargo.toml patches a rev)"
         required: false
         type: string
       version:
-        description: "evm2 crates.io version to depend on (default: latest release, if Cargo.toml pins a version)"
+        description: "evm2 crates.io version to depend on, dropping any rev patch (default: latest release, if no rev patch)"
         required: false
         type: string
 
@@ -104,13 +104,14 @@ jobs:
           INPUT_REV: ${{ inputs.rev }}
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          # Prints "rev <sha>" or "version <version>" for the evm2 workspace dependency.
+          # Prints "rev <sha>" when Cargo.toml patches evm2 with a git rev, else "version <version>"
+          # for the evm2 workspace dependency.
           evm2_pin() {
-            local line
-            line=$(grep -m1 -E '^evm2 = \{' || true)
-            if [[ "$line" =~ github\.com/alloy-rs/evm2\",\ rev\ =\ \"([0-9a-f]+)\" ]]; then
+            local toml
+            toml=$(cat)
+            if [[ "$(grep -m1 -E '^evm2 = \{ git = "https://github\.com/alloy-rs/evm2", rev = "' <<< "$toml")" =~ rev\ =\ \"([0-9a-f]+)\" ]]; then
               echo "rev ${BASH_REMATCH[1]}"
-            elif [[ "$line" =~ version\ =\ \"([^\"]+)\" ]]; then
+            elif [[ "$(grep -m1 -E '^evm2 = \{ version = "' <<< "$toml")" =~ version\ =\ \"([^\"]+)\" ]]; then
               echo "version ${BASH_REMATCH[1]}"
             fi
           }
@@ -163,7 +164,6 @@ jobs:
               echo "::error::Could not resolve evm2 rev: '$NEW'"
               exit 1
             fi
-            SPEC="git = \"https://github.com/alloy-rs/evm2\", rev = \"$NEW\""
           else
             if ! [[ "$NEW" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
               echo "::error::Not a valid evm2 version: '$NEW'"
@@ -174,7 +174,6 @@ jobs:
               echo "::error::evm2 $NEW is not published on crates.io"
               exit 1
             fi
-            SPEC="version = \"$NEW\""
           fi
           echo "Target evm2: $KIND $NEW"
 
@@ -193,17 +192,34 @@ jobs:
             echo "new_label=$(label "$KIND" "$NEW")"
           } >> "$GITHUB_OUTPUT"
 
-          # Rewrite the source of every evm2 workspace dependency (evm2, evm2-inspectors, evm2-jit),
-          # keeping its other keys such as default-features.
-          sed -i -E \
-            "s#^(evm2(-[a-z0-9-]+)? = \{ )(git = \"https://github\.com/alloy-rs/evm2\", rev = \"[0-9a-f]+\"|version = \"[^\"]+\")#\1${SPEC}#" \
-            Cargo.toml
-          if [ "$KIND" = rev ]; then
-            # Keep any git [patch] of evm2 (such as through its DaniPopes/evm2 pre-transfer URL) on
-            # the same rev.
-            find . -name Cargo.toml -not -path './target/*' -exec sed -i -E \
-              "s#(github\.com/(alloy-rs|DaniPopes)/evm2\", rev = \")[0-9a-f]+\"#\1${NEW}\"#g" {} +
-          fi
+          # The workspace always depends on evm2 by version, since crates.io crates such as
+          # reth-primitives-traits depend on it too. A rev is pinned with a [patch.crates-io] of the
+          # evm2 crates, so every user of evm2 gets that commit.
+          python3 - "$KIND" "$NEW" <<'EOF'
+          import re, sys
+
+          kind, new = sys.argv[1:]
+          crates = ("evm2", "evm2-inspectors", "evm2-jit")
+          text = open("Cargo.toml").read()
+          # Drop any existing git patch of evm2, and a [patch.crates-io] table that leaves empty.
+          text = re.sub(
+              r'^evm2(-[a-z0-9-]+)? = \{ git = "https://github\.com/alloy-rs/evm2", rev = "[0-9a-f]+" \}\n',
+              "", text, flags=re.M)
+          text = re.sub(r'^\[patch\.crates-io\]\n(?:[ \t]*\n)*(?=\[|\Z)', "", text, flags=re.M)
+          if kind == "version":
+              for crate in crates:
+                  text, n = re.subn(rf'^({re.escape(crate)} = \{{ version = ")[^"]+"', rf'\g<1>{new}"', text,
+                                    flags=re.M)
+                  if n != 1:
+                      sys.exit(f"::error::Found {n} {crate} workspace dependencies in Cargo.toml")
+          else:
+              patch = "".join(f'{c} = {{ git = "https://github.com/alloy-rs/evm2", rev = "{new}" }}\n' for c in crates)
+              if re.search(r'^\[patch\.crates-io\]\n', text, flags=re.M):
+                  text = re.sub(r'^\[patch\.crates-io\]\n', lambda m: m.group(0) + patch, text, count=1, flags=re.M)
+              else:
+                  text = text.rstrip("\n") + "\n\n[patch.crates-io]\n" + patch
+          open("Cargo.toml", "w").write(text.rstrip("\n") + "\n")
+          EOF
           if [ "$(evm2_pin < Cargo.toml)" != "$KIND $NEW" ]; then
             echo "::error::Failed to update the evm2 dependency in Cargo.toml"
             exit 1
@@ -363,6 +379,48 @@ jobs:
               git commit -m "fix: resolve zepter feature propagation from evm2 update ($(date -u +%Y-%m-%d))"
             fi
           fi
+
+      # Amp runs with full tool access and may touch dependencies: check that the tree being
+      # published still pins exactly the evm2 it is labelled with.
+      - name: Verify evm2 pin
+        if: steps.update.outputs.bumped == 'true'
+        env:
+          KIND: ${{ steps.update.outputs.kind }}
+          NEW_VALUE: ${{ steps.update.outputs.new_value }}
+        run: |
+          python3 - <<'EOF'
+          import os, sys, tomllib
+
+          kind, new = os.environ["KIND"], os.environ["NEW_VALUE"]
+          manifest = tomllib.load(open("Cargo.toml", "rb"))
+          lock = tomllib.load(open("Cargo.lock", "rb"))
+          errors = []
+          for name in ("evm2", "evm2-inspectors", "evm2-jit"):
+              patch = manifest.get("patch", {}).get("crates-io", {}).get(name)
+              if kind == "version":
+                  dep = manifest["workspace"]["dependencies"].get(name, {})
+                  if dep.get("version") != new or "git" in dep:
+                      errors.append(f"Cargo.toml {name} = {dep}")
+                  if patch is not None:
+                      errors.append(f"Cargo.toml patches {name} = {patch}")
+              elif patch != {"git": "https://github.com/alloy-rs/evm2", "rev": new}:
+                  errors.append(f"Cargo.toml patches {name} = {patch}")
+              locked = [p for p in lock["package"] if p["name"] == name]
+              if not locked:
+                  errors.append(f"Cargo.lock has no {name}")
+              for p in locked:
+                  source = p.get("source", "")
+                  if kind == "version":
+                      ok = p["version"] == new and source.startswith("registry+")
+                  else:
+                      ok = source.startswith("git+https://github.com/alloy-rs/evm2?") and source.endswith("#" + new)
+                  if not ok:
+                      errors.append(f"Cargo.lock {name} {p['version']} from {source or 'path'}")
+          if errors:
+              print(f"::error::The tree no longer pins evm2 {kind} {new}: " + "; ".join(errors))
+              sys.exit(1)
+          print(f"evm2 is pinned to {kind} {new}")
+          EOF
 
       - name: Write PR body
         if: steps.update.outputs.bumped == 'true'
