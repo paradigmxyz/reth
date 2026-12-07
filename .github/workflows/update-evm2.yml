@@ -180,6 +180,8 @@ jobs:
 
           {
             echo "bumped=true"
+            echo "kind=$KIND"
+            echo "new_value=$NEW"
             echo "old_ref=$(compare_ref "$BASE_KIND" "$BASE_VALUE")"
             echo "new_ref=$(compare_ref "$KIND" "$NEW")"
             echo "new_label=$(label "$KIND" "$NEW")"
@@ -233,6 +235,8 @@ jobs:
         if: steps.update.outputs.bumped == 'true'
         env:
           NEW_LABEL: ${{ steps.update.outputs.new_label }}
+          KIND: ${{ steps.update.outputs.kind }}
+          NEW_VALUE: ${{ steps.update.outputs.new_value }}
         run: |
           # Re-resolve Cargo.lock for the new evm2. When the new evm2's requirements conflict
           # with a version Cargo.lock pins (such as alloy-eip7928 0.4.11 against ^0.4.12), cargo
@@ -265,6 +269,20 @@ jobs:
             echo "$out"
             echo "::error::Cargo.lock still doesn't resolve after unlocking: ${crates[*]}"
             exit 1
+          fi
+          if [ "$KIND" = version ]; then
+            # A version requirement is a caret range, so Cargo.lock may hold any compatible release:
+            # lock exactly the requested one, and check that it did.
+            for c in evm2 evm2-inspectors evm2-jit; do
+              cargo update -p "$c" --precise "$NEW_VALUE"
+            done
+            LOCKED=$(cargo metadata --format-version 1 | jq -r --arg v "$NEW_VALUE" \
+              '[.packages[] | select(.name == "evm2" or .name == "evm2-inspectors" or .name == "evm2-jit")
+                | select(.version != $v) | "\(.name) \(.version)"] | join(", ")')
+            if [ -n "$LOCKED" ]; then
+              echo "::error::Cargo.lock does not lock evm2 $NEW_VALUE: $LOCKED"
+              exit 1
+            fi
           fi
           git add -A
           git commit -m "deps: bump evm2 to ${NEW_LABEL} ($(date -u +%Y-%m-%d))"
