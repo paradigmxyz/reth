@@ -135,7 +135,7 @@ jobs:
           elif [ -n "$INPUT_REV" ]; then
             KIND=rev
             if ! [[ "$INPUT_REV" =~ ^[0-9a-f]{7,40}$ ]]; then
-              echo "::error::rev must be a commit SHA: '$INPUT_REV'"
+              echo "::error::rev must be a commit SHA (7 to 40 lowercase hex characters)"
               exit 1
             fi
             NEW=$(gh api "repos/alloy-rs/evm2/commits/$INPUT_REV" --jq '.sha')
@@ -166,7 +166,7 @@ jobs:
             fi
           else
             if ! [[ "$NEW" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-              echo "::error::Not a valid evm2 version: '$NEW'"
+              echo "::error::Not a valid evm2 version (expected semver such as 1.0.0)"
               exit 1
             fi
             if ! curl -fsSL -A "paradigmxyz/reth update-evm2 workflow" \
@@ -431,12 +431,14 @@ jobs:
           NEW_REF: ${{ steps.update.outputs.new_ref }}
           NEW_LABEL: ${{ steps.update.outputs.new_label }}
         run: |
+          # Abbreviate commit SHAs only; release tags such as v1.0.100 stay whole.
+          short() { if [[ "$1" =~ ^[0-9a-f]{40}$ ]]; then echo "${1:0:7}"; else echo "$1"; fi; }
           {
             echo "Automated update of evm2 to \`${NEW_LABEL}\` from \`alloy-rs/evm2\`."
             echo ""
             echo "## Upstream evm2 changes"
             echo ""
-            echo "[\`${OLD_REF:0:7}...${NEW_REF:0:7}\`](https://github.com/alloy-rs/evm2/compare/${OLD_REF}...${NEW_REF})"
+            echo "[\`$(short "$OLD_REF")...$(short "$NEW_REF")\`](https://github.com/alloy-rs/evm2/compare/${OLD_REF}...${NEW_REF})"
             echo ""
             LOG=$(gh api "repos/alloy-rs/evm2/compare/${OLD_REF}...${NEW_REF}" \
               --jq '[.commits[] | "- " + (.commit.message | split("\n")[0])] | join("\n")' 2>/dev/null || true)
@@ -566,6 +568,8 @@ jobs:
           CLIPPY_PASSED: ${{ needs.update.outputs.clippy_passed }}
           TEST_PASSED: ${{ needs.update.outputs.test_passed }}
         run: |
+          # Abbreviate commit SHAs only; release tags such as v1.0.100 stay whole.
+          short() { if [[ "$1" =~ ^[0-9a-f]{40}$ ]]; then echo "${1:0:7}"; else echo "$1"; fi; }
           if [ -z "${SLACK_BOT_TOKEN:-}" ]; then
             echo "::warning::SLACK_BOT_TOKEN is not set; skipping Slack notification"
             exit 0
@@ -573,7 +577,7 @@ jobs:
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           DETAILS=""
           if [ -n "$OLD_REF" ] && [ -n "$NEW_REF" ]; then
-            DETAILS+=$'\n'"• <https://github.com/alloy-rs/evm2/tree/${OLD_REF}|${OLD_REF:0:7}> → <https://github.com/alloy-rs/evm2/tree/${NEW_REF}|${NEW_REF:0:7}> (<https://github.com/alloy-rs/evm2/compare/${OLD_REF}...${NEW_REF}|diff>)"
+            DETAILS+=$'\n'"• <https://github.com/alloy-rs/evm2/tree/${OLD_REF}|$(short "$OLD_REF")> → <https://github.com/alloy-rs/evm2/tree/${NEW_REF}|$(short "$NEW_REF")> (<https://github.com/alloy-rs/evm2/compare/${OLD_REF}...${NEW_REF}|diff>)"
           fi
           if [ "$CLIPPY_PASSED" = "false" ]; then DETAILS+=$'\n'"• ⚠️ Clippy: unresolved errors"; fi
           if [ "$TEST_PASSED" = "false" ]; then DETAILS+=$'\n'"• ⚠️ Tests: unresolved compilation errors"; fi
