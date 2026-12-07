@@ -35,7 +35,6 @@ alloy-consensus = { workspace = true, features = ["kzg"] }
 
 # async/futures
 futures-util.workspace = true
-parking_lot.workspace = true
 pin-project.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tokio-stream.workspace = true
@@ -96,7 +95,6 @@ serde = [
     "alloy-primitives/serde",
     "bitflags/serde",
     "imbl/serde",
-    "parking_lot/serde",
     "rand?/serde",
     "smallvec/serde",
     "reth-primitives-traits/serde",

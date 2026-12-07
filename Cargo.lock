@@ -11100,7 +11100,6 @@ dependencies = [
  "futures-util",
  "imbl",
  "metrics",
- "parking_lot",
  "paste",
  "pin-project",
  "proptest",
