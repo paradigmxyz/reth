@@ -32,6 +32,8 @@ pub(super) struct NodeArena {
     free: FreeList<NodeIndex>,
     blinded: Slots<Option<RlpNode>>,
     blinded_free: FreeList<u32>,
+    /// Blinded vacancies created since the last sweep; swept holes can remain reusable.
+    blinded_needs_sweep: bool,
     /// Vacated by compaction, so their indices are not on `free`.
     drained: usize,
 }
@@ -44,6 +46,7 @@ impl NodeArena {
             free: FreeList::new(),
             blinded: Slots::new(),
             blinded_free: FreeList::new(),
+            blinded_needs_sweep: false,
             drained: 0,
         }
     }
@@ -173,6 +176,7 @@ impl NodeArena {
         let slot = child.blinded_slot().expect("child is revealed");
         let rlp = self.blinded.take(slot as usize).expect("cannot take an unoccupied blinded slot");
         self.blinded_free.push(slot);
+        self.blinded_needs_sweep = true;
         rlp
     }
 
@@ -188,6 +192,7 @@ impl NodeArena {
             "cannot discard an unoccupied blinded slot"
         );
         self.blinded_free.push(slot);
+        self.blinded_needs_sweep = true;
     }
 
     /// Moves reachable nodes into a fresh arena in BFS order, with parents before children for
@@ -288,6 +293,7 @@ impl NodeArena {
         assert!(src.can_compact(), "cannot adopt from a shared arena");
         self.blinded = core::mem::take(&mut src.blinded);
         self.blinded_free = core::mem::take(&mut src.blinded_free);
+        self.blinded_needs_sweep = core::mem::take(&mut src.blinded_needs_sweep);
         BlindedMarks { words: alloc::vec![0; self.blinded.len().div_ceil(WORD_BITS)] }
     }
 
@@ -300,6 +306,7 @@ impl NodeArena {
     /// Panics if the arena still shares storage or the marks reference an out-of-bounds slot.
     pub(super) fn sweep_blinded(&mut self, marks: BlindedMarks) {
         let words = marks.words;
+        self.blinded_needs_sweep = false;
         let end = words
             .iter()
             .rposition(|word| *word != 0)
@@ -438,13 +445,16 @@ impl NodeArena {
             free: self.free.deep_clone(),
             blinded: self.blinded.deep_clone(Clone::clone),
             blinded_free: self.blinded_free.deep_clone(),
+            blinded_needs_sweep: self.blinded_needs_sweep,
             drained: self.drained,
         }
     }
 
     /// Returns whether either slot table has vacancies that compaction can release.
     pub(super) const fn has_vacant_slots(&self) -> bool {
-        self.free.len() > 0 || self.blinded_free.len() > 0 || self.drained > 0
+        self.free.len() > 0 ||
+            (self.blinded_needs_sweep && self.blinded_free.len() > 0) ||
+            self.drained > 0
     }
 }
 
@@ -1009,5 +1019,42 @@ mod tests {
         );
         assert_eq!(seen, 1);
         assert_eq!(visited, [second]);
+    }
+
+    #[test]
+    fn swept_blinded_holes_only_request_compaction_after_another_removal() {
+        let mut arena = NodeArena::new();
+        let children = (0..16)
+            .map(|value| arena.insert_blinded(RlpNode::word_rlp(&B256::repeat_byte(value))))
+            .collect::<Vec<_>>();
+        arena.take_blinded(children[5]);
+        assert!(arena.has_vacant_slots());
+        let mut marks = BlindedMarks { words: vec![0] };
+        for (index, child) in children.iter().enumerate() {
+            if index != 5 {
+                marks.mark(*child);
+            }
+        }
+        arena.sweep_blinded(marks);
+        assert_eq!(arena.blinded_free.len(), 1);
+        assert!(!arena.has_vacant_slots());
+
+        let mut snapshot = arena.snapshot();
+        assert!(!snapshot.has_vacant_slots());
+        snapshot.discard_blinded(children[6]);
+        assert!(snapshot.has_vacant_slots());
+        assert!(snapshot.deep_clone(Clone::clone).has_vacant_slots());
+        assert!(!arena.has_vacant_slots());
+        assert_eq!(arena.blinded(children[6]), &RlpNode::word_rlp(&B256::repeat_byte(6)));
+        drop(arena);
+        let mut marks = BlindedMarks { words: vec![0] };
+        for (index, child) in children.iter().enumerate() {
+            if index != 5 && index != 6 {
+                marks.mark(*child);
+            }
+        }
+        snapshot.sweep_blinded(marks);
+        assert_eq!(snapshot.blinded_free.len(), 2);
+        assert!(!snapshot.has_vacant_slots());
     }
 }

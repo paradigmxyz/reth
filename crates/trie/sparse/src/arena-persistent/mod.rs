@@ -309,6 +309,9 @@ impl Default for PersistentArenaParallelismThresholds {
 ///
 /// Pruning preserves the state root. A live snapshot can keep pruned nodes in memory. The first
 /// write after other snapshots drop may take longer because it can reclaim superseded data.
+/// Rolling snapshots that continually overlap can keep the original backing tables alive even
+/// after pruning. Use [`Clone::clone`] and drop the old versions to detach that backing storage
+/// when reclaiming memory matters more than taking a cheap snapshot.
 #[derive(Debug)]
 pub struct PersistentArenaParallelSparseTrie {
     /// The arena allocating nodes in the upper trie.
@@ -1865,6 +1868,93 @@ mod tests {
         snapshot.clear();
         assert_eq!(snapshot.root(epoch), EMPTY_ROOT_HASH);
         assert_eq!(leaf_value(&original, EDITED_KEY), &[1; 40]);
+    }
+
+    #[test]
+    fn pruning_partially_revealed_upper_arena_preserves_storage_after_sweeping() {
+        let lone = key_with_prefix(0x55, 0x33);
+        let mut storage = BTreeMap::new();
+        for nibble in 0..16 {
+            if nibble != 5 {
+                storage.insert(key_with_prefix(nibble << 4, 0x11), U256::from(1));
+                storage.insert(key_with_prefix((nibble << 4) | 1, 0x22), U256::from(2));
+            }
+        }
+        storage.insert(lone, U256::from(3));
+        let harness = TrieTestHarness::new(storage);
+        for cutoff in [TrieNodeEpoch::UNMODIFIED, epoch(2)] {
+            let mut trie = PersistentArenaParallelSparseTrie::default();
+            trie.set_root(&mut harness.root_nodes(), false).unwrap();
+            let (mut proof, _) = harness.proof_v2(&mut [ProofV2Target::new(lone)]);
+            trie.reveal_nodes(&mut proof).unwrap();
+            // Revealed proof nodes retain their old epoch until an edit dirties them.
+            apply_leaf_edits(&mut trie, &[(lone, &[9; 40])]);
+            let root = trie.root(epoch(2));
+            assert_eq!(trie.prune(cutoff), 0);
+            let leaf = core::ptr::from_ref(leaf_value(&trie, lone));
+            for _ in 0..5 {
+                assert_eq!(trie.prune(cutoff), 0);
+                assert_eq!(core::ptr::from_ref(leaf_value(&trie, lone)), leaf);
+                assert_eq!(trie.root(epoch(2)), root);
+            }
+        }
+    }
+
+    #[test]
+    fn pruning_untouched_shared_subtries_applies_nonempty_plans() {
+        for multiple in [false, true] {
+            for nested in [false, true] {
+                for min_leaves_for_prune in [u64::MAX, 0] {
+                    let mut source = trie_with_shared_prefix_leaves();
+                    source.parallelism_thresholds.min_leaves_for_prune = min_leaves_for_prune;
+                    let mut stale = vec![EDITED_KEY];
+                    let fresh = if nested {
+                        let mut extension_a = key_with_prefix(0x11, 0x01);
+                        extension_a[2] = 0x55;
+                        let mut extension_b = extension_a;
+                        extension_b[3] = 0x10;
+                        apply_leaf_edits(
+                            &mut source,
+                            &[(extension_a, &[5; 40]), (extension_b, &[6; 40])],
+                        );
+                        stale = vec![SHARED_PREFIX_KEY, extension_a, extension_b];
+                        EDITED_KEY
+                    } else {
+                        SHARED_PREFIX_KEY
+                    };
+                    let second_fresh = key_with_prefix(0x12, 0x10);
+                    if multiple {
+                        apply_leaf_edits(&mut source, &[(second_fresh, &[7; 40])]);
+                        stale.push(ADJACENT_PREFIX_KEY);
+                    }
+                    source.root(epoch(1));
+                    apply_leaf_edits(&mut source, &[(fresh, &[9; 40])]);
+                    if multiple {
+                        apply_leaf_edits(&mut source, &[(second_fresh, &[8; 40])]);
+                    }
+                    let cutoff = epoch(2);
+                    let root = source.root(cutoff);
+                    let mut deep = source.clone();
+                    let mut snapshot = source.snapshot();
+
+                    assert_eq!(snapshot.prune(cutoff), deep.prune(cutoff));
+                    for key in stale {
+                        assert!(matches!(
+                            snapshot.find_leaf(&Nibbles::unpack(key), None),
+                            Err(LeafLookupError::BlindedNode { .. })
+                        ));
+                        assert!(source.get_leaf_value(&Nibbles::unpack(key)).is_some());
+                    }
+                    assert_eq!(leaf_value(&snapshot, fresh), &[9; 40]);
+                    if multiple {
+                        assert_eq!(leaf_value(&snapshot, second_fresh), &[8; 40]);
+                    }
+                    assert_eq!(snapshot.root(cutoff), root);
+                    assert_eq!(source.root(cutoff), root);
+                    assert_eq!(snapshot.prune(cutoff), 0);
+                }
+            }
+        }
     }
 
     #[test]
