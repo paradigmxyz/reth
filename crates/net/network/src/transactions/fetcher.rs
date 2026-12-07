@@ -1428,9 +1428,9 @@ struct PeerState {
     inflight: u8,
     /// Whether the peer is queued in the ready list.
     ready: bool,
-    // Queued hashes only this peer announced, given up first at capacity. Recorded when queued or
-    // when the other candidates disconnect or fail to deliver. Checked when taken, so entries may
-    // be shared, fetching or no longer tracked.
+    /// Queued hashes only this peer announced, given up first at capacity. Recorded when queued or
+    /// when the other candidates disconnect or fail to deliver. Checked when taken, so entries may
+    /// be shared, fetching or no longer tracked.
     evictable: VecDeque<(TxHash, u64)>,
 }
 
