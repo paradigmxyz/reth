@@ -88,6 +88,7 @@ use crate::{
     TransactionValidator,
 };
 
+use alloy_consensus::Transaction;
 use alloy_primitives::{
     map::{AddressSet, B256Set},
     Address, TxHash, B256,
@@ -137,6 +138,9 @@ mod update;
 pub const PENDING_TX_LISTENER_BUFFER_SIZE: usize = 2048;
 /// Bound on number of new transactions from `reth_network::TransactionsManager` to buffer.
 pub const NEW_TX_LISTENER_BUFFER_SIZE: usize = 1024;
+
+/// Maximum number of blobs whose sidecars are read for one eth/72 response.
+pub const MAX_SIDECAR_BLOBS_SERVE: usize = 128;
 
 const BLOB_SIDECAR_LISTENER_BUFFER_SIZE: usize = 512;
 
@@ -430,7 +434,17 @@ where
     {
         let transactions = self.get_all_propagatable(tx_hashes);
         let mut size = 0;
+        let mut blobs = 0;
         for transaction in transactions {
+            // Counted before the read, so sidecars that can't be served count too.
+            if encoding == BlobSidecarEncoding::WithoutBlobs &&
+                let Some(hashes) = transaction.transaction.blob_versioned_hashes()
+            {
+                if blobs >= MAX_SIDECAR_BLOBS_SERVE {
+                    continue
+                }
+                blobs += hashes.len();
+            }
             let encoded_len = transaction.encoded_length();
             let Some(pooled) = self.to_pooled_transaction(transaction, encoding) else {
                 continue;
@@ -1821,7 +1835,7 @@ mod tests {
         eip4844::{Blob, BlobTransactionSidecar, Bytes48, BYTES_PER_BLOB},
         eip7594::{
             BlobCellMask, BlobSidecarEncoding, BlobTransactionSidecarEip7594,
-            BlobTransactionSidecarVariant, Cell, CELLS_PER_EXT_BLOB,
+            BlobTransactionSidecarVariant, Cell, CELLS_PER_EXT_BLOB, MAX_BLOBS_PER_TX_FUSAKA,
         },
     };
     use alloy_primitives::{Signature, U256};
@@ -2375,6 +2389,65 @@ mod tests {
             ),
             full[..1]
         );
+    }
+
+    #[test]
+    fn pooled_transaction_elements_without_blobs_skip_blob_txs_past_cap() {
+        let blobs = MAX_BLOBS_PER_TX_FUSAKA as usize;
+        let commitments = (0..blobs as u8).map(Bytes48::repeat_byte).collect::<Vec<_>>();
+        // Legacy sidecars are read but can't be served without blobs.
+        let legacy = BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar::new(
+            vec![Blob::repeat_byte(1); blobs],
+            commitments.clone(),
+            vec![Bytes48::repeat_byte(3); blobs],
+        ));
+        let sidecar = BlobTransactionSidecarVariant::Eip7594(BlobTransactionSidecarEip7594::new(
+            vec![Blob::repeat_byte(1); blobs],
+            commitments,
+            vec![Bytes48::repeat_byte(3); blobs * CELLS_PER_EXT_BLOB],
+        ));
+        let test_pool = &TestPoolBuilder::default().pool;
+        let add = |transaction: ValidTransaction<MockTransaction>| {
+            let hash = *transaction.hash();
+            test_pool.add_transactions(
+                TransactionOrigin::External,
+                [TransactionValidationOutcome::Valid {
+                    balance: U256::from(1_000),
+                    state_nonce: 0,
+                    bytecode_hash: None,
+                    transaction,
+                    propagate: true,
+                    authorities: None,
+                }],
+            );
+            hash
+        };
+        let with_sidecar = |sidecar: &BlobTransactionSidecarVariant| {
+            add(ValidTransaction::new(
+                MockTransaction::eip4844_with_sidecar(sidecar.clone()),
+                Some(PooledBlobSidecar::from(sidecar.clone())),
+            ))
+        };
+        let mut hashes = (0..MAX_SIDECAR_BLOBS_SERVE.div_ceil(blobs))
+            .map(|_| with_sidecar(&legacy))
+            .collect::<Vec<_>>();
+        hashes.push(with_sidecar(&sidecar));
+        let plain = add(ValidTransaction::new(MockTransaction::eip1559(), None));
+        hashes.push(plain);
+
+        let served = |encoding| {
+            test_pool
+                .get_pooled_transaction_elements(
+                    hashes.clone(),
+                    GetPooledTransactionLimit::None,
+                    encoding,
+                )
+                .iter()
+                .map(|tx| *tx.hash())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(served(BlobSidecarEncoding::WithoutBlobs), [plain]);
+        assert_eq!(served(BlobSidecarEncoding::WithBlobs), hashes);
     }
 
     #[tokio::test]

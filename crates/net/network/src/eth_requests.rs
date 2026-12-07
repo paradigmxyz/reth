@@ -31,7 +31,7 @@ use reth_storage_api::{
     GetBlockAccessListLimit, HeaderProvider, RangeEnd, RangeResponse, StateProviderFactory,
     StateRangeProviderFactory,
 };
-use reth_transaction_pool::{blobstore::NoopBlobStore, BlobStore};
+use reth_transaction_pool::{blobstore::NoopBlobStore, pool::MAX_SIDECAR_BLOBS_SERVE, BlobStore};
 use std::{
     collections::VecDeque,
     future::Future,
@@ -74,13 +74,6 @@ pub const MAX_BLOCK_ACCESS_LISTS_SERVE: usize = 1024;
 ///
 /// Used to limit lookups.
 pub const MAX_CELLS_SERVE: usize = 1024;
-
-/// Maximum number of blobs to serve cells for in a single response.
-///
-/// A blob stored in full has all its cells computed, whatever the mask selects, so the response
-/// size alone doesn't bound the work. The handler stops after the transaction that brings the
-/// response to 128 blobs or more.
-pub const MAX_CELL_BLOBS_SERVE: usize = 128;
 
 /// Maximum number of bytecode lookups to serve.
 ///
@@ -500,7 +493,7 @@ where
             cells_response.hashes.push(hash);
             cells_response.cells.push(cells);
 
-            if total_bytes > SOFT_RESPONSE_LIMIT || blobs >= MAX_CELL_BLOBS_SERVE {
+            if total_bytes > SOFT_RESPONSE_LIMIT || blobs >= MAX_SIDECAR_BLOBS_SERVE {
                 break
             }
         }
@@ -1370,7 +1363,7 @@ mod tests {
         let get_cells_calls = Arc::new(AtomicUsize::new(0));
         let mask = B128::from(3u128.to_le_bytes());
         let hashes =
-            (0..=MAX_CELL_BLOBS_SERVE).map(|i| B256::from(U256::from(i))).collect::<Vec<_>>();
+            (0..=MAX_SIDECAR_BLOBS_SERVE).map(|i| B256::from(U256::from(i))).collect::<Vec<_>>();
         // Each transaction has two blobs and the mask selects two cells of each, so counting
         // transactions or cells instead of blobs serves a different number of transactions.
         let blob_store = CountingBlobStore {
@@ -1389,8 +1382,8 @@ mod tests {
         handler.on_cells_request(PeerId::default(), request, response);
 
         let cells = rx.await.unwrap().unwrap();
-        assert_eq!(cells.hashes.len(), MAX_CELL_BLOBS_SERVE / 2);
-        assert_eq!(get_cells_calls.load(Ordering::Relaxed), MAX_CELL_BLOBS_SERVE / 2);
+        assert_eq!(cells.hashes.len(), MAX_SIDECAR_BLOBS_SERVE / 2);
+        assert_eq!(get_cells_calls.load(Ordering::Relaxed), MAX_SIDECAR_BLOBS_SERVE / 2);
     }
 
     #[test_case(0)]
