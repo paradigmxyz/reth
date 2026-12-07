@@ -946,4 +946,32 @@ mod tests {
         assert_matches!(ready, Ok(Ok(())));
         assert_eq!(stage.downloader.targets, vec![target]);
     }
+
+    // A stalled download keeps its target while the tip stays, as there is nothing to move to.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_download_keeps_its_target_while_the_tip_stays() {
+        let (runner, input, _) = seed_scripted_gap();
+        let tip = B256::random();
+        let (_tip_tx, tip_rx) = watch::channel(tip);
+        let mut stage = scripted_stage(&runner, HashMap::default(), tip_rx);
+
+        wait_pending(&mut stage, input, 600).await;
+        assert_eq!(stage.downloader.targets, vec![tip]);
+    }
+
+    // Until a tip is set there is no target to keep, so the stage takes the first tip at once.
+    #[tokio::test]
+    async fn takes_the_first_tip_without_a_stall() {
+        let (runner, input, gap) = seed_scripted_gap();
+        let target = gap[0].hash();
+        let scripts = HashMap::from([(target, VecDeque::from([gap]))]);
+        let (tip_tx, tip_rx) = watch::channel(B256::ZERO);
+        let mut stage = scripted_stage(&runner, scripts, tip_rx);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(poll_ready(&mut stage, &mut cx, input).is_pending());
+
+        tip_tx.send_replace(target);
+        assert_matches!(poll_ready(&mut stage, &mut cx, input), Poll::Ready(Ok(())));
+        assert_eq!(stage.downloader.targets, vec![B256::ZERO, target]);
+    }
 }
