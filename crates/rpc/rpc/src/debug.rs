@@ -788,8 +788,8 @@ where
                     let Bundle { transactions, block_override } = bundle;
 
                     // The block overrides hold for every transaction in the bundle, so apply them
-                    // once rather than before each call. An empty bundle applies none, because its
-                    // block hashes would otherwise reach later bundles through `db`.
+                    // once rather than before each call. An empty bundle applies none, as before,
+                    // when its overrides were only applied with a transaction.
                     let mut bundle_evm_env = evm_env.clone();
                     if let Some(block_override) = block_override &&
                         !transactions.is_empty()
