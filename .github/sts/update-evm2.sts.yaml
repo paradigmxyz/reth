@@ -7,7 +7,7 @@ subject:
   - repo:paradigmxyz@97369466/reth@537233603:environment:evm2-auto-bump
 claim_pattern:
   repository_id: '537233603'
-  event_name: 'workflow_dispatch'
+  event_name: '(schedule|workflow_dispatch)'
   job_workflow_ref: paradigmxyz/reth/\.github/workflows/update-evm2\.yml@refs/heads/main
 permissions:
   contents: write

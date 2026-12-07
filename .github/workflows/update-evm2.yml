@@ -1,9 +1,10 @@
-# On-demand workflow to update evm2.
+# Nightly (and on-demand) workflow to update evm2.
 #
 # Bumps the workspace evm2 dependencies to a given alloy-rs/evm2 git rev (`rev` input) or crates.io
 # version (`version` input). With neither input it bumps to the latest of whichever kind
 # Cargo.toml pins today: the latest evm2 main commit for a git rev, or the latest crates.io release
-# for a version. It then has Amp fix what breaks, and opens or updates a PR from the
+# for a version. Nightly runs take no inputs and finish quietly when there is nothing to bump.
+# Otherwise it has Amp fix what breaks, and opens or updates a PR from the
 # evm2-auto-bump branch. If evm2-auto-bump already exists, it is rebased onto main first so earlier
 # fixes are kept.
 #
@@ -14,6 +15,8 @@
 name: Update evm2
 
 on:
+  schedule:
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       rev:
