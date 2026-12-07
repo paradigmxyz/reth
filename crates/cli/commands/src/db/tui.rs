@@ -35,8 +35,11 @@ pub(crate) enum ViewMode {
     GoToPage,
 }
 
-/// Fetches a page of entries as pairs of the formatted key and the value serialized as JSON.
-pub(crate) type PageFetcher<'a> = Box<dyn FnMut(usize, usize) -> Vec<(String, String)> + 'a>;
+/// A page of formatted keys and JSON-serialized values.
+pub(super) type PageEntries = Vec<(String, String)>;
+
+/// Fetches a page of entries for the list view.
+pub(crate) type PageFetcher<'a> = Box<dyn FnMut(usize, usize) -> PageEntries + 'a>;
 
 pub(crate) struct DbListTUI<'a> {
     /// Fetcher for the next page of items.
@@ -57,7 +60,7 @@ pub(crate) struct DbListTUI<'a> {
     /// The state of the key list.
     list_state: ListState,
     /// Entries to show in the TUI.
-    entries: Vec<(String, String)>,
+    entries: PageEntries,
 }
 
 impl<'a> DbListTUI<'a> {

@@ -1,4 +1,4 @@
-use super::tui::DbListTUI;
+use super::tui::{DbListTUI, PageEntries};
 use alloy_primitives::hex;
 use clap::{builder::RangedU64ValueParser, Parser};
 use eyre::WrapErr;
@@ -98,7 +98,7 @@ impl<N: NodeTypes> ListTableViewer<'_, N> {
     fn list(
         &self,
         json: &dyn Fn(&ListFilter) -> eyre::Result<(String, usize)>,
-        page: &dyn Fn(&ListFilter, usize) -> Vec<(String, String)>,
+        page: &dyn Fn(&ListFilter, usize) -> PageEntries,
     ) -> eyre::Result<()> {
         self.tool.provider_factory.db_ref().view(|tx| {
             // We may be using the tui for a long time
