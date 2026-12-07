@@ -258,7 +258,7 @@ where
             .filter_map(|acc| {
                 let ChangedAccount { address, nonce, balance } = acc;
                 let sender_id = identifiers.sender_id(&address)?;
-                Some((sender_id, SenderInfo { state_nonce: nonce, balance }))
+                Some((sender_id, SenderInfo::new(nonce, balance)))
             })
             .collect()
     }

@@ -234,6 +234,7 @@ impl<T: TransactionOrdering> TxPool<T> {
     ) where
         F: FnMut(&Arc<ValidPoolTransaction<T::Transaction>>),
     {
+        self.all_transactions.invalidate_walks();
         std::mem::swap(&mut self.all_transactions.pending_fees.blob_fee, &mut pending_blob_fee);
         match (self.all_transactions.pending_fees.blob_fee.cmp(&pending_blob_fee), base_fee_update)
         {
@@ -327,6 +328,7 @@ impl<T: TransactionOrdering> TxPool<T> {
     where
         F: FnMut(&Arc<ValidPoolTransaction<T::Transaction>>),
     {
+        self.all_transactions.invalidate_walks();
         std::mem::swap(&mut self.all_transactions.pending_fees.base_fee, &mut pending_basefee);
         match self.all_transactions.pending_fees.base_fee.cmp(&pending_basefee) {
             Ordering::Equal => {
@@ -635,6 +637,7 @@ impl<T: TransactionOrdering> TxPool<T> {
         mut new_base_fee: u64,
         new_blob_fee: Option<u128>,
     ) -> (u64, u128) {
+        self.all_transactions.invalidate_walks();
         std::mem::swap(&mut self.all_transactions.pending_fees.base_fee, &mut new_base_fee);
 
         let prev_blob_fee = if let Some(mut blob_fee) = new_blob_fee {
@@ -1468,10 +1471,9 @@ pub(crate) struct AllTransactions<T: PoolTransaction> {
     /// account update discards them, so a validation result computed against older state cannot
     /// regress the tracked nonce.
     sender_info: FxHashMap<SenderId, SenderInfo>,
-    /// The on chain nonce of the last insert or account update of a sender, from which the
-    /// cumulative costs are consistent if its first transaction has that nonce. Unlike
-    /// [`Self::sender_info`], a rejected insert leaves it unchanged.
-    walk_nonces: FxHashMap<SenderId, u64>,
+    /// Advanced by every change to the transactions' states other than an insert walk, which
+    /// invalidates the walks recorded in [`SenderInfo::walk_generation`].
+    walk_generation: u64,
     /// Tracks the number of transactions by sender that are currently in the pool.
     tx_counter: FxHashMap<SenderId, usize>,
     /// The current block number the pool keeps track of.
@@ -1554,11 +1556,11 @@ impl<T: PoolTransaction> AllTransactions<T> {
             if *count == 1 {
                 entry.remove();
                 self.sender_info.remove(&sender);
-                self.walk_nonces.remove(&sender);
                 self.metrics.all_transactions_by_all_senders.decrement(1.0);
                 return
             }
             *count -= 1;
+            self.invalidate_walk(sender);
             self.metrics.all_transactions_by_all_senders.decrement(1.0);
         }
     }
@@ -1575,6 +1577,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
         self.last_seen_block_number = last_seen_block_number;
         self.last_seen_block_hash = last_seen_block_hash;
 
+        self.invalidate_walks();
         self.pending_fees.base_fee = pending_basefee;
         self.metrics.base_fee.set(pending_basefee as f64);
 
@@ -1634,12 +1637,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
                 );
             }
         }
-        // The changed senders' cumulative costs were computed from their new nonce.
-        for (sender, info) in changed_accounts {
-            if self.tx_counter.contains_key(sender) {
-                self.walk_nonces.insert(*sender, info.state_nonce);
-            }
-        }
+        self.invalidate_walks();
 
         updates
     }
@@ -1923,6 +1921,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
         tx_id: &TransactionId,
     ) -> Vec<PoolUpdate> {
         let mut updates = std::mem::take(&mut self.update_buffer);
+        self.invalidate_walk(tx_id.sender);
 
         for (id, tx) in self.descendant_txs_mut(tx_id) {
             let current_pool = tx.subpool;
@@ -2258,23 +2257,18 @@ impl<T: PoolTransaction> AllTransactions<T> {
         let sender = inserted_tx_id.sender;
         // Sequential inserts resume the walk after the ancestor instead of revisiting every
         // transaction from the on chain nonce.
-        let resumed_cost = ancestor.and_then(|ancestor| {
+        let resumed = ancestor.and_then(|ancestor| {
             self.resume_walk_after(&ancestor, on_chain_nonce, on_chain_balance)
         });
-        let (walk_start, mut cumulative_cost) = match resumed_cost {
-            Some(cost) => (inserted_tx_id, cost),
-            None => (TransactionId::new(sender, on_chain_nonce), U256::ZERO),
+        let (walk_start, mut cumulative_cost, mut has_parked_ancestor) = match resumed {
+            Some((cost, has_parked_ancestor)) => (inserted_tx_id, cost, has_parked_ancestor),
+            None => (TransactionId::new(sender, on_chain_nonce), U256::ZERO, false),
         };
 
         let pending_fees = self.pending_fees;
         {
             // Tracks the next nonce we expect if the transactions are gapless
             let mut next_nonce = walk_start.nonce;
-
-            // We need to find out if the next transaction of the sender is considered pending
-            // The first transaction of the walk has _no_ parked ancestors because it is at the
-            // `on_chain_nonce` or follows a pending transaction, so we can set this to `false`
-            let mut has_parked_ancestor = false;
 
             // Traverse all future transactions of the sender starting with the walk start, and
             // update existing transactions: `[walk_start,..]`
@@ -2334,33 +2328,53 @@ impl<T: PoolTransaction> AllTransactions<T> {
             }
         }
 
-        self.walk_nonces.insert(sender, on_chain_nonce);
+        self.sender_info.insert(
+            sender,
+            SenderInfo {
+                state_nonce: on_chain_nonce,
+                balance: on_chain_balance,
+                walk_generation: Some(self.walk_generation),
+            },
+        );
 
         Ok(InsertOk { transaction, move_to: state.into(), state, replaced_tx, updates })
     }
 
-    // Returns the ancestor's next cumulative cost if a walk from the on chain nonce would leave
-    // every transaction up to the ancestor unchanged: the last walk started at that nonce, the
-    // sender is gapless from it, and the ancestor is pending and still affordable.
+    // Returns the ancestor's next cumulative cost and whether it is parked if the sender's states
+    // are still those of the last walk from this on chain nonce and balance, and the ancestor is
+    // within its gapless transactions, so a walk would leave everything up to the ancestor as is.
     fn resume_walk_after(
         &self,
         ancestor: &TransactionId,
         on_chain_nonce: u64,
         on_chain_balance: U256,
-    ) -> Option<U256> {
+    ) -> Option<(U256, bool)> {
+        let info = self.sender_info.get(&ancestor.sender)?;
+        if info.walk_generation != Some(self.walk_generation) ||
+            info.state_nonce != on_chain_nonce ||
+            info.balance != on_chain_balance
+        {
+            return None
+        }
         let ancestor_tx = self.txs.get(ancestor)?;
         let mut txs = self.txs.range(ancestor.sender.range());
-        let (first_id, first_tx) = txs.next()?;
-        let last_id = txs.next_back().map_or(first_id, |(id, _)| id);
+        let (first_id, _) = txs.next()?;
+        let (last_id, _) = txs.next_back()?;
         let count = *self.tx_counter.get(&ancestor.sender)? as u64;
-        let cost = ancestor_tx.next_cumulative_cost();
-        (self.walk_nonces.get(&ancestor.sender) == Some(&on_chain_nonce) &&
-            first_id.nonce == on_chain_nonce &&
-            first_tx.cumulative_cost.is_zero() &&
-            last_id.nonce - first_id.nonce == count - 1 &&
-            ancestor_tx.state.is_pending() &&
-            cost <= on_chain_balance)
-            .then_some(cost)
+        (first_id.nonce == on_chain_nonce && last_id.nonce - on_chain_nonce == count - 1)
+            .then(|| (ancestor_tx.next_cumulative_cost(), !ancestor_tx.state.is_pending()))
+    }
+
+    // Invalidates the sender's last walk.
+    fn invalidate_walk(&mut self, sender: SenderId) {
+        if let Some(info) = self.sender_info.get_mut(&sender) {
+            info.walk_generation = None;
+        }
+    }
+
+    // Invalidates the last walk of every sender.
+    const fn invalidate_walks(&mut self) {
+        self.walk_generation = self.walk_generation.wrapping_add(1);
     }
 
     /// Number of transactions in the entire pool
@@ -2400,7 +2414,7 @@ impl<T: PoolTransaction> Default for AllTransactions<T> {
             by_hash: Default::default(),
             txs: Default::default(),
             sender_info: Default::default(),
-            walk_nonces: Default::default(),
+            walk_generation: 0,
             tx_counter: Default::default(),
             last_seen_block_number: Default::default(),
             last_seen_block_hash: Default::default(),
@@ -2553,14 +2567,24 @@ pub(crate) struct SenderInfo {
     pub(crate) state_nonce: u64,
     /// Balance of the sender at the current point.
     pub(crate) balance: U256,
+    /// The [`AllTransactions::walk_generation`] in which an insert last walked the sender's
+    /// transactions from this nonce and balance, `None` if their states may have changed since.
+    pub(crate) walk_generation: Option<u64>,
 }
 
 // === impl SenderInfo ===
 
 impl SenderInfo {
-    /// Updates the info with the new values.
-    const fn update(&mut self, state_nonce: u64, balance: U256) {
-        *self = Self { state_nonce, balance };
+    /// Creates the info of a sender whose transactions were not walked from it yet.
+    pub(crate) const fn new(state_nonce: u64, balance: U256) -> Self {
+        Self { state_nonce, balance, walk_generation: None }
+    }
+
+    /// Updates the info with the new values, which invalidates the last walk if they differ.
+    fn update(&mut self, state_nonce: u64, balance: U256) {
+        if self.state_nonce != state_nonce || self.balance != balance {
+            *self = Self::new(state_nonce, balance);
+        }
     }
 }
 
@@ -3095,10 +3119,7 @@ mod tests {
         let mut changed_senders = FxHashMap::default();
         changed_senders.insert(
             sender_id,
-            SenderInfo {
-                state_nonce: 0,
-                balance: U256::from(20_000_000), // Increased balance
-            },
+            SenderInfo::new(0, U256::from(20_000_000)), // Increased balance
         );
 
         let outcome = pool.on_canonical_state_change(
@@ -3167,18 +3188,9 @@ mod tests {
 
         // Update all senders' balances (simulating account state changes)
         let mut changed_senders = FxHashMap::default();
-        changed_senders.insert(
-            sender1_id,
-            SenderInfo { state_nonce: 0, balance: sender_balance + U256::from(1000) },
-        );
-        changed_senders.insert(
-            sender2_id,
-            SenderInfo { state_nonce: 0, balance: sender_balance + U256::from(1000) },
-        );
-        changed_senders.insert(
-            sender3_id,
-            SenderInfo { state_nonce: 0, balance: sender_balance + U256::from(1000) },
-        );
+        changed_senders.insert(sender1_id, SenderInfo::new(0, sender_balance + U256::from(1000)));
+        changed_senders.insert(sender2_id, SenderInfo::new(0, sender_balance + U256::from(1000)));
+        changed_senders.insert(sender3_id, SenderInfo::new(0, sender_balance + U256::from(1000)));
 
         let outcome = pool.on_canonical_state_change(
             block_info,
@@ -3269,10 +3281,7 @@ mod tests {
         let mut changed_senders = FxHashMap::default();
         changed_senders.insert(
             sender_id,
-            SenderInfo {
-                state_nonce: 0,
-                balance: U256::from(100), // Too low to pay for gas!
-            },
+            SenderInfo::new(0, U256::from(100)), // Too low to pay for gas!
         );
 
         let outcome = pool.on_canonical_state_change(
@@ -3752,14 +3761,9 @@ mod tests {
         assert_eq!(sender_ids, full_update_sender_ids);
 
         let mut changed = FxHashMap::default();
-        changed.insert(
-            sender_ids[0],
-            SenderInfo { state_nonce: starting_nonces[0] + 1, balance: U256::from(1_000_000) },
-        );
-        changed.insert(
-            sender_ids[1],
-            SenderInfo { state_nonce: starting_nonces[1], balance: U256::ZERO },
-        );
+        changed
+            .insert(sender_ids[0], SenderInfo::new(starting_nonces[0] + 1, U256::from(1_000_000)));
+        changed.insert(sender_ids[1], SenderInfo::new(starting_nonces[1], U256::ZERO));
 
         let mut changed_sender_updates = changed_senders_only.update(&changed);
         // Force the reference pool through the all-transactions path with the same pending fees.
@@ -3966,7 +3970,7 @@ mod tests {
                 let changed = (0..2)
                     .map(|i| {
                         let info =
-                            SenderInfo { state_nonce: on_chain_nonces[i], balance: balances[i] };
+                            SenderInfo::new(on_chain_nonces[i], balances[i]);
                         (sender_ids[i], info)
                     })
                     .collect::<FxHashMap<_, _>>();
@@ -4042,7 +4046,7 @@ mod tests {
                     3 => {
                         let changed = FxHashMap::from_iter([(
                             sender_ids[sender],
-                            SenderInfo { state_nonce: on_chain_nonce, balance },
+                            SenderInfo::new(on_chain_nonce, balance),
                         )]);
                         let (actual, expected) = (
                             pool.update_accounts(changed.clone()),
@@ -4075,7 +4079,7 @@ mod tests {
                                 (Some(subpool), Vec::new(), Vec::new())
                             }
                         };
-                        reference.all_transactions.walk_nonces.clear();
+                        reference.all_transactions.invalidate_walks();
                         let expected = reference
                             .add_transaction(tx.clone(), balance, on_chain_nonce, None)
                             .map(summary)
@@ -4730,10 +4734,7 @@ mod tests {
         assert_eq!(pool.pending_pool.len(), 2);
 
         let mut changed_senders = HashMap::default();
-        changed_senders.insert(
-            id.sender,
-            SenderInfo { state_nonce: next.nonce(), balance: U256::from(1_000) },
-        );
+        changed_senders.insert(id.sender, SenderInfo::new(next.nonce(), U256::from(1_000)));
         let outcome = pool.update_accounts(changed_senders);
         assert_eq!(outcome.discarded.len(), 1);
         assert_eq!(pool.pending_pool.len(), 1);
@@ -4757,10 +4758,7 @@ mod tests {
         let sender = first.sender_id();
         pool.add_transaction(first, U256::from(1_000), 0, None).unwrap();
 
-        let changed = FxHashMap::from_iter([(
-            sender,
-            SenderInfo { state_nonce: 1, balance: U256::from(1_000) },
-        )]);
+        let changed = FxHashMap::from_iter([(sender, SenderInfo::new(1, U256::from(1_000)))]);
         let outcome = pool.update_accounts(changed);
         assert_eq!(outcome.discarded.len(), 1);
         // discarding the sender's last transaction drops its info
@@ -4784,7 +4782,7 @@ mod tests {
         pool.add_transaction(first, U256::from(1_000), 0, None).unwrap();
 
         let mut changed_senders = HashMap::default();
-        changed_senders.insert(sender, SenderInfo { state_nonce: 1, balance: U256::from(1_000) });
+        changed_senders.insert(sender, SenderInfo::new(1, U256::from(1_000)));
         let outcome = pool.update_accounts(changed_senders);
         assert_eq!(outcome.discarded.len(), 1);
         assert_eq!(pool.all_transactions.sender_info[&sender].state_nonce, 1);
@@ -4825,10 +4823,7 @@ mod tests {
         assert_eq!(pool.pending_pool.len(), 2);
 
         // Nonce 0 is mined while resubmissions of both nonces are still being validated.
-        let changed = FxHashMap::from_iter([(
-            sender,
-            SenderInfo { state_nonce: 1, balance: U256::from(1_000) },
-        )]);
+        let changed = FxHashMap::from_iter([(sender, SenderInfo::new(1, U256::from(1_000)))]);
         pool.on_canonical_state_change(
             block_info,
             vec![*tx0.get_hash()],
@@ -4872,10 +4867,7 @@ mod tests {
         assert_eq!(pool.pending_pool.len(), 1);
 
         // The commit mines nonce 0 and drains the balance below the cost of the next transaction.
-        let changed = FxHashMap::from_iter([(
-            sender,
-            SenderInfo { state_nonce: 1, balance: U256::from(1_000) },
-        )]);
+        let changed = FxHashMap::from_iter([(sender, SenderInfo::new(1, U256::from(1_000)))]);
         pool.update_accounts(changed);
 
         // The stale snapshot still reports the old balance, the tracked balance applies.
@@ -5046,7 +5038,7 @@ mod tests {
         assert_eq!(pool.all_transactions.update_buffer.capacity(), 0);
 
         let changed = |balance, state_nonce| {
-            FxHashMap::from_iter([(first.sender_id(), SenderInfo { balance, state_nonce })])
+            FxHashMap::from_iter([(first.sender_id(), SenderInfo::new(state_nonce, balance))])
         };
         let outcome = pool.update_accounts(changed(U256::ZERO, 0));
         assert!(outcome.promoted.is_empty());
@@ -5124,10 +5116,7 @@ mod tests {
         // Simulate new block arrival - and chain balance increase.
         let mut updated_accounts = HashMap::default();
         on_chain_balance = U256::from(300);
-        updated_accounts.insert(
-            v0.sender_id(),
-            SenderInfo { state_nonce: on_chain_nonce, balance: on_chain_balance },
-        );
+        updated_accounts.insert(v0.sender_id(), SenderInfo::new(on_chain_nonce, on_chain_balance));
         pool.update_accounts(updated_accounts.clone());
 
         assert_eq!(3, pool.pending_transactions().len());
@@ -5178,10 +5167,7 @@ mod tests {
         // Simulate new block arrival - and chain nonce increasing.
         let mut updated_accounts = HashMap::default();
         on_chain_nonce += 1;
-        updated_accounts.insert(
-            v0.sender_id(),
-            SenderInfo { state_nonce: on_chain_nonce, balance: on_chain_balance },
-        );
+        updated_accounts.insert(v0.sender_id(), SenderInfo::new(on_chain_nonce, on_chain_balance));
         pool.update_accounts(updated_accounts);
 
         // 'pending' now).
@@ -5450,10 +5436,7 @@ mod tests {
         // Simulate new block arrival - and chain nonce increasing.
         let mut updated_accounts = HashMap::default();
         on_chain_nonce += 1;
-        updated_accounts.insert(
-            v0.sender_id(),
-            SenderInfo { state_nonce: on_chain_nonce, balance: on_chain_balance },
-        );
+        updated_accounts.insert(v0.sender_id(), SenderInfo::new(on_chain_nonce, on_chain_balance));
         pool.update_accounts(updated_accounts);
 
         // Transactions are not changed (IMHO - this is a bug, as transaction v2 should be in the
