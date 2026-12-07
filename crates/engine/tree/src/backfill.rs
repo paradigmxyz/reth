@@ -107,8 +107,8 @@ pub struct PipelineSync<N: ProviderNodeTypes> {
     pipeline_state: PipelineState<N>,
     /// Pending target block for the pipeline to sync
     pending_pipeline_target: Option<PipelineTarget>,
-    /// Moves the tip of a running pipeline, so the headers stage can move a stalled download to
-    /// the latest target.
+    // Moves the tip of a running pipeline, so the headers stage can move a stalled download to
+    // the latest target.
     tip_tx: Option<watch::Sender<B256>>,
 }
 
@@ -123,7 +123,7 @@ impl<N: ProviderNodeTypes> PipelineSync<N> {
         }
     }
 
-    /// Moves the tip of a running pipeline to `target`.
+    // Moves the tip of a running pipeline to `target`.
     fn update_running_target(&self, target: B256) {
         if self.is_pipeline_active() &&
             !target.is_zero() &&
@@ -421,7 +421,7 @@ mod tests {
         assert!(pipeline_sync.is_pipeline_idle());
     }
 
-    /// Starts a pipeline run towards `B256::repeat_byte(1)`.
+    // Starts a pipeline run towards `B256::repeat_byte(1)`.
     async fn start_run(pipeline_sync: &mut PipelineSync<MockNodeTypesWithDB>) {
         let start = B256::repeat_byte(1);
         pipeline_sync.on_action(BackfillAction::Start(PipelineTarget::Sync(start)));
@@ -447,10 +447,9 @@ mod tests {
         (pipeline, tip_rx)
     }
 
-    /// A running pipeline follows the backfill target the engine sends, so a header download that
-    /// stalls can move to it. The head and finalized block are for other backfills.
-    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
-    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
+    // A running pipeline follows the backfill target the engine sends, so a header download that
+    // stalls can move to it. The head and finalized block are for other backfills.
+    #[tokio::test]
     async fn running_pipeline_follows_the_backfill_target() {
         let (pipeline, tip_rx) = pipeline_with_tip();
         let mut pipeline_sync = PipelineSync::new(pipeline, Runtime::test());
@@ -469,9 +468,8 @@ mod tests {
         assert_eq!(*tip_rx.borrow(), target);
     }
 
-    /// Target updates leave the tip of an idle pipeline alone: the next run sets its own.
-    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
-    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
+    // Target updates leave the tip of an idle pipeline alone: the next run sets its own.
+    #[tokio::test]
     async fn idle_pipeline_ignores_target_updates() {
         let (pipeline, tip_rx) = pipeline_with_tip();
         let mut pipeline_sync = PipelineSync::new(pipeline, Runtime::test());

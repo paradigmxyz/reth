@@ -1,3 +1,8 @@
+//! A downloader implementation that spawns a downloader to a task.
+//!
+//! Every sync target gets a fresh results channel: results the task still holds for an earlier
+//! target, errors included, are dropped with the old channel instead of reaching the consumer.
+
 use alloy_primitives::Sealable;
 use futures::Stream;
 use futures_util::StreamExt;
@@ -12,6 +17,10 @@ use std::{
     fmt::Debug,
     future::Future,
     pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     task::{ready, Context, Poll},
 };
 use tokio::sync::{mpsc, mpsc::UnboundedSender};
@@ -21,13 +30,23 @@ use tokio_util::sync::PollSender;
 /// The maximum number of header results to hold in the buffer.
 pub const HEADERS_TASK_BUFFER_SIZE: usize = 8;
 
+// A batch of downloaded headers, or the error that ended the download.
+type HeadersResult<H> = HeadersDownloaderResult<Vec<SealedHeader<H>>, H>;
+
+// Sends the task's results for one sync target.
+type HeadersSender<H> = mpsc::Sender<HeadersResult<H>>;
+
 /// A [`HeaderDownloader`] that drives a spawned [`HeaderDownloader`] on a spawned task.
 #[derive(Debug)]
 #[pin_project]
 pub struct TaskDownloader<H: Sealable> {
+    // Results of the task for the current sync target.
     #[pin]
-    from_downloader: ReceiverStream<HeadersDownloaderResult<Vec<SealedHeader<H>>, H>>,
+    from_downloader: ReceiverStream<HeadersResult<H>>,
+    // Updates for the task's downloader.
     to_downloader: UnboundedSender<DownloaderUpdates<H>>,
+    // Whether the task's downloader received the header of the current sync target.
+    has_sync_target_header: Arc<AtomicBool>,
 }
 
 // === impl TaskDownloader ===
@@ -41,15 +60,33 @@ impl<H: Sealable + Send + Sync + Unpin + 'static> TaskDownloader<H> {
     {
         let (headers_tx, headers_rx) = mpsc::channel(HEADERS_TASK_BUFFER_SIZE);
         let (to_downloader, updates_rx) = mpsc::unbounded_channel();
+        let has_sync_target_header = Arc::new(AtomicBool::new(false));
 
         let downloader = SpawnedDownloader {
             headers_tx: PollSender::new(headers_tx),
             updates: UnboundedReceiverStream::new(updates_rx),
             downloader,
+            has_sync_target_header: Arc::clone(&has_sync_target_header),
         };
         runtime.spawn_task(downloader);
 
-        Self { from_downloader: ReceiverStream::new(headers_rx), to_downloader }
+        Self {
+            from_downloader: ReceiverStream::new(headers_rx),
+            to_downloader,
+            has_sync_target_header,
+        }
+    }
+
+    // Sends a sync target change with a fresh results channel, dropping every result still
+    // queued for the old target.
+    fn send_target_update(
+        &mut self,
+        update: impl FnOnce(HeadersSender<H>) -> DownloaderUpdates<H>,
+    ) {
+        let (headers_tx, headers_rx) = mpsc::channel(HEADERS_TASK_BUFFER_SIZE);
+        self.from_downloader = ReceiverStream::new(headers_rx);
+        self.has_sync_target_header.store(false, Ordering::Release);
+        let _ = self.to_downloader.send(update(headers_tx));
     }
 }
 
@@ -57,7 +94,9 @@ impl<H: Sealable + Debug + Send + Sync + Unpin + 'static> HeaderDownloader for T
     type Header = H;
 
     fn update_sync_gap(&mut self, head: SealedHeader<H>, target: SyncTarget) {
-        let _ = self.to_downloader.send(DownloaderUpdates::UpdateSyncGap(head, target));
+        self.send_target_update(|headers_tx| {
+            DownloaderUpdates::UpdateSyncGap(head, target, headers_tx)
+        });
     }
 
     fn update_local_head(&mut self, head: SealedHeader<H>) {
@@ -65,16 +104,24 @@ impl<H: Sealable + Debug + Send + Sync + Unpin + 'static> HeaderDownloader for T
     }
 
     fn update_sync_target(&mut self, target: SyncTarget) {
-        let _ = self.to_downloader.send(DownloaderUpdates::UpdateSyncTarget(target));
+        self.send_target_update(|headers_tx| {
+            DownloaderUpdates::UpdateSyncTarget(target, headers_tx)
+        });
     }
 
     fn set_batch_size(&mut self, limit: usize) {
         let _ = self.to_downloader.send(DownloaderUpdates::SetBatchSize(limit));
     }
+
+    // The task can report the old target once more before it applies the change, which delays a
+    // move by at most one stall check.
+    fn has_sync_target_header(&self) -> bool {
+        self.has_sync_target_header.load(Ordering::Acquire)
+    }
 }
 
 impl<H: Sealable> Stream for TaskDownloader<H> {
-    type Item = HeadersDownloaderResult<Vec<SealedHeader<H>>, H>;
+    type Item = HeadersResult<H>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.project().from_downloader.poll_next(cx)
@@ -82,11 +129,12 @@ impl<H: Sealable> Stream for TaskDownloader<H> {
 }
 
 /// A [`HeaderDownloader`] that runs on its own task
-#[expect(clippy::complexity)]
 struct SpawnedDownloader<T: HeaderDownloader> {
     updates: UnboundedReceiverStream<DownloaderUpdates<T::Header>>,
-    headers_tx: PollSender<HeadersDownloaderResult<Vec<SealedHeader<T::Header>>, T::Header>>,
+    headers_tx: PollSender<HeadersResult<T::Header>>,
     downloader: T,
+    // Shared with the [`TaskDownloader`].
+    has_sync_target_header: Arc<AtomicBool>,
 }
 
 impl<T: HeaderDownloader> Future for SpawnedDownloader<T> {
@@ -105,14 +153,16 @@ impl<T: HeaderDownloader> Future for SpawnedDownloader<T> {
                         return Poll::Ready(())
                     }
                     Poll::Ready(Some(update)) => match update {
-                        DownloaderUpdates::UpdateSyncGap(head, target) => {
+                        DownloaderUpdates::UpdateSyncGap(head, target, headers_tx) => {
                             this.downloader.update_sync_gap(head, target);
+                            this.headers_tx = PollSender::new(headers_tx);
                         }
                         DownloaderUpdates::UpdateLocalHead(head) => {
                             this.downloader.update_local_head(head);
                         }
-                        DownloaderUpdates::UpdateSyncTarget(target) => {
+                        DownloaderUpdates::UpdateSyncTarget(target, headers_tx) => {
                             this.downloader.update_sync_target(target);
+                            this.headers_tx = PollSender::new(headers_tx);
                         }
                         DownloaderUpdates::SetBatchSize(limit) => {
                             this.downloader.set_batch_size(limit);
@@ -123,22 +173,20 @@ impl<T: HeaderDownloader> Future for SpawnedDownloader<T> {
 
             match ready!(this.headers_tx.poll_reserve(cx)) {
                 Ok(()) => {
-                    match ready!(this.downloader.poll_next_unpin(cx)) {
+                    let next = this.downloader.poll_next_unpin(cx);
+                    this.has_sync_target_header
+                        .store(this.downloader.has_sync_target_header(), Ordering::Release);
+                    match ready!(next) {
+                        // A failed send means the result was for an earlier target.
                         Some(headers) => {
-                            if this.headers_tx.send_item(headers).is_err() {
-                                // channel closed, this means [TaskDownloader] was dropped, so we
-                                // can also exit
-                                return Poll::Ready(())
-                            }
+                            let _ = this.headers_tx.send_item(headers);
                         }
                         None => return Poll::Pending,
                     }
                 }
-                Err(_) => {
-                    // channel closed, this means [TaskDownloader] was dropped, so
-                    // we can also exit
-                    return Poll::Ready(())
-                }
+                // The [`TaskDownloader`] replaced the channel and its update with the new one is
+                // on the way, or it was dropped and the closed updates channel ends the task.
+                Err(_) => return Poll::Pending,
             }
         }
     }
@@ -146,10 +194,10 @@ impl<T: HeaderDownloader> Future for SpawnedDownloader<T> {
 
 /// Commands delegated to the spawned [`HeaderDownloader`]
 #[derive(Debug)]
-enum DownloaderUpdates<H> {
-    UpdateSyncGap(SealedHeader<H>, SyncTarget),
+enum DownloaderUpdates<H: Sealable> {
+    UpdateSyncGap(SealedHeader<H>, SyncTarget, HeadersSender<H>),
     UpdateLocalHead(SealedHeader<H>),
-    UpdateSyncTarget(SyncTarget),
+    UpdateSyncTarget(SyncTarget, HeadersSender<H>),
     SetBatchSize(usize),
 }
 
@@ -159,9 +207,61 @@ mod tests {
     use crate::headers::{
         reverse_headers::ReverseHeadersDownloaderBuilder, test_utils::child_header,
     };
-    use reth_consensus::test_utils::TestConsensus;
-    use reth_network_p2p::test_utils::TestHeadersClient;
-    use std::sync::Arc;
+    use alloy_primitives::B256;
+    use reth_consensus::{test_utils::TestConsensus, ConsensusError};
+    use reth_network_p2p::{headers::error::HeadersDownloaderError, test_utils::TestHeadersClient};
+    use std::{
+        collections::{HashMap, HashSet, VecDeque},
+        sync::Arc,
+        time::Duration,
+    };
+    use tokio::sync::Notify;
+
+    type TestResult = HeadersDownloaderResult<Vec<SealedHeader>, alloy_consensus::Header>;
+
+    // Yields the results scripted for its current target, then waits for the next target.
+    #[derive(Debug, Default)]
+    struct ScriptedDownloader {
+        // Results to yield for each target.
+        scripts: HashMap<B256, VecDeque<TestResult>>,
+        // Results left for the current target.
+        results: VecDeque<TestResult>,
+        // Targets whose header peers serve.
+        served: HashSet<B256>,
+        // Whether peers serve the header of the current target.
+        has_target_header: bool,
+        // Notified after each yielded result.
+        yielded: Arc<Notify>,
+    }
+
+    impl HeaderDownloader for ScriptedDownloader {
+        type Header = alloy_consensus::Header;
+
+        fn update_local_head(&mut self, _head: SealedHeader) {}
+
+        fn update_sync_target(&mut self, target: SyncTarget) {
+            let SyncTarget::Tip(tip) = target else { panic!("the tests sync to a tip") };
+            self.results = self.scripts.get(&tip).cloned().unwrap_or_default();
+            self.has_target_header = self.served.contains(&tip);
+        }
+
+        fn set_batch_size(&mut self, _limit: usize) {}
+
+        fn has_sync_target_header(&self) -> bool {
+            self.has_target_header
+        }
+    }
+
+    impl Stream for ScriptedDownloader {
+        type Item = TestResult;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let this = self.get_mut();
+            let Some(result) = this.results.pop_front() else { return Poll::Pending };
+            this.yielded.notify_one();
+            Poll::Ready(Some(result))
+        }
+    }
 
     #[reth_concurrency::test(flavor = "multi_thread")]
     async fn download_one_by_one_on_task() {
@@ -199,5 +299,62 @@ mod tests {
         assert_eq!(headers.unwrap(), vec![p1]);
         let headers = downloader.next().await.unwrap();
         assert_eq!(headers.unwrap(), vec![p2]);
+    }
+
+    // Results the task produced for an earlier target are dropped after the target changes, an
+    // error that would unwind the pipeline as well as headers.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drops_results_for_an_earlier_target() {
+        let head = SealedHeader::default();
+        let old_target = child_header(&head);
+        let new_target = child_header(&old_target);
+        let detached = HeadersDownloaderError::DetachedHead {
+            local_head: Box::new(head.clone()),
+            header: Box::new(old_target.clone()),
+            error: Box::new(ConsensusError::BaseFeeMissing),
+        };
+        let yielded = Arc::new(Notify::new());
+        let inner = ScriptedDownloader {
+            scripts: HashMap::from([
+                (old_target.hash(), VecDeque::from([Err(detached)])),
+                (new_target.hash(), VecDeque::from([Ok(vec![new_target.clone()])])),
+            ]),
+            yielded: Arc::clone(&yielded),
+            ..Default::default()
+        };
+        let runtime = Runtime::test();
+        let mut downloader = TaskDownloader::spawn_with(inner, &runtime);
+
+        // the error for the old target is queued before the target changes
+        downloader.update_sync_gap(head.clone(), SyncTarget::Tip(old_target.hash()));
+        yielded.notified().await;
+        downloader.update_sync_gap(head, SyncTarget::Tip(new_target.hash()));
+
+        assert_eq!(downloader.next().await.unwrap().unwrap(), vec![new_target]);
+    }
+
+    // The target header is only reported for the current target, not for one the task had before.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reports_the_target_header_of_the_current_target() {
+        let head = SealedHeader::default();
+        let served = child_header(&head);
+        let unserved = child_header(&served);
+        let inner =
+            ScriptedDownloader { served: HashSet::from([served.hash()]), ..Default::default() };
+        let runtime = Runtime::test();
+        let mut downloader = TaskDownloader::spawn_with(inner, &runtime);
+        assert!(!downloader.has_sync_target_header());
+
+        downloader.update_sync_gap(head.clone(), SyncTarget::Tip(served.hash()));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !downloader.has_sync_target_header() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the task reports the served target header");
+
+        downloader.update_sync_gap(head, SyncTarget::Tip(unserved.hash()));
+        assert!(!downloader.has_sync_target_header());
     }
 }

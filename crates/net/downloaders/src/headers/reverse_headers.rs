@@ -853,6 +853,11 @@ where
     fn set_batch_size(&mut self, batch_size: usize) {
         self.stream_batch_size = batch_size;
     }
+
+    // The sync target request is pending until a peer serves the target header.
+    fn has_sync_target_header(&self) -> bool {
+        self.sync_target.is_some() && self.sync_target_request.is_none()
+    }
 }
 
 impl<H> Stream for ReverseHeadersDownloader<H>
@@ -1711,6 +1716,7 @@ mod tests {
             .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
         downloader.update_local_head(p3.clone());
         downloader.update_sync_target(SyncTarget::Tip(p0.hash()));
+        assert!(!downloader.has_sync_target_header());
 
         client
             .extend(vec![
@@ -1725,6 +1731,7 @@ mod tests {
         let headers = headers.unwrap();
         assert_eq!(headers, vec![p0]);
         assert_eq!(headers.capacity(), headers.len());
+        assert!(downloader.has_sync_target_header());
 
         let headers = downloader.next().await.unwrap();
         let headers = headers.unwrap();

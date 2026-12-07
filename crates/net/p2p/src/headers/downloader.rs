@@ -37,12 +37,15 @@ pub trait HeaderDownloader:
 
     /// Updates the target we want to sync to.
     ///
-    /// Once the target changes, the first batch for the new target starts at it. Batches already
-    /// finished for the old target may still be returned before it.
+    /// Once the target changes, no result for the old target is returned, including errors.
     fn update_sync_target(&mut self, target: SyncTarget);
 
     /// Sets the headers batch size that the Stream should return.
     fn set_batch_size(&mut self, limit: usize);
+
+    /// Returns whether the header of the current sync target was received. While it was not, e.g.
+    /// because no peer has the block, the download makes no progress.
+    fn has_sync_target_header(&self) -> bool;
 }
 
 /// Specifies the target to sync for [`HeaderDownloader::update_sync_target`]

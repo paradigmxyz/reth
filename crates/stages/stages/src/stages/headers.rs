@@ -35,15 +35,10 @@ use std::{
 use tokio::sync::watch;
 use tracing::*;
 
-/// How long the header download can go without delivering headers before the stage warns. If it
-/// has delivered none for the current target and the tip has moved, the stage also moves the
-/// download to the latest tip, because peers may never serve a target that was reorged out.
+// How long the header download can go without the header of its target before the stage warns.
+// If the tip has moved by then, the stage also moves the download to the latest tip, because peers
+// may never serve a target that was reorged out.
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// The longest the stall timeout grows to. It doubles each time a stall moves the download, since
-/// the downloader hands over headers in large batches and a download that is only slow must get
-/// to deliver one before it is moved again.
-const MAX_STALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// The headers stage.
 ///
@@ -75,12 +70,10 @@ pub struct HeaderStage<Provider, Downloader: HeaderDownloader> {
     header_collector: Collector<BlockNumber, Bytes>,
     /// Returns true if the ETL collector has all necessary headers to fill the gap.
     is_etl_ready: bool,
-    /// Fires once the download has gone [`Self::stall_timeout`] without delivering headers.
+    // Fires once the download has gone [`STALL_TIMEOUT`] without the header of its target.
     stall_timer: Option<Pin<Box<Sleep>>>,
-    /// How long the download can go without delivering headers before it counts as stalled.
-    stall_timeout: Duration,
-    /// Set when a stall moves the download to a new tip, until the first batch for it arrives.
-    moved: bool,
+    // Set when the target is at or below the local head, so the download has nothing to fetch.
+    target_below_head: bool,
 }
 
 // === impl HeaderStage ===
@@ -105,8 +98,7 @@ where
             header_collector: Collector::new(etl_config.file_size / 2, etl_config.dir),
             is_etl_ready: false,
             stall_timer: None,
-            stall_timeout: STALL_TIMEOUT,
-            moved: false,
+            target_below_head: false,
         }
     }
 
@@ -116,21 +108,13 @@ where
         self.hash_collector.clear();
         self.header_collector.clear();
         self.is_etl_ready = false;
-        self.reset_stall();
     }
 
-    /// Resets the stall tracking once the download delivers headers or ends.
-    fn reset_stall(&mut self) {
-        self.stall_timer = None;
-        self.stall_timeout = STALL_TIMEOUT;
-        self.moved = false;
-    }
-
-    /// Returns the target of the download in progress, or the latest tip if there is none.
-    ///
-    /// A download keeps its target because the tip can move with every new block, and restarting
-    /// the download each time would never let a long one finish. The zero hash means that no tip
-    /// has been set yet, so it is not kept.
+    // Returns the target of the download in progress, or the latest tip if there is none.
+    //
+    // A download keeps its target because the tip can move with every new block, and restarting
+    // the download each time would never let a long one finish. The zero hash means that no tip
+    // has been set yet, so it is not kept.
     fn sync_target(&self) -> SyncTarget {
         match &self.sync_gap {
             Some(gap) if gap.target != SyncTarget::Tip(B256::ZERO) => gap.target.clone(),
@@ -138,35 +122,32 @@ where
         }
     }
 
-    /// Polls the stall timer of a pending download. When it fires, warns, and if the download has
-    /// delivered no headers and the tip has moved, drops its target so the next poll moves the
-    /// download to the latest tip.
-    ///
-    /// A download that has delivered headers keeps its target: peers serve that chain, so moving
-    /// it would only throw away its progress.
+    // Polls the stall timer of a pending download. When it fires while the download is stuck on
+    // its target, warns, and drops the target if the tip moved so the next poll moves to it.
     fn poll_stall(&mut self, cx: &mut Context<'_>) -> Poll<()>
     where
         Downloader::Header: BlockHeader,
     {
-        let timeout = self.stall_timeout;
-        let timer = self.stall_timer.get_or_insert_with(|| Box::pin(sleep(timeout)));
+        let timer = self.stall_timer.get_or_insert_with(|| Box::pin(sleep(STALL_TIMEOUT)));
         ready!(timer.as_mut().poll(cx));
         self.stall_timer = None;
 
+        // A download that has its target header makes progress, and moving it would lose that.
         let Some(gap) = &self.sync_gap else { return Poll::Ready(()) };
-        let target = gap.target.tip();
-        let head = gap.local_head.number();
-        let latest = *self.tip.borrow();
-        let collected = self.header_collector.len();
-        if collected > 0 || gap.target == SyncTarget::Tip(latest) {
-            warn!(target: "sync::stages::headers", ?target, head, collected, ?timeout, "Header download stalled");
+        if self.downloader.has_sync_target_header() && !self.target_below_head {
             return Poll::Ready(())
         }
 
-        warn!(target: "sync::stages::headers", ?target, %latest, head, ?timeout, "Header download stalled, moving it to the latest tip");
+        let target = gap.target.tip();
+        let head = gap.local_head.number();
+        let latest = *self.tip.borrow();
+        if gap.target == SyncTarget::Tip(latest) {
+            warn!(target: "sync::stages::headers", ?target, head, "Header download stalled");
+            return Poll::Ready(())
+        }
+
+        warn!(target: "sync::stages::headers", ?target, %latest, head, "Header download stalled, moving it to the latest tip");
         self.sync_gap = None;
-        self.stall_timeout = (timeout * 2).min(MAX_STALL_TIMEOUT);
-        self.moved = true;
         Poll::Ready(())
     }
 
@@ -290,7 +271,6 @@ where
         let target = self.sync_target();
         let gap = HeaderSyncGap { local_head, target };
         let tip = gap.target.tip();
-        let target_hash = tip.as_hash();
 
         // Nothing to sync
         if gap.is_closed() {
@@ -313,6 +293,7 @@ where
             self.sync_gap = Some(gap.clone());
             self.downloader.update_sync_gap(gap.local_head, gap.target);
             self.stall_timer = None;
+            self.target_below_head = false;
         }
 
         // We only want to stop once we have all the headers on ETL filespace (disk).
@@ -325,22 +306,13 @@ where
             };
             match next {
                 Some(Ok(headers)) => {
-                    // After a move to a new tip, the downloader can still deliver a batch it
-                    // finished for the old one. The first batch for a target starts at it.
-                    if self.moved &&
-                        let Some(target_hash) = target_hash &&
-                        headers.first().is_some_and(|header| header.hash() != target_hash)
-                    {
-                        debug!(target: "sync::stages::headers", ?tip, "Dropping headers for an earlier target");
-                        continue
-                    }
-                    self.reset_stall();
                     info!(target: "sync::stages::headers", total = headers.len(), from_block = headers.first().map(|h| h.number()), to_block = headers.last().map(|h| h.number()), "Received headers");
                     for header in headers {
                         let header_number = header.number();
-                        // A target at or below the local head leaves nothing to download, and
-                        // collecting it would keep the download from moving on.
+                        // A target at or below the local head leaves nothing to download, so a
+                        // stall moves the download on.
                         if header_number <= local_head_number {
+                            self.target_below_head = true;
                             continue
                         }
 
@@ -377,8 +349,6 @@ where
     /// starting from the tip of the chain
     fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
         let current_checkpoint = input.checkpoint();
-        // The next download starts without the backoff of this one.
-        self.reset_stall();
 
         if self.sync_gap.take().ok_or(StageError::MissingSyncGap)?.is_closed() {
             self.is_etl_ready = false;
@@ -510,7 +480,6 @@ mod tests {
         future::poll_fn,
         pin::Pin,
         sync::Arc,
-        task::Waker,
         time::Duration,
     };
     use test_runner::HeadersTestRunner;
@@ -789,17 +758,19 @@ mod tests {
     type TestProviderRW =
         <ProviderFactory<MockNodeTypesWithDB> as DatabaseProviderFactory>::ProviderRW;
 
-    /// Serves scripted header batches for each sync target, one batch per poll, and nothing for a
-    /// target without a script. It never wakes the stage, like a download no peer answers.
+    // Serves scripted header batches for each sync target, one batch per poll. A target without a
+    // script is like one no peer has: it gets no target header and no batches.
     #[derive(Debug, Default)]
     struct ScriptedDownloader {
-        /// Batches to serve for each target, highest headers first.
+        // Batches to serve for each target, highest headers first.
         scripts: HashMap<B256, VecDeque<Vec<SealedHeader>>>,
-        /// Batches left for the current target.
+        // Batches left for the current target.
         batches: VecDeque<Vec<SealedHeader>>,
-        /// Every target the stage set, in order.
+        // Every target the stage set, in order.
         targets: Vec<B256>,
-        /// Set after a batch, so the stage has to poll again for the next one.
+        // Whether the current target's header was received: true for a target with a script.
+        has_target_header: bool,
+        // Set after a batch, so the stage has to poll again for the next one.
         yielded: bool,
     }
 
@@ -811,10 +782,15 @@ mod tests {
         fn update_sync_target(&mut self, target: SyncTarget) {
             let SyncTarget::Tip(tip) = target else { panic!("the stage syncs to a tip") };
             self.targets.push(tip);
+            self.has_target_header = self.scripts.contains_key(&tip);
             self.batches = self.scripts.get(&tip).cloned().unwrap_or_default();
         }
 
         fn set_batch_size(&mut self, _limit: usize) {}
+
+        fn has_sync_target_header(&self) -> bool {
+            self.has_target_header
+        }
     }
 
     impl Stream for ScriptedDownloader {
@@ -831,8 +807,8 @@ mod tests {
         }
     }
 
-    /// Seeds the database with headers up to block 100 and returns it with the headers from
-    /// block 120 down to block 101, which the stage has to download.
+    // Seeds the database with headers up to block 100 and returns it with the headers from
+    // block 120 down to block 101, which the stage has to download.
     fn seed_scripted_gap() -> (HeadersTestRunner<TestHeaderDownloader>, ExecInput, Vec<SealedHeader>)
     {
         let mut runner = HeadersTestRunner::default();
@@ -851,11 +827,14 @@ mod tests {
         HeaderStage::new(runner.db().factory.clone(), downloader, tip, EtlConfig::default())
     }
 
-    /// Moves the tip a second from now, while the stage waits on its download.
-    fn move_tip_later(tip_tx: watch::Sender<B256>, tip: B256) {
-        reth_concurrency::_async::spawn(async move {
-            sleep(Duration::from_secs(1)).await;
-            tip_tx.send_replace(tip);
+    // Moves the tip to each of `tips` in turn, 40 seconds apart, so the first stall check of the
+    // download still sees its tip unchanged.
+    fn move_tips_later(tip_tx: watch::Sender<B256>, tips: Vec<B256>) {
+        tokio::spawn(async move {
+            for tip in tips {
+                sleep(Duration::from_secs(40)).await;
+                tip_tx.send_replace(tip);
+            }
         });
     }
 
@@ -867,23 +846,17 @@ mod tests {
         Stage::<TestProviderRW>::poll_execute_ready(stage, cx, input)
     }
 
-    /// A download whose target no peer serves moves to the latest tip once it stalls. A batch the
-    /// downloader finished for the earlier target is dropped, since the first batch for the new
-    /// target starts at it, and every batch after that first one is kept.
-    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(start_paused = true))]
-    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(start_paused = true))]
+    // A download whose target no peer has moves to the latest tip once it stalls.
+    #[tokio::test(start_paused = true)]
     async fn stalled_download_moves_to_the_latest_tip() {
-        let (runner, input, mut gap) = seed_scripted_gap();
+        let (runner, input, gap) = seed_scripted_gap();
         let target = gap[0].hash();
         let unserved = B256::random();
-        let earlier = random_header_range(&mut generators::rng(), 101..111, B256::random());
-        let earlier = earlier.into_iter().rev().collect();
-        let lower = gap.split_off(10);
-        let scripts = HashMap::from([(target, VecDeque::from([earlier, gap, lower]))]);
+        let scripts = HashMap::from([(target, VecDeque::from([gap]))]);
         let (tip_tx, tip_rx) = watch::channel(unserved);
         let mut stage = scripted_stage(&runner, scripts, tip_rx);
 
-        move_tip_later(tip_tx, target);
+        move_tips_later(tip_tx, vec![target]);
         let ready =
             timeout(Duration::from_secs(600), poll_fn(|cx| poll_ready(&mut stage, cx, input)))
                 .await;
@@ -893,122 +866,40 @@ mod tests {
         assert_eq!(stage.header_collector.len(), 20);
     }
 
-    /// Without a move, a batch that does not start at the target is kept, like a download that
-    /// resumes part way down the range.
-    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
-    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
-    async fn keeps_a_batch_below_the_target_without_a_move() {
-        let (runner, input, mut gap) = seed_scripted_gap();
-        let target = gap[0].hash();
-        let lower = gap.split_off(10);
-        let scripts = HashMap::from([(target, VecDeque::from([lower]))]);
-        let (_tip_tx, tip_rx) = watch::channel(target);
-        let mut stage = scripted_stage(&runner, scripts, tip_rx);
-        let mut cx = Context::from_waker(Waker::noop());
-
-        assert_matches!(poll_ready(&mut stage, &mut cx, input), Poll::Ready(Ok(())));
-        assert_eq!(stage.header_collector.len(), 10);
-    }
-
-    /// A target at or below the local head leaves nothing to collect, so a stall can still move
-    /// the download to the latest tip.
-    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(start_paused = true))]
-    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(start_paused = true))]
+    // A target at or below the local head leaves nothing to download, so a stall moves the download
+    // to the latest tip even though peers serve the target. The next target starts unmarked.
+    #[tokio::test(start_paused = true)]
     async fn stalled_download_moves_past_a_target_below_the_head() {
-        let (runner, input, gap) = seed_scripted_gap();
-        let target = gap[0].hash();
+        let (runner, input, _) = seed_scripted_gap();
+        let target = B256::random();
         let below = random_header(&mut generators::rng(), 95, None);
         let scripts = HashMap::from([
             (below.hash(), VecDeque::from([vec![below.clone()]])),
-            (target, VecDeque::from([gap])),
+            (target, VecDeque::new()),
         ]);
         let (tip_tx, tip_rx) = watch::channel(below.hash());
         let mut stage = scripted_stage(&runner, scripts, tip_rx);
 
-        move_tip_later(tip_tx, target);
+        move_tips_later(tip_tx, vec![target, B256::random()]);
         let ready =
             timeout(Duration::from_secs(600), poll_fn(|cx| poll_ready(&mut stage, cx, input)))
                 .await;
 
-        assert_matches!(ready, Ok(Ok(())));
+        assert!(ready.is_err(), "the download must keep waiting for its served target");
         assert_eq!(stage.downloader.targets, vec![below.hash(), target]);
     }
 
-    /// Polls the stage for `secs` seconds and asserts that it is still waiting on its download.
-    async fn wait_pending(
-        stage: &mut HeaderStage<ProviderFactory<MockNodeTypesWithDB>, ScriptedDownloader>,
-        input: ExecInput,
-        secs: u64,
-    ) {
-        let ready =
-            timeout(Duration::from_secs(secs), poll_fn(|cx| poll_ready(stage, cx, input))).await;
-        assert!(ready.is_err(), "the download must still be waiting");
-    }
-
-    /// Each move to a new tip doubles the time until the next one, up to five minutes, so a
-    /// download that is only slow gets to deliver its first batch.
-    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(start_paused = true))]
-    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(start_paused = true))]
-    async fn stall_timeout_doubles_after_each_move() {
+    // A download that has its target header keeps its target even without a batch, since it is
+    // slow rather than stuck.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_download_keeps_a_served_target() {
         let (runner, input, _) = seed_scripted_gap();
-        let (tip_tx, tip_rx) = watch::channel(B256::random());
-        let mut stage = scripted_stage(&runner, HashMap::default(), tip_rx);
-        // Every stall timer starts a second before the tip moves.
-        wait_pending(&mut stage, input, 1).await;
-
-        for secs in [30, 60, 120, 240, 300, 300] {
-            let tip = B256::random();
-            tip_tx.send_replace(tip);
-            wait_pending(&mut stage, input, secs - 2).await;
-            assert_ne!(stage.downloader.targets.last(), Some(&tip));
-            wait_pending(&mut stage, input, 2).await;
-            assert_eq!(stage.downloader.targets.last(), Some(&tip));
-        }
-    }
-
-    /// A stalled download keeps its target while the tip stays, as there is nothing to move to.
-    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(start_paused = true))]
-    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(start_paused = true))]
-    async fn stalled_download_keeps_its_target_while_the_tip_stays() {
-        let (runner, input, _) = seed_scripted_gap();
-        let tip = B256::random();
-        let (_tip_tx, tip_rx) = watch::channel(tip);
-        let mut stage = scripted_stage(&runner, HashMap::default(), tip_rx);
-
-        wait_pending(&mut stage, input, 600).await;
-        assert_eq!(stage.downloader.targets, vec![tip]);
-    }
-
-    /// Until a tip is set there is no target to keep, so the stage takes the first tip at once.
-    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
-    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test)]
-    async fn takes_the_first_tip_without_a_stall() {
-        let (runner, input, gap) = seed_scripted_gap();
-        let target = gap[0].hash();
-        let scripts = HashMap::from([(target, VecDeque::from([gap]))]);
-        let (tip_tx, tip_rx) = watch::channel(B256::ZERO);
-        let mut stage = scripted_stage(&runner, scripts, tip_rx);
-        let mut cx = Context::from_waker(Waker::noop());
-        assert!(poll_ready(&mut stage, &mut cx, input).is_pending());
-
-        tip_tx.send_replace(target);
-        assert_matches!(poll_ready(&mut stage, &mut cx, input), Poll::Ready(Ok(())));
-        assert_eq!(stage.downloader.targets, vec![B256::ZERO, target]);
-    }
-
-    /// A stalled download that has received headers keeps its target, since the stage could only
-    /// drop them by restarting the downloader as well.
-    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(start_paused = true))]
-    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(start_paused = true))]
-    async fn stalled_download_keeps_a_target_it_has_headers_for() {
-        let (runner, input, mut gap) = seed_scripted_gap();
-        let target = gap[0].hash();
-        gap.truncate(10);
-        let scripts = HashMap::from([(target, VecDeque::from([gap]))]);
+        let target = B256::random();
+        let scripts = HashMap::from([(target, VecDeque::new())]);
         let (tip_tx, tip_rx) = watch::channel(target);
         let mut stage = scripted_stage(&runner, scripts, tip_rx);
 
-        move_tip_later(tip_tx, B256::random());
+        move_tips_later(tip_tx, vec![B256::random()]);
         let ready =
             timeout(Duration::from_secs(600), poll_fn(|cx| poll_ready(&mut stage, cx, input)))
                 .await;

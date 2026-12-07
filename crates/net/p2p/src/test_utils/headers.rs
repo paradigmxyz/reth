@@ -61,6 +61,11 @@ impl HeaderDownloader for TestHeaderDownloader {
     fn set_batch_size(&mut self, limit: usize) {
         self.batch_size = limit;
     }
+
+    // Serves its client's headers whatever the target.
+    fn has_sync_target_header(&self) -> bool {
+        true
+    }
 }
 
 impl Stream for TestHeaderDownloader {

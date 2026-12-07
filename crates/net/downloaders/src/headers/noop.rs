@@ -22,6 +22,11 @@ impl<H: Sealable + Debug + Send + Sync + Unpin + 'static> HeaderDownloader
     fn update_sync_target(&mut self, _: SyncTarget) {}
 
     fn set_batch_size(&mut self, _: usize) {}
+
+    // Never polled, so a stall never moves it.
+    fn has_sync_target_header(&self) -> bool {
+        true
+    }
 }
 
 impl<H: Sealable> Stream for NoopHeaderDownloader<H> {
