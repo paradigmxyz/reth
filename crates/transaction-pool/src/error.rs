@@ -260,7 +260,7 @@ pub enum Eip8141PoolTransactionError {
     #[error("EIP-8141 public mempool policy: {0}")]
     PublicMempoolPolicy(&'static str),
     /// A local reservation can change without a canonical head change.
-    #[error("EIP-8141 public mempool reservation: {0}")]
+    #[error("EIP-8141 public mempool policy: {0}")]
     PublicMempoolReservation(&'static str),
 }
 
