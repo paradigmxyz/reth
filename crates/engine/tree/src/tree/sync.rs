@@ -221,12 +221,12 @@ where
                 self.backfill_sync_target(progress, target_number, None)
             }) &&
             // A pass after an unwind can finish here, and a target that is the rejected block or
-            // on top of it would only unwind again.
-            self.state.invalid_headers.get(&backfill_target).is_none() &&
-            self.state
-                .invalid_headers
-                .get(&self.lowest_buffered_ancestor_or(backfill_target))
-                .is_none()
+            // descends from it would only unwind again. The walk covers the target, its buffered
+            // ancestors and the parent of the lowest one.
+            std::iter::successors(Some(backfill_target), |hash| {
+                self.state.buffer.block(hash).map(|block| block.parent_hash())
+            })
+            .all(|hash| self.state.invalid_headers.get(&hash).is_none())
         {
             // request another backfill run
             self.emit_event(EngineApiEvent::BackfillAction(BackfillAction::Start(

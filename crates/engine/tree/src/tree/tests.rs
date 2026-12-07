@@ -2402,13 +2402,21 @@ fn test_on_backfill_sync_finished_partial_unwind() {
         test_harness.tree.on_new_payload(execution_data(blocks[1].sealed_block())).unwrap();
     assert!(outcome.outcome.is_syncing());
 
-    // When that pass finishes, a distant target on top of the rejected block, or rejected
-    // itself, gets no other pass.
+    // When that pass finishes, a distant target on top of the rejected block, rejected itself,
+    // or above a buffered rejected block gets no other pass.
     let number = blocks[1].number + DEFAULT_BACKFILL_RUN_THRESHOLD + 1;
     let on_rejected = test_harness.block_builder.generate_random_block(number, blocks[2].hash());
     let rejected = test_harness.block_builder.generate_random_block(number, blocks[1].hash());
     test_harness.tree.state.invalid_headers.insert(rejected.block_with_parent());
-    for target in [on_rejected, rejected] {
+    let buffered_rejected =
+        test_harness.block_builder.generate_random_block(blocks[1].number + 1, B256::random());
+    test_harness.tree.state.invalid_headers.insert(buffered_rejected.block_with_parent());
+    let middle =
+        test_harness.block_builder.generate_random_block(number - 1, buffered_rejected.hash());
+    let above_rejected = test_harness.block_builder.generate_random_block(number, middle.hash());
+    test_harness.tree.state.buffer.insert_block(buffered_rejected.into());
+    test_harness.tree.state.buffer.insert_block(middle.into());
+    for target in [on_rejected, rejected, above_rejected] {
         test_harness.tree.state.buffer.insert_block(target.clone().into());
         test_harness.tree.state.forkchoice_state_tracker.set_latest(
             ForkchoiceState {
