@@ -3,7 +3,7 @@
 //! Every sync target gets a fresh results channel: results the task still holds for an earlier
 //! target, errors included, are dropped with the old channel instead of reaching the consumer.
 
-use alloy_primitives::{BlockNumber, Sealable};
+use alloy_primitives::{BlockNumber, Sealable, B256};
 use futures::Stream;
 use futures_util::StreamExt;
 use pin_project::pin_project;
@@ -50,8 +50,8 @@ pub struct TaskDownloader<H: Sealable> {
     to_downloader: UnboundedSender<DownloaderUpdates<H>>,
     // The progress of the current sync target, written by the task.
     sync_progress: Arc<AtomicU64>,
-    // The last sync target sent to the task.
-    sync_target: Option<SyncTarget>,
+    // The last sync target tip sent to the task.
+    sync_tip: Option<B256>,
 }
 
 // === impl TaskDownloader ===
@@ -79,18 +79,18 @@ impl<H: Sealable + Send + Sync + Unpin + 'static> TaskDownloader<H> {
             from_downloader: ReceiverStream::new(headers_rx),
             to_downloader,
             sync_progress,
-            sync_target: None,
+            sync_tip: None,
         }
     }
 
-    // Replaces the results channel and progress if `target` is new, dropping every result still
-    // queued for the old one, and returns them for the task. The downloader keeps the progress of
-    // an unchanged target, so its results are kept too.
+    // Replaces the results channel and progress if `target` is a new tip, dropping every result
+    // still queued for the old one, and returns them for the task. The downloader keeps its
+    // progress on any other update, so those results are kept too.
     fn replace_results(&mut self, target: &SyncTarget) -> Option<TargetResults<H>> {
-        if self.sync_target.as_ref() == Some(target) {
+        let SyncTarget::Tip(tip) = target else { return None };
+        if self.sync_tip.replace(*tip) == Some(*tip) {
             return None
         }
-        self.sync_target = Some(target.clone());
         let (headers_tx, headers_rx) = mpsc::channel(HEADERS_TASK_BUFFER_SIZE);
         self.from_downloader = ReceiverStream::new(headers_rx);
         self.sync_progress = Arc::new(AtomicU64::new(NO_PROGRESS));
@@ -265,7 +265,8 @@ mod tests {
         fn update_local_head(&mut self, _head: SealedHeader) {}
 
         fn update_sync_target(&mut self, target: SyncTarget) {
-            let SyncTarget::Tip(tip) = target else { panic!("the tests sync to a tip") };
+            // Other targets keep the progress of the current one, like in the real downloader.
+            let SyncTarget::Tip(tip) = target else { return };
             if self.target.replace(tip) == Some(tip) {
                 return
             }
@@ -359,8 +360,9 @@ mod tests {
         downloader.update_sync_gap(head.clone(), SyncTarget::Tip(new_target.hash()));
         yielded.notified().await;
 
-        // setting the same target again keeps the batch queued for it
+        // setting the same tip again, or its number, keeps the batch queued for it
         downloader.update_sync_gap(head, SyncTarget::Tip(new_target.hash()));
+        downloader.update_sync_target(SyncTarget::TipNum(new_target.number));
         let next = tokio::time::timeout(Duration::from_secs(10), downloader.next()).await;
         assert_eq!(next.expect("the queued batch arrives").unwrap().unwrap(), vec![new_target]);
     }

@@ -37,7 +37,7 @@ pub trait HeaderDownloader:
 
     /// Updates the target we want to sync to.
     ///
-    /// Once the target changes, no result for the old target is returned, including errors.
+    /// Once the target moves to a new tip, no result for the old one is returned, including errors.
     fn update_sync_target(&mut self, target: SyncTarget);
 
     /// Sets the headers batch size that the Stream should return.
