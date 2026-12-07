@@ -1377,13 +1377,11 @@ mod tests {
                 }
                 let branch = nodes.next().unwrap().unwrap();
                 assert_eq!(*branch.path(), Nibbles::unpack(first).slice(0..branch_depth));
-                let branch_rlp = if keep_branch {
+                let branch_rlp = keep_branch.then(|| {
                     let branch = branch.into_proof_node().unwrap();
                     assert!(matches!(branch.node, TrieNode::Branch(_)));
-                    Some(RlpNode::from_rlp(&alloy_rlp::encode(&branch.node)))
-                } else {
-                    None
-                };
+                    RlpNode::from_rlp(&alloy_rlp::encode(&branch.node))
+                });
                 let root = nodes.next().unwrap().unwrap().into_proof_node().unwrap();
                 let TrieNode::Extension(extension) = &root.node else {
                     panic!("expected extension")
