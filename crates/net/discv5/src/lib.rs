@@ -291,6 +291,18 @@ impl Discv5 {
                 socket,
                 node_id,
             } => {
+                // `discv5` also emits this event when a peer answers our ENR request with another
+                // node's record. That record's identity is not reachable at the peer's socket.
+                if enr.node_id() != node_id {
+                    debug!(target: "net::discv5",
+                        ?enr,
+                        %socket,
+                        %node_id,
+                        "dropping enr whose node id doesn't match the session's"
+                    );
+                    return None
+                }
+
                 // this branch is semantically similar to branches of
                 // `reth_discv4::DiscoveryUpdate`: `DiscoveryUpdate::Added(_)` and
                 // `DiscoveryUpdate::DiscoveredAtCapacity(_)
@@ -312,18 +324,6 @@ impl Discv5 {
                 );
 
                 self.metrics.discovered_peers.increment_unverifiable_enrs_raw_total(1);
-
-                // `discv5` also emits this event when a peer answers our ENR request with another
-                // node's record. That record's identity is not reachable at the peer's socket.
-                if enr.node_id() != node_id {
-                    debug!(target: "net::discv5",
-                        ?enr,
-                        %socket,
-                        %node_id,
-                        "dropping enr whose node id doesn't match the session's"
-                    );
-                    return None
-                }
 
                 self.on_discovered_peer(&enr, socket)
             }
