@@ -5,7 +5,7 @@ use std::{
 
 use reth_chainspec::MAINNET;
 use reth_discv4::{Discv4Config, NatResolver, DEFAULT_DISCOVERY_ADDR};
-use reth_eth_wire::{HelloMessageWithProtocols, ProtocolVersion};
+use reth_eth_wire::{errors::P2PHandshakeError, HelloMessageWithProtocols, ProtocolVersion};
 use reth_network::{
     config::rng_secret_key,
     error::{NetworkError, ServiceKind},
@@ -198,7 +198,12 @@ async fn test_unsupported_protocol_version() {
     // A hello below v5 is rejected before the network starts dialing peers.
     let err = NetworkManager::new(config).await.err().unwrap();
     assert!(
-        matches!(err, NetworkError::UnsupportedLocalProtocolVersion(ProtocolVersion::V4)),
+        matches!(
+            err,
+            NetworkError::InvalidHello(P2PHandshakeError::UnsupportedLocalProtocolVersion(
+                ProtocolVersion::V4
+            ))
+        ),
         "{err:?}"
     );
 }
