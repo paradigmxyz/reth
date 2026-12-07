@@ -219,6 +219,10 @@ where
         let Some(snap_id) = id.checked_sub(this.snap_offset) else {
             return Poll::Ready(Some(this.eth.decode_message(bytes).map(EthSnapMessage::Eth)))
         };
+        // Snap frames share the `eth` message size limit, checked before anything is decoded.
+        if bytes.len() > this.eth.max_message_size() {
+            return Poll::Ready(Some(Err(EthStreamError::MessageTooBig(bytes.len()))))
+        }
         bytes[0] = snap_id;
         if let Err(err) = this.take_pending_snap_response(&bytes) {
             return Poll::Ready(Some(Err(err.into())))
@@ -645,6 +649,18 @@ mod tests {
                 message_id: SnapMessageId::ByteCodes,
                 request_id: 7
             }
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn snap_message_over_max_message_size_is_rejected() {
+        let (mut client, mut server) = eth_snap_pair().await;
+
+        let request = get_byte_codes(7, MAX_MESSAGE_SIZE / B256::len_bytes());
+        client.send(EthSnapMessage::Snap(request)).await.unwrap();
+        assert!(matches!(
+            server.next().await.unwrap(),
+            Err(EthStreamError::MessageTooBig(size)) if size > MAX_MESSAGE_SIZE
         ));
     }
 
