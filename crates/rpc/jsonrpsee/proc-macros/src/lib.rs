@@ -340,7 +340,7 @@ pub(crate) mod visitor;
 ///     let server_handle = server.start(RpcServerImpl.into_rpc());
 ///
 ///     // `into_rpc()` method was generated inside of the `RpcServer` trait under the hood.
-///     reth_concurrency::_async::spawn(server_handle.stopped());
+///     tokio::spawn(server_handle.stopped());
 ///
 ///     addr
 /// }
