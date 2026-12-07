@@ -209,10 +209,26 @@ jobs:
               echo "::error::Not a valid evm2 version (expected semver such as 1.0.0)"
               exit 1
             fi
-            if ! curl -fsSL -A "paradigmxyz/reth update-evm2 workflow" \
-              "https://crates.io/api/v1/crates/evm2/$NEW" > /dev/null; then
-              echo "::error::evm2 $NEW is not published on crates.io"
-              exit 1
+            for crate in evm2 evm2-inspectors evm2-jit; do
+              if ! curl -fsSL -A "paradigmxyz/reth update-evm2 workflow" \
+                "https://crates.io/api/v1/crates/$crate/$NEW" > /dev/null; then
+                echo "::error::$crate $NEW is not published on crates.io"
+                exit 1
+              fi
+            done
+            # Never move back: the latest stable release can be older than a prerelease pin.
+            if [ -z "$INPUT_VERSION" ] && [ "$CURRENT_KIND" = version ] && ! python3 - "$NEW" "$CURRENT_VALUE" <<'EOF'
+          import sys
+          def key(v):
+              core, _, pre = v.partition("-")
+              ids = [(0, int(i), "") if i.isdigit() else (1, 0, i) for i in pre.split(".")] if pre else []
+              return tuple(map(int, core.split("."))), not pre, ids
+          sys.exit(0 if key(sys.argv[1]) >= key(sys.argv[2]) else 1)
+          EOF
+            then
+              echo "bumped=false" >> "$GITHUB_OUTPUT"
+              echo "Latest evm2 release $NEW is older than $CURRENT_VALUE."
+              exit 0
             fi
           fi
           echo "Target evm2: $KIND $NEW"
