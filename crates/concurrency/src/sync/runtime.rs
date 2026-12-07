@@ -122,8 +122,8 @@ impl Runtime {
             #[cfg(feature = "async-test")]
             builder.start_paused(config.start_paused);
             let runtime = builder.enable_all().build().expect("async runtime construction failed");
-            // Borrow the pinned root, as Tokio's test macro does, to avoid moving large futures.
-            let future = core::pin::pin!(async move { work().await });
+            // Construct the workload inside Tokio, but keep the deferred root small on the stack.
+            let future = core::pin::pin!(async move { Box::pin(work()).await });
             let future: core::pin::Pin<&mut dyn Future<Output = T>> = future;
             runtime.block_on(future)
         }
