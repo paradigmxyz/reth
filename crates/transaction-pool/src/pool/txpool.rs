@@ -831,16 +831,15 @@ impl<T: TransactionOrdering> TxPool<T> {
 
         self.validate_auth(&tx, on_chain_nonce, on_chain_code_hash)?;
 
+        // Update sender info with balance and nonce
+        self.all_transactions
+            .sender_info
+            .entry(tx.sender_id())
+            .or_default()
+            .update(on_chain_nonce, on_chain_balance);
+
         match self.all_transactions.insert_tx(tx, on_chain_balance, on_chain_nonce) {
             Ok(InsertOk { transaction, move_to, replaced_tx, mut updates, state }) => {
-                // Update sender info with balance and nonce only once the insert walked the
-                // sender's transactions from that nonce, which the next insert relies on.
-                self.all_transactions
-                    .sender_info
-                    .entry(transaction.sender_id())
-                    .or_default()
-                    .update(on_chain_nonce, on_chain_balance);
-
                 // Interleave update processing and new-tx insertion so that live
                 // `BestTransactions` iterators always receive transactions in nonce order.
                 // Updates are already in nonce-ascending order, so we split them around
@@ -1469,6 +1468,10 @@ pub(crate) struct AllTransactions<T: PoolTransaction> {
     /// account update discards them, so a validation result computed against older state cannot
     /// regress the tracked nonce.
     sender_info: FxHashMap<SenderId, SenderInfo>,
+    /// The on chain nonce of the last insert or account update of a sender, from which the
+    /// cumulative costs are consistent if its first transaction has that nonce. Unlike
+    /// [`Self::sender_info`], a rejected insert leaves it unchanged.
+    walk_nonces: FxHashMap<SenderId, u64>,
     /// Tracks the number of transactions by sender that are currently in the pool.
     tx_counter: FxHashMap<SenderId, usize>,
     /// The current block number the pool keeps track of.
@@ -1551,6 +1554,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
             if *count == 1 {
                 entry.remove();
                 self.sender_info.remove(&sender);
+                self.walk_nonces.remove(&sender);
                 self.metrics.all_transactions_by_all_senders.decrement(1.0);
                 return
             }
@@ -1628,6 +1632,12 @@ impl<T: PoolTransaction> AllTransactions<T> {
                     &mut updates,
                     self.txs.range_mut(range),
                 );
+            }
+        }
+        // The changed senders' cumulative costs were computed from their new nonce.
+        for (sender, info) in changed_accounts {
+            if self.tx_counter.contains_key(sender) {
+                self.walk_nonces.insert(*sender, info.state_nonce);
             }
         }
 
@@ -2254,9 +2264,8 @@ impl<T: PoolTransaction> AllTransactions<T> {
         // has a zero cumulative cost, the previous walk started at the same nonce, and the ancestor
         // is pending with enough balance, because a pending transaction only follows pending ones.
         // Then the walk starts at the inserted transaction, so sequential inserts don't revisit all
-        // of the sender's transactions. The tracked state nonce is where the last successful insert
-        // or account update walked from; a walk from a higher nonce leaves the earlier
-        // transactions' costs stale. The sender's count already includes the inserted transaction.
+        // of the sender's transactions. A walk from a higher nonce leaves the earlier transactions'
+        // costs stale. The sender's count already includes the inserted transaction.
         let (walk_start, mut cumulative_cost) = if let Some(ancestor) = ancestor &&
             let Some(ancestor_tx) = self.txs.get(&ancestor) &&
             ancestor_tx.state.is_pending() &&
@@ -2266,7 +2275,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
             let Some((last_id, _)) = sender_txs.next_back() &&
             first_id.nonce == on_chain_nonce &&
             first_tx.cumulative_cost.is_zero() &&
-            self.sender_info.get(&sender).is_some_and(|info| info.state_nonce == on_chain_nonce) &&
+            self.walk_nonces.get(&sender) == Some(&on_chain_nonce) &&
             self.tx_counter
                 .get(&sender)
                 .is_some_and(|&count| last_id.nonce - first_id.nonce == count as u64 - 1)
@@ -2344,6 +2353,8 @@ impl<T: PoolTransaction> AllTransactions<T> {
             }
         }
 
+        self.walk_nonces.insert(sender, on_chain_nonce);
+
         Ok(InsertOk { transaction, move_to: state.into(), state, replaced_tx, updates })
     }
 
@@ -2384,6 +2395,7 @@ impl<T: PoolTransaction> Default for AllTransactions<T> {
             by_hash: Default::default(),
             txs: Default::default(),
             sender_info: Default::default(),
+            walk_nonces: Default::default(),
             tx_counter: Default::default(),
             last_seen_block_number: Default::default(),
             last_seen_block_hash: Default::default(),
@@ -3921,11 +3933,6 @@ mod tests {
                         else {
                             continue
                         };
-                        // As in `TxPool::add_transaction`, which lets the next insert resume.
-                        pool.sender_info
-                            .entry(sender_ids[sender])
-                            .or_default()
-                            .update(on_chain_nonces[sender], balance);
                         balances[sender] = balance;
 
                         let after = subpools(&pool);
@@ -4023,6 +4030,8 @@ mod tests {
             if reject_in_between {
                 let err = pool.add_transaction(tx(1), U256::MAX, 0, None).unwrap_err();
                 assert!(matches!(err.kind, PoolErrorKind::ReplacementUnderpriced));
+                // The rejected insert still records the sender's nonce.
+                assert_eq!(pool.all_transactions.sender_info[&txs[0].sender_id()].state_nonce, 0);
             }
             let unaffordable =
                 pool.add_transaction(txs[2].clone(), cost * U256::from(2), 0, None).unwrap();
