@@ -528,13 +528,11 @@ mod tests {
     use super::*;
     use alloy_consensus::{Block, Header};
     use alloy_primitives::address;
-    use reth_db_api::{
-        models::StorageBeforeTx, table::Encode, transaction::DbTxMut, RawKey, RawValue,
-    };
+    use reth_db_api::{transaction::DbTxMut, RawKey, RawValue};
     use reth_primitives_traits::Block as _;
     use reth_provider::{
-        test_utils::create_test_provider_factory, BlockWriter, StageCheckpointWriter,
-        StaticFileWriter,
+        test_utils::create_test_provider_factory, BlockWriter, DatabaseProviderRW,
+        StageCheckpointWriter, StaticFileWriter,
     };
     use reth_prune_types::PruneCheckpoint;
     use reth_stages_types::StageCheckpoint;
@@ -561,16 +559,29 @@ mod tests {
         assert_eq!(cmd.block, None);
     }
 
-    fn indexed_storage_keys<N: ProviderNodeTypes>(
-        provider: &DatabaseProviderRO<N::DB, N>,
-        address: Address,
-    ) -> eyre::Result<Vec<B256>> {
-        let mut slots = Vec::new();
-        visit_indexed_storage_keys(provider, address, |slot| {
-            slots.push(slot);
-            true
-        })?;
-        Ok(slots)
+    fn seed_history<N: ProviderNodeTypes>(
+        rw: DatabaseProviderRW<N::DB, N>,
+        tip: BlockNumber,
+        keys: impl IntoIterator<Item = RawKey<StorageShardedKey>>,
+    ) -> eyre::Result<()> {
+        for stage in [StageId::Finish, StageId::IndexStorageHistory] {
+            rw.save_stage_checkpoint(stage, StageCheckpoint::new(tip))?;
+        }
+        for key in keys {
+            // Slot discovery needs only keys. Decoding any history value should fail this test.
+            let value = RawValue::from_vec(vec![]);
+            if rw.cached_storage_settings().storage_v2 {
+                rw.rocksdb_provider().put::<RawTable<tables::StoragesHistory>>(key, &value)?;
+            } else {
+                rw.tx_ref().put::<RawTable<tables::StoragesHistory>>(key, value)?;
+            }
+        }
+        Ok(rw.commit()?)
+    }
+
+    fn truncated_history_key(address: Address) -> RawKey<StorageShardedKey> {
+        // The highest slot without its shard boundary sorts after slot zero for this address.
+        RawKey::from_vec([address.as_slice(), B256::repeat_byte(0xff).as_slice()].concat())
     }
 
     #[test]
@@ -578,106 +589,63 @@ mod tests {
         for settings in [StorageSettings::v1(), StorageSettings::v2()] {
             let factory = create_test_provider_factory();
             factory.set_storage_settings_cache(settings);
-            let address = Address::with_last_byte(1);
-            let other = Address::with_last_byte(2);
-            let last = B256::repeat_byte(0xff);
+            let usable = |block| prepare_storage_history_index(&factory.provider()?, block);
+            seed_history(factory.provider_rw()?, 2, [])?;
+            assert!(!usable(1)?);
+            seed_history(factory.provider_rw()?, 2, [StorageShardedKey::default().into()])?;
+            assert!(usable(1)?);
+            assert!(!usable(2)?);
 
-            let rw = factory.provider_rw()?;
-            rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(2))?;
-            rw.save_stage_checkpoint(StageId::IndexStorageHistory, StageCheckpoint::new(2))?;
-            rw.commit()?;
-            assert!(!prepare_storage_history_index(&factory.provider()?, 1)?);
-
-            let rw = factory.provider_rw()?;
-            for (owner, slot, boundary, block) in [
-                (address, B256::ZERO, 0, 0),
-                (address, B256::ZERO, u64::MAX, 1),
-                (address, last, u64::MAX, 2),
-                (other, B256::with_last_byte(1), u64::MAX, 1),
-            ] {
-                let key = StorageShardedKey::new(owner, slot, boundary);
-                let list = tables::BlockNumberList::new([block])?;
-                if settings.storage_v2 {
-                    rw.rocksdb_provider().put::<tables::StoragesHistory>(key, &list)?;
-                } else {
-                    rw.tx_ref().put::<tables::StoragesHistory>(key, list)?;
-                }
+            for indexed_through in [1, 3] {
+                let rw = factory.provider_rw()?;
+                rw.save_stage_checkpoint(
+                    StageId::IndexStorageHistory,
+                    StageCheckpoint::new(indexed_through),
+                )?;
+                rw.commit()?;
+                assert!(!usable(1)?);
             }
-            rw.commit()?;
-            assert!(prepare_storage_history_index(&factory.provider()?, 1)?);
-            assert_eq!(indexed_storage_keys(&factory.provider()?, address)?, [B256::ZERO, last]);
-            assert!(indexed_storage_keys(&factory.provider()?, Address::ZERO)?.is_empty());
-
-            // A nonempty index with a matching checkpoint can omit slots present at the tip.
-            assert!(!prepare_storage_history_index(&factory.provider()?, 2)?);
-
             let rw = factory.provider_rw()?;
-            rw.save_stage_checkpoint(StageId::IndexStorageHistory, StageCheckpoint::new(1))?;
-            rw.commit()?;
-            assert!(!prepare_storage_history_index(&factory.provider()?, 1)?);
-
-            let rw = factory.provider_rw()?;
-            rw.save_stage_checkpoint(StageId::IndexStorageHistory, StageCheckpoint::new(2))?;
+            rw.update_pipeline_stages(2, false)?;
             rw.save_prune_checkpoint(
                 PruneSegment::StorageHistory,
                 PruneCheckpoint::pruned_through(0),
             )?;
             rw.commit()?;
-            assert!(!prepare_storage_history_index(&factory.provider()?, 1)?);
+            assert!(!usable(1)?);
         }
         Ok(())
     }
 
     #[test]
-    fn indexed_slots_ignore_neighboring_history_values() -> eyre::Result<()> {
+    fn indexed_slots_respect_address_and_limit() -> eyre::Result<()> {
+        let address = Address::with_last_byte(1);
+        let neighbor = Address::with_last_byte(2);
+        let last = B256::repeat_byte(0xff);
         for settings in [StorageSettings::v1(), StorageSettings::v2()] {
             let factory = create_test_provider_factory();
             factory.set_storage_settings_cache(settings);
-            let address = Address::with_last_byte(1);
-            let rw = factory.provider_rw()?;
-            rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(2))?;
-            rw.save_stage_checkpoint(StageId::IndexStorageHistory, StageCheckpoint::new(2))?;
-            let key = StorageShardedKey::last(Address::with_last_byte(2), B256::ZERO).into();
-            let value = RawValue::from_vec(vec![]);
-            if settings.storage_v2 {
-                rw.rocksdb_provider().put::<RawTable<tables::StoragesHistory>>(key, &value)?;
-            } else {
-                rw.tx_ref().put::<RawTable<tables::StoragesHistory>>(key, value)?;
-            }
-            rw.commit()?;
-            assert!(prepare_storage_history_index(&factory.provider()?, 1)?);
-            assert!(indexed_storage_keys(&factory.provider()?, address)?.is_empty());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn indexed_slots_stop_at_the_last_requested_slot() -> eyre::Result<()> {
-        for settings in [StorageSettings::v1(), StorageSettings::v2()] {
-            let factory = create_test_provider_factory();
-            factory.set_storage_settings_cache(settings);
-            let rw = factory.provider_rw()?;
-            let first = StorageShardedKey::last(Address::ZERO, B256::ZERO);
-            // The next row sorts after the first slot, but cannot decode as a shard key.
-            let mut following = first.clone().encode().to_vec();
-            following.push(0);
-            for key in [first.into(), RawKey::from_vec(following)] {
-                let value = RawValue::new(tables::BlockNumberList::new([1])?);
-                if settings.storage_v2 {
-                    rw.rocksdb_provider().put::<RawTable<tables::StoragesHistory>>(key, &value)?;
-                } else {
-                    rw.tx_ref().put::<RawTable<tables::StoragesHistory>>(key, value)?;
-                }
-            }
-            rw.commit()?;
+            let keys = [
+                StorageShardedKey::new(address, B256::ZERO, 0).into(),
+                StorageShardedKey::last(address, B256::ZERO).into(),
+                StorageShardedKey::last(address, last).into(),
+                StorageShardedKey::last(neighbor, B256::ZERO).into(),
+                truncated_history_key(neighbor),
+            ];
+            seed_history(factory.provider_rw()?, 2, keys)?;
             let db = factory.provider()?;
-            let mut visited = Vec::new();
-            visit_indexed_storage_keys(&db, Address::ZERO, |slot| {
-                visited.push(slot);
-                false
-            })?;
-            assert_eq!(visited, [B256::ZERO]);
-            let error = indexed_storage_keys(&db, Address::ZERO).unwrap_err();
+            let slots = |owner, limit| -> eyre::Result<_> {
+                let mut slots = Vec::new();
+                visit_indexed_storage_keys(&db, owner, |key| {
+                    slots.push(key);
+                    slots.len() < limit
+                })?;
+                Ok(slots)
+            };
+            assert!(slots(Address::ZERO, 1)?.is_empty());
+            assert_eq!(slots(address, 3)?, [B256::ZERO, last]);
+            assert_eq!(slots(neighbor, 1)?, [B256::ZERO]);
+            let error = slots(neighbor, 2).unwrap_err();
             assert!(matches!(error.downcast_ref(), Some(reth_db_api::DatabaseError::Decode)));
         }
         Ok(())
@@ -690,27 +658,15 @@ mod tests {
         let files = factory.static_file_provider();
         let segment = StaticFileSegment::StorageChangeSets;
         let first_block = files.find_fixed_range(segment, 0).end() + 1;
-        let address = Address::with_last_byte(1);
-        let slot = B256::with_last_byte(2);
-        let rw = factory.provider_rw()?;
-        rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(first_block + 1))?;
-        rw.save_stage_checkpoint(
-            StageId::IndexStorageHistory,
-            StageCheckpoint::new(first_block + 1),
+        seed_history(
+            factory.provider_rw()?,
+            first_block + 1,
+            [StorageShardedKey::default().into()],
         )?;
-        rw.rocksdb_provider().put::<tables::StoragesHistory>(
-            StorageShardedKey::last(address, slot),
-            &tables::BlockNumberList::new([first_block])?,
-        )?;
-        rw.commit()?;
         assert!(prepare_storage_history_index(&factory.provider()?, first_block)?);
-        assert_eq!(indexed_storage_keys(&factory.provider()?, address)?, [slot]);
 
         let mut writer = files.get_writer(first_block, segment)?;
-        writer.append_storage_changeset(
-            vec![StorageBeforeTx { address, key: slot, value: U256::ZERO }],
-            first_block,
-        )?;
+        writer.append_storage_changeset(vec![], first_block)?;
         writer.commit()?;
         assert!(!prepare_storage_history_index(&factory.provider()?, first_block)?);
         Ok(())
@@ -727,28 +683,14 @@ mod tests {
             parent_hash = header.hash_slow();
             rw.insert_block(&Block { header, ..Default::default() }.try_into_recovered()?)?;
         }
-        rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(1))?;
-        rw.save_stage_checkpoint(StageId::IndexStorageHistory, StageCheckpoint::new(1))?;
         rw.save_stage_checkpoint(StageId::Execution, StageCheckpoint::new(2))?;
-        // Decoding this row would fail if slot discovery ran before the sync check.
-        rw.tx_ref().put::<RawTable<tables::StoragesHistory>>(
-            RawKey::from_vec(vec![0; StorageShardedKey::default().encode().len() + 1]),
-            RawValue::from_vec(vec![]),
-        )?;
-        rw.commit()?;
+        // Premature slot discovery would fail decoding the truncated key.
+        seed_history(rw, 1, [truncated_history_key(Address::ZERO)])?;
 
-        let cmd = Command {
-            address: Address::ZERO,
-            block: Some(0),
-            limit: 1,
-            format: OutputFormat::Json,
-        };
+        let cmd = Command::try_parse_from(["state", &Address::ZERO.to_string(), "--block", "0"])?;
         let error = cmd.execute(&DbTool::new(factory)?).unwrap_err();
         assert!(
-            matches!(
-                error.downcast_ref::<ProviderError>(),
-                Some(ProviderError::StateUnavailableDuringSync)
-            ),
+            matches!(error.downcast_ref(), Some(ProviderError::StateUnavailableDuringSync)),
             "{error}"
         );
         Ok(())
