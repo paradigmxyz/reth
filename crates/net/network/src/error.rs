@@ -63,6 +63,9 @@ pub enum NetworkError {
     /// See also [`DnsResolver`](reth_dns_discovery::DnsResolver::from_system_conf)
     #[error("failed to configure DNS resolver: {0}")]
     DnsResolver(#[from] NetError),
+    /// The configured hello message cannot be used for sessions.
+    #[error("invalid local hello message")]
+    InvalidHello(#[from] P2PHandshakeError),
 }
 
 impl NetworkError {
