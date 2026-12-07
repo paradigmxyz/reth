@@ -27,7 +27,7 @@ use reth_prune_types::{PruneCheckpoint, PruneSegment};
 use reth_stages_types::{StageCheckpoint, StageId};
 use reth_static_file_types::StaticFileSegment;
 use reth_storage_api::{
-    BlockBodyIndicesProvider, DBProvider, NodePrimitivesProvider, StateProvider, StateProviderBox,
+    BlockBodyIndicesProvider, DBProvider, NodePrimitivesProvider, StateProviderBox,
     StorageChangeSetReader,
 };
 use reth_storage_errors::provider::ProviderResult;
@@ -108,8 +108,8 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         self.storage_provider.snapshot()
     }
 
-    /// Returns the database provider pinned to this view, including its read transaction.
-    pub fn database_provider(&self) -> &DatabaseProviderRO<N::DB, N> {
+    /// Returns the database provider of this view.
+    pub(crate) fn database_provider(&self) -> &DatabaseProviderRO<N::DB, N> {
         &self.storage_provider
     }
 
@@ -127,21 +127,6 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         block_hash: B256,
         cache_trie_reverts: bool,
     ) -> ProviderResult<StateProviderBox> {
-        let builder = self.state_overlay_builder(block_hash, cache_trie_reverts)?;
-        Ok(Box::new(self.into_overlay_provider(builder)))
-    }
-
-    /// Borrows the state after `block_hash` from this view without caching trie reverts.
-    /// Returns the same availability errors as [`Self::state_by_hash`].
-    pub fn state_by_hash_ref(&self, block_hash: B256) -> ProviderResult<impl StateProvider + '_> {
-        Ok(self.overlay_provider(self.state_overlay_builder(block_hash, false)?))
-    }
-
-    fn state_overlay_builder(
-        &self,
-        block_hash: B256,
-        cache_trie_reverts: bool,
-    ) -> ProviderResult<OverlayBuilder<N::Primitives>> {
         if self.in_memory().state_by_hash(block_hash).is_none() &&
             self.storage_provider.block_number(block_hash)?.is_none()
         {
@@ -155,7 +140,7 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         if !cache_trie_reverts {
             overlay_builder = overlay_builder.without_trie_revert_caching();
         }
-        Ok(overlay_builder)
+        Ok(Box::new(self.into_overlay_provider(overlay_builder)))
     }
 
     /// Returns the state after `parent_hash` with `block`, a block built on it that is not tracked,

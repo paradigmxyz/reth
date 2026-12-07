@@ -17,12 +17,12 @@ use reth_db_common::DbTool;
 use reth_primitives_traits::Account;
 use reth_provider::{
     providers::{BlockchainProvider, ProviderNodeTypes},
-    DatabaseProviderRO, ProviderError, PruneCheckpointReader, StaticFileProviderFactory,
+    DatabaseProviderRO, PruneCheckpointReader, StaticFileProviderFactory,
 };
 use reth_prune_types::PruneSegment;
 use reth_stages_types::StageId;
 use reth_storage_api::{
-    AccountReader, BlockHashReader, BlockNumReader, StageCheckpointReader, StateProvider,
+    BlockNumReader, StageCheckpointReader, StateProvider, StateProviderFactory,
     StorageSettingsCache,
 };
 use reth_tasks::spawn_scoped_thread;
@@ -145,15 +145,12 @@ impl Command {
         block: BlockNumber,
     ) -> eyre::Result<(Option<Account>, StorageSlots)> {
         let address = self.address;
-        let view = BlockchainProvider::new(tool.provider_factory.clone())?.consistent_provider()?;
-        let hash =
-            view.block_hash(block)?.ok_or_else(|| ProviderError::HeaderNotFound(block.into()))?;
-        let provider = view.state_by_hash_ref(hash)?;
-
-        let db = view.database_provider();
+        let provider = BlockchainProvider::new(tool.provider_factory.clone())?
+            .history_by_block_number(block)?;
+        let db = tool.provider_factory.provider()?;
         // RocksDB can already have pruned slots while MDBX still shows no prune checkpoint.
         if db.cached_storage_settings().storage_v2 {
-            let entries = self.read_staticfile_storage(db, block)?;
+            let entries = self.read_staticfile_storage(&db, block)?;
             // A scan served entirely from static files must still surface an expired MDBX view.
             return Ok((provider.basic_account(&address)?, entries));
         }
@@ -182,8 +179,8 @@ impl Command {
             Ok(entries.len() < self.limit)
         };
 
-        if storage_history_index_usable(db, block)? {
-            visit_indexed_storage_keys(db, address, read_slot)?;
+        if storage_history_index_usable(&db, block)? {
+            visit_indexed_storage_keys(&db, address, read_slot)?;
         } else {
             let mut keys = BTreeSet::new();
             self.collect_mdbx_storage_keys_parallel(tool, address, &mut keys)?;
@@ -529,7 +526,7 @@ mod tests {
     };
     use reth_primitives_traits::{Block as _, StorageEntry};
     use reth_provider::{
-        test_utils::create_test_provider_factory, BlockWriter, DatabaseProviderRW,
+        test_utils::create_test_provider_factory, BlockWriter, DatabaseProviderRW, ProviderError,
         RocksDBProviderFactory, StageCheckpointWriter, StaticFileWriter,
     };
     use reth_prune_types::PruneCheckpoint;
