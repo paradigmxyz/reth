@@ -53,7 +53,11 @@ impl ExecutorMetrics {
 
         // Update gas metrics.
         self.gas_processed_total.increment(gas_used);
-        self.gas_per_second.set(gas_used as f64 / execution_duration);
+        // The dst clock may not advance during synchronous execution, so skip the throughput
+        // sample instead of recording a non-finite value.
+        if execution_duration > 0.0 {
+            self.gas_per_second.set(gas_used as f64 / execution_duration);
+        }
         self.gas_used_histogram.record(gas_used as f64);
         self.execution_histogram.record(execution_duration);
         self.execution_duration.set(execution_duration);
