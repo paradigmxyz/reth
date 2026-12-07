@@ -144,7 +144,8 @@ impl ListFilter {
     }
 
     /// Lists up to `len` rows from `tx` after skipping `skip` raw rows and `skip_matches` matches.
-    /// The count includes skipped matches. In count-only mode all matches after `skip` are counted.
+    /// A zero `len` returns an empty page and a count of zero. For a positive `len`, the count
+    /// includes skipped matches, and count-only mode counts every match after the raw `skip`.
     pub fn list_page<T: Table>(
         &self,
         tx: &impl DbTx,
@@ -245,5 +246,10 @@ mod tests {
             assert_eq!(rows.iter().map(|(number, _)| *number).collect::<Vec<_>>(), expected);
             assert!(filter.list_page::<CanonicalHeaders>(&snapshot, 4).unwrap().0.is_empty());
         }
+
+        filter.only_count = true;
+        assert_eq!(filter.list_page::<CanonicalHeaders>(&snapshot, 0).unwrap(), (vec![], 4));
+        filter.len = 0;
+        assert_eq!(filter.list_page::<CanonicalHeaders>(&snapshot, 0).unwrap(), (vec![], 0));
     }
 }
