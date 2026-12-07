@@ -65,7 +65,7 @@ pub enum NetworkError {
     DnsResolver(#[from] NetError),
     /// The configured hello announces a `p2p` version below 5, which sessions cannot speak.
     #[error("local p2p protocol version {0} is below {min}", min = ProtocolVersion::V5)]
-    UnsupportedProtocolVersion(ProtocolVersion),
+    UnsupportedLocalProtocolVersion(ProtocolVersion),
 }
 
 impl NetworkError {

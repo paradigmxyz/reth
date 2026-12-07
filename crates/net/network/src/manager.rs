@@ -275,7 +275,9 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
         // Sessions always compress with snappy, which needs `p2p` version 5 (EIP-706), so a lower
         // version fails here instead of on every dial.
         if hello_message.protocol_version < ProtocolVersion::V5 {
-            return Err(NetworkError::UnsupportedProtocolVersion(hello_message.protocol_version))
+            return Err(NetworkError::UnsupportedLocalProtocolVersion(
+                hello_message.protocol_version,
+            ))
         }
 
         let peers_manager = PeersManager::new(peers_config);

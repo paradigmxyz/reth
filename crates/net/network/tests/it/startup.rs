@@ -198,7 +198,7 @@ async fn test_unsupported_protocol_version() {
     // A hello below v5 is rejected before the network starts dialing peers.
     let err = NetworkManager::new(config).await.err().unwrap();
     assert!(
-        matches!(err, NetworkError::UnsupportedProtocolVersion(ProtocolVersion::V4)),
+        matches!(err, NetworkError::UnsupportedLocalProtocolVersion(ProtocolVersion::V4)),
         "{err:?}"
     );
 }
