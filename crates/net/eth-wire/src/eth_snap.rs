@@ -371,6 +371,13 @@ mod tests {
 
     /// Connects two peers that negotiate `eth` + `snap/2` and returns their streams.
     async fn eth_snap_pair() -> (TestEthSnapStream, TestEthSnapStream) {
+        eth_snap_pair_with_max_message_size(MAX_MESSAGE_SIZE).await
+    }
+
+    // Like `eth_snap_pair`, with the given `eth_max_message_size` on both streams.
+    async fn eth_snap_pair_with_max_message_size(
+        max_message_size: usize,
+    ) -> (TestEthSnapStream, TestEthSnapStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let local_addr = listener.local_addr().unwrap();
         let (status, fork_filter) = eth_handshake();
@@ -386,7 +393,7 @@ mod tests {
                 status,
                 server_fork_filter,
                 Arc::new(EthHandshake::default()),
-                MAX_MESSAGE_SIZE,
+                max_message_size,
             )
             .await
             .unwrap()
@@ -399,7 +406,7 @@ mod tests {
             status,
             fork_filter,
             Arc::new(EthHandshake::default()),
-            MAX_MESSAGE_SIZE,
+            max_message_size,
         )
         .await
         .unwrap();
@@ -654,13 +661,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn snap_message_over_max_message_size_is_rejected() {
-        let (mut client, mut server) = eth_snap_pair().await;
+        const LIMIT: usize = 1024;
+        let (mut client, mut server) = eth_snap_pair_with_max_message_size(LIMIT).await;
 
-        let request = get_byte_codes(7, MAX_MESSAGE_SIZE / B256::len_bytes());
+        let request = get_byte_codes(7, LIMIT / B256::len_bytes());
         client.send(EthSnapMessage::Snap(request)).await.unwrap();
         assert!(matches!(
             server.next().await.unwrap(),
-            Err(EthStreamError::MessageTooBig(size)) if size > MAX_MESSAGE_SIZE
+            Err(EthStreamError::MessageTooBig(size)) if size > LIMIT
         ));
     }
 
