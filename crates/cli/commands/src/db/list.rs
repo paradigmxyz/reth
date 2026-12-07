@@ -7,6 +7,7 @@ use reth_db::{transaction::DbTx, DatabaseEnv};
 use reth_db_api::{database::Database, table::Table, RawValue, TableViewer, Tables};
 use reth_db_common::{DbTool, ListFilter};
 use reth_node_builder::{NodeTypes, NodeTypesWithDBAdapter};
+use std::ops::Range;
 use tracing::error;
 
 #[derive(Parser, Debug)]
@@ -92,13 +93,17 @@ struct ListTableViewer<'a, N: NodeTypes> {
     args: &'a Command,
 }
 
+type ReadTx = <DatabaseEnv as Database>::TX;
+type ReadPage<'a> = dyn Fn(&ListFilter, Option<(&ReadTx, usize)>) -> PageEntries + 'a;
+
 impl<N: NodeTypes> ListTableViewer<'_, N> {
     /// Lists the viewed table, using `json` to dump a filtered list of rows as pretty JSON along
-    /// with the number of rows found, and `page` to fetch the rows of a TUI page as strings.
+    /// with the number of rows found. Filtered pages use the snapshot and offset in matching rows.
     fn list(
         &self,
         json: &dyn Fn(&ListFilter) -> eyre::Result<(String, usize)>,
-        page: &dyn Fn(&ListFilter, usize) -> PageEntries,
+        matching_range: fn(&ListFilter, &ReadTx) -> eyre::Result<Range<usize>>,
+        page: &ReadPage<'_>,
     ) -> eyre::Result<()> {
         self.tool.provider_factory.db_ref().view(|tx| {
             // We may be using the tui for a long time
@@ -134,25 +139,15 @@ impl<N: NodeTypes> ListTableViewer<'_, N> {
             } else {
                 let filtered = list_filter.has_search() || list_filter.min_row_size > 0 ||
                     list_filter.min_key_size > 0 || list_filter.min_value_size > 0;
-                let (start, total) = if filtered {
-                    // Navigation uses matching rows, but the initial --skip counts raw rows.
-                    list_filter.only_count = true;
-                    let remaining = json(&list_filter)?.1;
-                    let total = if list_filter.skip == 0 {
-                        remaining
-                    } else {
-                        list_filter.skip = 0;
-                        json(&list_filter)?.1
-                    };
-                    list_filter.only_count = false;
-                    (total.saturating_sub(remaining), total)
+                let range = if filtered {
+                    matching_range(&list_filter, tx)?
                 } else {
-                    (self.args.skip, total_entries)
+                    self.args.skip..total_entries
                 };
                 DbListTUI::new(Box::new(|skip, len| {
                     list_filter.update_page(if filtered { 0 } else { skip }, len);
-                    page(&list_filter, if filtered { skip } else { 0 })
-                }), start, self.args.len, total).run()
+                    page(&list_filter, filtered.then_some((&*tx, skip)))
+                }), range.start, self.args.len, range.end).run()
             }
         })??;
 
@@ -179,9 +174,13 @@ impl<N: NodeTypes> TableViewer<()> for ListTableViewer<'_, N> {
                 };
                 Ok((list, count))
             },
-            &|filter, skip_matches| {
-                self.tool
-                    .list_page::<T>(filter, skip_matches)
+            ListFilter::matching_range::<T>,
+            &|filter, position| {
+                let result = match position {
+                    Some((tx, skip_matches)) => filter.list_page::<T>(tx, skip_matches),
+                    None => self.tool.list::<T>(filter),
+                };
+                result
                     .unwrap()
                     .0
                     .into_iter()

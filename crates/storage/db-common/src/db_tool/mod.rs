@@ -7,12 +7,16 @@ use reth_db_api::{
     database::Database,
     table::{Decode, Decompress, DupSort, Table, TableRow},
     transaction::{DbTx, DbTxMut},
-    DatabaseError, RawTable, TableRawRow,
+    RawTable,
 };
 use reth_fs_util as fs;
 use reth_node_types::NodeTypesWithDB;
 use reth_provider::{providers::ProviderNodeTypes, ChainSpecProvider, DBProvider, ProviderFactory};
-use std::{path::Path, rc::Rc, sync::Arc};
+use std::{
+    ops::{ControlFlow, Range},
+    path::Path,
+    sync::Arc,
+};
 use tracing::info;
 
 /// Wrapper over DB that implements many useful DB queries.
@@ -34,87 +38,7 @@ impl<N: NodeTypesWithDB> DbTool<N> {
     /// [`ListFilter`] can be used to further
     /// filter down the desired results. (eg. List only rows which include `0xd3adbeef`)
     pub fn list<T: Table>(&self, filter: &ListFilter) -> Result<(Vec<TableRow<T>>, usize)> {
-        self.list_page::<T>(filter, 0)
-    }
-
-    /// Lists rows after skipping `filter.skip` raw entries and then `skip_matches` matching rows.
-    /// The returned count includes matching rows skipped within the filtered result.
-    pub fn list_page<T: Table>(
-        &self,
-        filter: &ListFilter,
-        skip_matches: usize,
-    ) -> Result<(Vec<TableRow<T>>, usize)> {
-        let bmb = Rc::new(BMByte::from(&filter.search));
-        if bmb.is_none() && filter.has_search() {
-            eyre::bail!("Invalid search.");
-        }
-
-        let mut hits = 0;
-
-        let data = self.provider_factory.db_ref().view(|tx| {
-            let mut cursor =
-                tx.cursor_read::<RawTable<T>>().expect("Was not able to obtain a cursor.");
-
-            let map_filter = |row: Result<TableRawRow<T>, _>| {
-                if let Ok((k, v)) = row {
-                    let (key, value) = (k.into_key(), v.into_value());
-
-                    if key.len() + value.len() < filter.min_row_size {
-                        return None
-                    }
-                    if key.len() < filter.min_key_size {
-                        return None
-                    }
-                    if value.len() < filter.min_value_size {
-                        return None
-                    }
-
-                    let result = |hits: usize| {
-                        if hits <= skip_matches || filter.only_count {
-                            return None
-                        }
-                        Some((
-                            <T as Table>::Key::decode(&key).unwrap(),
-                            <T as Table>::Value::decompress(&value).unwrap(),
-                        ))
-                    };
-
-                    match &*bmb {
-                        Some(searcher) => {
-                            if searcher.find_first_in(&value).is_some() ||
-                                searcher.find_first_in(&key).is_some()
-                            {
-                                hits += 1;
-                                return result(hits)
-                            }
-                        }
-                        None => {
-                            hits += 1;
-                            return result(hits)
-                        }
-                    }
-                }
-                None
-            };
-
-            if filter.reverse {
-                Ok(cursor
-                    .walk_back(None)?
-                    .skip(filter.skip)
-                    .filter_map(map_filter)
-                    .take(filter.len)
-                    .collect::<Vec<(_, _)>>())
-            } else {
-                Ok(cursor
-                    .walk(None)?
-                    .skip(filter.skip)
-                    .filter_map(map_filter)
-                    .take(filter.len)
-                    .collect::<Vec<(_, _)>>())
-            }
-        })?;
-
-        Ok((data.map_err(|e: DatabaseError| eyre::eyre!(e))?, hits))
+        self.provider_factory.db_ref().view(|tx| filter.list_page::<T>(tx, 0))?
     }
 }
 
@@ -205,6 +129,79 @@ impl ListFilter {
         self.skip = skip;
         self.len = len;
     }
+
+    /// Returns the range of matching row indices after the initial raw `skip`, in walk order.
+    pub fn matching_range<T: Table>(&self, tx: &impl DbTx) -> Result<Range<usize>> {
+        let mut range = 0..0;
+        self.visit_matches::<T>(tx, 0, |index, _, _| {
+            if index < self.skip {
+                range.start += 1;
+            }
+            range.end += 1;
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(range)
+    }
+
+    /// Lists up to `len` rows from `tx` after skipping `skip` raw rows and `skip_matches` matches.
+    /// The count includes skipped matches. In count-only mode all matches after `skip` are counted.
+    pub fn list_page<T: Table>(
+        &self,
+        tx: &impl DbTx,
+        skip_matches: usize,
+    ) -> Result<(Vec<TableRow<T>>, usize)> {
+        let mut rows = Vec::new();
+        let mut hits = 0;
+        if self.len > 0 {
+            self.visit_matches::<T>(tx, self.skip, |_, key, value| {
+                hits += 1;
+                if hits > skip_matches && !self.only_count {
+                    rows.push((T::Key::decode(key)?, T::Value::decompress(value)?));
+                    if rows.len() == self.len {
+                        return Ok(ControlFlow::Break(()))
+                    }
+                }
+                Ok(ControlFlow::Continue(()))
+            })?;
+        }
+        Ok((rows, hits))
+    }
+
+    fn visit_matches<T: Table>(
+        &self,
+        tx: &impl DbTx,
+        skip: usize,
+        mut visit: impl FnMut(usize, &[u8], &[u8]) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
+        let searcher = BMByte::from(&self.search);
+        if searcher.is_none() && self.has_search() {
+            eyre::bail!("Invalid search.");
+        }
+        let mut cursor = tx.cursor_read::<RawTable<T>>()?;
+        let walker: &mut dyn Iterator<Item = _> =
+            if self.reverse { &mut cursor.walk_back(None)? } else { &mut cursor.walk(None)? };
+        for (index, row) in walker.enumerate().skip(skip) {
+            let (key, value) = row?;
+            let key = key.into_key();
+            let value = value.into_value();
+            if key.len() + value.len() < self.min_row_size ||
+                key.len() < self.min_key_size ||
+                value.len() < self.min_value_size
+            {
+                continue
+            }
+            if let Some(searcher) = &searcher &&
+                searcher.find_first_in(&value).is_none() &&
+                searcher.find_first_in(&key).is_none()
+            {
+                continue
+            }
+            if visit(index, &key, &value)?.is_break() {
+                break
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -233,12 +230,20 @@ mod tests {
             reverse: false,
             only_count: false,
         };
-        for (reverse, expected) in [(false, [3, 6, 9, 12]), (true, [12, 9, 6, 3])] {
+        let snapshot = tool.provider_factory.db_ref().tx().unwrap();
+        let writer = tool.provider_factory.db_ref().tx_mut().unwrap();
+        writer.put::<CanonicalHeaders>(13, [0xff; 32].into()).unwrap();
+        writer.commit().unwrap();
+
+        for (reverse, start, expected) in [(false, 0, [3, 6, 9, 12]), (true, 1, [12, 9, 6, 3])] {
             filter.reverse = reverse;
-            let mut rows = tool.list_page::<CanonicalHeaders>(&filter, 0).unwrap().0;
-            rows.extend(tool.list_page::<CanonicalHeaders>(&filter, 2).unwrap().0);
+            filter.skip = 2;
+            assert_eq!(filter.matching_range::<CanonicalHeaders>(&snapshot).unwrap(), start..4);
+            filter.skip = 0;
+            let mut rows = filter.list_page::<CanonicalHeaders>(&snapshot, 0).unwrap().0;
+            rows.extend(filter.list_page::<CanonicalHeaders>(&snapshot, 2).unwrap().0);
             assert_eq!(rows.iter().map(|(number, _)| *number).collect::<Vec<_>>(), expected);
-            assert!(tool.list_page::<CanonicalHeaders>(&filter, 4).unwrap().0.is_empty());
+            assert!(filter.list_page::<CanonicalHeaders>(&snapshot, 4).unwrap().0.is_empty());
         }
     }
 }
