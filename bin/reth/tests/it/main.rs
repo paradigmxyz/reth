@@ -170,7 +170,7 @@ fn import_help() {
     assert!(stdout.contains("--chain"), "stdout: {stdout}");
 }
 
-#[test]
+#[reth_concurrency::test]
 fn import_multiple_files_after_lookup_checkpoint_rewind() {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/rpc/rpc-e2e-tests/testdata/rpc-compat");
