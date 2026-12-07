@@ -29,7 +29,7 @@ use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
 use reth_concurrency::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize},
     parking_lot::{RwLock, RwLockReadGuard},
-    time::{Instant, SystemTime},
+    time::Instant,
 };
 use reth_evm::{ConfigureEvm, EvmEnv, EvmTransactionValidationGasRules};
 use reth_primitives_traits::{
@@ -41,7 +41,7 @@ use reth_storage_api::{
     StateProviderFactory,
 };
 use reth_tasks::Runtime;
-use std::{fmt, marker::PhantomData, sync::Arc};
+use std::{fmt, marker::PhantomData, sync::Arc, time::SystemTime};
 
 /// Additional stateless validation function signature.
 ///

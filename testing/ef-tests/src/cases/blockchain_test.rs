@@ -15,7 +15,6 @@ use alloy_eips::{
 };
 use alloy_primitives::B256;
 use alloy_rlp::Decodable;
-// `ParallelBridgeBuffered` from reth-primitives-traits yields native Rayon iterators.
 use rayon::iter::{IndexedParallelIterator, ParallelIterator};
 use reth_chainspec::{ChainSpec, EthereumHardforks};
 use reth_consensus::{Consensus, ConsensusError, HeaderValidator};

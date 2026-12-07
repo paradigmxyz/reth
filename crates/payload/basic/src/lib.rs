@@ -14,10 +14,7 @@ use alloy_primitives::{B256, U256};
 use futures_core::ready;
 use futures_util::FutureExt;
 use reth_chain_state::CanonStateNotification;
-use reth_concurrency::{
-    _async::time::{Interval, Sleep},
-    sync::time::{SystemTime, UNIX_EPOCH},
-};
+use reth_concurrency::_async::time::{Interval, Sleep};
 use reth_evm::cached::CachedReads;
 use reth_execution_cache::SavedCache;
 use reth_payload_builder::{
@@ -37,7 +34,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{oneshot, Semaphore};
 use tracing::{debug, debug_span, trace, warn, Span};
