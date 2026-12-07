@@ -21,6 +21,9 @@ use reth_execution_errors::SparseTrieResult;
 use reth_trie_common::{Nibbles, ProofTrieNode, ProofV2TargetParent, RlpNode};
 use tracing::{instrument, trace};
 
+#[cfg(reth_sparse_trie_coverage)]
+use super::sparse_guidance::observe_proof_target;
+
 impl SparseTrie for PersistentArenaParallelSparseTrie {
     #[instrument(level = "trace", target = TRACE_TARGET, skip_all)]
     fn set_root(
@@ -549,6 +552,15 @@ impl SparseTrie for PersistentArenaParallelSparseTrie {
             let find_result = cursor.seek(&mut self.upper_arena, full_path);
 
             if split_needs_proof(&self.upper_arena, &cursor, &find_result, update) {
+                #[cfg(reth_sparse_trie_coverage)]
+                observe_proof_target(
+                    &self.upper_arena,
+                    cursor.head().map(|entry| {
+                        (entry.index, cursor.head_logical_branch_path_len(&self.upper_arena))
+                    }),
+                    full_path,
+                    &taken,
+                );
                 let proof_key = Self::nibbles_to_padded_b256(
                     &cursor.head_logical_branch_path(&self.upper_arena),
                 );
@@ -561,8 +573,17 @@ impl SparseTrie for PersistentArenaParallelSparseTrie {
             match find_result {
                 // Blinded — request a proof regardless of update type.
                 SeekResult::Blinded => {
+                    #[cfg(reth_sparse_trie_coverage)]
+                    let logical_len = cursor.head_logical_branch_path_len(&self.upper_arena);
                     let parent = blinded_proof_parent(&self.upper_arena, &cursor);
                     trace!(target: TRACE_TARGET, ?key, ?parent, "Update hit blinded node, requesting proof");
+                    #[cfg(reth_sparse_trie_coverage)]
+                    observe_proof_target(
+                        &self.upper_arena,
+                        cursor.head().map(|entry| (entry.index, logical_len)),
+                        full_path,
+                        &taken,
+                    );
                     proof_required_fn(key, parent);
                     updates.insert(key, update.clone());
                 }

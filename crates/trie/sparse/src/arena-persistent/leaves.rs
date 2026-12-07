@@ -15,6 +15,9 @@ use reth_trie_common::{BranchNodeMasks, Nibbles, ProofV2TargetParent};
 use smallvec::SmallVec;
 use tracing::{instrument, trace};
 
+#[cfg(reth_sparse_trie_coverage)]
+use super::sparse_guidance::observe_proof_target;
+
 impl PersistentArenaParallelSparseTrie {
     /// Splits the leaf or extension at the cursor head and inserts a new leaf.
     ///
@@ -410,6 +413,8 @@ impl PersistentArenaParallelSparseTrie {
         );
         trace!(target: TRACE_TARGET, ?sibling_path, "Collapse onto blinded sibling requires a proof");
 
+        #[cfg(reth_sparse_trie_coverage)]
+        observe_proof_target(arena, Some((parent_entry.index, parent_depth)), &sibling_path, &[]);
         Some(ArenaRequiredProof {
             key: Self::nibbles_to_padded_b256(&sibling_path),
             parent: ProofV2TargetParent::new(parent_depth),
