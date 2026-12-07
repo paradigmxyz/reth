@@ -4,7 +4,9 @@ use crate::{
     backfill::{BackfillAction, BackfillSyncState},
     engine::{DownloadRequest, EngineApiEvent, FromEngine},
     tree::{
-        error::{InsertBlockFatalError, InsertBlockProcessingError, InsertPayloadError},
+        error::{
+            InsertBlockError, InsertBlockFatalError, InsertBlockProcessingError, InsertPayloadError,
+        },
         payload_validator::EngineValidator,
         BlockStatus, EngineApiTreeHandler, InsertPayloadOk, TreeAction, TreeEvent, WaitForCaches,
     },
@@ -17,7 +19,7 @@ use reth_errors::ProviderResult;
 use reth_evm::ConfigureEvm;
 use reth_network_p2p::full_block::SealedBlockWithAccessList;
 use reth_payload_primitives::{BuiltPayload, PayloadTypes};
-use reth_primitives_traits::NodePrimitives;
+use reth_primitives_traits::{NodePrimitives, SealedHeader};
 use reth_provider::{
     BalProvider, BlockReader, ChangeSetReader, DatabaseProviderFactory, HeaderProvider,
     PruneCheckpointReader, StageCheckpointReader, StateProviderFactory, StateReader,
@@ -226,6 +228,12 @@ where
             return Ok(())
         };
 
+        // A head on a rejected block has nothing left to download.
+        let lowest_ancestor = self.lowest_buffered_ancestor_or(sync_target_state.head_block_hash);
+        if self.state.invalid_headers.get(&lowest_ancestor).is_some() {
+            return self.try_connect_buffered_blocks(self.state.tree_state.current_canonical_head)
+        }
+
         // Check if there are more blocks to sync between current head and FCU target
         if let Some(lowest_buffered) =
             self.state.buffer.lowest_ancestor(&sync_target_state.head_block_hash)
@@ -245,7 +253,7 @@ where
                 );
 
                 self.emit_event(EngineApiEvent::Download(
-                    DownloadRequest::block_range(lowest_buffered.parent_hash(), distance)
+                    DownloadRequest::block_range(lowest_buffered.parent_num_hash(), distance)
                         .with_access_lists(self.should_download_access_lists()),
                 ));
                 return Ok(());
@@ -484,7 +492,7 @@ where
             self.distance_from_local_tip(head.number, missing_parent.number)
         {
             trace!(target: "engine::tree", %distance, missing=?missing_parent, "downloading missing parent block range");
-            DownloadRequest::block_range(missing_parent.hash, distance)
+            DownloadRequest::block_range(missing_parent, distance)
         } else {
             trace!(target: "engine::tree", missing=?missing_parent, "downloading missing parent block");
             // This happens when the missing parent is on an outdated
@@ -592,5 +600,40 @@ where
             }
         }
         Ok(None)
+    }
+
+    /// Rejects the buffered children of `parent` that do not validate against it, after a range
+    /// download found `parent` at a number they do not imply.
+    pub(super) fn on_start_number_mismatch(&mut self, parent: SealedHeader<N::BlockHeader>) {
+        let children = self
+            .state
+            .buffer
+            .parent_to_child
+            .get(&parent.hash())
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        for hash in children {
+            if let Some(child) = self.state.buffer.block(&hash) &&
+                let Err(err) =
+                    self.consensus.validate_header_against_parent(child.sealed_header(), &parent)
+            {
+                // Descendants go back into the buffer, where the invalid child rejects them.
+                let mut blocks = self.state.buffer.remove_block_with_children(&hash).into_iter();
+                if let Some(child) = blocks.next() &&
+                    let Err(InsertBlockProcessingError::Fatal(fatal)) = self
+                        .on_insert_block_error(InsertBlockError::consensus_error(
+                            err,
+                            child.split().0,
+                        ))
+                {
+                    warn!(target: "engine::tree", %fatal, "fatal error occurred while rejecting buffered block");
+                }
+                for block in blocks {
+                    self.state.buffer.insert_block(block);
+                }
+            }
+        }
     }
 }

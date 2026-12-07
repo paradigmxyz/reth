@@ -38,9 +38,10 @@ pin-project = { workspace = true, optional = true }
 libc.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "time", "macros"] }
 
 [features]
 rayon = ["dep:crossbeam-utils", "pin-project"]
 test-utils = ["reth-concurrency/test-utils"]
-fuzz = ["reth-concurrency/fuzz", "dep:shuttle"]
+fuzz = ["reth-concurrency/fuzz", "reth-concurrency/async-test", "dep:shuttle"]

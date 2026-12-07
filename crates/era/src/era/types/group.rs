@@ -156,7 +156,7 @@ pub struct EraId {
     /// Network configuration name
     pub network_name: String,
 
-    /// First slot number in file
+    /// Slot of the era state, which identifies the era
     pub start_slot: u64,
 
     /// Number of slots in the file

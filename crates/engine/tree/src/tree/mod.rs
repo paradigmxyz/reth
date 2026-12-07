@@ -910,6 +910,9 @@ where
                     self.on_tree_event(event)?;
                 }
             }
+            FromEngine::StartNumberMismatch(mismatch) => {
+                self.on_start_number_mismatch(mismatch.header)
+            }
         }
         Ok(ops::ControlFlow::Continue(()))
     }

@@ -24,7 +24,7 @@ use reth_rpc_eth_api::{
 };
 use reth_rpc_eth_types::{
     logs_utils::{self, append_matching_block_logs, ProviderOrBlock},
-    EthApiError, EthFilterConfig, EthStateCache, EthSubscriptionIdProvider,
+    EthApiError, EthFilterConfig, EthStateCache, EthSubscriptionIdProvider, LogFilterLimits,
 };
 use reth_rpc_server_types::{result::rpc_error_with_code, ToRpcResult};
 use reth_storage_api::{
@@ -128,6 +128,8 @@ const MAX_RESPONSE_ENVELOPE_SIZE: usize = 128;
 /// `Eth` filter RPC implementation.
 ///
 /// This type handles `eth_` rpc requests related to filters (`eth_getLogs`).
+/// `eth_getLogs` and `eth_newFilter` check each address or topic set against the configured
+/// [`LogFilterLimits`] before scanning headers or installing a filter.
 pub struct EthFilter<Eth: EthApiTypes> {
     /// All nested fields bundled together
     inner: Arc<EthFilterInner<Eth>>,
@@ -180,11 +182,13 @@ where
             stale_filter_ttl,
             max_response_size,
             max_active_filters,
+            log_filter_limits,
         } = config;
         let inner = EthFilterInner {
             eth_api,
             active_filters: ActiveFilters::new(),
             max_active_filters,
+            log_filter_limits,
             pending_transaction_hashes: Arc::new(TxFeed::new()),
             full_pending_transactions: OnceLock::new(),
             id_provider: Arc::new(EthSubscriptionIdProvider::default()),
@@ -467,6 +471,7 @@ where
     /// Handler for `eth_newFilter`
     async fn new_filter(&self, filter: Filter) -> RpcResult<FilterId> {
         trace!(target: "rpc::eth", "Serving eth_newFilter");
+        self.inner.log_filter_limits.ensure_valid(&filter)?;
         self.inner.install_filter(|| FilterKind::Log(Box::new(filter))).await
     }
 
@@ -555,6 +560,7 @@ where
     /// Handler for `eth_getLogs`
     async fn logs(&self, filter: Filter) -> RpcResult<Vec<RpcLog<Eth::NetworkTypes>>> {
         trace!(target: "rpc::eth", "Serving eth_getLogs");
+        self.inner.log_filter_limits.ensure_valid(&filter)?;
         Ok(self.logs_for_filter(filter, self.inner.query_limits).await?)
     }
 }
@@ -577,6 +583,8 @@ struct EthFilterInner<Eth: EthApiTypes> {
     active_filters: ActiveFilters<RpcTransaction<Eth::NetworkTypes>>,
     /// Maximum number of installed filters, `None` if unlimited.
     max_active_filters: Option<usize>,
+    /// Address and per-topic limits checked before public log queries or filter installation.
+    log_filter_limits: LogFilterLimits,
     /// The hashes of new pending transactions, shared by all pending transaction hash filters.
     pending_transaction_hashes: Arc<TxFeed<TxHash>>,
     /// The new pending transactions, shared by all full pending transaction filters.
@@ -1897,7 +1905,9 @@ mod tests {
     use alloy_consensus::TxLegacy;
     use alloy_eips::BlockId;
     use alloy_network::{Ethereum, TransactionResponse};
-    use alloy_primitives::{Address, Bloom, Bytes, FixedBytes, Log, LogData, Signature, B256};
+    use alloy_primitives::{
+        Address, Bloom, Bytes, FixedBytes, Log, LogData, Signature, B256, U256,
+    };
     use futures::stream;
     use jsonrpsee::{types::Id, MethodResponse, ResponsePayload};
     use rand::Rng;
@@ -3388,7 +3398,7 @@ mod tests {
         (SealedHeader::new(header, hash), receipts)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_from_provider() {
         let provider = MockEthProvider::default();
         let (header, receipts) = add_block_with_logs(&provider);
@@ -3505,7 +3515,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_caches_receipts() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3534,7 +3544,7 @@ mod tests {
         assert!(logs.is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_cached_block() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3561,7 +3571,7 @@ mod tests {
         assert_eq!(cached, uncached);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_waits_for_blocking_io_permit() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3572,20 +3582,23 @@ mod tests {
         let permits =
             guard.clone().acquire_many_owned(guard.available_permits() as u32).await.unwrap();
 
-        let eth_filter = EthFilter::new(eth_api, EthFilterConfig::default(), Runtime::test());
+        let eth_filter =
+            EthFilter::new(eth_api.clone(), EthFilterConfig::default(), Runtime::test());
         let logs = eth_filter
             .logs_for_filter(Filter::new().at_block_hash(header.hash()), QueryLimits::default());
         tokio::pin!(logs);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), &mut logs).await.is_err(),
-            "provider reads must wait for a blocking IO permit"
-        );
+        assert!(futures::poll!(&mut logs).is_pending());
+        // Cache requests are FIFO. Once this reply arrives, the log lookup can reach the permit.
+        eth_api.cache().maybe_cached_block_and_receipts(header.hash()).await.unwrap();
+        assert!(futures::poll!(&mut logs).is_pending());
 
+        let total = permits.num_permits();
         drop(permits);
+        assert_eq!(guard.available_permits(), total - 1);
         assert_eq!(logs.await.unwrap().len(), 5);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_errors() {
         let provider = MockEthProvider::default();
         let header = alloy_consensus::Header { number: 3, ..Default::default() };
@@ -3619,7 +3632,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_bloom_miss_skips_receipts() {
         let provider = MockEthProvider::default();
         let header = alloy_consensus::Header { number: 3, ..Default::default() };
@@ -3656,7 +3669,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_cached_receipts() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3677,7 +3690,7 @@ mod tests {
         assert_eq!(logs, expected);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_expired_history() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3711,7 +3724,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_logs_at_block_hash_reorged_out() {
         let provider = MockEthProvider::default();
         let (header, _) = add_block_with_logs(&provider);
@@ -3797,7 +3810,7 @@ mod tests {
         assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![3, 4, 5]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_block_hash_filter_changes_delivers_once() {
         let provider = MockEthProvider::default();
         add_blocks_with_log(&provider, 0..=3);
@@ -3909,24 +3922,24 @@ mod tests {
         let provider = MockEthProvider::default();
         add_blocks_with_log(&provider, 0..=0);
         let eth_api = build_test_eth_api(provider.clone());
-        let eth_filter =
-            EthFilter::new(eth_api.clone(), EthFilterConfig::default(), Runtime::test());
+        let guard = eth_api.blocking_io_task_guard().clone();
+        // The first scan can send its result before its worker releases the permit.
+        let capacity = guard.available_permits();
+        let eth_filter = EthFilter::new(eth_api, EthFilterConfig::default(), Runtime::test());
         let id = eth_filter.new_filter(Filter::default()).await.unwrap();
         assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![0]);
 
         // a poll whose request is dropped before its scan completes does not consume the new
         // block.
         add_blocks_with_log(&provider, 1..=1);
-        let guard = eth_api.blocking_io_task_guard().clone();
-        let permits =
-            guard.clone().acquire_many_owned(guard.available_permits() as u32).await.unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), eth_filter.filter_changes(id.clone()))
-                .await
-                .is_err(),
-            "the scan must wait for a blocking IO permit"
-        );
-        drop(permits);
+        {
+            let permits = guard.clone().acquire_many_owned(capacity as u32).await.unwrap();
+            let changes = eth_filter.filter_changes(id.clone());
+            tokio::pin!(changes);
+            assert!(futures::poll!(&mut changes).is_pending());
+            drop(permits);
+            assert_eq!(guard.available_permits(), capacity - 1);
+        }
 
         assert_eq!(poll_log_blocks(&eth_filter, &id).await, vec![1]);
     }
@@ -4134,5 +4147,64 @@ mod tests {
 
         drop(guard);
         assert_eq!(poll.await.unwrap().unwrap(), FilterChanges::Hashes(Vec::new()));
+    }
+
+    #[tokio::test]
+    async fn log_filter_value_limits() {
+        let values = (0..=1_000).map(|value| B256::from(U256::from(value))).collect::<Vec<_>>();
+        let addresses = values.iter().copied().map(Address::from_word).collect::<Vec<_>>();
+        for limits in [
+            LogFilterLimits::default(),
+            LogFilterLimits { max_addresses: Some(2), max_topics: Some(3) },
+            LogFilterLimits { max_addresses: None, max_topics: Some(3) },
+            LogFilterLimits { max_addresses: Some(2), max_topics: None },
+            LogFilterLimits { max_addresses: None, max_topics: None },
+        ] {
+            let eth_filter = EthFilter::new(
+                build_test_eth_api(provider_with_head()),
+                EthFilterConfig::default().log_filter_limits(limits),
+                Runtime::test(),
+            );
+            let filter = Filter::new()
+                .address(addresses[..limits.max_addresses.unwrap_or(1_001)].to_vec())
+                .topic1(values[..limits.max_topics.unwrap_or(1_001)].to_vec())
+                .from_block(0u64)
+                .to_block(0u64);
+            assert!(EthFilterApiServer::logs(&eth_filter, filter.clone())
+                .await
+                .unwrap()
+                .is_empty());
+            let id = eth_filter.new_filter(filter.clone()).await.unwrap();
+            assert!(eth_filter.filter_logs(id.clone()).await.unwrap().is_empty());
+            assert!(eth_filter.uninstall_filter(id).await.unwrap());
+
+            for (filter, message) in [
+                limits.max_addresses.map(|max| {
+                    (
+                        filter.clone().address(addresses[..=max].to_vec()),
+                        format!("query exceeds max addresses {max}"),
+                    )
+                }),
+                limits.max_topics.map(|max| {
+                    (
+                        filter.clone().topic1(values[..=max].to_vec()),
+                        format!("query exceeds max topics per position {max}"),
+                    )
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for result in [
+                    EthFilterApiServer::logs(&eth_filter, filter.clone()).await.map(|_| ()),
+                    eth_filter.new_filter(filter).await.map(|_| ()),
+                ] {
+                    let err = result.unwrap_err();
+                    assert_eq!(err.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
+                    assert_eq!(err.message(), message);
+                }
+                assert!(eth_filter.active_filters().is_empty().await);
+            }
+        }
     }
 }

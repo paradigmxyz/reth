@@ -117,6 +117,10 @@ const ALPHA: usize = 3;
 /// backpressure in recursive lookups.
 const MAX_NODES_PING: usize = 2 * MAX_NODES_PER_BUCKET;
 
+// Number of `MAX_NODES_PING` slots reserved for lookups and pings to proven endpoints, so unproven
+// nodes that never answer our ping can't block lookups or bond renewals.
+const RESERVED_PINGS: usize = MAX_NODES_PER_BUCKET / 2;
+
 /// Maximum number of pings to keep queued.
 ///
 /// If we are currently sending too many pings, any new pings will be queued. To prevent unbounded
@@ -1365,8 +1369,20 @@ impl Discv4Service {
             return
         }
 
-        if self.queued_pings.iter().any(|(n, _)| n.id == node.id && n.address == node.address) {
-            return
+        if let Some(idx) = self.queued_pings.iter().position(|(queued, _)| {
+            queued.id == node.id && queued.address.to_canonical() == node.address.to_canonical()
+        }) {
+            let (queued, queued_reason) = &self.queued_pings[idx];
+            // Prefer the proven port when two bond pings compete for the same peer and IP.
+            if matches!(reason, PingReason::EstablishBond) &&
+                matches!(queued_reason, PingReason::EstablishBond) &&
+                queued.udp_port != node.udp_port &&
+                self.is_proven_endpoint(&node)
+            {
+                self.queued_pings.remove(idx);
+            } else {
+                return
+            }
         }
 
         if self.pending_pings.contains_key(&node.id) ||
@@ -1380,11 +1396,31 @@ impl Discv4Service {
             return
         }
 
-        if self.pending_pings.len() < MAX_NODES_PING {
+        if self.pending_pings.len() < self.max_pending_pings(&node, &reason) {
             self.send_ping(node, reason);
         } else if self.queued_pings.len() < MAX_QUEUED_PINGS {
             self.queued_pings.push_back((node, reason));
         }
+    }
+
+    // Returns how many pings may be in flight before a ping to `node` has to wait. Lookups and
+    // pings to an endpoint the node already proved may also use the `RESERVED_PINGS` slots.
+    fn max_pending_pings(&mut self, node: &NodeRecord, reason: &PingReason) -> usize {
+        if matches!(reason, PingReason::Lookup(..)) || self.is_proven_endpoint(node) {
+            MAX_NODES_PING
+        } else {
+            MAX_NODES_PING - RESERVED_PINGS
+        }
+    }
+
+    // Whether the routing table has an endpoint proof for this node at its current UDP socket.
+    fn is_proven_endpoint(&mut self, node: &NodeRecord) -> bool {
+        self.on_entry(node.id, |entry| {
+            entry.has_endpoint_proof &&
+                entry.record.address.to_canonical() == node.address.to_canonical() &&
+                entry.record.udp_port == node.udp_port
+        })
+        .unwrap_or_default()
     }
 
     /// Sends a ping message to the node's UDP address.
@@ -1900,14 +1936,20 @@ impl Discv4Service {
     }
 
     /// Pops buffered ping requests and sends them.
+    ///
+    /// While only reserved slots are free, pings that can't use them stay queued in place.
     fn ping_buffered(&mut self) {
+        let mut idx = 0;
         for _ in 0..self.queued_pings.len() {
             if self.pending_pings.len() >= MAX_NODES_PING {
                 break
             }
-            match self.queued_pings.pop_front() {
-                Some((next, reason)) => self.try_ping(next, reason),
-                None => break,
+            let Some((node, reason)) = self.queued_pings.remove(idx) else { break };
+            if self.pending_pings.len() < self.max_pending_pings(&node, &reason) {
+                self.try_ping(node, reason);
+            } else {
+                self.queued_pings.insert(idx, (node, reason));
+                idx += 1;
             }
         }
     }
@@ -2183,6 +2225,12 @@ pub(crate) async fn send_loop(
 /// Rate limits the number of incoming packets from individual IPs to 1 packet/second
 const MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP: usize = 60usize;
 
+/// Maximum number of IPs with a packet counter at the same time.
+///
+/// The UDP source address of a packet can be spoofed, so the counters must not grow with the
+/// number of distinct IPs. At the limit, the counter of the least recently seen IP is dropped.
+const MAX_TRACKED_INCOMING_IPS: u32 = 16_384;
+
 /// Continuously awaits new incoming messages and sends them back through the channel.
 ///
 /// The receive loop enforces primitive rate limiting for IPs to prevent message spams from
@@ -2297,7 +2345,7 @@ struct ReceiveCache {
     ///
     /// This is used to count the number of messages received from a given IP address within an
     /// interval.
-    ip_messages: HashMap<IpAddr, usize>,
+    ip_messages: reth_lru::LruMap<IpAddr, usize>,
     /// Valid packet hashes paired with their canonical source IP.
     ///
     /// A replay from another IP must not suppress the genuine packet from the expected source.
@@ -2321,9 +2369,11 @@ impl ReceiveCache {
 
     /// Increases the counter for the given IP address and returns the new count.
     fn inc_ip(&mut self, ip: IpAddr) -> usize {
-        let ctn = self.ip_messages.entry(ip).or_default();
-        *ctn = ctn.saturating_add(1);
-        *ctn
+        // `get_or_insert` returns `None` only for a map without capacity, which counts nothing.
+        self.ip_messages.get_or_insert(ip, usize::default).map_or(1, |ctn| {
+            *ctn = ctn.saturating_add(1);
+            *ctn
+        })
     }
 
     /// Returns true if we previously received the packet from this IP.
@@ -2341,7 +2391,10 @@ impl ReceiveCache {
 
 impl Default for ReceiveCache {
     fn default() -> Self {
-        Self { ip_messages: Default::default(), unique_packets: reth_lru::LruMap::new(32) }
+        Self {
+            ip_messages: reth_lru::LruMap::new(MAX_TRACKED_INCOMING_IPS),
+            unique_packets: reth_lru::LruMap::new(32),
+        }
     }
 }
 
@@ -2803,6 +2856,27 @@ mod tests {
         assert!(service.remove_node(id));
     }
 
+    // Fills `pending` ping slots and the queue, first with a bond ping to another port of `proven`.
+    fn queue_wrong_port_bond(service: &mut Discv4Service, proven: NodeRecord, pending: usize) {
+        insert_proven_node(service, proven);
+        for _ in 0..pending {
+            insert_initial_ping(service, NodeRecord { id: PeerId::random(), ..proven });
+        }
+        service.try_ping(proven.with_udp_port(30304), PingReason::EstablishBond);
+        for _ in 1..MAX_QUEUED_PINGS {
+            service
+                .try_ping(NodeRecord { id: PeerId::random(), ..proven }, PingReason::InitialInsert);
+        }
+        assert_eq!(service.queued_pings.len(), MAX_QUEUED_PINGS);
+    }
+
+    // Fills the ping slots that are not reserved for lookups and proven endpoints.
+    fn fill_unreserved_pings(service: &mut Discv4Service) {
+        for _ in 0..MAX_NODES_PING - RESERVED_PINGS {
+            insert_initial_ping(service, rng_record(&mut rand::rng()));
+        }
+    }
+
     #[tokio::test]
     async fn test_duplicate_packet_rejected_without_decoding() {
         let secret_key = SecretKey::new(&mut rand::rng());
@@ -2860,6 +2934,53 @@ mod tests {
         // so the genuine packet still gets through
         handler.handle_packet(&packet, src).await;
         assert!(matches!(rx.try_recv(), Ok(IngressEvent::Packet(_, _))));
+    }
+
+    #[test]
+    fn test_ip_counters_are_bounded() {
+        let mut cache = ReceiveCache::default();
+        let tick = MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP / 2;
+        let limit = MAX_TRACKED_INCOMING_IPS;
+        let ip = |i: u32| IpAddr::from(Ipv4Addr::from(i));
+
+        // one IP goes over the rate limit
+        let busy = ip(0);
+        for _ in 0..=MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP {
+            cache.inc_ip(busy);
+        }
+
+        // distinct IPs fill the cache up to the limit
+        for i in 1..limit {
+            assert_eq!(cache.inc_ip(ip(i)), 1);
+        }
+        assert_eq!(cache.ip_messages.len(), limit as usize);
+
+        // a packet from the busy IP makes it the most recently seen one, so further distinct IPs
+        // drop the counters of the oldest IPs and not the counter of the busy IP
+        let busy_count = MAX_INCOMING_PACKETS_PER_MINUTE_BY_IP + 2;
+        assert_eq!(cache.inc_ip(busy), busy_count);
+        for i in limit..limit + 2 {
+            assert_eq!(cache.inc_ip(ip(i)), 1);
+        }
+        assert_eq!(cache.ip_messages.len(), limit as usize);
+        assert_eq!(cache.ip_messages.peek(&ip(1)), None);
+        assert_eq!(cache.ip_messages.peek(&ip(2)), None);
+        assert_eq!(cache.ip_messages.peek(&busy), Some(&busy_count));
+
+        // a tick lowers the counters and forgets the IPs that sent less than a tick
+        cache.tick_ips(tick);
+        assert_eq!(cache.ip_messages.len(), 1);
+        assert_eq!(cache.ip_messages.peek(&busy), Some(&(busy_count - tick)));
+
+        // a tick keeps the order of the IPs that stay
+        let other = ip(1);
+        for _ in 0..tick {
+            cache.inc_ip(other);
+        }
+        cache.inc_ip(busy);
+        cache.tick_ips(tick);
+        assert_eq!(cache.ip_messages.peek_oldest(), Some((&other, &0)));
+        assert_eq!(cache.ip_messages.peek_newest(), Some((&busy, &(busy_count + 1 - 2 * tick))));
     }
 
     #[tokio::test]
@@ -3196,6 +3317,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn proven_renewal_supersedes_queued_wrong_port() {
+        let (_, mut service) = create_discv4().await;
+        let proven = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
+        queue_wrong_port_bond(&mut service, proven, MAX_NODES_PING - RESERVED_PINGS);
+
+        // The renewal takes a reserved slot and drops the queued wrong-port ping.
+        service.try_ping(proven, PingReason::EstablishBond);
+        assert_eq!(service.pending_pings[&proven.id].node, proven);
+        assert_eq!(service.queued_pings.len(), MAX_QUEUED_PINGS - 1);
+        assert!(service.queued_pings.iter().all(|(node, _)| node.id != proven.id));
+    }
+
+    #[tokio::test]
+    async fn queued_proven_renewal_supersedes_wrong_port() {
+        let (_, mut service) = create_discv4().await;
+        let proven = NodeRecord::new("127.0.0.1:30303".parse().unwrap(), PeerId::random());
+        queue_wrong_port_bond(&mut service, proven, MAX_NODES_PING);
+
+        // Another port and a repeated renewal must leave the proven endpoint queued once.
+        service.try_ping(proven, PingReason::EstablishBond);
+        service.try_ping(proven.with_udp_port(30304), PingReason::EstablishBond);
+        service.try_ping(proven, PingReason::EstablishBond);
+        assert_eq!(service.queued_pings.len(), MAX_QUEUED_PINGS);
+
+        let completed = *service.pending_pings.keys().next().unwrap();
+        service.pending_pings.remove(&completed);
+        service.ping_buffered();
+        assert_eq!(service.pending_pings[&proven.id].node, proven);
+        assert_eq!(service.queued_pings.len(), MAX_QUEUED_PINGS - 1);
+        assert!(service.queued_pings.iter().all(|(node, _)| node.id != proven.id));
+    }
+
+    #[tokio::test]
     async fn test_pending_ping() {
         let (_, mut service) = create_discv4().await;
 
@@ -3208,23 +3362,82 @@ mod tests {
                 num_inserted += 1;
                 assert!(service.pending_pings.contains_key(&node.id));
                 assert_eq!(service.pending_pings.len(), num_inserted);
-                if num_inserted == MAX_NODES_PING {
+                if num_inserted == MAX_NODES_PING - RESERVED_PINGS {
                     break
                 }
             }
         }
 
-        // `pending_pings` is full, insert into `queued_pings`.
+        // Unreserved slots are full, insert into `queued_pings`.
         num_inserted = 0;
         for _ in 0..MAX_NODES_PING {
             let node = NodeRecord::new(local_addr, PeerId::random());
             if service.add_node(node) {
                 num_inserted += 1;
                 assert!(!service.pending_pings.contains_key(&node.id));
-                assert_eq!(service.pending_pings.len(), MAX_NODES_PING);
+                assert_eq!(service.pending_pings.len(), MAX_NODES_PING - RESERVED_PINGS);
                 assert_eq!(service.queued_pings.len(), num_inserted);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn reserved_pings_admit_lookups() {
+        let (_, mut service) = create_discv4().await;
+        fill_unreserved_pings(&mut service);
+
+        let lookup = NodeRecord::new("127.0.0.2:30303".parse().unwrap(), PeerId::random());
+        let ctx = LookupContext::new(kad_key(PeerId::random()), [], None);
+        service.try_ping(lookup, PingReason::Lookup(lookup, ctx));
+        assert!(service.pending_pings.contains_key(&lookup.id));
+    }
+
+    #[tokio::test]
+    async fn reserved_pings_admit_proven_renewals() {
+        // The proven endpoint may be stored as IPv4-mapped IPv6.
+        for stored in ["127.0.0.3:30303", "[::ffff:127.0.0.3]:30303"] {
+            let (_, mut service) = create_discv4().await;
+            let renewal = NodeRecord::new(stored.parse().unwrap(), PeerId::random());
+            insert_proven_node(&mut service, renewal);
+            fill_unreserved_pings(&mut service);
+
+            // Its node id at an endpoint it never proved gets no reserved slot.
+            let other = NodeRecord::new("127.0.0.4:30303".parse().unwrap(), renewal.id);
+            service.try_ping(other, PingReason::EstablishBond);
+            assert!(!service.pending_pings.contains_key(&renewal.id));
+
+            // Its bond lapsed and it pings us from the endpoint it proved.
+            service.received_pongs = PongTable::default();
+            let ping = Ping {
+                from: renewal.into(),
+                to: service.local_node_record.into(),
+                expire: service.ping_expiration(),
+                enr_sq: None,
+            };
+            service.on_ping(ping, renewal.udp_addr(), renewal.id, B256::random());
+            assert!(matches!(service.pending_pings[&renewal.id].reason, PingReason::EstablishBond));
+        }
+    }
+
+    #[tokio::test]
+    async fn ping_buffered_keeps_unreserved_pings_queued() {
+        let (_, mut service) = create_discv4().await;
+        fill_unreserved_pings(&mut service);
+        for _ in 0..2 {
+            service.try_ping(rng_record(&mut rand::rng()), PingReason::InitialInsert);
+        }
+        let queued = service.queued_pings.iter().map(|(node, _)| node.id).collect::<Vec<_>>();
+
+        // Draining the queue sends a queued lookup and leaves the other pings queued in place.
+        let lookup = NodeRecord::new("127.0.0.5:30303".parse().unwrap(), PeerId::random());
+        let ctx = LookupContext::new(kad_key(PeerId::random()), [], None);
+        service.queued_pings.insert(1, (lookup, PingReason::Lookup(lookup, ctx)));
+        service.ping_buffered();
+        assert!(service.pending_pings.contains_key(&lookup.id));
+        assert_eq!(
+            service.queued_pings.iter().map(|(node, _)| node.id).collect::<Vec<_>>(),
+            queued
+        );
     }
 
     // Bootstraps with mainnet boot nodes
