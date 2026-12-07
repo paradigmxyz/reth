@@ -2316,7 +2316,7 @@ mod tests {
     async fn forwards_responses_to_consensus_engine() {
         let (mut handle, api) = setup_engine_api();
 
-        reth_concurrency::_async::spawn(async move {
+        let request = reth_concurrency::_async::spawn(async move {
             let payload_v1 = ExecutionPayloadV1::from_block_slow(&Block::default());
             let execution_data = ExecutionData {
                 payload: payload_v1.into(),
@@ -2325,7 +2325,20 @@ mod tests {
 
             api.new_payload_v1(execution_data).await.unwrap();
         });
+        #[cfg(not(all(feature = "fuzz", dst)))]
+        drop(request);
+        #[cfg(not(all(feature = "fuzz", dst)))]
         assert_matches!(handle.from_api.recv().await, Some(BeaconEngineMessage::NewPayload { .. }));
+        #[cfg(all(feature = "fuzz", dst))]
+        {
+            // Complete the mocked engine response before draining the simulated request task.
+            let Some(BeaconEngineMessage::NewPayload { tx, .. }) = handle.from_api.recv().await
+            else {
+                panic!("expected newPayload request");
+            };
+            tx.send(Ok(PayloadStatus::from_status(PayloadStatusEnum::Valid))).unwrap();
+            time::timeout(Duration::from_secs(1), request).await.unwrap().unwrap();
+        }
     }
 
     #[reth_concurrency::test]
@@ -2354,7 +2367,7 @@ mod tests {
             NoopNetwork::default(),
         );
 
-        reth_concurrency::_async::spawn(async move {
+        let request = reth_concurrency::_async::spawn(async move {
             let payload_v1 = ExecutionPayloadV1::from_block_slow(&Block::default());
             let payload = ExecutionPayloadV4 {
                 payload_inner: ExecutionPayloadV3 {
@@ -2381,8 +2394,20 @@ mod tests {
 
             api.new_payload_v5(execution_data).await.unwrap();
         });
+        #[cfg(not(all(feature = "fuzz", dst)))]
+        drop(request);
 
+        #[cfg(not(all(feature = "fuzz", dst)))]
         assert_matches!(engine_rx.recv().await, Some(BeaconEngineMessage::NewPayload { .. }));
+        #[cfg(all(feature = "fuzz", dst))]
+        {
+            // Complete the mocked engine response before draining the simulated request task.
+            let Some(BeaconEngineMessage::NewPayload { tx, .. }) = engine_rx.recv().await else {
+                panic!("expected newPayload request");
+            };
+            tx.send(Ok(PayloadStatus::from_status(PayloadStatusEnum::Valid))).unwrap();
+            time::timeout(Duration::from_secs(1), request).await.unwrap().unwrap();
+        }
     }
 
     /// Returns an engine API on an Osaka-active chain where Amsterdam is not scheduled.

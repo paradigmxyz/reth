@@ -1,11 +1,12 @@
 use metrics_process::Collector;
 use parking_lot::Mutex;
+use reth_concurrency::sync::time::Instant;
 use reth_tasks::TaskExecutor;
 use std::{
     fmt,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// The simple alias for function types that are `'static`, `Send`, and `Sync`.
@@ -317,7 +318,7 @@ mod tests {
         while !done() {
             assert!(Instant::now() < deadline, "background collection did not make progress");
             hooks.refresh_background(runtime);
-            std::thread::sleep(Duration::from_millis(5));
+            reth_concurrency::sync::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -338,7 +339,7 @@ mod tests {
                     let now_active = active.fetch_add(1, Ordering::SeqCst) + 1;
                     max_active.fetch_max(now_active, Ordering::SeqCst);
                     // outlive the interval, so that refreshes are attempted while this runs
-                    std::thread::sleep(Duration::from_millis(100));
+                    reth_concurrency::sync::thread::sleep(Duration::from_millis(100));
                     collections.fetch_add(1, Ordering::SeqCst);
                     active.fetch_sub(1, Ordering::SeqCst);
                 }
@@ -348,10 +349,10 @@ mod tests {
         let started = Instant::now();
         while started.elapsed() < Duration::from_millis(350) {
             hooks.refresh_background(&runtime);
-            std::thread::sleep(Duration::from_millis(5));
+            reth_concurrency::sync::thread::sleep(Duration::from_millis(5));
         }
         while active.load(Ordering::SeqCst) > 0 {
-            std::thread::sleep(Duration::from_millis(5));
+            reth_concurrency::sync::thread::sleep(Duration::from_millis(5));
         }
 
         assert_eq!(max_active.load(Ordering::SeqCst), 1, "collections overlapped");

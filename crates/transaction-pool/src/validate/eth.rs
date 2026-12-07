@@ -1852,7 +1852,8 @@ mod tests {
         assert!(tx.is_some());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn accepts_sender_with_empty_bytecode() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -1868,7 +1869,8 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn validates_nonce_bound() {
         let provider = mock_provider();
         let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
@@ -1896,7 +1898,8 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn validates_configured_chain_id() {
         let provider = mock_provider();
         let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
@@ -1926,7 +1929,8 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn only_recovers_authorities_for_matching_chain_id() {
         let validator = EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config())
             .build(InMemoryBlobStore::default());
@@ -2426,7 +2430,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn reject_oversized_tx() {
         let mut transaction = get_transaction();
         transaction.encoded_length = DEFAULT_MAX_TX_INPUT_BYTES + 1;
@@ -2440,7 +2445,8 @@ mod tests {
         assert!(invalid.is_oversized());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn reject_blob_tx_with_oversized_access_list() {
         let max_tx_input_bytes = 512;
         let provider = MockEthProvider::default().with_genesis_block();
@@ -2514,7 +2520,8 @@ mod tests {
         assert!(outcome.is_valid()); // Should be valid because balance check is disabled
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn block_gas_limit_from_latest_header() {
         let gas_limit = 60_000_000;
         let validator = EthTransactionValidatorBuilder::new(
@@ -2545,7 +2552,8 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn validate_blob_tx_fetched_as_cells() {
         let settings = EnvKzgSettings::Default.get();
         // A non-zero blob, so its cell proofs differ.
