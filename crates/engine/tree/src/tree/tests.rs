@@ -2402,27 +2402,30 @@ fn test_on_backfill_sync_finished_partial_unwind() {
         test_harness.tree.on_new_payload(execution_data(blocks[1].sealed_block())).unwrap();
     assert!(outcome.outcome.is_syncing());
 
-    // When that pass finishes, a distant target on top of the rejected block gets no other pass.
-    let rejected = test_harness.block_builder.generate_random_block(
-        blocks[1].number + DEFAULT_BACKFILL_RUN_THRESHOLD + 1,
-        blocks[2].hash(),
-    );
-    test_harness.tree.state.buffer.insert_block(rejected.clone().into());
-    test_harness.tree.state.forkchoice_state_tracker.set_latest(
-        ForkchoiceState {
-            head_block_hash: rejected.hash(),
-            safe_block_hash: rejected.hash(),
-            finalized_block_hash: rejected.hash(),
-        },
-        ForkchoiceStatus::Syncing,
-    );
-    test_harness
-        .tree
-        .on_backfill_sync_finished(ControlFlow::Continue { block_number: blocks[1].number })
-        .unwrap();
-    assert!(test_harness.tree.backfill_sync_state.is_idle());
-    while let Ok(event) = test_harness.from_tree_rx.try_recv() {
-        assert!(!matches!(event, EngineApiEvent::BackfillAction(_)), "{event:?}");
+    // When that pass finishes, a distant target on top of the rejected block, or rejected
+    // itself, gets no other pass.
+    let number = blocks[1].number + DEFAULT_BACKFILL_RUN_THRESHOLD + 1;
+    let on_rejected = test_harness.block_builder.generate_random_block(number, blocks[2].hash());
+    let rejected = test_harness.block_builder.generate_random_block(number, blocks[1].hash());
+    test_harness.tree.state.invalid_headers.insert(rejected.block_with_parent());
+    for target in [on_rejected, rejected] {
+        test_harness.tree.state.buffer.insert_block(target.clone().into());
+        test_harness.tree.state.forkchoice_state_tracker.set_latest(
+            ForkchoiceState {
+                head_block_hash: target.hash(),
+                safe_block_hash: target.hash(),
+                finalized_block_hash: target.hash(),
+            },
+            ForkchoiceStatus::Syncing,
+        );
+        test_harness
+            .tree
+            .on_backfill_sync_finished(ControlFlow::Continue { block_number: blocks[1].number })
+            .unwrap();
+        assert!(test_harness.tree.backfill_sync_state.is_idle());
+        while let Ok(event) = test_harness.from_tree_rx.try_recv() {
+            assert!(!matches!(event, EngineApiEvent::BackfillAction(_)), "{event:?}");
+        }
     }
 }
 

@@ -220,8 +220,9 @@ where
                 // the new gap is still large enough and requires running backfill again
                 self.backfill_sync_target(progress, target_number, None)
             }) &&
-            // A pass after an unwind can finish here, and a target on top of the rejected block
-            // would only unwind again.
+            // A pass after an unwind can finish here, and a target that is the rejected block or
+            // on top of it would only unwind again.
+            self.state.invalid_headers.get(&backfill_target).is_none() &&
             self.state
                 .invalid_headers
                 .get(&self.lowest_buffered_ancestor_or(backfill_target))
