@@ -1820,15 +1820,12 @@ impl<T: PoolTransaction> OnNewCanonicalStateOutcome<T> {
 mod tests {
     use super::*;
     use crate::{
-        blobstore::{
-            BlobStoreCleanupStat, BlobStoreError, BlobTransactionCellSidecar, DiskFileBlobStore,
-            InMemoryBlobStore,
-        },
+        blobstore::{BlobTransactionCellSidecar, DiskFileBlobStore, InMemoryBlobStore},
         identifier::SenderId,
         noop::MockTransactionValidator,
         test_utils::{
-            testing_pool, MockOrdering, MockTransaction, MockTransactionFactory, OkValidator,
-            TestPool, TestPoolBuilder,
+            testing_pool, CountingBlobStore, MockOrdering, MockTransaction, MockTransactionFactory,
+            OkValidator, TestPool, TestPoolBuilder,
         },
         CoinbaseTipOrdering, EthPooledTransaction, SubPoolLimit, TransactionPool,
         TransactionPoolExt,
@@ -1838,10 +1835,7 @@ mod tests {
     };
     use alloy_eips::{
         eip1559::MIN_PROTOCOL_BASE_FEE,
-        eip4844::{
-            Blob, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1, BlobTransactionSidecar,
-            Bytes48, BYTES_PER_BLOB,
-        },
+        eip4844::{Blob, BlobTransactionSidecar, Bytes48, BYTES_PER_BLOB},
         eip7594::{
             BlobCellMask, BlobSidecarEncoding, BlobTransactionSidecarEip7594,
             BlobTransactionSidecarVariant, Cell, CELLS_PER_EXT_BLOB, MAX_BLOBS_PER_TX_FUSAKA,
@@ -1850,122 +1844,7 @@ mod tests {
     use alloy_primitives::{Signature, U256};
     use futures_util::{FutureExt, StreamExt};
     use reth_ethereum_primitives::PooledTransactionVariant;
-    use std::sync::atomic::AtomicUsize;
     use tokio::sync::mpsc::error::TryRecvError;
-
-    // Counts the sidecars read for responses without blobs.
-    #[derive(Debug, Default)]
-    struct CountingBlobStore {
-        inner: InMemoryBlobStore,
-        reads: AtomicUsize,
-    }
-
-    impl BlobStore for CountingBlobStore {
-        fn insert(&self, tx: B256, data: PooledBlobSidecar) -> Result<(), BlobStoreError> {
-            self.inner.insert(tx, data)
-        }
-
-        fn insert_all(&self, txs: Vec<(B256, PooledBlobSidecar)>) -> Result<(), BlobStoreError> {
-            self.inner.insert_all(txs)
-        }
-
-        fn delete(&self, tx: B256) -> Result<(), BlobStoreError> {
-            self.inner.delete(tx)
-        }
-
-        fn delete_all(&self, txs: Vec<B256>) -> Result<(), BlobStoreError> {
-            self.inner.delete_all(txs)
-        }
-
-        fn cleanup(&self) -> BlobStoreCleanupStat {
-            self.inner.cleanup()
-        }
-
-        fn get(
-            &self,
-            tx: B256,
-        ) -> Result<Option<Arc<BlobTransactionSidecarVariant>>, BlobStoreError> {
-            self.inner.get(tx)
-        }
-
-        fn get_without_blobs(
-            &self,
-            tx: B256,
-        ) -> Result<Option<BlobTransactionSidecarEip7594>, BlobStoreError> {
-            self.reads.fetch_add(1, Ordering::Relaxed);
-            self.inner.get_without_blobs(tx)
-        }
-
-        fn contains(&self, tx: B256) -> Result<bool, BlobStoreError> {
-            self.inner.contains(tx)
-        }
-
-        fn get_all(
-            &self,
-            txs: Vec<B256>,
-        ) -> Result<Vec<(B256, Arc<BlobTransactionSidecarVariant>)>, BlobStoreError> {
-            self.inner.get_all(txs)
-        }
-
-        fn get_exact(
-            &self,
-            txs: Vec<B256>,
-        ) -> Result<Vec<Arc<BlobTransactionSidecarVariant>>, BlobStoreError> {
-            self.inner.get_exact(txs)
-        }
-
-        fn get_by_versioned_hashes_v1(
-            &self,
-            versioned_hashes: &[B256],
-        ) -> Result<Vec<Option<BlobAndProofV1>>, BlobStoreError> {
-            self.inner.get_by_versioned_hashes_v1(versioned_hashes)
-        }
-
-        fn get_by_versioned_hashes_v2(
-            &self,
-            versioned_hashes: &[B256],
-        ) -> Result<Option<Vec<BlobAndProofV2>>, BlobStoreError> {
-            self.inner.get_by_versioned_hashes_v2(versioned_hashes)
-        }
-
-        fn get_by_versioned_hashes_v3(
-            &self,
-            versioned_hashes: &[B256],
-        ) -> Result<Vec<Option<BlobAndProofV2>>, BlobStoreError> {
-            self.inner.get_by_versioned_hashes_v3(versioned_hashes)
-        }
-
-        fn get_by_versioned_hashes_v4(
-            &self,
-            versioned_hashes: &[B256],
-            cell_mask: BlobCellMask,
-        ) -> Result<Vec<Option<BlobCellsAndProofsV1>>, BlobStoreError> {
-            self.inner.get_by_versioned_hashes_v4(versioned_hashes, cell_mask)
-        }
-
-        fn has_versioned_hashes(
-            &self,
-            versioned_hashes: &[B256],
-        ) -> Result<Vec<bool>, BlobStoreError> {
-            self.inner.has_versioned_hashes(versioned_hashes)
-        }
-
-        fn get_cells(
-            &self,
-            tx_hash: TxHash,
-            cell_mask: BlobCellMask,
-        ) -> Result<Option<Vec<Cell>>, BlobStoreError> {
-            self.inner.get_cells(tx_hash, cell_mask)
-        }
-
-        fn data_size_hint(&self) -> Option<usize> {
-            self.inner.data_size_hint()
-        }
-
-        fn blobs_len(&self) -> usize {
-            self.inner.blobs_len()
-        }
-    }
 
     /// Inserts a transaction with an explicit validator snapshot, without running maintenance.
     fn insert_with_state_nonce(pool: &TestPool, nonce: u64, state_nonce: u64, propagate: bool) {
@@ -2573,11 +2452,11 @@ mod tests {
             .collect::<Vec<_>>();
         // The unservable legacy sidecar doesn't count, so the served blobs reach the cap.
         assert_eq!(served, hashes[1..=read]);
-        assert_eq!(pool.blob_store().reads.load(Ordering::Relaxed), read + 1);
+        assert_eq!(pool.blob_store().get_without_blobs_calls(), read + 1);
 
         // Failed reads stop at their own budget.
         let failed = (0..=read).map(|_| with_sidecar(&legacy)).collect();
-        pool.blob_store().reads.store(0, Ordering::Relaxed);
+        let reads = pool.blob_store().get_without_blobs_calls();
         assert!(pool
             .get_pooled_transaction_elements(
                 failed,
@@ -2585,7 +2464,7 @@ mod tests {
                 BlobSidecarEncoding::WithoutBlobs,
             )
             .is_empty());
-        assert_eq!(pool.blob_store().reads.load(Ordering::Relaxed), read);
+        assert_eq!(pool.blob_store().get_without_blobs_calls() - reads, read);
     }
 
     #[tokio::test]

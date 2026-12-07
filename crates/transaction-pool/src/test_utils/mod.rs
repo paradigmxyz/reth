@@ -12,6 +12,9 @@ pub use mock::*;
 mod okvalidator;
 pub use okvalidator::*;
 
+mod blobstore;
+pub use blobstore::*;
+
 /// A [Pool] used for testing
 pub type TestPool =
     Pool<MockTransactionValidator<MockTransaction>, MockOrdering, InMemoryBlobStore>;
