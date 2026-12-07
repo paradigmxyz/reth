@@ -38,7 +38,7 @@ reth-storage-api.workspace = true
 reth-storage-errors.workspace = true
 reth-stages-api.workspace = true
 reth-static-file-types.workspace = true
-reth-concurrency = { workspace = true, features = ["std"] }
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-tasks.workspace = true
 reth-trie = { workspace = true, features = ["metrics"] }
 reth-trie-db = { workspace = true, features = ["metrics"] }
@@ -53,7 +53,7 @@ alloy-consensus.workspace = true
 alloy-rlp.workspace = true
 
 # async
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 futures-util.workspace = true
 
 # observability
@@ -93,6 +93,7 @@ alloy-primitives = { workspace = true, features = ["getrandom", "rand"] }
 reth-db-common.workspace = true
 reth-tracing.workspace = true
 
+tokio = { workspace = true, features = ["rt", "sync", "macros", "test-util"] }
 assert_matches.workspace = true
 rand.workspace = true
 paste.workspace = true

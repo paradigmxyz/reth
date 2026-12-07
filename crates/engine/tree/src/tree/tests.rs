@@ -825,13 +825,53 @@ fn forkchoice_notifies_active_backfill_of_a_new_head() {
     assert!(harness.tree.validate_forkchoice_state(state).unwrap().is_some());
     assert!(matches!(
         harness.from_tree_rx.try_recv().unwrap(),
-        EngineApiEvent::BackfillAction(BackfillAction::UpdateTarget(target)) if target == head
+        EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { head: target, backfill_target })
+            if target == head && backfill_target == finalized
     ));
     assert!(matches!(
         harness.from_tree_rx.try_recv().unwrap(),
         EngineApiEvent::BackfillAction(BackfillAction::UpdateFinalized(hash)) if hash == finalized
     ));
     assert!(harness.tree.backfill_sync_state.is_active());
+
+    // On the op stack the backfill target is the head.
+    harness.tree.engine_kind = EngineApiKind::OpStack;
+    assert!(harness.tree.validate_forkchoice_state(state).unwrap().is_some());
+    assert!(matches!(
+        harness.from_tree_rx.try_recv().unwrap(),
+        EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { backfill_target, .. })
+            if backfill_target == head
+    ));
+    assert!(matches!(
+        harness.from_tree_rx.try_recv().unwrap(),
+        EngineApiEvent::BackfillAction(BackfillAction::UpdateFinalized(hash)) if hash == finalized
+    ));
+
+    // Without finality an ethereum run follows each new head, as an optimistic run starts there.
+    harness.tree.engine_kind = EngineApiKind::Ethereum;
+    for head in [B256::repeat_byte(0x43), B256::repeat_byte(0x44)] {
+        let state = ForkchoiceState { head_block_hash: head, ..Default::default() };
+        assert!(harness.tree.validate_forkchoice_state(state).unwrap().is_some());
+        assert!(matches!(
+            harness.from_tree_rx.try_recv().unwrap(),
+            EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { backfill_target, .. })
+                if backfill_target == head
+        ));
+        assert!(harness.from_tree_rx.try_recv().is_err());
+    }
+
+    // No run starts for a block the node already has, so it is no target to move to.
+    harness.provider.add_header(finalized, Default::default());
+    assert!(harness.tree.validate_forkchoice_state(state).unwrap().is_some());
+    assert!(matches!(
+        harness.from_tree_rx.try_recv().unwrap(),
+        EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { head: target, backfill_target })
+            if target == head && backfill_target.is_zero()
+    ));
+    assert!(matches!(
+        harness.from_tree_rx.try_recv().unwrap(),
+        EngineApiEvent::BackfillAction(BackfillAction::UpdateFinalized(hash)) if hash == finalized
+    ));
 }
 
 #[reth_concurrency::test]
