@@ -30,15 +30,6 @@ use tokio_util::sync::PollSender;
 /// The maximum number of header results to hold in the buffer.
 pub const HEADERS_TASK_BUFFER_SIZE: usize = 8;
 
-// A batch of downloaded headers, or the error that ended the download.
-type HeadersResult<H> = HeadersDownloaderResult<Vec<SealedHeader<H>>, H>;
-
-// Sends the task's results for one sync target.
-type HeadersSender<H> = mpsc::Sender<HeadersResult<H>>;
-
-// The progress the task reports while the downloader has validated nothing for its target.
-const NO_PROGRESS: u64 = u64::MAX;
-
 /// A [`HeaderDownloader`] that drives a spawned [`HeaderDownloader`] on a spawned task.
 #[derive(Debug)]
 #[pin_project]
@@ -220,9 +211,15 @@ enum DownloaderUpdates<H: Sealable> {
 // The results channel and progress of one sync target, sent to the task with a new target.
 #[derive(Debug)]
 struct TargetResults<H: Sealable> {
-    headers_tx: HeadersSender<H>,
+    headers_tx: mpsc::Sender<HeadersResult<H>>,
     sync_progress: Arc<AtomicU64>,
 }
+
+// A batch of downloaded headers, or the error that ended the download.
+type HeadersResult<H> = HeadersDownloaderResult<Vec<SealedHeader<H>>, H>;
+
+// The progress the task reports while the downloader has validated nothing for its target.
+const NO_PROGRESS: u64 = u64::MAX;
 
 #[cfg(test)]
 mod tests {
@@ -230,12 +227,11 @@ mod tests {
     use crate::headers::{
         reverse_headers::ReverseHeadersDownloaderBuilder, test_utils::child_header,
     };
-    use alloy_primitives::B256;
     use reth_consensus::{test_utils::TestConsensus, ConsensusError};
     use reth_network_p2p::{headers::error::HeadersDownloaderError, test_utils::TestHeadersClient};
     use std::{
         collections::{HashMap, VecDeque},
-        sync::Arc,
+        sync::{mpsc as std_mpsc, Arc, Mutex},
         time::Duration,
     };
     use tokio::sync::Notify;
@@ -257,6 +253,10 @@ mod tests {
         target: Option<B256>,
         // Notified after each yielded result.
         yielded: Arc<Notify>,
+        // When set, each poll signals here and waits for `release`, so a test can act mid-poll.
+        polled: Option<std_mpsc::Sender<()>>,
+        // Lets a signalled poll finish.
+        release: Option<Mutex<std_mpsc::Receiver<()>>>,
     }
 
     impl HeaderDownloader for ScriptedDownloader {
@@ -286,6 +286,12 @@ mod tests {
 
         fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
             let this = self.get_mut();
+            if let Some(polled) = &this.polled &&
+                let Some(release) = &this.release
+            {
+                let _ = polled.send(());
+                let _ = release.lock().unwrap().recv();
+            }
             let Some(result) = this.results.pop_front() else { return Poll::Pending };
             this.yielded.notify_one();
             Poll::Ready(Some(result))
@@ -354,34 +360,43 @@ mod tests {
         let runtime = Runtime::test();
         let mut downloader = TaskDownloader::spawn_with(inner, &runtime);
 
-        // the error for the old target is queued before the target changes
+        // The error for the old target is queued before the target changes.
         downloader.update_sync_gap(head.clone(), SyncTarget::Tip(old_target.hash()));
         yielded.notified().await;
         downloader.update_sync_gap(head.clone(), SyncTarget::Tip(new_target.hash()));
         yielded.notified().await;
 
-        // setting the same tip again, or its number, keeps the batch queued for it
+        // Setting the same tip again, or its number, keeps the batch queued for it.
         downloader.update_sync_gap(head, SyncTarget::Tip(new_target.hash()));
         downloader.update_sync_target(SyncTarget::TipNum(new_target.number));
         let next = tokio::time::timeout(Duration::from_secs(10), downloader.next()).await;
         assert_eq!(next.expect("the queued batch arrives").unwrap().unwrap(), vec![new_target]);
     }
 
-    // Progress is only reported for the current target, not for one the task had before.
+    // Progress is only reported for the current target: a poll for the old target that ends after
+    // the switch does not show for the new one.
     #[tokio::test(flavor = "multi_thread")]
     async fn reports_the_progress_of_the_current_target() {
         let head = SealedHeader::default();
         let served = child_header(&head);
         let unserved = child_header(&served);
+        let (polled_tx, polled) = std_mpsc::channel();
+        let (release, release_rx) = std_mpsc::channel();
         let inner = ScriptedDownloader {
             progress: HashMap::from([(served.hash(), 1)]),
+            polled: Some(polled_tx),
+            release: Some(Mutex::new(release_rx)),
             ..Default::default()
         };
         let runtime = Runtime::test();
         let mut downloader = TaskDownloader::spawn_with(inner, &runtime);
+        polled.recv().unwrap();
         assert_eq!(downloader.sync_progress(), None);
 
         downloader.update_sync_gap(head.clone(), SyncTarget::Tip(served.hash()));
+        release.send(()).unwrap();
+        polled.recv().unwrap();
+        release.send(()).unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             while downloader.sync_progress().is_none() {
                 tokio::task::yield_now().await;
@@ -391,7 +406,15 @@ mod tests {
         .expect("the task reports the progress of the served target");
         assert_eq!(downloader.sync_progress(), Some(1));
 
+        // Switch targets while a poll for the served one is in flight.
+        downloader.update_local_head(head.clone());
+        polled.recv().unwrap();
         downloader.update_sync_gap(head, SyncTarget::Tip(unserved.hash()));
+        release.send(()).unwrap();
+
+        // The next poll starts after the old one reported.
+        polled.recv().unwrap();
         assert_eq!(downloader.sync_progress(), None);
+        release.send(()).unwrap();
     }
 }
