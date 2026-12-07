@@ -1549,8 +1549,9 @@ impl<T: PoolTransaction> AllTransactions<T> {
         self.metrics.all_transactions_by_all_senders.increment(1.0);
     }
 
-    /// Decrements the transaction counter for the sender
-    pub(crate) fn tx_decr(&mut self, sender: SenderId) {
+    /// Decrements the transaction counter for the sender of the removed transaction.
+    pub(crate) fn tx_decr(&mut self, removed: &TransactionId) {
+        let sender = removed.sender;
         if let hash_map::Entry::Occupied(mut entry) = self.tx_counter.entry(sender) {
             let count = entry.get_mut();
             if *count == 1 {
@@ -1560,7 +1561,10 @@ impl<T: PoolTransaction> AllTransactions<T> {
                 return
             }
             *count -= 1;
-            self.invalidate_walk(sender);
+            // Removing the highest nonce leaves the states of the sender's other transactions.
+            if self.descendant_txs_exclusive(removed).next().is_some() {
+                self.invalidate_walk(sender);
+            }
             self.metrics.all_transactions_by_all_senders.decrement(1.0);
         }
     }
@@ -1895,7 +1899,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
         self.remove_auths(&internal);
         self.tx_type_counts.dec(internal.transaction.transaction.ty());
         // decrement the counter for the sender.
-        self.tx_decr(tx.sender_id());
+        self.tx_decr(&tx.transaction_id);
         Some((tx, internal.subpool))
     }
 
@@ -1911,7 +1915,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
         self.remove_auths(&internal);
         self.tx_type_counts.dec(internal.transaction.transaction.ty());
         // decrement the counter for the sender.
-        self.tx_decr(tx.sender_id());
+        self.tx_decr(&tx.transaction_id);
         Some((tx, internal.subpool))
     }
 
@@ -1921,7 +1925,9 @@ impl<T: PoolTransaction> AllTransactions<T> {
         tx_id: &TransactionId,
     ) -> Vec<PoolUpdate> {
         let mut updates = std::mem::take(&mut self.update_buffer);
-        self.invalidate_walk(tx_id.sender);
+        if self.descendant_txs_exclusive(tx_id).next().is_some() {
+            self.invalidate_walk(tx_id.sender);
+        }
 
         for (id, tx) in self.descendant_txs_mut(tx_id) {
             let current_pool = tx.subpool;
@@ -1956,7 +1962,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
         let internal = self.txs.remove(id)?;
 
         // decrement the counter for the sender.
-        self.tx_decr(internal.transaction.sender_id());
+        self.tx_decr(id);
         self.tx_type_counts.dec(internal.transaction.transaction.ty());
 
         let result =
