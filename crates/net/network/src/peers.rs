@@ -1283,6 +1283,14 @@ impl PeersManager {
                     self.trusted_peer_ids.contains(*peer_id))
         });
 
+        #[cfg(all(feature = "fuzz", dst))]
+        let mut unconnected = {
+            // Resolve otherwise equal candidates independently of randomized map iteration.
+            let mut candidates = unconnected.by_ref().collect::<Vec<_>>();
+            candidates.sort_unstable_by_key(|(peer_id, _)| **peer_id);
+            candidates.into_iter()
+        };
+
         // keep track of the best peer, if there's one
         let mut best_peer = unconnected.next()?;
 
