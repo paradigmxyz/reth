@@ -27,7 +27,7 @@ alloy-primitives.workspace = true
 
 # misc
 tracing.workspace = true
-reth-concurrency = { workspace = true, features = ["std"] }
+reth-concurrency = { workspace = true, features = ["std", "send_guard"] }
 
 [dev-dependencies]
 reth-stages = { workspace = true, features = ["test-utils"] }
