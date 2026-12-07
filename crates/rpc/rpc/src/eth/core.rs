@@ -584,9 +584,12 @@ mod tests {
         EthApiServer,
     };
     use reth_rpc_eth_types::{
-        receipt::EthReceiptConverter, EthConfig, EthStateCacheConfig, RpcInvalidTransactionError,
+        receipt::EthReceiptConverter, EthConfig, EthStateCacheConfig, GasPriceOracleConfig,
+        RpcInvalidTransactionError,
     };
-    use reth_rpc_server_types::constants::DEFAULT_MAX_CALL_MANY_CALLS;
+    use reth_rpc_server_types::constants::{
+        gas_oracle::MAX_REWARD_PERCENTILE_COUNT, DEFAULT_MAX_CALL_MANY_CALLS,
+    };
     use reth_storage_api::{
         BalProvider, BlockReaderIdExt, NodePrimitivesProvider, StateProviderFactory,
         StorageSettings, TransactionsProvider,
@@ -999,7 +1002,7 @@ mod tests {
             &eth_api,
             U64::from(newest_block + 1),
             newest_block.into(),
-            Some(vec![10.0]),
+            Some(vec![10.0].into()),
         )
         .await;
 
@@ -1022,7 +1025,7 @@ mod tests {
             &eth_api,
             U64::from(1),
             (newest_block + 1000).into(),
-            Some(vec![10.0]),
+            Some(vec![10.0].into()),
         )
         .await;
 
@@ -1720,8 +1723,9 @@ mod tests {
         assert_eq!(estimated, U256::from(21_000));
     }
 
-    /// `eth_createAccessList` takes a blocking IO permit before it spawns its blocking task and
-    /// moves it into that task, so dropping the request does not free the permit.
+    /// `eth_createAccessList`, `eth_estimateGas` and the nonce lookup of `eth_fillTransaction` take
+    /// a blocking IO permit before they spawn their blocking task and move it into that task, so
+    /// dropping the request does not free the permit.
     #[test]
     fn create_access_list_permit_stays_with_blocking_task() {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1773,7 +1777,8 @@ mod tests {
 
             release.send(()).unwrap();
             blocker.await.unwrap().unwrap();
-            let result = EthApiServer::create_access_list(&api, request, None, None).await.unwrap();
+            let result =
+                EthApiServer::create_access_list(&api, request.clone(), None, None).await.unwrap();
             assert_eq!(
                 result,
                 AccessListResult {
@@ -1782,6 +1787,42 @@ mod tests {
                     error: None
                 }
             );
+            // The permit must be free again, or the estimate below would wait without spawning.
+            assert_eq!(api.blocking_io_task_guard().available_permits(), 1);
+
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || blocked.recv());
+            assert!(futures::FutureExt::now_or_never(EthApiServer::estimate_gas(
+                &api,
+                request.clone(),
+                None,
+                None,
+                None
+            ))
+            .is_none());
+            assert_eq!(api.blocking_io_task_guard().available_permits(), 0);
+
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let estimated =
+                EthApiServer::estimate_gas(&api, request.clone(), None, None, None).await.unwrap();
+            assert_eq!(estimated, U256::from(21_000));
+            assert_eq!(api.blocking_io_task_guard().available_permits(), 1);
+
+            // A gas limit skips the estimate, so the permit can only come from the nonce lookup.
+            let fill = TransactionRequest {
+                from: Some(Address::repeat_byte(0xbb)),
+                gas: Some(21_000),
+                ..request
+            };
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || blocked.recv());
+            assert!(futures::FutureExt::now_or_never(EthApiServer::fill_transaction(&api, fill))
+                .is_none());
+            assert_eq!(api.blocking_io_task_guard().available_permits(), 0);
+
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
         });
     }
 
@@ -2451,6 +2492,75 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn fee_history_rpc_bounds_percentiles_with_configured_limit() {
+        for max in [0, 1, MAX_REWARD_PERCENTILE_COUNT, MAX_REWARD_PERCENTILE_COUNT + 1] {
+            let provider = NoopProvider::<ChainSpec>::default();
+            let api = EthApiBuilder::new(
+                provider.clone(),
+                testing_pool(),
+                NoopNetwork::default(),
+                EthEvmConfig::new(provider.chain_spec()),
+            )
+            .gas_oracle_config(GasPriceOracleConfig {
+                max_reward_percentile_count: max,
+                ..Default::default()
+            })
+            .build();
+            let module = EthApiServer::into_rpc(api);
+
+            for (block_count, count, invalid) in [
+                ("0x0", max.min(MAX_REWARD_PERCENTILE_COUNT), false),
+                ("0x1", max.min(MAX_REWARD_PERCENTILE_COUNT) + 1, true),
+                ("0x0", MAX_REWARD_PERCENTILE_COUNT + 1, true),
+            ] {
+                let request = serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "eth_feeHistory",
+                    "params": [block_count, "latest", vec![0.0; count as usize]],
+                });
+                let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+                let response = serde_json::from_str::<serde_json::Value>(&response).unwrap();
+                if invalid {
+                    let message = if count > MAX_REWARD_PERCENTILE_COUNT {
+                        "invalid reward percentiles at line 1 column 405"
+                    } else {
+                        "invalid reward percentiles"
+                    };
+                    assert_eq!(
+                        response["error"],
+                        serde_json::json!({
+                            "code": INVALID_PARAMS_CODE, "message": message,
+                        })
+                    );
+                } else {
+                    assert_eq!(
+                        response["result"],
+                        serde_json::to_value(FeeHistory::default()).unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fee_history_rpc_preserves_percentile_validation() {
+        let module = EthApiServer::into_rpc(build_test_eth_api(NoopProvider::default()));
+        for percentiles in [vec![-1.0], vec![101.0], vec![50.0, 0.0]] {
+            let request = serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "eth_feeHistory",
+                "params": ["0x1", "latest", percentiles],
+            });
+            let (response, _) = module.raw_json_request(&request.to_string(), 1).await.unwrap();
+            let response = serde_json::from_str::<serde_json::Value>(&response).unwrap();
+            assert_eq!(
+                response["error"],
+                serde_json::json!({
+                    "code": INVALID_PARAMS_CODE, "message": "invalid reward percentiles",
+                })
+            );
         }
     }
 

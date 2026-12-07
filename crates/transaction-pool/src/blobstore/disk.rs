@@ -332,6 +332,19 @@ impl BlobStore for DiskFileBlobStore {
         self.inner.get_one(tx)
     }
 
+    fn get_cell_sidecar(
+        &self,
+        tx: B256,
+    ) -> Result<Option<BlobTransactionCellSidecar>, BlobStoreError> {
+        if !self.inner.cell_sidecars.read().contains_key(&tx) {
+            return Ok(None)
+        }
+        Ok(match self.inner.read_one(tx)? {
+            Some(StoredSidecar::Cells(cells)) => Some(cells),
+            _ => None,
+        })
+    }
+
     fn get_without_blobs(
         &self,
         tx: B256,
