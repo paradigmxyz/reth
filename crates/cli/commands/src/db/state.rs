@@ -1,6 +1,5 @@
 use alloy_primitives::{keccak256, Address, BlockNumber, B256, U256};
 use clap::Parser;
-use itertools::Either;
 use reth_concurrency::sync::{
     parking_lot::Mutex,
     thread,
@@ -15,23 +14,25 @@ use reth_db_api::{
     RawTable,
 };
 use reth_db_common::DbTool;
+use reth_primitives_traits::Account;
 use reth_provider::{
     providers::{BlockchainProvider, ProviderNodeTypes},
-    DatabaseProviderRO, ProviderError, PruneCheckpointReader, RocksDBProviderFactory,
-    StaticFileProviderFactory,
+    DatabaseProviderRO, ProviderError, PruneCheckpointReader, StaticFileProviderFactory,
 };
 use reth_prune_types::PruneSegment;
 use reth_stages_types::StageId;
 use reth_storage_api::{
     AccountReader, BlockHashReader, BlockNumReader, StageCheckpointReader, StateProvider,
-    StorageChangeSetReader, StorageSettingsCache,
+    StorageSettingsCache,
 };
 use reth_tasks::spawn_scoped_thread;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tracing::info;
 
 /// Log progress every 30 seconds
 const LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+type StorageSlots = Vec<(B256, U256)>;
 
 /// The arguments for the `reth db state` command
 #[derive(Parser, Debug)]
@@ -55,13 +56,12 @@ pub struct Command {
 impl Command {
     /// Execute `db state` command
     pub fn execute<N: ProviderNodeTypes>(self, tool: &DbTool<N>) -> eyre::Result<()> {
-        let address = self.address;
-        let limit = self.limit;
-
         if let Some(block) = self.block {
-            self.execute_historical(tool, address, block, limit)
+            let (account, entries) = self.read_historical(tool, block)?;
+            self.print_results(self.address, Some(block), account, &entries);
+            Ok(())
         } else {
-            self.execute_current(tool, address, limit)
+            self.execute_current(tool, self.address, self.limit)
         }
     }
 
@@ -139,27 +139,30 @@ impl Command {
         Ok(())
     }
 
-    fn execute_historical<N: ProviderNodeTypes>(
+    fn read_historical<N: ProviderNodeTypes>(
         &self,
         tool: &DbTool<N>,
-        address: Address,
         block: BlockNumber,
-        limit: usize,
-    ) -> eyre::Result<()> {
-        let view = BlockchainProvider::new(tool.provider_factory.clone())?
-            .long_read_consistent_provider()?;
+    ) -> eyre::Result<(Option<Account>, StorageSlots)> {
+        let address = self.address;
+        let view = BlockchainProvider::new(tool.provider_factory.clone())?.consistent_provider()?;
         let hash =
             view.block_hash(block)?.ok_or_else(|| ProviderError::HeaderNotFound(block.into()))?;
         let provider = view.state_by_hash_ref(hash)?;
 
         let db = view.database_provider();
-        let use_index = prepare_storage_history_index(db, block)?;
+        // RocksDB can already have pruned slots while MDBX still shows no prune checkpoint.
+        if db.cached_storage_settings().storage_v2 {
+            let entries = self.read_staticfile_storage(db, block)?;
+            // A scan served entirely from static files must still surface an expired MDBX view.
+            return Ok((provider.basic_account(&address)?, entries));
+        }
         let account = provider.basic_account(&address)?;
         let mut entries = Vec::new();
         let mut scanned = 0usize;
         let mut last_log = Instant::now();
-        let mut read_slot = |key| {
-            if let Ok(Some(value)) = provider.storage(address, key) &&
+        let mut read_slot = |key| -> eyre::Result<bool> {
+            if let Some(value) = provider.storage(address, key)? &&
                 !value.is_zero()
             {
                 entries.push((key, value));
@@ -176,41 +179,34 @@ impl Command {
                 );
                 last_log = Instant::now();
             }
-            entries.len() < limit
+            Ok(entries.len() < self.limit)
         };
 
-        if use_index {
+        if storage_history_index_usable(db, block)? {
             visit_indexed_storage_keys(db, address, read_slot)?;
         } else {
             let mut keys = BTreeSet::new();
-            if tool.provider_factory.cached_storage_settings().storage_v2 {
-                self.collect_staticfile_storage_keys(tool, address, &mut keys)?;
-            } else {
-                self.collect_mdbx_storage_keys_parallel(tool, address, &mut keys)?;
-            }
+            self.collect_mdbx_storage_keys_parallel(tool, address, &mut keys)?;
             for key in keys {
-                if !read_slot(key) {
+                if !read_slot(key)? {
                     break;
                 }
             }
         }
 
-        self.print_results(address, Some(block), account, &entries);
-
-        Ok(())
+        Ok((account, entries))
     }
 
-    /// Collects storage keys from static file StorageChangeSets (storage_v2).
-    fn collect_staticfile_storage_keys<N: ProviderNodeTypes>(
+    /// Reads historical slot values from the storage v2 changesets.
+    fn read_staticfile_storage<N: ProviderNodeTypes>(
         &self,
-        tool: &DbTool<N>,
-        address: Address,
-        keys: &mut BTreeSet<B256>,
-    ) -> eyre::Result<()> {
-        let tip = tool.provider_factory.provider()?.best_block_number()?;
-
+        db: &DatabaseProviderRO<N::DB, N>,
+        block: BlockNumber,
+    ) -> eyre::Result<StorageSlots> {
+        let address = self.address;
+        let tip = db.best_block_number()?;
         if tip == 0 {
-            return Ok(());
+            return Ok(Vec::new());
         }
 
         info!(
@@ -220,7 +216,8 @@ impl Command {
             "Scanning static file storage changesets"
         );
 
-        let static_file_provider = tool.provider_factory.static_file_provider();
+        let mut slots = BTreeMap::new();
+        let static_file_provider = db.static_file_provider();
         let walker = static_file_provider.walk_storage_changeset_range(0..=tip);
 
         let mut total_scanned = 0usize;
@@ -231,7 +228,11 @@ impl Command {
             total_scanned += 1;
 
             if block_addr.address() == address {
-                keys.insert(storage_entry.key);
+                // The first write after the requested block carries its value at that block.
+                let before = slots.entry(storage_entry.key).or_insert(None);
+                if block_addr.block_number() > block && before.is_none() {
+                    *before = Some(storage_entry.value);
+                }
             }
 
             if last_log.elapsed() >= LOG_INTERVAL {
@@ -239,7 +240,7 @@ impl Command {
                     target: "reth::cli",
                     address = %address,
                     entries_scanned = total_scanned,
-                    unique_keys = keys.len(),
+                    unique_keys = slots.len(),
                     "Scanning static file storage changesets"
                 );
                 last_log = Instant::now();
@@ -250,11 +251,25 @@ impl Command {
             target: "reth::cli",
             address = %address,
             total_entries = total_scanned,
-            unique_keys = keys.len(),
+            unique_keys = slots.len(),
             "Finished static file storage changeset scan"
         );
 
-        Ok(())
+        let latest = db.latest();
+        let mut entries = Vec::new();
+        for (key, before) in slots {
+            let value = match before {
+                Some(value) => value,
+                None => latest.storage(address, key)?.unwrap_or_default(),
+            };
+            if !value.is_zero() {
+                entries.push((key, value));
+            }
+            if entries.len() >= self.limit {
+                break;
+            }
+        }
+        Ok(entries)
     }
 
     /// Collects storage keys from MDBX StorageChangeSets using parallel block range scanning.
@@ -323,8 +338,6 @@ impl Command {
 
                             // Open a new read transaction for this chunk
                             tool.provider_factory.db_ref().view(|tx| {
-                                tx.disable_long_read_transaction_safety();
-
                                 let mut changeset_cursor =
                                     tx.cursor_read::<tables::StorageChangeSets>()?;
                                 let start_key =
@@ -389,7 +402,7 @@ impl Command {
         &self,
         address: Address,
         block: Option<BlockNumber>,
-        account: Option<reth_primitives_traits::Account>,
+        account: Option<Account>,
         storage: &[(alloy_primitives::B256, U256)],
     ) {
         match self.format {
@@ -457,9 +470,8 @@ pub enum OutputFormat {
     Csv,
 }
 
-/// Checks whether the storage history index can serve this block and synchronizes it before any
-/// historical account or storage read can pin a `RocksDB` iterator.
-fn prepare_storage_history_index<N: ProviderNodeTypes>(
+/// Checks whether the MDBX view has a complete storage history index.
+fn storage_history_index_usable<N: ProviderNodeTypes>(
     provider: &DatabaseProviderRO<N::DB, N>,
     block: BlockNumber,
 ) -> eyre::Result<bool> {
@@ -470,51 +482,35 @@ fn prepare_storage_history_index<N: ProviderNodeTypes>(
         provider
             .get_stage_checkpoint(StageId::IndexStorageHistory)?
             .is_none_or(|checkpoint| checkpoint.block_number != tip) ||
-        provider.get_prune_checkpoint(PruneSegment::StorageHistory)?.is_some() ||
-        provider.lowest_storage_changeset_block()?.is_some()
+        provider.get_prune_checkpoint(PruneSegment::StorageHistory)?.is_some()
     {
         return Ok(false);
     }
 
     // A restored database can have a checkpoint but an empty index.
-    if provider.cached_storage_settings().storage_v2 {
-        let rocksdb = provider.rocksdb_provider();
-        rocksdb.try_catch_up_with_primary()?;
-        Ok(rocksdb.first::<RawTable<tables::StoragesHistory>>()?.is_some())
-    } else {
-        Ok(provider.tx_ref().entries::<tables::StoragesHistory>()? != 0)
-    }
+    Ok(provider.tx_ref().entries::<tables::StoragesHistory>()? != 0)
 }
 
 /// Visits distinct slots in key order until `visit` returns false.
 fn visit_indexed_storage_keys<N: ProviderNodeTypes>(
     provider: &DatabaseProviderRO<N::DB, N>,
     address: Address,
-    mut visit: impl FnMut(B256) -> bool,
+    mut visit: impl FnMut(B256) -> eyre::Result<bool>,
 ) -> eyre::Result<()> {
     // Slot discovery only needs the keys. The first row beyond the address can belong to
     // another account whose history value is unreadable.
     type History = RawTable<tables::StoragesHistory>;
     let start = StorageShardedKey::new(address, B256::ZERO, 0).into();
-    let rocksdb;
-    let mut cursor;
-    let rows = if provider.cached_storage_settings().storage_v2 {
-        rocksdb = provider.rocksdb_provider();
-        Either::Left(rocksdb.iter_from::<History>(start)?)
-    } else {
-        cursor = provider.tx_ref().cursor_read::<History>()?;
-        Either::Right(cursor.walk(Some(start))?.map(|row| row.map_err(ProviderError::from)))
-    };
-
+    let mut cursor = provider.tx_ref().cursor_read::<History>()?;
     let mut previous = None;
-    for row in rows {
+    for row in cursor.walk(Some(start))? {
         let (key, _) = row?;
         if !key.raw_key().starts_with(address.as_slice()) {
             break;
         }
         let slot = key.key()?.sharded_key.key;
         if previous != Some(slot) {
-            if !visit(slot) {
+            if !visit(slot)? {
                 break;
             }
             previous = Some(slot);
@@ -526,13 +522,15 @@ fn visit_indexed_storage_keys<N: ProviderNodeTypes>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{Block, Header};
+    use alloy_consensus::{Block, EthereumTxEnvelope, Header, TxEip4844};
     use alloy_primitives::address;
-    use reth_db_api::{transaction::DbTxMut, RawKey, RawValue};
-    use reth_primitives_traits::Block as _;
+    use reth_db_api::{
+        models::StorageBeforeTx, transaction::DbTxMut, BlockNumberList, RawKey, RawValue,
+    };
+    use reth_primitives_traits::{Block as _, StorageEntry};
     use reth_provider::{
         test_utils::create_test_provider_factory, BlockWriter, DatabaseProviderRW,
-        StageCheckpointWriter, StaticFileWriter,
+        RocksDBProviderFactory, StageCheckpointWriter, StaticFileWriter,
     };
     use reth_prune_types::PruneCheckpoint;
     use reth_stages_types::StageCheckpoint;
@@ -570,11 +568,7 @@ mod tests {
         for key in keys {
             // Slot discovery needs only keys. Decoding any history value should fail this test.
             let value = RawValue::from_vec(vec![]);
-            if rw.cached_storage_settings().storage_v2 {
-                rw.rocksdb_provider().put::<RawTable<tables::StoragesHistory>>(key, &value)?;
-            } else {
-                rw.tx_ref().put::<RawTable<tables::StoragesHistory>>(key, value)?;
-            }
+            rw.tx_ref().put::<RawTable<tables::StoragesHistory>>(key, value)?;
         }
         Ok(rw.commit()?)
     }
@@ -586,34 +580,29 @@ mod tests {
 
     #[test]
     fn indexed_slots_require_complete_history() -> eyre::Result<()> {
-        for settings in [StorageSettings::v1(), StorageSettings::v2()] {
-            let factory = create_test_provider_factory();
-            factory.set_storage_settings_cache(settings);
-            let usable = |block| prepare_storage_history_index(&factory.provider()?, block);
-            seed_history(factory.provider_rw()?, 2, [])?;
-            assert!(!usable(1)?);
-            seed_history(factory.provider_rw()?, 2, [StorageShardedKey::default().into()])?;
-            assert!(usable(1)?);
-            assert!(!usable(2)?);
+        let factory = create_test_provider_factory();
+        factory.set_storage_settings_cache(StorageSettings::v1());
+        let usable = |block| storage_history_index_usable(&factory.provider()?, block);
+        seed_history(factory.provider_rw()?, 2, [])?;
+        assert!(!usable(1)?);
+        seed_history(factory.provider_rw()?, 2, [StorageShardedKey::default().into()])?;
+        assert!(usable(1)?);
+        assert!(!usable(2)?);
 
-            for indexed_through in [1, 3] {
-                let rw = factory.provider_rw()?;
-                rw.save_stage_checkpoint(
-                    StageId::IndexStorageHistory,
-                    StageCheckpoint::new(indexed_through),
-                )?;
-                rw.commit()?;
-                assert!(!usable(1)?);
-            }
+        for indexed_through in [1, 3] {
             let rw = factory.provider_rw()?;
-            rw.update_pipeline_stages(2, false)?;
-            rw.save_prune_checkpoint(
-                PruneSegment::StorageHistory,
-                PruneCheckpoint::pruned_through(0),
+            rw.save_stage_checkpoint(
+                StageId::IndexStorageHistory,
+                StageCheckpoint::new(indexed_through),
             )?;
             rw.commit()?;
             assert!(!usable(1)?);
         }
+        let rw = factory.provider_rw()?;
+        rw.update_pipeline_stages(2, false)?;
+        rw.save_prune_checkpoint(PruneSegment::StorageHistory, PruneCheckpoint::pruned_through(0))?;
+        rw.commit()?;
+        assert!(!usable(1)?);
         Ok(())
     }
 
@@ -622,53 +611,108 @@ mod tests {
         let address = Address::with_last_byte(1);
         let neighbor = Address::with_last_byte(2);
         let last = B256::repeat_byte(0xff);
-        for settings in [StorageSettings::v1(), StorageSettings::v2()] {
-            let factory = create_test_provider_factory();
-            factory.set_storage_settings_cache(settings);
-            let keys = [
-                StorageShardedKey::new(address, B256::ZERO, 0).into(),
-                StorageShardedKey::last(address, B256::ZERO).into(),
-                StorageShardedKey::last(address, last).into(),
-                StorageShardedKey::last(neighbor, B256::ZERO).into(),
-                truncated_history_key(neighbor),
-            ];
-            seed_history(factory.provider_rw()?, 2, keys)?;
-            let db = factory.provider()?;
-            let slots = |owner, limit| -> eyre::Result<_> {
-                let mut slots = Vec::new();
-                visit_indexed_storage_keys(&db, owner, |key| {
-                    slots.push(key);
-                    slots.len() < limit
-                })?;
-                Ok(slots)
-            };
-            assert!(slots(Address::ZERO, 1)?.is_empty());
-            assert_eq!(slots(address, 3)?, [B256::ZERO, last]);
-            assert_eq!(slots(neighbor, 1)?, [B256::ZERO]);
-            let error = slots(neighbor, 2).unwrap_err();
-            assert!(matches!(error.downcast_ref(), Some(reth_db_api::DatabaseError::Decode)));
+        let factory = create_test_provider_factory();
+        factory.set_storage_settings_cache(StorageSettings::v1());
+        let keys = [
+            StorageShardedKey::new(address, B256::ZERO, 0).into(),
+            StorageShardedKey::last(address, B256::ZERO).into(),
+            StorageShardedKey::last(address, last).into(),
+            StorageShardedKey::last(neighbor, B256::ZERO).into(),
+            truncated_history_key(neighbor),
+        ];
+        seed_history(factory.provider_rw()?, 2, keys)?;
+        let db = factory.provider()?;
+        let slots = |owner, limit| -> eyre::Result<_> {
+            let mut slots = Vec::new();
+            visit_indexed_storage_keys(&db, owner, |key| {
+                slots.push(key);
+                Ok(slots.len() < limit)
+            })?;
+            Ok(slots)
+        };
+        assert!(slots(Address::ZERO, 1)?.is_empty());
+        assert_eq!(slots(address, 3)?, [B256::ZERO, last]);
+        assert_eq!(slots(neighbor, 1)?, [B256::ZERO]);
+        let error = slots(neighbor, 2).unwrap_err();
+        assert!(matches!(error.downcast_ref(), Some(reth_db_api::DatabaseError::Decode)));
+        Ok(())
+    }
+
+    fn insert_blocks(
+        rw: &impl BlockWriter<Block = Block<EthereumTxEnvelope<TxEip4844>>>,
+        tip: BlockNumber,
+    ) -> eyre::Result<()> {
+        let mut parent_hash = B256::ZERO;
+        for number in 0..=tip {
+            let header = Header { number, parent_hash, ..Default::default() };
+            parent_hash = header.hash_slow();
+            rw.insert_block(&Block { header, ..Default::default() }.try_into_recovered()?)?;
         }
         Ok(())
     }
 
-    #[test]
-    fn indexed_slots_fall_back_above_a_changeset_floor() -> eyre::Result<()> {
+    #[reth_concurrency::test]
+    fn historical_slot_error_reaches_command() -> eyre::Result<()> {
+        let factory = create_test_provider_factory();
+        factory.set_storage_settings_cache(StorageSettings::v1());
+        let rw = factory.provider_rw()?;
+        insert_blocks(&*rw, 2)?;
+        let address = Address::with_last_byte(1);
+        let key = B256::with_last_byte(2);
+        rw.tx_ref().put::<tables::StoragesHistory>(
+            StorageShardedKey::last(address, key),
+            BlockNumberList::new_pre_sorted([2]),
+        )?;
+        seed_history(rw, 2, [])?;
+        let cmd = Command::try_parse_from(["state", &address.to_string(), "--block", "1"])?;
+        let error = cmd.execute(&DbTool::new(factory)?).unwrap_err();
+        let Some(ProviderError::StorageChangesetNotFound {
+            block_number,
+            address: owner,
+            storage_key,
+        }) = error.downcast_ref()
+        else {
+            panic!("unexpected error: {error}");
+        };
+        assert_eq!((*block_number, *owner, **storage_key), (2, address, key));
+        Ok(())
+    }
+
+    #[reth_concurrency::test]
+    fn v2_storage_survives_pruned_index_before_checkpoint() -> eyre::Result<()> {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
+        let address = Address::with_last_byte(1);
+        let stable = B256::with_last_byte(1);
+        let changed = B256::with_last_byte(2);
+        let change = |key, value| StorageBeforeTx { address, key, value: U256::from(value) };
+        let rw = factory.provider_rw()?;
+        insert_blocks(&*rw, 3)?;
         let files = factory.static_file_provider();
-        let segment = StaticFileSegment::StorageChangeSets;
-        let first_block = files.find_fixed_range(segment, 0).end() + 1;
-        seed_history(
-            factory.provider_rw()?,
-            first_block + 1,
-            [StorageShardedKey::default().into()],
-        )?;
-        assert!(prepare_storage_history_index(&factory.provider()?, first_block)?);
-
-        let mut writer = files.get_writer(first_block, segment)?;
-        writer.append_storage_changeset(vec![], first_block)?;
+        let mut writer = files.latest_writer(StaticFileSegment::StorageChangeSets)?;
+        for (number, changes) in [
+            (0, vec![]),
+            (1, vec![change(stable, 0), change(changed, 0)]),
+            (2, vec![change(changed, 4)]),
+            (3, vec![change(changed, 5)]),
+        ] {
+            writer.append_storage_changeset(changes, number)?;
+        }
         writer.commit()?;
-        assert!(!prepare_storage_history_index(&factory.provider()?, first_block)?);
+        drop(writer);
+        rw.tx_ref().put::<tables::HashedStorages>(
+            keccak256(address),
+            StorageEntry::new(keccak256(stable), U256::from(3)),
+        )?;
+        // The old slot has lost its only shard. A later write keeps the index nonempty.
+        rw.rocksdb_provider().put::<tables::StoragesHistory>(
+            StorageShardedKey::last(address, changed),
+            &BlockNumberList::new_pre_sorted([2, 3]),
+        )?;
+        seed_history(rw, 3, [])?;
+        let cmd = Command::try_parse_from(["state", &address.to_string(), "--block", "1"])?;
+        let (_, entries) = cmd.read_historical(&DbTool::new(factory)?, 1)?;
+        assert_eq!(entries, [(stable, U256::from(3)), (changed, U256::from(4))]);
         Ok(())
     }
 
@@ -677,12 +721,7 @@ mod tests {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v1());
         let rw = factory.provider_rw()?;
-        let mut parent_hash = B256::ZERO;
-        for number in 0..=2 {
-            let header = Header { number, parent_hash, ..Default::default() };
-            parent_hash = header.hash_slow();
-            rw.insert_block(&Block { header, ..Default::default() }.try_into_recovered()?)?;
-        }
+        insert_blocks(&*rw, 2)?;
         rw.save_stage_checkpoint(StageId::Execution, StageCheckpoint::new(2))?;
         // Premature slot discovery would fail decoding the truncated key.
         seed_history(rw, 1, [truncated_history_key(Address::ZERO)])?;
