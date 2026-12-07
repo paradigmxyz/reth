@@ -65,12 +65,13 @@ pub(crate) struct DbListTUI<'a> {
 }
 
 impl<'a> DbListTUI<'a> {
-    /// Create a new database list TUI
+    /// Creates the list view with its first page already loaded.
     pub(crate) fn new(
         fetch: PageFetcher<'a>,
         skip: usize,
         count: usize,
         total_entries: usize,
+        entries: PageEntries,
     ) -> Self {
         Self {
             fetch,
@@ -79,8 +80,8 @@ impl<'a> DbListTUI<'a> {
             total_entries,
             mode: ViewMode::Normal,
             input: String::new(),
-            list_state: ListState::default(),
-            entries: Vec::new(),
+            list_state: ListState::default().with_selected(Some(0)),
+            entries,
         }
     }
 
@@ -151,9 +152,6 @@ impl<'a> DbListTUI<'a> {
         execute!(stdout, EnterAlternateScreen)?;
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
-
-        // Load initial page
-        self.fetch_page();
 
         // Run event loop
         let tick_rate = Duration::from_millis(250);
@@ -340,10 +338,10 @@ mod tests {
         let fetch = |skip: usize, len: usize| -> PageEntries {
             (skip..skip + len).map(|key| (key.to_string(), String::new())).collect()
         };
-        let mut app = DbListTUI::new(Box::new(fetch), 2, 5, 20);
-        app.fetch_page();
-        let initial = app.entries.clone();
-        assert_eq!(initial.len(), 5);
+        let initial = fetch(2, 5);
+        let mut app = DbListTUI::new(Box::new(fetch), 2, 5, 20, initial.clone());
+        assert_eq!(app.entries, initial);
+        assert_eq!(app.list_state.selected(), Some(0));
 
         app.previous_page();
         assert_eq!(app.entries, fetch(0, 2));
@@ -354,8 +352,13 @@ mod tests {
     #[test]
     fn known_empty_page_skips_fetch() {
         for skip in [0, 2] {
-            let mut app =
-                DbListTUI::new(Box::new(|_, _| panic!("fetched an empty page")), skip, 5, skip);
+            let mut app = DbListTUI::new(
+                Box::new(|_, _| panic!("fetched an empty page")),
+                skip,
+                5,
+                skip,
+                Vec::new(),
+            );
             app.fetch_page();
             assert!(app.entries.is_empty());
         }

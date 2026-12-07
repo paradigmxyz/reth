@@ -130,12 +130,21 @@ impl ListFilter {
         self.len = len;
     }
 
-    /// Returns the range of matching row indices after the initial raw `skip`, in walk order.
-    pub fn matching_range<T: Table>(&self, tx: &impl DbTx) -> Result<Range<usize>> {
+    /// Counts matches in walk order and passes the first `len` matches after the raw `skip` to
+    /// `on_row`. In count-only mode the callback is skipped.
+    ///
+    /// The range starts at the number of matches before `skip` and ends at the total match count.
+    pub fn scan_first_page<T: Table>(
+        &self,
+        tx: &impl DbTx,
+        mut on_row: impl FnMut(TableRow<T>),
+    ) -> Result<Range<usize>> {
         let mut range = 0..0;
-        self.visit_matches::<T>(tx, 0, |index, _, _| {
+        self.visit_matches::<T>(tx, 0, |index, key, value| {
             if index < self.skip {
                 range.start += 1;
+            } else if range.len() < self.len && !self.only_count {
+                on_row((T::Key::decode(key)?, T::Value::decompress(value)?));
             }
             range.end += 1;
             Ok(ControlFlow::Continue(()))
@@ -239,7 +248,14 @@ mod tests {
         for (reverse, start, expected) in [(false, 0, [3, 6, 9, 12]), (true, 1, [12, 9, 6, 3])] {
             filter.reverse = reverse;
             filter.skip = 2;
-            assert_eq!(filter.matching_range::<CanonicalHeaders>(&snapshot).unwrap(), start..4);
+            let mut first_keys = Vec::new();
+            let range = filter
+                .scan_first_page::<CanonicalHeaders>(&snapshot, |(key, _)| {
+                    first_keys.push(key);
+                })
+                .unwrap();
+            assert_eq!(range, start..4);
+            assert_eq!(first_keys, expected[start..start + filter.len]);
             filter.skip = 0;
             let mut rows = filter.list_page::<CanonicalHeaders>(&snapshot, 0).unwrap().0;
             rows.extend(filter.list_page::<CanonicalHeaders>(&snapshot, 2).unwrap().0);
@@ -248,12 +264,23 @@ mod tests {
         }
 
         // In reverse order a fresh snapshot would see block 13 and shift this page by one.
-        let unfiltered = ListFilter { search: Vec::new(), reverse: true, ..filter };
-        let (rows, _) = unfiltered.list_page::<CanonicalHeaders>(&snapshot, 2).unwrap();
+        let mut unfiltered = ListFilter { search: Vec::new(), reverse: true, skip: 2, ..filter };
+        let (rows, _) = unfiltered.list_page::<CanonicalHeaders>(&snapshot, 0).unwrap();
         assert_eq!(rows.iter().map(|(number, _)| *number).collect::<Vec<_>>(), [10, 9]);
+        unfiltered.skip = 0;
+        let (rows, _) = unfiltered.list_page::<CanonicalHeaders>(&snapshot, 4).unwrap();
+        assert_eq!(rows.iter().map(|(number, _)| *number).collect::<Vec<_>>(), [8, 7]);
 
         filter.only_count = true;
         assert_eq!(filter.list_page::<CanonicalHeaders>(&snapshot, 0).unwrap(), (vec![], 4));
+        assert_eq!(
+            filter
+                .scan_first_page::<CanonicalHeaders>(&snapshot, |_| panic!(
+                    "unexpected row in count-only mode"
+                ))
+                .unwrap(),
+            0..4
+        );
         filter.len = 0;
         assert_eq!(filter.list_page::<CanonicalHeaders>(&snapshot, 0).unwrap(), (vec![], 0));
     }

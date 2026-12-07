@@ -4,7 +4,11 @@ use clap::{builder::RangedU64ValueParser, Parser};
 use eyre::WrapErr;
 use reth_chainspec::EthereumHardforks;
 use reth_db::{transaction::DbTx, DatabaseEnv};
-use reth_db_api::{database::Database, table::Table, RawValue, TableViewer, Tables};
+use reth_db_api::{
+    database::Database,
+    table::{Table, TableRow},
+    RawValue, TableViewer, Tables,
+};
 use reth_db_common::{DbTool, ListFilter};
 use reth_node_builder::{NodeTypes, NodeTypesWithDBAdapter};
 use std::ops::Range;
@@ -94,6 +98,8 @@ struct ListTableViewer<'a, N: NodeTypes> {
 }
 
 type ReadTx = <DatabaseEnv as Database>::TX;
+type ReadFirstPage<'a> =
+    dyn Fn(&ListFilter, &ReadTx) -> eyre::Result<(Range<usize>, PageEntries)> + 'a;
 
 impl<N: NodeTypes> ListTableViewer<'_, N> {
     /// Lists the viewed table, using `json` to dump a filtered list of rows as pretty JSON along
@@ -101,7 +107,7 @@ impl<N: NodeTypes> ListTableViewer<'_, N> {
     fn list(
         &self,
         json: &dyn Fn(&ListFilter) -> eyre::Result<(String, usize)>,
-        matching_range: fn(&ListFilter, &ReadTx) -> eyre::Result<Range<usize>>,
+        first_page: &ReadFirstPage<'_>,
         page: &dyn Fn(&ListFilter, &ReadTx, usize) -> PageEntries,
     ) -> eyre::Result<()> {
         self.tool.provider_factory.db_ref().view(|tx| {
@@ -138,15 +144,18 @@ impl<N: NodeTypes> ListTableViewer<'_, N> {
             } else {
                 let filtered = list_filter.has_search() || list_filter.min_row_size > 0 ||
                     list_filter.min_key_size > 0 || list_filter.min_value_size > 0;
-                let range = if filtered {
-                    matching_range(&list_filter, tx)?
+                let (range, entries) = if filtered {
+                    first_page(&list_filter, tx)?
+                } else if total_entries == 0 {
+                    (0..0, Vec::new())
                 } else {
-                    self.args.skip..total_entries
+                    // The filter already applies the initial raw skip.
+                    (self.args.skip..total_entries, page(&list_filter, tx, 0))
                 };
                 DbListTUI::new(Box::new(|skip, len| {
                     list_filter.update_page(0, len);
                     page(&list_filter, tx, skip)
-                }), range.start, self.args.len, range.end).run()
+                }), range.start, self.args.len, range.end, entries).run()
             }
         })??;
 
@@ -158,6 +167,17 @@ impl<N: NodeTypes> TableViewer<()> for ListTableViewer<'_, N> {
     type Error = eyre::Report;
 
     fn view<T: Table>(&self) -> Result<(), Self::Error> {
+        let format_row = |(key, value): TableRow<T>| {
+            let value = if self.args.raw {
+                serde_json::to_string(RawValue::<T::Value>::from(value).raw_value())
+            } else {
+                serde_json::to_string_pretty(&value)
+            };
+            (
+                format!("{key:?}"),
+                value.unwrap_or_else(|error| format!("Error serializing value: {error}")),
+            )
+        };
         self.list(
             &|filter| {
                 let (list, count) = self.tool.list::<T>(filter)?;
@@ -173,26 +193,18 @@ impl<N: NodeTypes> TableViewer<()> for ListTableViewer<'_, N> {
                 };
                 Ok((list, count))
             },
-            ListFilter::matching_range::<T>,
+            &|filter, tx| {
+                let mut entries = Vec::new();
+                let range = filter.scan_first_page::<T>(tx, |row| entries.push(format_row(row)))?;
+                Ok((range, entries))
+            },
             &|filter, tx, skip_matches| {
                 filter
                     .list_page::<T>(tx, skip_matches)
                     .unwrap()
                     .0
                     .into_iter()
-                    .map(|(key, value)| {
-                        let value = if self.args.raw {
-                            serde_json::to_string(RawValue::<T::Value>::from(value).raw_value())
-                        } else {
-                            serde_json::to_string_pretty(&value)
-                        };
-                        (
-                            format!("{key:?}"),
-                            value.unwrap_or_else(|error| {
-                                format!("Error serializing value: {error}")
-                            }),
-                        )
-                    })
+                    .map(format_row)
                     .collect()
             },
         )
