@@ -40,6 +40,11 @@ use tracing::*;
 // download to the latest tip, because peers may never serve the ancestry of a reorged out target.
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+// The longest the stall timeout grows to. It doubles with each move, so a target whose header is
+// only slow to arrive still gets time to deliver it, and collected headers are only dropped after
+// this long without progress.
+const MAX_STALL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 /// The headers stage.
 ///
 /// The headers stage downloads all block headers from the highest block in storage to
@@ -70,8 +75,10 @@ pub struct HeaderStage<Provider, Downloader: HeaderDownloader> {
     header_collector: Collector<BlockNumber, Bytes>,
     /// Returns true if the ETL collector has all necessary headers to fill the gap.
     is_etl_ready: bool,
-    // Fires once the download has gone [`STALL_TIMEOUT`] without the header of its target.
+    // Fires once the download has gone `stall_timeout` without delivering headers.
     stall_timer: Option<Pin<Box<Sleep>>>,
+    // How long the download can go without delivering headers before the next stall check.
+    stall_timeout: Duration,
     // The download's progress at the last stall check.
     last_progress: Option<BlockNumber>,
 }
@@ -98,6 +105,7 @@ where
             header_collector: Collector::new(etl_config.file_size / 2, etl_config.dir),
             is_etl_ready: false,
             stall_timer: None,
+            stall_timeout: STALL_TIMEOUT,
             last_progress: None,
         }
     }
@@ -128,7 +136,8 @@ where
     where
         Downloader::Header: BlockHeader + Clone,
     {
-        let timer = self.stall_timer.get_or_insert_with(|| Box::pin(sleep(STALL_TIMEOUT)));
+        let timeout = self.stall_timeout;
+        let timer = self.stall_timer.get_or_insert_with(|| Box::pin(sleep(timeout)));
         ready!(timer.as_mut().poll(cx));
         self.stall_timer = None;
 
@@ -138,24 +147,31 @@ where
         let progress = self.downloader.sync_progress();
         let last = std::mem::replace(&mut self.last_progress, progress);
         if progress.is_some_and(|now| last.is_none_or(|last| now < last)) {
+            self.stall_timeout = STALL_TIMEOUT;
             return Poll::Ready(())
         }
 
         let target = gap.target.tip();
         let head = gap.local_head.number();
         let latest = *self.tip.borrow();
-        if gap.target == SyncTarget::Tip(latest) {
-            warn!(target: "sync::stages::headers", ?target, head, ?progress, "Header download stalled");
+        let collected = self.header_collector.len();
+        // Collected headers are only dropped after the longest wait, so a short outage keeps them.
+        if gap.target == SyncTarget::Tip(latest) || (collected > 0 && timeout < MAX_STALL_TIMEOUT) {
+            warn!(target: "sync::stages::headers", ?target, head, ?progress, collected, ?timeout, "Header download stalled");
+            if collected > 0 {
+                self.stall_timeout = MAX_STALL_TIMEOUT;
+            }
             return Poll::Ready(())
         }
 
         // Headers collected for the old target may be on another fork, so they go too. The
         // downloader switches in the same step, so a tip that moves back cannot resume it.
-        warn!(target: "sync::stages::headers", ?target, %latest, head, "Header download stalled, moving it to the latest tip");
+        warn!(target: "sync::stages::headers", ?target, %latest, head, collected, ?timeout, "Header download stalled, moving it to the latest tip");
         let gap =
             HeaderSyncGap { local_head: gap.local_head.clone(), target: SyncTarget::Tip(latest) };
         self.clear_etl_state();
         self.set_sync_gap(gap);
+        self.stall_timeout = (timeout * 2).min(MAX_STALL_TIMEOUT);
         Poll::Ready(())
     }
 
@@ -323,6 +339,7 @@ where
             match next {
                 Some(Ok(headers)) => {
                     self.stall_timer = None;
+                    self.stall_timeout = STALL_TIMEOUT;
                     info!(target: "sync::stages::headers", total = headers.len(), from_block = headers.first().map(|h| h.number()), to_block = headers.last().map(|h| h.number()), "Received headers");
                     for header in headers {
                         let header_number = header.number();
@@ -360,6 +377,8 @@ where
     /// starting from the tip of the chain
     fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
         let current_checkpoint = input.checkpoint();
+        // The next download starts without the backoff of this one.
+        self.stall_timeout = STALL_TIMEOUT;
 
         if self.sync_gap.take().ok_or(StageError::MissingSyncGap)?.is_closed() {
             self.is_etl_ready = false;
@@ -861,7 +880,8 @@ mod tests {
     }
 
     // A download stuck on a target whose ancestry peers no longer serve, e.g. after a reorg,
-    // moves to the latest tip once a check finds no progress, and drops the headers it collected.
+    // moves to the latest tip and drops the headers it collected, but only after the longest wait
+    // without progress, so a short outage keeps them.
     #[tokio::test(start_paused = true)]
     async fn stalled_download_moves_to_the_latest_tip() {
         let (runner, input, gap) = seed_scripted_gap();
@@ -877,20 +897,30 @@ mod tests {
         wait_pending(&mut stage, input, 1).await;
         tip_tx.send_replace(target);
 
-        // the first check sees the fork batch as progress, the second moves the download
+        // The first check sees the fork batch as progress, and the second keeps the batch.
         wait_pending(&mut stage, input, 30).await;
         assert_eq!(stage.downloader.targets, vec![reorged]);
         tokio::time::advance(Duration::from_secs(30)).await;
         let mut cx = Context::from_waker(Waker::noop());
         assert!(poll_ready(&mut stage, &mut cx, input).is_pending());
+        assert_eq!(stage.downloader.targets, vec![reorged]);
+        assert_eq!(stage.header_collector.len(), 7);
+
+        // The next check comes after the longest wait and moves the download.
+        assert!(poll_ready(&mut stage, &mut cx, input).is_pending());
+        tokio::time::advance(Duration::from_secs(299)).await;
+        assert!(poll_ready(&mut stage, &mut cx, input).is_pending());
+        assert_eq!(stage.downloader.targets, vec![reorged]);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(poll_ready(&mut stage, &mut cx, input).is_pending());
         assert_eq!(stage.downloader.targets, vec![reorged, target]);
 
-        // a tip that moves back before the next poll does not resume the old download
+        // A tip that moves back before the next poll does not resume the old download.
         tip_tx.send_replace(reorged);
         assert!(poll_ready(&mut stage, &mut cx, input).is_pending());
         assert_eq!(stage.downloader.targets, vec![reorged, target]);
 
-        // the new target's progress is not measured against the old one's
+        // The new target's progress is not measured against the old one's.
         stage.downloader.progress = Some(120);
         tip_tx.send_replace(B256::random());
         wait_pending(&mut stage, input, 30).await;
@@ -933,7 +963,7 @@ mod tests {
         wait_pending(&mut stage, input, 1).await;
         tip_tx.send_replace(B256::random());
 
-        // the target header arrives before the first check, an ancestor before the second
+        // The target header arrives before the first check, an ancestor before the second.
         stage.downloader.progress = Some(120);
         wait_pending(&mut stage, input, 30).await;
         stage.downloader.progress = Some(110);
@@ -945,6 +975,26 @@ mod tests {
             timeout(Duration::from_secs(1), poll_fn(|cx| poll_ready(&mut stage, cx, input))).await;
         assert_matches!(ready, Ok(Ok(())));
         assert_eq!(stage.downloader.targets, vec![target]);
+    }
+
+    // Each move to a new tip doubles the time until the next one, up to five minutes, so a target
+    // whose header is only slow to arrive gets time to deliver it.
+    #[tokio::test(start_paused = true)]
+    async fn stall_timeout_doubles_after_each_move() {
+        let (runner, input, _) = seed_scripted_gap();
+        let (tip_tx, tip_rx) = watch::channel(B256::random());
+        let mut stage = scripted_stage(&runner, HashMap::default(), tip_rx);
+        // Every stall timer starts a second before the tip moves.
+        wait_pending(&mut stage, input, 1).await;
+
+        for secs in [30, 60, 120, 240, 300, 300] {
+            let tip = B256::random();
+            tip_tx.send_replace(tip);
+            wait_pending(&mut stage, input, secs - 2).await;
+            assert_ne!(stage.downloader.targets.last(), Some(&tip));
+            wait_pending(&mut stage, input, 2).await;
+            assert_eq!(stage.downloader.targets.last(), Some(&tip));
+        }
     }
 
     // A stalled download keeps its target while the tip stays, as there is nothing to move to.
