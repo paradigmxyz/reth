@@ -43,7 +43,10 @@ use reth_rpc_eth_api::{
     helpers::{EthTransactions, InspectedTx, TraceExt},
     AsEthApiError, BoundedCallMany, FromEthApiError, FromEvmError, RpcConvert, RpcNodeCore,
 };
-use reth_rpc_eth_types::{utils::CallManyBudget, EthApiError, StateCacheDb, TransactionSource};
+use reth_rpc_eth_types::{
+    cache::db::apply_block_overrides, utils::CallManyBudget, EthApiError, StateCacheDb,
+    TransactionSource,
+};
 use reth_rpc_server_types::{result::internal_rpc_err, ToRpcResult};
 use reth_storage_api::{
     BlockIdReader, BlockReaderIdExt, HashedPostStateProvider, HeaderProvider, ProviderBlock,
@@ -784,7 +787,15 @@ where
                     let mut results = Vec::with_capacity(bundle.transactions.len());
                     let Bundle { transactions, block_override } = bundle;
 
-                    let block_overrides = block_override.map(Box::new);
+                    // The block overrides hold for every transaction in the bundle, so apply them
+                    // once rather than before each call. An empty bundle applies none, as before,
+                    // when its overrides were only applied with a transaction.
+                    let mut bundle_evm_env = evm_env.clone();
+                    if let Some(block_override) = block_override &&
+                        !transactions.is_empty()
+                    {
+                        apply_block_overrides(block_override, &mut db, &mut bundle_evm_env);
+                    }
 
                     let mut transactions = transactions.into_iter().peekable();
                     while let Some(tx) = transactions.next() {
@@ -793,10 +804,14 @@ where
                         }
                         // apply state overrides only once, before the first transaction
                         let state_overrides = state_overrides.take();
-                        let overrides = EvmOverrides::new(state_overrides, block_overrides.clone());
+                        let overrides = EvmOverrides::state(state_overrides);
 
-                        let (evm_env, mut tx_env) =
-                            eth_api.prepare_call_env(evm_env.clone(), tx, &mut db, overrides)?;
+                        let (evm_env, mut tx_env) = eth_api.prepare_call_env(
+                            bundle_evm_env.clone(),
+                            tx,
+                            &mut db,
+                            overrides,
+                        )?;
                         budget.admit(&mut tx_env)?;
 
                         let (next_inspector, res) = eth_api
