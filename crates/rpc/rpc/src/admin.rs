@@ -6,7 +6,7 @@ use alloy_rpc_types_admin::{
     Ports, ProtocolInfo,
 };
 use jsonrpsee::core::RpcResult;
-use reth_chainspec::{EthChainSpec, EthereumHardforks};
+use reth_chainspec::{chain_config, EthChainSpec, EthereumHardforks};
 use reth_network_api::{NetworkInfo, Peers};
 use reth_network_peers::{AnyNode, NodeRecord};
 use reth_network_types::PeerKind;
@@ -120,7 +120,7 @@ where
     async fn node_info(&self) -> RpcResult<NodeInfo> {
         let enode = self.network.local_node_record();
         let status = self.network.network_status().await.to_rpc_result()?;
-        let config = crate::chain_config::chain_config(&*self.chain_spec);
+        let config = chain_config(&*self.chain_spec);
 
         Ok(NodeInfo {
             id: alloy_primitives::hex::encode(keccak256(enode.id.as_slice())),

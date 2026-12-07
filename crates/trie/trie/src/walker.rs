@@ -835,7 +835,7 @@ mod tests {
     /// nibble is overwritten with that subtree's nibble before the out-of-order check rejects the
     /// node, so the walker never visits the stale branch at `0xb` and recovery leaves it in the
     /// table. Later roots computed without a change under `0xb` then hash the stale node.
-    #[test]
+    #[reth_concurrency::test]
     fn dangling_tree_bit_does_not_skip_next_root_child() {
         let key = |nibbles: &[u8]| B256::right_padding_from(&Nibbles::from_nibbles(nibbles).pack());
         let storage = BTreeMap::from([
@@ -906,7 +906,7 @@ mod tests {
     /// stored node under `0x5a` as that child (an extension), and the walker never looks for other
     /// stored nodes under `0x5a`, so `0x5a7` is never removed. Proof V2 later adopts it as the next
     /// cached branch under `0x5a` and splices its stale hashes into the proof.
-    #[test]
+    #[reth_concurrency::test]
     fn stale_sibling_beside_extension_child_is_removed() {
         let key = |nibbles: &[u8]| B256::right_padding_from(&Nibbles::from_nibbles(nibbles).pack());
         for regenerate_sibling in [false, true] {
@@ -990,7 +990,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn extension_cleanup_skips_live_subtrees() {
         for child in [[0x5, 0xa], [0xf, 0xf]] {
             let child = Nibbles::from_nibbles(child);
@@ -1037,7 +1037,7 @@ mod tests {
     }
 
     proptest! {
-        #[test]
+        #[reth_concurrency::test]
         fn extension_cleanup_respects_bounds_and_recovery_mode(
             prefix in prop::collection::vec(0u8..16, 1..16),
             live_nibble in 0u8..15,
