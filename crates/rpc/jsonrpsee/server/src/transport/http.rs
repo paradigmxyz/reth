@@ -63,7 +63,7 @@ where
                     tracing::warn!(target: LOG_TARGET, "Internal error reading request body: {}", e);
                     return response::internal_error();
                 }
-                Err(_elapsed) => return response::request_timeout(),
+                Err(_elapsed) => return response::request_timeout(parts.version),
             };
 
             let mut rp =
@@ -88,6 +88,7 @@ where
 /// HTTP response helpers.
 pub mod response {
     use futures_util::StreamExt;
+    use http::Version;
     use http_body::Frame;
     use http_body_util::StreamBody;
     use jsonrpsee_core::server::{MethodResponse, ResponseBody};
@@ -129,7 +130,14 @@ pub mod response {
     }
 
     /// Create a 408 response for a request body that did not finish arriving in time.
-    pub fn request_timeout() -> HttpResponse {
+    pub fn request_timeout(version: Version) -> HttpResponse {
+        if version == Version::HTTP_2 {
+            // End the stream with the headers so HTTP/2 data flow control cannot hold the permit.
+            let mut response = HttpResponse::new(HttpBody::empty());
+            *response.status_mut() = hyper::StatusCode::REQUEST_TIMEOUT;
+            return response;
+        }
+
         from_template(
             hyper::StatusCode::REQUEST_TIMEOUT,
             "Request body was not received in time\n",

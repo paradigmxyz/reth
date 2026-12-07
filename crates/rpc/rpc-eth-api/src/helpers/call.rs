@@ -51,6 +51,11 @@ pub type SimulatedBlocksResult<N, E> = Result<Vec<SimulatedBlock<RpcBlock<N>>>, 
 /// the `eth_` namespace.
 pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
     /// Estimate gas needed for execution of the `request` at the [`BlockId`].
+    ///
+    /// Waits for a blocking IO permit, which the blocking task holds until the estimate is done,
+    /// even if the returned future is dropped. `eth_estimateGas`, `eth_fillTransaction` and
+    /// `eth_sendTransaction` take no permit of their own, so overrides must do the same to stay
+    /// under `--rpc.max-blocking-io-requests`.
     fn estimate_gas_at(
         &self,
         request: RpcTxReq<<Self::RpcConvert as RpcConvert>::Network>,
@@ -148,9 +153,9 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                     // Always disable EIP-3607
                     evm_env.version_mut().features.remove(evm2::EvmFeatures::EIP3607);
 
-                    // EIP-7825's transaction gas cap is only active with Amsterdam's
-                    // regular/state-gas accounting, and only in validation mode. Without
-                    // validation the whole gas limit is execution gas.
+                    // EIP-7825 caps the transaction gas limit from Osaka. Before Amsterdam, it is
+                    // lifted so the default gas limit, the remaining block gas, is valid. From
+                    // Amsterdam, EIP-8037 limits it to execution gas, and validation keeps it.
                     if !validation || !evm_env.version().feature(evm2::EvmFeatures::EIP8037) {
                         evm_env.version_mut().tx_gas_limit_cap = u64::MAX;
                     }

@@ -39,7 +39,7 @@ use reth_ethereum_consensus::EthBeaconConsensus;
 use reth_ethereum_engine_primitives::{EthEngineTypes, EthPayloadAttributes};
 use reth_ethereum_primitives::{Block, EthPrimitives};
 use reth_evm_ethereum::MockEvmConfig;
-use reth_network_p2p::full_block::SealedBlockWithAccessList;
+use reth_network_p2p::full_block::{SealedBlockWithAccessList, StartNumberMismatch};
 use reth_payload_builder::PayloadServiceCommand;
 use reth_payload_primitives::NewPayloadError;
 use reth_primitives_traits::{Block as _, RecoveredBlock, SealedBlock, SealedHeader};
@@ -1844,7 +1844,7 @@ async fn test_engine_tree_live_sync_transition_required_blocks_requested() {
     let event = test_harness.from_tree_rx.recv().await.unwrap();
     match event {
         EngineApiEvent::Download(DownloadRequest::BlockRange {
-            hash: initial_hash,
+            start: initial_start,
             count: total_blocks,
             ..
         }) => {
@@ -1852,7 +1852,7 @@ async fn test_engine_tree_live_sync_transition_required_blocks_requested() {
                 total_blocks,
                 (main_chain.len() - backfill_finished_block_number as usize - 1) as u64
             );
-            assert_eq!(initial_hash, main_chain.last().unwrap().parent_hash);
+            assert_eq!(initial_start, main_chain.last().unwrap().parent_num_hash());
         }
         _ => panic!("Unexpected event: {event:#?}"),
     }
@@ -3622,7 +3622,14 @@ async fn assert_post_backfill_recheck_uses_threshold(
                 "post-backfill recheck should retrigger backfill to the buffered target"
             );
         }
-        EngineApiEvent::Download(_) if !expect_backfill => {}
+        // The buffered head's parent starts the range, at the number the head implies.
+        EngineApiEvent::Download(DownloadRequest::BlockRange { start, .. })
+            if !expect_backfill && engine_kind.is_opstack() =>
+        {
+            assert_eq!(start, target_block.parent_num_hash());
+        }
+        EngineApiEvent::Download(DownloadRequest::BlockSet { .. })
+            if !expect_backfill && !engine_kind.is_opstack() => {}
         _ => panic!("Unexpected post-backfill event: {event:#?}"),
     }
 }
@@ -3683,8 +3690,8 @@ fn test_backfill_threshold_above_header_limit_triggers_backfill() {
         match gap {
             1024 => assert!(matches!(
                 event,
-                Some(TreeEvent::Download(DownloadRequest::BlockRange { hash, count: 1024, .. }))
-                    if hash == parent_hash
+                Some(TreeEvent::Download(DownloadRequest::BlockRange { start, count: 1024, .. }))
+                    if start == missing_parent
             )),
             _ => assert!(matches!(
                 event,
@@ -3693,6 +3700,72 @@ fn test_backfill_threshold_above_header_limit_triggers_backfill() {
             )),
         }
     }
+}
+
+/// A range start below the number its buffered child claims rejects that child.
+#[reth_concurrency::test]
+fn test_start_number_mismatch_rejects_buffered_child() {
+    let mut test_harness = TestHarness::new(MAINNET.clone());
+    let backfill_tip = test_harness.block_builder.get_executed_block_with_number(1, B256::ZERO);
+    let backfill_tip = backfill_tip.recovered_block().clone_sealed_block();
+    let parent = backfill_tip.sealed_header().clone();
+    let child = test_harness.block_builder.generate_random_block(parent.number + 10, parent.hash());
+    let grandchild =
+        test_harness.block_builder.generate_random_block(child.number + 1, child.hash());
+    test_harness.tree.state.buffer.insert_block(child.clone().into());
+    test_harness.tree.state.buffer.insert_block(grandchild.clone().into());
+    test_harness.tree.state.forkchoice_state_tracker.set_latest(
+        ForkchoiceState {
+            head_block_hash: grandchild.hash(),
+            safe_block_hash: backfill_tip.hash(),
+            finalized_block_hash: backfill_tip.hash(),
+        },
+        ForkchoiceStatus::Syncing,
+    );
+
+    let _ = test_harness
+        .tree
+        .on_engine_message(FromEngine::StartNumberMismatch(StartNumberMismatch { header: parent }))
+        .unwrap();
+
+    assert!(test_harness.tree.state.invalid_headers.get(&child.hash()).is_some());
+    assert!(test_harness.tree.state.buffer.block(&child.hash()).is_none());
+    // the grandchild stays buffered on top of the invalid child, which rejects it.
+    assert_eq!(test_harness.tree.lowest_buffered_ancestor_or(grandchild.hash()), child.hash());
+
+    assert_matches!(
+        test_harness.from_tree_rx.try_recv(),
+        Ok(EngineApiEvent::BeaconConsensus(ConsensusEngineEvent::InvalidBlock { .. }))
+    );
+    let block_number = backfill_tip.number();
+    test_harness.provider.add_block(backfill_tip.hash(), backfill_tip.into_block());
+    test_harness.provider.enable_database_provider();
+    test_harness.tree.on_backfill_sync_finished(ControlFlow::Continue { block_number }).unwrap();
+    assert_matches!(
+        test_harness.from_tree_rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    );
+
+    // A distant finalized block below the rejected head still gets another backfill run.
+    let finalized = test_harness
+        .block_builder
+        .generate_random_block(block_number + DEFAULT_BACKFILL_RUN_THRESHOLD + 1, B256::random());
+    test_harness.tree.state.buffer.insert_block(finalized.clone().into());
+    test_harness.tree.state.forkchoice_state_tracker.set_latest(
+        ForkchoiceState {
+            head_block_hash: grandchild.hash(),
+            safe_block_hash: finalized.hash(),
+            finalized_block_hash: finalized.hash(),
+        },
+        ForkchoiceStatus::Syncing,
+    );
+    test_harness.tree.on_backfill_sync_finished(ControlFlow::Continue { block_number }).unwrap();
+    test_harness.expect_finalized_forwarded();
+    assert_matches!(
+        test_harness.from_tree_rx.try_recv(),
+        Ok(EngineApiEvent::BackfillAction(BackfillAction::Start(target)))
+            if target.sync_target() == Some(finalized.hash())
+    );
 }
 
 /// A stale persisted hash must not count as an ancestor after an in-memory reorg.

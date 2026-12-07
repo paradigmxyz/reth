@@ -1376,7 +1376,10 @@ mod tests {
     use crate::session::{
         conn::EthPeerConnection, handle::PendingSessionEvent, start_pending_incoming_session,
     };
-    use alloy_eips::eip2124::ForkFilter;
+    use alloy_eips::{
+        eip2124::ForkFilter,
+        eip7594::{Cell, MAX_BLOBS_PER_TX_FUSAKA},
+    };
     use alloy_primitives::{B128, B256};
     use futures::task::noop_waker;
     use reth_chainspec::MAINNET;
@@ -2141,6 +2144,59 @@ mod tests {
         })
         .await
         .expect("cell request rejection and subsequent round trip timed out");
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn eth72_shared_cells_response_enforces_blob_limit() {
+        time::timeout(Duration::from_secs(15), async {
+            let mut builder = SessionBuilder::default();
+            builder.hello = HelloMessageWithProtocols::builder(builder.local_peer_id)
+                .protocols(vec![EthVersion::Eth72.into()])
+                .build();
+            let (mut session, _peer) = builder.connect_idle_peer().await;
+            assert_eq!(session.conn.version(), EthVersion::Eth72);
+
+            let request = GetCells {
+                hashes: vec![B256::repeat_byte(1)],
+                cell_mask: CellMasks::Shared(B128::from(1u128.to_le_bytes())),
+            };
+            let limit = MAX_BLOBS_PER_TX_FUSAKA as usize;
+            for (count, expected) in
+                [(limit, Ok(limit)), (limit + 1, Err(RequestError::BadResponse))]
+            {
+                let (response, rx) = oneshot::channel();
+                let deadline = session.request_deadline();
+                session.on_internal_peer_request(
+                    PeerRequest::GetCells { request: request.clone(), response },
+                    deadline,
+                );
+                let request_id = *session.inflight_requests.keys().next().unwrap();
+                let outcome = session.on_incoming_message(EthMessage::Cells(RequestPair {
+                    request_id,
+                    message: Cells {
+                        hashes: request.hashes.clone(),
+                        cells: vec![vec![Cell::ZERO; count]],
+                        cell_mask: request.cell_mask.clone(),
+                    },
+                }));
+                assert!(matches!(outcome, OnIncomingMessageOutcome::Ok));
+                assert!(session.inflight_requests.is_empty());
+                assert_eq!(rx.await.unwrap().map(|reply| reply.cells[0].len()), expected);
+
+                let event = futures::FutureExt::now_or_never(builder.active_session_rx.next());
+                if expected.is_ok() {
+                    assert!(event.is_none());
+                } else {
+                    assert!(matches!(
+                        event,
+                        Some(Some(ActiveSessionMessage::BadMessage { peer_id }))
+                            if peer_id == session.remote_peer_id
+                    ));
+                }
+            }
+        })
+        .await
+        .expect("eth/72 shared Cells response test timed out");
     }
 
     #[reth_concurrency::test(flavor = "multi_thread")]

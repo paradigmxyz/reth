@@ -46,6 +46,9 @@ pub struct GasPriceOracleConfig {
 
     /// The maximum number for reward percentiles.
     ///
+    /// RPC decoding also caps arrays at [`MAX_REWARD_PERCENTILE_COUNT`], even when this
+    /// configured limit is higher. Internal callers are checked against this configured value.
+    ///
     /// This effectively limits how many transactions and receipts are fetched to compute the
     /// reward percentile.
     pub max_reward_percentile_count: u64,

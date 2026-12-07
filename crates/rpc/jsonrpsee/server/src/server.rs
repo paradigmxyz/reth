@@ -1236,6 +1236,11 @@ impl<'de> Visitor<'de> for BatchSeed<'_, 'de> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::stream;
+    use http_body::{Body, Frame};
+    use http_body_util::StreamBody;
+    use hyper::{header::CONTENT_TYPE, Method, StatusCode, Version};
+    use std::convert::Infallible;
     use test_case::test_case;
 
     const CALL: &str = r#"{"jsonrpc":"2.0","method":"m","params":[1],"id":1}"#;
@@ -1268,6 +1273,38 @@ mod tests {
 
         let accepted = try_accept_conn(&listener, future::ready(())).await;
         assert!(matches!(accepted, AcceptConnection::Shutdown));
+    }
+
+    #[reth_concurrency::test(start_paused = true)]
+    async fn http2_body_read_timeout_ends_stream_with_headers() {
+        let (_stop_tx, stop_rx) = watch::channel(());
+        let mut service = TowerServiceNoHttp {
+            inner: Arc::new(ServiceData {
+                methods: Methods::new(),
+                stop_handle: StopHandle::new(stop_rx),
+                conn_id: 0,
+                conn_guard: ConnectionGuard::new(1),
+                server_cfg: ServerConfig::builder()
+                    .set_request_body_read_timeout(Some(Duration::from_secs(1)))
+                    .build(),
+                http_rpc_service: OnceLock::new(),
+            }),
+            rpc_middleware: RpcServiceBuilder::new(),
+        };
+        let request = HttpRequest::builder()
+            .method(Method::POST)
+            .version(Version::HTTP_2)
+            .header(CONTENT_TYPE, "application/json")
+            .body(StreamBody::new(stream::pending::<Result<Frame<Bytes>, Infallible>>()))
+            .unwrap();
+
+        let response =
+            reth_concurrency::_async::time::timeout(Duration::from_secs(2), service.call(request))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+        assert!(response.body().is_end_stream());
     }
 
     #[test_case(&[CALL, CALL], usize::MAX; "calls")]

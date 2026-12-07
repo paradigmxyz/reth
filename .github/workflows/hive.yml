@@ -150,6 +150,7 @@ jobs:
               - eth_getTransactionCount
               - eth_getTransactionReceipt
               - eth_sendRawTransaction
+              - eth_simulateV1
               - eth_syncing
               # debug_ rpc methods
               - debug_

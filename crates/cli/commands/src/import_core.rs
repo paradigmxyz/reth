@@ -4,7 +4,7 @@ use alloy_primitives::B256;
 use futures::{FutureExt, StreamExt};
 use reth_config::Config;
 use reth_consensus::FullConsensus;
-use reth_db_api::{tables, transaction::DbTx};
+use reth_db_api::{cursor::DbCursorRO, tables, transaction::DbTx};
 use reth_downloaders::{
     bodies::bodies::BodiesDownloaderBuilder,
     file_client::{ChunkedFileReader, FileClient, DEFAULT_BYTE_LEN_CHUNK_CHAIN_FILE},
@@ -18,13 +18,12 @@ use reth_network_p2p::{
 use reth_node_api::BlockTy;
 use reth_node_events::node::NodeEvent;
 use reth_provider::{
-    providers::ProviderNodeTypes, BlockNumReader, HeaderProvider, ProviderError, ProviderFactory,
-    RocksDBProviderFactory, StageCheckpointReader,
+    providers::ProviderNodeTypes, BlockBodyIndicesProvider, BlockNumReader, HeaderProvider,
+    ProviderError, ProviderFactory, StageCheckpointReader,
 };
 use reth_prune::PruneModes;
 use reth_stages::{prelude::*, ControlFlow, Pipeline, StageId, StageSet};
 use reth_static_file::StaticFileProducer;
-use reth_storage_api::StorageSettingsCache;
 use std::{path::Path, sync::Arc};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
@@ -109,11 +108,12 @@ where
 
     let provider = provider_factory.provider()?;
     let init_blocks = provider.tx_ref().entries::<tables::HeaderNumbers>()?;
-    let init_txns = if provider_factory.cached_storage_settings().storage_v2 {
-        provider_factory.rocksdb_provider().iter::<tables::TransactionHashNumbers>()?.count()
-    } else {
-        provider.tx_ref().entries::<tables::TransactionHashNumbers>()?
-    };
+    // Read from the last stored body, because the header tip can be ahead of the bodies.
+    let init_txns = provider
+        .tx_ref()
+        .cursor_read::<tables::BlockBodyIndices>()?
+        .last()?
+        .map_or(0, |(_, indices)| indices.next_tx_num());
     drop(provider);
 
     let mut total_decoded_blocks = 0;
@@ -233,12 +233,13 @@ where
 
     let provider = provider_factory.provider()?;
     let total_imported_blocks = provider.tx_ref().entries::<tables::HeaderNumbers>()? - init_blocks;
-    let current_txns = if provider_factory.cached_storage_settings().storage_v2 {
-        provider_factory.rocksdb_provider().iter::<tables::TransactionHashNumbers>()?.count()
-    } else {
-        provider.tx_ref().entries::<tables::TransactionHashNumbers>()?
-    };
-    let total_imported_txns = current_txns - init_txns;
+    // A transaction counts as imported once the lookup stage has indexed its block. Saturates
+    // because a lookup checkpoint behind the initial bodies means nothing new was indexed.
+    let indexed_block =
+        provider.get_stage_checkpoint(StageId::TransactionLookup)?.unwrap_or_default().block_number;
+    let indexed_txns =
+        provider.block_body_indices(indexed_block)?.map_or(0, |indices| indices.next_tx_num());
+    let total_imported_txns = usize::try_from(indexed_txns.saturating_sub(init_txns))?;
 
     let result = ImportResult {
         total_decoded_blocks,

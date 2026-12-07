@@ -861,14 +861,25 @@ where
                         }
                     }
 
-                    // Fetched cells must rebuild the blobs, which are then validated like any full
-                    // sidecar.
+                    // Fetched cells that can rebuild the blobs are validated like any full sidecar.
+                    // A sampler keeps fewer, which are checked against their proofs and kept as is.
                     if let Some(cells) = sidecar.cells() {
-                        if !cells.is_recoverable() {
+                        if cells.mask().count() == 0 {
                             self.validation_metrics.invalid_4844.increment(1);
                             return Err(InvalidPoolTransactionError::Eip4844(
                                 Eip4844PoolTransactionError::TooFewEip7594Cells,
                             ))
+                        }
+                        if !cells.is_recoverable() {
+                            let hashes = transaction.blob_versioned_hashes().unwrap_or_default();
+                            if let Err(err) = cells.validate(hashes, self.kzg_settings.get()) {
+                                self.validation_metrics.invalid_4844.increment(1);
+                                return Err(InvalidPoolTransactionError::Eip4844(
+                                    Eip4844PoolTransactionError::InvalidEip4844Blob(err),
+                                ))
+                            }
+                            self.validation_metrics.blob_validation_duration.record(now.elapsed());
+                            return Ok(Some(sidecar))
                         }
                         match to_full_sidecar(cells, self.kzg_settings.get()) {
                             Ok(full) => sidecar.set_full_sidecar(full),
@@ -2571,12 +2582,23 @@ mod tests {
             validator.validate_eip4844(&mut tx)
         };
 
-        // A sampler's cells can't rebuild the blob, so they are refused before any KZG work.
-        let mask = BlobCellMask::from_bits(0b101);
+        // A sampler's cells can't rebuild the blob, so they are only checked against their proofs
+        // and kept as they are.
+        let mask = BlobCellMask::from_bits(0b101 | 1 << 100);
+        let sampled =
+            validate(sidecar(mask, all.matching_cells(mask).unwrap(), all.proofs().to_vec()))
+                .unwrap()
+                .unwrap();
+        assert_eq!(sampled.cells().unwrap().cells(), all.matching_cells(mask).unwrap());
+        assert_eq!(sampled.availability().get(), mask);
+        let mut bad = all.matching_cells(mask).unwrap();
+        bad[2] = Cell::repeat_byte(1);
         assert!(matches!(
-            validate(sidecar(mask, all.matching_cells(mask).unwrap(), all.proofs().to_vec())),
+            validate(sidecar(mask, bad, all.proofs().to_vec())),
             Err(InvalidPoolTransactionError::Eip4844(
-                Eip4844PoolTransactionError::TooFewEip7594Cells
+                Eip4844PoolTransactionError::InvalidEip4844Blob(
+                    BlobTransactionValidationError::InvalidProof
+                )
             ))
         ));
 

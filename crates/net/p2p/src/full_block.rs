@@ -10,6 +10,7 @@ use crate::{
 };
 use alloy_consensus::BlockHeader;
 use alloy_eip7928::bal::RawBal;
+use alloy_eips::BlockNumHash;
 use alloy_primitives::{Bytes, Sealable, B256};
 use core::marker::PhantomData;
 use futures::FutureExt;
@@ -72,7 +73,7 @@ where
         FetchFullBlockFuture::new(self.client.clone(), self.consensus.clone(), hash)
     }
 
-    /// Returns a future that fetches [`SealedBlock`]s for the given hash and count.
+    /// Returns a future that fetches `count` [`SealedBlock`]s, starting at the `start` block.
     ///
     /// Note: this future is cancel safe.
     ///
@@ -80,18 +81,22 @@ where
     /// the headers form a valid range starting at the requested hash, and that the number of
     /// headers and bodies received matches the requested limit.
     ///
-    /// The returned future yields bodies in falling order, i.e. with descending block numbers.
+    /// The returned future yields bodies in falling order, i.e. with descending block numbers. It
+    /// fails with [`StartNumberMismatch`] if the header at `start.hash` is not at `start.number`.
     pub fn get_full_block_range(
         &self,
-        hash: B256,
+        start: BlockNumHash,
         count: u64,
     ) -> FetchFullBlockRangeFuture<Client> {
         let client = self.client.clone();
         FetchFullBlockRangeFuture {
-            start_hash: hash,
+            start_hash: start.hash,
+            start_number: start.number,
             count,
             request: FullBlockRangeRequest {
-                headers: Some(client.get_headers(HeadersRequest::falling(hash.into(), count))),
+                headers: Some(
+                    client.get_headers(HeadersRequest::falling(start.hash.into(), count)),
+                ),
                 bodies: None,
             },
             client,
@@ -151,11 +156,11 @@ where
     /// included the corresponding entry.
     pub fn get_full_block_range_with_optional_access_lists(
         &self,
-        hash: B256,
+        start: BlockNumHash,
         count: u64,
     ) -> FetchFullBlockRangeWithBalFuture<Client> {
         self.get_full_block_range_with_optional_access_lists_with_requirement(
-            hash,
+            start,
             count,
             BalRequirement::default(),
         )
@@ -169,13 +174,13 @@ where
     /// included the corresponding entry.
     pub fn get_full_block_range_with_optional_access_lists_with_requirement(
         &self,
-        hash: B256,
+        start: BlockNumHash,
         count: u64,
         requirement: BalRequirement,
     ) -> FetchFullBlockRangeWithBalFuture<Client> {
         let client = self.client.clone();
         FetchFullBlockRangeWithBalFuture {
-            blocks: self.get_full_block_range(hash, count),
+            blocks: self.get_full_block_range(start, count),
             client,
             block_result: None,
             access_lists: OptionalBlockAccessListsState::WaitingForBlocks { requirement },
@@ -518,6 +523,11 @@ where
         self.blocks.start_hash()
     }
 
+    /// Returns the block number the start header must have.
+    pub const fn start_number(&self) -> u64 {
+        self.blocks.start_number()
+    }
+
     /// Returns the number of requested blocks.
     pub const fn count(&self) -> u64 {
         self.blocks.count()
@@ -587,7 +597,8 @@ where
         + BlockAccessListsClient
         + 'static,
 {
-    type Output = Vec<SealedBlockWithAccessList<Client::Block>>;
+    type Output =
+        Result<Vec<SealedBlockWithAccessList<Client::Block>>, StartNumberMismatch<Client::Header>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -596,13 +607,13 @@ where
         if this.block_result.is_none() &&
             let Poll::Ready(blocks) = this.blocks.poll_unpin(cx)
         {
-            this.block_result = Some(blocks);
+            this.block_result = Some(blocks?);
         }
 
         this.poll_access_lists(cx);
 
         if let Some(response) = this.take_response() {
-            return Poll::Ready(response)
+            return Poll::Ready(Ok(response))
         }
 
         Poll::Pending
@@ -705,6 +716,8 @@ where
     consensus: Arc<dyn Consensus<Client::Block>>,
     /// The block hash to start fetching from (inclusive).
     start_hash: B256,
+    // Block number the header at `start_hash` must have.
+    start_number: u64,
     /// How many blocks to fetch: `len([start_hash, ..]) == count`
     count: u64,
     /// Requests for headers and bodies that are in progress.
@@ -814,14 +827,17 @@ where
         Some(valid_responses)
     }
 
-    fn on_headers_response(&mut self, headers: WithPeerId<Vec<Client::Header>>) {
+    fn on_headers_response(
+        &mut self,
+        headers: WithPeerId<Vec<Client::Header>>,
+    ) -> Result<(), StartNumberMismatch<Client::Header>> {
         let (peer, mut headers_falling) =
             headers.map(|h| h.into_iter().map(SealedHeader::seal_slow).collect::<Vec<_>>()).split();
 
         // ignore empty or oversized responses, short responses are accepted as partial progress
         let remaining = self.count as usize - self.headers.len();
         if headers_falling.is_empty() || headers_falling.len() > remaining {
-            return
+            return Ok(())
         }
 
         // sort headers from highest to lowest block number
@@ -831,14 +847,27 @@ where
         if headers_falling[0].hash() != self.next_header_hash() {
             // received a different header than requested
             self.client.report_bad_message(peer);
-            return
+            return Ok(())
+        }
+
+        // The start hash commits to the start header, so a different number proves the child that
+        // requested this range is invalid and no peer can complete the range.
+        if self.headers.is_empty() && headers_falling[0].number() != self.start_number {
+            debug!(
+                target: "downloaders",
+                start_hash = ?self.start_hash,
+                expected = self.start_number,
+                actual = headers_falling[0].number(),
+                "Header range starts at an unexpected block number",
+            );
+            return Err(StartNumberMismatch { header: headers_falling.swap_remove(0) })
         }
 
         let headers_rising = headers_falling.iter().rev().cloned().collect::<Vec<_>>();
         if let Err(err) = self.consensus.validate_header_range(&headers_rising) {
             debug!(target: "downloaders", %err, ?self.start_hash, "Received bad header response");
             self.client.report_bad_message(peer);
-            return
+            return Ok(())
         }
 
         // The lowest accepted header commits to the hash of the first new header, so a failing
@@ -848,12 +877,12 @@ where
                 self.consensus.validate_header_against_parent(child, &headers_falling[0])
         {
             debug!(target: "downloaders", %err, ?self.start_hash, "Requested header range is invalid");
-            return
+            return Ok(())
         }
 
         self.headers.extend(headers_falling);
         if self.headers.len() < self.count as usize {
-            return
+            return Ok(())
         }
 
         // get the bodies request so it can be polled later
@@ -867,6 +896,8 @@ where
             // request the bodies for the downloaded headers
             self.request.bodies = Some(self.client.get_block_bodies(hashes));
         }
+
+        Ok(())
     }
 
     /// Returns the hash of the next header to request: the parent of the lowest accepted header,
@@ -886,6 +917,11 @@ where
         self.start_hash
     }
 
+    /// Returns the block number the start header must have.
+    pub const fn start_number(&self) -> u64 {
+        self.start_number
+    }
+
     /// Returns the block count for the request
     pub const fn count(&self) -> u64 {
         self.count
@@ -896,7 +932,7 @@ impl<Client> Future for FetchFullBlockRangeFuture<Client>
 where
     Client: BlockClient<Header: Debug + BlockHeader + Sealable + Clone + Hash + Eq> + 'static,
 {
-    type Output = Vec<SealedBlock<Client::Block>>;
+    type Output = Result<Vec<SealedBlock<Client::Block>>, StartNumberMismatch<Client::Header>>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
@@ -910,13 +946,13 @@ where
                 // Responses that start at the wrong header or fail validation are penalized, empty
                 // or oversized ones are ignored. Valid headers are kept and the remaining ones
                 // requested. Once all headers are received, we start the request for the
-                // corresponding block bodies.
+                // corresponding block bodies. A start header at the wrong number ends the range.
                 //
                 // The next result that should be yielded by `poll` is the bodies response.
                 RangeResponseResult::Header(res) => {
                     match res {
                         Ok(headers) => {
-                            this.on_headers_response(headers);
+                            this.on_headers_response(headers)?;
                         }
                         Err(err) => {
                             debug!(target: "downloaders", %err, ?this.start_hash, "Header range download failed");
@@ -984,10 +1020,19 @@ where
             }
 
             if let Some(res) = this.take_blocks() {
-                return Poll::Ready(res)
+                return Poll::Ready(Ok(res))
             }
         }
     }
+}
+
+/// The header at the start hash of a block range download is not at the requested block number.
+///
+/// The start hash commits to the header, so the block that the range was requested for is invalid.
+#[derive(Debug)]
+pub struct StartNumberMismatch<H> {
+    /// The header at the requested start hash.
+    pub header: SealedHeader<H>,
 }
 
 /// A request for a range of full blocks. Polling this will poll the inner headers and bodies
@@ -1293,7 +1338,7 @@ mod tests {
         client.insert(header.clone(), body.clone());
         let client = FullBlockClient::test_client(client);
 
-        let received = client.get_full_block_range(header.hash(), 1).await;
+        let received = client.get_full_block_range(header.num_hash(), 1).await.unwrap();
         let received = received.first().expect("response should include a block");
         assert_eq!(*received, SealedBlock::from_sealed_parts(header, body));
     }
@@ -1815,11 +1860,11 @@ mod tests {
         let (header, body) = insert_headers_into_client(&client, 0..50);
         let client = FullBlockClient::test_client(client);
 
-        let received = client.get_full_block_range(header.hash(), 1).await;
+        let received = client.get_full_block_range(header.num_hash(), 1).await.unwrap();
         let received = received.first().expect("response should include a block");
         assert_eq!(*received, SealedBlock::from_sealed_parts(header.clone(), body));
 
-        let received = client.get_full_block_range(header.hash(), 10).await;
+        let received = client.get_full_block_range(header.num_hash(), 10).await.unwrap();
         assert_eq!(received.len(), 10);
         for (i, block) in received.iter().enumerate() {
             let expected_number = header.number - i as u64;
@@ -1834,11 +1879,11 @@ mod tests {
         let (header, body) = insert_headers_into_client(&client, 0..50);
         let client = FullBlockClient::test_client(client);
 
-        let received = client.get_full_block_range(header.hash(), 1).await;
+        let received = client.get_full_block_range(header.num_hash(), 1).await.unwrap();
         let received = received.first().expect("response should include a block");
         assert_eq!(*received, SealedBlock::from_sealed_parts(header.clone(), body));
 
-        let received = client.get_full_block_range(header.hash(), 50).await;
+        let received = client.get_full_block_range(header.num_hash(), 50).await.unwrap();
         assert_eq!(received.len(), 50);
         for (i, block) in received.iter().enumerate() {
             let expected_number = header.number - i as u64;
@@ -1857,9 +1902,10 @@ mod tests {
         let client = FullBlockClient::test_client(client);
 
         let received =
-            timeout(Duration::from_secs(1), client.get_full_block_range(header.hash(), 3))
+            timeout(Duration::from_secs(1), client.get_full_block_range(header.num_hash(), 3))
                 .await
-                .expect("body request retry should complete");
+                .expect("body request retry should complete")
+                .unwrap();
 
         assert_eq!(received.len(), 3);
         assert_eq!(body_requests.load(Ordering::SeqCst), 3);
@@ -1877,7 +1923,7 @@ mod tests {
         let header_requests = Arc::clone(&client.header_requests);
         let client = FullBlockClient::test_client(client);
 
-        let received = client.get_full_block_range(header.hash(), 3).await;
+        let received = client.get_full_block_range(header.num_hash(), 3).await.unwrap();
 
         assert_eq!(
             received.iter().map(|block| block.number).collect::<Vec<_>>(),
@@ -1899,10 +1945,11 @@ mod tests {
 
         let response = timeout(
             Duration::from_secs(1),
-            client.get_full_block_range_with_optional_access_lists(header.hash(), 3),
+            client.get_full_block_range_with_optional_access_lists(header.num_hash(), 3),
         )
         .await
-        .expect("range request should complete");
+        .expect("range request should complete")
+        .unwrap();
 
         let blocks = response;
         assert_eq!(blocks.len(), 3);
@@ -1932,10 +1979,11 @@ mod tests {
 
         let response = timeout(
             Duration::from_secs(1),
-            client.get_full_block_range_with_optional_access_lists(header.hash(), 3),
+            client.get_full_block_range_with_optional_access_lists(header.num_hash(), 3),
         )
         .await
-        .expect("range request should complete without access lists");
+        .expect("range request should complete without access lists")
+        .unwrap();
 
         let blocks = response;
         assert_eq!(blocks.len(), 3);
@@ -1954,13 +2002,14 @@ mod tests {
         let blocks = timeout(
             Duration::from_secs(1),
             client.get_full_block_range_with_optional_access_lists_with_requirement(
-                header.hash(),
+                header.num_hash(),
                 3,
                 BalRequirement::Mandatory,
             ),
         )
         .await
-        .expect("range request should complete");
+        .expect("range request should complete")
+        .unwrap();
 
         assert_eq!(blocks.len(), 3);
         assert_eq!(*requirement.lock(), Some(BalRequirement::Mandatory));
@@ -1978,10 +2027,11 @@ mod tests {
 
         let blocks = timeout(
             Duration::from_secs(1),
-            client.get_full_block_range_with_optional_access_lists(header.hash(), 5),
+            client.get_full_block_range_with_optional_access_lists(header.num_hash(), 5),
         )
         .await
-        .expect("range request should complete without access lists");
+        .expect("range request should complete without access lists")
+        .unwrap();
 
         assert_eq!(blocks.len(), 5);
         let expected = {
@@ -2015,10 +2065,11 @@ mod tests {
 
         let blocks = timeout(
             Duration::from_secs(1),
-            client.get_full_block_range_with_optional_access_lists(header.hash(), 3),
+            client.get_full_block_range_with_optional_access_lists(header.num_hash(), 3),
         )
         .await
-        .expect("range request should complete");
+        .expect("range request should complete")
+        .unwrap();
 
         assert_eq!(blocks.len(), 3);
         let expected = {
@@ -2050,10 +2101,11 @@ mod tests {
 
         let blocks = timeout(
             Duration::from_secs(1),
-            client.get_full_block_range_with_optional_access_lists(header.hash(), 3),
+            client.get_full_block_range_with_optional_access_lists(header.num_hash(), 3),
         )
         .await
-        .expect("range request should complete without access lists");
+        .expect("range request should complete without access lists")
+        .unwrap();
 
         assert_eq!(blocks.len(), 3);
         assert_eq!(range_access_lists(&blocks), vec![None; blocks.len()]);
@@ -2072,10 +2124,11 @@ mod tests {
 
         let blocks = timeout(
             Duration::from_secs(1),
-            client.get_full_block_range_with_optional_access_lists(header.hash(), 3),
+            client.get_full_block_range_with_optional_access_lists(header.num_hash(), 3),
         )
         .await
-        .expect("range request should complete without access lists");
+        .expect("range request should complete without access lists")
+        .unwrap();
 
         assert_eq!(blocks.len(), 3);
         assert_eq!(range_access_lists(&blocks), vec![None; blocks.len()]);
@@ -2094,10 +2147,11 @@ mod tests {
 
         let blocks = timeout(
             Duration::from_secs(1),
-            client.get_full_block_range_with_optional_access_lists(header.hash(), 3),
+            client.get_full_block_range_with_optional_access_lists(header.num_hash(), 3),
         )
         .await
-        .expect("range request should complete without access lists");
+        .expect("range request should complete without access lists")
+        .unwrap();
 
         assert_eq!(blocks.len(), 3);
         assert_eq!(range_access_lists(&blocks), vec![None; blocks.len()]);
@@ -2118,10 +2172,11 @@ mod tests {
 
         let blocks = timeout(
             Duration::from_secs(1),
-            client.get_full_block_range_with_optional_access_lists(header.hash(), 3),
+            client.get_full_block_range_with_optional_access_lists(header.num_hash(), 3),
         )
         .await
-        .expect("range request should complete without unvalidated access lists");
+        .expect("range request should complete without unvalidated access lists")
+        .unwrap();
 
         assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[1].block().hash(), second_hash);
@@ -2136,14 +2191,14 @@ mod tests {
         let consensus = reth_consensus::test_utils::TestConsensus::default();
         consensus.set_fail_validation(true);
         let client = FullBlockClient::new(client, Arc::new(consensus));
-        let mut request = client.get_full_block_range(header.hash(), 3);
+        let mut request = client.get_full_block_range(header.num_hash(), 3);
         let headers = client
             .client
             .get_headers(HeadersRequest::falling(header.hash().into(), 3))
             .await
             .unwrap();
 
-        request.on_headers_response(headers);
+        request.on_headers_response(headers).unwrap();
 
         assert!(request.headers.is_empty());
         assert!(request.pending_headers.is_empty());
@@ -2156,28 +2211,56 @@ mod tests {
         let (header, _) = insert_headers_into_client(&client, 0..3);
         let consensus = Arc::new(reth_consensus::test_utils::TestConsensus::default());
         let client = FullBlockClient::new(client, consensus.clone());
-        let mut request = client.get_full_block_range(header.hash(), 3);
+        let mut request = client.get_full_block_range(header.num_hash(), 3);
 
         let first = client
             .client
             .get_headers(HeadersRequest::falling(header.hash().into(), 1))
             .await
             .unwrap();
-        request.on_headers_response(first);
+        request.on_headers_response(first).unwrap();
         assert_eq!(request.headers.len(), 1);
 
         // a single-header continuation is only checked against its parent at the boundary.
         let parent_request = HeadersRequest::falling(header.parent_hash.into(), 1);
         consensus.set_fail_header_against_parent(true);
         request
-            .on_headers_response(client.client.get_headers(parent_request.clone()).await.unwrap());
+            .on_headers_response(client.client.get_headers(parent_request.clone()).await.unwrap())
+            .unwrap();
         assert_eq!(request.headers.len(), 1);
         // the peer served the requested parent, so it is not penalized for the invalid chain.
         assert_eq!(client.client.bad_messages(), 0);
 
         consensus.set_fail_header_against_parent(false);
-        request.on_headers_response(client.client.get_headers(parent_request).await.unwrap());
+        request
+            .on_headers_response(client.client.get_headers(parent_request).await.unwrap())
+            .unwrap();
         assert_eq!(request.headers.len(), 2);
         assert_eq!(request.headers[1].hash(), header.parent_hash);
+    }
+
+    #[tokio::test]
+    async fn download_full_block_range_rejects_wrong_start_number() {
+        let client = TestFullBlockClient::default();
+        let (header, _) = insert_headers_into_client(&client, 0..5);
+        let client = SingleHeaderClient {
+            inner: client,
+            max_header_requests: 1,
+            header_requests: Arc::default(),
+        };
+        let header_requests = Arc::clone(&client.header_requests);
+        let client = FullBlockClient::test_client(client);
+
+        // a buffered child claiming a higher number sizes the range past the start header.
+        let start = BlockNumHash::new(header.number + 7, header.hash());
+        let mismatch = timeout(Duration::from_secs(1), client.get_full_block_range(start, 1000))
+            .await
+            .unwrap()
+            .unwrap_err();
+
+        assert_eq!(mismatch.header, header);
+        // the range ends on the first reply instead of requesting the impossible remainder.
+        assert_eq!(header_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(client.client.inner.bad_messages(), 0);
     }
 }

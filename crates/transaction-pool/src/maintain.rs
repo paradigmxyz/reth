@@ -1,7 +1,7 @@
 //! Support for maintaining the state of the transaction pool
 
 use crate::{
-    blobstore::{BlobStoreCanonTracker, BlobStoreUpdates},
+    blobstore::{BlobStoreCanonTracker, BlobStoreUpdates, PooledBlobSidecar},
     error::PoolError,
     metrics::MaintainPoolMetrics,
     traits::{CanonicalStateUpdate, EthPoolTransaction, TransactionPool, TransactionPoolExt},
@@ -410,20 +410,20 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                     .filter_map(|(signer, tx)| {
                         let tx = tx.clone().with_signer(*signer);
                         if tx.is_eip4844() {
-                            // reorged blobs no longer include the blob, which is necessary for
-                            // validating the transaction. Even though the transaction could have
-                            // been validated previously, we still need the blob in order to
-                            // accurately set the transaction's
-                            // encoded-length which is propagated over the network.
-                            pool.get_blob(*tx.tx_hash())
-                                .ok()
-                                .flatten()
-                                .map(Arc::unwrap_or_clone)
-                                .and_then(|sidecar| {
-                                    <P as TransactionPool>::Transaction::try_from_eip4844(
-                                        tx, sidecar,
-                                    )
-                                })
+                            // Restore the sidecar stripped by the block so validation and gossip
+                            // use the actual blob data, encoded length and availability.
+                            let hash = *tx.tx_hash();
+                            if let Some(sidecar) = blob_store.get(hash).ok()? {
+                                return P::Transaction::try_from_eip4844(
+                                    tx,
+                                    Arc::unwrap_or_clone(sidecar),
+                                )
+                            }
+                            let cells = blob_store.get_cell_sidecar(hash).ok()??;
+                            let sample = PooledBlobSidecar::from_cells(cells);
+                            let mut tx =
+                                P::Transaction::try_from_eip4844(tx, sample.sidecar().clone())?;
+                            tx.set_blob_sidecar(sample).then_some(tx)
                         } else {
                             <P as TransactionPool>::Transaction::try_from_consensus(tx).ok()
                         }
@@ -792,16 +792,18 @@ pub async fn backup_local_transactions_task<P>(
 mod tests {
     use super::*;
     use crate::{
-        blobstore::InMemoryBlobStore,
+        blobstore::{BlobStore, BlobTransactionCellSidecar, DiskFileBlobStore, InMemoryBlobStore},
         error::{InvalidPoolTransactionError, PoolErrorKind},
-        test_utils::TransactionBuilder,
+        test_utils::{blob_tx_without_blobs, TransactionBuilder},
         validate::EthTransactionValidatorBuilder,
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin,
     };
     use alloy_consensus::Header;
-    use alloy_eips::{eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M, eip2718::Decodable2718};
+    use alloy_eips::{
+        eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M, eip2718::Decodable2718, eip7594::BlobCellMask,
+    };
     use alloy_primitives::{address, hex, B256, U256};
-    use reth_ethereum_primitives::{Block, PooledTransactionVariant};
+    use reth_ethereum_primitives::{Block, BlockBody, PooledTransactionVariant};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_execution_types::Chain;
     use reth_fs_util as fs;
@@ -933,6 +935,71 @@ mod tests {
         let hash = *transaction.hash();
         let added = txpool.add_transaction(TransactionOrigin::External, transaction).await.unwrap();
         assert_eq!(added.hash, hash);
+    }
+
+    #[tokio::test]
+    async fn reorg_reinserts_a_sample_with_its_stored_mask() {
+        let (transaction, all_cells) = blob_tx_without_blobs(1);
+        let hash = *transaction.hash();
+        let sender = transaction.sender();
+        let mask = BlobCellMask::from_bits(1 | 1 << 100);
+        let sample = BlobTransactionCellSidecar::new(
+            all_cells.commitments().to_vec(),
+            all_cells.proofs().to_vec(),
+            all_cells.matching_cells(mask).unwrap(),
+            mask,
+        )
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let blob_store = DiskFileBlobStore::open(dir.path(), Default::default()).unwrap();
+        blob_store.insert_cells(hash, sample).unwrap();
+
+        let provider = MockEthProvider::default().with_genesis_block();
+        provider.add_account(sender, ExtendedAccount::new(0, U256::MAX));
+        let validator =
+            EthTransactionValidatorBuilder::new(provider.clone(), EthEvmConfig::mainnet())
+                .set_cancun(true)
+                .set_osaka(true)
+                .build::<EthPooledTransaction, _>(blob_store.clone());
+        let pool =
+            Pool::new(validator, CoinbaseTipOrdering::default(), blob_store, Default::default());
+
+        let header =
+            Header { number: 1, gas_limit: ETHEREUM_BLOCK_GAS_LIMIT_30M, ..Default::default() };
+        let old = RecoveredBlock::new_sealed(
+            SealedBlock::from_sealed_parts(
+                SealedHeader::new(header.clone(), B256::random()),
+                BlockBody {
+                    transactions: vec![transaction.clone_into_consensus().into_inner()],
+                    ..Default::default()
+                },
+            ),
+            vec![sender],
+        );
+        let new = RecoveredBlock::new_sealed(
+            SealedBlock::from_sealed_parts(
+                SealedHeader::new(header, B256::random()),
+                BlockBody::default(),
+            ),
+            Vec::new(),
+        );
+        let event: CanonStateNotification = CanonStateNotification::Reorg {
+            old: Arc::new(Chain::new(vec![old], Default::default(), Default::default())),
+            new: Arc::new(Chain::new(vec![new], Default::default(), Default::default())),
+        };
+        let maintain = maintain_transaction_pool(
+            provider,
+            pool.clone(),
+            futures::stream::iter([event]),
+            Runtime::test(),
+            MaintainPoolConfig::default(),
+        );
+        time::timeout(Duration::from_secs(10), maintain).await.unwrap();
+
+        let reinserted = pool.get(&hash).expect("sampled transaction should be reinserted");
+        assert_eq!(reinserted.transaction.blob_cell_availability().unwrap().get(), mask);
+        assert!(pool.get_blob(hash).unwrap().is_none());
     }
 
     #[test]

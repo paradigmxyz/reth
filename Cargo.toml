@@ -580,6 +580,9 @@ futures-util = { version = "0.3", default-features = false }
 hyper = "1.9"
 hyper-util = "0.1.5"
 pin-project = "1.1.12"
+# FIXME: rustls >=0.23.48 offers X25519MLKEM768 first, but it only prefers post-quantum key
+# exchange and falls back to classical groups. Revisit key share selection (and requiring PQ)
+# once https://github.com/rustls/rustls/pull/3498 lands.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 tracing-futures = "0.2"
 tower = "0.5"
