@@ -17,16 +17,15 @@ use reth_db_common::DbTool;
 use reth_primitives_traits::Account;
 use reth_provider::{
     providers::{BlockchainProvider, ProviderNodeTypes},
-    DatabaseProviderRO, ProviderError, PruneCheckpointReader, StaticFileProviderFactory,
+    DatabaseProviderRO, PruneCheckpointReader, StaticFileProviderFactory,
 };
 use reth_prune_types::PruneSegment;
 use reth_stages_types::StageId;
 use reth_storage_api::{
-    BlockNumReader, StageCheckpointReader, StateProvider, StateProviderFactory,
-    StorageSettingsCache,
+    BlockNumReader, StageCheckpointReader, StateProviderFactory, StorageSettingsCache,
 };
 use reth_tasks::spawn_scoped_thread;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use tracing::info;
 
 /// Log progress every 30 seconds
@@ -147,13 +146,6 @@ impl Command {
         let address = self.address;
         let provider = BlockchainProvider::new(tool.provider_factory.clone())?
             .history_by_block_number(block)?;
-        let db = tool.provider_factory.provider()?;
-        // RocksDB can already have pruned slots while MDBX still shows no prune checkpoint.
-        if db.cached_storage_settings().storage_v2 {
-            let entries = self.read_staticfile_storage(&db, block)?;
-            // A scan served entirely from static files must still surface an expired MDBX view.
-            return Ok((provider.basic_account(&address)?, entries));
-        }
         let account = provider.basic_account(&address)?;
         let mut entries = Vec::new();
         let mut scanned = 0usize;
@@ -179,39 +171,38 @@ impl Command {
             Ok(entries.len() < self.limit)
         };
 
-        if storage_history_index_usable(&db, block)? {
-            visit_indexed_storage_keys(&db, address, read_slot)?;
+        let mut keys = BTreeSet::new();
+        if tool.provider_factory.cached_storage_settings().storage_v2 {
+            self.collect_staticfile_storage_keys(tool, address, &mut keys)?;
         } else {
-            let mut keys = BTreeSet::new();
+            let db = tool.provider_factory.provider()?;
+            if storage_history_index_usable(&db, block)? {
+                visit_indexed_storage_keys(&db, address, read_slot)?;
+                return Ok((account, entries));
+            }
+            drop(db);
             self.collect_mdbx_storage_keys_parallel(tool, address, &mut keys)?;
-            for key in keys {
-                if !read_slot(key)? {
-                    break;
-                }
+        }
+        for key in keys {
+            if !read_slot(key)? {
+                break;
             }
         }
 
         Ok((account, entries))
     }
 
-    /// Reads historical slot values from the storage v2 changesets.
-    fn read_staticfile_storage<N: ProviderNodeTypes>(
+    /// Collects storage keys from static file StorageChangeSets (storage_v2).
+    fn collect_staticfile_storage_keys<N: ProviderNodeTypes>(
         &self,
-        db: &DatabaseProviderRO<N::DB, N>,
-        block: BlockNumber,
-    ) -> eyre::Result<StorageSlots> {
-        let address = self.address;
-        let tip = db.best_block_number()?;
-        // Execution can advance after the account's historical view opens. In that case the
-        // flat storage in this transaction includes writes beyond the end of the changeset scan.
-        if db
-            .get_stage_checkpoint(StageId::Execution)?
-            .is_some_and(|execution| execution.block_number > tip)
-        {
-            return Err(ProviderError::StateUnavailableDuringSync.into())
-        }
+        tool: &DbTool<N>,
+        address: Address,
+        keys: &mut BTreeSet<B256>,
+    ) -> eyre::Result<()> {
+        let tip = tool.provider_factory.provider()?.best_block_number()?;
+
         if tip == 0 {
-            return Ok(Vec::new());
+            return Ok(());
         }
 
         info!(
@@ -221,8 +212,7 @@ impl Command {
             "Scanning static file storage changesets"
         );
 
-        let mut slots = BTreeMap::new();
-        let static_file_provider = db.static_file_provider();
+        let static_file_provider = tool.provider_factory.static_file_provider();
         let walker = static_file_provider.walk_storage_changeset_range(0..=tip);
 
         let mut total_scanned = 0usize;
@@ -233,11 +223,7 @@ impl Command {
             total_scanned += 1;
 
             if block_addr.address() == address {
-                // The first write after the requested block carries its value at that block.
-                let before = slots.entry(storage_entry.key).or_insert(None);
-                if block_addr.block_number() > block && before.is_none() {
-                    *before = Some(storage_entry.value);
-                }
+                keys.insert(storage_entry.key);
             }
 
             if last_log.elapsed() >= LOG_INTERVAL {
@@ -245,7 +231,7 @@ impl Command {
                     target: "reth::cli",
                     address = %address,
                     entries_scanned = total_scanned,
-                    unique_keys = slots.len(),
+                    unique_keys = keys.len(),
                     "Scanning static file storage changesets"
                 );
                 last_log = Instant::now();
@@ -256,25 +242,11 @@ impl Command {
             target: "reth::cli",
             address = %address,
             total_entries = total_scanned,
-            unique_keys = slots.len(),
+            unique_keys = keys.len(),
             "Finished static file storage changeset scan"
         );
 
-        let latest = db.latest();
-        let mut entries = Vec::new();
-        for (key, before) in slots {
-            let value = match before {
-                Some(value) => value,
-                None => latest.storage(address, key)?.unwrap_or_default(),
-            };
-            if !value.is_zero() {
-                entries.push((key, value));
-            }
-            if entries.len() >= self.limit {
-                break;
-            }
-        }
-        Ok(entries)
+        Ok(())
     }
 
     /// Collects storage keys from MDBX StorageChangeSets using parallel block range scanning.
@@ -343,6 +315,8 @@ impl Command {
 
                             // Open a new read transaction for this chunk
                             tool.provider_factory.db_ref().view(|tx| {
+                                tx.disable_long_read_transaction_safety();
+
                                 let mut changeset_cursor =
                                     tx.cursor_read::<tables::StorageChangeSets>()?;
                                 let start_key =
@@ -529,18 +503,14 @@ mod tests {
     use super::*;
     use alloy_consensus::{Block, EthereumTxEnvelope, Header, TxEip4844};
     use alloy_primitives::address;
-    use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
-    use reth_db_api::{
-        models::StorageBeforeTx, transaction::DbTxMut, BlockNumberList, RawKey, RawValue,
-    };
-    use reth_primitives_traits::{Block as _, StorageEntry};
+    use reth_db_api::{transaction::DbTxMut, BlockNumberList, RawKey, RawValue};
+    use reth_primitives_traits::Block as _;
     use reth_provider::{
-        test_utils::create_test_provider_factory, BlockWriter, DatabaseProviderRW,
-        RocksDBProviderFactory, StageCheckpointWriter, StaticFileWriter,
+        test_utils::create_test_provider_factory, BlockWriter, DatabaseProviderRW, ProviderError,
+        StageCheckpointWriter,
     };
     use reth_prune_types::PruneCheckpoint;
     use reth_stages_types::StageCheckpoint;
-    use reth_static_file_types::StaticFileSegment;
     use reth_storage_api::{PruneCheckpointWriter, StorageSettings};
 
     #[test]
@@ -685,44 +655,6 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    fn v2_storage_survives_pruned_index_before_checkpoint() -> eyre::Result<()> {
-        let factory = create_test_provider_factory();
-        factory.set_storage_settings_cache(StorageSettings::v2());
-        let address = Address::with_last_byte(1);
-        let stable = B256::with_last_byte(1);
-        let changed = B256::with_last_byte(2);
-        let change = |key, value| StorageBeforeTx { address, key, value: U256::from(value) };
-        let rw = factory.provider_rw()?;
-        insert_blocks(&*rw, 3)?;
-        let files = factory.static_file_provider();
-        let mut writer = files.latest_writer(StaticFileSegment::StorageChangeSets)?;
-        for (number, changes) in [
-            (0, vec![]),
-            (1, vec![change(stable, 0), change(changed, 0)]),
-            (2, vec![change(changed, 4)]),
-            (3, vec![change(changed, 5)]),
-        ] {
-            writer.append_storage_changeset(changes, number)?;
-        }
-        writer.commit()?;
-        drop(writer);
-        rw.tx_ref().put::<tables::HashedStorages>(
-            keccak256(address),
-            StorageEntry::new(keccak256(stable), U256::from(3)),
-        )?;
-        // The old slot has lost its only shard. A later write keeps the index nonempty.
-        rw.rocksdb_provider().put::<tables::StoragesHistory>(
-            StorageShardedKey::last(address, changed),
-            &BlockNumberList::new_pre_sorted([2, 3]),
-        )?;
-        seed_history(rw, 3, [])?;
-        let cmd = Command::try_parse_from(["state", &address.to_string(), "--block", "1"])?;
-        let (_, entries) = cmd.read_historical(&DbTool::new(factory)?, 1)?;
-        assert_eq!(entries, [(stable, U256::from(3)), (changed, U256::from(4))]);
-        Ok(())
-    }
-
-    #[reth_concurrency::test]
     fn syncing_skips_storage_history_scan() -> eyre::Result<()> {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v1());
@@ -738,63 +670,6 @@ mod tests {
             matches!(error.downcast_ref(), Some(ProviderError::StateUnavailableDuringSync)),
             "{error}"
         );
-        Ok(())
-    }
-
-    #[reth_concurrency::test]
-    fn v2_rejects_execution_advancing_between_readers() -> eyre::Result<()> {
-        let factory = create_test_provider_factory();
-        factory.set_storage_settings_cache(StorageSettings::v2());
-        let address = Address::with_last_byte(1);
-        let key = B256::with_last_byte(2);
-        let rw = factory.provider_rw()?;
-        insert_blocks(&*rw, 2)?;
-        rw.tx_ref().put::<tables::HashedAccounts>(
-            keccak256(address),
-            Account { nonce: 1, ..Default::default() },
-        )?;
-        rw.get_static_file_writer(0, StaticFileSegment::StorageChangeSets)?
-            .append_storage_changeset(vec![], 0)?;
-        rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(1))?;
-        rw.commit()?;
-
-        let writer = factory.clone();
-        let execute_block = move |block: u64| -> eyre::Result<()> {
-            let rw = writer.provider_rw()?;
-            let before = StorageBeforeTx { address, key, value: U256::from(block - 1) };
-            rw.get_static_file_writer(block, StaticFileSegment::StorageChangeSets)?
-                .append_storage_changeset(vec![before], block)?;
-            rw.tx_ref().delete::<tables::HashedStorages>(keccak256(address), None)?;
-            rw.tx_ref().put::<tables::HashedStorages>(
-                keccak256(address),
-                StorageEntry::new(keccak256(key), U256::from(block)),
-            )?;
-            rw.save_stage_checkpoint(StageId::Execution, StageCheckpoint::new(block))?;
-            Ok(rw.commit()?)
-        };
-        execute_block(1)?;
-        let tool = DbTool::new(factory.clone())?;
-        let cmd = Command::try_parse_from(["state", &address.to_string(), "--block", "1"])?;
-        let opened = AtomicUsize::new(0);
-        factory.db_ref().set_post_transaction_hook(Box::new(move || {
-            // The first read initializes BlockchainProvider. The second pins historical state.
-            if opened.fetch_add(1, Ordering::Relaxed) == 1 {
-                execute_block(2).unwrap();
-            }
-        }));
-        let result = cmd.read_historical(&tool, 1);
-        factory.db_ref().set_post_transaction_hook(Box::new(|| ()));
-        let error = result.unwrap_err();
-        assert!(
-            matches!(error.downcast_ref(), Some(ProviderError::StateUnavailableDuringSync)),
-            "{error}"
-        );
-
-        let rw = factory.provider_rw()?;
-        rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(2))?;
-        rw.commit()?;
-        let (_, entries) = cmd.read_historical(&tool, 1)?;
-        assert_eq!(entries, [(key, U256::from(1))]);
         Ok(())
     }
 }
