@@ -47,6 +47,8 @@ pub struct TaskDownloader<H: Sealable> {
     to_downloader: UnboundedSender<DownloaderUpdates<H>>,
     // Whether the task's downloader received the header of the current sync target.
     has_sync_target_header: Arc<AtomicBool>,
+    // The last sync target sent to the task.
+    sync_target: Option<SyncTarget>,
 }
 
 // === impl TaskDownloader ===
@@ -74,19 +76,20 @@ impl<H: Sealable + Send + Sync + Unpin + 'static> TaskDownloader<H> {
             from_downloader: ReceiverStream::new(headers_rx),
             to_downloader,
             has_sync_target_header,
+            sync_target: None,
         }
     }
 
-    // Sends a sync target change with a fresh results channel, dropping every result still
-    // queued for the old target.
-    fn send_target_update(
-        &mut self,
-        update: impl FnOnce(HeadersSender<H>) -> DownloaderUpdates<H>,
-    ) {
+    // Replaces the results channel if `target` is new, dropping every result still queued for the
+    // old one, and returns the sender for the task. The downloader keeps the progress of an
+    // unchanged target, so its results are kept too.
+    fn replace_results(&mut self, target: &SyncTarget) -> Option<HeadersSender<H>> {
+
+        self.sync_target = Some(target.clone());
         let (headers_tx, headers_rx) = mpsc::channel(HEADERS_TASK_BUFFER_SIZE);
         self.from_downloader = ReceiverStream::new(headers_rx);
         self.has_sync_target_header.store(false, Ordering::Release);
-        let _ = self.to_downloader.send(update(headers_tx));
+        Some(headers_tx)
     }
 }
 
@@ -94,9 +97,8 @@ impl<H: Sealable + Debug + Send + Sync + Unpin + 'static> HeaderDownloader for T
     type Header = H;
 
     fn update_sync_gap(&mut self, head: SealedHeader<H>, target: SyncTarget) {
-        self.send_target_update(|headers_tx| {
-            DownloaderUpdates::UpdateSyncGap(head, target, headers_tx)
-        });
+        let headers_tx = self.replace_results(&target);
+        let _ = self.to_downloader.send(DownloaderUpdates::UpdateSyncGap(head, target, headers_tx));
     }
 
     fn update_local_head(&mut self, head: SealedHeader<H>) {
@@ -104,9 +106,8 @@ impl<H: Sealable + Debug + Send + Sync + Unpin + 'static> HeaderDownloader for T
     }
 
     fn update_sync_target(&mut self, target: SyncTarget) {
-        self.send_target_update(|headers_tx| {
-            DownloaderUpdates::UpdateSyncTarget(target, headers_tx)
-        });
+        let headers_tx = self.replace_results(&target);
+        let _ = self.to_downloader.send(DownloaderUpdates::UpdateSyncTarget(target, headers_tx));
     }
 
     fn set_batch_size(&mut self, limit: usize) {
@@ -155,14 +156,18 @@ impl<T: HeaderDownloader> Future for SpawnedDownloader<T> {
                     Poll::Ready(Some(update)) => match update {
                         DownloaderUpdates::UpdateSyncGap(head, target, headers_tx) => {
                             this.downloader.update_sync_gap(head, target);
-                            this.headers_tx = PollSender::new(headers_tx);
+                            if let Some(headers_tx) = headers_tx {
+                                this.headers_tx = PollSender::new(headers_tx);
+                            }
                         }
                         DownloaderUpdates::UpdateLocalHead(head) => {
                             this.downloader.update_local_head(head);
                         }
                         DownloaderUpdates::UpdateSyncTarget(target, headers_tx) => {
                             this.downloader.update_sync_target(target);
-                            this.headers_tx = PollSender::new(headers_tx);
+                            if let Some(headers_tx) = headers_tx {
+                                this.headers_tx = PollSender::new(headers_tx);
+                            }
                         }
                         DownloaderUpdates::SetBatchSize(limit) => {
                             this.downloader.set_batch_size(limit);
@@ -195,9 +200,9 @@ impl<T: HeaderDownloader> Future for SpawnedDownloader<T> {
 /// Commands delegated to the spawned [`HeaderDownloader`]
 #[derive(Debug)]
 enum DownloaderUpdates<H: Sealable> {
-    UpdateSyncGap(SealedHeader<H>, SyncTarget, HeadersSender<H>),
+    UpdateSyncGap(SealedHeader<H>, SyncTarget, Option<HeadersSender<H>>),
     UpdateLocalHead(SealedHeader<H>),
-    UpdateSyncTarget(SyncTarget, HeadersSender<H>),
+    UpdateSyncTarget(SyncTarget, Option<HeadersSender<H>>),
     SetBatchSize(usize),
 }
 
@@ -230,6 +235,8 @@ mod tests {
         served: HashSet<B256>,
         // Whether peers serve the header of the current target.
         has_target_header: bool,
+        // The current target: setting it again keeps its results, like the real downloader.
+        target: Option<B256>,
         // Notified after each yielded result.
         yielded: Arc<Notify>,
     }
@@ -241,6 +248,9 @@ mod tests {
 
         fn update_sync_target(&mut self, target: SyncTarget) {
             let SyncTarget::Tip(tip) = target else { panic!("the tests sync to a tip") };
+            if self.target.replace(tip) == Some(tip) {
+                return
+            }
             self.results = self.scripts.get(&tip).cloned().unwrap_or_default();
             self.has_target_header = self.served.contains(&tip);
         }
@@ -328,9 +338,13 @@ mod tests {
         // the error for the old target is queued before the target changes
         downloader.update_sync_gap(head.clone(), SyncTarget::Tip(old_target.hash()));
         yielded.notified().await;
-        downloader.update_sync_gap(head, SyncTarget::Tip(new_target.hash()));
+        downloader.update_sync_gap(head.clone(), SyncTarget::Tip(new_target.hash()));
+        yielded.notified().await;
 
-        assert_eq!(downloader.next().await.unwrap().unwrap(), vec![new_target]);
+        // setting the same target again keeps the batch queued for it
+        downloader.update_sync_gap(head, SyncTarget::Tip(new_target.hash()));
+        let next = tokio::time::timeout(Duration::from_secs(10), downloader.next()).await;
+        assert_eq!(next.expect("the queued batch arrives").unwrap().unwrap(), vec![new_target]);
     }
 
     // The target header is only reported for the current target, not for one the task had before.
