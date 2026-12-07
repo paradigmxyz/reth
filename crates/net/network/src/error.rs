@@ -65,7 +65,7 @@ pub enum NetworkError {
     DnsResolver(#[from] NetError),
     /// The configured hello message cannot be used for sessions.
     #[error("invalid local hello message")]
-    InvalidHello(#[source] P2PHandshakeError),
+    InvalidHello(#[from] P2PHandshakeError),
 }
 
 impl NetworkError {
