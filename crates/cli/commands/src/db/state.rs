@@ -17,7 +17,7 @@ use reth_db_common::DbTool;
 use reth_primitives_traits::Account;
 use reth_provider::{
     providers::{BlockchainProvider, ProviderNodeTypes},
-    DatabaseProviderRO, PruneCheckpointReader, StaticFileProviderFactory,
+    DatabaseProviderRO, ProviderError, PruneCheckpointReader, StaticFileProviderFactory,
 };
 use reth_prune_types::PruneSegment;
 use reth_stages_types::StageId;
@@ -202,6 +202,14 @@ impl Command {
     ) -> eyre::Result<StorageSlots> {
         let address = self.address;
         let tip = db.best_block_number()?;
+        // Execution can advance after the account's historical view opens. In that case the
+        // flat storage in this transaction includes writes beyond the end of the changeset scan.
+        if db
+            .get_stage_checkpoint(StageId::Execution)?
+            .is_some_and(|execution| execution.block_number > tip)
+        {
+            return Err(ProviderError::StateUnavailableDuringSync.into())
+        }
         if tip == 0 {
             return Ok(Vec::new());
         }
@@ -521,12 +529,13 @@ mod tests {
     use super::*;
     use alloy_consensus::{Block, EthereumTxEnvelope, Header, TxEip4844};
     use alloy_primitives::address;
+    use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
     use reth_db_api::{
         models::StorageBeforeTx, transaction::DbTxMut, BlockNumberList, RawKey, RawValue,
     };
     use reth_primitives_traits::{Block as _, StorageEntry};
     use reth_provider::{
-        test_utils::create_test_provider_factory, BlockWriter, DatabaseProviderRW, ProviderError,
+        test_utils::create_test_provider_factory, BlockWriter, DatabaseProviderRW,
         RocksDBProviderFactory, StageCheckpointWriter, StaticFileWriter,
     };
     use reth_prune_types::PruneCheckpoint;
@@ -729,6 +738,63 @@ mod tests {
             matches!(error.downcast_ref(), Some(ProviderError::StateUnavailableDuringSync)),
             "{error}"
         );
+        Ok(())
+    }
+
+    #[reth_concurrency::test]
+    fn v2_rejects_execution_advancing_between_readers() -> eyre::Result<()> {
+        let factory = create_test_provider_factory();
+        factory.set_storage_settings_cache(StorageSettings::v2());
+        let address = Address::with_last_byte(1);
+        let key = B256::with_last_byte(2);
+        let rw = factory.provider_rw()?;
+        insert_blocks(&*rw, 2)?;
+        rw.tx_ref().put::<tables::HashedAccounts>(
+            keccak256(address),
+            Account { nonce: 1, ..Default::default() },
+        )?;
+        rw.get_static_file_writer(0, StaticFileSegment::StorageChangeSets)?
+            .append_storage_changeset(vec![], 0)?;
+        rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(1))?;
+        rw.commit()?;
+
+        let writer = factory.clone();
+        let execute_block = move |block: u64| -> eyre::Result<()> {
+            let rw = writer.provider_rw()?;
+            let before = StorageBeforeTx { address, key, value: U256::from(block - 1) };
+            rw.get_static_file_writer(block, StaticFileSegment::StorageChangeSets)?
+                .append_storage_changeset(vec![before], block)?;
+            rw.tx_ref().delete::<tables::HashedStorages>(keccak256(address), None)?;
+            rw.tx_ref().put::<tables::HashedStorages>(
+                keccak256(address),
+                StorageEntry::new(keccak256(key), U256::from(block)),
+            )?;
+            rw.save_stage_checkpoint(StageId::Execution, StageCheckpoint::new(block))?;
+            Ok(rw.commit()?)
+        };
+        execute_block(1)?;
+        let tool = DbTool::new(factory.clone())?;
+        let cmd = Command::try_parse_from(["state", &address.to_string(), "--block", "1"])?;
+        let opened = AtomicUsize::new(0);
+        factory.db_ref().set_post_transaction_hook(Box::new(move || {
+            // The first read initializes BlockchainProvider. The second pins historical state.
+            if opened.fetch_add(1, Ordering::Relaxed) == 1 {
+                execute_block(2).unwrap();
+            }
+        }));
+        let result = cmd.read_historical(&tool, 1);
+        factory.db_ref().set_post_transaction_hook(Box::new(|| ()));
+        let error = result.unwrap_err();
+        assert!(
+            matches!(error.downcast_ref(), Some(ProviderError::StateUnavailableDuringSync)),
+            "{error}"
+        );
+
+        let rw = factory.provider_rw()?;
+        rw.save_stage_checkpoint(StageId::Finish, StageCheckpoint::new(2))?;
+        rw.commit()?;
+        let (_, entries) = cmd.read_historical(&tool, 1)?;
+        assert_eq!(entries, [(key, U256::from(1))]);
         Ok(())
     }
 }
