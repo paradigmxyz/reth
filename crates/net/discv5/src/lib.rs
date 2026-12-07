@@ -289,8 +289,20 @@ impl Discv5 {
             discv5::Event::UnverifiableEnr {
                 enr,
                 socket,
-                node_id: _,
+                node_id,
             } => {
+                // `discv5` also emits this event when a peer answers our ENR request with another
+                // node's record. That record's identity is not reachable at the peer's socket.
+                if enr.node_id() != node_id {
+                    debug!(target: "net::discv5",
+                        ?enr,
+                        %socket,
+                        %node_id,
+                        "dropping enr whose node id doesn't match the session's"
+                    );
+                    return None
+                }
+
                 // this branch is semantically similar to branches of
                 // `reth_discv4::DiscoveryUpdate`: `DiscoveryUpdate::Added(_)` and
                 // `DiscoveryUpdate::DiscoveredAtCapacity(_)
@@ -915,6 +927,42 @@ mod test {
             },
             filtered_peer.unwrap().node_record
         )
+    }
+
+    #[test]
+    fn unverifiable_enr_of_another_node_is_dropped() {
+        let discv5 = discv5_noop();
+        let socket: SocketAddr = "104.28.44.25:9000".parse().unwrap();
+        let session_enr = Enr::empty(&CombinedKey::generate_secp256k1()).unwrap();
+        let other_enr = Enr::builder()
+            .ip4(Ipv4Addr::new(203, 0, 113, 7))
+            .udp4(30303)
+            .tcp4(30303)
+            .build(&CombinedKey::generate_secp256k1())
+            .unwrap();
+
+        let foreign = discv5::Event::UnverifiableEnr {
+            enr: other_enr.clone(),
+            socket,
+            node_id: session_enr.node_id(),
+        };
+        assert!(discv5.on_discv5_update(foreign).is_none());
+
+        // A peer behind NAT still gets its session socket as the dial address.
+        let nat = discv5::Event::UnverifiableEnr {
+            enr: other_enr.clone(),
+            socket,
+            node_id: other_enr.node_id(),
+        };
+        assert_eq!(
+            discv5.on_discv5_update(nat).unwrap().node_record,
+            NodeRecord {
+                address: socket.ip(),
+                udp_port: socket.port(),
+                tcp_port: 30303,
+                id: enr_to_discv4_id(&other_enr).unwrap(),
+            }
+        );
     }
 
     #[test]
