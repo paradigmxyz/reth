@@ -292,7 +292,7 @@ where
         let target = self.sync_target();
         let gap = HeaderSyncGap { local_head, target };
         let tip = gap.target.tip();
-        let target_hash = tip.as_hash().filter(|hash| !hash.is_zero());
+        let target_hash = tip.as_hash();
 
         // Nothing to sync
         if gap.is_closed() {
@@ -944,27 +944,52 @@ mod tests {
         assert!(ready.is_err(), "the download must still be waiting");
     }
 
-    /// Each move to a new tip doubles the time until the next one, so a download that is only
-    /// slow gets to deliver its first batch.
+    /// Each move to a new tip doubles the time until the next one, up to five minutes, so a
+    /// download that is only slow gets to deliver its first batch.
     #[tokio::test(start_paused = true)]
     async fn stall_timeout_doubles_after_each_move() {
         let (runner, input, _) = seed_scripted_gap();
-        let tips = [B256::random(), B256::random(), B256::random()];
-        let (tip_tx, tip_rx) = watch::channel(tips[0]);
+        let (tip_tx, tip_rx) = watch::channel(B256::random());
         let mut stage = scripted_stage(&runner, HashMap::default(), tip_rx);
+        // Every stall timer starts a second before the tip moves.
+        wait_pending(&mut stage, input, 1).await;
+
+        for secs in [30, 60, 120, 240, 300, 300] {
+            let tip = B256::random();
+            tip_tx.send_replace(tip);
+            wait_pending(&mut stage, input, secs - 2).await;
+            assert_ne!(stage.downloader.targets.last(), Some(&tip));
+            wait_pending(&mut stage, input, 2).await;
+            assert_eq!(stage.downloader.targets.last(), Some(&tip));
+        }
+    }
+
+    /// A stalled download keeps its target while the tip stays, as there is nothing to move to.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_download_keeps_its_target_while_the_tip_stays() {
+        let (runner, input, _) = seed_scripted_gap();
+        let tip = B256::random();
+        let (_tip_tx, tip_rx) = watch::channel(tip);
+        let mut stage = scripted_stage(&runner, HashMap::default(), tip_rx);
+
+        wait_pending(&mut stage, input, 600).await;
+        assert_eq!(stage.downloader.targets, vec![tip]);
+    }
+
+    /// Until a tip is set there is no target to keep, so the stage takes the first tip at once.
+    #[tokio::test]
+    async fn takes_the_first_tip_without_a_stall() {
+        let (runner, input, gap) = seed_scripted_gap();
+        let target = gap[0].hash();
+        let scripts = HashMap::from([(target, VecDeque::from([gap]))]);
+        let (tip_tx, tip_rx) = watch::channel(B256::ZERO);
+        let mut stage = scripted_stage(&runner, scripts, tip_rx);
         let mut cx = Context::from_waker(Waker::noop());
         assert!(poll_ready(&mut stage, &mut cx, input).is_pending());
 
-        tip_tx.send_replace(tips[1]);
-        wait_pending(&mut stage, input, 31).await;
-        assert_eq!(stage.downloader.targets, tips[..2]);
-
-        // the next move is due 60 seconds after the first
-        tip_tx.send_replace(tips[2]);
-        wait_pending(&mut stage, input, 58).await;
-        assert_eq!(stage.downloader.targets, tips[..2]);
-        wait_pending(&mut stage, input, 2).await;
-        assert_eq!(stage.downloader.targets, tips);
+        tip_tx.send_replace(target);
+        assert_matches!(poll_ready(&mut stage, &mut cx, input), Poll::Ready(Ok(())));
+        assert_eq!(stage.downloader.targets, vec![B256::ZERO, target]);
     }
 
     /// A stalled download that has received headers keeps its target, since the stage could only
