@@ -8961,6 +8961,7 @@ dependencies = [
  "secp256k1 0.33.1",
  "serde",
  "snap",
+ "test-case",
  "test-fuzz",
  "thiserror 2.0.21",
  "tokio",

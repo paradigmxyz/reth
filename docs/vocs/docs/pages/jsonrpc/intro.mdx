@@ -99,6 +99,12 @@ Alternatively, if you want to allow any domain, you can pass `*`:
 reth node --http --http.corsdomain "*"
 ```
 
+On a loopback address, which is the default, the HTTP server only accepts requests whose `Host` is `localhost` or an IP address. If clients or a reverse proxy reach it under another name, such as `host.docker.internal`, list it with `--http.vhosts`, or pass `*` to accept any host. On other addresses the server accepts any host unless `--http.vhosts` is set. The list replaces the default, so include `localhost` if clients still use it:
+
+```bash
+reth node --http --http.vhosts localhost,rpc.mycoolapp.rs
+```
+
 ### WebSockets
 
 WebSockets is a bidirectional transport protocol. Most modern browsers support WebSockets.
