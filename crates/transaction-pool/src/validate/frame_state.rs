@@ -27,7 +27,7 @@ pub struct FrameValidation {
     pub sender_code_hash: Option<B256>,
     /// Account paying for the frame.
     pub payer: Address,
-    /// Maximum balance reservation for the frame.
+    /// Signed maximum fee reserved for the frame, independent of current base fees.
     pub max_cost: U256,
     /// Payer balance at validation time.
     pub payer_balance: U256,

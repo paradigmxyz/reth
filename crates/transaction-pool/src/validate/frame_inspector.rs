@@ -150,7 +150,9 @@ impl FrameValidationInspector {
         allow_empty: bool,
         sender_entry: bool,
     ) -> bool {
-        if host.precompiles().contains(&address) {
+        if host.precompiles().contains(&address) ||
+            (self.current_proof && alloy_eips::eip8141::is_protocol_verifier(address))
+        {
             return true
         }
         self.code.insert(address);
@@ -238,7 +240,9 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
         let target = frame.target_address().unwrap_or(self.sender);
         self.paymaster = (frame.mode == alloy_eips::eip8141::FrameMode::Verify && frame.flags == 1)
             .then_some(target);
-        if !host.precompiles().contains(&target) {
+        if !host.precompiles().contains(&target) &&
+            !(self.current_proof && alloy_eips::eip8141::is_protocol_verifier(target))
+        {
             self.code.insert(target);
         }
         if index >= self.policy.prefix_end {

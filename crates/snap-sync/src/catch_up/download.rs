@@ -4,12 +4,14 @@
 
 use crate::{
     common::DownloadContext, BlockWithAccessListHash, CatchUpProgress, SnapAttemptStore,
-    SnapCatchUpStore, SnapSyncError, SnapWrite,
+    SnapBytecodeStore, SnapCatchUpStore, SnapSyncError, SnapWrite,
 };
 use alloy_eips::eip7928::bal::DecodedBal;
 use reth_db_api::transaction::DbTxMut;
-use reth_downloaders::snap::{BlockAccessListDownloader, BlockAccessListOutcome};
-use reth_eth_wire_types::snap::GetBlockAccessListsMessage;
+use reth_downloaders::snap::{
+    BlockAccessListDownloader, BlockAccessListOutcome, BytecodeDownloader, BytecodeOutcome,
+};
+use reth_eth_wire_types::snap::{GetBlockAccessListsMessage, GetByteCodesMessage};
 use reth_network_p2p::snap::client::SnapClient;
 use reth_network_peers::PeerId;
 use reth_primitives_traits::{AlloyBlockHeader, SealedHeader};
@@ -18,7 +20,7 @@ use reth_storage_api::{
     MetadataWriter, StateWriter,
 };
 use reth_tasks::Runtime;
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 /// Default soft response limit for block access list requests, as EIP-8189 recommends.
 pub const DEFAULT_BAL_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
@@ -104,21 +106,51 @@ where
         }
 
         let blocks = applied.len();
-        let progress = self
-            .context
-            .commit(move |provider| {
-                let mut progress = None;
-                for (block, list) in applied {
-                    progress = Some(provider.commit_block_access_list(
-                        write,
-                        block.block,
-                        block.parent,
-                        list.as_bal(),
-                    )?);
+        let applied = Arc::new(applied);
+        let progress = loop {
+            let lists = Arc::clone(&applied);
+            let result = self
+                .context
+                .commit(move |provider| {
+                    let mut progress = None;
+                    for (block, list) in lists.iter() {
+                        progress = Some(provider.commit_block_access_list(
+                            write,
+                            block.block,
+                            block.parent,
+                            list.as_bal(),
+                        )?);
+                    }
+                    Ok(progress.expect("the applied run is not empty"))
+                })
+                .await;
+            match result {
+                Ok(progress) => break progress,
+                Err(SnapSyncError::MissingCode { hash }) => {
+                    let request = GetByteCodesMessage {
+                        request_id: self.context.next_request_id(),
+                        hashes: vec![hash],
+                        response_bytes: self.context.response_bytes(),
+                    };
+                    let downloader = BytecodeDownloader::new(
+                        self.context.client().clone(),
+                        request,
+                        self.context.runtime().clone(),
+                    )
+                    .expect("one missing adopted code hash");
+                    let codes = match downloader.await? {
+                        BytecodeOutcome::Verified(verified) => verified.into_codes(),
+                        BytecodeOutcome::Unavailable { peer_id } => {
+                            return Ok(CatchUpStep::Unavailable { peer_id })
+                        }
+                    };
+                    self.context
+                        .commit(move |provider| provider.commit_bytecodes(write, codes))
+                        .await?;
                 }
-                Ok(progress.expect("the applied run is not empty"))
-            })
-            .await?;
+                Err(error) => return Err(error),
+            }
+        };
         Ok(CatchUpStep::Applied { progress, blocks })
     }
 
@@ -242,13 +274,13 @@ mod tests {
     use super::*;
     use crate::{
         test_utils::{
-            account, hashed_factory, key, state_root, verified_range, BalChain, ScriptedSnapClient,
-            SnapStateSnapshot,
+            account, byte_codes, hashed_factory, key, state_root, verified_range, BalChain,
+            ScriptedSnapClient, SnapStateSnapshot,
         },
         SnapAccountStore, SnapGeneration,
     };
-    use alloy_eip7928::{AccountChanges, BalanceChange, BlockAccessIndex};
-    use alloy_primitives::{keccak256, Address, B256, U256};
+    use alloy_eip7928::{AccountChanges, BalanceChange, BlockAccessIndex, CodeChange};
+    use alloy_primitives::{bytes, keccak256, Address, B256, U256};
     use reth_db_api::{cursor::DbCursorRO, tables, transaction::DbTx};
     use reth_network_p2p::{error::PeerRequestResult, snap::client::SnapResponse};
     use reth_provider::{
@@ -748,5 +780,56 @@ mod tests {
         let lists: Vec<_> = lists.iter().map(|list| list.as_bal().to_vec()).collect();
         assert_eq!(lists, [credit(10), credit(20), credit(30)]);
         assert_eq!(*client.block_requests(), [hashes.clone(), hashes[1..].to_vec()]);
+    }
+    #[tokio::test]
+    async fn missing_adopted_code_is_fetched_before_the_atomic_batch_is_retried() {
+        let code = bytes!("600100");
+        let hash = keccak256(&code);
+        let source = (1..=u8::MAX)
+            .map(Address::repeat_byte)
+            .find(|address| keccak256(address) > keccak256(CHANGED))
+            .unwrap();
+        let mut adoption = vec![
+            AccountChanges::new(source),
+            AccountChanges::new(CHANGED)
+                .with_code_change(CodeChange::new_hash(BlockAccessIndex::new(1), hash)),
+        ];
+        adoption.sort_by_key(AccountChanges::address);
+        let chain = BalChain::new(PIVOT, [credit(10), adoption]);
+        // The source's range has not been downloaded; the adopter's old range has.
+        let mut initial = accounts();
+        let mut source_account = account(1);
+        source_account.code_hash = hash;
+        initial.push((keccak256(source), source_account));
+        initial.sort_by_key(|(key, _)| *key);
+        let served = initial.iter().position(|(key, _)| *key == keccak256(CHANGED)).unwrap() + 1;
+        assert!(initial[served..].iter().any(|(key, _)| *key == keccak256(source)));
+        let (factory, write) = partially_downloaded(&chain, &initial, served);
+        let mut target = initial.clone();
+        target.iter_mut().find(|(key, _)| *key == keccak256(CHANGED)).unwrap().1.code_hash = hash;
+        target.iter_mut().find(|(key, _)| *key == keccak256(CHANGED)).unwrap().1.balance =
+            U256::from(10);
+        let tip = chain.tip().number;
+        let chain = chain.with_state_roots(&[(tip, state_root(&target))]);
+        chain.replace_after(&factory, PIVOT);
+        let write = advance(&factory, write, &chain, 2, &target);
+        let (client, mut catch_up) = catch_up(
+            [chain.response(1, [Some(1), Some(2)]), byte_codes(2, &[code.clone()])],
+            factory.clone(),
+        );
+        assert_eq!(applied(&mut catch_up, write, PIVOT + 2).await.applied(), chain.tip());
+        assert_eq!(*client.code_requests(), [vec![hash]]);
+        assert_eq!(balance(&factory), U256::from(10));
+        let provider = factory.database_provider_ro().unwrap();
+        assert_eq!(
+            provider
+                .tx_ref()
+                .get::<tables::HashedAccounts>(keccak256(CHANGED))
+                .unwrap()
+                .unwrap()
+                .bytecode_hash,
+            Some(hash)
+        );
+        assert!(provider.tx_ref().get::<tables::Bytecodes>(hash).unwrap().is_some());
     }
 }

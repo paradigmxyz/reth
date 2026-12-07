@@ -178,7 +178,7 @@ where
             }
         }
     }
-    if result.max_cost > payer_balance {
+    if frame.fees.max_fee > payer_balance {
         debug!(
             target: "reth::eip8141::pool",
             ?tx_hash,
@@ -189,8 +189,8 @@ where
         );
         return Err(policy("payer cannot cover maximum transaction cost"))
     }
-    // No canonical runtime is specified by this devnet's reference. Contract pay frames
-    // therefore use the non-canonical one-pending-transaction rule, never a trace exemption.
+    // The reference supplies paymaster source but no pinned runtime build or helper address.
+    // Keep contract pay frames under the non-canonical cap until exact code matching is defined.
     let exclusive_payer = frame.frames[prefix.prefix_end - 1].flags == 1 &&
         payer_code_hash.is_some_and(|hash| hash != alloy_consensus::constants::KECCAK_EMPTY);
     debug!(
@@ -211,7 +211,7 @@ where
         sender_balance: sender.balance,
         sender_code_hash: sender.bytecode_hash,
         payer: result.payer,
-        max_cost: result.max_cost,
+        max_cost: frame.fees.max_fee,
         payer_balance,
         head_hash: head.hash(),
         dependencies,

@@ -754,7 +754,7 @@ mod tests {
         )]);
         let api = mock_frame_eth_api(accounts);
         for state in [None, Some("0x0")] {
-            let mut frame = serde_json::json!({"mode":"0x1", "flags":"0x3", "data":"0x00"});
+            let mut frame = serde_json::json!({"mode":"0x1", "flags":"0x3", "data":"0x"});
             if let Some(state) = state {
                 frame["stateGas"] = state.into();
             }
@@ -794,7 +794,7 @@ mod tests {
         proof.as_object_mut().unwrap().remove("stateGas");
         let request = serde_json::from_value(serde_json::json!({
             "type":"0x6", "from":sender,
-            "frames":[proof, {"mode":"0x1", "flags":"0x3", "data":"0x00"}]
+            "frames":[proof, {"mode":"0x1", "flags":"0x3", "data":"0x"}]
         }))
         .unwrap();
         let filled = api.fill_transaction(request).await.unwrap();
@@ -856,7 +856,7 @@ mod tests {
             "type":"0x6", "from":sender,
             "frames":[
                 proof_request(sender, &[]),
-                {"mode":"0x1", "flags":"0x3", "data":"0x00"},
+                {"mode":"0x1", "flags":"0x3", "data":"0x"},
                 {"mode":"0x2", "target":target},
                 {"mode":"0x2", "target":target, "data":"0x0000000000000000000000000000000000000000000000000000000000000001"}
             ]
@@ -974,7 +974,7 @@ mod tests {
             ExtendedAccount::new(0, U256::MAX),
         )]));
         let request = serde_json::from_value(serde_json::json!({
-            "type":"0x6", "from":address, "frames":[proof_request(address, &[1]), {"mode":"0x1", "flags":"0x3", "data":"0x00"}]
+            "type":"0x6", "from":address, "frames":[proof_request(address, &[1]), {"mode":"0x1", "flags":"0x3", "data":"0x"}]
         }))
         .unwrap();
         assert_eq!(
@@ -993,7 +993,7 @@ mod tests {
         let request: TransactionRequest = serde_json::from_value(serde_json::json!({
             "type":"0x6", "from":address, "chainId":"0x1", "nonce":"0x0",
             "maxFee":"0x0", "maxPriorityFeePerGas":"0x0",
-            "frames":[proof_request(address, &[1; 65]), {"mode":"0x1", "flags":"0x3", "data":"0x00", "executionGas":"0xafc8", "stateGas":"0x0"}]
+            "frames":[proof_request(address, &[1; 65]), {"mode":"0x1", "flags":"0x3", "data":"0x", "executionGas":"0xafc8", "stateGas":"0x0"}]
         }))
         .unwrap();
         let error = api.fill_transaction(request.clone()).await.unwrap_err();
@@ -1019,7 +1019,7 @@ mod tests {
             ExtendedAccount::new(0, U256::MAX),
         )]));
         let request = serde_json::from_value(serde_json::json!({
-            "type":"0x6", "from":address, "frames":[proof_request(address, &[]), {"mode":"0x1", "flags":"0x3", "data":"0x00", "executionGas":"0x0"}]
+            "type":"0x6", "from":address, "frames":[proof_request(address, &[]), {"mode":"0x1", "flags":"0x3", "data":"0x", "executionGas":"0x0"}]
         })).unwrap();
         assert!(matches!(
             api.fill_transaction(request).await.unwrap_err(),

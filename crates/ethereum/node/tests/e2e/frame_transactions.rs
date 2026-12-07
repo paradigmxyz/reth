@@ -60,7 +60,7 @@ fn self_verify_frame() -> Frame {
         mode: FrameMode::Verify,
         flags: 3,
         limits: FrameLimits { execution: VERIFY_GAS, state: 0 },
-        data: Bytes::from_static(&[0]),
+        data: Bytes::new(),
         ..Default::default()
     }
 }
@@ -300,8 +300,8 @@ async fn keyed_nonce_rpc_and_pool_roundtrip() -> eyre::Result<()> {
     let mut claim = signer.address().into_word().to_vec();
     claim.extend_from_slice(&[0; 32]);
     let request = json!({"type":"0x6", "from":signer.address(), "nonceKeys":["0x1", "0x2"],
-        "frames":[{"mode":"0x4", "target":alloy_eips::eip8141::SECP256K1_VERIFIER, "executionGas":"0xc1c", "stateGas":"0x0", "data":Bytes::from(claim)},
-        {"mode":"0x1", "flags":"0x3", "executionGas":"0x2710", "stateGas":"0x2fd00", "data":"0x00"}]});
+        "frames":[{"mode":"0x3", "target":alloy_eips::eip8141::SECP256K1_VERIFIER, "executionGas":"0xc1c", "stateGas":"0x0", "data":Bytes::from(claim)},
+        {"mode":"0x1", "flags":"0x3", "executionGas":"0x2710", "stateGas":"0x2fd00", "data":"0x"}]});
     let filled = rpc("eth_fillTransaction", json!([request.clone()])).await?;
     assert_eq!(filled["tx"]["nonceKeys"], json!(["0x1", "0x2"]));
     assert_eq!(filled["tx"]["nonce"], "0x0");

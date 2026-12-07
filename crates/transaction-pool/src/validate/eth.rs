@@ -2133,7 +2133,7 @@ mod tests {
                 fees: TransactionFees { max_fee: balance, ..Default::default() },
                 ..Default::default()
             };
-            let maximum_cost = U256::from(frame.gas_limit());
+            let maximum_cost = frame.fees.max_fee;
             let encoded_length = frame.eip2718_encoded_length();
             let transaction = EthPooledTransaction::new(
                 alloy_consensus::transaction::Recovered::new_unchecked(
