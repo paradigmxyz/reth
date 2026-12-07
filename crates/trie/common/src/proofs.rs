@@ -678,8 +678,9 @@ fn fill_storage_proofs(
     nodes: &[ProofTrieNode],
     proofs: &mut [StorageProof],
 ) -> Result<(), alloy_rlp::Error> {
-    // For one or two slots, scanning directly is cheaper than building the index.
-    if proofs.len() <= 2 {
+    // For a few slots in a large shared multiproof, scanning avoids a binary search on
+    // every node, most of which belong to other slots.
+    if proofs.len() <= 2 || (proofs.len() <= 4 && nodes.len() >= 128) {
         for proof in proofs {
             let terminal = nodes.iter().find(|node| proof.nibbles.starts_with(&node.path));
             proof.value = storage_value(terminal, &proof.nibbles)?;
@@ -1268,7 +1269,8 @@ mod tests {
     use crate::BranchNodeMasks;
     use alloy_trie::{
         nodes::{BranchNode, ExtensionNode, LeafNode, RlpNode},
-        TrieMask,
+        proof::ProofRetainer,
+        HashBuilder, TrieMask,
     };
 
     #[cfg(feature = "eip1186")]
@@ -2155,5 +2157,30 @@ mod tests {
             proof.account_proof(Address::ZERO, &[second, first, second]).unwrap_err(),
             alloy_rlp::Error::UnexpectedList
         );
+    }
+
+    #[test]
+    fn batched_storage_proofs_match_individual_paths() {
+        let slots = [0, 1, 2, 3, 4].map(B256::with_last_byte);
+        let mut paths = slots.map(|slot| Nibbles::unpack(keccak256(slot)));
+        paths.sort_unstable();
+        let mut builder =
+            HashBuilder::default().with_proof_retainer(ProofRetainer::new(paths.to_vec()));
+        for path in paths {
+            builder.add_leaf(path, &[1]);
+        }
+        builder.root();
+        let nodes = decoded_proof_nodes_to_v2(
+            builder.take_proof_nodes().try_into().unwrap(),
+            &Default::default(),
+        );
+        let proof = DecodedMultiProofV2 {
+            storage_proofs: B256Map::from_iter([(keccak256(Address::ZERO), nodes)]),
+            ..Default::default()
+        };
+        let expected = slots.map(|slot| {
+            proof.account_proof(Address::ZERO, &[slot]).unwrap().storage_proofs.pop().unwrap()
+        });
+        assert_eq!(proof.account_proof(Address::ZERO, &slots).unwrap().storage_proofs, expected);
     }
 }
