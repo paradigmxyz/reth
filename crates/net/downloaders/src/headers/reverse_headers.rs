@@ -854,9 +854,9 @@ where
         self.stream_batch_size = batch_size;
     }
 
-    // The sync target request is pending until a peer serves the target header.
-    fn has_sync_target_header(&self) -> bool {
-        self.sync_target.is_some() && self.sync_target_request.is_none()
+    // Headers already returned count too, since the download has moved past them.
+    fn sync_progress(&self) -> Option<BlockNumber> {
+        self.lowest_validated_header().map(|header| header.number())
     }
 }
 
@@ -1716,7 +1716,7 @@ mod tests {
             .build(Arc::clone(&client), Arc::new(TestConsensus::default()));
         downloader.update_local_head(p3.clone());
         downloader.update_sync_target(SyncTarget::Tip(p0.hash()));
-        assert!(!downloader.has_sync_target_header());
+        assert_eq!(downloader.sync_progress(), None);
 
         client
             .extend(vec![
@@ -1731,7 +1731,7 @@ mod tests {
         let headers = headers.unwrap();
         assert_eq!(headers, vec![p0]);
         assert_eq!(headers.capacity(), headers.len());
-        assert!(downloader.has_sync_target_header());
+        assert!(downloader.sync_progress().is_some());
 
         let headers = downloader.next().await.unwrap();
         let headers = headers.unwrap();
