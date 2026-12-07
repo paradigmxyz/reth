@@ -523,6 +523,26 @@ jobs:
           name: evm2-auto-bump
           path: ${{ runner.temp }}/evm2-auto-bump
 
+      # Amp ran with full tool access in the update job and may touch dependencies: check here, on a
+      # fresh runner and before any token is minted, that the branch still pins exactly the evm2 it
+      # is labelled with. Only its Cargo.toml and Cargo.lock are read, as data, outside the checkout
+      # (python -I), so nothing from the branch can run.
+      - name: Verify evm2 pin
+        env:
+          KIND: ${{ needs.update.outputs.kind }}
+          NEW_VALUE: ${{ needs.update.outputs.new_value }}
+          ARTIFACT: ${{ runner.temp }}/evm2-auto-bump
+        run: |
+          git fetch "$ARTIFACT/evm2-auto-bump.bundle" "refs/heads/$BRANCH:refs/heads/$BRANCH"
+          DIR=$(mktemp -d)
+          git show "$BRANCH:Cargo.toml" > "$DIR/Cargo.toml"
+          git show "$BRANCH:Cargo.lock" > "$DIR/Cargo.lock"
+          if ! out=$(cd "$DIR" && python3 -I -c "$EVM2_PIN_CHECK" "$KIND" "$NEW_VALUE"); then
+            echo "::error::Refusing to publish: the branch no longer pins evm2 $KIND $NEW_VALUE: $out"
+            exit 1
+          fi
+          echo "$out"
+
       - name: Fetch GitHub token via STS
         id: sts
         uses: tempoxyz/gh-actions/actions/github-sts@68a1e4645c9596fee5398dd1e2ba07f0a4aa6a71 # 2026-10-20T04-40-18Z-68a1e464
@@ -534,19 +554,9 @@ jobs:
           GH_TOKEN: ${{ steps.sts.outputs.token }}
           LEASE: ${{ needs.update.outputs.lease }}
           NEW_LABEL: ${{ needs.update.outputs.new_label }}
-          KIND: ${{ needs.update.outputs.kind }}
-          NEW_VALUE: ${{ needs.update.outputs.new_value }}
           ARTIFACT: ${{ runner.temp }}/evm2-auto-bump
         run: |
           git fetch "$ARTIFACT/evm2-auto-bump.bundle" "refs/heads/$BRANCH:refs/heads/$BRANCH"
-          # Amp ran with full tool access in the update job and may touch dependencies: check here,
-          # on a fresh runner, that the branch still pins exactly the evm2 it is labelled with.
-          git checkout -q "$BRANCH"
-          if ! out=$(python3 -c "$EVM2_PIN_CHECK" "$KIND" "$NEW_VALUE"); then
-            echo "::error::Refusing to publish: the branch no longer pins evm2 $KIND $NEW_VALUE: $out"
-            exit 1
-          fi
-          echo "$out"
           if [ "$(git rev-list --count "origin/main..$BRANCH")" = "0" ]; then
             echo "No commits ahead of main; nothing to publish"
             exit 0
