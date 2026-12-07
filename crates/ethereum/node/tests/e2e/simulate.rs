@@ -225,12 +225,9 @@ async fn test_simulate_v1_tx_gas_cap_osaka() -> eyre::Result<()> {
                 ..Default::default()
             })
             .call(call.clone().gas_limit(gas_limit));
-        let payload = SimulatePayload::default().with_full_transactions().extend(sim_block);
-        if validation {
-            payload.with_validation()
-        } else {
-            payload
-        }
+        let mut payload = SimulatePayload::default().with_full_transactions().extend(sim_block);
+        payload.validation = validation;
+        payload
     };
 
     for (validation, gas_limit) in
@@ -254,16 +251,24 @@ async fn test_simulate_v1_tx_gas_cap_osaka() -> eyre::Result<()> {
         .build_single()
         .await?;
     for provider in [provider, capped_node.rpc_provider_with_wallet(wallet.signer(0))] {
-        let err = provider
-            .raw_request::<_, Vec<SimulatedBlock>>(
-                "eth_simulateV1".into(),
-                (&payload(true, MAX_TX_GAS_LIMIT_OSAKA + 1), "latest"),
-            )
-            .await
-            .unwrap_err();
-        let err = err.as_error_resp().expect("expected an error response");
-        assert_eq!(err.code, -32602);
-        assert!(err.message.contains("transaction gas limit too high"));
+        // The second gas limit is also above the block gas limit: the cap is checked first.
+        for gas_limit in [MAX_TX_GAS_LIMIT_OSAKA + 1, 30_000_001] {
+            let err = provider
+                .raw_request::<_, Vec<SimulatedBlock>>(
+                    "eth_simulateV1".into(),
+                    (&payload(true, gas_limit), "latest"),
+                )
+                .await
+                .unwrap_err();
+            let err = err.as_error_resp().expect("expected an error response");
+            assert_eq!(err.code, -32602);
+            assert_eq!(
+                err.message,
+                format!(
+                    "transaction gas limit too high (cap: {MAX_TX_GAS_LIMIT_OSAKA}, tx: {gas_limit})"
+                )
+            );
+        }
     }
 
     Ok(())
