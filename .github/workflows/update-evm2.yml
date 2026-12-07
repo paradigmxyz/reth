@@ -1,8 +1,11 @@
-# Nightly workflow to update evm2 from upstream alloy-rs/evm2 main.
+# On-demand workflow to update evm2.
 #
-# Bumps every alloy-rs/evm2 pin (and the DaniPopes/evm2 patch of it) to the latest evm2 main
-# commit, has Amp fix what breaks, and opens or updates a PR from the evm2-auto-bump branch.
-# If evm2-auto-bump already exists, it is rebased onto main first so earlier fixes are kept.
+# Bumps the workspace evm2 dependencies to a given alloy-rs/evm2 git rev (`rev` input) or crates.io
+# version (`version` input). With neither input it bumps to the latest of whichever kind
+# Cargo.toml pins today: the latest evm2 main commit for a git rev, or the latest crates.io release
+# for a version. It then has Amp fix what breaks, and opens or updates a PR from the
+# evm2-auto-bump branch. If evm2-auto-bump already exists, it is rebased onto main first so earlier
+# fixes are kept.
 #
 # The update job, where Amp runs, holds no write credentials. The publish job runs in the
 # evm2-auto-bump environment, the only place .github/sts/update-evm2.sts.yaml lets mint a token
@@ -11,9 +14,16 @@
 name: Update evm2
 
 on:
-  schedule:
-    - cron: "0 3 * * *"
   workflow_dispatch:
+    inputs:
+      rev:
+        description: "alloy-rs/evm2 commit to pin as a git dependency (default: latest main, if Cargo.toml pins a rev)"
+        required: false
+        type: string
+      version:
+        description: "evm2 crates.io version to depend on (default: latest release, if Cargo.toml pins a version)"
+        required: false
+        type: string
 
 concurrency:
   group: update-evm2
@@ -37,8 +47,9 @@ jobs:
       id-token: write
     outputs:
       bumped: ${{ steps.update.outputs.bumped }}
-      old_rev: ${{ steps.update.outputs.old_rev }}
-      new_rev: ${{ steps.update.outputs.new_rev }}
+      old_ref: ${{ steps.update.outputs.old_ref }}
+      new_ref: ${{ steps.update.outputs.new_ref }}
+      new_label: ${{ steps.update.outputs.new_label }}
       lease: ${{ steps.branch.outputs.lease }}
       clippy_passed: ${{ steps.clippy-loop.outputs.passed }}
       test_passed: ${{ steps.test-loop.outputs.passed }}
@@ -82,46 +93,111 @@ jobs:
             git checkout -b "$BRANCH" origin/main
           fi
 
-      # When already on the latest rev, all later steps are skipped.
-      - name: Update evm2 rev in Cargo.toml
+      # When already on the target rev or version, all later steps are skipped.
+      - name: Update evm2 in Cargo.toml
         id: update
         env:
           GH_TOKEN: ${{ github.token }}
+          INPUT_REV: ${{ inputs.rev }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          evm2_rev() {
-            grep -v '^[[:space:]]*#' | grep -m1 'github.com/alloy-rs/evm2", rev = ' | sed 's/.*rev = "\([^"]*\)".*/\1/'
+          # Prints "rev <sha>" or "version <version>" for the evm2 workspace dependency.
+          evm2_pin() {
+            local line
+            line=$(grep -m1 -E '^evm2 = \{' || true)
+            if [[ "$line" =~ github\.com/alloy-rs/evm2\",\ rev\ =\ \"([0-9a-f]+)\" ]]; then
+              echo "rev ${BASH_REMATCH[1]}"
+            elif [[ "$line" =~ version\ =\ \"([^\"]+)\" ]]; then
+              echo "version ${BASH_REMATCH[1]}"
+            fi
           }
-          BASE_REV=$(git show origin/main:Cargo.toml | evm2_rev)
-          CURRENT_REV=$(evm2_rev < Cargo.toml)
-          NEW_REV=$(gh api repos/alloy-rs/evm2/commits/main --jq '.sha')
-          echo "evm2 rev on main: $BASE_REV"
-          echo "evm2 rev on $BRANCH: $CURRENT_REV"
-          echo "Latest evm2 main: $NEW_REV"
+          # A git ref to compare from: the rev itself, or the release tag of a version.
+          compare_ref() { if [ "$1" = rev ]; then echo "$2"; else echo "v$2"; fi; }
+          # A short name for commit messages and titles.
+          label() { if [ "$1" = rev ]; then echo "${2:0:7}"; else echo "$2"; fi; }
 
-          for rev in "$BASE_REV" "$CURRENT_REV" "$NEW_REV"; do
-            if ! [[ "$rev" =~ ^[0-9a-f]{7,40}$ ]]; then
-              echo "::error::Could not read evm2 rev: '$rev'"
+          read -r BASE_KIND BASE_VALUE <<< "$(git show origin/main:Cargo.toml | evm2_pin)"
+          read -r CURRENT_KIND CURRENT_VALUE <<< "$(evm2_pin < Cargo.toml)"
+          echo "evm2 on main: $BASE_KIND $BASE_VALUE"
+          echo "evm2 on $BRANCH: $CURRENT_KIND $CURRENT_VALUE"
+          if [ -z "$BASE_KIND" ] || [ -z "$CURRENT_KIND" ]; then
+            echo "::error::Could not read the evm2 dependency from Cargo.toml"
+            exit 1
+          fi
+
+          if [ -n "$INPUT_REV" ] && [ -n "$INPUT_VERSION" ]; then
+            echo "::error::Pass either rev or version, not both"
+            exit 1
+          elif [ -n "$INPUT_REV" ]; then
+            KIND=rev
+            if ! [[ "$INPUT_REV" =~ ^[0-9a-f]{7,40}$ ]]; then
+              echo "::error::rev must be a commit SHA: '$INPUT_REV'"
               exit 1
             fi
-          done
+            NEW=$(gh api "repos/alloy-rs/evm2/commits/$INPUT_REV" --jq '.sha')
+          elif [ -n "$INPUT_VERSION" ]; then
+            KIND=version
+            NEW="$INPUT_VERSION"
+          else
+            # Neither given: keep the kind of pin Cargo.toml has, at its latest.
+            KIND="$CURRENT_KIND"
+            if [ "$KIND" = rev ]; then
+              NEW=$(gh api repos/alloy-rs/evm2/commits/main --jq '.sha')
+            else
+              NEW=$(curl -fsSL -A "paradigmxyz/reth update-evm2 workflow" \
+                https://crates.io/api/v1/crates/evm2 | jq -r '.crate.max_stable_version')
+            fi
+          fi
 
-          if [[ "$NEW_REV" == "$CURRENT_REV"* ]]; then
+          if [ "$KIND" = rev ]; then
+            if ! [[ "$NEW" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Could not resolve evm2 rev: '$NEW'"
+              exit 1
+            fi
+            SPEC="git = \"https://github.com/alloy-rs/evm2\", rev = \"$NEW\""
+          else
+            if ! [[ "$NEW" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Not a valid evm2 version: '$NEW'"
+              exit 1
+            fi
+            if ! curl -fsSL -A "paradigmxyz/reth update-evm2 workflow" \
+              "https://crates.io/api/v1/crates/evm2/$NEW" > /dev/null; then
+              echo "::error::evm2 $NEW is not published on crates.io"
+              exit 1
+            fi
+            SPEC="version = \"$NEW\""
+          fi
+          echo "Target evm2: $KIND $NEW"
+
+          if [ "$KIND" = "$CURRENT_KIND" ] && [ "$NEW" = "$CURRENT_VALUE" ]; then
             echo "bumped=false" >> "$GITHUB_OUTPUT"
-            echo "Already on latest evm2 rev."
+            echo "Already on evm2 $KIND $NEW."
             exit 0
           fi
 
           {
             echo "bumped=true"
-            echo "old_rev=$BASE_REV"
-            echo "new_rev=$NEW_REV"
+            echo "old_ref=$(compare_ref "$BASE_KIND" "$BASE_VALUE")"
+            echo "new_ref=$(compare_ref "$KIND" "$NEW")"
+            echo "new_label=$(label "$KIND" "$NEW")"
           } >> "$GITHUB_OUTPUT"
 
-          # reth patches alloy-rs/evm2 with DaniPopes/evm2 (its pre-transfer URL); keep both on the
-          # same rev.
-          find . -name Cargo.toml -not -path './target/*' -exec sed -i -E \
-            "s#(github\.com/(alloy-rs|DaniPopes)/evm2\", rev = \")[0-9a-f]+\"#\1${NEW_REV}\"#g" {} +
-          echo "Updated evm2 rev: $CURRENT_REV -> $NEW_REV"
+          # Rewrite the source of every evm2 workspace dependency (evm2, evm2-inspectors, evm2-jit),
+          # keeping its other keys such as default-features.
+          sed -i -E \
+            "s#^(evm2(-[a-z0-9-]+)? = \{ )(git = \"https://github\.com/alloy-rs/evm2\", rev = \"[0-9a-f]+\"|version = \"[^\"]+\")#\1${SPEC}#" \
+            Cargo.toml
+          if [ "$KIND" = rev ]; then
+            # Keep any git [patch] of evm2 (such as through its DaniPopes/evm2 pre-transfer URL) on
+            # the same rev.
+            find . -name Cargo.toml -not -path './target/*' -exec sed -i -E \
+              "s#(github\.com/(alloy-rs|DaniPopes)/evm2\", rev = \")[0-9a-f]+\"#\1${NEW}\"#g" {} +
+          fi
+          if [ "$(evm2_pin < Cargo.toml)" != "$KIND $NEW" ]; then
+            echo "::error::Failed to update the evm2 dependency in Cargo.toml"
+            exit 1
+          fi
+          echo "Updated evm2: $CURRENT_KIND $CURRENT_VALUE -> $KIND $NEW"
 
       # Clippy runs on the nightly that lint.yml uses (the workspace enables nightly-only lints);
       # stable is installed last so it stays the default for the test-compilation check, as in CI.
@@ -150,12 +226,12 @@ jobs:
         if: steps.update.outputs.bumped == 'true'
         run: .github/scripts/install_llvm.sh ubuntu
 
-      - name: Commit evm2 rev bump
+      - name: Commit evm2 bump
         if: steps.update.outputs.bumped == 'true'
         env:
-          NEW_REV: ${{ steps.update.outputs.new_rev }}
+          NEW_LABEL: ${{ steps.update.outputs.new_label }}
         run: |
-          # Re-resolve Cargo.lock for the new evm2 rev. When the new rev's requirements conflict
+          # Re-resolve Cargo.lock for the new evm2. When the new evm2's requirements conflict
           # with a version Cargo.lock pins (such as alloy-eip7928 0.4.11 against ^0.4.12), cargo
           # refuses to move the pin: unlock the crates it names, all in one update, and retry.
           # `cargo update -p` may also move those crates' own dependencies; the lockfile diff lands
@@ -188,7 +264,7 @@ jobs:
             exit 1
           fi
           git add -A
-          git commit -m "deps: bump evm2 to ${NEW_REV:0:7} ($(date -u +%Y-%m-%d))"
+          git commit -m "deps: bump evm2 to ${NEW_LABEL} ($(date -u +%Y-%m-%d))"
 
       - name: Install Amp CLI
         if: steps.update.outputs.bumped == 'true'
@@ -209,15 +285,15 @@ jobs:
         if: steps.update.outputs.bumped == 'true'
         env:
           AMP_API_KEY: ${{ secrets.AMP_API_KEY }}
+          NEW_LABEL: ${{ steps.update.outputs.new_label }}
           RUSTFLAGS: -D warnings
           CHECK: cargo +nightly-2026-11-18 clippy --workspace --lib --examples --tests --benches --all-features
         run: |
-          PROMPT="This Rust workspace just had its evm2 dependency (alloy-rs/evm2, patched with DaniPopes/evm2) \
-          updated to the latest commit on evm2's main branch, and \`RUSTFLAGS=-D warnings $CHECK\` now fails.
+          PROMPT="This Rust workspace just had its evm2 dependency (alloy-rs/evm2) updated to ${NEW_LABEL}, and \`RUSTFLAGS=-D warnings $CHECK\` now fails.
 
           Run it to see the errors, then fix the Rust source code and repeat until it passes. You may bump \
           other dependency versions in Cargo.toml files if needed (e.g. alloy), but do NOT modify the evm2 \
-          rev or git source specifications in any Cargo.toml: the workflow already updated them.
+          version, rev or git source specifications in any Cargo.toml: the workflow already updated them.
 
           IMPORTANT: Do NOT suppress warnings with #[allow(...)]. Migrate the code to the new APIs instead; \
           read the upstream evm2 source to see what replaced removed or deprecated items."
@@ -228,15 +304,15 @@ jobs:
         if: steps.update.outputs.bumped == 'true'
         env:
           AMP_API_KEY: ${{ secrets.AMP_API_KEY }}
+          NEW_LABEL: ${{ steps.update.outputs.new_label }}
           CHECK: cargo nextest run --workspace --all-features --no-run
         run: |
-          PROMPT="This Rust workspace just had its evm2 dependency (alloy-rs/evm2, patched with DaniPopes/evm2) \
-          updated to the latest commit on evm2's main branch, and test compilation (\`$CHECK\`) now fails.
+          PROMPT="This Rust workspace just had its evm2 dependency (alloy-rs/evm2) updated to ${NEW_LABEL}, and test compilation (\`$CHECK\`) now fails.
 
           Run it to see the errors, then fix the Rust source code and repeat until the test binaries compile. \
           Also run \`cargo check --workspace\` after fixes to catch regressions. You may bump other dependency \
-          versions in Cargo.toml files if needed, but do NOT modify the evm2 rev or git source specifications \
-          in any Cargo.toml: the workflow already updated them.
+          versions in Cargo.toml files if needed, but do NOT modify the evm2 version, rev or git source \
+          specifications in any Cargo.toml: the workflow already updated them.
 
           IMPORTANT: Do NOT suppress warnings with #[allow(...)]. Migrate the code to the new APIs instead; \
           read the upstream evm2 source to see what replaced removed or deprecated items."
@@ -266,17 +342,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           AMP_API_KEY: ${{ secrets.AMP_API_KEY }}
-          OLD_REV: ${{ steps.update.outputs.old_rev }}
-          NEW_REV: ${{ steps.update.outputs.new_rev }}
+          OLD_REF: ${{ steps.update.outputs.old_ref }}
+          NEW_REF: ${{ steps.update.outputs.new_ref }}
+          NEW_LABEL: ${{ steps.update.outputs.new_label }}
         run: |
           {
-            echo "Automated nightly update of evm2 from \`alloy-rs/evm2\` main."
+            echo "Automated update of evm2 to \`${NEW_LABEL}\` from \`alloy-rs/evm2\`."
             echo ""
             echo "## Upstream evm2 changes"
             echo ""
-            echo "[\`${OLD_REV:0:7}...${NEW_REV:0:7}\`](https://github.com/alloy-rs/evm2/compare/${OLD_REV}...${NEW_REV})"
+            echo "[\`${OLD_REF:0:7}...${NEW_REF:0:7}\`](https://github.com/alloy-rs/evm2/compare/${OLD_REF}...${NEW_REF})"
             echo ""
-            LOG=$(gh api "repos/alloy-rs/evm2/compare/${OLD_REV}...${NEW_REV}" \
+            LOG=$(gh api "repos/alloy-rs/evm2/compare/${OLD_REF}...${NEW_REF}" \
               --jq '[.commits[] | "- " + (.commit.message | split("\n")[0])] | join("\n")' 2>/dev/null || true)
             SUMMARY=""
             if [ -n "$LOG" ] && command -v amp-run >/dev/null; then
@@ -348,7 +425,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.sts.outputs.token }}
           LEASE: ${{ needs.update.outputs.lease }}
-          NEW_REV: ${{ needs.update.outputs.new_rev }}
+          NEW_LABEL: ${{ needs.update.outputs.new_label }}
           ARTIFACT: ${{ runner.temp }}/evm2-auto-bump
         run: |
           git fetch "$ARTIFACT/evm2-auto-bump.bundle" "refs/heads/$BRANCH:refs/heads/$BRANCH"
@@ -369,7 +446,7 @@ jobs:
           gh auth setup-git
           git push --force-with-lease="refs/heads/$BRANCH:$LEASE" origin "$BRANCH:refs/heads/$BRANCH"
 
-          TITLE="deps: update evm2 to ${NEW_REV:0:7} ($(date -u +%Y-%m-%d))"
+          TITLE="deps: update evm2 to ${NEW_LABEL} ($(date -u +%Y-%m-%d))"
           # --head matches fork PRs with the same branch name too; only take this repository's own.
           PR=$(gh pr list --head "$BRANCH" --base main --state open --json number,isCrossRepository \
             --jq '[.[] | select(.isCrossRepository | not)][0].number // empty')
@@ -399,8 +476,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BENCH_BOT_TOKEN }}
           SLACK_CHANNEL: C09KA1JNJ02 # eng-reth-alerts
-          OLD_REV: ${{ needs.update.outputs.old_rev }}
-          NEW_REV: ${{ needs.update.outputs.new_rev }}
+          OLD_REF: ${{ needs.update.outputs.old_ref }}
+          NEW_REF: ${{ needs.update.outputs.new_ref }}
           CLIPPY_PASSED: ${{ needs.update.outputs.clippy_passed }}
           TEST_PASSED: ${{ needs.update.outputs.test_passed }}
         run: |
@@ -410,8 +487,8 @@ jobs:
           fi
           RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
           DETAILS=""
-          if [ -n "$OLD_REV" ] && [ -n "$NEW_REV" ]; then
-            DETAILS+=$'\n'"• <https://github.com/alloy-rs/evm2/commit/${OLD_REV}|${OLD_REV:0:7}> → <https://github.com/alloy-rs/evm2/commit/${NEW_REV}|${NEW_REV:0:7}> (<https://github.com/alloy-rs/evm2/compare/${OLD_REV}...${NEW_REV}|diff>)"
+          if [ -n "$OLD_REF" ] && [ -n "$NEW_REF" ]; then
+            DETAILS+=$'\n'"• <https://github.com/alloy-rs/evm2/tree/${OLD_REF}|${OLD_REF:0:7}> → <https://github.com/alloy-rs/evm2/tree/${NEW_REF}|${NEW_REF:0:7}> (<https://github.com/alloy-rs/evm2/compare/${OLD_REF}...${NEW_REF}|diff>)"
           fi
           if [ "$CLIPPY_PASSED" = "false" ]; then DETAILS+=$'\n'"• ⚠️ Clippy: unresolved errors"; fi
           if [ "$TEST_PASSED" = "false" ]; then DETAILS+=$'\n'"• ⚠️ Tests: unresolved compilation errors"; fi
