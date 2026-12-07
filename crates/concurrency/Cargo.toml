@@ -15,7 +15,6 @@ workspace = true
 once_cell.workspace = true
 
 # std
-quanta = { workspace = true, optional = true }
 reth-concurrency-macros = { workspace = true, optional = true }
 crossbeam-channel = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
@@ -41,7 +40,6 @@ tokio = { workspace = true, optional = true, features = ["rt-multi-thread"] }
 default = ["std"]
 std = [
     "dep:reth-concurrency-macros",
-    "dep:quanta",
     "once_cell/std",
     "dep:crossbeam-channel",
     "dep:rayon",

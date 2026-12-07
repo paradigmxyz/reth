@@ -12,12 +12,12 @@ use crate::{
         BlockStatus, EngineApiTreeHandler, InsertPayloadOk, TreeAction, TreeEvent, TreeOutcome,
         TryInsertPayloadResult, WaitForCaches,
     },
+    FastInstant as Instant,
 };
 use alloy_consensus::BlockHeader;
 use alloy_eips::{eip1898::BlockWithParent, BlockNumHash, NumHash};
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::{PayloadStatus, PayloadStatusEnum};
-use reth_concurrency::sync::time::FastInstant as Instant;
 use reth_consensus::Consensus;
 use reth_engine_primitives::{ConsensusEngineEvent, ExecutionPayload, SlowBlockInfo};
 use reth_errors::{ConsensusError, ProviderResult};

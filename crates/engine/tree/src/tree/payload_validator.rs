@@ -95,20 +95,23 @@
 //! before a payload build job starts. On failure, the engine returns
 //! `INVALID_PAYLOAD_ATTRIBUTES` without rolling back the forkchoice update.
 
-use crate::tree::{
-    error::{
-        BlockAccessListDecodeError, InsertBlockError, InsertBlockErrorKind, InsertPayloadError,
+use crate::{
+    tree::{
+        error::{
+            BlockAccessListDecodeError, InsertBlockError, InsertBlockErrorKind, InsertPayloadError,
+        },
+        instrumented_state::{InstrumentedStateProvider, StateProviderMetrics, StateProviderStats},
+        metrics::PrewarmReuseStats,
+        payload_processor::{
+            reuse::{PrewarmResults, ReuseMiss},
+            PayloadProcessor,
+        },
+        txpool_prewarm,
+        types::{InsertPayloadResult, ValidationOutput},
+        CacheWaitDurations, CachedStateProvider, EngineApiMetrics, EngineApiTreeState,
+        ExecutionEnv, PayloadHandle, TreeConfig, WaitForCaches,
     },
-    instrumented_state::{InstrumentedStateProvider, StateProviderMetrics, StateProviderStats},
-    metrics::PrewarmReuseStats,
-    payload_processor::{
-        reuse::{PrewarmResults, ReuseMiss},
-        PayloadProcessor,
-    },
-    txpool_prewarm,
-    types::{InsertPayloadResult, ValidationOutput},
-    CacheWaitDurations, CachedStateProvider, EngineApiMetrics, EngineApiTreeState, ExecutionEnv,
-    PayloadHandle, TreeConfig, WaitForCaches,
+    FastInstant as Instant,
 };
 use alloy_consensus::{transaction::Either, Transaction as _};
 use alloy_eip7928::{
@@ -120,7 +123,6 @@ use alloy_primitives::{map::B256Set, B256};
 use reth_concurrency::sync::{
     channel,
     channel::{mpsc, Sender},
-    time::FastInstant as Instant,
 };
 use reth_tasks::LazyHandle;
 

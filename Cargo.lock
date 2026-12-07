@@ -8349,7 +8349,6 @@ dependencies = [
  "futures-util",
  "once_cell",
  "parking_lot",
- "quanta 0.13.0",
  "rayon",
  "reth-concurrency-macros",
  "shuttle",
