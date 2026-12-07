@@ -2256,33 +2256,14 @@ impl<T: PoolTransaction> AllTransactions<T> {
         let mut updates = std::mem::take(&mut self.update_buffer);
 
         let sender = inserted_tx_id.sender;
-        // The next transaction of this sender
-        let on_chain_id = TransactionId::new(sender, on_chain_nonce);
-
-        // A walk from the on chain nonce leaves the transactions before the inserted one unchanged
-        // if all of the sender's transactions are gapless from the on chain nonce, the first one
-        // has a zero cumulative cost, the previous walk started at the same nonce, and the ancestor
-        // is pending with enough balance, because a pending transaction only follows pending ones.
-        // Then the walk starts at the inserted transaction, so sequential inserts don't revisit all
-        // of the sender's transactions. A walk from a higher nonce leaves the earlier transactions'
-        // costs stale. The sender's count already includes the inserted transaction.
-        let (walk_start, mut cumulative_cost) = if let Some(ancestor) = ancestor &&
-            let Some(ancestor_tx) = self.txs.get(&ancestor) &&
-            ancestor_tx.state.is_pending() &&
-            ancestor_tx.next_cumulative_cost() <= on_chain_balance &&
-            let mut sender_txs = self.txs.range(sender.range()) &&
-            let Some((first_id, first_tx)) = sender_txs.next() &&
-            let Some((last_id, _)) = sender_txs.next_back() &&
-            first_id.nonce == on_chain_nonce &&
-            first_tx.cumulative_cost.is_zero() &&
-            self.walk_nonces.get(&sender) == Some(&on_chain_nonce) &&
-            self.tx_counter
-                .get(&sender)
-                .is_some_and(|&count| last_id.nonce - first_id.nonce == count as u64 - 1)
-        {
-            (inserted_tx_id, ancestor_tx.next_cumulative_cost())
-        } else {
-            (on_chain_id, U256::ZERO)
+        // Sequential inserts resume the walk after the ancestor instead of revisiting every
+        // transaction from the on chain nonce.
+        let resumed_cost = ancestor.and_then(|ancestor| {
+            self.resume_walk_after(&ancestor, on_chain_nonce, on_chain_balance)
+        });
+        let (walk_start, mut cumulative_cost) = match resumed_cost {
+            Some(cost) => (inserted_tx_id, cost),
+            None => (TransactionId::new(sender, on_chain_nonce), U256::ZERO),
         };
 
         let pending_fees = self.pending_fees;
@@ -2356,6 +2337,30 @@ impl<T: PoolTransaction> AllTransactions<T> {
         self.walk_nonces.insert(sender, on_chain_nonce);
 
         Ok(InsertOk { transaction, move_to: state.into(), state, replaced_tx, updates })
+    }
+
+    // Returns the ancestor's next cumulative cost if a walk from the on chain nonce would leave
+    // every transaction up to the ancestor unchanged: the last walk started at that nonce, the
+    // sender is gapless from it, and the ancestor is pending and still affordable.
+    fn resume_walk_after(
+        &self,
+        ancestor: &TransactionId,
+        on_chain_nonce: u64,
+        on_chain_balance: U256,
+    ) -> Option<U256> {
+        let ancestor_tx = self.txs.get(ancestor)?;
+        let mut txs = self.txs.range(ancestor.sender.range());
+        let (first_id, first_tx) = txs.next()?;
+        let last_id = txs.next_back().map_or(first_id, |(id, _)| id);
+        let count = *self.tx_counter.get(&ancestor.sender)? as u64;
+        let cost = ancestor_tx.next_cumulative_cost();
+        (self.walk_nonces.get(&ancestor.sender) == Some(&on_chain_nonce) &&
+            first_id.nonce == on_chain_nonce &&
+            first_tx.cumulative_cost.is_zero() &&
+            last_id.nonce - first_id.nonce == count - 1 &&
+            ancestor_tx.state.is_pending() &&
+            cost <= on_chain_balance)
+            .then_some(cost)
     }
 
     /// Number of transactions in the entire pool
