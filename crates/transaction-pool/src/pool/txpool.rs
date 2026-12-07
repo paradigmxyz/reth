@@ -1628,6 +1628,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
         if update_all {
             Self::update_txs(pending_fees, changed_accounts, &mut updates, self.txs.iter_mut());
             self.last_full_update_fees = self.pending_fees;
+            self.invalidate_walks();
         } else {
             // Fee eligibility is unchanged, while nonce gaps, ancestors, and cumulative cost are
             // sender-local; only transactions from changed accounts can require updates.
@@ -1639,9 +1640,9 @@ impl<T: PoolTransaction> AllTransactions<T> {
                     &mut updates,
                     self.txs.range_mut(range),
                 );
+                self.invalidate_walk(*sender);
             }
         }
-        self.invalidate_walks();
 
         updates
     }
