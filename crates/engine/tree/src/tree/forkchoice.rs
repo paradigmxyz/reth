@@ -114,9 +114,13 @@ where
             // must follow them, and the backfill target, which a stalled pipeline moves to. A run
             // awaiting revalidation has not started and reads the latest forkchoice when it does.
             if self.backfill_sync_state.is_pending() || self.backfill_sync_state.is_active() {
+                // Without finality a run starts at the head (optimistic sync), so it follows the
+                // head too.
+                let target = self.backfill_target_hash(state);
+                let backfill_target = if target.is_zero() { state.head_block_hash } else { target };
                 self.send_event(EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets {
                     head: state.head_block_hash,
-                    backfill_target: self.backfill_target_hash(state),
+                    backfill_target,
                 }));
                 self.forward_finalized(state.finalized_block_hash);
             }

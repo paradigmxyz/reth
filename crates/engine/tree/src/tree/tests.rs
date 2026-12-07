@@ -842,6 +842,23 @@ fn forkchoice_notifies_active_backfill_of_a_new_head() {
         EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { backfill_target, .. })
             if backfill_target == head
     ));
+    assert!(matches!(
+        harness.from_tree_rx.try_recv().unwrap(),
+        EngineApiEvent::BackfillAction(BackfillAction::UpdateFinalized(hash)) if hash == finalized
+    ));
+
+    // Without finality an ethereum run follows each new head, as an optimistic run starts there.
+    harness.tree.engine_kind = EngineApiKind::Ethereum;
+    for head in [B256::repeat_byte(0x43), B256::repeat_byte(0x44)] {
+        let state = ForkchoiceState { head_block_hash: head, ..Default::default() };
+        assert!(harness.tree.validate_forkchoice_state(state).unwrap().is_some());
+        assert!(matches!(
+            harness.from_tree_rx.try_recv().unwrap(),
+            EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { backfill_target, .. })
+                if backfill_target == head
+        ));
+        assert!(harness.from_tree_rx.try_recv().is_err());
+    }
 }
 
 #[reth_concurrency::test]
