@@ -28,6 +28,9 @@ const REFRESH_INTERVAL: Duration = Duration::from_millis(100);
 /// Delay while waiting for pool maintenance to advance to the state being warmed.
 const HEAD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// Gas the worker may execute per head, in multiples of the warmed block's gas limit.
+const GAS_BUDGET_BLOCKS: u64 = 2;
+
 /// The txpool prewarming worker.
 ///
 /// A long-lived loop that speculatively executes the pool's best transactions on top of the
@@ -35,6 +38,11 @@ const HEAD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// [`REFRESH_INTERVAL`] it publishes an immutable snapshot of that cache, which block validation
 /// and payload building use to seed their own caches. If the job records results, it also stores
 /// each transaction's result and reads, which block prewarming may reuse.
+///
+/// Per head, the worker stops once it spent [`GAS_BUDGET_BLOCKS`] block gas limits executing
+/// transactions. Every new cache entry costs execution gas, except for a few per transaction, so
+/// this bounds the cache and the cost of publishing it no matter what pending transactions read.
+/// Expensive transactions may exhaust the budget early, which only skips warming for that head.
 ///
 /// The worker is driven by [`Command`]s: `Start` points it at a new parent state, and
 /// `Pause`/`Resume` bracket cache-sensitive work elsewhere. Commands are only applied between
@@ -60,6 +68,8 @@ where
     cache: CachedReads,
     /// Parent whose state the `cache` reads were collected against.
     cache_parent: Option<B256>,
+    /// Gas spent executing transactions against `cache_parent`.
+    gas_spent: u64,
     /// Cache entry counts as of the last publication. The cache only ever grows, so a change
     /// means it holds unpublished reads.
     published_entries: (usize, usize, usize),
@@ -96,6 +106,7 @@ where
             pauses: 0,
             cache: CachedReads::default(),
             cache_parent: None,
+            gas_spent: 0,
             published_entries: (0, 0, 0),
             transactions: None,
         }
@@ -120,6 +131,7 @@ where
             if self.cache_parent != Some(parent_hash) {
                 self.cache = CachedReads::default();
                 self.cache_parent = Some(parent_hash);
+                self.gas_spent = 0;
                 self.published_entries = (0, 0, 0);
                 debug!(
                     target: "engine::tree::txpool_prewarm",
@@ -177,18 +189,27 @@ where
     /// Speculatively executes pool transactions against the parent state for at most
     /// [`REFRESH_INTERVAL`], filling the cache with every state read.
     ///
-    /// Stops early once the pool has no transaction ready or a command arrives. Commands are
-    /// never consumed here: a pending command merely ends the batch and is applied by the main
-    /// loop after the EVM and state provider built here are dropped.
+    /// Stops early once the pool has no transaction ready, the head's gas budget is spent, or a
+    /// command arrives. Commands are never consumed here: a pending command merely ends the batch
+    /// and is applied by the main loop after the EVM and state provider built here are dropped.
     fn warm_one_batch(&mut self) -> BatchEnd {
         let (_, job) = self.job.as_ref().expect("wait_until_runnable installed a job");
         let (parent_hash, transactions) =
             self.transactions.as_mut().expect("open_transactions installed an iterator");
+        let gas_budget = job
+            .evm_env
+            .block_env()
+            .gas_limit
+            .saturating_to::<u64>()
+            .saturating_mul(GAS_BUDGET_BLOCKS);
 
         // Building a state provider opens a database transaction; don't bother under a pending
-        // command.
+        // command or once the budget is spent.
         if !self.commands.is_empty() {
             return BatchEnd::GoAgain
+        }
+        if self.gas_spent >= gas_budget {
+            return BatchEnd::Rest
         }
 
         let state_provider = match job.state_provider_factory.database_provider_ro() {
@@ -224,6 +245,9 @@ where
         };
         let deadline = Instant::now() + REFRESH_INTERVAL;
         while self.commands.is_empty() && Instant::now() < deadline {
+            if self.gas_spent >= gas_budget {
+                return BatchEnd::Rest
+            }
             let Some(Transaction { hash, sender, transaction }) = transactions.next() else {
                 return BatchEnd::Rest
             };
@@ -238,22 +262,35 @@ where
                     evm.transact_with_inspector(&tx_env, BalanceTracker::new(recording.clone()));
                 let reads = recording.take_reads();
                 result.map(|(mut balances, result)| {
+                    let gas_spent = result.result.execution_gas_spent();
                     if let Some(reads) = reads {
                         results.store(hash, result, reads, &mut balances, speculative);
                     }
+                    gas_spent
                 })
             } else {
                 let tx_env = evm_config.tx_env(transaction);
-                evm.transact_result(&tx_env).map(drop)
+                evm.transact_result(&tx_env).map(|result| result.execution_gas_spent())
             };
-            if let Err(err) = result {
-                trace!(
+            match result {
+                Ok(gas_spent) => {
+                    self.gas_spent = self.gas_spent.saturating_add(gas_spent);
+                    if self.gas_spent >= gas_budget {
+                        debug!(
+                            target: "engine::tree::txpool_prewarm",
+                            ?parent_hash,
+                            gas_spent = self.gas_spent,
+                            "txpool prewarming gas budget spent"
+                        );
+                    }
+                }
+                Err(err) => trace!(
                     target: "engine::tree::txpool_prewarm",
                     %err,
                     tx_hash = ?hash,
                     %sender,
                     "speculative txpool transaction execution failed"
-                );
+                ),
             }
         }
         BatchEnd::GoAgain
@@ -267,7 +304,11 @@ where
         }
 
         let parent_hash = self.cache_parent.expect("reads only accumulate after a cache reset");
-        *self.publication.write() = Some(Snapshot::new(parent_hash, Arc::new(self.cache.clone())));
+        let snapshot = Snapshot::new(parent_hash, Arc::new(self.cache.clone()));
+        // Free the replaced snapshot after releasing the lock, so readers such as block
+        // validation never wait on the deallocation.
+        let replaced = self.publication.write().replace(snapshot);
+        drop(replaced);
         self.published_entries = entries;
         let (accounts, storage, bytecodes) = entries;
         debug!(
@@ -330,8 +371,8 @@ enum BatchEnd {
     /// Batch again right away: the refresh deadline passed or a command interrupted the batch
     /// while transactions may still be ready.
     GoAgain,
-    /// Idle until something changes: the pool had no transaction ready, or no state provider
-    /// could be built.
+    /// Idle until something changes: the pool had no transaction ready, the head's gas budget is
+    /// spent, or no state provider could be built.
     Rest,
 }
 
@@ -353,7 +394,7 @@ mod tests {
     use super::{super::Transaction as PoolTransaction, *};
     use crate::tree::payload_processor::reuse::{PoolResults, POOL_BENEFICIARY};
     use alloy_consensus::{transaction::Recovered, Signed, TxLegacy};
-    use alloy_primitives::{Address, Signature, TxKind};
+    use alloy_primitives::{Address, Signature, TxKind, U256};
     use evm2::BaseEvmTypes;
     use reth_concurrency::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -407,23 +448,29 @@ mod tests {
 
         /// Points the worker at `parent_hash`, as [`Handle::start`](super::super::Handle) does.
         fn start(&self, parent_hash: B256) {
-            self.start_with(parent_hash, None);
+            self.start_with(parent_hash, None, u64::MAX);
         }
 
         /// Points the worker at `parent_hash` and returns the results it records.
         fn start_recording(&self, parent_hash: B256) -> Arc<PoolResults<BaseEvmTypes>> {
             let results = Arc::new(PoolResults::default());
-            self.start_with(parent_hash, Some(Arc::clone(&results)));
+            self.start_with(parent_hash, Some(Arc::clone(&results)), u64::MAX);
             results
         }
 
-        fn start_with(&self, parent_hash: B256, results: Option<Arc<PoolResults<BaseEvmTypes>>>) {
+        fn start_with(
+            &self,
+            parent_hash: B256,
+            results: Option<Arc<PoolResults<BaseEvmTypes>>>,
+            gas_limit: u64,
+        ) {
             let provider = MockEthProvider::default();
             provider.enable_database_provider();
             provider.add_header(parent_hash, Default::default());
             provider.add_stage_checkpoint(StageId::Finish, StageCheckpoint::new(0));
             let mut evm_env = EvmEnvFor::<EthEvmConfig>::default();
             evm_env.block.beneficiary = POOL_BENEFICIARY;
+            evm_env.block.gas_limit = U256::from(gas_limit);
             let job = Job {
                 evm_env,
                 state_provider_factory: OverlayStateProviderFactory::new(
@@ -607,6 +654,43 @@ mod tests {
         harness.pool.push(second, transfer(0xB2));
         harness.published_for(second);
         assert_eq!(harness.pool.opened.load(Ordering::Relaxed), 2);
+    }
+
+    #[reth_concurrency::test]
+    fn stops_warming_once_the_gas_budget_is_spent() {
+        let harness = Harness::spawn();
+        let first = B256::repeat_byte(0x01);
+        let second = B256::repeat_byte(0x02);
+        let warmed = |snapshot: &Snapshot, recipient: u8| {
+            snapshot.account(&Address::repeat_byte(recipient)).is_some()
+        };
+
+        // A transfer spends a whole 21,000 block gas limit, so the budget covers exactly
+        // `GAS_BUDGET_BLOCKS` of them. Queue them all first so a single batch sees them.
+        let over_budget = 0xB0 + u8::try_from(GAS_BUDGET_BLOCKS).unwrap();
+        for recipient in 0xB0..=over_budget {
+            harness.pool.push(first, transfer(recipient));
+        }
+        harness.start_with(first, None, 21_000);
+        harness.published(|snapshot| warmed(snapshot, over_budget - 1));
+        thread::sleep(REFRESH_INTERVAL * 2);
+        let snapshot = harness.published_for(first);
+        assert!(!warmed(&snapshot, over_budget), "the budget must stop warming");
+
+        // A new head starts with a fresh budget, which also bounds recorded transactions.
+        for recipient in 0xB0..=over_budget {
+            harness.pool.push(second, transfer(recipient));
+        }
+        let results = Arc::new(PoolResults::default());
+        harness.start_with(second, Some(Arc::clone(&results)), 21_000);
+        wait_until("the budget's last transaction is recorded", || {
+            results.get(&B256::repeat_byte(over_budget - 1)).is_some()
+        });
+        thread::sleep(REFRESH_INTERVAL * 2);
+        assert!(
+            results.get(&B256::repeat_byte(over_budget)).is_none(),
+            "the budget must stop recording"
+        );
     }
 
     #[reth_concurrency::test]

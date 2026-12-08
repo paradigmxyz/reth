@@ -58,6 +58,7 @@ use reth_rpc_eth_types::{
 };
 use reth_tokio_util::EventSender;
 use reth_tracing::tracing::{debug, info};
+use reth_transaction_pool::BatchTxLimits;
 use std::{
     fmt::{self, Debug},
     future::Future,
@@ -1176,7 +1177,17 @@ where
             .prewarm_bals
             .map(|count| (count, node.provider().canonical_state_stream()));
 
-        let eth_config = config.rpc.eth_config().max_batch_size(config.txpool.max_batch_size());
+        // RPC admission follows the pending sub-pool limits, so raising pool capacity for
+        // throughput also raises how much submitted work can be in flight.
+        let pending_limit = config.txpool.pool_config().pending_limit;
+        let eth_config = config
+            .rpc
+            .eth_config()
+            .max_batch_size(config.txpool.max_batch_size())
+            .tx_admission_limits(BatchTxLimits {
+                max_transactions: pending_limit.max_txs,
+                max_size_bytes: pending_limit.max_size,
+            });
         let ctx = EthApiCtx {
             components: &node,
             config: eth_config,
@@ -1417,6 +1428,7 @@ impl<'a, N: FullNodeComponents<Types: NodeTypes<ChainSpec: Hardforks + EthereumH
         .proof_permits(self.config.proof_permits)
         .gas_oracle_config(self.config.gas_oracle)
         .max_batch_size(self.config.max_batch_size)
+        .tx_admission_limits(self.config.tx_admission_limits)
         .max_blocking_io_requests(self.config.max_blocking_io_requests)
         .pending_block_kind(self.config.pending_block_kind)
         .raw_tx_forwarder(self.config.raw_tx_forwarder)
@@ -1583,6 +1595,10 @@ where
             overlay_manager,
             ctx.node.task_executor().clone(),
         );
+
+        if let Some(requests) = ctx.beacon_engine_handle.witness_requests() {
+            validator = validator.with_witness_requests(requests.clone());
+        }
 
         if txpool_prewarming {
             validator = validator

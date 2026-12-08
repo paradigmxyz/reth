@@ -1,4 +1,4 @@
-use super::tui::DbListTUI;
+use super::tui::{DbListTUI, Page};
 use alloy_primitives::hex;
 use clap::{builder::RangedU64ValueParser, Parser};
 use eyre::WrapErr;
@@ -7,7 +7,6 @@ use reth_db::{transaction::DbTx, DatabaseEnv};
 use reth_db_api::{database::Database, table::Table, RawValue, TableViewer, Tables};
 use reth_db_common::{DbTool, ListFilter};
 use reth_node_builder::{NodeTypes, NodeTypesWithDBAdapter};
-use std::cell::RefCell;
 use tracing::error;
 
 #[derive(Parser, Debug)]
@@ -93,13 +92,15 @@ struct ListTableViewer<'a, N: NodeTypes> {
     args: &'a Command,
 }
 
+type ReadTx = <DatabaseEnv as Database>::TX;
+
 impl<N: NodeTypes> ListTableViewer<'_, N> {
     /// Lists the viewed table, using `json` to dump a filtered list of rows as pretty JSON along
-    /// with the number of rows found, and `page` to fetch the rows of a TUI page as strings.
+    /// with the number of rows found. All TUI pages use matching-row offsets in one snapshot.
     fn list(
         &self,
         json: &dyn Fn(&ListFilter) -> eyre::Result<(String, usize)>,
-        page: &dyn Fn(&ListFilter) -> Vec<(String, String)>,
+        page: &dyn Fn(&ListFilter, &ReadTx, usize) -> eyre::Result<Page>,
     ) -> eyre::Result<()> {
         self.tool.provider_factory.db_ref().view(|tx| {
             // We may be using the tui for a long time
@@ -121,7 +122,7 @@ impl<N: NodeTypes> ListTableViewer<'_, N> {
             }
 
 
-            let list_filter = self.args.list_filter()?;
+            let mut list_filter = self.args.list_filter()?;
 
             if self.args.json || self.args.count {
                 let (list, count) = json(&list_filter)?;
@@ -133,11 +134,17 @@ impl<N: NodeTypes> ListTableViewer<'_, N> {
                 }
                 Ok(())
             } else {
-                let list_filter = RefCell::new(list_filter);
+                let filtered = list_filter.has_search() || list_filter.min_row_size > 0 ||
+                    list_filter.min_key_size > 0 || list_filter.min_value_size > 0;
+                let first = if total_entries == 0 {
+                    Page::default()
+                } else {
+                    page(&list_filter, tx, 0)?
+                };
                 DbListTUI::new(Box::new(|skip, len| {
-                    list_filter.borrow_mut().update_page(skip, len);
-                    page(&list_filter.borrow())
-                }), self.args.skip, self.args.len, total_entries).run()
+                    list_filter.update_page(0, len);
+                    page(&list_filter, tx, skip)
+                }), first, self.args.len, (!filtered).then_some(total_entries)).run()
             }
         })??;
 
@@ -164,11 +171,9 @@ impl<N: NodeTypes> TableViewer<()> for ListTableViewer<'_, N> {
                 };
                 Ok((list, count))
             },
-            &|filter| {
-                self.tool
-                    .list::<T>(filter)
-                    .unwrap()
-                    .0
+            &|filter, tx, skip_matches| {
+                let (rows, matched) = filter.list_page::<T>(tx, skip_matches)?;
+                let entries = rows
                     .into_iter()
                     .map(|(key, value)| {
                         let value = if self.args.raw {
@@ -183,7 +188,8 @@ impl<N: NodeTypes> TableViewer<()> for ListTableViewer<'_, N> {
                             }),
                         )
                     })
-                    .collect()
+                    .collect();
+                Ok(Page { entries, matched })
             },
         )
     }
