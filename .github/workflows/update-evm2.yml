@@ -379,69 +379,120 @@ jobs:
             gh pr create --head "$BRANCH" --base main --title "$TITLE" --body-file "$ARTIFACT/pr-body.md"
           fi
 
-  notify:
-    name: Notify Slack
+  # Pages reth on-call through incident.io's Reth CI source (which posts to #eng-reth-alerts)
+  # when the update fails, and resolves the same alert on the next successful bump, as
+  # tempoxyz/tempo's update-reth.yml does. Skips when the incident.io secrets are not set.
+  incident-io:
+    name: Update incident.io alert
     needs: [update, publish]
-    if: >-
-      always() && github.repository == 'paradigmxyz/reth' &&
-      (contains(needs.*.result, 'failure') ||
-       needs.update.outputs.clippy_passed == 'false' || needs.update.outputs.test_passed == 'false')
+    if: ${{ !cancelled() && github.repository == 'paradigmxyz/reth' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write
     steps:
-      - name: Secure runner
-        uses: tempoxyz/gh-actions/actions/secure-runner@d5402286a7abdfb7232173b3228d56473feb8a66 # 2026-09-29T02-04-45Z-d5402286
-
-      - name: Notify eng-reth-alerts
+      - name: Send incident.io alert event
         env:
           GH_TOKEN: ${{ github.token }}
-          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BENCH_BOT_TOKEN }}
-          SLACK_CHANNEL: C09KA1JNJ02 # eng-reth-alerts
+          INCIDENT_IO_URL: ${{ secrets.INCIDENT_IO_RETH_CI_URL }}
+          INCIDENT_IO_TOKEN: ${{ secrets.INCIDENT_IO_RETH_CI_TOKEN }}
+          UPDATE_RESULT: ${{ needs.update.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          BUMPED: ${{ needs.update.outputs.bumped }}
           OLD_REV: ${{ needs.update.outputs.old_rev }}
           NEW_REV: ${{ needs.update.outputs.new_rev }}
           CLIPPY_PASSED: ${{ needs.update.outputs.clippy_passed }}
           TEST_PASSED: ${{ needs.update.outputs.test_passed }}
+          SHA: ${{ github.sha }}
+          BRANCH: ${{ github.ref_name }}
         run: |
-          if [ -z "${SLACK_BOT_TOKEN:-}" ]; then
-            echo "::warning::SLACK_BOT_TOKEN is not set; skipping Slack notification"
+          if [ "$UPDATE_RESULT" = "failure" ] || [ "$PUBLISH_RESULT" = "failure" ] ||
+            [ "$CLIPPY_PASSED" = "false" ] || [ "$TEST_PASSED" = "false" ]; then
+            STATUS="firing"
+            TITLE="evm2 update failed"
+            OUTCOME="failed"
+          elif [ "$UPDATE_RESULT" = "success" ] && [ "$BUMPED" = "true" ] && [ "$PUBLISH_RESULT" = "success" ]; then
+            STATUS="resolved"
+            TITLE="evm2 update recovered"
+            OUTCOME="succeeded"
+          else
+            # A run with no new evm2 rev re-verifies nothing, so it must not resolve an alert
+            # raised by an earlier failed bump.
+            echo "No evm2 bump this run; leaving the incident.io alert unchanged"
             exit 0
           fi
-          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-          DETAILS=""
-          if [ -n "$OLD_REV" ] && [ -n "$NEW_REV" ]; then
-            DETAILS+=$'\n'"• <https://github.com/alloy-rs/evm2/commit/${OLD_REV}|${OLD_REV:0:7}> → <https://github.com/alloy-rs/evm2/commit/${NEW_REV}|${NEW_REV:0:7}> (<https://github.com/alloy-rs/evm2/compare/${OLD_REV}...${NEW_REV}|diff>)"
-          fi
-          if [ "$CLIPPY_PASSED" = "false" ]; then DETAILS+=$'\n'"• ⚠️ Clippy: unresolved errors"; fi
-          if [ "$TEST_PASSED" = "false" ]; then DETAILS+=$'\n'"• ⚠️ Tests: unresolved compilation errors"; fi
-          PR_INFO=$(gh pr list --repo "$GITHUB_REPOSITORY" --head evm2-auto-bump --base main --state open \
-            --json number,url,isCrossRepository \
-            --jq '[.[] | select(.isCrossRepository | not)][0] | select(.) | [.number, .url] | @tsv' 2>/dev/null || true)
-          if [ -n "$PR_INFO" ]; then
-            IFS=$'\t' read -r PR_NUMBER PR_URL <<< "$PR_INFO"
-            DETAILS+=$'\n'"• <${PR_URL}|PR #${PR_NUMBER}>"
-          fi
-          DETAILS+=$'\n'"• <${RUN_URL}|Workflow>"
 
-          PAYLOAD=$(jq -n --arg channel "$SLACK_CHANNEL" --arg details "$DETAILS" '{
-            channel: $channel,
-            text: "evm2 update failed",
-            unfurl_links: false,
-            unfurl_media: false,
-            attachments: [{
-              color: "#e01e5a",
-              blocks: [{
-                type: "section",
-                text: { type: "mrkdwn", text: ("❌ *evm2 update failed*\n<!subteam^S0C0784UDQF|oncall-reth>" + $details) }
-              }]
-            }]
-          }')
-          RESPONSE=$(curl -sf -X POST -H "Authorization: Bearer $SLACK_BOT_TOKEN" \
-            -H 'Content-type: application/json' --data "$PAYLOAD" https://slack.com/api/chat.postMessage) || {
-            echo "::warning::Failed to post Slack notification"
+          if [ -z "$INCIDENT_IO_URL" ] || [ -z "$INCIDENT_IO_TOKEN" ]; then
+            echo "::notice::INCIDENT_IO_RETH_CI_URL or INCIDENT_IO_RETH_CI_TOKEN is not set; skipping incident.io alert"
             exit 0
-          }
-          if ! jq -e '.ok == true' <<< "$RESPONSE" > /dev/null; then
-            echo "::warning::Slack rejected notification: $(jq -r '.error // "unknown_error"' <<< "$RESPONSE")"
           fi
+
+          RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          PR_URL=$(gh pr list --repo "$GITHUB_REPOSITORY" --head evm2-auto-bump --base main --state open \
+            --json url,isCrossRepository \
+            --jq '[.[] | select(.isCrossRepository | not)][0].url // empty' 2>/dev/null || true)
+
+          DETAILS=""
+          if [ "$BUMPED" = "true" ] && [ -n "$OLD_REV" ] && [ -n "$NEW_REV" ]; then
+            DETAILS+="evm2: https://github.com/alloy-rs/evm2/compare/${OLD_REV}...${NEW_REV}"$'\n'
+          fi
+          if [ "$CLIPPY_PASSED" = "false" ]; then
+            DETAILS+="Clippy: unresolved errors"$'\n'
+          fi
+          if [ "$TEST_PASSED" = "false" ]; then
+            DETAILS+="Tests: unresolved compilation errors"$'\n'
+          fi
+          if [ -n "$PR_URL" ]; then
+            DETAILS+="PR: ${PR_URL}"$'\n'
+          fi
+          DESCRIPTION=$(printf 'The evm2 dependency update (update-evm2.yml) %s.\n%sRun: %s' \
+            "$OUTCOME" "$DETAILS" "$RUN_URL")
+
+          PAYLOAD=$(jq -n \
+            --arg title "$TITLE" \
+            --arg description "$DESCRIPTION" \
+            --arg status "$STATUS" \
+            --arg run_url "$RUN_URL" \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg mode "$GITHUB_EVENT_NAME" \
+            --arg old_rev "$OLD_REV" \
+            --arg new_rev "$NEW_REV" \
+            --arg pr_url "$PR_URL" \
+            --arg sha "$SHA" \
+            --arg branch "$BRANCH" \
+            --arg run_id "$GITHUB_RUN_ID" \
+            '{
+              title: $title,
+              description: $description,
+              status: $status,
+              deduplication_key: "reth:update-evm2",
+              source_url: $run_url,
+              metadata: {
+                team: "reth",
+                repository: $repository,
+                workflow: "update-evm2.yml",
+                mode: $mode,
+                old_rev: $old_rev,
+                new_rev: $new_rev,
+                pr_url: $pr_url,
+                sha: $sha,
+                branch: $branch,
+                run_id: $run_id,
+                run_url: $run_url
+              }
+            }')
+
+          # A failed resolve must not fail an otherwise green update; a failed page must.
+          if ! curl -fsS --retry 3 --retry-all-errors --max-time 30 \
+            -X POST "$INCIDENT_IO_URL" \
+            -H "Authorization: Bearer $INCIDENT_IO_TOKEN" \
+            -H "Content-Type: application/json" \
+            --data "$PAYLOAD"; then
+            if [ "$STATUS" = "resolved" ]; then
+              echo "::warning::Failed to send the incident.io resolved event"
+              exit 0
+            fi
+            echo "::error::Failed to send the incident.io firing event"
+            exit 1
+          fi
+          echo
+          echo "Sent incident.io $STATUS event for reth:update-evm2"
