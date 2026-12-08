@@ -1786,14 +1786,16 @@ mod tests {
         fetcher.on_announcement(ids[1], &mut announcement);
         assert_eq!(announcement.len(), 1);
         fetcher.pending.get_mut(&hash).unwrap().created += PENDING_TTL;
-        assert!(fetcher.body(ids[1], tx.clone()));
-        assert_eq!(fetcher.pending[&hash].tx.bytes(), 0);
         // The body and cells are fetched again from the third.
         let refetches = fetcher.poll_refetches(&mut cx);
         assert_eq!(
             refetches.iter().map(|(id, tx)| (*id, tx.hash)).collect::<Vec<_>>(),
             [(ids[2], hash)]
         );
+        // An excluded peer's body is ignored, and ends the request queued behind it.
+        assert!(fetcher.body(ids[1], tx.clone()));
+        assert_eq!(fetcher.pending[&hash].tx.bytes(), 0);
+        assert_eq!(fetcher.pending[&hash].declined.and_then(|declined| declined.asked), None);
         assert!(fetcher.body(ids[2], tx));
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut rxs[2]);
