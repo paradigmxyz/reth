@@ -48,6 +48,10 @@ use tokio::{
     time::{self, Sleep},
 };
 
+type RequestFuture = Pin<Box<dyn Future<Output = (B256, PeerId, u64, Option<Cells>)> + Send>>;
+
+type VerifyFuture<T> = Pin<Box<dyn Future<Output = (B256, Option<(PeerId, T)>)> + Send>>;
+
 /// Most transactions waiting for their cells. This bounds the entries, while
 /// `MAX_BUFFERED_BYTES` bounds the bodies and cells they hold.
 const MAX_PENDING_TRANSACTIONS: usize = 4096;
@@ -138,10 +142,6 @@ pub(crate) struct BlobFetcher<T> {
 
 // `T` is only stored by value in maps and moved into boxed futures, never pinned in place.
 impl<T> Unpin for BlobFetcher<T> {}
-
-type RequestFuture = Pin<Box<dyn Future<Output = (B256, PeerId, u64, Option<Cells>)> + Send>>;
-
-type VerifyFuture<T> = Pin<Box<dyn Future<Output = (B256, Option<(PeerId, T)>)> + Send>>;
 
 impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     /// Creates an empty fetcher that samples the columns in `custody`, and fetches a transaction
