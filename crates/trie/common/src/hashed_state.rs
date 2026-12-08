@@ -7,10 +7,9 @@ use crate::{
 use alloc::{borrow::Cow, vec::Vec};
 use alloy_primitives::{
     keccak256,
-    map::{hash_map, B256Map, HashMap, HashSet},
+    map::{hash_map, B256Map, B256Set, HashMap, HashSet},
     Address, B256, U256,
 };
-use itertools::Itertools;
 use reth_primitives_traits::Account;
 
 #[cfg(feature = "rayon")]
@@ -126,12 +125,14 @@ impl HashedPostState {
     /// Create multiproof targets for this state.
     pub fn multi_proof_targets(&self) -> MultiProofTargets {
         // Pre-allocate minimum capacity for the targets.
-        let mut targets = MultiProofTargets::with_capacity(self.accounts.len());
+        let mut targets =
+            MultiProofTargets::with_capacity(self.accounts.len().max(self.storages.len()));
         for hashed_address in self.accounts.keys() {
             targets.insert(*hashed_address, Default::default());
         }
         for (hashed_address, storage) in &self.storages {
-            targets.entry(*hashed_address).or_default().extend(storage.storage.keys().copied());
+            // Account targets have no slots, so the storage's slots can replace them directly.
+            targets.insert(*hashed_address, storage.storage.keys().copied().collect());
         }
         targets
     }
@@ -152,15 +153,26 @@ impl HashedPostState {
             }
         }
         for (hashed_address, storage) in &self.storages {
-            let maybe_excluded_storage = excluded.get(hashed_address);
-            let mut hashed_slots_targets = storage
-                .storage
-                .keys()
-                .filter(|slot| !maybe_excluded_storage.is_some_and(|f| f.contains(*slot)))
-                .peekable();
-            if hashed_slots_targets.peek().is_some() {
-                targets.entry(*hashed_address).or_default().extend(hashed_slots_targets);
-            }
+            let slots = match excluded.get(hashed_address) {
+                Some(excluded_slots) => {
+                    let mut slots =
+                        storage.storage.keys().filter(|slot| !excluded_slots.contains(*slot));
+                    let Some(first) = slots.next() else { continue };
+                    // Size the set for every remaining slot up front instead of growing it,
+                    // since the filtered iterator gives no lower bound.
+                    let mut targets_slots = B256Set::with_capacity_and_hasher(
+                        storage.storage.len(),
+                        Default::default(),
+                    );
+                    targets_slots.insert(*first);
+                    targets_slots.extend(slots);
+                    targets_slots
+                }
+                None if storage.storage.is_empty() => continue,
+                None => storage.storage.keys().copied().collect(),
+            };
+            // Account targets have no slots, so the storage's slots can replace them directly.
+            targets.insert(*hashed_address, slots);
         }
         targets
     }
@@ -744,55 +756,41 @@ impl From<HashedPostStateSorted> for HashedPostState {
 /// targets.
 ///
 /// Storage updates for each account are yielded before its account update.
+///
+/// Items are ordered by hashed address, with the storage slots of an account (ordered by slot)
+/// before the account itself. A storage that fits in the current chunk is moved into it as a
+/// whole; only a storage that crosses a chunk boundary has its slots sorted and split.
 #[derive(Debug)]
 pub struct ChunkedHashedPostState {
-    flattened: alloc::vec::IntoIter<(B256, FlattenedHashedPostStateItem)>,
+    /// Account updates, sorted by hashed address.
+    accounts: alloc::vec::IntoIter<(B256, Option<Account>)>,
+    /// Non-empty storage updates, sorted by hashed address.
+    storages: alloc::vec::IntoIter<(B256, HashedStorage)>,
+    /// Remaining slots, sorted by slot, of a storage that did not fit in the previous chunk.
+    pending_storage: Option<(B256, alloc::vec::IntoIter<(B256, U256)>)>,
     size: usize,
-}
-
-/// Order discriminant for sorting flattened state items.
-/// Ordering: `StorageUpdate` (by slot) < `Account`
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum FlattenedStateOrder {
-    StorageUpdate(B256),
-    Account,
-}
-
-#[derive(Debug)]
-enum FlattenedHashedPostStateItem {
-    Account(Option<Account>),
-    StorageUpdate { slot: B256, value: U256 },
-}
-
-impl FlattenedHashedPostStateItem {
-    const fn order(&self) -> FlattenedStateOrder {
-        match self {
-            Self::StorageUpdate { slot, .. } => FlattenedStateOrder::StorageUpdate(*slot),
-            Self::Account(_) => FlattenedStateOrder::Account,
-        }
-    }
 }
 
 impl ChunkedHashedPostState {
     fn new(hashed_post_state: HashedPostState, size: usize) -> Self {
         assert!(size > 0, "chunk size must be non-zero");
-        let flattened = hashed_post_state
-            .storages
-            .into_iter()
-            .flat_map(|(address, storage)| {
-                storage.storage.into_iter().map(move |(slot, value)| {
-                    (address, FlattenedHashedPostStateItem::StorageUpdate { slot, value })
-                })
-            })
-            .chain(hashed_post_state.accounts.into_iter().map(|(address, account)| {
-                (address, FlattenedHashedPostStateItem::Account(account))
-            }))
-            // Sort by address, then by item order to ensure correct application sequence:
-            // 1. Storage updates (sorted by slot for determinism)
-            // 2. Account updates (can be applied last)
-            .sorted_unstable_by_key(|(address, item)| (*address, item.order()));
 
-        Self { flattened, size }
+        let mut accounts = Vec::from_iter(hashed_post_state.accounts);
+        accounts.sort_unstable_by_key(|(key, _)| *key);
+
+        // Storages without slots contribute no items.
+        let mut storages = Vec::with_capacity(hashed_post_state.storages.len());
+        storages.extend(
+            hashed_post_state.storages.into_iter().filter(|(_, storage)| !storage.is_empty()),
+        );
+        storages.sort_unstable_by_key(|(key, _)| *key);
+
+        Self {
+            accounts: accounts.into_iter(),
+            storages: storages.into_iter(),
+            pending_storage: None,
+            size,
+        }
     }
 }
 
@@ -801,21 +799,59 @@ impl Iterator for ChunkedHashedPostState {
 
     fn next(&mut self) -> Option<Self::Item> {
         let mut chunk = HashedPostState::default();
+        let mut remaining = self.size;
 
-        let mut current_size = 0;
-        while current_size < self.size {
-            let Some((address, item)) = self.flattened.next() else { break };
-
-            match item {
-                FlattenedHashedPostStateItem::Account(account) => {
-                    chunk.accounts.insert(address, account);
-                }
-                FlattenedHashedPostStateItem::StorageUpdate { slot, value } => {
-                    chunk.storages.entry(address).or_default().storage.insert(slot, value);
-                }
+        // Continue the storage that was split at the end of the previous chunk.
+        if let Some((address, mut slots)) = self.pending_storage.take() {
+            let storage: B256Map<U256> = slots.by_ref().take(remaining).collect();
+            remaining -= storage.len();
+            chunk.storages.insert(address, HashedStorage { storage });
+            if slots.len() > 0 {
+                self.pending_storage = Some((address, slots));
             }
+        }
 
-            current_size += 1;
+        // Count the accounts and storages that fit in this chunk, walking both in address order
+        // with the storage updates of an address before its account update. Only the last
+        // storage counted can be split.
+        let (accounts, storages) = (self.accounts.as_slice(), self.storages.as_slice());
+        let (mut account_count, mut storage_count) = (0, 0);
+        let mut left = remaining;
+        while left > 0 {
+            let next_is_storage = match (storages.get(storage_count), accounts.get(account_count)) {
+                (Some((storage_address, _)), Some((account_address, _))) => {
+                    storage_address <= account_address
+                }
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            if next_is_storage {
+                left -= storages[storage_count].1.storage.len().min(left);
+                storage_count += 1;
+            } else {
+                left -= 1;
+                account_count += 1;
+            }
+        }
+
+        chunk.accounts.extend(self.accounts.by_ref().take(account_count));
+        remaining -= account_count;
+
+        chunk.storages.reserve(storage_count);
+        for (address, storage) in self.storages.by_ref().take(storage_count) {
+            if storage.storage.len() <= remaining {
+                // The whole storage fits, so move it without touching its slots.
+                remaining -= storage.storage.len();
+                chunk.storages.insert(address, storage);
+            } else {
+                let mut slots = Vec::from_iter(storage.storage);
+                slots.sort_unstable_by_key(|(key, _)| *key);
+                let mut slots = slots.into_iter();
+                let storage = slots.by_ref().take(remaining).collect();
+                chunk.storages.insert(address, HashedStorage { storage });
+                self.pending_storage = Some((address, slots));
+            }
         }
 
         if chunk.is_empty() {
