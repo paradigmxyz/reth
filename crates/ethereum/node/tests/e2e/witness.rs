@@ -8,7 +8,7 @@ use reth_e2e_test_utils::{
 };
 use reth_node_ethereum::EthereumNode;
 use reth_provider::StateProviderFactory;
-use reth_rpc_api::PayloadStatusWithWitness;
+use reth_rpc_api::PayloadStatusWithRlpWitness;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -76,7 +76,8 @@ async fn check_witness(version: u8) -> eyre::Result<()> {
     let client = target.auth_server_handle().http_client();
     let method = format!("engine_newPayloadWithWitnessV{version}");
     let params = (&payload, Vec::<B256>::new(), B256::ZERO, &requests);
-    let response: PayloadStatusWithWitness = client.request(method.clone(), params.clone()).await?;
+    let response: PayloadStatusWithRlpWitness =
+        client.request(method.clone(), params.clone()).await?;
     assert!(response.payload_status.is_valid());
     assert_eq!(response.payload_status.latest_valid_hash, Some(block_hash));
     let witness = alloy_rlp::decode_exact::<WireWitness>(&response.witness.unwrap())?;
@@ -104,7 +105,8 @@ async fn check_witness(version: u8) -> eyre::Result<()> {
         expected.headers
     );
 
-    let repeated: PayloadStatusWithWitness = client.request(method.clone(), params.clone()).await?;
+    let repeated: PayloadStatusWithRlpWitness =
+        client.request(method.clone(), params.clone()).await?;
     assert!(repeated.payload_status.is_valid());
     assert!(repeated.witness.is_none(), "known blocks are not re-executed");
     let ordinary: serde_json::Value =
@@ -113,7 +115,7 @@ async fn check_witness(version: u8) -> eyre::Result<()> {
 
     let mut invalid = payload;
     invalid["blockHash"] = serde_json::to_value(B256::ZERO)?;
-    let invalid: PayloadStatusWithWitness =
+    let invalid: PayloadStatusWithRlpWitness =
         client.request(method, (invalid, Vec::<B256>::new(), B256::ZERO, requests)).await?;
     assert!(invalid.payload_status.is_invalid());
     assert!(invalid.witness.is_none());

@@ -97,7 +97,7 @@ pub trait EngineApi<Engine: EngineTypes> {
         versioned_hashes: Vec<B256>,
         parent_beacon_block_root: B256,
         execution_requests: RequestsOrHash,
-    ) -> RpcResult<PayloadStatusWithWitness> {
+    ) -> RpcResult<PayloadStatusWithRlpWitness> {
         let _ = (payload, versioned_hashes, parent_beacon_block_root, execution_requests);
         Err(jsonrpsee::types::ErrorObjectOwned::from(
             jsonrpsee::types::error::ErrorCode::MethodNotFound,
@@ -114,7 +114,7 @@ pub trait EngineApi<Engine: EngineTypes> {
         versioned_hashes: Vec<B256>,
         parent_beacon_block_root: B256,
         execution_requests: RequestsOrHash,
-    ) -> RpcResult<PayloadStatusWithWitness> {
+    ) -> RpcResult<PayloadStatusWithRlpWitness> {
         let _ = (payload, versioned_hashes, parent_beacon_block_root, execution_requests);
         Err(jsonrpsee::types::ErrorObjectOwned::from(
             jsonrpsee::types::error::ErrorCode::MethodNotFound,
@@ -535,7 +535,7 @@ pub trait EngineEthApi<TxReq: RpcObject, B: RpcObject, R: RpcObject, L: RpcObjec
 /// Payload status with the optional Geth-compatible hex-encoded RLP execution witness.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct PayloadStatusWithWitness {
+pub struct PayloadStatusWithRlpWitness {
     /// Ordinary Engine API payload status fields.
     #[serde(flatten)]
     pub payload_status: PayloadStatus,

@@ -29,7 +29,7 @@ use reth_payload_primitives::{
     PayloadOrAttributes, PayloadTypes,
 };
 use reth_primitives_traits::{AlloyBlockHeader, Block, BlockBody};
-use reth_rpc_api::{EngineApiServer, IntoEngineApiRpcModule, PayloadStatusWithWitness};
+use reth_rpc_api::{EngineApiServer, IntoEngineApiRpcModule, PayloadStatusWithRlpWitness};
 use reth_storage_api::{
     errors::ProviderError, BalProvider, BlockReader, BlockSource, StateProviderFactory,
 };
@@ -1489,18 +1489,11 @@ where
         versioned_hashes: Vec<B256>,
         parent_beacon_block_root: B256,
         requests: RequestsOrHash,
-    ) -> RpcResult<PayloadStatusWithWitness> {
-        let capture = self
-            .inner
-            .beacon_consensus
-            .witness_requests()
-            .filter(|requests| requests.is_enabled())
-            .ok_or_else(|| {
-                jsonrpsee_types::ErrorObjectOwned::from(
-                    jsonrpsee_types::error::ErrorCode::MethodNotFound,
-                )
-            })?
-            .register(payload.payload_inner.payload_inner.block_hash);
+    ) -> RpcResult<PayloadStatusWithRlpWitness> {
+        let capture = register_witness_request(
+            &self.inner.beacon_consensus,
+            payload.payload_inner.payload_inner.block_hash,
+        )?;
         let status = EngineApiServer::<EngineT>::new_payload_v4(
             self,
             payload,
@@ -1518,18 +1511,11 @@ where
         versioned_hashes: Vec<B256>,
         parent_beacon_block_root: B256,
         requests: RequestsOrHash,
-    ) -> RpcResult<PayloadStatusWithWitness> {
-        let capture = self
-            .inner
-            .beacon_consensus
-            .witness_requests()
-            .filter(|requests| requests.is_enabled())
-            .ok_or_else(|| {
-                jsonrpsee_types::ErrorObjectOwned::from(
-                    jsonrpsee_types::error::ErrorCode::MethodNotFound,
-                )
-            })?
-            .register(payload.payload_inner.payload_inner.payload_inner.block_hash);
+    ) -> RpcResult<PayloadStatusWithRlpWitness> {
+        let capture = register_witness_request(
+            &self.inner.beacon_consensus,
+            payload.payload_inner.payload_inner.payload_inner.block_hash,
+        )?;
         let status = EngineApiServer::<EngineT>::new_payload_v5(
             self,
             payload,
@@ -1899,11 +1885,27 @@ where
     }
 }
 
+/// Registers a witness request, rejecting the call when the validator cannot capture witnesses.
+fn register_witness_request<Payload: PayloadTypes>(
+    beacon_consensus: &ConsensusEngineHandle<Payload>,
+    block_hash: B256,
+) -> RpcResult<PayloadWitnessRequest> {
+    let requests = beacon_consensus
+        .witness_requests()
+        .filter(|requests| requests.is_enabled())
+        .ok_or_else(|| {
+            jsonrpsee_types::ErrorObjectOwned::from(
+                jsonrpsee_types::error::ErrorCode::MethodNotFound,
+            )
+        })?;
+    Ok(requests.register(block_hash))
+}
+
 /// Attaches capture only to a valid response, without changing consensus validation results.
 fn witness_response(
     status: PayloadStatus,
     capture: &PayloadWitnessRequest,
-) -> RpcResult<PayloadStatusWithWitness> {
+) -> RpcResult<PayloadStatusWithRlpWitness> {
     let witness = if status.is_valid() {
         capture.result().cloned().transpose().map_err(|error| {
             jsonrpsee_types::ErrorObjectOwned::owned(
@@ -1915,7 +1917,7 @@ fn witness_response(
     } else {
         None
     };
-    Ok(PayloadStatusWithWitness { payload_status: status, witness })
+    Ok(PayloadStatusWithRlpWitness { payload_status: status, witness })
 }
 
 /// The container type for the engine API internals.
@@ -2051,7 +2053,8 @@ mod tests {
         let api = EngineApi::new(
             provider.clone(),
             chain_spec.clone(),
-            ConsensusEngineHandle::new(to_engine),
+            // Like the node launcher, attach a registry that no validator has enabled.
+            ConsensusEngineHandle::new(to_engine).with_witness_requests(Default::default()),
             payload_store.into(),
             tx_pool,
             task_executor,
