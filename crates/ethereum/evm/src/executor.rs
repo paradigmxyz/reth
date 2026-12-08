@@ -667,7 +667,8 @@ mod tests {
         ethereum::eip8141::FrameGas,
         evm::{
             AccountInfo, Database, Db, InMemoryDB, BUILDER_DEPOSIT_REQUEST_ADDRESS,
-            BUILDER_EXIT_REQUEST_ADDRESS, CONSOLIDATION_REQUEST_ADDRESS,
+            BUILDER_EXIT_REQUEST_ADDRESS, BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS,
+            CONSOLIDATION_REQUEST_ADDRESS, VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
             WITHDRAWAL_REQUEST_ADDRESS,
         },
         interpreter::{InstrStop, Word},
@@ -758,6 +759,8 @@ mod tests {
             CONSOLIDATION_REQUEST_ADDRESS,
             BUILDER_DEPOSIT_REQUEST_ADDRESS,
             BUILDER_EXIT_REQUEST_ADDRESS,
+            VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
+            BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS,
         ] {
             database.accounts.insert(address, AccountInfo::default().with_code(code.clone()));
         }
@@ -1378,6 +1381,70 @@ mod tests {
             );
             assert_eq!(final_frame.rolled_back, vec![false, false, false]);
             assert_eq!(final_frame.outputs[1], Bytes::from_static(&[0xab]));
+        }
+    }
+
+    #[test]
+    fn big_block_collects_pq_requests_at_each_active_segment() {
+        for first_active in [false, true] {
+            let mut database = TestDatabase::default();
+            insert_request_contracts(&mut database);
+            // Each system call increments a counter and returns it as opaque request data.
+            let code =
+                Bytecode::new_legacy(alloy_primitives::bytes!("5f54600101805f555f5260205ff3"));
+            for address in
+                [VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS, BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS]
+            {
+                database.accounts.insert(address, AccountInfo::default().with_code(code.clone()));
+            }
+            let segments =
+                [if first_active { SpecId::BOGOTA } else { SpecId::AMSTERDAM }, SpecId::BOGOTA]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, spec)| {
+                        let mut segment = segment(0, index as u64 + 1, B256::ZERO);
+                        segment.evm_env = EthEvmEnv::new(spec, segment.evm_env.block, 1);
+                        segment.ctx.parent_beacon_block_root = Some(B256::ZERO);
+                        segment
+                    })
+                    .collect();
+            let plan = EthBigBlockPlan::new(segments, Vec::new(), 0);
+            let factory = super::super::factory::EthBigBlockExecutorFactory::new(
+                EthBlockExecutorFactory::new(Arc::new(
+                    ChainSpecBuilder::mainnet().bogota_activated().build(),
+                )),
+            );
+            let evm = factory.evm_with_env(Db::new(database), plan.segments[0].evm_env.clone());
+            let mut executor = factory.create_executor(evm, plan);
+            executor.enable_block_access_list_builder();
+            executor.apply_pre_execution_changes().unwrap();
+            let (output, bal) = executor.finish_with_prepared_block_access_list().unwrap();
+            let count = if first_active { 2 } else { 1 };
+            assert_eq!(output.result.requests.len(), count * 2);
+            for (index, requests) in output.result.requests.as_chunks::<2>().0.iter().enumerate() {
+                assert_eq!(
+                    requests[0][0],
+                    evm2_eth::execution::VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE
+                );
+                assert_eq!(
+                    requests[1][0],
+                    evm2_eth::execution::BUILDER_PQ_REGISTRATION_REQUEST_TYPE
+                );
+                for request in requests {
+                    assert_eq!(U256::from_be_slice(&request[1..]), U256::from(index + 1));
+                }
+            }
+            let bal = bal.unwrap();
+            for address in
+                [VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS, BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS]
+            {
+                assert_eq!(output.storage(&address, U256::ZERO), Some(U256::from(count)));
+                let changes = &bal.accounts[&address].storage.storage[&U256::ZERO].changes;
+                assert_eq!(changes.len(), count);
+                assert_eq!(changes.last().unwrap().block_access_index, BlockAccessIndex::new(3));
+            }
+            assert_eq!(output.result.gas_used, 0);
+            assert!(output.result.receipts.is_empty());
         }
     }
 }
