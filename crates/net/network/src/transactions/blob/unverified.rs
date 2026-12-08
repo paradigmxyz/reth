@@ -3,7 +3,11 @@
 
 use super::error::StoreError;
 use alloy_eips::{
-    eip4844::env_settings::EnvKzgSettings,
+    eip4844::{
+        c_kzg::{self, CkzgError},
+        env_settings::EnvKzgSettings,
+        BlobTransactionValidationError,
+    },
     eip7594::{BlobCellMask, Cell, BYTES_PER_CELL, CELLS_PER_EXT_BLOB, MAX_BLOBS_PER_TX_FUSAKA},
 };
 use alloy_rlp::Encodable;
@@ -211,19 +215,32 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         let Some(hashes) = transaction.blob_versioned_hashes() else { return Vec::new() };
         let mut invalid = Vec::new();
         for reply in &self.replies {
-            let valid = BlobTransactionCellSidecar::new(
+            let invalid_reply = BlobTransactionCellSidecar::new(
                 metadata.commitments.clone(),
                 metadata.cell_proofs.clone(),
                 reply.cells.clone(),
                 reply.mask,
             )
-            .is_some_and(|sidecar| sidecar.validate(hashes, EnvKzgSettings::Default.get()).is_ok());
-            if !valid && !invalid.contains(&reply.peer) {
+            .is_none_or(|sidecar| {
+                is_peer_fault(sidecar.validate(hashes, EnvKzgSettings::Default.get()))
+            });
+            if invalid_reply && !invalid.contains(&reply.peer) {
                 invalid.push(reply.peer);
             }
         }
         invalid
     }
+}
+
+// Returns whether a check failed because of the data checked, not of the KZG library itself.
+fn is_peer_fault(result: Result<(), BlobTransactionValidationError>) -> bool {
+    !matches!(
+        result,
+        Ok(()) |
+            Err(BlobTransactionValidationError::KZGError(c_kzg::Error::CError(
+                CkzgError::C_KZG_MALLOC | CkzgError::C_KZG_ERROR
+            )))
+    )
 }
 
 // The cells of one `Cells` reply, for every blob at the columns in `mask`.
@@ -278,6 +295,16 @@ mod tests {
         let (unverified, invalid) = verify(faulty, vec![Cell::repeat_byte(1)]).unwrap_err();
         assert_eq!(invalid, [faulty]);
         assert_eq!((unverified.sender(), unverified.columns()), (Some(body_sender), kept));
+    }
+
+    #[test]
+    fn local_kzg_failures_are_not_the_peers_fault() {
+        let local = |ret| Err(BlobTransactionValidationError::KZGError(c_kzg::Error::CError(ret)));
+        assert!(!is_peer_fault(Ok(())));
+        assert!(!is_peer_fault(local(CkzgError::C_KZG_MALLOC)));
+        assert!(!is_peer_fault(local(CkzgError::C_KZG_ERROR)));
+        assert!(is_peer_fault(local(CkzgError::C_KZG_BADARGS)));
+        assert!(is_peer_fault(Err(BlobTransactionValidationError::InvalidProof)));
     }
 
     #[test]
