@@ -232,7 +232,9 @@ where
     }
 
     let provider = provider_factory.provider()?;
-    let total_imported_blocks = provider.tx_ref().entries::<tables::HeaderNumbers>()? - init_blocks;
+    // Saturates because stopping on an invalid block can unwind below the starting header tip.
+    let total_imported_blocks =
+        provider.tx_ref().entries::<tables::HeaderNumbers>()?.saturating_sub(init_blocks);
     // A transaction counts as imported once the lookup stage has indexed its block. Saturates
     // because a lookup checkpoint behind the initial bodies means nothing new was indexed.
     let indexed_block =

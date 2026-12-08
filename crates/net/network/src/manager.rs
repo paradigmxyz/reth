@@ -42,7 +42,10 @@ use crate::{
 use futures::{Future, StreamExt};
 use parking_lot::Mutex;
 use reth_chainspec::EnrForkIdEntry;
-use reth_eth_wire::{DisconnectReason, EthNetworkPrimitives, NetworkPrimitives};
+use reth_eth_wire::{
+    errors::P2PHandshakeError, DisconnectReason, EthNetworkPrimitives, NetworkPrimitives,
+    ProtocolVersion,
+};
 use reth_fs_util::{self as fs, FsPathError};
 use reth_metrics::common::mpsc::MemoryBoundedSender;
 use reth_network_api::{
@@ -271,6 +274,15 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             p2p_max_payload_size,
             required_block_hashes,
         } = config;
+
+        // Sessions always compress with snappy, which needs `p2p` version 5 (EIP-706), so a lower
+        // version fails here instead of on every dial.
+        if hello_message.protocol_version < ProtocolVersion::V5 {
+            return Err(P2PHandshakeError::UnsupportedLocalProtocolVersion(
+                hello_message.protocol_version,
+            )
+            .into())
+        }
 
         let peers_manager = PeersManager::new(peers_config);
         let peers_handle = peers_manager.handle();

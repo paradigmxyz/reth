@@ -1194,6 +1194,87 @@ mod tests {
         );
     }
 
+    #[reth_concurrency::test]
+    async fn call_many_methods_apply_block_override_to_every_call() {
+        let provider = MockEthProvider::default();
+        let header = Header { number: 1, gas_limit: 30_000_000, ..Default::default() };
+        provider.add_block(header.hash_slow(), Block { header, body: BlockBody::default() });
+        // Returns `NUMBER` and `BLOCKHASH(0x10)`.
+        let reader = Address::with_last_byte(0x44);
+        provider.add_account(
+            reader,
+            ExtendedAccount::new(0, U256::ZERO)
+                .with_bytecode(alloy_primitives::bytes!("4360005260104060205260406000f3")),
+        );
+        let api = build_test_eth_api(provider);
+        let debug_api = crate::DebugApi::new(
+            api.clone(),
+            BlockingTaskGuard::new(1),
+            &Runtime::test(),
+            futures::stream::empty(),
+        );
+        let block_override = |hash: Option<u8>| BlockOverrides {
+            number: Some(U256::from(0x20)),
+            block_hash: hash.map(|byte| BTreeMap::from([(0x10, B256::repeat_byte(byte))])),
+            ..Default::default()
+        };
+        let read = TransactionRequest::default().to(reader);
+        let bundles = vec![
+            Bundle {
+                transactions: vec![read.clone(); 2],
+                block_override: Some(block_override(Some(0xbb))),
+            },
+            // An empty bundle applies no overrides, so its block hash never reaches the next one.
+            Bundle { transactions: Vec::new(), block_override: Some(block_override(Some(0xaa))) },
+            Bundle { transactions: vec![read.clone()], block_override: Some(block_override(None)) },
+            Bundle { transactions: vec![read], block_override: None },
+        ];
+        let output = |number: u64, hash: B256| {
+            Bytes::from([B256::from(U256::from(number)).0, hash.0].concat())
+        };
+        let overridden = output(0x20, B256::repeat_byte(0xbb));
+
+        let eth_outputs = EthCall::call_many(&api, bundles.clone(), None, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|bundle| bundle.into_iter().map(|res| res.value.unwrap()).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        // `eth_callMany` leaves out empty bundles and runs every bundle at the target block.
+        assert_eq!(
+            eth_outputs,
+            [
+                vec![overridden.clone(), overridden.clone()],
+                vec![overridden.clone()],
+                vec![output(1, B256::ZERO)]
+            ]
+        );
+
+        let debug_outputs = debug_api
+            .debug_trace_call_many(bundles, None, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|bundle| {
+                bundle
+                    .into_iter()
+                    .map(|trace| serde_json::to_value(trace).unwrap()["returnValue"].clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        // `debug_traceCallMany` runs each bundle one block after the previous one.
+        let json = |output: Bytes| serde_json::to_value(output).unwrap();
+        assert_eq!(
+            debug_outputs,
+            [
+                vec![json(overridden.clone()), json(overridden.clone())],
+                vec![],
+                vec![json(overridden)],
+                vec![json(output(4, B256::ZERO))]
+            ]
+        );
+    }
+
     #[tokio::test]
     /// Requesting no block should result in a default response
     async fn test_fee_history_no_block_requested() {

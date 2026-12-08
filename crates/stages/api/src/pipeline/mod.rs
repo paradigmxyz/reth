@@ -116,6 +116,11 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         });
     }
 
+    /// Returns a sender for the tip, which can move it while the pipeline runs.
+    pub fn tip_sender(&self) -> Option<watch::Sender<B256>> {
+        self.tip_tx.clone()
+    }
+
     /// Listen for events on the pipeline.
     pub fn events(&self) -> EventStream<PipelineEvent> {
         self.event_sender.new_listener()
@@ -154,7 +159,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     pub fn run_as_fut(mut self, target: Option<PipelineTarget>) -> PipelineFut<N> {
         let _ = self.register_metrics();
         Box::pin(async move {
-            // NOTE: the tip should only be None if we are in continuous sync mode.
+            // NOTE: without a target, the pipeline runs to the tip the caller already set, if any.
             if let Some(target) = target {
                 match target {
                     PipelineTarget::Sync(tip) => self.set_tip(tip),
