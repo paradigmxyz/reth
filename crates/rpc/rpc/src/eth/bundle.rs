@@ -102,8 +102,6 @@ where
             .map(Duration::from_millis)
             .map_or(DEFAULT_SIM_TIMEOUT, |timeout| timeout.min(MAX_SIM_TIMEOUT));
 
-        let transactions = self.eth_api().recover_raw_pooled_transactions(txs)?;
-
         let block_id: alloy_rpc_types_eth::BlockId = state_block_number.into();
         // Note: the block number is considered the `parent` block: <https://github.com/flashbots/mev-geth/blob/fddf97beec5877483f879a77b7dea2e58a58d653/internal/ethapi/api.go#L2104>
         let (mut evm_env, at, parent) = if block_id.is_pending() {
@@ -151,24 +149,14 @@ where
             evm_env.block_env_mut().difficulty = difficulty;
         }
 
-        // Validate that the bundle does not contain more than MAX_BLOB_NUMBER_PER_BLOCK blob
-        // transactions.
-        let blob_gas_used = transactions.iter().filter_map(|tx| tx.blob_gas_used()).sum::<u64>();
-        if blob_gas_used > 0 {
-            let blob_params = self
-                .eth_api()
-                .provider()
-                .chain_spec()
-                .blob_params_at_timestamp(evm_env.block_env().timestamp.saturating_to())
-                .unwrap_or_else(BlobParams::cancun);
-            if blob_gas_used > blob_params.max_blob_gas_per_block() {
-                return Err(EthApiError::InvalidParams(
-                    EthBundleError::Eip4844BlobGasExceeded(blob_params.max_blob_gas_per_block())
-                        .to_string(),
-                )
-                .into())
-            }
-        }
+        // The blob transactions of the bundle share the blob gas of one block.
+        let max_blob_gas_per_block = self
+            .eth_api()
+            .provider()
+            .chain_spec()
+            .blob_params_at_timestamp(evm_env.block_env().timestamp.saturating_to())
+            .unwrap_or_else(BlobParams::cancun)
+            .max_blob_gas_per_block();
 
         // Apply gas limit: default to call gas limit unless user requests a smaller limit
         let block_gas_limit = gas_limit.unwrap_or(call_gas_limit);
@@ -215,16 +203,31 @@ where
                 let mut total_gas_fees = U256::ZERO;
                 let mut hasher = Keccak256::new();
 
-                let mut results = Vec::with_capacity(transactions.len());
+                let mut blob_gas_used = 0u64;
+                let mut results = Vec::with_capacity(txs.len());
                 // Starts here, so waiting for the permit does not count.
                 let deadline = Instant::now() + timeout;
-                for tx in transactions {
+                for tx in txs {
                     if is_cancelled() {
                         return Err(EthApiError::InternalEthError.into())
                     }
 
                     if Instant::now() >= deadline {
                         return Err(EthApiError::ExecutionTimedOut(timeout).into())
+                    }
+
+                    // Decode and recover a transaction only when the loop reaches it, so that the
+                    // deadline and the gas limit also bound this work.
+                    let tx = eth_api.recover_raw_pooled_transaction(&tx)?;
+
+                    blob_gas_used =
+                        blob_gas_used.saturating_add(tx.blob_gas_used().unwrap_or_default());
+                    if blob_gas_used > max_blob_gas_per_block {
+                        return Err(EthApiError::InvalidParams(
+                            EthBundleError::Eip4844BlobGasExceeded(max_blob_gas_per_block)
+                                .to_string(),
+                        )
+                        .into())
                     }
 
                     if !block_gas.admits(tx.gas_limit()) {
@@ -432,14 +435,22 @@ impl BundleBlockGas {
 mod tests {
     use super::*;
     use crate::EthApiBuilder;
-    use alloy_consensus::{transaction::SignerRecoverable, TxEip1559};
-    use alloy_eips::{eip1559::INITIAL_BASE_FEE, eip2718::Encodable2718, BlockNumberOrTag};
+    use alloy_consensus::{
+        transaction::SignerRecoverable, SignableTransaction, TxEip1559, TxEip4844,
+        TxEip4844WithSidecar,
+    };
+    use alloy_eips::{
+        eip1559::INITIAL_BASE_FEE,
+        eip2718::Encodable2718,
+        eip4844::{Blob, BlobTransactionSidecar, Bytes48},
+        BlockNumberOrTag,
+    };
     use alloy_genesis::{Genesis, GenesisAccount};
-    use alloy_primitives::{Address, TxKind};
+    use alloy_primitives::{Address, Signature, TxKind};
     use reth_chain_state::{CanonicalInMemoryStateWriter, ExecutedBlock};
     use reth_chainspec::{ChainSpecBuilder, EthereumHardfork, ForkCondition};
     use reth_db_common::init::init_genesis;
-    use reth_ethereum_primitives::Block as EthBlock;
+    use reth_ethereum_primitives::{Block as EthBlock, PooledTransactionVariant};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
     use reth_primitives_traits::RecoveredBlock;
@@ -646,6 +657,127 @@ mod tests {
         drop(permit);
         let response = api.call_bundle(bundle).await.unwrap();
         assert_eq!(response.total_gas_used, 42_000);
+    }
+
+    /// A transaction is decoded and its sender recovered only when the loop reaches it, so the
+    /// gas limit rejects the bundle before it looks at the transactions that follow.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn call_bundle_recovers_transactions_as_it_reaches_them() {
+        let mut rng = generators::rng();
+        let tx = sign_tx_with_key_pair(
+            generate_key(&mut rng),
+            reth_ethereum_primitives::Transaction::Eip1559(TxEip1559 {
+                chain_id: 1,
+                gas_limit: 21_000,
+                max_fee_per_gas: INITIAL_BASE_FEE as u128,
+                to: TxKind::Call(Address::random()),
+                ..Default::default()
+            }),
+        );
+        let sender = tx.recover_signer().unwrap();
+
+        let genesis = Genesis::default()
+            .with_gas_limit(30_000_000)
+            .with_base_fee(Some(INITIAL_BASE_FEE as u128))
+            .extend_accounts([(
+                sender,
+                GenesisAccount::default().with_balance(U256::from(10u128.pow(18))),
+            )]);
+        let chain_spec =
+            Arc::new(ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis).build());
+        let factory = create_test_provider_factory_with_chain_spec(chain_spec);
+        init_genesis(&factory).unwrap();
+        let provider = BlockchainProvider::new(factory).unwrap();
+
+        let eth_api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let api = EthBundle::new(eth_api, BlockingTaskGuard::new(4));
+
+        // The second transaction does not decode.
+        let bundle = EthCallBundle {
+            txs: vec![tx.encoded_2718().into(), vec![0xff].into()],
+            block_number: 1,
+            state_block_number: BlockNumberOrTag::Number(0),
+            ..Default::default()
+        };
+
+        let error = api
+            .call_bundle(EthCallBundle { gas_limit: Some(20_999), ..bundle.clone() })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            EthApiError::InvalidParams(EthBundleError::BundleGasLimitExceeded(20_999).to_string())
+                .to_string()
+        );
+
+        let error = api.call_bundle(bundle).await.unwrap_err();
+        assert_eq!(error.to_string(), EthApiError::FailedToDecodeSignedTransaction.to_string());
+    }
+
+    /// The blob transactions of a bundle share the blob gas of one block.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn call_bundle_rejects_blob_gas_above_one_block() {
+        let blob_params = BlobParams::cancun();
+        let blobs = blob_params.max_blob_count as usize + 1;
+        let sidecar = BlobTransactionSidecar::new(
+            vec![Blob::ZERO; blobs],
+            vec![Bytes48::ZERO; blobs],
+            vec![Bytes48::ZERO; blobs],
+        );
+        let tx = TxEip4844 {
+            chain_id: 1,
+            gas_limit: 21_000,
+            max_fee_per_gas: INITIAL_BASE_FEE as u128,
+            max_fee_per_blob_gas: 1,
+            blob_versioned_hashes: sidecar.versioned_hashes().collect(),
+            ..Default::default()
+        };
+        let tx = PooledTransactionVariant::Eip4844(
+            TxEip4844WithSidecar { tx, sidecar: sidecar.into() }
+                .into_signed(Signature::test_signature()),
+        );
+
+        let genesis = Genesis::default()
+            .with_gas_limit(30_000_000)
+            .with_base_fee(Some(INITIAL_BASE_FEE as u128));
+        let chain_spec =
+            Arc::new(ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis).build());
+        let factory = create_test_provider_factory_with_chain_spec(chain_spec);
+        init_genesis(&factory).unwrap();
+        let provider = BlockchainProvider::new(factory).unwrap();
+
+        let eth_api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .build();
+        let api = EthBundle::new(eth_api, BlockingTaskGuard::new(4));
+
+        let error = api
+            .call_bundle(EthCallBundle {
+                txs: vec![tx.encoded_2718().into()],
+                block_number: 1,
+                state_block_number: BlockNumberOrTag::Number(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            EthApiError::InvalidParams(
+                EthBundleError::Eip4844BlobGasExceeded(blob_params.max_blob_gas_per_block())
+                    .to_string()
+            )
+            .to_string()
+        );
     }
 
     /// Under EIP-8037 the bundle admits transactions against separate regular and state gas
