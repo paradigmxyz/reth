@@ -1554,6 +1554,7 @@ mod tests {
         let mut cx = Context::from_waker(noop_waker_ref());
         // The second provider sends the body and the first corrupted cells.
         assert!(fetcher.body(ids[1], tx.clone()));
+        let charged = fetcher.bytes;
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut rxs[0]);
         let mut corrupted = reply(hash, &cells, request.cell_mask(0).unwrap());
@@ -1561,6 +1562,8 @@ mod tests {
         response.send(Ok(corrupted)).unwrap();
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         drain_checks(&mut fetcher, &peers).await;
+        // The body fetched again is charged as the first one was.
+        assert_eq!(fetcher.pending[&hash].declined.map(|declined| declined.bytes), Some(charged));
 
         // Both are dropped, and can't supply the retry when they announce or send it again.
         assert!(!fetcher.announce(hash, ids[1], BlobCellMask::ALL));
@@ -1579,6 +1582,40 @@ mod tests {
         let [(sender, _)] = next_transactions(&mut fetcher, &peers).await.try_into().unwrap();
         assert_eq!(sender, ids[2]);
         assert!(rxs[0].try_recv().is_err() && rxs[1].try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn second_failed_check_drops_the_transaction() {
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let ids = [PeerId::random(), PeerId::random(), PeerId::random()];
+        let (mut peers, mut rxs) = (Peers::default(), Vec::new());
+        for id in ids {
+            let (metadata, rx) = peer(id);
+            peers.insert(id, metadata);
+            rxs.push(rx);
+        }
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        for id in ids {
+            fetcher.announce(hash, id, BlobCellMask::ALL);
+        }
+        let mut cx = Context::from_waker(noop_waker_ref());
+        // The first two providers each send the body and corrupted cells.
+        for (id, rx) in ids.into_iter().zip(&mut rxs).take(2) {
+            assert!(fetcher.body(id, tx.clone()));
+            assert!(fetcher.poll(&mut cx, &peers).is_pending());
+            let (request, response) = next_request(rx);
+            let mut corrupted = reply(hash, &cells, request.cell_mask(0).unwrap());
+            corrupted.cells[0][0][31] ^= 1;
+            response.send(Ok(corrupted)).unwrap();
+            assert!(fetcher.poll(&mut cx, &peers).is_pending());
+            drain_checks(&mut fetcher, &peers).await;
+        }
+
+        // The third provider could still send them, but the transaction is dropped.
+        assert!(!fetcher.pending.contains_key(&hash));
+        assert!(fetcher.poll_refetches(&mut cx).is_empty());
+        assert_consistent(&fetcher);
     }
 
     #[tokio::test]
