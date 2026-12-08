@@ -1526,8 +1526,6 @@ where
                 .increment(already_known_txns_count as u64);
         }
 
-        let txs_len = transactions.len();
-
         let recover = |tx| {
             let recovered = Pool::Transaction::try_recover_with_cache_opt(
                 tx,
@@ -1544,17 +1542,18 @@ where
             })
         };
 
-        let mut new_txs = Vec::with_capacity(txs_len);
-        for recovered in transactions.into_par_iter().map(recover).collect::<Vec<_>>() {
-            match recovered {
-                Ok(tx) => new_txs.push(tx),
+        // Peers only relay transactions they recovered themselves, so recovery stops at the first
+        // failure and the whole message is dropped.
+        let mut new_txs =
+            match transactions.into_par_iter().map(recover).collect::<Result<Vec<_>, _>>() {
+                Ok(new_txs) => new_txs,
                 Err(hash) => {
                     // The hash commits to the signature, so this encoding can never recover.
                     self.bad_imports.insert(hash);
-                    has_bad_transactions = true;
+                    self.report_peer_bad_transactions(peer_id);
+                    return
                 }
-            }
-        }
+            };
 
         // eth/72 peers send blob transactions without their blobs, per EIP-8070. Their bodies
         // wait in the blob fetcher for their cells, which then hands them back for the import.
@@ -3412,11 +3411,7 @@ mod tests {
         tx_manager.peers.insert(sender, sender_session);
         tx_manager.peers.insert(announcer, announcer_session);
 
-        // A high `s` fails recovery.
-        let tx = TransactionSigned::new_unhashed(
-            Transaction::Legacy(TxLegacy { chain_id: Some(1), ..Default::default() }),
-            Signature::new(U256::from(1), U256::MAX, false),
-        );
+        let tx = unrecoverable_tx();
         let hash = *tx.tx_hash();
 
         tx_manager.on_network_tx_event(NetworkTransactionEvent::IncomingTransactions {
@@ -3430,6 +3425,33 @@ mod tests {
             msg: NewPooledTransactionHashes::from(NewPooledTransactionHashes66::from(vec![hash])),
         });
         assert_eq!(tx_manager.transaction_fetcher.num_hashes(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_failed_recovery_drops_message() {
+        let (mut tx_manager, _network) = new_tx_manager().await;
+        let peer_id = PeerId::repeat_byte(1);
+        let (peer, _to_mock_session_rx) = new_mock_session(peer_id, EthVersion::Eth66);
+        tx_manager.peers.insert(peer_id, peer);
+
+        let valid = TransactionGenerator::new(rand::rng()).gen_eip1559();
+        let valid_hash = *valid.tx_hash();
+
+        tx_manager.on_network_tx_event(NetworkTransactionEvent::IncomingTransactions {
+            peer_id,
+            msg: Transactions(vec![valid, unrecoverable_tx()]),
+        });
+
+        assert!(!tx_manager.transactions_by_peers.contains_key(&valid_hash));
+        assert!(tx_manager.pool_imports.is_empty());
+    }
+
+    /// Returns a transaction whose high `s` fails recovery.
+    fn unrecoverable_tx() -> TransactionSigned {
+        TransactionSigned::new_unhashed(
+            Transaction::Legacy(TxLegacy { chain_id: Some(1), ..Default::default() }),
+            Signature::new(U256::from(1), U256::MAX, false),
+        )
     }
 
     #[tokio::test(flavor = "multi_thread")]
