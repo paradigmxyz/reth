@@ -342,10 +342,19 @@ impl Clock {
 }
 
 fn notify_timers(ready: Vec<TimerNotification>) {
+    // Release this batch's freeze even if a user waker panics.
+    let _guard = TimerWakeGuard;
     for notification in ready {
         notification.notify();
     }
-    with_clock(|clock| clock.waking_timers -= 1);
+}
+
+struct TimerWakeGuard;
+
+impl Drop for TimerWakeGuard {
+    fn drop(&mut self) {
+        with_clock(|clock| clock.waking_timers -= 1);
+    }
 }
 
 #[cfg(feature = "async-test")]
