@@ -1045,7 +1045,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             api.fill_transaction(request).await.unwrap_err().to_string(),
-            "signed frame transactions must include nonceKeys before filling"
+            "signed frame transactions must include their sender, nonce, chainId, frames, and fees before filling"
         );
     }
 

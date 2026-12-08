@@ -322,15 +322,22 @@ async fn test_eth_subscribe_syncing_task_exits_on_disconnect() {
     let handle = launch_ws_eth_with_canon_state(SUBSCRIPTIONS as u32).await;
 
     // Open and close one connection first so tasks spawned lazily by the server are not counted.
-    drop(handle.ws_client().await.unwrap());
+    drop(WebSocketTestClient::new(handle.ws_local_addr().unwrap()).await.unwrap());
     tokio::time::sleep(Duration::from_millis(500)).await;
     let baseline = metrics.num_alive_tasks();
 
-    // Raw `eth_subscribe` calls: alloy neither deduplicates nor unsubscribes them, so the server
-    // keeps one task per call until the connection closes.
-    let client = handle.ws_client().await.unwrap();
+    // A raw socket keeps subscriptions alive until disconnect without client-side auto-unsubscribe.
+    let mut client = WebSocketTestClient::new(handle.ws_local_addr().unwrap()).await.unwrap();
     for _ in 0..SUBSCRIPTIONS {
-        let _: Value = client.request("eth_subscribe", ("syncing",)).await.unwrap();
+        let response = ws_call(&mut client, "eth_subscribe", json!(["syncing"])).await;
+        let sub_id = response.get("result").expect("syncing subscription rejected");
+        let initial = tokio::time::timeout(Duration::from_secs(5), client.receive())
+            .await
+            .expect("timed out waiting for initial syncing status")
+            .unwrap();
+        let initial: Value = serde_json::from_str(&initial).unwrap();
+        assert_eq!(initial["params"]["subscription"], *sub_id);
+        assert_eq!(initial["params"]["result"], Value::Bool(false));
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     while metrics.num_alive_tasks() < baseline + SUBSCRIPTIONS && Instant::now() < deadline {

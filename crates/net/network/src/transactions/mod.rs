@@ -3933,26 +3933,53 @@ mod tests {
 
     #[test]
     fn frame_blob_transactions_use_hash_only_propagation() {
+        let sidecar = BlobTransactionSidecarEip7594::new(
+            vec![Blob::repeat_byte(1)],
+            vec![Bytes48::repeat_byte(2)],
+            vec![Bytes48::repeat_byte(3); CELLS_PER_EXT_BLOB],
+        );
         for with_blob in [false, true] {
-            let transaction = frame_transaction(with_blob);
+            let frame = TxEip8141 {
+                blob_versioned_hashes: if with_blob {
+                    sidecar.versioned_hashes().collect()
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            };
+            let transaction = TransactionSigned::Eip8141(frame.clone().seal_slow());
             let hash = *transaction.tx_hash();
-            let pooled = EthPooledTransaction::new(
-                transaction.clone().with_signer(Default::default()),
-                transaction.encode_2718_len(),
-            );
-            for transaction in [
-                PropagateTransaction::new(transaction),
-                PropagateTransaction::pool_tx(valid_eth_pool_transaction(pooled)),
+            let pooled = if with_blob {
+                EthPooledTransaction::from_pooled(Recovered::new_unchecked(
+                    PooledTransactionVariant::from(TxEip8141WithSidecar::new(
+                        frame,
+                        sidecar.clone(),
+                    )),
+                    Address::ZERO,
+                ))
+            } else {
+                EthPooledTransaction::new(
+                    transaction.clone().with_signer(Address::ZERO),
+                    transaction.encode_2718_len(),
+                )
+            };
+            for (transaction, has_sidecar) in [
+                (PropagateTransaction::new(transaction), false),
+                (PropagateTransaction::pool_tx(valid_eth_pool_transaction(pooled)), true),
             ] {
                 let mut builder = PropagateTransactionsBuilder::full(EthVersion::Eth68, 1);
                 builder.push(&transaction);
                 let messages = builder.build();
                 if with_blob {
                     assert!(messages.full.is_none());
-                    let [announcement] = &messages.pooled[..] else {
-                        panic!("expected one pooled announcement")
-                    };
-                    assert_eq!(announcement.hashes().as_slice(), &[hash]);
+                    if has_sidecar {
+                        let [announcement] = &messages.pooled[..] else {
+                            panic!("expected one pooled announcement")
+                        };
+                        assert_eq!(announcement.hashes().as_slice(), &[hash]);
+                    } else {
+                        assert!(messages.pooled.is_empty());
+                    }
                 } else {
                     assert!(messages.pooled.is_empty());
                     let full = messages.full.unwrap();

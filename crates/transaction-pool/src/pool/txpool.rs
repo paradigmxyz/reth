@@ -2745,13 +2745,11 @@ mod tests {
         nonce: u64,
         fee_per_gas: u64,
         max_cost: u64,
-        nonce_keys: Option<Vec<U256>>,
     ) -> ValidPoolTransaction<EthPooledTransaction> {
         let mut tx = TxEip8141 {
             chain_id: 1,
             sender,
             nonce,
-            nonce_keys,
             frames: vec![Frame::default()],
             fees: TransactionFees { max_priority_fee_per_gas: U256::ZERO, max_fee: U256::ZERO },
             ..Default::default()
@@ -2794,7 +2792,7 @@ mod tests {
     #[test]
     fn frame_reservation_is_indexed_and_released_on_removal() {
         let sender = Address::repeat_byte(0x11);
-        let tx = validated_frame(sender, SenderId::from(1), 0, 100, 5, None);
+        let tx = validated_frame(sender, SenderId::from(1), 0, 100, 5);
         let hash = *tx.hash();
         let mut pool = AllTransactions::default();
 
@@ -2809,9 +2807,9 @@ mod tests {
     fn rejected_frame_replacement_preserves_old_reservation() {
         let sender = Address::repeat_byte(0x12);
         let sender_id = SenderId::from(2);
-        let first = validated_frame(sender, sender_id, 0, 100, 5, None);
+        let first = validated_frame(sender, sender_id, 0, 100, 5);
         let first_hash = *first.hash();
-        let replacement = validated_frame(sender, sender_id, 0, 101, 5, None);
+        let replacement = validated_frame(sender, sender_id, 0, 101, 5);
         let mut pool = AllTransactions::default();
 
         pool.insert_tx(first, U256::from(5), 0).unwrap();
@@ -2833,7 +2831,6 @@ mod tests {
                 0,
                 fee,
                 5,
-                None,
             );
             Arc::make_mut(tx.transaction.frame_validation.as_mut().unwrap()).expires_at =
                 Some(deadline);
@@ -2938,16 +2935,14 @@ mod tests {
             )
             .unwrap();
         }
-        let mut keyed =
-            validated_frame(payer, SenderId::from(2), 0, 100, 1, Some(vec![U256::from(1)]));
-        Arc::make_mut(keyed.transaction.frame_validation.as_mut().unwrap()).payer_balance =
+        let mut frame = validated_frame(payer, SenderId::from(2), 0, 100, 1);
+        Arc::make_mut(frame.transaction.frame_validation.as_mut().unwrap()).payer_balance =
             ordinary_cost + U256::ONE;
-        let keyed_hash = *keyed.hash();
-        pool.insert_tx(keyed, U256::MAX, 0).unwrap();
+        let frame_hash = *frame.hash();
+        pool.insert_tx(frame, U256::MAX, 0).unwrap();
         assert_eq!(pool.ordinary_payer_cost(payer, None), Some(ordinary_cost));
 
-        let mut sponsored =
-            validated_frame(Address::repeat_byte(2), SenderId::from(3), 0, 100, 2, None);
+        let mut sponsored = validated_frame(Address::repeat_byte(2), SenderId::from(3), 0, 100, 2);
         let metadata = Arc::make_mut(sponsored.transaction.frame_validation.as_mut().unwrap());
         metadata.payer = payer;
         metadata.payer_balance = ordinary_cost + U256::ONE;
@@ -2955,7 +2950,7 @@ mod tests {
             pool.insert_tx(sponsored.clone(), U256::MAX, 0),
             Err(InsertErr::FramePolicy { reason: "payer balance exceeded", .. })
         ));
-        pool.remove_transaction_by_hash(&keyed_hash).unwrap();
+        pool.remove_transaction_by_hash(&frame_hash).unwrap();
         assert_eq!(pool.ordinary_payer_cost(payer, None), Some(ordinary_cost));
         assert!(matches!(
             pool.insert_tx(sponsored, U256::MAX, 0),
@@ -2965,7 +2960,7 @@ mod tests {
     }
 
     #[test]
-    fn keyed_lane_identities_follow_admission_replacement_and_removal() {
+    fn frame_sender_identity_follows_admission_replacement_and_removal() {
         let sender = Address::repeat_byte(1);
         let pool = PoolInner::new(
             OkValidator::<EthPooledTransaction>::default(),
@@ -2973,8 +2968,10 @@ mod tests {
             InMemoryBlobStore::default(),
             PoolConfig::default(),
         );
-        let transaction = |key, price| {
-            validated_frame(sender, SenderId::from(0), 0, price, 1, Some(vec![U256::from(key)]))
+        let transaction = |nonce, price| {
+            let mut tx = validated_frame(sender, SenderId::from(0), nonce, price, 1);
+            Arc::make_mut(tx.transaction.frame_validation.as_mut().unwrap()).state_nonce = 0;
+            tx
         };
         let submit = |tx: ValidPoolTransaction<EthPooledTransaction>| {
             pool.add_transactions(
@@ -2991,15 +2988,15 @@ mod tests {
             .pop()
             .unwrap()
         };
-        let first = submit(transaction(1, 100)).unwrap();
+        let first = submit(transaction(0, 100)).unwrap();
         let lane = pool.get(&first.hash).unwrap().sender_id();
-        for key in 2..=256 {
-            let error = submit(transaction(key, 100)).unwrap_err();
+        for nonce in 1..=256 {
+            let error = submit(transaction(nonce, 100)).unwrap_err();
             assert!(matches!(
                 error.kind,
                 PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Eip8141(
                     Eip8141PoolTransactionError::PublicMempoolPolicy(
-                        "sender nonce already reserved"
+                        "sender already has a pending frame transaction"
                     )
                 ))
             ));
@@ -3008,9 +3005,9 @@ mod tests {
             assert_eq!(current.all_transactions.sender_lanes(sender).count(), 1);
             current.assert_invariants();
         }
-        assert_eq!(pool.identifiers.read().sender_id(&sender), None);
-        assert_eq!(pool.identifiers.read().address(&lane), None);
-        let replacement = submit(transaction(1, 120)).unwrap();
+        assert_eq!(pool.identifiers.read().sender_id(&sender), Some(lane));
+        assert_eq!(pool.identifiers.read().address(&lane), Some(&sender));
+        let replacement = submit(transaction(0, 120)).unwrap();
         assert_eq!(pool.get(&replacement.hash).unwrap().sender_id(), lane);
         assert!(pool.get(&first.hash).is_none());
         assert_eq!(pool.remove_transactions_by_sender(sender).len(), 1);
@@ -3020,8 +3017,8 @@ mod tests {
             assert!(current.all_transactions.sender_ids.is_empty());
             current.assert_invariants();
         }
-        let next = submit(transaction(2, 100)).unwrap();
-        assert_ne!(pool.get(&next.hash).unwrap().sender_id(), lane);
+        let next = submit(transaction(0, 100)).unwrap();
+        assert_eq!(pool.get(&next.hash).unwrap().sender_id(), lane);
         pool.remove_transactions(vec![next.hash]);
         assert!(pool.all_transactions_by_sender(sender).pending.is_empty());
         assert!(pool.all_transactions_by_sender(sender).queued.is_empty());

@@ -1549,13 +1549,13 @@ async fn test_eth_get_transaction_count_rpc_call() {
         rpc_params![
             "0x407d73d8a49eeb85d32cf465507dd71d507100c1", // Address
             "latest",                                     // Block number or tag
-            Vec::<U256>::new(),                           // Legacy nonce behavior
+            Vec::<U256>::new(),                           // Additional field
             true                                          // Additional field
         ],
     )
     .await;
 
-    test_rpc_call_err::<U256>(
+    test_rpc_call_ok::<U256>(
         &client,
         "eth_getTransactionCount",
         rpc_params!["0x407d73d8a49eeb85d32cf465507dd71d507100c1", "latest", true],
