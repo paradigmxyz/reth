@@ -27,7 +27,7 @@ use reth_primitives_traits::{
 use reth_rpc_convert::{transaction::RpcConvert, RpcTxReq, TransactionConversionError};
 use reth_rpc_eth_types::{
     block::convert_transaction_receipt,
-    transaction::{frame_proof_padding_gas, has_frame_proofs},
+    transaction::frame_proof_padding_gas,
     utils::{binary_search, decode_raw_transaction},
     EthApiError::{self, TransactionConfirmationTimeout},
     EthResult, FillTransaction, SignError, TransactionSource,
@@ -627,7 +627,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                     .into());
                 }
 
-                let has_proofs = has_frame_proofs(request.as_ref());
+                let has_proofs = request.as_ref().has_frame_proofs();
                 if has_proofs &&
                     (request.as_ref().chain_id().is_none() ||
                         request.as_ref().nonce().is_none() ||

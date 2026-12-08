@@ -662,8 +662,12 @@ where
                 if !self.frame_revalidation.lock().take_current(&candidate) {
                     continue
                 }
-                let (result, meta) =
-                    self.add_transaction(&mut pool, candidate.origin, validation, Instant::now());
+                let (result, meta) = self.add_transaction(
+                    &mut pool,
+                    candidate.origin,
+                    validation,
+                    candidate.timestamp,
+                );
                 let discarded = match result {
                     Ok(_) => {
                         let discarded = pool.discard_worst();
@@ -2618,6 +2622,13 @@ mod tests {
     #[tokio::test]
     async fn frame_revalidation_retries_provider_head_ahead_of_pool() {
         let (pool, transaction) = frame_revalidation_pool(PoolConfig::default());
+        let arrived = Instant::now() - std::time::Duration::from_secs(60);
+        {
+            let mut queue = pool.frame_revalidation.lock();
+            let mut candidate = queue.remove(transaction.hash()).unwrap();
+            Arc::make_mut(&mut candidate).timestamp = arrived;
+            assert!(queue.insert(candidate).is_none());
+        }
         let mut events = pool.add_all_transactions_event_listener();
         let provider_head = B256::repeat_byte(2);
         pool.validator
@@ -2638,6 +2649,7 @@ mod tests {
             .push_back(frame_revalidation_outcome(transaction.clone(), provider_head));
         pool.revalidate_frame_transactions().await;
         assert!(pool.get(transaction.hash()).is_some());
+        assert_eq!(pool.get(transaction.hash()).unwrap().timestamp, arrived);
         assert!(pool.frame_revalidation.lock().snapshot().is_empty());
         assert!(pool.blob_store.get(*transaction.hash()).unwrap().is_some());
         assert!(

@@ -24,7 +24,7 @@ use reth_rpc_convert::{RpcConvert, RpcTxReq};
 use reth_rpc_eth_types::{
     cache::db::{apply_block_overrides, apply_state_overrides},
     error::api::{FromEvmHalt, FromRevert},
-    transaction::{frame_proof_padding_gas, has_frame_proofs},
+    transaction::frame_proof_padding_gas,
     EthApiError, RpcInvalidTransactionError,
 };
 use reth_rpc_server_types::constants::gas_oracle::{CALL_STIPEND_GAS, ESTIMATE_GAS_ERROR_RATIO};
@@ -336,7 +336,7 @@ pub trait EstimateCall: Call {
             let requested_block = at;
             let (evm_env, at) = self.evm_env_at(requested_block).await?;
             let derived_pending = requested_block.is_pending() && !at.is_pending();
-            let has_proofs = has_frame_proofs(request.as_ref());
+            let has_proofs = request.as_ref().has_frame_proofs();
             request.as_mut().nonce_keys.get_or_insert_with(Vec::new);
             // Proofs cannot consume state gas. Default this dimension before collecting omissions.
             if let Some(frames) = request.as_mut().frames.as_mut() {

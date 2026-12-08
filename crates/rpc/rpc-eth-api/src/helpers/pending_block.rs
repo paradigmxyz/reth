@@ -352,6 +352,7 @@ pub trait LoadPendingBlock:
 
                 // ensure we still have capacity for this transaction
                 let exceeds_gas_limit = if pool_tx.transaction.frame_transaction().is_some() {
+                    // The executor checks frame reservations in each gas dimension.
                     None
                 } else if is_amsterdam {
                     let regular_available_gas =

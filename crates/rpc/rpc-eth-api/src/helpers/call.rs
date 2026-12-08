@@ -347,6 +347,7 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
             let prefix_shape = Some(
                 FrameSimulationPrefixShape::from_validation_prefix(
                     policy.prefix_end,
+                    frame.frames.iter().take_while(|frame| frame.mode.is_proof()).count(),
                     policy.deploy_index,
                     policy.expiry_index,
                 )

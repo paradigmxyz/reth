@@ -1998,7 +1998,6 @@ impl<T: InMemorySize> InMemorySize for EthPooledTransaction<T> {
                     2 * std::mem::size_of::<usize>() +
                     metadata.dependencies.accounts.capacity() * std::mem::size_of::<Address>() +
                     metadata.dependencies.code.capacity() * std::mem::size_of::<Address>() +
-                    metadata.dependencies.mutable_code.capacity() * std::mem::size_of::<Address>() +
                     metadata.dependencies.storage.capacity() *
                         std::mem::size_of::<(Address, U256)>() +
                     metadata.dependencies.signers.capacity() *

@@ -31,7 +31,6 @@ pub struct FrameValidationInspector {
     database_error: Option<DatabaseError>,
     accounts: BTreeSet<Address>,
     code: BTreeSet<Address>,
-    mutable_code: BTreeSet<Address>,
     storage: BTreeSet<(Address, U256)>,
     expiry: Option<u64>,
     signature_hash: B256,
@@ -51,7 +50,6 @@ impl FrameValidationInspector {
             database_error: None,
             accounts: BTreeSet::new(),
             code: BTreeSet::new(),
-            mutable_code: BTreeSet::new(),
             storage: BTreeSet::new(),
             expiry: None,
             signature_hash: B256::ZERO,
@@ -80,7 +78,6 @@ impl FrameValidationInspector {
         FrameDependencies {
             accounts: self.accounts.iter().copied().chain([self.sender]).collect(),
             code: self.code.iter().copied().collect(),
-            mutable_code: self.mutable_code.iter().copied().collect(),
             storage: self.storage.iter().copied().collect(),
             signers: self.signers.iter().copied().collect(),
         }
@@ -175,9 +172,6 @@ impl FrameValidationInspector {
                 if opcode == op::SETCODEFROM && host.feature(EvmFeatures::EIP8298) {
                     self.reject("validation accessed mutable code");
                     return false
-                }
-                if matches!(opcode, op::DELEGATECALL | op::CALLCODE) {
-                    self.mutable_code.insert(address);
                 }
                 instructions = rest
                     .get(usize::from(OpCode::new_or_unknown(opcode).immediate_size())..)
@@ -730,14 +724,14 @@ mod tests {
     }
 
     #[test]
-    fn delegated_execution_code_is_a_bounded_dependency() {
+    fn delegated_execution_keeps_immutable_helper_dependencies() {
         let sender = Address::repeat_byte(1);
         let helper = Address::repeat_byte(2);
         for opcode in [op::DELEGATECALL, op::CALLCODE] {
-            for (code, mutable) in [
-                (vec![op::STOP, opcode], true),
-                (vec![op::PUSH1, opcode, op::STOP], false),
-                (vec![op::PUSH32, opcode], false),
+            for code in [
+                vec![op::STOP, opcode],
+                vec![op::PUSH1, opcode, op::STOP],
+                vec![op::PUSH32, opcode],
             ] {
                 let mut db = InMemoryDB::default();
                 db.insert_account_info(
@@ -756,10 +750,6 @@ mod tests {
                     assert!(inspector.check_code(&mut evm, helper, false, false));
                 }
                 assert_eq!(inspector.dependencies().code, vec![helper]);
-                assert_eq!(
-                    inspector.dependencies().mutable_code,
-                    if mutable { vec![helper] } else { vec![] }
-                );
             }
         }
     }

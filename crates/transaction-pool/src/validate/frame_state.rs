@@ -1,4 +1,3 @@
-use crate::TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
@@ -63,8 +62,6 @@ pub struct FrameDependencies {
     pub accounts: Vec<Address>,
     /// Accounts whose code can affect validation.
     pub code: Vec<Address>,
-    /// Code dependencies that can replace their own code through delegated execution.
-    pub mutable_code: Vec<Address>,
     /// Storage slots whose values can affect validation.
     pub storage: Vec<(Address, U256)>,
     /// Paid recovered-signer reads, retained even when their call reverts.
@@ -174,20 +171,6 @@ impl FrameReservations {
         // the payer's one-pending slot.
         if metadata.exclusive_payer && other_exclusive_count != 0 {
             return Err("exclusive payer capacity exceeded");
-        }
-        for address in &metadata.dependencies.mutable_code {
-            if !metadata.dependencies.code.contains(address) {
-                return Err("mutable code dependency is not indexed");
-            }
-            let count = self.code.get(address).map_or(0, B256Set::len);
-            let old_count = usize::from(
-                old.as_ref().is_some_and(|old| old.dependencies.code.contains(address)),
-            );
-            let other_count = count.checked_sub(old_count).ok_or("reservation accounting error")?;
-            // Bound one proxy upgrade's revalidation work by the ordinary per-sender capacity.
-            if other_count >= TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER {
-                return Err("mutable code dependency capacity exceeded");
-            }
         }
         for signer in &metadata.dependencies.signers {
             let mut owners = BTreeSet::new();
@@ -364,6 +347,7 @@ impl FrameReservations {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER;
     fn m(sender: u8, nonce: u64, payer: u8, cost: u64) -> FrameValidation {
         FrameValidation {
             sender: Address::repeat_byte(sender),
@@ -378,7 +362,6 @@ mod tests {
             dependencies: FrameDependencies {
                 accounts: vec![Address::repeat_byte(9), Address::repeat_byte(9)],
                 code: vec![],
-                mutable_code: vec![],
                 signers: vec![],
                 storage: vec![],
             },
@@ -560,27 +543,19 @@ mod tests {
     }
 
     #[test]
-    fn mutable_code_capacity_replacements_and_removal_are_atomic() {
+    fn shared_code_dependencies_survive_replacements_and_release_on_removal() {
         let proxy = Address::repeat_byte(0x42);
         let immutable = Address::repeat_byte(0x43);
         let metadata = |sender, dependency| {
             let mut metadata = m(sender, 0, sender, 1);
             metadata.dependencies.code = vec![dependency, dependency];
-            metadata.dependencies.mutable_code = vec![dependency, dependency];
             metadata
         };
         let mut reservations = FrameReservations::default();
-        for sender in 0..TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER {
+        for sender in 0..=TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER {
             put(&mut reservations, sender as u8, metadata(sender as u8, proxy)).unwrap();
         }
-        assert_eq!(reservations.code[&proxy].len(), TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER);
-        let rejected = metadata(100, proxy);
-        assert_eq!(
-            put(&mut reservations, 100, rejected),
-            Err("mutable code dependency capacity exceeded")
-        );
-        assert!(!reservations.frames.contains_key(&B256::repeat_byte(100)));
-        assert_eq!(reservations.payer_usage(&Address::repeat_byte(100)), PayerUsage::default());
+        assert_eq!(reservations.code[&proxy].len(), TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER + 1);
         reservations
             .replace(
                 B256::repeat_byte(101),
@@ -593,45 +568,26 @@ mod tests {
         let mut unrelated = m(102, 0, 102, 1);
         unrelated.dependencies.code = vec![immutable];
         put(&mut reservations, 102, unrelated).unwrap();
-        assert_eq!(
-            reservations.replace(
+        reservations
+            .replace(
                 B256::repeat_byte(103),
                 Arc::new(metadata(102, proxy)),
                 Some(B256::repeat_byte(102)),
                 U256::ZERO,
                 B256::ZERO,
-            ),
-            Err("mutable code dependency capacity exceeded")
-        );
-        assert!(reservations.frames.contains_key(&B256::repeat_byte(102)));
-        assert_eq!(reservations.code[&immutable].len(), 1);
+            )
+            .unwrap();
+        assert!(!reservations.frames.contains_key(&B256::repeat_byte(102)));
+        assert!(!reservations.code.contains_key(&immutable));
+        assert_eq!(reservations.code[&proxy].len(), TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER + 2);
         reservations.remove(&B256::repeat_byte(101));
-        put(&mut reservations, 103, metadata(103, proxy)).unwrap();
+        put(&mut reservations, 104, metadata(104, proxy)).unwrap();
         for hash in reservations.hashes().collect::<Vec<_>>() {
             reservations.remove(&hash);
         }
         assert!(reservations.frames.is_empty());
         assert!(reservations.code.is_empty());
         assert!(reservations.payer.is_empty());
-        let mut missing_index = metadata(104, proxy);
-        missing_index.dependencies.code.clear();
-        assert_eq!(
-            put(&mut reservations, 104, missing_index),
-            Err("mutable code dependency is not indexed")
-        );
-        assert!(reservations.frames.is_empty());
-    }
-
-    #[test]
-    fn immutable_code_dependencies_do_not_consume_mutable_capacity() {
-        let helper = Address::repeat_byte(0x42);
-        let mut reservations = FrameReservations::default();
-        for sender in 0..=TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER {
-            let mut metadata = m(sender as u8, 0, sender as u8, 1);
-            metadata.dependencies.code = vec![helper];
-            put(&mut reservations, sender as u8, metadata).unwrap();
-        }
-        assert_eq!(reservations.code[&helper].len(), TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER + 1);
     }
 
     #[test]
