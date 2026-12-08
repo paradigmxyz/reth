@@ -669,19 +669,16 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     }
 
     // Either the cells or the body's proofs of `hash` are invalid, and nobody is certainly at
-    // fault. The first failure fetches the body and cells again from the other providers.
+    // fault. Each failure fetches the body and cells again from the providers that sent none of
+    // them, until they no longer cover the target.
     fn on_failed_check(&mut self, hash: B256, bytes: usize, departed: bool) {
         let Some(pending) = self.pending.get_mut(&hash) else { return };
         let senders = std::mem::take(&mut pending.senders);
-        if pending.excluded.is_some() {
-            self.remove(&hash);
-            return
-        }
         // `drop_peer` keeps the slot of a fetch being checked, so a departed announcer's is moved
         // here, once the fetch is reopened.
         pending.state = State::Idle;
         pending.providers.retain(|(peer, _)| !senders.contains(peer));
-        pending.excluded = Some(senders);
+        pending.excluded.extend(senders);
         pending.declined = Some(DeclinedBody { bytes, asked: None });
         // A custody gained during the check was skipped, and applies to the retry's requests.
         pending.add_custody(self.last_custody, &self.metrics, &mut rand::rng());
@@ -761,8 +758,8 @@ struct Pending<T> {
     declined: Option<DeclinedBody>,
     // Peers that sent its stored body and cells, kept until its check.
     senders: Vec<PeerId>,
-    // Peers that sent a body and cells that failed the check, set when they're fetched again.
-    excluded: Option<Vec<PeerId>>,
+    // Peers that sent a body or cells that failed a check, kept out of its retries.
+    excluded: Vec<PeerId>,
 }
 
 impl<T: PoolTransaction> Pending<T> {
@@ -776,13 +773,13 @@ impl<T: PoolTransaction> Pending<T> {
             tx: UnverifiedBlobTx::default(),
             declined: None,
             senders: Vec::new(),
-            excluded: None,
+            excluded: Vec::new(),
         }
     }
 
-    // Returns whether `peer` sent data that failed the check, so it can't supply the retry.
+    // Returns whether `peer` sent data that failed a check, so it can't supply the retries.
     fn excludes(&self, peer: &PeerId) -> bool {
-        self.excluded.as_ref().is_some_and(|excluded| excluded.contains(peer))
+        self.excluded.contains(peer)
     }
 
     // Returns whether it's been pending for longer than `PENDING_TTL`. A running check isn't
@@ -1700,7 +1697,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn second_failed_check_drops_the_transaction() {
+    async fn failed_checks_retry_until_a_provider_sends_valid_cells() {
         let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
         let ids = [PeerId::random(), PeerId::random(), PeerId::random()];
@@ -1727,9 +1724,18 @@ mod tests {
             drain_checks(&mut fetcher, &peers).await;
         }
 
-        // The third provider could still send them, but the transaction is dropped.
-        assert!(!fetcher.pending.contains_key(&hash));
-        assert!(fetcher.poll_refetches(&mut cx).is_empty());
+        // The third provider is still asked, and its body and cells are imported.
+        let refetches = fetcher.poll_refetches(&mut cx);
+        assert_eq!(
+            refetches.iter().map(|(id, tx)| (*id, tx.hash)).collect::<Vec<_>>(),
+            [(ids[2], hash)]
+        );
+        assert!(fetcher.body(ids[2], tx));
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut rxs[2]);
+        response.send(Ok(reply(hash, &cells, request.cell_mask(0).unwrap()))).unwrap();
+        let [(sender, _)] = next_transactions(&mut fetcher, &peers).await.try_into().unwrap();
+        assert_eq!(sender, ids[2]);
         assert_consistent(&fetcher);
     }
 
