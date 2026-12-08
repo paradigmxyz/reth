@@ -67,12 +67,12 @@ impl DiskFileBlobStore {
     }
 
     #[cfg(test)]
-    fn is_cached(&self, tx: &B256) -> bool {
+    pub(crate) fn is_cached(&self, tx: &B256) -> bool {
         self.inner.blob_cache.lock().get(tx).is_some()
     }
 
     #[cfg(test)]
-    fn clear_cache(&self) {
+    pub(crate) fn clear_cache(&self) {
         self.inner.blob_cache.lock().clear()
     }
 
