@@ -961,12 +961,7 @@ impl<Node: FullNodeTypes> BuilderContext<Node> {
         AnnPolicy: AnnouncementFilteringPolicy<N>,
     {
         let (handle, network, txpool, eth) = builder
-            .transactions_with_policies(
-                pool.clone(),
-                tx_config,
-                propagation_policy,
-                announcement_policy,
-            )
+            .transactions_with_policies(pool, tx_config, propagation_policy, announcement_policy)
             .map_transactions(|transactions| {
                 if let Some(cache) = self.sender_recovery_cache.clone() {
                     transactions.with_sender_recovery_cache(cache)
@@ -974,7 +969,7 @@ impl<Node: FullNodeTypes> BuilderContext<Node> {
                     transactions
                 }
             })
-            .request_handler_with_blob_store(self.provider().clone(), pool.blob_store())
+            .request_handler(self.provider().clone())
             .split_with_handle();
 
         self.executor.spawn_critical_blocking_task("p2p txpool", txpool);

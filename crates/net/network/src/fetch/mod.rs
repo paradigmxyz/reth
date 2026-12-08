@@ -499,8 +499,11 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
     ) -> Option<BlockResponseOutcome> {
         let inflight = self.inflight_snap_requests.remove(&peer_id);
         let is_likely_bad_response = match &res {
+            // Unavailable data and short partial pages are valid answers, but another peer should
+            // serve next. Missing BAL entries can also block ordered catch-up despite later lists.
             Ok(response) => {
-                is_likely_bad_snap_response(inflight.as_ref().map(|r| &r.request), response)
+                response.is_missing_data() ||
+                    inflight.as_ref().is_some_and(|r| r.is_short_partial_response(response))
             }
             Err(_) => true,
         };
@@ -715,6 +718,60 @@ struct Request<Req, Resp> {
     response: oneshot::Sender<Resp>,
 }
 
+impl InflightSnapRequest {
+    /// Returns whether `response` leaves part of this request unserved while its payload is far
+    /// below the byte budget. Honest servers stop early only once the budget is spent.
+    fn is_short_partial_response(&self, response: &SnapResponse) -> bool {
+        let (unserved, response_bytes, payload_bytes) = match (&self.request, response) {
+            // A proof marks a range that was cut short or ends before its limit. Telling the two
+            // apart needs the proof verified, so the byte check below only spares full pages.
+            (
+                SnapProtocolMessage::GetAccountRange(request),
+                SnapResponse::AccountRange(response),
+            ) => (
+                !response.proof.is_empty() &&
+                    response
+                        .accounts
+                        .last()
+                        .is_some_and(|account| account.hash < request.limit_hash),
+                request.response_bytes,
+                response.accounts.length(),
+            ),
+            (
+                SnapProtocolMessage::GetStorageRanges(request),
+                SnapResponse::StorageRanges(response),
+            ) => {
+                // The request's limit applies only to the first account.
+                let max = B256::repeat_byte(0xff);
+                let limit =
+                    if response.slots.len() == 1 { request.limit_hash.unwrap_or(max) } else { max };
+                let partial = !response.proof.is_empty() &&
+                    response
+                        .slots
+                        .last()
+                        .and_then(|slots| slots.last())
+                        .is_some_and(|slot| slot.hash < limit);
+                // A proof without ranges proves the first account's suffix empty, as the
+                // downloader reads it.
+                let served = response.slots.len().max(usize::from(!response.proof.is_empty()));
+                (
+                    served < request.account_hashes.len() || partial,
+                    request.response_bytes,
+                    response.slots.length(),
+                )
+            }
+            (SnapProtocolMessage::GetByteCodes(request), SnapResponse::ByteCodes(response)) => (
+                response.codes.len() < request.hashes.len(),
+                request.response_bytes,
+                response.codes.length(),
+            ),
+            _ => return false,
+        };
+        let budget = response_bytes.min(SOFT_RESPONSE_LIMIT as u64);
+        unserved && (payload_bytes as u64) < budget / MIN_PARTIAL_SNAP_RESPONSE_DIVISOR
+    }
+}
+
 /// Requests that can be sent to the Syncer from a [`FetchClient`]
 #[derive(Debug)]
 #[expect(clippy::enum_variant_names)]
@@ -856,82 +913,6 @@ enum BestPeerRequirements {
     EthVersion(EthVersion),
     /// Peer must have negotiated `snap/2`.
     SupportsSnap,
-}
-
-/// Returns whether a `snap/2` response to `request` should lower the peer's fetch priority.
-///
-/// Unavailable data is a valid answer, but another peer should serve subsequent requests. Missing
-/// BAL entries can also block ordered catch-up despite lists later in the response. A range or
-/// bytecode response that leaves part of its request unserved counts too when its payload is far
-/// below the byte budget: honest servers only stop early once the budget is spent, while a peer
-/// serving tiny pages would otherwise keep winning serial continuations.
-fn is_likely_bad_snap_response(
-    request: Option<&SnapProtocolMessage>,
-    response: &SnapResponse,
-) -> bool {
-    let (unserved, response_bytes, payload_bytes) = match (request, response) {
-        (_, SnapResponse::AccountRange(response))
-            if response.accounts.is_empty() && response.proof.is_empty() =>
-        {
-            return true
-        }
-        (_, SnapResponse::StorageRanges(response))
-            if response.slots.is_empty() && response.proof.is_empty() =>
-        {
-            return true
-        }
-        (_, SnapResponse::ByteCodes(response)) if response.codes.is_empty() => return true,
-        (_, SnapResponse::BlockAccessLists(response)) => {
-            return response.block_access_lists.0.is_empty() ||
-                response.block_access_lists.0.iter().any(Option::is_none)
-        }
-        // A proof marks a range that was cut short or ends before its limit. Telling the two
-        // apart needs the proof verified, so the byte check below only spares full pages.
-        (
-            Some(SnapProtocolMessage::GetAccountRange(request)),
-            SnapResponse::AccountRange(response),
-        ) => (
-            !response.proof.is_empty() &&
-                response
-                    .accounts
-                    .last()
-                    .is_some_and(|account| account.hash < request.limit_hash),
-            request.response_bytes,
-            response.accounts.length(),
-        ),
-        (
-            Some(SnapProtocolMessage::GetStorageRanges(request)),
-            SnapResponse::StorageRanges(response),
-        ) => {
-            // The request's limit applies only to the first account.
-            let limit = match response.slots.len() {
-                1 => request.limit_hash.unwrap_or(B256::repeat_byte(0xff)),
-                _ => B256::repeat_byte(0xff),
-            };
-            let partial = !response.proof.is_empty() &&
-                response
-                    .slots
-                    .last()
-                    .and_then(|slots| slots.last())
-                    .is_some_and(|slot| slot.hash < limit);
-            // A proof without ranges proves the first account's suffix empty, as the downloader
-            // reads it.
-            let served = response.slots.len().max(usize::from(!response.proof.is_empty()));
-            (
-                served < request.account_hashes.len() || partial,
-                request.response_bytes,
-                response.slots.length(),
-            )
-        }
-        (Some(SnapProtocolMessage::GetByteCodes(request)), SnapResponse::ByteCodes(response)) => (
-            response.codes.len() < request.hashes.len(),
-            request.response_bytes,
-            response.codes.length(),
-        ),
-        _ => return false,
-    };
-    let budget = response_bytes.min(SOFT_RESPONSE_LIMIT as u64);
-    unserved && (payload_bytes as u64) < budget / MIN_PARTIAL_SNAP_RESPONSE_DIVISOR
 }
 
 #[cfg(test)]
@@ -2423,6 +2404,11 @@ mod tests {
         }
     }
 
+    // Hash with `n` in its low bytes, so test ranges order by `n`.
+    fn key(n: u64) -> B256 {
+        B256::left_padding_from(&n.to_be_bytes())
+    }
+
     // `starting_hash` and `limit_hash` of a one-account storage request, and the slots served.
     fn storage(
         from: u64,
@@ -2430,7 +2416,6 @@ mod tests {
         slots: impl IntoIterator<Item = u64>,
         proof: bool,
     ) -> (SnapProtocolMessage, SnapResponse) {
-        let key = |n: u64| B256::left_padding_from(&n.to_be_bytes());
         let request = SnapProtocolMessage::GetStorageRanges(GetStorageRangesMessage {
             request_id: 1,
             root_hash: B256::ZERO,
@@ -2450,6 +2435,7 @@ mod tests {
         (request, response)
     }
 
+    // `requested` bytecode hashes, and `served` codes of `len` bytes each.
     fn byte_codes(
         requested: usize,
         served: usize,
@@ -2474,7 +2460,6 @@ mod tests {
         accounts: impl IntoIterator<Item = u64>,
         proof: bool,
     ) -> (SnapProtocolMessage, SnapResponse) {
-        let key = |n: u64| B256::left_padding_from(&n.to_be_bytes());
         let request = SnapProtocolMessage::GetAccountRange(GetAccountRangeMessage {
             request_id: 1,
             root_hash: B256::ZERO,
