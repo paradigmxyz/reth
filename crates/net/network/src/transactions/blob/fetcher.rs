@@ -367,7 +367,11 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 }
                 Err(bytes) => {
                     self.metrics.invalid.increment(1);
-                    self.on_failed_check(hash, bytes);
+                    let departed = self
+                        .pending
+                        .get(&hash)
+                        .is_some_and(|pending| !peers.contains_key(&pending.added_by));
+                    self.on_failed_check(hash, bytes, departed);
                 }
             }
         }
@@ -671,7 +675,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
 
     // Either the cells or the body's proofs of `hash` are invalid, and nobody is certainly at
     // fault. The first failure fetches the body and cells again from the other providers.
-    fn on_failed_check(&mut self, hash: B256, bytes: usize) {
+    fn on_failed_check(&mut self, hash: B256, bytes: usize, departed: bool) {
         let Some(pending) = self.pending.get_mut(&hash) else { return };
         let senders = std::mem::take(&mut pending.senders);
         if pending.excluded.is_some() {
@@ -680,7 +684,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         }
         // `drop_peer` keeps the slot of a fetch being checked, so a departed announcer's is moved
         // here, once the fetch is reopened.
-        let departed = !pending.providers.iter().any(|(id, _)| *id == pending.added_by);
         pending.state = State::Idle;
         pending.providers.retain(|(peer, _)| !senders.contains(peer));
         pending.excluded = Some(senders);
@@ -1578,6 +1581,7 @@ mod tests {
         response.send(Ok(corrupted)).unwrap();
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         // The announcer leaves during the check, so the retry moves its slot to the third.
+        peers.remove(&ids[0]);
         fetcher.drop_peer(&ids[0]);
         drain_checks(&mut fetcher, &peers).await;
         assert_eq!(fetcher.pending[&hash].added_by, ids[2]);
@@ -1621,6 +1625,40 @@ mod tests {
         let [(sender, _)] = next_transactions(&mut fetcher, &peers).await.try_into().unwrap();
         assert_eq!(sender, ids[2]);
         assert!(rxs[0].try_recv().is_err() && rxs[1].try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_check_keeps_a_connected_announcers_slot() {
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let ids = [PeerId::random(), PeerId::random(), PeerId::random()];
+        let (mut peers, mut rxs) = (Peers::default(), Vec::new());
+        for id in ids {
+            let (metadata, rx) = peer(id);
+            peers.insert(id, metadata);
+            rxs.push(rx);
+        }
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        for id in ids {
+            fetcher.announce(hash, id, BlobCellMask::ALL);
+        }
+        let mut cx = Context::from_waker(noop_waker_ref());
+        // The announcer's request fails, so it stops being a provider while still connected.
+        assert!(fetcher.body(ids[1], tx));
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        drop(next_request(&mut rxs[0]));
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        // The body sender then sends corrupted cells.
+        let (request, response) = next_request(&mut rxs[1]);
+        let mut corrupted = reply(hash, &cells, request.cell_mask(0).unwrap());
+        corrupted.cells[0][0][31] ^= 1;
+        response.send(Ok(corrupted)).unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        drain_checks(&mut fetcher, &peers).await;
+
+        // The retry keeps its slot with the announcer.
+        assert_eq!(fetcher.pending[&hash].added_by, ids[0]);
+        assert_consistent(&fetcher);
     }
 
     #[tokio::test]
