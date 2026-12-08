@@ -412,12 +412,17 @@ jobs:
             exit 0
           fi
 
-          # A re-run of an older run must not overwrite the verdict of a newer one.
-          LATEST_RUN_ID=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow update-evm2.yml --branch main \
-            --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)
-          if [ -n "$LATEST_RUN_ID" ] && [ "$LATEST_RUN_ID" -gt "$GITHUB_RUN_ID" ]; then
-            echo "A newer update-evm2 run ($LATEST_RUN_ID) exists; leaving the incident.io alert to it"
-            exit 0
+          # A re-run of an older run must not overwrite the verdict a newer, finished run already
+          # sent. First attempts always send, and queued or running newer runs don't count, so a
+          # failed bump is never dropped in favour of a run that hasn't decided anything yet.
+          if [ "$GITHUB_RUN_ATTEMPT" -gt 1 ]; then
+            NEWER_DONE=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow update-evm2.yml --branch main \
+              --status completed --limit 20 --json databaseId \
+              --jq "[.[] | select(.databaseId > $GITHUB_RUN_ID)][0].databaseId // empty" 2>/dev/null || true)
+            if [ -n "$NEWER_DONE" ]; then
+              echo "Newer update-evm2 run $NEWER_DONE already finished; leaving the incident.io alert to it"
+              exit 0
+            fi
           fi
 
           # Two alerts, so each resolves on a run that re-checks what failed:
