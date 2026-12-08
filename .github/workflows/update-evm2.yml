@@ -427,7 +427,10 @@ jobs:
             if [ "$UPDATE_RESULT" = "failure" ] || [ "$PUBLISH_RESULT" = "failure" ] ||
               [ "$CLIPPY_PASSED" = "false" ] || [ "$TEST_PASSED" = "false" ]; then
               EVENTS+=("reth:update-evm2 firing")
-            elif [ "$UPDATE_RESULT" = "success" ] && [ "$BUMPED" = "true" ] && [ "$PUBLISH_RESULT" = "success" ]; then
+            elif [ "$UPDATE_RESULT" = "success" ] && [ "$BUMPED" = "true" ] && [ "$PUBLISH_RESULT" = "success" ] &&
+              [ "$CLIPPY_PASSED" = "true" ] && [ "$TEST_PASSED" = "true" ]; then
+              # Resolve only on explicit passes from both fix loops; the bump PR's own CI re-checks
+              # the final published commit.
               EVENTS+=("reth:update-evm2 resolved")
             fi
           fi
