@@ -88,6 +88,7 @@ use crate::{
     TransactionValidator,
 };
 
+use alloy_consensus::Transaction;
 use alloy_primitives::{
     map::{AddressSet, B256Set},
     Address, TxHash, B256,
@@ -137,6 +138,13 @@ mod update;
 pub const PENDING_TX_LISTENER_BUFFER_SIZE: usize = 2048;
 /// Bound on number of new transactions from `reth_network::TransactionsManager` to buffer.
 pub const NEW_TX_LISTENER_BUFFER_SIZE: usize = 1024;
+
+/// Blobs after which an eth/72 `PooledTransactions` or `Cells` response ends. The transaction
+/// that crosses the cap is still served.
+///
+/// Neither response carries whole blobs, but a blob stored in full is read whole to serve it, and
+/// all its cells are computed for `Cells`, so the response size alone doesn't bound the work.
+pub const MAX_SIDECAR_BLOBS_SERVE: usize = 128;
 
 const BLOB_SIDECAR_LISTENER_BUFFER_SIZE: usize = 512;
 
@@ -430,7 +438,15 @@ where
     {
         let transactions = self.get_all_propagatable(tx_hashes);
         let mut size = 0;
+        let mut served = 0;
         for transaction in transactions {
+            let blobs = transaction.transaction.blob_count().unwrap_or_default() as usize;
+            if encoding == BlobSidecarEncoding::WithoutBlobs &&
+                blobs > 0 &&
+                served >= MAX_SIDECAR_BLOBS_SERVE
+            {
+                break
+            }
             let encoded_len = transaction.encoded_length();
             let Some(pooled) = self.to_pooled_transaction(transaction, encoding) else {
                 continue;
@@ -440,6 +456,8 @@ where
                 BlobSidecarEncoding::WithBlobs => encoded_len,
                 BlobSidecarEncoding::WithoutBlobs => pooled.encode_2718_len(),
             };
+            // Only served blobs count toward the cap, so the requester can tell it was reached.
+            served += blobs;
             out.push(pooled.into_inner());
 
             if limit.exceeds(size) {
@@ -1806,9 +1824,10 @@ mod tests {
     use crate::{
         blobstore::{BlobTransactionCellSidecar, DiskFileBlobStore, InMemoryBlobStore},
         identifier::SenderId,
+        noop::MockTransactionValidator,
         test_utils::{
-            testing_pool, MockTransaction, MockTransactionFactory, OkValidator, TestPool,
-            TestPoolBuilder,
+            testing_pool, MockOrdering, MockTransaction, MockTransactionFactory, OkValidator,
+            TestPool, TestPoolBuilder,
         },
         CoinbaseTipOrdering, EthPooledTransaction, SubPoolLimit, TransactionPool,
         TransactionPoolExt,
@@ -1821,7 +1840,7 @@ mod tests {
         eip4844::{Blob, BlobTransactionSidecar, Bytes48, BYTES_PER_BLOB},
         eip7594::{
             BlobCellMask, BlobSidecarEncoding, BlobTransactionSidecarEip7594,
-            BlobTransactionSidecarVariant, Cell, CELLS_PER_EXT_BLOB,
+            BlobTransactionSidecarVariant, Cell, CELLS_PER_EXT_BLOB, MAX_BLOBS_PER_TX_FUSAKA,
         },
     };
     use alloy_primitives::{Signature, U256};
@@ -2384,6 +2403,100 @@ mod tests {
             ),
             full[..1]
         );
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn pooled_transaction_elements_without_blobs_stop_reading_at_cap() {
+        let blobs = MAX_BLOBS_PER_TX_FUSAKA as usize;
+        let commitments = (0..blobs as u8).map(Bytes48::repeat_byte).collect::<Vec<_>>();
+        // A legacy sidecar is read but can't be served without blobs.
+        let legacy = BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar::new(
+            vec![Blob::repeat_byte(1); blobs],
+            commitments.clone(),
+            vec![Bytes48::repeat_byte(3); blobs],
+        ));
+        let sidecar = BlobTransactionSidecarVariant::Eip7594(BlobTransactionSidecarEip7594::new(
+            vec![Blob::repeat_byte(1); blobs],
+            commitments,
+            vec![Bytes48::repeat_byte(3); blobs * CELLS_PER_EXT_BLOB],
+        ));
+        // Disk reads cache the sidecar, which shows which sidecars were read.
+        let dir = tempfile::tempdir().unwrap();
+        let pool = PoolInner::new(
+            MockTransactionValidator::default(),
+            MockOrdering::default(),
+            DiskFileBlobStore::open(dir.path(), Default::default()).unwrap(),
+            Default::default(),
+        );
+        let add = |transaction: ValidTransaction<MockTransaction>| {
+            let hash = *transaction.hash();
+            pool.add_transactions(
+                TransactionOrigin::External,
+                [TransactionValidationOutcome::Valid {
+                    balance: U256::from(1_000),
+                    state_nonce: 0,
+                    bytecode_hash: None,
+                    transaction,
+                    propagate: true,
+                    authorities: None,
+                }],
+            );
+            hash
+        };
+        let with_sidecar = |sidecar: &BlobTransactionSidecarVariant| {
+            add(ValidTransaction::new(
+                MockTransaction::eip4844_with_sidecar(sidecar.clone()),
+                Some(PooledBlobSidecar::from(sidecar.clone())),
+            ))
+        };
+        let read = MAX_SIDECAR_BLOBS_SERVE.div_ceil(blobs);
+        let mut hashes = vec![with_sidecar(&legacy)];
+        hashes.extend((0..read).map(|_| with_sidecar(&sidecar)));
+        hashes.push(add(ValidTransaction::new(MockTransaction::eip1559(), None)));
+        hashes.push(with_sidecar(&sidecar));
+        pool.blob_store().clear_cache();
+
+        let served = pool
+            .get_pooled_transaction_elements(
+                hashes.clone(),
+                GetPooledTransactionLimit::None,
+                BlobSidecarEncoding::WithoutBlobs,
+            )
+            .iter()
+            .map(|tx| *tx.hash())
+            .collect::<Vec<_>>();
+        // The unservable legacy sidecar doesn't count, so the served blobs reach the cap. A
+        // transaction without blobs is still served past it.
+        assert_eq!(served, hashes[1..=read + 1]);
+        assert!(!pool.blob_store().is_cached(&hashes[read + 2]));
+        // Replies with blobs aren't capped.
+        assert_eq!(
+            pool.get_pooled_transaction_elements(
+                hashes.clone(),
+                GetPooledTransactionLimit::None,
+                BlobSidecarEncoding::WithBlobs,
+            )
+            .len(),
+            hashes.len()
+        );
+
+        // Unservable sidecars past the cap don't stop servable ones after them, which the
+        // requester would otherwise drop as skipped.
+        let mut unservable = (0..=read).map(|_| with_sidecar(&legacy)).collect::<Vec<_>>();
+        let servable =
+            [with_sidecar(&sidecar), add(ValidTransaction::new(MockTransaction::eip1559(), None))];
+        unservable.extend(servable);
+        let served = pool
+            .get_pooled_transaction_elements(
+                unservable,
+                GetPooledTransactionLimit::None,
+                BlobSidecarEncoding::WithoutBlobs,
+            )
+            .iter()
+            .map(|tx| *tx.hash())
+            .collect::<Vec<_>>();
+        assert_eq!(served, servable);
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]

@@ -7,6 +7,7 @@ use reth_static_file_types::StaticFileSegment;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
+    ffi::OsString,
     io::Read,
     path::{Component, Path, PathBuf},
 };
@@ -741,6 +742,7 @@ pub fn generate_manifest(
     }
 
     let static_files = iter_static_files(&static_files_dir)?;
+    let mut source_file_names = None;
 
     // Package chunked static-file components.
     for ty in &[
@@ -769,12 +771,22 @@ pub fn generate_manifest(
             .ok_or_else(|| eyre::eyre!("Block count overflows for {key}"))?;
 
         let num_chunks = total_blocks.div_ceil(blocks_per_file);
+        let names = match &source_file_names {
+            Some(names) => names,
+            None => source_file_names.insert(sorted_file_names(&static_files_dir)?),
+        };
         let mut planned_chunks = Vec::with_capacity(num_chunks as usize);
         let mut found_any = false;
         for i in 0..num_chunks {
             let start = i * blocks_per_file;
             let end = (i + 1) * blocks_per_file - 1;
-            let source_files = source_files_for_chunk(source_datadir, *ty, start, end)?;
+            let prefix = OsString::from(segment.filename(&(start..=end).into()));
+            let first = names.partition_point(|name| name < &prefix);
+            let source_files: Vec<_> = names[first..]
+                .iter()
+                .take_while(|name| name.as_encoded_bytes().starts_with(prefix.as_encoded_bytes()))
+                .map(|name| static_files_dir.join(name))
+                .collect();
 
             if source_files.is_empty() {
                 if found_any {
@@ -981,34 +993,16 @@ struct PlannedFile {
     relative_path: PathBuf,
 }
 
-fn source_files_for_chunk(
-    source_datadir: &Path,
-    component: SnapshotComponentType,
-    start: u64,
-    end: u64,
-) -> Result<Vec<PathBuf>> {
-    let Some(segment) = static_segment(component) else {
-        return Ok(Vec::new());
-    };
-
-    let static_files_dir = source_datadir.join("static_files");
-    let static_files_dir =
-        if static_files_dir.exists() { static_files_dir } else { source_datadir.to_path_buf() };
-    let prefix = format!("static_file_{}_{start}_{end}", segment.as_str());
-
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(&static_files_dir)? {
+fn sorted_file_names(dir: &Path) -> Result<Vec<OsString>> {
+    let mut names = Vec::new();
+    for entry in reth_fs_util::read_dir(dir)? {
         let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        if entry.file_name().to_string_lossy().starts_with(&prefix) {
-            files.push(entry.path());
+        if entry.file_type()?.is_file() {
+            names.push(entry.file_name());
         }
     }
-
-    files.sort_unstable();
-    Ok(files)
+    names.sort_unstable();
+    Ok(names)
 }
 
 fn static_segment(component: SnapshotComponentType) -> Option<StaticFileSegment> {
@@ -2290,6 +2284,37 @@ pub(super) mod tests {
             "mismatched chunk_files must not partially apply"
         );
         assert_eq!(urls[1], "https://example.com/mainnet/headers-500000-999999.tar.zst");
+    }
+
+    #[test]
+    fn generate_manifest_keeps_chunk_members_in_filename_order() {
+        let source = snapshot_source();
+        let output = tempdir().unwrap();
+        write_test_static_files(source.path(), StaticFileSegment::Receipts, 24);
+        let dir = source.path().join("static_files");
+        reth_fs_util::write(dir.join("static_file_receipts_10_19.extra"), b"sidecar").unwrap();
+        reth_fs_util::create_dir_all(dir.join("static_file_receipts_10_19.dir")).unwrap();
+
+        let manifest =
+            generate_manifest(source.path(), output.path(), None, 24, 1, 10, None, false).unwrap();
+        let Some(ComponentManifest::Chunked(receipts)) =
+            manifest.component(SnapshotComponentType::Receipts)
+        else {
+            panic!("expected chunked receipts");
+        };
+        assert_eq!(
+            receipts.chunk_output_files[1]
+                .iter()
+                .map(|file| Path::new(&file.path))
+                .collect::<Vec<_>>(),
+            [
+                "static_files/static_file_receipts_10_19",
+                "static_files/static_file_receipts_10_19.conf",
+                "static_files/static_file_receipts_10_19.extra",
+                "static_files/static_file_receipts_10_19.off",
+            ]
+            .map(Path::new)
+        );
     }
 
     #[test]

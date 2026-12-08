@@ -1325,7 +1325,7 @@ async fn authenticate_stream<N: NetworkPrimitives>(
     // Before trying status handshake, set up the version to negotiated shared version
     status.set_eth_version(eth_version);
 
-    let (conn, their_status) = if p2p_stream.shared_capabilities().len() == 1 {
+    let (mut conn, their_status) = if p2p_stream.shared_capabilities().len() == 1 {
         // if the shared caps are 1, we know both support the eth version
         // if the hello handshake was successful we can try status handshake
 
@@ -1419,6 +1419,10 @@ async fn authenticate_stream<N: NetworkPrimitives>(
 
         (multiplex_stream.into(), their_status)
     };
+
+    // The limit applies after the Status handshake, which keeps its own. Oversized eth frames are
+    // then rejected from their snappy header, before any frame is decompressed.
+    EthRlpxConnection::inner_mut(&mut conn).set_eth_max_message_size(eth_max_message_size);
 
     // `port` field is effectively deprecated, so we treat 0 value as a missing port.
     let peer_listen_port = (their_hello.port != 0).then_some(their_hello.port);

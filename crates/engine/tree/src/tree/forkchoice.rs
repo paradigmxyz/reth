@@ -119,9 +119,11 @@ where
                 let target = self.backfill_target_hash(state);
                 let mut backfill_target =
                     if target.is_zero() { state.head_block_hash } else { target };
-                // The engine starts no run for a block the node already has, so a running one
-                // keeps its target.
-                if self.provider.header_by_hash_or_number(backfill_target.into())?.is_some() {
+                // The engine starts no run for a block the node already has, and a repair run
+                // must finish the blocks on disk first, so a running one keeps its target.
+                if self.backfill_repair ||
+                    self.provider.header_by_hash_or_number(backfill_target.into())?.is_some()
+                {
                     backfill_target = B256::ZERO;
                 }
                 self.send_event(EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets {

@@ -122,6 +122,7 @@ not (
   (binary_id(=reth-era-downloader) and (
     test(=client::tests::changing_archive_type_uses_a_separate_file_list) or
     test(=client::tests::concurrent_refreshes_do_not_interleave_sidecars) or
+    test(=client::tests::failed_sidecar_download_flushes_received_bytes) or
     test(=client::tests::file_list_refresh_updates_clones_and_preserves_lazy_errors) or
     test(=client::tests::lookups_without_fetch_use_existing_sidecars)
   )) or
