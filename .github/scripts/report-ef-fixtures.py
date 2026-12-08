@@ -22,7 +22,7 @@ def replay_failures(mode, failures):
     root = Path("fixtures")
     paths = json.loads((root / "fixture-paths").read_bytes())
     args = ["./ef-test-runner", mode.removesuffix("-sequential"), "--workers", "1", "--progress"]
-    if mode == "enginetest-sequential":
+    if mode.endswith("-sequential"):
         args.append("--bal-sequential")
 
     # Files can contain several cases. Give each process exactly one so engine worker logs
@@ -50,6 +50,8 @@ def replay_failures(mode, failures):
 def report(mode, status, results, expected):
     if mode == "blocktest":
         suite, fixture_format = "ef-test-runner/blocktest", "blockchain_test"
+    elif mode.removesuffix("-sequential") == "reorgtest":
+        suite, fixture_format = "ef-test-runner/reorgtest", "blockchain_test_engine_reorg"
     else:
         suite, fixture_format = "eels/consume-enginex", "blockchain_test_engine"
 
