@@ -34,6 +34,11 @@ pub struct ParkedPool<T: ParkedOrd> {
     /// Keeps track of the number of transactions in the pool by the sender and the last submission
     /// id.
     sender_transaction_count: FxHashMap<SenderId, SenderTransactionCount>,
+    /// Lowest `(nonce, max_fee_per_gas)` per sender when `T::INDEX_BASEFEE` is enabled.
+    sender_lowest: FxHashMap<SenderId, (u64, u128)>,
+    /// Lowest-nonce transaction `(max_fee_per_gas, sender)` index for fast basefee enforcement.
+    /// Empty when `T::INDEX_BASEFEE` is false.
+    lowest_by_max_fee: BTreeSet<(u128, SenderId)>,
     /// Keeps track of the size of this pool.
     ///
     /// See also [`reth_primitives_traits::InMemorySize::size`].
@@ -58,6 +63,24 @@ impl<T: ParkedOrd> ParkedPool<T> {
 
         // update or create sender entry
         self.add_sender_count(tx.sender_id(), submission_id);
+        if T::INDEX_BASEFEE {
+            let max_fee = tx.max_fee_per_gas();
+            match self.sender_lowest.entry(id.sender) {
+                Entry::Occupied(mut entry) => {
+                    let (lowest_nonce, lowest_fee) = entry.get_mut();
+                    if id.nonce < *lowest_nonce {
+                        self.lowest_by_max_fee.remove(&(*lowest_fee, id.sender));
+                        *lowest_nonce = id.nonce;
+                        *lowest_fee = max_fee;
+                        self.lowest_by_max_fee.insert((max_fee, id.sender));
+                    }
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert((id.nonce, max_fee));
+                    self.lowest_by_max_fee.insert((max_fee, id.sender));
+                }
+            }
+        }
         let transaction = ParkedPoolTransaction { submission_id, transaction: tx.into() };
 
         self.by_id.insert(id, transaction);
@@ -91,7 +114,7 @@ impl<T: ParkedOrd> ParkedPool<T> {
     ///
     /// Note: this does not update the tracked submission id for the sender, because we're only
     /// interested in the __last__ submission id when truncating the pool.
-    fn remove_sender_count(&mut self, sender_id: SenderId) {
+    fn remove_sender_count(&mut self, sender_id: SenderId) -> bool {
         let removed_sender = match self.sender_transaction_count.entry(sender_id) {
             Entry::Occupied(mut entry) => {
                 let value = entry.get_mut();
@@ -99,7 +122,7 @@ impl<T: ParkedOrd> ParkedPool<T> {
                 if value.count == 0 {
                     entry.remove()
                 } else {
-                    return
+                    return false
                 }
             }
             Entry::Vacant(_) => {
@@ -114,6 +137,7 @@ impl<T: ParkedOrd> ParkedPool<T> {
                 .remove(&SubmissionSenderId::new(sender_id, removed_sender.last_submission_id)),
             "last sender transaction not found {sender_id:?}"
         );
+        true
     }
 
     /// Returns an iterator over all transactions in the pool
@@ -130,7 +154,24 @@ impl<T: ParkedOrd> ParkedPool<T> {
     ) -> Option<Arc<ValidPoolTransaction<T::Transaction>>> {
         // remove from queues
         let tx = self.by_id.remove(id)?;
-        self.remove_sender_count(tx.transaction.sender_id());
+        let sender_empty = self.remove_sender_count(tx.transaction.sender_id());
+        if T::INDEX_BASEFEE {
+            if sender_empty {
+                if let Some((_, old_fee)) = self.sender_lowest.remove(&id.sender) {
+                    self.lowest_by_max_fee.remove(&(old_fee, id.sender));
+                }
+            } else if let Entry::Occupied(mut entry) = self.sender_lowest.entry(id.sender) &&
+                entry.get().0 == id.nonce
+            {
+                let (_, old_fee) = *entry.get();
+                self.lowest_by_max_fee.remove(&(old_fee, id.sender));
+                if let Some((next_id, next_tx)) = self.by_id.range(id.sender.range()).next() {
+                    let next_fee = next_tx.transaction.max_fee_per_gas();
+                    *entry.get_mut() = (next_id.nonce, next_fee);
+                    self.lowest_by_max_fee.insert((next_fee, id.sender));
+                }
+            }
+        }
 
         // keep track of size
         self.size_of -= tx.transaction.size();
@@ -261,6 +302,17 @@ impl<T: ParkedOrd> ParkedPool<T> {
             self.sender_transaction_count.len(),
             "last_sender_submission.len() != sender_transaction_count.len()"
         );
+        if T::INDEX_BASEFEE {
+            assert_eq!(self.sender_lowest.len(), self.sender_transaction_count.len());
+            assert_eq!(self.lowest_by_max_fee.len(), self.sender_transaction_count.len());
+            for (&sender, &(nonce, fee)) in &self.sender_lowest {
+                let (first_id, first_tx) =
+                    self.by_id.range(sender.range()).next().expect("sender has tx in by_id");
+                assert_eq!(nonce, first_id.nonce);
+                assert_eq!(fee, first_tx.transaction.max_fee_per_gas());
+                assert!(self.lowest_by_max_fee.contains(&(fee, sender)));
+            }
+        }
     }
 }
 
@@ -284,18 +336,12 @@ impl<T: PoolTransaction> ParkedPool<BasefeeOrd<T>> {
     where
         F: FnMut(&Arc<ValidPoolTransaction<T>>),
     {
-        let mut iter = self.by_id.iter().peekable();
-
-        while let Some((id, tx)) = iter.next() {
-            if tx.transaction.max_fee_per_gas() < basefee {
-                // still parked -> skip descendant transactions
-                'this: while let Some((peek, _)) = iter.peek() {
-                    if peek.sender != id.sender {
-                        break 'this
-                    }
-                    iter.next();
+        for &(_, sender) in self.lowest_by_max_fee.range((basefee, SenderId::from(0))..) {
+            for (_, tx) in self.by_id.range(sender.range()) {
+                if tx.transaction.max_fee_per_gas() < basefee {
+                    // still parked -> skip descendant transactions
+                    break
                 }
-            } else {
                 tx_handler(&tx.transaction);
             }
         }
@@ -316,14 +362,122 @@ impl<T: PoolTransaction> ParkedPool<BasefeeOrd<T>> {
     where
         F: FnMut(Arc<ValidPoolTransaction<T>>),
     {
-        let mut to_remove = Vec::new();
-        self.satisfy_base_fee_ids(basefee as u128, |tx| {
-            to_remove.push(*tx.id());
-        });
+        let basefee = basefee as u128;
+        if !self.lowest_by_max_fee.last().is_some_and(|&(fee, _)| fee >= basefee) {
+            return
+        }
 
-        for id in to_remove {
-            if let Some(tx) = self.remove_transaction(&id) {
-                tx_handler(tx);
+        // Detach all qualifying sender heads in O(log N) instead of one B-tree removal per tx.
+        let promoted_heads = self.lowest_by_max_fee.split_off(&(basefee, SenderId::from(0)));
+
+        // When every sender's lowest-nonce tx qualifies, drain `by_id` sequentially instead of
+        // doing O(N) individual B-tree removals across all four indexes.
+        if self.lowest_by_max_fee.is_empty() {
+            let old_by_id = std::mem::take(&mut self.by_id);
+            let old_counts = std::mem::take(&mut self.sender_transaction_count);
+            self.sender_lowest.clear();
+            self.last_sender_submission.clear();
+            self.size_of = Default::default();
+
+            let mut parked_sender: Option<SenderId> = None;
+            for (id, tx) in old_by_id {
+                if parked_sender == Some(id.sender) || tx.transaction.max_fee_per_gas() < basefee {
+                    if parked_sender == Some(id.sender) {
+                        self.sender_transaction_count
+                            .get_mut(&id.sender)
+                            .expect("parked sender count exists")
+                            .count += 1;
+                    } else {
+                        parked_sender = Some(id.sender);
+                        let max_fee = tx.transaction.max_fee_per_gas();
+                        self.sender_lowest.insert(id.sender, (id.nonce, max_fee));
+                        self.lowest_by_max_fee.insert((max_fee, id.sender));
+                        let last_sub = old_counts[&id.sender].last_submission_id;
+                        self.sender_transaction_count.insert(
+                            id.sender,
+                            SenderTransactionCount { count: 1, last_submission_id: last_sub },
+                        );
+                        self.last_sender_submission
+                            .insert(SubmissionSenderId::new(id.sender, last_sub));
+                    }
+                    self.size_of += tx.transaction.size();
+                    self.by_id.insert(id, tx);
+                } else {
+                    tx_handler(tx.transaction.into());
+                }
+            }
+            return
+        }
+
+        // Sort qualifying senders by `SenderId` so `by_id` removals and downstream pending-pool
+        // insertions retain sequential B-tree locality.
+        let mut senders = promoted_heads.into_iter().map(|(_, sender)| sender).collect::<Vec<_>>();
+        if senders.len() > 1 {
+            senders.sort_unstable();
+        }
+
+        let mut multi_ids = SmallVec::<[TransactionId; TXPOOL_MAX_ACCOUNT_SLOTS_PER_SENDER]>::new();
+        for sender in senders {
+            let (lowest_nonce, _) =
+                self.sender_lowest.remove(&sender).expect("indexed sender exists in sender_lowest");
+
+            let Entry::Occupied(mut count_entry) = self.sender_transaction_count.entry(sender)
+            else {
+                unreachable!("sender count not found {:?}", sender);
+            };
+
+            if count_entry.get().count == 1 {
+                let removed_sender = count_entry.remove();
+                assert!(
+                    self.last_sender_submission.remove(&SubmissionSenderId::new(
+                        sender,
+                        removed_sender.last_submission_id,
+                    )),
+                    "last sender transaction not found {sender:?}"
+                );
+                let tx = self
+                    .by_id
+                    .remove(&TransactionId::new(sender, lowest_nonce))
+                    .expect("indexed lowest tx exists in by_id");
+                self.size_of -= tx.transaction.size();
+                tx_handler(tx.transaction.into());
+                continue
+            }
+
+            // Multi-tx sender: scan only this sender's nonces until the first still-parked tx.
+            multi_ids.clear();
+            let mut next_parked = None;
+            for (&id, tx) in self.by_id.range(sender.range()) {
+                let max_fee = tx.transaction.max_fee_per_gas();
+                if max_fee < basefee {
+                    next_parked = Some((id.nonce, max_fee));
+                    break
+                }
+                multi_ids.push(id);
+            }
+
+            let removed_count = multi_ids.len() as u64;
+            let count_mut = count_entry.get_mut();
+            count_mut.count -= removed_count;
+            if count_mut.count == 0 {
+                let removed_sender = count_entry.remove();
+                assert!(
+                    self.last_sender_submission.remove(&SubmissionSenderId::new(
+                        sender,
+                        removed_sender.last_submission_id,
+                    )),
+                    "last sender transaction not found {sender:?}"
+                );
+            } else if let Some((next_nonce, next_fee)) = next_parked {
+                self.sender_lowest.insert(sender, (next_nonce, next_fee));
+                self.lowest_by_max_fee.insert((next_fee, sender));
+            }
+
+            for id in multi_ids.drain(..) {
+                if let Some(tx) = self.by_id.remove(&id) {
+                    self.size_of -= tx.transaction.size();
+                    tx_handler(tx.transaction.into());
+                }
             }
         }
     }
@@ -352,6 +506,8 @@ impl<T: ParkedOrd> Default for ParkedPool<T> {
             by_id: Default::default(),
             last_sender_submission: Default::default(),
             sender_transaction_count: Default::default(),
+            sender_lowest: Default::default(),
+            lowest_by_max_fee: Default::default(),
             size_of: Default::default(),
         }
     }
@@ -446,11 +602,15 @@ pub trait ParkedOrd:
 {
     /// The wrapper transaction type.
     type Transaction: PoolTransaction;
+
+    /// Whether [`ParkedPool`] should maintain the per-sender lowest-nonce max-fee index used by
+    /// basefee enforcement.
+    const INDEX_BASEFEE: bool = false;
 }
 
 /// Helper macro to implement necessary conversions for `ParkedOrd` trait
 macro_rules! impl_ord_wrapper {
-    ($name:ident) => {
+    ($name:ident, index_basefee = $index_basefee:expr) => {
         impl<T: PoolTransaction> Clone for $name<T> {
             fn clone(&self) -> Self {
                 Self(self.0.clone())
@@ -480,6 +640,7 @@ macro_rules! impl_ord_wrapper {
 
         impl<T: PoolTransaction> ParkedOrd for $name<T> {
             type Transaction = T;
+            const INDEX_BASEFEE: bool = $index_basefee;
         }
 
         impl<T: PoolTransaction> From<Arc<ValidPoolTransaction<T>>> for $name<T> {
@@ -504,7 +665,7 @@ macro_rules! impl_ord_wrapper {
 #[derive(Debug)]
 pub struct BasefeeOrd<T: PoolTransaction>(Arc<ValidPoolTransaction<T>>);
 
-impl_ord_wrapper!(BasefeeOrd);
+impl_ord_wrapper!(BasefeeOrd, index_basefee = true);
 
 impl<T: PoolTransaction> Ord for BasefeeOrd<T> {
     fn cmp(&self, other: &Self) -> Ordering {
@@ -524,7 +685,7 @@ impl<T: PoolTransaction> Ord for BasefeeOrd<T> {
 #[derive(Debug)]
 pub struct QueuedOrd<T: PoolTransaction>(Arc<ValidPoolTransaction<T>>);
 
-impl_ord_wrapper!(QueuedOrd);
+impl_ord_wrapper!(QueuedOrd, index_basefee = false);
 
 impl<T: PoolTransaction> Ord for QueuedOrd<T> {
     fn cmp(&self, other: &Self) -> Ordering {
@@ -1147,5 +1308,230 @@ mod tests {
 
         // Verify transactions were removed from pool
         assert_eq!(pool.len(), 1); // Only the 300 fee tx should remain
+    }
+
+    #[test]
+    fn test_basefee_lowest_nonce_index_updates_and_promotions() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
+        let sender_a = Address::with_last_byte(0x0a);
+        let sender_b = Address::with_last_byte(0x0b);
+
+        // Insert higher nonce first, then lower nonce; lowest_by_max_fee must track nonce 0.
+        let a1 = f.validated_arc(
+            MockTransaction::eip1559().set_sender(sender_a).set_nonce(1).set_max_fee(200).clone(),
+        );
+        let a0 = f.validated_arc(
+            MockTransaction::eip1559().set_sender(sender_a).set_nonce(0).set_max_fee(500).clone(),
+        );
+        let b0 = f.validated_arc(
+            MockTransaction::eip1559().set_sender(sender_b).set_nonce(0).set_max_fee(100).clone(),
+        );
+        let b1 = f.validated_arc(
+            MockTransaction::eip1559().set_sender(sender_b).set_nonce(1).set_max_fee(900).clone(),
+        );
+        pool.add_transaction(a1.clone());
+        pool.add_transaction(a0.clone());
+        pool.add_transaction(b0);
+        pool.add_transaction(b1);
+        pool.assert_invariants();
+
+        // At basefee 600 nothing qualifies (fast path).
+        assert!(pool.enforce_basefee(600).is_empty());
+        assert_eq!(pool.len(), 4);
+
+        // At basefee 400: a0 qualifies, a1 (200 < 400) stays and becomes sender_a lowest;
+        // sender_b is skipped because b0 (100 < 400) blocks b1 (900).
+        let promoted = pool.enforce_basefee(400);
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].id(), a0.id());
+        assert_eq!(pool.len(), 3);
+        pool.assert_invariants();
+
+        // At basefee 200: a1 now qualifies; sender_b still blocked by b0 (100 < 200).
+        let promoted = pool.enforce_basefee(200);
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].id(), a1.id());
+        assert_eq!(pool.len(), 2);
+        pool.assert_invariants();
+
+        // At basefee 100: both b0 and b1 qualify.
+        let promoted = pool.enforce_basefee(100);
+        assert_eq!(promoted.len(), 2);
+        assert!(pool.is_empty());
+        pool.assert_invariants();
+    }
+
+    #[test]
+    fn test_enforce_basefee_mixed_single_and_multi_senders() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
+        let single_ok = Address::with_last_byte(0x01);
+        let single_low = Address::with_last_byte(0x02);
+        let multi_full = Address::with_last_byte(0x03);
+        let multi_partial = Address::with_last_byte(0x04);
+
+        let s_ok = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(single_ok)
+                .set_nonce(0)
+                .set_max_fee(500)
+                .set_size(100)
+                .clone(),
+        );
+        let s_low = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(single_low)
+                .set_nonce(0)
+                .set_max_fee(200)
+                .set_size(110)
+                .clone(),
+        );
+        let mf0 = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(multi_full)
+                .set_nonce(0)
+                .set_max_fee(450)
+                .set_size(120)
+                .clone(),
+        );
+        let mf1 = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(multi_full)
+                .set_nonce(1)
+                .set_max_fee(400)
+                .set_size(130)
+                .clone(),
+        );
+        let mp0 = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(multi_partial)
+                .set_nonce(0)
+                .set_max_fee(500)
+                .set_size(140)
+                .clone(),
+        );
+        let mp1 = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(multi_partial)
+                .set_nonce(1)
+                .set_max_fee(420)
+                .set_size(150)
+                .clone(),
+        );
+        let mp2 = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(multi_partial)
+                .set_nonce(2)
+                .set_max_fee(250)
+                .set_size(160)
+                .clone(),
+        );
+
+        for tx in [&s_ok, &s_low, &mf0, &mf1, &mp0, &mp1, &mp2] {
+            pool.add_transaction(tx.clone());
+        }
+        pool.assert_invariants();
+
+        // At basefee 400: s_ok, mf0, mf1, mp0, mp1 promote; s_low (200) and mp2 (250) stay.
+        let promoted = pool.enforce_basefee(400);
+        let promoted_ids: HashSet<_> = promoted.into_iter().map(|tx| *tx.id()).collect();
+        let expected_ids: HashSet<_> =
+            [s_ok.id(), mf0.id(), mf1.id(), mp0.id(), mp1.id()].into_iter().copied().collect();
+        assert_eq!(promoted_ids, expected_ids);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.size(), 110 + 160);
+        pool.assert_invariants();
+
+        // At basefee 250: mp2 promotes; s_low stays.
+        let promoted = pool.enforce_basefee(250);
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].id(), mp2.id());
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool.size(), 110);
+        pool.assert_invariants();
+
+        // At basefee 200: s_low promotes and pool empties cleanly.
+        let promoted = pool.enforce_basefee(200);
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].id(), s_low.id());
+        assert!(pool.is_empty());
+        assert_eq!(pool.size(), 0);
+        pool.assert_invariants();
+    }
+
+    #[test]
+    fn test_enforce_basefee_full_drain_preserves_partial_sender_submission_id() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
+        let s1 = Address::with_last_byte(0x11);
+        let s2 = Address::with_last_byte(0x12);
+
+        // Both senders have heads >= 400 so `lowest_by_max_fee` is empty after `split_off`,
+        // hitting the sequential drain path, while s1 keeps nonces 1..=2 parked.
+        let s1_n0 = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(s1)
+                .set_nonce(0)
+                .set_max_fee(500)
+                .set_size(100)
+                .clone(),
+        );
+        let s1_n1 = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(s1)
+                .set_nonce(1)
+                .set_max_fee(200)
+                .set_size(110)
+                .clone(),
+        );
+        let s1_n2 = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(s1)
+                .set_nonce(2)
+                .set_max_fee(600)
+                .set_size(120)
+                .clone(),
+        );
+        let s2_n0 = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(s2)
+                .set_nonce(0)
+                .set_max_fee(450)
+                .set_size(130)
+                .clone(),
+        );
+
+        for tx in [&s1_n0, &s1_n1, &s1_n2, &s2_n0] {
+            pool.add_transaction(tx.clone());
+        }
+        let s1_last_sub = pool.sender_transaction_count[&s1_n0.sender_id()].last_submission_id;
+
+        let promoted = pool.enforce_basefee(400);
+        let promoted_ids: HashSet<_> = promoted.into_iter().map(|tx| *tx.id()).collect();
+        let expected_ids: HashSet<_> = [s1_n0.id(), s2_n0.id()].into_iter().copied().collect();
+        assert_eq!(promoted_ids, expected_ids);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.size(), 110 + 120);
+        assert_eq!(
+            pool.sender_transaction_count[&s1_n0.sender_id()].last_submission_id,
+            s1_last_sub
+        );
+        assert!(pool.contains(s1_n1.id()));
+        assert!(pool.contains(s1_n2.id()));
+        pool.assert_invariants();
+    }
+
+    #[test]
+    fn test_queued_pool_skips_basefee_index() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = ParkedPool::<QueuedOrd<_>>::default();
+        let tx = f.validated_arc(MockTransaction::eip1559().set_nonce(1).set_max_fee(500).clone());
+        pool.add_transaction(tx.clone());
+        assert!(pool.sender_lowest.is_empty());
+        assert!(pool.lowest_by_max_fee.is_empty());
+        pool.assert_invariants();
+        let _ = pool.remove_transaction(tx.id());
+        pool.assert_invariants();
     }
 }
