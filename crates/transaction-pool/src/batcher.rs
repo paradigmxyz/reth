@@ -4,8 +4,10 @@
 //! many concurrent transaction pool insertions.
 
 use crate::{
-    error::PoolError, metrics::TxPoolBatcherMetrics, AddedTransactionOutcome, PoolTransaction,
-    TransactionOrigin, TransactionPool,
+    config::{TXPOOL_SUBPOOL_MAX_SIZE_MB_DEFAULT, TXPOOL_SUBPOOL_MAX_TXS_DEFAULT},
+    error::PoolError,
+    metrics::TxPoolBatcherMetrics,
+    AddedTransactionOutcome, PoolTransaction, TransactionOrigin, TransactionPool,
 };
 use futures_util::FutureExt;
 use pin_project::pin_project;
@@ -233,7 +235,10 @@ pub struct BatchTxLimits {
 
 impl Default for BatchTxLimits {
     fn default() -> Self {
-        Self { max_transactions: 10_000, max_size_bytes: 20 * 1024 * 1024 }
+        Self {
+            max_transactions: TXPOOL_SUBPOOL_MAX_TXS_DEFAULT,
+            max_size_bytes: TXPOOL_SUBPOOL_MAX_SIZE_MB_DEFAULT * 1024 * 1024,
+        }
     }
 }
 

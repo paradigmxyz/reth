@@ -483,7 +483,7 @@ where
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         let request = reth_transaction_pool::BatchTxRequest::new(origin, transaction, response_tx);
 
-        self.tx_batch_sender().send(request).map_err(EthApiError::from)?;
+        self.tx_batch_sender().send(request)?;
 
         Ok(response_rx.await??)
     }
