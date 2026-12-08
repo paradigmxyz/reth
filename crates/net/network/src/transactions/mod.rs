@@ -1312,8 +1312,11 @@ where
         };
 
         self.policies.propagation_policy_mut().on_session_established(peer);
+        // A new session replaces the peer's grant, also one a missed close left behind.
         if self.policies.propagation_policy().can_propagate(peer) {
             self.propagating_peers.write().insert(peer_id);
+        } else {
+            self.propagating_peers.write().remove(&peer_id);
         }
 
         // Send a `NewPooledTransactionHashes` to the peer with up to

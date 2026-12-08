@@ -1346,13 +1346,23 @@ mod tests {
             peer_kind,
         };
         let messages = PeerRequestSender::new(peer_id, mpsc::channel(1).0);
-        transactions.on_network_event(NetworkEvent::ActivePeerSession { info, messages });
+        transactions
+            .on_network_event(NetworkEvent::ActivePeerSession { info: info.clone(), messages });
         let request =
             GetCells { hashes: vec![hash], cell_mask: B128::from(1u128.to_le_bytes()).into() };
         let (response, rx) = oneshot::channel();
         handler.on_cells_request(peer_id, request.clone(), response);
         let expected = if served { vec![hash] } else { Vec::new() };
         assert_eq!(rx.await.unwrap().unwrap().hashes, expected);
+
+        // A reconnect as a peer the policy denies drops the grant, though the close was missed.
+        let info = SessionInfo { peer_kind: PeerKind::Static, ..info };
+        let messages = PeerRequestSender::new(peer_id, mpsc::channel(1).0);
+        transactions.on_network_event(NetworkEvent::ActivePeerSession { info, messages });
+        let (response, rx) = oneshot::channel();
+        handler.on_cells_request(peer_id, request.clone(), response);
+        let served = served && policy == TransactionPropagationKind::All;
+        assert_eq!(rx.await.unwrap().unwrap().hashes.is_empty(), !served);
 
         // A closed session is no longer served.
         transactions.on_network_event(NetworkEvent::Peer(PeerEvent::SessionClosed {
