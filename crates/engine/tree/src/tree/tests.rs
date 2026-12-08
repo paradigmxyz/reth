@@ -2361,6 +2361,20 @@ fn test_on_new_payload_persisted_block_during_backfill() {
             assert!(test_harness.tree.state.buffer.block(&block.hash()).is_some());
         }
     }
+
+    // Both stages reached the block, but it is above the last persisted block.
+    let mut test_harness =
+        TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+    test_harness.persist_blocks(blocks.clone());
+    test_harness.tree.persistence_state.last_persisted_block = blocks[1].num_hash();
+    test_harness.provider.enable_database_provider();
+    for stage in [StageId::Execution, StageId::MerkleExecute] {
+        test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(blocks[2].number));
+    }
+    let outcome =
+        test_harness.tree.on_new_payload(execution_data(blocks[2].sealed_block())).unwrap();
+    assert!(outcome.outcome.is_syncing());
+    assert!(test_harness.tree.state.buffer.block(&blocks[2].hash()).is_some());
 }
 
 /// After an unwind that leaves every stage at the target, the target becomes the canonical and
