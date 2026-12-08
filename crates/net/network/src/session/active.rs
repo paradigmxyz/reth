@@ -1053,8 +1053,10 @@ impl<N: NetworkPrimitives> Future for ActiveSession<N> {
 
         if !this.inflight_requests.is_empty() {
             while this.internal_request_timeout_interval.poll_tick(cx).is_ready() {
-                // check for timed out requests
+                // Check for timed out requests. A message still waiting for the manager goes first:
+                // the breached request stays in flight, so a later tick reports the breach.
                 if this.check_timed_out_requests(Instant::now()) &&
+                    this.pending_message_to_session.is_none() &&
                     let Poll::Ready(Ok(_)) = this.to_session_manager.poll_reserve(cx)
                 {
                     let msg = ActiveSessionMessage::ProtocolBreach { peer_id: this.remote_peer_id };
