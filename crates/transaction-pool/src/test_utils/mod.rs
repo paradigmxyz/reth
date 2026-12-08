@@ -12,11 +12,6 @@ pub use mock::*;
 mod okvalidator;
 pub use okvalidator::*;
 
-#[cfg(test)]
-mod blobstore;
-#[cfg(test)]
-pub(crate) use blobstore::*;
-
 /// A [Pool] used for testing
 pub type TestPool =
     Pool<MockTransactionValidator<MockTransaction>, MockOrdering, InMemoryBlobStore>;

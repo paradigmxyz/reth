@@ -1828,8 +1828,8 @@ mod tests {
         identifier::SenderId,
         noop::MockTransactionValidator,
         test_utils::{
-            testing_pool, CountingBlobStore, MockOrdering, MockTransaction, MockTransactionFactory,
-            OkValidator, TestPool, TestPoolBuilder,
+            testing_pool, MockOrdering, MockTransaction, MockTransactionFactory, OkValidator,
+            TestPool, TestPoolBuilder,
         },
         CoinbaseTipOrdering, EthPooledTransaction, SubPoolLimit, TransactionPool,
         TransactionPoolExt,
@@ -2413,10 +2413,12 @@ mod tests {
             commitments,
             vec![Bytes48::repeat_byte(3); blobs * CELLS_PER_EXT_BLOB],
         ));
+        // Disk reads cache the sidecar, which shows which sidecars were read.
+        let dir = tempfile::tempdir().unwrap();
         let pool = PoolInner::new(
             MockTransactionValidator::default(),
             MockOrdering::default(),
-            CountingBlobStore::default(),
+            DiskFileBlobStore::open(dir.path(), Default::default()).unwrap(),
             Default::default(),
         );
         let add = |transaction: ValidTransaction<MockTransaction>| {
@@ -2445,6 +2447,7 @@ mod tests {
         hashes.extend((0..read).map(|_| with_sidecar(&sidecar)));
         hashes.push(add(ValidTransaction::new(MockTransaction::eip1559(), None)));
         hashes.push(with_sidecar(&sidecar));
+        pool.blob_store().clear_cache();
 
         let served = pool
             .get_pooled_transaction_elements(
@@ -2458,7 +2461,7 @@ mod tests {
         // The unservable legacy sidecar doesn't count, so the served blobs reach the cap. A
         // transaction without blobs is still served past it.
         assert_eq!(served, hashes[1..=read + 1]);
-        assert_eq!(pool.blob_store().get_without_blobs_calls(), read + 1);
+        assert!(!pool.blob_store().is_cached(&hashes[read + 2]));
         // Replies with blobs aren't capped.
         assert_eq!(
             pool.get_pooled_transaction_elements(
@@ -2476,10 +2479,10 @@ mod tests {
         failed.push(with_sidecar(&sidecar));
         let ordinary = add(ValidTransaction::new(MockTransaction::eip1559(), None));
         failed.push(ordinary);
-        let reads = pool.blob_store().get_without_blobs_calls();
+        pool.blob_store().clear_cache();
         let served = pool
             .get_pooled_transaction_elements(
-                failed,
+                failed.clone(),
                 GetPooledTransactionLimit::None,
                 BlobSidecarEncoding::WithoutBlobs,
             )
@@ -2487,7 +2490,7 @@ mod tests {
             .map(|tx| *tx.hash())
             .collect::<Vec<_>>();
         assert_eq!(served, [ordinary]);
-        assert_eq!(pool.blob_store().get_without_blobs_calls() - reads, read);
+        assert!(!pool.blob_store().is_cached(&failed[read]));
     }
 
     #[tokio::test]
