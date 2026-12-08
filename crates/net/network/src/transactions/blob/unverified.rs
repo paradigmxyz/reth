@@ -144,16 +144,23 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
     /// Checks the cells against the body's commitments and proofs, and attaches those at the
     /// `keep` columns to it.
     ///
-    /// Returns the body's sender and the transaction, or on failure the body's sender if its own
-    /// cells fail. This runs KZG checks, so it must run off the async threads.
-    pub(super) fn verify(mut self, keep: BlobCellMask) -> Result<(PeerId, T), Option<PeerId>> {
-        let Some((peer, mut transaction)) = self.body.take() else { return Err(None) };
+    /// Returns the body's sender and the transaction. On failure, returns itself without the
+    /// cells that fail on their own, and their senders. This runs KZG checks, so it must run off
+    /// the async threads.
+    pub(super) fn verify(mut self, keep: BlobCellMask) -> Result<(PeerId, T), (Self, Vec<PeerId>)> {
+        let Some((peer, mut transaction)) = self.body.take() else {
+            return Err((self, Vec::new()))
+        };
         if let Some(sidecar) = self.checked_sidecar(&transaction, keep) &&
             transaction.set_blob_sidecar(PooledBlobSidecar::from_cells(sidecar))
         {
             return Ok((peer, transaction))
         }
-        Err(self.sent_invalid_cells(peer, &transaction).then_some(peer))
+        let invalid = self.invalid_senders(&transaction);
+        self.replies.retain(|reply| !invalid.contains(&reply.peer));
+        self.mask = self.columns_within(BlobCellMask::ALL);
+        self.body = Some((peer, transaction));
+        Err((self, invalid))
     }
 
     // Checks all cells at once, returning those at the `keep` columns.
@@ -195,23 +202,27 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         Some(sidecar)
     }
 
-    // Whether cells `peer` sent fail against its own body. Cells from other peers may only fail
-    // because of the body's proofs, so their senders aren't certainly at fault.
-    fn sent_invalid_cells(&self, peer: PeerId, transaction: &T) -> bool {
+    // The check of all cells doesn't show which reply failed, so each is checked alone.
+    fn invalid_senders(&self, transaction: &T) -> Vec<PeerId> {
         let Some(metadata) = transaction.blob_sidecar().and_then(|sidecar| sidecar.as_eip7594())
         else {
-            return false
+            return Vec::new()
         };
-        let Some(hashes) = transaction.blob_versioned_hashes() else { return false };
-        self.replies.iter().filter(|reply| reply.peer == peer).any(|reply| {
-            BlobTransactionCellSidecar::new(
+        let Some(hashes) = transaction.blob_versioned_hashes() else { return Vec::new() };
+        let mut invalid = Vec::new();
+        for reply in &self.replies {
+            let valid = BlobTransactionCellSidecar::new(
                 metadata.commitments.clone(),
                 metadata.cell_proofs.clone(),
                 reply.cells.clone(),
                 reply.mask,
             )
-            .is_none_or(|sidecar| sidecar.validate(hashes, EnvKzgSettings::Default.get()).is_err())
-        })
+            .is_some_and(|sidecar| sidecar.validate(hashes, EnvKzgSettings::Default.get()).is_ok());
+            if !valid && !invalid.contains(&reply.peer) {
+                invalid.push(reply.peer);
+            }
+        }
+        invalid
     }
 }
 
@@ -262,11 +273,11 @@ mod tests {
         let (_, sampled) =
             verify(PeerId::random(), cells.matching_cells(dropped).unwrap()).unwrap();
         assert_eq!(sampled.blob_cell_availability().unwrap().get(), kept);
-        // The body's sender is at fault for its own invalid cells, while another peer's may fail
-        // because of the body's proofs.
-        let invalid = vec![Cell::repeat_byte(1)];
-        assert_eq!(verify(body_sender, invalid.clone()).unwrap_err(), Some(body_sender));
-        assert_eq!(verify(PeerId::random(), invalid).unwrap_err(), None);
+        // Only the sender of the invalid cells is returned, with the cells that passed kept.
+        let faulty = PeerId::random();
+        let (unverified, invalid) = verify(faulty, vec![Cell::repeat_byte(1)]).unwrap_err();
+        assert_eq!(invalid, [faulty]);
+        assert_eq!((unverified.sender(), unverified.columns()), (Some(body_sender), kept));
     }
 
     #[test]
