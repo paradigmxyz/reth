@@ -595,12 +595,12 @@ pub(crate) fn test_node_config<C>(chain_spec: Arc<C>) -> NodeConfig<C> {
             ..NetworkArgs::default()
         })
         .with_unused_ports()
-        .with_rpc(
-            RpcServerArgs::default()
-                .with_unused_ports()
-                .with_http()
-                .with_http_api(RpcModuleSelection::All),
-        );
+        .with_rpc({
+            let mut rpc = RpcServerArgs::default().with_unused_ports().with_http();
+            // Respect explicitly configured modules, including opt-in testing APIs.
+            rpc.http_api.get_or_insert(RpcModuleSelection::All);
+            rpc
+        });
     // Nodes otherwise report that they are syncing until their first canonical block, which
     // e.g. stops transaction gossip.
     config.debug.startup_sync_state_idle = true;

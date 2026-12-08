@@ -42,6 +42,7 @@ exclude_crates=(
   reth-rpc
   reth-rpc-api
   reth-rpc-builder
+  reth-rpc-compat-tests
   reth-rpc-convert
   reth-rpc-e2e-tests
   reth-rpc-engine-api
