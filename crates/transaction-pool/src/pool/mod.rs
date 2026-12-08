@@ -139,9 +139,8 @@ pub const PENDING_TX_LISTENER_BUFFER_SIZE: usize = 2048;
 /// Bound on number of new transactions from `reth_network::TransactionsManager` to buffer.
 pub const NEW_TX_LISTENER_BUFFER_SIZE: usize = 1024;
 
-/// Blobs after which an eth/72 `PooledTransactions` or `Cells` response ends. Pooled responses
-/// give failed sidecar reads their own budget of the same size. The transaction that crosses the
-/// cap is still served.
+/// Blobs after which an eth/72 `PooledTransactions` or `Cells` response ends. The transaction
+/// that crosses the cap is still served.
 pub const MAX_SIDECAR_BLOBS_SERVE: usize = 128;
 
 const BLOB_SIDECAR_LISTENER_BUFFER_SIZE: usize = 512;
@@ -436,21 +435,17 @@ where
     {
         let transactions = self.get_all_propagatable(tx_hashes);
         let mut size = 0;
-        let (mut served, mut failed) = (0, 0);
+        let mut served = 0;
         for transaction in transactions {
             let blobs = transaction.transaction.blob_count().unwrap_or_default() as usize;
-            if encoding == BlobSidecarEncoding::WithoutBlobs && blobs > 0 {
-                if served >= MAX_SIDECAR_BLOBS_SERVE {
-                    break
-                }
-                // Unservable sidecars only stop further sidecar reads, not the reply.
-                if failed >= MAX_SIDECAR_BLOBS_SERVE {
-                    continue
-                }
+            if encoding == BlobSidecarEncoding::WithoutBlobs &&
+                blobs > 0 &&
+                served >= MAX_SIDECAR_BLOBS_SERVE
+            {
+                break
             }
             let encoded_len = transaction.encoded_length();
             let Some(pooled) = self.to_pooled_transaction(transaction, encoding) else {
-                failed += blobs;
                 continue;
             };
 
@@ -2473,24 +2468,22 @@ mod tests {
             hashes.len()
         );
 
-        // Failed reads stop sidecar reads at their own budget, but ordinary transactions after
-        // it are still served.
-        let mut failed = (0..=read).map(|_| with_sidecar(&legacy)).collect::<Vec<_>>();
-        failed.push(with_sidecar(&sidecar));
-        let ordinary = add(ValidTransaction::new(MockTransaction::eip1559(), None));
-        failed.push(ordinary);
-        pool.blob_store().clear_cache();
+        // Unservable sidecars past the cap don't stop servable ones after them, which the
+        // requester would otherwise drop as skipped.
+        let mut unservable = (0..=read).map(|_| with_sidecar(&legacy)).collect::<Vec<_>>();
+        let servable =
+            [with_sidecar(&sidecar), add(ValidTransaction::new(MockTransaction::eip1559(), None))];
+        unservable.extend(servable);
         let served = pool
             .get_pooled_transaction_elements(
-                failed.clone(),
+                unservable,
                 GetPooledTransactionLimit::None,
                 BlobSidecarEncoding::WithoutBlobs,
             )
             .iter()
             .map(|tx| *tx.hash())
             .collect::<Vec<_>>();
-        assert_eq!(served, [ordinary]);
-        assert!(!pool.blob_store().is_cached(&failed[read]));
+        assert_eq!(served, servable);
     }
 
     #[tokio::test]
