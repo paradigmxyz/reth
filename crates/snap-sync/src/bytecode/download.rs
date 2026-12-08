@@ -1,6 +1,8 @@
 //! Downloads the code an account range's contracts reference, committing every verified response.
 
-use crate::{common::DownloadContext, SnapBytecodeStore, SnapSyncError, VerifiedRange};
+use super::store::take_missing_code;
+use crate::{common::DownloadContext, SnapBytecodeStore, SnapSyncError, SnapWrite, VerifiedRange};
+use alloy_primitives::B256;
 use reth_db_api::transaction::DbTxMut;
 use reth_downloaders::snap::{BytecodeDownloader, BytecodeOutcome};
 use reth_eth_wire_types::snap::GetByteCodesMessage;
@@ -10,7 +12,7 @@ use reth_storage_api::{
     DBProvider, DatabaseProviderFactory, MetadataProvider, MetadataWriter, StateWriter,
 };
 use reth_tasks::Runtime;
-use std::fmt;
+use std::{collections::VecDeque, fmt};
 
 /// Default number of code hashes asked for per request.
 pub const DEFAULT_CODE_HASHES: usize = 128;
@@ -59,23 +61,41 @@ where
     /// [`BytecodeStep::Complete`] once every hash it references is stored, so the range can commit
     /// without supplying code. Whatever a peer leaves out stays missing for the next call.
     pub async fn next(&mut self, range: &VerifiedRange) -> Result<BytecodeStep, SnapSyncError> {
-        let write = range.write();
-        let referenced = range.range().code_hashes();
-        if referenced.is_empty() {
-            return Ok(BytecodeStep::Complete)
+        let pending = range.range().code_hashes().into();
+        let (step, _) = self.next_pending(range.write(), pending).await?;
+        Ok(step)
+    }
+
+    /// Returns the unserved and unscanned hashes in request order. After an error, the caller
+    /// restarts from the range and discovers committed code in the store.
+    pub(crate) async fn next_pending(
+        &mut self,
+        write: SnapWrite,
+        mut pending: VecDeque<B256>,
+    ) -> Result<(BytecodeStep, VecDeque<B256>), SnapSyncError> {
+        if pending.is_empty() {
+            return Ok((BytecodeStep::Complete, pending))
         }
         let limit = self.max_hashes;
-        let missing = self
+        let (missing, mut pending) = self
             .context
-            .read(move |provider| provider.missing_code(write, &referenced, limit))
+            .read(move |provider| {
+                let missing = take_missing_code(
+                    provider,
+                    write,
+                    std::iter::from_fn(|| pending.pop_front()),
+                    limit,
+                )?;
+                Ok((missing, pending))
+            })
             .await?;
         if missing.is_empty() {
-            return Ok(BytecodeStep::Complete)
+            return Ok((BytecodeStep::Complete, pending))
         }
 
         let request = GetByteCodesMessage {
             request_id: self.context.next_request_id(),
-            hashes: missing,
+            hashes: missing.clone(),
             response_bytes: self.context.response_bytes(),
         };
         let downloader = BytecodeDownloader::new(
@@ -84,16 +104,27 @@ where
             self.context.runtime().clone(),
         )
         .expect("missing code is never empty");
-        let codes = match downloader.await? {
-            BytecodeOutcome::Verified(verified) => verified.into_codes(),
+        let verified = match downloader.await? {
+            BytecodeOutcome::Verified(verified) => verified,
             BytecodeOutcome::Unavailable { peer_id } => {
-                return Ok(BytecodeStep::Unavailable { peer_id })
+                for hash in missing.into_iter().rev() {
+                    pending.push_front(hash);
+                }
+                return Ok((BytecodeStep::Unavailable { peer_id }, pending))
             }
         };
 
+        // A peer can omit any requested hash, including one before the first returned blob.
+        let mut served = verified.codes().iter().rev().peekable();
+        for hash in missing.into_iter().rev() {
+            if served.next_if(|(got, _)| *got == hash).is_none() {
+                pending.push_front(hash);
+            }
+        }
+        let codes = verified.into_codes();
         let persisted =
             self.context.commit(move |provider| provider.commit_bytecodes(write, codes)).await?;
-        Ok(BytecodeStep::Committed { persisted })
+        Ok((BytecodeStep::Committed { persisted }, pending))
     }
 }
 
@@ -133,7 +164,7 @@ mod tests {
         },
         SnapAccountStore, SnapAttemptStore,
     };
-    use alloy_primitives::{keccak256, Bytes, B256};
+    use alloy_primitives::{keccak256, Bytes};
     use reth_db_api::{tables, transaction::DbTx};
     use reth_eth_wire_types::snap::ByteCodesMessage;
     use reth_network_p2p::{error::PeerRequestResult, snap::client::SnapResponse};
@@ -241,34 +272,43 @@ mod tests {
 
     #[tokio::test]
     async fn code_a_peer_does_not_have_stays_missing() {
-        let accounts = accounts();
+        let accounts = (1..=4).map(|i| (key(i), contract(i, &code(i as u8)))).collect::<Vec<_>>();
         let (factory, range) = started(&accounts);
+        let hashes = range.range().code_hashes();
+        let provider = factory.database_provider_rw().unwrap();
+        provider.commit_bytecodes(range.write(), vec![(hashes[0], code(1))]).unwrap();
+        provider.commit().unwrap();
+
         let peer = PeerId::random();
         let empty = ByteCodesMessage { request_id: 1, codes: Vec::new() };
         let responses = [
             Ok(WithPeerId::new(peer, SnapResponse::ByteCodes(empty))),
-            // A peer that holds only the first blob answers with a subsequence.
-            byte_codes(2, &[code(1)]),
-            byte_codes(3, &[code(2)]),
+            byte_codes(2, &[code(3)]),
+            byte_codes(3, &[code(2), code(4)]),
         ];
-        let (client, mut download) = download(responses, factory.clone());
+        let (client, download) = download(responses, factory.clone());
+        let mut download = download.with_max_hashes(2);
 
-        let step = download.next(&range).await.unwrap();
-
+        let (step, pending) =
+            download.next_pending(range.write(), hashes.clone().into()).await.unwrap();
         assert!(matches!(step, BytecodeStep::Unavailable { peer_id } if peer_id == peer));
-        assert!(!stored(&factory, &code(1)));
-        assert_eq!(committed(&mut download, &range).await, 1);
-        // The unanswered hash is asked for again, the stored one is not.
-        assert_eq!(committed(&mut download, &range).await, 1);
-        assert!(matches!(download.next(&range).await.unwrap(), BytecodeStep::Complete));
+        assert_eq!(pending, &hashes[1..]);
+
+        // The peer skips the first requested hash. Only the omitted and unscanned hashes remain.
+        let (step, pending) = download.next_pending(range.write(), pending).await.unwrap();
+        assert!(matches!(step, BytecodeStep::Committed { persisted: 1 }));
+        assert_eq!(pending, [hashes[1], hashes[3]]);
+        assert!(stored(&factory, &code(3)));
+
+        let (step, pending) = download.next_pending(range.write(), pending).await.unwrap();
+        assert!(matches!(step, BytecodeStep::Committed { persisted: 2 }));
+        assert!(pending.is_empty());
         assert_eq!(
             *client.code_requests(),
-            [
-                vec![keccak256(code(1)), keccak256(code(2))],
-                vec![keccak256(code(1)), keccak256(code(2))],
-                vec![keccak256(code(2))],
-            ]
+            [hashes[1..3].to_vec(), hashes[1..3].to_vec(), vec![hashes[1], hashes[3]]]
         );
+        // A fresh scan observes the same completion from the database alone.
+        assert!(matches!(download.next(&range).await.unwrap(), BytecodeStep::Complete));
     }
 
     #[tokio::test]

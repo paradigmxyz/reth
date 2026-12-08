@@ -483,10 +483,12 @@ where
         &mut self,
         range: &VerifiedRange,
     ) -> Result<Option<Step>, SnapSyncError> {
+        let mut pending = range.range().code_hashes().into();
         loop {
-            match self.bytecode.next(range).await? {
+            let (step, remaining) = self.bytecode.next_pending(range.write(), pending).await?;
+            match step {
                 BytecodeStep::Complete => return Ok(None),
-                BytecodeStep::Committed { .. } => {}
+                BytecodeStep::Committed { .. } => pending = remaining,
                 BytecodeStep::Unavailable { peer_id, .. } => {
                     debug!(target: "sync::snap", ?peer_id, "Peer does not serve the pivot's code");
                     return Ok(Some(Step::Wait))

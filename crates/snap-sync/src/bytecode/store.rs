@@ -51,18 +51,7 @@ impl<T: MetadataProvider> SnapBytecodeStore for T {
     where
         Self: DBProvider,
     {
-        self.authorize_snap_write(write)?;
-        let mut missing = Vec::new();
-        for hash in hashes {
-            if missing.len() == limit {
-                break
-            }
-            // Only presence matters, so stored code is not decoded.
-            if self.tx_ref().get::<RawTable<tables::Bytecodes>>(RawKey::new(*hash))?.is_none() {
-                missing.push(*hash);
-            }
-        }
-        Ok(missing)
+        take_missing_code(self, write, hashes.iter().copied(), limit)
     }
 
     // Every check runs before the first write, so a refused response changes nothing.
@@ -94,6 +83,26 @@ impl<T: MetadataProvider> SnapBytecodeStore for T {
         self.write_state_changes(StateChangeset { contracts, ..Default::default() })?;
         Ok(written)
     }
+}
+
+// Consumes candidates through the last requested hash, leaving the rest for the next batch.
+pub(super) fn take_missing_code(
+    provider: &(impl MetadataProvider + DBProvider),
+    write: SnapWrite,
+    mut hashes: impl Iterator<Item = B256>,
+    limit: usize,
+) -> Result<Vec<B256>, SnapSyncError> {
+    provider.authorize_snap_write(write)?;
+    let mut missing = Vec::new();
+    while missing.len() < limit &&
+        let Some(hash) = hashes.next()
+    {
+        // Only presence matters, so stored code is not decoded.
+        if provider.tx_ref().get::<RawTable<tables::Bytecodes>>(RawKey::new(hash))?.is_none() {
+            missing.push(hash);
+        }
+    }
+    Ok(missing)
 }
 
 #[cfg(test)]
