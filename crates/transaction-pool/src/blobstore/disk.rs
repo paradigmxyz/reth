@@ -884,6 +884,10 @@ impl DiskFileBlobStoreInner {
         &self,
         tx: B256,
     ) -> Result<Option<BlobTransactionSidecarEip7594>, BlobStoreError> {
+        // Other sidecars don't wait on the file lock.
+        if !self.cell_sidecars.read().contains_key(&tx) {
+            return Ok(None)
+        }
         let path = self.blob_disk_file(tx);
         let data = {
             // Taken before the index, which changes with the file under the write lock.
