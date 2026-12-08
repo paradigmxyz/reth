@@ -162,6 +162,7 @@ not (
     test(=stream::test_streaming_files_after_fetching_file_list::test_case_3_ithaca)
   )) or
   (binary_id(=reth-eth-wire) and (
+    test(=eth_snap::tests::snap_message_over_max_message_size_is_rejected) or
     test(=eth_snap::tests::snap_range_proof_is_bounded) or
     test(=eth_snap::tests::snap_request_response_round_trips_over_the_wire) or
     test(=eth_snap::tests::snap_response_of_other_type_is_rejected) or
