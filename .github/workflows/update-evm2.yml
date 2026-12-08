@@ -482,11 +482,15 @@ jobs:
             }')
 
           # A failed resolve must not fail an otherwise green update; a failed page must.
-          if ! curl -fsS --retry 3 --retry-all-errors --max-time 30 \
+          # Only a 2xx counts as delivered: --fail lets redirects and other 3xx through.
+          HTTP_CODE=$(curl -sS --fail --retry 3 --retry-all-errors --max-time 30 \
+            -o /dev/null -w '%{http_code}' \
             -X POST "$INCIDENT_IO_URL" \
             -H "Authorization: Bearer $INCIDENT_IO_TOKEN" \
             -H "Content-Type: application/json" \
-            --data "$PAYLOAD"; then
+            --data "$PAYLOAD") || true
+          if [[ "$HTTP_CODE" != 2?? ]]; then
+            echo "incident.io answered HTTP ${HTTP_CODE:-none}"
             if [ "$STATUS" = "resolved" ]; then
               echo "::warning::Failed to send the incident.io resolved event"
               exit 0
