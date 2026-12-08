@@ -276,12 +276,19 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
         let file = File::create(path).await?;
         let mut writer = io::BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_SIZE, file);
 
-        while let Some(item) = stream.next().await.transpose()? {
-            writer.write_all(&item).await?;
+        let written = async {
+            while let Some(item) = stream.next().await.transpose()? {
+                writer.write_all(&item).await?;
+            }
+            eyre::Ok(())
         }
+        .await;
 
-        writer.flush().await?;
-        Ok(())
+        // Flush even on error, so no queued file write outlives this call and lands on the file a
+        // later refresh rewrites.
+        let flushed = writer.flush().await;
+        written?;
+        Ok(flushed?)
     }
 
     /// Returns ERA1/ERA file name that is ordered at `number`.
