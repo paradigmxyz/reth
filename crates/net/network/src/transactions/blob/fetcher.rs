@@ -190,7 +190,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         let hash = *tx.hash();
         // Cells are only fetched for pending transactions, so other bodies would only take room.
         let Some(pending) = self.pending.get_mut(&hash) else { return true };
-        if pending.state == State::Verifying {
+        if pending.state == State::Verifying || pending.excludes(&peer) {
             return true
         }
         let sent = self.bytes_by_peer.get(&peer).copied().unwrap_or_default();
@@ -441,6 +441,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             self.pending.insert(hash, Pending::new(peer, now, role));
         }
         let Some(pending) = self.pending.get_mut(&hash) else { return false };
+        if pending.excludes(&peer) {
+            return false
+        }
         let target = pending.role.target();
         let providers = &mut pending.providers;
         if let Some((_, announced)) = providers.iter_mut().find(|(id, _)| *id == peer) {
@@ -679,13 +682,13 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     fn on_failed_check(&mut self, hash: B256, bytes: usize) {
         let Some(pending) = self.pending.get_mut(&hash) else { return };
         let senders = std::mem::take(&mut pending.senders);
-        if pending.retried {
+        if pending.excluded.is_some() {
             self.remove(&hash);
             return
         }
-        pending.retried = true;
         pending.state = State::Idle;
         pending.providers.retain(|(peer, _)| !senders.contains(peer));
+        pending.excluded = Some(senders);
         pending.declined = Some(DeclinedBody { bytes, asked: None });
         if !pending.covers_target() && !pending.fetch_in_full(&self.metrics) {
             self.remove(&hash);
@@ -745,8 +748,8 @@ struct Pending<T> {
     declined: Option<DeclinedBody>,
     // Peers that sent its stored body and cells, kept until its check.
     senders: Vec<PeerId>,
-    // Whether its body and cells were fetched again after a failed check.
-    retried: bool,
+    // Peers that sent a body and cells that failed the check, set when they're fetched again.
+    excluded: Option<Vec<PeerId>>,
 }
 
 impl<T: PoolTransaction> Pending<T> {
@@ -760,8 +763,13 @@ impl<T: PoolTransaction> Pending<T> {
             tx: UnverifiedBlobTx::default(),
             declined: None,
             senders: Vec::new(),
-            retried: false,
+            excluded: None,
         }
+    }
+
+    // Returns whether `peer` sent data that failed the check, so it can't supply the retry.
+    fn excludes(&self, peer: &PeerId) -> bool {
+        self.excluded.as_ref().is_some_and(|excluded| excluded.contains(peer))
     }
 
     // Returns whether it's been pending for longer than `PENDING_TTL`. A running check isn't
@@ -1553,7 +1561,11 @@ mod tests {
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         drain_checks(&mut fetcher, &peers).await;
 
-        // Both are dropped, and the body and cells are fetched again from the third.
+        // Both are dropped, and can't supply the retry when they announce or send it again.
+        assert!(!fetcher.announce(hash, ids[1], BlobCellMask::ALL));
+        assert!(fetcher.body(ids[1], tx.clone()));
+        assert_eq!(fetcher.pending[&hash].tx.bytes(), 0);
+        // The body and cells are fetched again from the third.
         let refetches = fetcher.poll_refetches(&mut cx);
         assert_eq!(
             refetches.iter().map(|(id, tx)| (*id, tx.hash)).collect::<Vec<_>>(),
