@@ -171,10 +171,17 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         peer: PeerId,
         announcement: &mut TransactionAnnouncement,
     ) {
-        // Peers excluded after a failed check can't take the body fetch, with or without cells.
-        announcement.retain(|tx| {
-            !self.pending.get(&tx.hash).is_some_and(|pending| pending.excludes(&peer))
-        });
+        // Peers excluded after a failed check can't take an eth/72 body fetch until it expires,
+        // with or without cells. Legacy bodies carry their sidecar and skip the cell retry.
+        if announcement.version().is_eth72_or_newer() {
+            let now = Instant::now();
+            announcement.retain(|tx| {
+                !self
+                    .pending
+                    .get(&tx.hash)
+                    .is_some_and(|pending| !pending.is_expired(now) && pending.excludes(&peer))
+            });
+        }
         let Some(mask) = announcement.cell_mask() else { return };
         let mask = BlobCellMask::new(mask);
         announcement.retain(|tx| {
@@ -929,7 +936,8 @@ mod tests {
     use alloy_primitives::Signature;
     use futures::task::{noop_waker_ref, waker, ArcWake};
     use reth_eth_wire::{
-        EthNetworkPrimitives, EthVersion, NewPooledTransactionHashes72, PooledTransactions,
+        EthNetworkPrimitives, EthVersion, NewPooledTransactionHashes68,
+        NewPooledTransactionHashes72, PooledTransactions,
     };
     use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_network_api::{PeerKind, PeerRequestSender};
@@ -1610,6 +1618,23 @@ mod tests {
                 assert!(announcement.is_empty());
             }
         }
+        // Their legacy announcements are kept, as are eth/72 ones once the fetch expired.
+        let legacy = NewPooledTransactionHashes68 {
+            types: vec![EIP4844_TX_TYPE_ID],
+            sizes: vec![1_000],
+            hashes: vec![hash],
+        };
+        let mut announcement =
+            TransactionAnnouncement::from_message(&legacy.into(), &mut Default::default()).unwrap();
+        fetcher.on_announcement(ids[1], &mut announcement);
+        assert_eq!(announcement.len(), 1);
+        fetcher.pending.get_mut(&hash).unwrap().created -= PENDING_TTL;
+        let mut announcement =
+            TransactionAnnouncement::from_message(&without_cells.into(), &mut Default::default())
+                .unwrap();
+        fetcher.on_announcement(ids[1], &mut announcement);
+        assert_eq!(announcement.len(), 1);
+        fetcher.pending.get_mut(&hash).unwrap().created += PENDING_TTL;
         assert!(fetcher.body(ids[1], tx.clone()));
         assert_eq!(fetcher.pending[&hash].tx.bytes(), 0);
         // The body and cells are fetched again from the third.
