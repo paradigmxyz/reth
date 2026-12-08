@@ -456,7 +456,7 @@ pub struct DecodedMultiProofV2 {
 
 impl DecodedMultiProofV2 {
     // Small account batches do not amortize building the path index.
-    const MIN_INDEXED_ACCOUNTS: usize = 32;
+    const MIN_INDEXED_ACCOUNTS: usize = 16;
 
     /// Returns true if there are no proofs
     pub fn is_empty(&self) -> bool {
