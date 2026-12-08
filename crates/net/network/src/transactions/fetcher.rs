@@ -64,6 +64,7 @@ use super::{
 };
 use crate::metrics::TransactionFetcherMetrics;
 use alloy_consensus::transaction::PooledTransaction;
+use alloy_eips::eip7594::MAX_BLOBS_PER_TX_FUSAKA;
 use alloy_primitives::{
     map::{B256Map, B256Set, Entry, FbBuildHasher, HashMap},
     TxHash,
@@ -1590,7 +1591,8 @@ fn verify_response<T: SignedTransaction>(
         if !delivered.insert(hash) {
             return false
         }
-        check.blobs += tx.blob_count().unwrap_or_default() as usize;
+        // A malformed transaction can't claim more blobs than a valid one carries.
+        check.blobs += tx.blob_count().unwrap_or_default().min(MAX_BLOBS_PER_TX_FUSAKA) as usize;
         true
     });
     check
@@ -1608,7 +1610,7 @@ mod tests {
     use alloy_eips::{
         eip2718::Encodable2718,
         eip4844::{Blob, Bytes48},
-        eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB, MAX_BLOBS_PER_TX_FUSAKA},
+        eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB},
     };
     use alloy_primitives::{Bytes, Signature, B256};
     use futures::task::noop_waker_ref;
@@ -2124,13 +2126,14 @@ mod tests {
         assert!(rig.fetcher.queued_hashes(&peer_a).is_empty());
     }
 
-    #[test_case(false; "capped")]
-    #[test_case(true; "padded with a duplicate")]
-    fn blob_capped_response_keeps_peer_for_tail(padded: bool) {
+    #[test_case(MAX_BLOBS_PER_TX_FUSAKA, false; "capped")]
+    #[test_case(MAX_BLOBS_PER_TX_FUSAKA, true; "padded with a duplicate")]
+    #[test_case(MAX_SIDECAR_BLOBS_SERVE as u64, false; "one oversized transaction")]
+    fn blob_capped_response_keeps_peer_for_tail(blobs: u64, padded: bool) {
         let mut rig = Rig::new();
         let peer_a = peer(1);
         rig.add_peer(peer_a);
-        let blobs = MAX_BLOBS_PER_TX_FUSAKA as usize;
+        let blobs = blobs as usize;
         let served = MAX_SIDECAR_BLOBS_SERVE.div_ceil(blobs);
         let mut txs = (0..2 * served as u64)
             .map(|nonce| {
@@ -2151,14 +2154,15 @@ mod tests {
         rig.dispatch();
 
         // Fewer than half are served, with a skipped sidecar, but the blob cap keeps the tail.
-        // A duplicate isn't counted, so one transaction short of the cap drops it instead.
+        // A duplicate isn't counted, nor are blobs past the per-transaction maximum, so falling
+        // short of the cap drops it instead.
         let mut response = txs[1..=served].to_vec();
         if padded {
             response[served - 1] = txs[1].clone();
         }
         rig.respond(peer_a, response);
         assert!(rig.fetcher.candidate_peers(&hashes[0]).is_empty());
-        if padded {
+        if padded || blobs > MAX_BLOBS_PER_TX_FUSAKA as usize {
             assert!(rig.fetcher.queued_hashes(&peer_a).is_empty());
         } else {
             assert_eq!(rig.fetcher.queued_hashes(&peer_a), hashes[served + 1..]);
