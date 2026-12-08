@@ -132,8 +132,7 @@ dependencies = [
 [[package]]
 name = "alloy-consensus"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb7250a046438f22aeed55cf8499c047fc6f608b11312f1e224b418420839479"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -160,8 +159,7 @@ dependencies = [
 [[package]]
 name = "alloy-consensus-any"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a82eed402c003696b159cd62b8796891044502ab19a912ce785c21a75b1a94d"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -175,8 +173,7 @@ dependencies = [
 [[package]]
 name = "alloy-contract"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4981df7c9c37654678d5d4464d4470d0b73133867b9fd0e973a8a089e2614924"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -292,8 +289,7 @@ dependencies = [
 [[package]]
 name = "alloy-eips"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d95dd0bede85e42c9bd86eb706b7f87c5eab42426c5fb9856575608c957ded9e"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-eip2124",
  "alloy-eip2930",
@@ -320,8 +316,7 @@ dependencies = [
 [[package]]
 name = "alloy-genesis"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64b53295f30a4e4553a32a7fa09833088edaa16f84145246bb7ae3e80def4f78"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -374,8 +369,7 @@ dependencies = [
 [[package]]
 name = "alloy-json-rpc"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "995fb5e9f5977739abede9d78c9396548d851bb51498c1c7ce0c5f873a1bbab1"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -389,8 +383,7 @@ dependencies = [
 [[package]]
 name = "alloy-network"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4a296135f300a9368b196d9d4819bac9295c3ba9a0dbb3f07f3ca33d56f97456"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-consensus",
  "alloy-consensus-any",
@@ -415,8 +408,7 @@ dependencies = [
 [[package]]
 name = "alloy-network-primitives"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b7efc182067afd491514eb1186c4d30bb1a337472086b34976f9aec06601975"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -428,8 +420,7 @@ dependencies = [
 [[package]]
 name = "alloy-node-bindings"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0f3270e01921e8c3cc6422b3095d508dc0c379064c0148c9d455a5a66d9c544"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-genesis",
  "alloy-hardforks 0.2.13",
@@ -482,8 +473,7 @@ dependencies = [
 [[package]]
 name = "alloy-provider"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e039786b1ccc66af29fe49fa9c34fec967b12d96f923d1a911687028ea02288"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-chains",
  "alloy-consensus",
@@ -527,8 +517,7 @@ dependencies = [
 [[package]]
 name = "alloy-pubsub"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f0fd0b713a61e7fd2d0abf12faf5907b9bbb3332620854b9c6345bb7d80205e"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-json-rpc",
  "alloy-primitives",
@@ -571,8 +560,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-client"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e15b43791a7e48570cd7037d5d901324eb7963dc806f9b12f9e5769579ba332"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-json-rpc",
  "alloy-primitives",
@@ -597,8 +585,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3294984ab231f97b6838a34ad33e7c439945799bf88a5925bed9d584f4e69cd"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-engine",
@@ -610,8 +597,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-admin"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eae6f73452fe6328c3b78d1d9c8486231d1d3fc4a438834b6171e7efdf33cbd1"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-genesis",
  "alloy-primitives",
@@ -622,8 +608,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-anvil"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f85b19f466c9455ada73fbd2dee323bfd6157ee96ac0238e18e71e0f0a217429"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-eth",
@@ -634,8 +619,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-any"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89f71f997a66ee00102111d897710b3c327a6b8593946823b439f5a1754c894e"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-consensus-any",
  "alloy-network-primitives",
@@ -649,8 +633,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-beacon"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b98e771656b7430e2c2b5cf34efc085722366a377f84553036872ca21ecaac33"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-eips",
  "alloy-primitives",
@@ -669,8 +652,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-debug"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75fd886b38efeef6ac2d9f7f928ea9d5263b086855fdb740b5c1b4ecf2799f3f"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
@@ -682,8 +664,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-engine"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3b131b1593e583c83de63630dbb2f378707a5f825716258e3e948c5ebae09766"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -703,8 +684,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-eth"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b06f0f2d6ba34e1a8baaa2467fe12ddf515f896adc467a5b8da5e8b0762432c"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-consensus",
  "alloy-consensus-any",
@@ -716,7 +696,7 @@ dependencies = [
  "alloy-sol-types",
  "alloy-trie",
  "arbitrary",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "serde",
  "serde_json",
  "serde_with",
@@ -726,8 +706,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-mev"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c75b5aa645749e041589e0df8700552f7266a5bbf867bbef96af024bb954517f"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -741,8 +720,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-trace"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec5296fa6e821590a40ccff03a5622b85613ae93930dc78913beb4db93c60f99"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-eth",
@@ -756,8 +734,7 @@ dependencies = [
 [[package]]
 name = "alloy-rpc-types-txpool"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3485bdb80b121ba9cf30af83c60c684f2a65451d884a095feac3c67f28021d6e"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-eth",
@@ -768,8 +745,7 @@ dependencies = [
 [[package]]
 name = "alloy-serde"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aae3a04d3272f8c8da5e982b2a4bb9bbee02996b49dca61abca38de15b2325dd"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-primitives",
  "arbitrary",
@@ -780,8 +756,7 @@ dependencies = [
 [[package]]
 name = "alloy-signer"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75026e10052da54084e54c49ff7fb4d26a235c8345bd051b088c796afbf2b158"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-primitives",
  "async-trait",
@@ -795,8 +770,7 @@ dependencies = [
 [[package]]
 name = "alloy-signer-local"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8aec665cb9868437d83444c87728382f9b145c6acf949d77444e967dec330b20"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-consensus",
  "alloy-network",
@@ -884,8 +858,7 @@ dependencies = [
 [[package]]
 name = "alloy-transport"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58f102946059d59c34ad0c9f39ca062614ed630324b24da20587b25452101202"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-json-rpc",
  "auto_impl",
@@ -908,12 +881,11 @@ dependencies = [
 [[package]]
 name = "alloy-transport-http"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d90edf9d8e8fa7505ecc8d58dec1f133653dcfd1ba4687206a653d16a8ff90f3"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-json-rpc",
  "alloy-transport",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "reqwest",
  "serde_json",
  "tower",
@@ -924,8 +896,7 @@ dependencies = [
 [[package]]
 name = "alloy-transport-ipc"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ee0127cb1bd3bb578e9429002576e87bf46dd66054dd9840e591942f9995e98"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-json-rpc",
  "alloy-pubsub",
@@ -945,8 +916,7 @@ dependencies = [
 [[package]]
 name = "alloy-transport-ws"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90e49cb00de5f9e4df148e337dab95b08d367558e67b68fc8c90179bf3f313e3"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "alloy-pubsub",
  "alloy-transport",
@@ -985,8 +955,7 @@ dependencies = [
 [[package]]
 name = "alloy-tx-macros"
 version = "2.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70c3ac3b64fef863fe54cf3cab6a93280a8fad9f4b6e347c3427da89029bcaa0"
+source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d3ad6e2e4be308#7be818c3363cd7320cd1543d05d3ad6e2e4be308"
 dependencies = [
  "darling 0.24.1",
  "proc-macro2",
