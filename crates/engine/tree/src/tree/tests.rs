@@ -2871,7 +2871,7 @@ mod payload_execution_tests {
         // Test buffering during backfill sync
         let result = test_harness.tree.try_buffer_payload(malformed_payload);
         assert!(result.is_ok(), "Should handle malformed payload gracefully");
-        let status = result.unwrap();
+        let status = result.unwrap().status;
         assert!(
             status.is_invalid() || status.is_syncing(),
             "Should return invalid or syncing status for malformed payload"
@@ -2897,7 +2897,7 @@ mod payload_execution_tests {
         // Test buffering during backfill sync
         let result = test_harness.tree.try_buffer_payload(payload);
         assert!(result.is_ok(), "Should handle valid payload gracefully");
-        let status = result.unwrap();
+        let status = result.unwrap().status;
         // The payload may be invalid due to missing withdrawals root, so accept either status
         assert!(
             status.is_syncing() || status.is_invalid(),
