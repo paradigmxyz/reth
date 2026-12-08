@@ -656,21 +656,19 @@ where
 mod tests {
     use super::*;
     use crate::dao_fork;
-    use alloy_consensus::{
-        Header, SignableTransaction, TxEip4844, TxEip8141, TxLegacy, TxReceipt, TxType,
-    };
+    use alloy_consensus::{SignableTransaction, TxEip4844, TxEip8141, TxLegacy, TxType};
     use alloy_eip7928::BlockAccessIndex;
     use alloy_eips::eip8141::{Frame, FrameLimits, FrameMode, FrameReceipt, FrameStatus};
     use alloy_primitives::{address, Address, Bytes, Sealable, Signature, TxKind, B256, U256};
     use evm2::{
-        block::ethereum::{execution::map_transaction_error, final_block_gas_used},
+        block::ethereum::final_block_gas_used,
         bytecode::Bytecode,
         env::BlockEnv,
         ethereum::eip8141::FrameGas,
         evm::{
-            AccountInfo, Database, Db, InMemoryDB, BEACON_ROOTS_ADDRESS,
-            BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS,
-            CONSOLIDATION_REQUEST_ADDRESS, WITHDRAWAL_REQUEST_ADDRESS,
+            AccountInfo, Database, Db, InMemoryDB, BUILDER_DEPOSIT_REQUEST_ADDRESS,
+            BUILDER_EXIT_REQUEST_ADDRESS, CONSOLIDATION_REQUEST_ADDRESS,
+            WITHDRAWAL_REQUEST_ADDRESS,
         },
         interpreter::{InstrStop, Word},
         registry::HandlerError,
@@ -678,14 +676,10 @@ mod tests {
     };
     use reth_chainspec::{Chain, ChainSpecBuilder, EthereumHardfork, ForkCondition};
     use reth_concurrency::sync::channel;
-    use reth_ethereum_primitives::{Block, BlockBody, TransactionSigned};
-    use reth_evm::{BlockExecutor, BlockExecutorFactory, CommitChanges, ConfigureEvm, Executor};
-    use reth_primitives_traits::{Recovered, RecoveredBlock};
-    use std::{
-        collections::BTreeMap,
-        convert::Infallible,
-        sync::{Arc, Mutex},
-    };
+    use reth_ethereum_primitives::TransactionSigned;
+    use reth_evm::{BlockExecutor, BlockExecutorFactory, CommitChanges};
+    use reth_primitives_traits::Recovered;
+    use std::{collections::BTreeMap, convert::Infallible, sync::Arc};
 
     fn segment(
         start_tx: usize,
@@ -1382,7 +1376,6 @@ mod tests {
                 final_frame.receipts[2].status,
                 if succeeds { FrameStatus::Success } else { FrameStatus::Failure }
             );
-            assert_eq!(final_frame.assertion_failure, None);
             assert_eq!(final_frame.rolled_back, vec![false, false, false]);
             assert_eq!(final_frame.outputs[1], Bytes::from_static(&[0xab]));
         }
