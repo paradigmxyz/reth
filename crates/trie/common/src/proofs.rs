@@ -455,6 +455,9 @@ pub struct DecodedMultiProofV2 {
 }
 
 impl DecodedMultiProofV2 {
+    // Small account batches do not amortize building the path index.
+    const MIN_INDEXED_ACCOUNTS: usize = 32;
+
     /// Returns true if there are no proofs
     pub fn is_empty(&self) -> bool {
         self.account_proofs.is_empty() && self.storage_proofs.is_empty()
@@ -471,26 +474,66 @@ impl DecodedMultiProofV2 {
     ) -> Result<AccountProof, alloy_rlp::Error> {
         let hashed_address = keccak256(address);
         let nibbles = Nibbles::unpack(hashed_address);
-        let account_nodes = matching_v2_proof_nodes(&self.account_proofs, &nibbles);
-
-        let (info, storage_root) = 'account: {
-            if let Some(ProofTrieNode { node: TrieNode::Leaf(leaf), .. }) =
-                account_nodes.clone().last() &&
-                nibbles.ends_with(&leaf.key)
-            {
-                let account = TrieAccount::decode(&mut &leaf.value[..])?;
-                let storage_root = account.storage_root;
-                break 'account (Some(Account::from(account)), storage_root)
-            }
-            (None, EMPTY_ROOT_HASH)
-        };
-
+        let leaf = matching_v2_proof_nodes(&self.account_proofs, &nibbles)
+            .last()
+            .and_then(|node| matching_leaf_value(node, &nibbles));
         let proof = encode_path_proof_nodes(&self.account_proofs, &nibbles);
+        self.account_proof_from_path(address, hashed_address, slots, proof, leaf)
+    }
+
+    /// Extracts account and storage proofs in request order, including repeated addresses and
+    /// slots. Returns the first leaf decoding error in that order.
+    pub fn account_proofs(
+        &self,
+        targets: &[(Address, Vec<B256>)],
+    ) -> Result<Vec<AccountProof>, alloy_rlp::Error> {
+        if targets.len() < Self::MIN_INDEXED_ACCOUNTS {
+            return targets
+                .iter()
+                .map(|(address, slots)| self.account_proof(*address, slots))
+                .collect();
+        }
+
+        let mut paths =
+            targets.iter().map(|(address, _)| (keccak256(address), Vec::new())).collect::<Vec<_>>();
+        let leaves = fill_proof_paths(
+            &self.account_proofs,
+            paths.iter_mut().map(|(hash, proof)| (Nibbles::unpack(*hash), proof)),
+        );
+        targets
+            .iter()
+            .zip(paths)
+            .zip(leaves)
+            .map(|(((address, slots), (hash, proof)), leaf)| {
+                self.account_proof_from_path(*address, hash, slots, proof, leaf)
+            })
+            .collect()
+    }
+
+    fn account_proof_from_path(
+        &self,
+        address: Address,
+        hashed_address: B256,
+        slots: &[B256],
+        proof: Vec<Bytes>,
+        leaf: Option<&[u8]>,
+    ) -> Result<AccountProof, alloy_rlp::Error> {
+        let account = leaf.map(|mut value| TrieAccount::decode(&mut value)).transpose()?;
+        let storage_root = account.as_ref().map_or(EMPTY_ROOT_HASH, |account| account.storage_root);
+        let info = account.map(Account::from);
         let mut storage_proofs = slots.iter().copied().map(StorageProof::new).collect::<Vec<_>>();
-        if let Some(nodes) = self.storage_proofs.get(&hashed_address) &&
-            !slots.is_empty()
+        if !slots.is_empty() &&
+            let Some(nodes) = self.storage_proofs.get(&hashed_address)
         {
-            fill_storage_proofs(nodes, &mut storage_proofs)?;
+            let leaves = fill_proof_paths(
+                nodes,
+                storage_proofs.iter_mut().map(|proof| (proof.nibbles, &mut proof.proof)),
+            );
+            for (storage, leaf) in storage_proofs.iter_mut().zip(leaves) {
+                if let Some(mut value) = leaf {
+                    storage.value = U256::decode(&mut value)?;
+                }
+            }
         }
 
         Ok(AccountProof { address, info, proof, storage_root, storage_proofs })
@@ -631,7 +674,7 @@ impl DecodedMultiProofV2 {
 fn matching_v2_proof_nodes<'a>(
     nodes: &'a [ProofTrieNode],
     path: &'a Nibbles,
-) -> impl Iterator<Item = &'a ProofTrieNode> + Clone {
+) -> impl Iterator<Item = &'a ProofTrieNode> {
     nodes.iter().rev().filter(move |node| path.starts_with(&node.path))
 }
 
@@ -674,51 +717,53 @@ fn is_extension_child(child: &ProofTrieNode, parent: &ProofTrieNode) -> bool {
     child.path.starts_with(&parent.path) && child.path.slice(parent.path.len()..) == extension.key
 }
 
-fn fill_storage_proofs(
-    nodes: &[ProofTrieNode],
-    proofs: &mut [StorageProof],
-) -> Result<(), alloy_rlp::Error> {
-    // Index the requested paths. Each node covers a contiguous range in this order, while the
-    // output and leaf decoding stay in request order, including repeated slots.
-    let mut terminals = alloc::vec![None; proofs.len()];
-    let mut first_nibbles = TrieMask::default();
-    let mut targets = Vec::with_capacity(proofs.len());
-    for (proof, terminal) in proofs.iter_mut().zip(&mut terminals) {
-        first_nibbles.set_bit(proof.nibbles.get_unchecked(0));
-        targets.push((proof, terminal));
+fn matching_leaf_value<'a>(node: &'a ProofTrieNode, path: &Nibbles) -> Option<&'a [u8]> {
+    if let TrieNode::Leaf(leaf) = &node.node &&
+        path.ends_with(&leaf.key)
+    {
+        Some(&leaf.value)
+    } else {
+        None
     }
-    targets.sort_unstable_by_key(|(proof, _)| proof.nibbles);
+}
+
+/// Fills the encoded paths and returns their leaf values in input order for decoding.
+fn fill_proof_paths<'a, 'b>(
+    nodes: &'a [ProofTrieNode],
+    paths: impl ExactSizeIterator<Item = (Nibbles, &'b mut Vec<Bytes>)>,
+) -> Vec<Option<&'a [u8]>> {
+    let mut leaves = alloc::vec![None; paths.len()];
+    let mut first_nibbles = TrieMask::default();
+    let mut targets = Vec::with_capacity(paths.len());
+    for ((path, proof), leaf) in paths.zip(&mut leaves) {
+        first_nibbles.set_bit(path.get_unchecked(0));
+        targets.push((path, proof, leaf));
+    }
+    targets.sort_unstable_by_key(|(path, _, _)| *path);
     for (index, node) in nodes.iter().enumerate().rev() {
-        // An extension's child also proves absence for slots that diverge within its key.
+        // An extension's child also proves absence for paths that diverge within its key.
         let prefix = nodes
             .get(index + 1)
             .filter(|parent| is_extension_child(node, parent))
             .map_or(&node.path, |parent| &parent.path);
-        // A shared multiproof can contain whole subtries that none of these slots requested.
+        // A shared multiproof can contain whole subtries that none of these paths requested.
         if prefix.first().is_some_and(|nibble| !first_nibbles.is_bit_set(nibble)) {
             continue
         }
-        let start = targets.partition_point(|(proof, _)| &proof.nibbles < prefix);
+        let start = targets.partition_point(|(path, _, _)| path < prefix);
         let mut encoded = None;
-        for (proof, terminal) in
-            targets[start..].iter_mut().take_while(|(proof, _)| proof.nibbles.starts_with(prefix))
+        for (path, proof, leaf) in
+            targets[start..].iter_mut().take_while(|(path, _, _)| path.starts_with(prefix))
         {
             if let Some(bytes) = encoded.get_or_insert_with(|| encode_v2_proof_node(node)) {
-                proof.proof.push(bytes.clone());
+                proof.push(bytes.clone());
             }
-            if proof.nibbles.starts_with(&node.path) {
-                **terminal = Some(node);
+            if path.starts_with(&node.path) {
+                **leaf = matching_leaf_value(node, path);
             }
         }
     }
-    for (proof, terminal) in proofs.iter_mut().zip(terminals) {
-        if let Some(ProofTrieNode { node: TrieNode::Leaf(leaf), .. }) = terminal &&
-            proof.nibbles.ends_with(&leaf.key)
-        {
-            proof.value = U256::decode(&mut &leaf.value[..])?;
-        }
-    }
-    Ok(())
+    leaves
 }
 
 impl From<DecodedMultiProof> for DecodedMultiProofV2 {
@@ -1326,6 +1371,10 @@ mod tests {
             multiproof.account_proof(Address::ZERO, &[B256::ZERO; 3]).unwrap().storage_proofs,
             vec![proof.storage_proofs[0].clone(); 3]
         );
+
+        let count = DecodedMultiProofV2::MIN_INDEXED_ACCOUNTS;
+        let targets = vec![(Address::ZERO, vec![B256::ZERO]); count];
+        assert_eq!(multiproof.account_proofs(&targets).unwrap(), vec![proof.clone(); count]);
 
         // A slot outside the child's first nibble still needs the branch to prove absence.
         let other = multiproof.account_proof(Address::ZERO, &[B256::with_last_byte(1)]).unwrap();
@@ -2185,5 +2234,69 @@ mod tests {
                 expected[..len]
             );
         }
+    }
+
+    #[test]
+    fn batched_account_proofs_match_individual_paths() {
+        let addresses = [Address::ZERO, Address::with_last_byte(1), Address::with_last_byte(2)];
+        let mut leaves = addresses.map(|address| Nibbles::unpack(keccak256(address)));
+        leaves.sort_unstable();
+        let mut builder =
+            HashBuilder::default().with_proof_retainer(ProofRetainer::new(leaves.to_vec()));
+        for (nonce, path) in (1..).zip(leaves) {
+            builder.add_leaf(path, &alloy_rlp::encode(TrieAccount { nonce, ..Default::default() }));
+        }
+        let root = builder.root();
+        let proof = DecodedMultiProofV2 {
+            account_proofs: decoded_proof_nodes_to_v2(
+                builder.take_proof_nodes().try_into().unwrap(),
+                &Default::default(),
+            ),
+            ..Default::default()
+        };
+        let cutoff = DecodedMultiProofV2::MIN_INDEXED_ACCOUNTS;
+        let targets = [
+            (addresses[2], vec![]),
+            (Address::with_last_byte(3), vec![]),
+            (addresses[0], vec![B256::ZERO; 2]),
+            (addresses[1], vec![]),
+            (addresses[0], vec![]),
+        ]
+        .into_iter()
+        .cycle()
+        .take(cutoff + 1)
+        .collect::<Vec<_>>();
+        let expected = targets
+            .iter()
+            .map(|(address, slots)| proof.account_proof(*address, slots).unwrap())
+            .collect::<Vec<_>>();
+        for len in [0, 1, cutoff - 1, cutoff, cutoff + 1] {
+            let batch = proof.account_proofs(&targets[..len]).unwrap();
+            assert_eq!(batch, expected[..len]);
+            for account in batch {
+                account.verify(root).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn batched_account_proofs_decode_in_request_order() {
+        let first = Address::ZERO;
+        let second = Address::with_last_byte(1);
+        let proof = DecodedMultiProofV2 {
+            account_proofs: [(first, vec![]), (second, vec![1])]
+                .map(|(address, value)| ProofTrieNode {
+                    path: Nibbles::unpack(keccak256(address)),
+                    node: TrieNode::Leaf(LeafNode::new(Nibbles::default(), value)),
+                    masks: None,
+                })
+                .into(),
+            ..Default::default()
+        };
+        let mut targets = vec![(first, vec![]); DecodedMultiProofV2::MIN_INDEXED_ACCOUNTS];
+        targets[1].0 = second;
+        assert_eq!(proof.account_proofs(&targets).unwrap_err(), alloy_rlp::Error::InputTooShort);
+        targets.swap(0, 1);
+        assert_eq!(proof.account_proofs(&targets).unwrap_err(), alloy_rlp::Error::UnexpectedString);
     }
 }
