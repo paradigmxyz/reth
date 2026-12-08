@@ -1324,6 +1324,8 @@ async fn authenticate_stream<N: NetworkPrimitives>(
 
     // Before trying status handshake, set up the version to negotiated shared version
     status.set_eth_version(eth_version);
+
+    // Reject oversized eth frames from their snappy header, before any frame is decompressed.
     p2p_stream.set_eth_max_message_size(eth_max_message_size);
 
     let (conn, their_status) = if p2p_stream.shared_capabilities().len() == 1 {
