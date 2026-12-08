@@ -1908,7 +1908,7 @@ fn witness_response(
         capture.result().cloned().transpose().map_err(|error| {
             jsonrpsee_types::ErrorObjectOwned::owned(
                 jsonrpsee_types::error::INTERNAL_ERROR_CODE,
-                error,
+                error.to_string(),
                 None::<()>,
             )
         })?
@@ -2450,10 +2450,11 @@ mod tests {
         let capture = requests.register(B256::ZERO);
         let valid = PayloadStatus::new(PayloadStatusEnum::Valid, Some(B256::ZERO));
         assert!(witness_response(valid.clone(), &capture).unwrap().witness.is_none());
-        requests.pending(&B256::ZERO).unwrap().publish(Err("proof unavailable".into()));
+        let missing = ProviderError::HeaderNotFound(B256::ZERO.into());
+        requests.pending(&B256::ZERO).unwrap().publish(Err(missing.clone()));
         let error = witness_response(valid, &capture).unwrap_err();
         assert_eq!(error.code(), jsonrpsee_types::error::INTERNAL_ERROR_CODE);
-        assert_eq!(error.message(), "proof unavailable");
+        assert_eq!(error.message(), missing.to_string());
         assert!(witness_response(PayloadStatus::from_status(PayloadStatusEnum::Syncing), &capture)
             .is_ok());
     }

@@ -1,6 +1,7 @@
 //! Request-scoped witness capture shared by the Engine API and its validator.
 
 use alloy_primitives::{map::B256Map, Bytes, B256};
+use reth_errors::ProviderResult;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex, OnceLock,
@@ -60,7 +61,7 @@ impl PayloadWitnessRequest {
     /// Returns the captured witness, if execution selected this request for capture.
     /// Requests arriving after execution starts may have no witness, just like already-known
     /// blocks.
-    pub fn result(&self) -> Option<&Result<Bytes, String>> {
+    pub fn result(&self) -> Option<&ProviderResult<Bytes>> {
         self.result.result.get()
     }
 }
@@ -81,12 +82,12 @@ impl Drop for PayloadWitnessRequest {
 /// A capture slot belonging to one generation of outstanding requests.
 #[derive(Clone, Debug, Default)]
 pub struct PayloadWitnessCapture {
-    result: Arc<OnceLock<Result<Bytes, String>>>,
+    result: Arc<OnceLock<ProviderResult<Bytes>>>,
 }
 
 impl PayloadWitnessCapture {
     /// Publishes a witness or proof error after successful block validation.
-    pub fn publish(&self, result: Result<Bytes, String>) {
+    pub fn publish(&self, result: ProviderResult<Bytes>) {
         let _ = self.result.set(result);
     }
 }
@@ -109,8 +110,11 @@ mod tests {
         let second = requests.register(B256::ZERO);
         let capture = requests.pending(&B256::ZERO).unwrap();
         capture.publish(Ok(Bytes::from_static(b"witness")));
-        assert_eq!(first.result(), Some(&Ok(Bytes::from_static(b"witness"))));
-        assert_eq!(first.result(), second.result());
+        for request in [&first, &second] {
+            assert!(
+                matches!(request.result(), Some(Ok(witness)) if witness.as_ref() == b"witness")
+            );
+        }
         drop(first);
         assert!(requests.pending(&B256::ZERO).is_some());
         drop(second);

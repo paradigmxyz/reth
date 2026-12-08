@@ -940,9 +940,8 @@ where
                     }
                     let hash = header.parent_hash();
                     header = self
-                        .sealed_header_by_hash(hash, ctx.state())
-                        .map_err(|err| err.to_string())?
-                        .ok_or_else(|| format!("witness ancestor {hash} not found"))?;
+                        .sealed_header_by_hash(hash, ctx.state())?
+                        .ok_or(ProviderError::HeaderNotFound(hash.into()))?;
                 }
                 witness.headers.reverse();
                 Ok(super::witness::encode_witness(witness))
@@ -1066,7 +1065,7 @@ where
         handle: &mut PayloadHandle<impl ExecutableTxFor<Evm>, Err, N::Receipt, EvmTypesFor<Evm>>,
         state_hook: Option<StateRootUpdateHook>,
         witness: Option<(
-            &mut Option<Result<(ExecutionWitness, u64), String>>,
+            &mut Option<ProviderResult<(ExecutionWitness, u64)>>,
             &OverlayStateProviderFactory<P, N>,
         )>,
     ) -> Result<
@@ -1162,8 +1161,7 @@ where
                                 ExecutionWitnessMode::Canonical,
                             )
                     })
-                    .map(|witness| (witness, first_header))
-                    .map_err(|err| err.to_string()),
+                    .map(|witness| (witness, first_header)),
             );
         }
 
