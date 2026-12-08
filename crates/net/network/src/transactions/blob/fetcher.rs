@@ -997,6 +997,22 @@ mod tests {
     // Polls until the pending checks finish, expecting no transaction to pass.
     async fn drain_checks(fetcher: &mut BlobFetcher<EthPooledTransaction>, peers: &Peers) {
         reth_concurrency::_async::time::timeout(Duration::from_secs(10), async {
+            // Self-waking would keep the simulator runnable and prevent its deadline advancing.
+            #[cfg(all(feature = "fuzz", dst))]
+            std::future::poll_fn(|cx| {
+                if fetcher.verifications.is_empty() {
+                    return Poll::Ready(())
+                }
+                assert!(fetcher.poll(cx, peers).is_pending());
+                if fetcher.verifications.is_empty() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+
+            #[cfg(not(all(feature = "fuzz", dst)))]
             while !fetcher.verifications.is_empty() {
                 assert!(std::future::poll_fn(|cx| Poll::Ready(fetcher.poll(cx, peers)))
                     .await
