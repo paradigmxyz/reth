@@ -435,7 +435,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
 
     /// Create a [`NetworkBuilder`] to configure all components of the network
     pub const fn into_builder(self) -> NetworkBuilder<(), (), N> {
-        NetworkBuilder { network: self, transactions: (), request_handler: (), blob_store: None }
+        NetworkBuilder { network: self, transactions: (), request_handler: (), cells: None }
     }
 
     /// Returns the [`SocketAddr`] that listens for incoming tcp connections.
