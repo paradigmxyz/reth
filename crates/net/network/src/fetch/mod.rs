@@ -499,7 +499,10 @@ impl<N: NetworkPrimitives> StateFetcher<N> {
         let inflight = self.inflight_snap_requests.remove(&peer_id);
         let is_likely_bad_response = match &res {
             Ok(response) => {
-                is_likely_bad_snap_response(inflight.as_ref().map(|r| &r.request), response)
+                is_missing_snap_data(response) ||
+                    inflight
+                        .as_ref()
+                        .is_some_and(|r| is_short_partial_snap_response(&r.request, response))
             }
             Err(_) => true,
         };
@@ -857,39 +860,34 @@ enum BestPeerRequirements {
     SupportsSnap,
 }
 
-/// Returns whether a `snap/2` response to `request` should lower the peer's fetch priority.
+/// Returns whether a `snap/2` response withholds requested data.
 ///
 /// Unavailable data is a valid answer, but another peer should serve subsequent requests. Missing
-/// BAL entries can also block ordered catch-up despite lists later in the response. A range or
-/// bytecode response that leaves part of its request unserved counts too when its payload is far
-/// below the byte budget: honest servers only stop early once the budget is spent, while a peer
-/// serving tiny pages would otherwise keep winning serial continuations.
-fn is_likely_bad_snap_response(
-    request: Option<&SnapProtocolMessage>,
-    response: &SnapResponse,
-) -> bool {
-    let (unserved, response_bytes, payload_bytes) = match (request, response) {
-        (_, SnapResponse::AccountRange(response))
-            if response.accounts.is_empty() && response.proof.is_empty() =>
-        {
-            return true
+/// BAL entries can also block ordered catch-up despite lists later in the response.
+fn is_missing_snap_data(response: &SnapResponse) -> bool {
+    match response {
+        SnapResponse::AccountRange(response) => {
+            response.accounts.is_empty() && response.proof.is_empty()
         }
-        (_, SnapResponse::StorageRanges(response))
-            if response.slots.is_empty() && response.proof.is_empty() =>
-        {
-            return true
+        SnapResponse::StorageRanges(response) => {
+            response.slots.is_empty() && response.proof.is_empty()
         }
-        (_, SnapResponse::ByteCodes(response)) if response.codes.is_empty() => return true,
-        (_, SnapResponse::BlockAccessLists(response)) => {
-            return response.block_access_lists.0.is_empty() ||
+        SnapResponse::ByteCodes(response) => response.codes.is_empty(),
+        SnapResponse::BlockAccessLists(response) => {
+            response.block_access_lists.0.is_empty() ||
                 response.block_access_lists.0.iter().any(Option::is_none)
         }
+    }
+}
+
+/// Returns whether a response leaves part of `request` unserved while its payload is far below
+/// the byte budget: honest servers only stop early once the budget is spent, while a peer serving
+/// tiny pages would otherwise keep winning serial continuations.
+fn is_short_partial_snap_response(request: &SnapProtocolMessage, response: &SnapResponse) -> bool {
+    let (unserved, response_bytes, payload_bytes) = match (request, response) {
         // A proof marks a range that was cut short or ends before its limit. Telling the two
         // apart needs the proof verified, so the byte check below only spares full pages.
-        (
-            Some(SnapProtocolMessage::GetAccountRange(request)),
-            SnapResponse::AccountRange(response),
-        ) => (
+        (SnapProtocolMessage::GetAccountRange(request), SnapResponse::AccountRange(response)) => (
             !response.proof.is_empty() &&
                 response
                     .accounts
@@ -898,15 +896,11 @@ fn is_likely_bad_snap_response(
             request.response_bytes,
             response.accounts.length(),
         ),
-        (
-            Some(SnapProtocolMessage::GetStorageRanges(request)),
-            SnapResponse::StorageRanges(response),
-        ) => {
+        (SnapProtocolMessage::GetStorageRanges(request), SnapResponse::StorageRanges(response)) => {
             // The request's limit applies only to the first account.
-            let limit = match response.slots.len() {
-                1 => request.limit_hash.unwrap_or(B256::repeat_byte(0xff)),
-                _ => B256::repeat_byte(0xff),
-            };
+            let max = B256::repeat_byte(0xff);
+            let limit =
+                if response.slots.len() == 1 { request.limit_hash.unwrap_or(max) } else { max };
             let partial = !response.proof.is_empty() &&
                 response
                     .slots
@@ -922,7 +916,7 @@ fn is_likely_bad_snap_response(
                 response.slots.length(),
             )
         }
-        (Some(SnapProtocolMessage::GetByteCodes(request)), SnapResponse::ByteCodes(response)) => (
+        (SnapProtocolMessage::GetByteCodes(request), SnapResponse::ByteCodes(response)) => (
             response.codes.len() < request.hashes.len(),
             request.response_bytes,
             response.codes.length(),
