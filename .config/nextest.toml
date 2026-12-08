@@ -217,6 +217,7 @@ not (
     test(=session::active::tests::keepalive_timeout_drives_disconnect_in_same_poll) or
     test(=session::active::tests::late_snap_response_is_consumed_without_penalty) or
     test(=session::active::tests::matching_eth_response_is_not_penalized) or
+    test(=session::active::tests::protocol_breach_keeps_pending_message_to_session) or
     test(=session::active::tests::protocol_breach_still_times_out_all_expired_requests) or
     test(=session::active::tests::snap_request_is_assigned_unique_id_and_response_correlated) or
     test(=session::active::tests::snap_response_to_eth_request_is_penalized) or
