@@ -544,9 +544,11 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         let stage_id = self.stage(stage_index).id();
         let mut made_progress = false;
         // A stage can only process blocks the previous stage reached, so the max block only caps
-        // the target. Targeting the max block past the previous stage would leave stages that wait
-        // for data, such as bodies, pending forever when the tip is below the max block.
-        let target = self.max_block.into_iter().chain(previous_stage).min();
+        // the target. Past it, stages that wait for data, such as bodies, would stay pending.
+        let target = match (self.max_block, previous_stage) {
+            (Some(max_block), Some(previous_stage)) => Some(max_block.min(previous_stage)),
+            (max_block, previous_stage) => max_block.or(previous_stage),
+        };
 
         loop {
             let prev_checkpoint = self.provider_factory.get_stage_checkpoint(stage_id)?;
