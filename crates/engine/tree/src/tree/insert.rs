@@ -268,8 +268,8 @@ where
         }
         let provider = self.provider.database_provider_ro()?;
         for stage in [StageId::Execution, StageId::MerkleExecute] {
-            if provider.get_stage_checkpoint(stage)?.unwrap_or_default().block_number < block.number
-            {
+            let checkpoint = provider.get_stage_checkpoint(stage)?.unwrap_or_default();
+            if checkpoint.block_number < block.number {
                 return Ok(false)
             }
         }
@@ -303,6 +303,15 @@ where
             .lowest_ancestor(&hash)
             .map(|block| block.parent_hash())
             .unwrap_or_else(|| hash)
+    }
+
+    /// Returns `true` if the block, one of its buffered ancestors, or the parent of the lowest
+    /// buffered ancestor is a known invalid block.
+    pub(super) fn has_rejected_buffered_ancestor(&mut self, hash: B256) -> bool {
+        std::iter::successors(Some(hash), |hash| {
+            self.state.buffer.block(hash).map(|block| block.parent_hash())
+        })
+        .any(|hash| self.state.invalid_headers.get(&hash).is_some())
     }
 
     /// Validate if block is correct and satisfies all the consensus rules that concern the header

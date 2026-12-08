@@ -21,9 +21,9 @@ use reth_network_p2p::full_block::SealedBlockWithAccessList;
 use reth_payload_primitives::{BuiltPayload, PayloadTypes};
 use reth_primitives_traits::{NodePrimitives, SealedHeader};
 use reth_provider::{
-    BalProvider, BlockReader, ChangeSetReader, DatabaseProviderFactory, HeaderProvider,
-    PruneCheckpointReader, StageCheckpointReader, StateProviderFactory, StateReader,
-    StorageChangeSetReader, StorageSettingsCache,
+    BalProvider, BlockHashReader, BlockReader, ChangeSetReader, DatabaseProviderFactory,
+    HeaderProvider, PruneCheckpointReader, StageCheckpointReader, StateProviderFactory,
+    StateReader, StorageChangeSetReader, StorageSettingsCache,
 };
 use reth_stages_api::{ControlFlow, StageId};
 use tracing::{debug, instrument, trace, warn};
@@ -110,8 +110,13 @@ where
         debug!(target: "engine::tree", "received backfill sync finished event");
         self.backfill_sync_state = BackfillSyncState::Idle;
 
+        // The header is read from the database, because the provider prefers the canonical
+        // in-memory blocks, which can still hold a block that backfill replaced at this height.
+        let provider = self.provider.database_provider_ro()?;
+
         // Pipeline unwound, memorize the invalid block.
-        let backfill_height = if let ControlFlow::Unwind { bad_block, .. } = &ctrl {
+        let mut repair_target = None;
+        let backfill_height = if let ControlFlow::Unwind { bad_block, target } = &ctrl {
             warn!(target: "engine::tree", invalid_block=?bad_block, "Bad block detected in unwind");
             // update the `invalid_headers` cache with the new invalid header
             self.state.invalid_headers.insert(**bad_block);
@@ -119,13 +124,15 @@ where
             // A stage error unwinds only the stages above the target, so the stages after the
             // failing one can still be below it. The Finish checkpoint is the highest block every
             // stage reached, and an unwind never leaves it above the target.
-            Some(
-                self.provider
-                    .database_provider_ro()?
-                    .get_stage_checkpoint(StageId::Finish)?
-                    .unwrap_or_default()
-                    .block_number,
-            )
+            let finish = provider.get_stage_checkpoint(StageId::Finish)?.unwrap_or_default();
+            if finish.block_number < *target {
+                repair_target = Some(
+                    provider
+                        .block_hash(*target)?
+                        .ok_or_else(|| ProviderError::HeaderNotFound((*target).into()))?,
+                );
+            }
+            Some(finish.block_number)
         } else {
             // backfill height is the block number that the backfill finished at
             ctrl.block_number()
@@ -136,15 +143,12 @@ where
 
         // state house keeping after backfill sync
         // remove all executed blocks below the backfill height
-        //
-        // The header is read from the database, because the provider prefers the canonical
-        // in-memory blocks, which can still hold a block that backfill replaced at this height.
-        let Some(backfill_head) =
-            self.provider.database_provider_ro()?.sealed_header(backfill_height)?
-        else {
+        let Some(backfill_head) = provider.sealed_header(backfill_height)? else {
             debug!(target: "engine::tree", ?ctrl, "Backfill block not found");
             return Ok(())
         };
+        // Release the read transaction before buffered blocks are executed below.
+        drop(provider);
         let backfill_num_hash = backfill_head.num_hash();
 
         if ctrl.is_unwind() {
@@ -184,13 +188,7 @@ where
 
         // The database holds blocks up to the unwind target that not every stage has processed.
         // Run the lagging stages up to it before the tree executes or persists on top of them.
-        if let ControlFlow::Unwind { target, .. } = &ctrl &&
-            backfill_height < *target
-        {
-            let hash = self
-                .provider
-                .block_hash(*target)?
-                .ok_or_else(|| ProviderError::HeaderNotFound((*target).into()))?;
+        if let Some(hash) = repair_target {
             // Unlike `emit_event`, this doesn't defer for payload jobs, persistence or state trie
             // catch-up: no payload job or persistence runs during backfill, and
             // `persistence_state.finish` above made the persisted and state trie blocks equal.
@@ -219,20 +217,15 @@ where
         // None then we can't check the distance anyways.
         //
         // If both are Some, we perform another distance check and return the desired backfill
-        // target
+        // target. A pass after an unwind can finish here, and a target on a rejected block would
+        // only unwind again.
         if let Some(backfill_target) =
             ctrl.block_number().zip(newest_target).and_then(|(progress, target_number)| {
                 // Determines whether or not we should run backfill again, in case
                 // the new gap is still large enough and requires running backfill again
                 self.backfill_sync_target(progress, target_number, None)
             }) &&
-            // A pass after an unwind can finish here, and a target that is the rejected block or
-            // descends from it would only unwind again. The walk covers the target, its buffered
-            // ancestors and the parent of the lowest one.
-            std::iter::successors(Some(backfill_target), |hash| {
-                self.state.buffer.block(hash).map(|block| block.parent_hash())
-            })
-            .all(|hash| self.state.invalid_headers.get(&hash).is_none())
+            !self.has_rejected_buffered_ancestor(backfill_target)
         {
             // request another backfill run
             self.emit_event(EngineApiEvent::BackfillAction(BackfillAction::Start(
