@@ -118,13 +118,7 @@ where
         // One response's chunks commit together.
         let committed = self
             .context
-            .commit(move |provider| {
-                let mut progress = StorageProgress::START;
-                for chunk in chunks {
-                    progress = provider.commit_storage_chunk(write, origin, chunk)?;
-                }
-                Ok(progress)
-            })
+            .commit(move |provider| provider.commit_storage_chunks(write, origin, chunks))
             .await?;
         Ok(StorageRangeStep::Committed(committed))
     }
@@ -605,5 +599,26 @@ mod tests {
         // Key 5 waits for the next batch, after the account commits this one.
         assert_eq!(values, Some(vec![(key(1), U256::from(11))]));
         assert_eq!(*client.storage_requests(), [(vec![key(2)], key(1))]);
+    }
+
+    #[reth_concurrency::test]
+    async fn a_multi_contract_response_resumes_at_its_partial_tail() {
+        let (small, large) = (small(), large());
+        let accounts = [(key(1), contract(1, &small)), (key(2), contract(2, &large))];
+        let (factory, range) = started(&accounts);
+        let first = storage_ranges(1, &[&small, &large[..1]], &large, &[B256::ZERO, key(1)]);
+        let (_, mut first_download) = download([first], factory.clone());
+
+        let progress = committed(&mut first_download, &range).await;
+        assert!(progress.is_complete(key(1)));
+        assert_eq!(progress.resume_at(key(2)), Some(key(2)));
+        assert_eq!(slots_of(&factory, key(1)), small);
+        assert_eq!(slots_of(&factory, key(2)), large[..1]);
+
+        let rest = storage_ranges(1, &[&large[1..]], &large, &[key(2), key(3)]);
+        let (client, mut resumed) = download([rest], factory.clone());
+        assert!(committed(&mut resumed, &range).await.is_complete(key(2)));
+        assert_eq!(*client.storage_requests(), [(vec![key(2)], key(2))]);
+        assert_eq!(slots_of(&factory, key(2)), large);
     }
 }

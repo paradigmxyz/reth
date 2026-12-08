@@ -766,18 +766,21 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
     /// session should be terminated.
     #[must_use]
     fn check_timed_out_requests(&mut self, now: Instant) -> bool {
+        // Keep scanning after a breach: the session may stay open, and callers such as the
+        // transaction fetcher rely on the session to resolve every expired request.
+        let mut breach = false;
         for (id, req) in &mut self.inflight_requests {
             if req.is_timed_out(now) {
                 if req.is_waiting() {
                     debug!(target: "net::session", ?id, remote_peer_id=?self.remote_peer_id, "timed out outgoing request");
                     req.timeout();
                 } else if now - req.timestamp > self.protocol_breach_request_timeout {
-                    return true
+                    breach = true;
                 }
             }
         }
 
-        false
+        breach
     }
 
     /// Updates the request timeout with a request's timestamps
@@ -1831,6 +1834,44 @@ mod tests {
         match msg {
             ActiveSessionMessage::ProtocolBreach { .. } => {}
             ev => unreachable!("{ev:?}"),
+        }
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn protocol_breach_still_times_out_all_expired_requests() {
+        let mut builder = SessionBuilder::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let fut = builder.with_client_stream(local_addr, async move |client_stream| {
+            let _client_stream = client_stream;
+            reth_concurrency::_async::time::sleep(Duration::from_secs(60)).await;
+        });
+        reth_concurrency::_async::spawn(fut);
+        let (incoming, _) = listener.accept().await.unwrap();
+        let mut session = builder.connect_incoming(incoming).await;
+
+        let request_timeout = Duration::from_millis(50);
+        let drop_timeout = Duration::from_millis(200);
+        session.protocol_breach_request_timeout = drop_timeout;
+        let mut receivers = Vec::new();
+        for _ in 0..16 {
+            let (tx, rx) = oneshot::channel();
+            let req = PeerRequest::GetBlockBodies { request: GetBlockBodies(vec![]), response: tx };
+            session.on_internal_peer_request(req, Instant::now() + request_timeout);
+            receivers.push(rx);
+        }
+
+        // Turn the request scanned first into one that timed out long ago and missed the
+        // protocol breach timeout, so the breach is found before any other expired request.
+        let first = *session.inflight_requests.keys().next().unwrap();
+        let stale = session.inflight_requests.get_mut(&first).unwrap();
+        stale.timeout();
+        stale.timestamp = Instant::now() - drop_timeout * 2;
+        stale.deadline = stale.timestamp + request_timeout;
+
+        assert!(session.check_timed_out_requests(Instant::now() + request_timeout * 2));
+        for mut rx in receivers {
+            assert_eq!(rx.try_recv().unwrap().unwrap_err(), RequestError::Timeout);
         }
     }
 

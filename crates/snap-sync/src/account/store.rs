@@ -814,7 +814,7 @@ mod tests {
         provider.write_hashed_state(&leftover.into_sorted()).unwrap();
         let slots = vec![(SLOT, U256::from(7))];
         let chunk = StorageChunk::new(key(2), storage().0, B256::ZERO, slots, None);
-        provider.commit_storage_chunk(write, B256::ZERO, chunk).unwrap();
+        provider.commit_storage_chunks(write, B256::ZERO, vec![chunk]).unwrap();
 
         let coverage =
             provider.commit_account_range(write, &range, Default::default(), bytecodes).unwrap();
@@ -836,7 +836,7 @@ mod tests {
         let slots = vec![(SLOT, U256::from(7))];
         let next = Some(B256::repeat_byte(0x66));
         let partial = StorageChunk::new(key(2), storage().0, B256::ZERO, slots, next);
-        provider.commit_storage_chunk(write, B256::ZERO, partial).unwrap();
+        provider.commit_storage_chunks(write, B256::ZERO, vec![partial]).unwrap();
         let incomplete =
             provider.commit_account_range(write, &range, Default::default(), bytecodes.clone());
         assert!(
@@ -848,7 +848,7 @@ mod tests {
         let provider = factory.database_provider_rw().unwrap();
         let slots = vec![(SLOT, U256::from(8))];
         let wrong = StorageChunk::new(key(2), storage().0, B256::ZERO, slots, None);
-        provider.commit_storage_chunk(write, B256::ZERO, wrong).unwrap();
+        provider.commit_storage_chunks(write, B256::ZERO, vec![wrong]).unwrap();
         let mismatched =
             provider.commit_account_range(write, &range, Default::default(), bytecodes);
         assert!(matches!(
