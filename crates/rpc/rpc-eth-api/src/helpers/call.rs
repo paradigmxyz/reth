@@ -387,7 +387,12 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                     }
 
                     let mut bundle_results = Vec::with_capacity(transactions.len());
-                    let block_overrides = block_override.map(Box::new);
+                    // The block overrides hold for every transaction in the bundle, so apply them
+                    // once rather than before each call.
+                    let mut bundle_evm_env = evm_env.clone();
+                    if let Some(block_override) = block_override {
+                        apply_block_overrides(block_override, &mut db, &mut bundle_evm_env);
+                    }
 
                     // transact all transactions in the bundle
                     for (tx_index, tx) in transactions.into_iter().enumerate() {
@@ -397,11 +402,10 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
 
                         // Apply overrides, state overrides are only applied for the first tx in the
                         // request
-                        let overrides =
-                            EvmOverrides::new(state_override.take(), block_overrides.clone());
+                        let overrides = EvmOverrides::state(state_override.take());
 
                         let (current_evm_env, mut prepared_tx) = this
-                            .prepare_call_env(evm_env.clone(), tx, &mut db, overrides)
+                            .prepare_call_env(bundle_evm_env.clone(), tx, &mut db, overrides)
                             .map_err(|err| {
                                 Self::Error::from_eth_err(EthApiError::call_many_error(
                                     bundle_index,

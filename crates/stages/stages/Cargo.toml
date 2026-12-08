@@ -53,7 +53,7 @@ alloy-consensus.workspace = true
 alloy-rlp.workspace = true
 
 # async
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 futures-util.workspace = true
 
 # observability
@@ -92,7 +92,7 @@ alloy-primitives = { workspace = true, features = ["getrandom", "rand"] }
 reth-db-common.workspace = true
 reth-tracing.workspace = true
 
-tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "test-util"] }
 assert_matches.workspace = true
 rand.workspace = true
 paste.workspace = true
