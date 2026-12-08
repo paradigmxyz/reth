@@ -90,8 +90,6 @@ use crate::{
     TransactionValidator,
 };
 use alloy_consensus::Transaction;
-
-use alloy_consensus::Transaction;
 use alloy_primitives::{
     map::{AddressSet, B256Set},
     Address, TxHash, B256,
@@ -2058,7 +2056,8 @@ mod tests {
         TransactionValidationOutcome, ValidPoolTransaction,
     };
     use alloy_consensus::{
-        transaction::TxEip4844WithSidecar, SignableTransaction, Transaction, TxEip4844, TxEip8141,
+        transaction::{TxEip4844WithSidecar, TxHashRef},
+        SignableTransaction, Transaction, TxEip4844, TxEip8141,
     };
     use alloy_eips::{
         eip1559::MIN_PROTOCOL_BASE_FEE,
@@ -3046,7 +3045,7 @@ mod tests {
                 BlobSidecarEncoding::WithoutBlobs,
             )
             .iter()
-            .map(|tx| *tx.hash())
+            .map(|tx| *tx.tx_hash())
             .collect::<Vec<_>>();
         // The unservable legacy sidecar doesn't count, so the served blobs reach the cap. A
         // transaction without blobs is still served past it.
@@ -3076,7 +3075,7 @@ mod tests {
                 BlobSidecarEncoding::WithoutBlobs,
             )
             .iter()
-            .map(|tx| *tx.hash())
+            .map(|tx| *tx.tx_hash())
             .collect::<Vec<_>>();
         assert_eq!(served, servable);
     }

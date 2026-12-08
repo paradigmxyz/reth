@@ -9,7 +9,7 @@ use alloy_eips::{
 use alloy_rlp::Encodable;
 use reth_network_peers::PeerId;
 use reth_transaction_pool::{
-    blobstore::{BlobTransactionCellSidecar, PooledBlobSidecar, DATA_COLUMNS},
+    blobstore::{BlobTransactionCellSidecar, PooledBlobSidecar},
     validate::DEFAULT_MAX_TX_INPUT_BYTES,
     PoolTransaction,
 };
@@ -106,8 +106,9 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         }
         // Charging the cells up front means a stored body can always get them. The transaction
         // size leaves out the sidecar, whose proofs are most of the body.
-        let size =
-            tx.size() + sidecar.size() + hashes.len() * DATA_COLUMNS.count() * BYTES_PER_CELL;
+        let size = tx.size() +
+            sidecar.size() +
+            hashes.len() * BlobCellMask::DATA_COLUMNS.count() * BYTES_PER_CELL;
         if size > room {
             return Err(StoreError::NoRoom(size))
         }
@@ -221,13 +222,13 @@ mod tests {
             let peer = PeerId::random();
             let mut unverified = UnverifiedBlobTx::default();
             unverified.body(peer, tx, usize::MAX).unwrap();
-            assert!(!unverified.is_ready(DATA_COLUMNS));
-            let data = cells.matching_cells(DATA_COLUMNS).unwrap();
-            assert_eq!(unverified.cells(DATA_COLUMNS, data), Ok(()));
-            assert!(unverified.is_ready(DATA_COLUMNS));
-            let (sender, tx) = unverified.verify(DATA_COLUMNS).unwrap();
+            assert!(!unverified.is_ready(BlobCellMask::DATA_COLUMNS));
+            let data = cells.matching_cells(BlobCellMask::DATA_COLUMNS).unwrap();
+            assert_eq!(unverified.cells(BlobCellMask::DATA_COLUMNS, data), Ok(()));
+            assert!(unverified.is_ready(BlobCellMask::DATA_COLUMNS));
+            let (sender, tx) = unverified.verify(BlobCellMask::DATA_COLUMNS).unwrap();
             assert_eq!(sender, peer);
-            assert_eq!(tx.blob_cell_availability().unwrap().get(), DATA_COLUMNS);
+            assert_eq!(tx.blob_cell_availability().unwrap().get(), BlobCellMask::DATA_COLUMNS);
         }
     }
 
@@ -348,16 +349,16 @@ mod tests {
         // The body is charged with its data columns' cells up front, so it needs room for both.
         let size =
             UnverifiedBlobTx::default().body(PeerId::random(), tx.clone(), usize::MAX).unwrap();
-        assert!(size > DATA_COLUMNS.count() * BYTES_PER_CELL);
+        assert!(size > BlobCellMask::DATA_COLUMNS.count() * BYTES_PER_CELL);
         assert_eq!(
             unverified.body(PeerId::random(), tx.clone(), size - 1),
             Err(StoreError::NoRoom(size))
         );
         assert_eq!(unverified.bytes(), 0);
         assert_eq!(unverified.body(PeerId::random(), tx, size), Ok(size));
-        let mut data = cells.matching_cells(DATA_COLUMNS).unwrap();
+        let mut data = cells.matching_cells(BlobCellMask::DATA_COLUMNS).unwrap();
         data.reserve(data.len());
-        assert_eq!(unverified.cells(DATA_COLUMNS, data), Ok(()));
+        assert_eq!(unverified.cells(BlobCellMask::DATA_COLUMNS, data), Ok(()));
         assert_eq!(unverified.bytes(), size);
         // The stored reply holds no spare capacity.
         assert_eq!(unverified.replies[0].cells.capacity(), unverified.replies[0].cells.len());
