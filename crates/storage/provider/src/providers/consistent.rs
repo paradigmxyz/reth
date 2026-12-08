@@ -264,7 +264,7 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
         // necessary drop it early.
         //
         // The last block of `in_memory_chain` is the lowest block number.
-        let (in_memory, storage_range) = match in_memory_chain.last().as_ref().map(|b| b.number()) {
+        let (in_memory_range, storage_range) = match in_memory_chain.last().map(|b| b.number()) {
             Some(lowest_memory_block) if lowest_memory_block <= end => {
                 let highest_memory_block =
                     in_memory_chain.first().as_ref().map(|b| b.number()).expect("qed");
@@ -286,13 +286,13 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
                 let storage_range =
                     (lowest_memory_block > start).then(|| start..=lowest_memory_block - 1);
 
-                (Some((in_memory_chain, in_memory_range)), storage_range)
+                (in_memory_range, storage_range)
             }
             _ => {
                 // Drop the in-memory chain so we don't hold blocks in memory.
                 drop(in_memory_chain);
 
-                (None, Some(start..=end))
+                return fetch_db_range(db_provider, start..=end, &mut predicate)
             }
         };
 
@@ -309,14 +309,12 @@ impl<N: ProviderNodeTypes> ConsistentProvider<N> {
             }
         }
 
-        if let Some((in_memory_chain, in_memory_range)) = in_memory {
-            for (num, block) in in_memory_range.zip(in_memory_chain.into_iter().rev()) {
-                debug_assert!(num == block.number());
-                if let Some(item) = map_block_state_item(block, &mut predicate) {
-                    items.push(item);
-                } else {
-                    break
-                }
+        for (num, block) in in_memory_range.zip(in_memory_chain.into_iter().rev()) {
+            debug_assert!(num == block.number());
+            if let Some(item) = map_block_state_item(block, &mut predicate) {
+                items.push(item);
+            } else {
+                break
             }
         }
 
@@ -2386,6 +2384,25 @@ mod tests {
             provider.find_block_by_hash(recovered.hash(), BlockSource::Any)?,
             Some(recovered.clone_block())
         );
+        Ok(())
+    }
+
+    #[test]
+    fn storage_only_block_range_reuses_db_allocation() -> eyre::Result<()> {
+        let (factory, writer) =
+            create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
+        let writer = test_canonical_in_memory_state_writer(writer);
+        let provider =
+            ConsistentProvider::new(factory, writer.canonical_in_memory_state().clone())?;
+        let db_items = vec![0, 1];
+        let db_ptr = db_items.as_ptr();
+        let items = provider.get_in_memory_or_storage_by_block_range_while(
+            0..=1,
+            |_, _, _| Ok(db_items),
+            |_, _| unreachable!(),
+            |_| true,
+        )?;
+        assert_eq!(items.as_ptr(), db_ptr);
         Ok(())
     }
 }
