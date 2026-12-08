@@ -1,7 +1,7 @@
 //! Builder support for configuring the entire setup.
 
 use crate::{
-    eth_requests::EthRequestHandler,
+    eth_requests::{CellSource, EthRequestHandler, PoolCells},
     metrics::NETWORK_POOL_TRANSACTIONS_SCOPE,
     transactions::{
         config::{
@@ -15,7 +15,7 @@ use crate::{
 use reth_eth_wire::{EthNetworkPrimitives, NetworkPrimitives};
 use reth_metrics::common::mpsc::memory_bounded_channel;
 use reth_storage_api::BalProvider;
-use reth_transaction_pool::{BlobStore, TransactionPool};
+use reth_transaction_pool::TransactionPool;
 use tokio::sync::mpsc;
 
 /// We set the max channel capacity of the `EthRequestHandler` to 256
@@ -28,8 +28,8 @@ pub struct NetworkBuilder<Tx, Eth, N: NetworkPrimitives = EthNetworkPrimitives> 
     pub(crate) network: NetworkManager<N>,
     pub(crate) transactions: Tx,
     pub(crate) request_handler: Eth,
-    // Blob store of the transactions manager's pool, served by `Self::request_handler`.
-    pub(crate) blob_store: Option<Box<dyn BlobStore>>,
+    // Cells of the transactions manager's pool, served by `Self::request_handler`.
+    pub(crate) cells: Option<Box<dyn CellSource>>,
 }
 
 // === impl NetworkBuilder ===
@@ -40,8 +40,8 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
     where
         F: FnOnce(Tx) -> NewTx,
     {
-        let Self { network, transactions, request_handler, blob_store } = self;
-        NetworkBuilder { network, transactions: f(transactions), request_handler, blob_store }
+        let Self { network, transactions, request_handler, cells } = self;
+        NetworkBuilder { network, transactions: f(transactions), request_handler, cells }
     }
 
     /// Consumes the type and returns all fields.
@@ -74,7 +74,8 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
 
     /// Creates a new [`EthRequestHandler`] and wires it to the network.
     ///
-    /// Serves cells from the pool of [`Self::transactions`] if that was called first.
+    /// Serves cells from the pool of [`Self::transactions`] if that was called first, only for
+    /// transactions it may propagate and never with tx gossip disabled.
     pub fn request_handler<Client>(
         self,
         client: Client,
@@ -82,33 +83,18 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
     where
         Client: BalProvider,
     {
-        let Self { mut network, transactions, blob_store, .. } = self;
+        let Self { mut network, transactions, cells, .. } = self;
         let (tx, rx) = mpsc::channel(ETH_REQUEST_CHANNEL_CAPACITY);
         network.set_eth_request_handler(tx);
         let mut request_handler = EthRequestHandler::new(client, rx);
-        if let Some(blob_store) = blob_store {
-            request_handler = request_handler.with_blob_store(blob_store);
+        if let Some(cells) = cells {
+            request_handler = request_handler.with_cell_source(cells);
         }
-        NetworkBuilder { network, request_handler, transactions, blob_store: None }
-    }
-
-    /// Creates a new [`EthRequestHandler`] with access to a blob store and wires it to the network.
-    pub fn request_handler_with_blob_store<Client>(
-        self,
-        client: Client,
-        blob_store: Box<dyn BlobStore>,
-    ) -> NetworkBuilder<Tx, EthRequestHandler<Client, N>, N>
-    where
-        Client: BalProvider,
-    {
-        let NetworkBuilder { network, transactions, request_handler, .. } =
-            self.request_handler(client);
-        let request_handler = request_handler.with_blob_store(blob_store);
-        NetworkBuilder { network, request_handler, transactions, blob_store: None }
+        NetworkBuilder { network, request_handler, transactions, cells: None }
     }
 
     /// Creates a new [`TransactionsManager`] and wires it to the network.
-    pub fn transactions<Pool: TransactionPool>(
+    pub fn transactions<Pool: TransactionPool + 'static>(
         self,
         pool: Pool,
         transactions_manager_config: TransactionsManagerConfig,
@@ -123,7 +109,10 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
     /// Creates a new [`TransactionsManager`] and wires it to the network.
     ///
     /// Uses the default [`StrictEthAnnouncementFilter`] for announcement filtering.
-    pub fn transactions_with_policy<Pool: TransactionPool, P: TransactionPropagationPolicy<N>>(
+    pub fn transactions_with_policy<
+        Pool: TransactionPool + 'static,
+        P: TransactionPropagationPolicy<N>,
+    >(
         self,
         pool: Pool,
         transactions_manager_config: TransactionsManagerConfig,
@@ -142,7 +131,7 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
     /// This allows chains with custom transaction types (like CATX) to configure
     /// the announcement filter to accept their transaction types.
     pub fn transactions_with_policies<
-        Pool: TransactionPool,
+        Pool: TransactionPool + 'static,
         P: TransactionPropagationPolicy<N>,
         A: AnnouncementFilteringPolicy<N>,
     >(
@@ -160,7 +149,10 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
         network.set_transactions(tx);
         let handle = network.handle().clone();
         let policies = NetworkPolicies::new(propagation_policy, announcement_policy);
-        let blob_store = Some(pool.blob_store());
+        // Peers get no cells when tx gossip is disabled, like `GetPooledTransactions`. The
+        // propagation policy isn't applied, it needs the transactions manager's peer state.
+        let cells = (!handle.tx_gossip_disabled())
+            .then(|| Box::new(PoolCells::new(pool.clone())) as Box<dyn CellSource>);
 
         let transactions = TransactionsManager::with_policy(
             handle,
@@ -169,6 +161,6 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
             transactions_manager_config,
             policies,
         );
-        NetworkBuilder { network, request_handler, transactions, blob_store }
+        NetworkBuilder { network, request_handler, transactions, cells }
     }
 }

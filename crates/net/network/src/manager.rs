@@ -405,7 +405,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
     /// use reth_storage_api::noop::NoopProvider;
     /// use reth_tasks::Runtime;
     /// use reth_transaction_pool::TransactionPool;
-    /// async fn launch<Pool: TransactionPool>(pool: Pool) {
+    /// async fn launch<Pool: TransactionPool + 'static>(pool: Pool) {
     ///     // This block provider implementation is used for testing purposes.
     ///     let client = NoopProvider::default();
     ///
@@ -435,7 +435,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
 
     /// Create a [`NetworkBuilder`] to configure all components of the network
     pub const fn into_builder(self) -> NetworkBuilder<(), (), N> {
-        NetworkBuilder { network: self, transactions: (), request_handler: (), blob_store: None }
+        NetworkBuilder { network: self, transactions: (), request_handler: (), cells: None }
     }
 
     /// Returns the [`SocketAddr`] that listens for incoming tcp connections.

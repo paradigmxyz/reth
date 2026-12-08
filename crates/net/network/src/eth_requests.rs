@@ -5,7 +5,10 @@ use crate::{
     metrics::EthRequestHandlerMetrics,
 };
 use alloy_consensus::{constants::KECCAK_EMPTY, BlockHeader, ReceiptWithBloom};
-use alloy_eips::BlockHashOrNumber;
+use alloy_eips::{
+    eip7594::{BlobCellMask, Cell},
+    BlockHashOrNumber,
+};
 use alloy_primitives::{map::B256Set, Bytes, B256};
 use alloy_rlp::{length_of_length, Encodable};
 use futures::StreamExt;
@@ -31,9 +34,10 @@ use reth_storage_api::{
     GetBlockAccessListLimit, HeaderProvider, RangeEnd, RangeResponse, StateProviderFactory,
     StateRangeProviderFactory,
 };
-use reth_transaction_pool::{blobstore::NoopBlobStore, BlobStore};
+use reth_transaction_pool::{blobstore::BlobStoreError, BlobStore, TransactionPool};
 use std::{
     collections::VecDeque,
+    fmt,
     future::Future,
     pin::Pin,
     task::{Context, Poll},
@@ -133,8 +137,8 @@ const MAX_BLOCKS_RESERVE: usize = 16;
 pub struct EthRequestHandler<C, N: NetworkPrimitives = EthNetworkPrimitives> {
     /// The client type that can interact with the chain.
     client: C,
-    /// Blob store used for serving blob cell requests.
-    blob_store: Box<dyn BlobStore>,
+    /// Source of the blob cells served to peers, if any.
+    cells: Option<Box<dyn CellSource>>,
     /// Incoming request from the [`NetworkManager`](crate::NetworkManager).
     incoming_requests: ReceiverStream<IncomingEthRequest<N>>,
     /// Metrics for the eth request handler.
@@ -149,16 +153,18 @@ impl<C, N: NetworkPrimitives> EthRequestHandler<C, N> {
     pub fn new(client: C, incoming: Receiver<IncomingEthRequest<N>>) -> Self {
         Self {
             client,
-            blob_store: Box::<NoopBlobStore>::default(),
+            cells: None,
             incoming_requests: ReceiverStream::new(incoming),
             metrics: Default::default(),
             state_range_requests: Default::default(),
         }
     }
 
-    /// Set blob store for the request handler
-    pub fn with_blob_store(mut self, blob_store: Box<dyn BlobStore>) -> Self {
-        self.blob_store = blob_store;
+    /// Sets the source of the blob cells served to peers.
+    ///
+    /// The source decides what may be served, see [`PoolCells`]. Without one, no cells are served.
+    pub fn with_cell_source(mut self, cells: Box<dyn CellSource>) -> Self {
+        self.cells = Some(cells);
         self
     }
 }
@@ -480,7 +486,11 @@ where
             if cell_mask.count() == 0 || (shared_mask.is_some() && !seen.insert(hash)) {
                 continue
             }
-            let Some(cells) = self.blob_store.get_cells(hash, cell_mask).unwrap_or_default() else {
+            let Some(cells) = self
+                .cells
+                .as_ref()
+                .and_then(|cells| cells.get_cells(hash, cell_mask).unwrap_or_default())
+            else {
                 continue;
             };
 
@@ -1171,15 +1181,52 @@ pub enum IncomingEthRequest<N: NetworkPrimitives = EthNetworkPrimitives> {
     },
 }
 
+/// Source of the blob cells an [`EthRequestHandler`] serves to peers.
+pub trait CellSource: fmt::Debug + Send + Sync {
+    /// Returns the cells of `tx` selected by `cell_mask`, or `None` if they can't be served.
+    fn get_cells(
+        &self,
+        tx: B256,
+        cell_mask: BlobCellMask,
+    ) -> Result<Option<Vec<Cell>>, BlobStoreError>;
+}
+
+/// Serves the cells of pool transactions that may be propagated, like `GetPooledTransactions`.
+///
+/// Cells of private transactions, or of ones no longer in the pool, are not served.
+#[derive(Debug)]
+pub struct PoolCells<P> {
+    pool: P,
+    blob_store: Box<dyn BlobStore>,
+}
+
+impl<P: TransactionPool> PoolCells<P> {
+    /// Creates a cell source for the blob store of `pool`.
+    pub fn new(pool: P) -> Self {
+        let blob_store = pool.blob_store();
+        Self { pool, blob_store }
+    }
+}
+
+impl<P: TransactionPool> CellSource for PoolCells<P> {
+    fn get_cells(
+        &self,
+        tx: B256,
+        cell_mask: BlobCellMask,
+    ) -> Result<Option<Vec<Cell>>, BlobStoreError> {
+        if !self.pool.get(&tx).is_some_and(|tx| tx.propagate) {
+            return Ok(None)
+        }
+        self.blob_store.get_cells(tx, cell_mask)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{config::rng_secret_key, NetworkConfigBuilder, NetworkManager};
     use alloy_consensus::{constants::EMPTY_ROOT_HASH, Header, TxType};
-    use alloy_eips::{
-        eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
-        eip7594::{BlobCellMask, BlobTransactionSidecarVariant, Cell, BYTES_PER_CELL},
-    };
+    use alloy_eips::eip7594::BYTES_PER_CELL;
     use alloy_primitives::{keccak256, Address, Log, LogData, TxHash, B128, U256};
     use alloy_rlp::{Decodable, Encodable};
     use reth_eth_wire::{message::RequestPair, EthMessage, EthStreamInner, EthVersion};
@@ -1189,9 +1236,8 @@ mod tests {
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
-        blobstore::{BlobStoreCleanupStat, BlobStoreError, PooledBlobSidecar},
-        test_utils::{blob_tx_without_blobs, testing_pool},
-        PoolTransaction,
+        test_utils::{blob_tx_without_blobs, testing_pool, MockTransaction},
+        TransactionOrigin, TransactionPool,
     };
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -1201,98 +1247,13 @@ mod tests {
     use tokio::sync::mpsc;
 
     #[derive(Debug, Default)]
-    struct CountingBlobStore {
+    struct CountingCellSource {
         get_cells_calls: Arc<AtomicUsize>,
         expected_cell_mask: Option<BlobCellMask>,
         cell_responses: Vec<(B256, BlobCellMask, Vec<Cell>)>,
     }
 
-    impl BlobStore for CountingBlobStore {
-        fn insert(&self, _tx: B256, _data: PooledBlobSidecar) -> Result<(), BlobStoreError> {
-            Ok(())
-        }
-
-        fn insert_all(&self, _txs: Vec<(B256, PooledBlobSidecar)>) -> Result<(), BlobStoreError> {
-            Ok(())
-        }
-
-        fn delete(&self, _tx: B256) -> Result<(), BlobStoreError> {
-            Ok(())
-        }
-
-        fn delete_all(&self, _txs: Vec<B256>) -> Result<(), BlobStoreError> {
-            Ok(())
-        }
-
-        fn cleanup(&self) -> BlobStoreCleanupStat {
-            BlobStoreCleanupStat::default()
-        }
-
-        fn get(
-            &self,
-            _tx: B256,
-        ) -> Result<Option<Arc<BlobTransactionSidecarVariant>>, BlobStoreError> {
-            Ok(None)
-        }
-
-        fn contains(&self, _tx: B256) -> Result<bool, BlobStoreError> {
-            Ok(false)
-        }
-
-        fn get_all(
-            &self,
-            _txs: Vec<B256>,
-        ) -> Result<Vec<(B256, Arc<BlobTransactionSidecarVariant>)>, BlobStoreError> {
-            Ok(vec![])
-        }
-
-        fn get_exact(
-            &self,
-            txs: Vec<B256>,
-        ) -> Result<Vec<Arc<BlobTransactionSidecarVariant>>, BlobStoreError> {
-            if txs.is_empty() {
-                return Ok(vec![])
-            }
-
-            Err(BlobStoreError::MissingSidecar(txs[0]))
-        }
-
-        fn get_by_versioned_hashes_v1(
-            &self,
-            versioned_hashes: &[B256],
-        ) -> Result<Vec<Option<BlobAndProofV1>>, BlobStoreError> {
-            Ok(vec![None; versioned_hashes.len()])
-        }
-
-        fn get_by_versioned_hashes_v2(
-            &self,
-            _versioned_hashes: &[B256],
-        ) -> Result<Option<Vec<BlobAndProofV2>>, BlobStoreError> {
-            Ok(None)
-        }
-
-        fn get_by_versioned_hashes_v3(
-            &self,
-            versioned_hashes: &[B256],
-        ) -> Result<Vec<Option<BlobAndProofV2>>, BlobStoreError> {
-            Ok(vec![None; versioned_hashes.len()])
-        }
-
-        fn get_by_versioned_hashes_v4(
-            &self,
-            versioned_hashes: &[B256],
-            _cell_mask: BlobCellMask,
-        ) -> Result<Vec<Option<BlobCellsAndProofsV1>>, BlobStoreError> {
-            Ok(vec![None; versioned_hashes.len()])
-        }
-
-        fn has_versioned_hashes(
-            &self,
-            versioned_hashes: &[B256],
-        ) -> Result<Vec<bool>, BlobStoreError> {
-            Ok(vec![false; versioned_hashes.len()])
-        }
-
+    impl CellSource for CountingCellSource {
         fn get_cells(
             &self,
             tx_hash: TxHash,
@@ -1311,28 +1272,35 @@ mod tests {
             }
             Ok(None)
         }
-
-        fn data_size_hint(&self) -> Option<usize> {
-            Some(0)
-        }
-
-        fn blobs_len(&self) -> usize {
-            0
-        }
     }
 
+    #[test_case(Some(TransactionOrigin::External), false, true; "propagated")]
+    #[test_case(Some(TransactionOrigin::Private), false, false; "private")]
+    #[test_case(None, false, false; "not in the pool")]
+    #[test_case(Some(TransactionOrigin::External), true, false; "tx gossip disabled")]
     #[tokio::test]
-    async fn builder_request_handler_serves_cells_from_the_pool() {
+    async fn builder_request_handler_serves_cells_from_the_pool(
+        origin: Option<TransactionOrigin>,
+        disable_tx_gossip: bool,
+        served: bool,
+    ) {
         let pool = testing_pool();
-        let (tx, cells) = blob_tx_without_blobs(1);
-        let hash = *tx.hash();
-        pool.blob_store().insert_cells(hash, cells).unwrap();
+        let tx = MockTransaction::eip4844();
+        let hash = *tx.get_hash();
+        if let Some(origin) = origin {
+            pool.add_transaction(origin, tx).await.unwrap();
+        }
+        // Replaces the mock's empty sidecar with cells that can be served.
+        let blob_store = pool.blob_store();
+        blob_store.delete(hash).unwrap();
+        blob_store.insert_cells(hash, blob_tx_without_blobs(1).1).unwrap();
 
         let config = NetworkConfigBuilder::eth(rng_secret_key(), Runtime::test())
             .listener_port(0)
             .disable_discovery()
+            .disable_tx_gossip(disable_tx_gossip)
             .build(NoopProvider::default());
-        // Mapping the transactions manager keeps its pool's blob store.
+        // Mapping the transactions manager keeps its pool's cells.
         let (_, _, handler) = NetworkManager::new(config)
             .await
             .unwrap()
@@ -1346,19 +1314,20 @@ mod tests {
             GetCells { hashes: vec![hash], cell_mask: B128::from(1u128.to_le_bytes()).into() };
         handler.on_cells_request(PeerId::default(), request, response);
 
-        assert_eq!(rx.await.unwrap().unwrap().hashes, vec![hash]);
+        let expected = if served { vec![hash] } else { Vec::new() };
+        assert_eq!(rx.await.unwrap().unwrap().hashes, expected);
     }
 
     #[tokio::test]
     async fn get_cells_request_limits_blob_store_lookups() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let get_cells_calls = Arc::new(AtomicUsize::new(0));
-        let blob_store = CountingBlobStore {
+        let blob_store = CountingCellSource {
             get_cells_calls: Arc::clone(&get_cells_calls),
             ..Default::default()
         };
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+            .with_cell_source(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         let request = GetCells {
             hashes: (0..=MAX_CELLS_SERVE).map(|i| B256::from(U256::from(i))).collect(),
@@ -1378,13 +1347,13 @@ mod tests {
     async fn get_cells_request_skips_work_that_adds_no_cells(mask: B128, lookups: usize) {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let get_cells_calls = Arc::new(AtomicUsize::new(0));
-        let blob_store = CountingBlobStore {
+        let blob_store = CountingCellSource {
             get_cells_calls: Arc::clone(&get_cells_calls),
             expected_cell_mask: Some(BlobCellMask::new(mask)),
             ..Default::default()
         };
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+            .with_cell_source(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         let request =
             GetCells { hashes: vec![B256::ZERO; MAX_CELLS_SERVE], cell_mask: mask.into() };
@@ -1405,7 +1374,7 @@ mod tests {
             (0..=MAX_CELL_BLOBS_SERVE).map(|i| B256::from(U256::from(i))).collect::<Vec<_>>();
         // Each transaction has two blobs and the mask selects two cells of each, so counting
         // transactions or cells instead of blobs serves a different number of transactions.
-        let blob_store = CountingBlobStore {
+        let blob_store = CountingCellSource {
             get_cells_calls: Arc::clone(&get_cells_calls),
             cell_responses: hashes
                 .iter()
@@ -1414,7 +1383,7 @@ mod tests {
             ..Default::default()
         };
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+            .with_cell_source(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         let request = GetCells { hashes, cell_mask: mask.into() };
 
@@ -1435,12 +1404,12 @@ mod tests {
     async fn get_cells_request_uses_little_endian_wire_mask(index: u32) {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let numeric_mask = 1u128 << index;
-        let blob_store = CountingBlobStore {
+        let blob_store = CountingCellSource {
             expected_cell_mask: Some(BlobCellMask::from_bits(numeric_mask)),
             ..Default::default()
         };
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+            .with_cell_source(Box::new(blob_store));
         let wire_mask = B128::from(numeric_mask.to_le_bytes());
         let request = GetCells { hashes: vec![B256::ZERO], cell_mask: wire_mask.into() };
         let mut encoded = Vec::new();
@@ -1467,7 +1436,7 @@ mod tests {
         let b = B128::from(2u128.to_le_bytes());
         let c = B128::from(4u128.to_le_bytes());
         let request = GetCells::from_masks(hashes.clone(), vec![a, b, a, c, b]).unwrap();
-        let blob_store = CountingBlobStore {
+        let blob_store = CountingCellSource {
             cell_responses: vec![
                 (hashes[1], BlobCellMask::from_bits(2), vec![Cell::repeat_byte(1)]),
                 (hashes[2], BlobCellMask::from_bits(1), vec![Cell::repeat_byte(2)]),
@@ -1477,7 +1446,7 @@ mod tests {
             ..Default::default()
         };
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+            .with_cell_source(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         handler.on_cells_request(PeerId::default(), request.clone(), response);
         let cells = rx.await.unwrap().unwrap();
@@ -1521,9 +1490,9 @@ mod tests {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let calls = Arc::new(AtomicUsize::new(0));
         let blob_store =
-            CountingBlobStore { get_cells_calls: Arc::clone(&calls), ..Default::default() };
+            CountingCellSource { get_cells_calls: Arc::clone(&calls), ..Default::default() };
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+            .with_cell_source(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         let request = GetCells {
             hashes: vec![B256::ZERO],
@@ -1542,7 +1511,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let hashes = vec![B256::ZERO, B256::repeat_byte(1)];
         let mask = B128::from(1u128.to_le_bytes());
-        let blob_store = CountingBlobStore {
+        let blob_store = CountingCellSource {
             get_cells_calls: Arc::clone(&calls),
             cell_responses: vec![(
                 hashes[0],
@@ -1552,7 +1521,7 @@ mod tests {
             ..Default::default()
         };
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+            .with_cell_source(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         let request = GetCells {
             hashes: hashes.clone(),
