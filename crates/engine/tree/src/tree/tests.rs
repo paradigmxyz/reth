@@ -63,6 +63,13 @@ fn downloaded_blocks<B: reth_primitives_traits::Block>(
     blocks.into_iter().map(SealedBlockWithAccessList::from_block).collect()
 }
 
+/// Converts a block into the payload the consensus layer would send for it.
+fn execution_data(block: &SealedBlock<Block>) -> ExecutionData {
+    let (payload, sidecar) =
+        ExecutionPayload::from_block_unchecked(block.hash(), &block.clone().into_block());
+    ExecutionData { payload, sidecar }
+}
+
 /// Mock engine validator for tests
 #[derive(Debug, Clone)]
 struct MockEngineValidator;
@@ -2292,12 +2299,6 @@ fn test_on_new_payload_backfill_buffering() {
     assert_eq!(*buffered_block, sealed, "Buffered block should match submitted payload");
 }
 
-fn execution_data(block: &SealedBlock<Block>) -> ExecutionData {
-    let (payload, sidecar) =
-        ExecutionPayload::from_block_unchecked(block.hash(), &block.clone().into_block());
-    ExecutionData { payload, sidecar }
-}
-
 /// A known block is answered `VALID` during backfill instead of being validated and buffered again,
 /// without making it canonical while the pipeline owns the database.
 #[reth_concurrency::test]
@@ -2434,9 +2435,29 @@ fn test_on_backfill_sync_finished_partial_unwind() {
     let outcome =
         test_harness.tree.on_new_payload(execution_data(blocks[1].sealed_block())).unwrap();
     assert!(outcome.outcome.is_syncing());
+}
 
-    // When that pass finishes, a distant target on top of the rejected block, rejected itself,
-    // or above a buffered rejected block gets no other pass.
+/// When the pass after an unwind finishes, a distant target on top of the rejected block,
+/// rejected itself, or above a buffered rejected block gets no other pass.
+#[reth_concurrency::test]
+fn test_on_backfill_sync_finished_skips_rejected_target() {
+    reth_tracing::init_test_tracing();
+
+    let blocks: Vec<_> = TestBlockBuilder::eth()
+        .get_executed_blocks(1..4)
+        .map(|block| block.recovered_block().clone())
+        .collect();
+    let mut test_harness =
+        TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+    test_harness.persist_blocks(blocks.clone());
+    test_harness.tree.persistence_state.last_persisted_block = blocks[0].num_hash();
+    test_harness.provider.enable_database_provider();
+    test_harness
+        .tree
+        .state
+        .invalid_headers
+        .insert(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash()));
+
     let number = blocks[1].number + DEFAULT_BACKFILL_RUN_THRESHOLD + 1;
     let on_rejected = test_harness.block_builder.generate_random_block(number, blocks[2].hash());
     let rejected = test_harness.block_builder.generate_random_block(number, blocks[1].hash());
