@@ -24,7 +24,7 @@ pub use self::constants::{
     SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE,
 };
 use announcement::TransactionAnnouncement;
-use blob::BlobFetcher;
+use blob::{fetch_custody_gains, BlobFetcher};
 use config::AnnouncementAcceptance;
 pub use config::{
     AnnouncementFilteringPolicy, TransactionFetcherConfig, TransactionIngressPolicy,
@@ -368,6 +368,8 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     transaction_fetcher: TransactionFetcher<N>,
     /// Fetches the cells of blob transactions whose bodies eth/72 peers send without blobs.
     blob_fetcher: BlobFetcher<Pool::Transaction>,
+    /// Fetches of the columns the custody gained for samples already in the pool.
+    custody_gain_fetches: FuturesUnordered<Pin<Box<dyn Future<Output = ()> + Send>>>,
     /// All currently pending transactions grouped by peers.
     ///
     /// This way we can track incoming transactions and prevent multiple pool imports for the same
@@ -499,6 +501,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             network_events,
             transaction_fetcher,
             blob_fetcher,
+            custody_gain_fetches: Default::default(),
             transactions_by_peers: Default::default(),
             announcement_hashes: B256Set::default(),
             pool_imports: Default::default(),
@@ -1844,6 +1847,26 @@ where
         for (peer_id, tx) in this.blob_fetcher.poll_refetches(cx) {
             this.transaction_fetcher.on_announcement(peer_id, [tx]);
         }
+        // Pooled samples fetch the columns the custody gained, as EIP-8070 requires. One batch
+        // runs at a time so two merges into a stored sample can't overwrite each other.
+        while this.custody_gain_fetches.poll_next_unpin(cx) == Poll::Ready(Some(())) {}
+        if this.custody_gain_fetches.is_empty() {
+            let samples = this
+                .blob_fetcher
+                .custody_gains()
+                .into_iter()
+                .filter(|(hash, ..)| this.pool.contains(hash))
+                .map(|(hash, missing, peers)| {
+                    let peers = peers.iter().filter_map(|id| this.peers.get(id));
+                    (hash, missing, peers.map(|peer| peer.request_tx.clone()).collect())
+                })
+                .collect::<Vec<_>>();
+            if !samples.is_empty() {
+                this.custody_gain_fetches
+                    .push(Box::pin(fetch_custody_gains(this.pool.clone(), samples)));
+                let _ = this.custody_gain_fetches.poll_next_unpin(cx);
+            }
+        }
 
         // Remember whether response polling stopped at capacity so imports completing below
         // can trigger another poll even if the waiting response has not registered a waker yet.
@@ -2660,7 +2683,7 @@ mod tests {
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
-        blobstore::{BlobStore, InMemoryBlobStore, DATA_COLUMNS},
+        blobstore::{BlobStore, BlobTransactionCellSidecar, InMemoryBlobStore, DATA_COLUMNS},
         error::{Eip4844PoolTransactionError, InvalidPoolTransactionError, PoolError},
         identifier::SenderIdentifiers,
         test_utils::{
@@ -2676,7 +2699,29 @@ mod tests {
         str::FromStr,
         time::Instant,
     };
+    use tokio::sync::mpsc::error::TryRecvError;
     use tracing::error;
+
+    // Polls `manager` until `done` returns a value, for at most ten seconds.
+    async fn poll_until<T>(
+        manager: &mut TransactionsManager<EthTestPool, EthNetworkPrimitives>,
+        mut done: impl FnMut(&TransactionsManager<EthTestPool, EthNetworkPrimitives>) -> Option<T>,
+    ) -> T {
+        let poll = async {
+            loop {
+                poll_fn(|cx| {
+                    let _ = manager.poll_unpin(cx);
+                    Poll::Ready(())
+                })
+                .await;
+                if let Some(value) = done(manager) {
+                    return value
+                }
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), poll).await.expect("condition never held")
+    }
 
     type EthTestPool = Pool<
         OkValidator<EthPooledTransaction>,
@@ -2810,7 +2855,7 @@ mod tests {
         let (second_peer, _second_rx) = new_mock_session(second, EthVersion::Eth72);
         manager.peers.insert(first, first_peer);
         manager.peers.insert(second, second_peer);
-        let (tx, _) = blob_tx_without_blobs(1);
+        let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
         let msg = NewPooledTransactionHashes::Eth72(NewPooledTransactionHashes72 {
             types: vec![EIP4844_TX_TYPE_ID],
@@ -2818,10 +2863,16 @@ mod tests {
             hashes: vec![hash],
             cell_mask: Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
         });
+        let reply = |mask: BlobCellMask| Cells {
+            hashes: vec![hash],
+            cells: vec![cells.matching_cells(mask).unwrap()],
+            cell_mask: mask.to_b128().into(),
+        };
         let mut cx = Context::from_waker(noop_waker_ref());
 
         // A transaction is fetched in full 15% of the time, which repeating the announcement
         // draws again, so 64 draws all fetching in full has a probability of about 1e-53.
+        let mut sample = None;
         for _ in 0..64 {
             for peer in [first, second] {
                 let mut announcement =
@@ -2830,19 +2881,69 @@ mod tests {
             }
             assert!(manager.blob_fetcher.body(first, tx.clone()));
             assert!(manager.blob_fetcher.poll(&mut cx, &manager.peers).is_pending());
-            let Ok(PeerRequest::GetCells { request, .. }) = first_rx.try_recv() else {
+            let Ok(PeerRequest::GetCells { request, response }) = first_rx.try_recv() else {
                 panic!("expected a GetCells request")
             };
             let requested = request.cell_mask(0).unwrap();
             if requested != DATA_COLUMNS {
-                // The custody columns and the sample's extra column.
-                assert_eq!(requested.count(), custody.count() + 1);
-                assert!(custody.is_subset_of(requested));
-                return
+                sample = Some((requested, response));
+                break
             }
             manager.blob_fetcher.remove(&hash);
         }
-        panic!("never sampled")
+        let (requested, response) = sample.expect("never sampled");
+        // The custody columns and the sample's extra column.
+        assert_eq!(requested.count(), custody.count() + 1);
+        assert!(custody.is_subset_of(requested));
+
+        // Once pooled, the sample asks its peers with every column for the columns the custody
+        // gains, and stores them.
+        response.send(Ok(reply(requested))).unwrap();
+        poll_until(&mut manager, |manager| manager.pool.contains(&hash).then_some(())).await;
+        // `OkValidator` keeps no sidecar, so the sample is stored as the pool would.
+        let sample = BlobTransactionCellSidecar::new(
+            cells.commitments().to_vec(),
+            cells.proofs().to_vec(),
+            cells.matching_cells(custody).unwrap(),
+            custody,
+        )
+        .unwrap();
+        manager.pool.blob_store().insert_cells(hash, sample).unwrap();
+        let gained = BlobCellMask::from_bits(0b11 << 80);
+        NetworkInfo::cell_custody(&manager.network).set(custody.union(gained));
+        let PeerRequest::GetCells { request, response } =
+            poll_until(&mut manager, |_| first_rx.try_recv().ok()).await
+        else {
+            panic!("expected a GetCells request")
+        };
+        assert_eq!(request.hashes, [hash]);
+        assert_eq!(request.cell_mask(0).unwrap(), gained);
+        // A gain while that fetch runs waits for it, so the two merges can't overwrite each other.
+        let later = BlobCellMask::from_bits(0b11 << 90);
+        NetworkInfo::cell_custody(&manager.network).set(custody.union(gained).union(later));
+        let _ = manager.poll_unpin(&mut cx);
+        assert!(matches!(first_rx.try_recv(), Err(TryRecvError::Empty)));
+        response.send(Ok(reply(gained))).unwrap();
+        let PeerRequest::GetCells { request, response } =
+            poll_until(&mut manager, |_| first_rx.try_recv().ok()).await
+        else {
+            panic!("expected a GetCells request")
+        };
+        assert_eq!(request.cell_mask(0).unwrap(), later);
+        response.send(Ok(reply(later))).unwrap();
+        let columns = custody.union(gained).union(later);
+        let stored = poll_until(&mut manager, |manager| {
+            let stored = manager.pool.blob_store().get_cell_sidecar(hash).unwrap()?;
+            (stored.mask() == columns).then_some(stored)
+        })
+        .await;
+        assert_eq!(stored.cells(), cells.matching_cells(columns).unwrap());
+
+        // A sample that left the pool asks for nothing.
+        manager.pool.remove_transactions(vec![hash]);
+        NetworkInfo::cell_custody(&manager.network).set(columns.union(BlobCellMask::ALL.first(1)));
+        let _ = manager.poll_unpin(&mut cx);
+        assert!(matches!(first_rx.try_recv(), Err(TryRecvError::Empty)));
     }
 
     fn valid_eth_pool_transaction(
