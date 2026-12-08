@@ -764,18 +764,21 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
     /// session should be terminated.
     #[must_use]
     fn check_timed_out_requests(&mut self, now: Instant) -> bool {
+        // Keep scanning after a breach: the session may stay open, and callers such as the
+        // transaction fetcher rely on the session to resolve every expired request.
+        let mut breach = false;
         for (id, req) in &mut self.inflight_requests {
             if req.is_timed_out(now) {
                 if req.is_waiting() {
                     debug!(target: "net::session", ?id, remote_peer_id=?self.remote_peer_id, "timed out outgoing request");
                     req.timeout();
                 } else if now - req.timestamp > self.protocol_breach_request_timeout {
-                    return true
+                    breach = true;
                 }
             }
         }
 
-        false
+        breach
     }
 
     /// Updates the request timeout with a request's timestamps
@@ -1053,8 +1056,10 @@ impl<N: NetworkPrimitives> Future for ActiveSession<N> {
 
         if !this.inflight_requests.is_empty() {
             while this.internal_request_timeout_interval.poll_tick(cx).is_ready() {
-                // check for timed out requests
+                // Check for timed out requests. A message still waiting for the manager goes first:
+                // the breached request stays in flight, so a later tick can still report it.
                 if this.check_timed_out_requests(Instant::now()) &&
+                    this.pending_message_to_session.is_none() &&
                     let Poll::Ready(Ok(_)) = this.to_session_manager.poll_reserve(cx)
                 {
                     let msg = ActiveSessionMessage::ProtocolBreach { peer_id: this.remote_peer_id };
@@ -1830,6 +1835,98 @@ mod tests {
             ActiveSessionMessage::ProtocolBreach { .. } => {}
             ev => unreachable!("{ev:?}"),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn protocol_breach_still_times_out_all_expired_requests() {
+        let mut builder = SessionBuilder::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let fut = builder.with_client_stream(local_addr, async move |client_stream| {
+            let _client_stream = client_stream;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        tokio::task::spawn(fut);
+        let (incoming, _) = listener.accept().await.unwrap();
+        let mut session = builder.connect_incoming(incoming).await;
+
+        let request_timeout = Duration::from_millis(50);
+        let drop_timeout = Duration::from_millis(200);
+        session.protocol_breach_request_timeout = drop_timeout;
+        let mut receivers = Vec::new();
+        for _ in 0..16 {
+            let (tx, rx) = oneshot::channel();
+            let req = PeerRequest::GetBlockBodies { request: GetBlockBodies(vec![]), response: tx };
+            session.on_internal_peer_request(req, Instant::now() + request_timeout);
+            receivers.push(rx);
+        }
+
+        // Turn the request scanned first into one that timed out long ago and missed the
+        // protocol breach timeout, so the breach is found before any other expired request.
+        let first = *session.inflight_requests.keys().next().unwrap();
+        let stale = session.inflight_requests.get_mut(&first).unwrap();
+        stale.timeout();
+        stale.timestamp = Instant::now() - drop_timeout * 2;
+        stale.deadline = stale.timestamp + request_timeout;
+
+        assert!(session.check_timed_out_requests(Instant::now() + request_timeout * 2));
+        for mut rx in receivers {
+            assert_eq!(rx.try_recv().unwrap().unwrap_err(), RequestError::Timeout);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn protocol_breach_keeps_pending_message_to_session() {
+        let mut builder = SessionBuilder::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let (sent_tx, sent_rx) = oneshot::channel();
+        let fut = builder.with_client_stream(local_addr, async move |mut client_stream| {
+            for _ in 1..RECEIVE_MESSAGE_BUDGET {
+                client_stream
+                    .send(EthMessage::NewPooledTransactionHashes68(Default::default()))
+                    .await
+                    .unwrap();
+            }
+            sent_tx.send(()).unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        tokio::task::spawn(fut);
+        let (incoming, _) = listener.accept().await.unwrap();
+        let mut session = builder.connect_incoming(incoming).await;
+
+        // Reserve a manager slot, as if the manager freed one mid-poll, and leave room for all but
+        // the last broadcast: the receive budget runs out with that one pending.
+        poll_fn(|cx| session.to_session_manager.poll_reserve(cx)).await.unwrap();
+        while builder
+            .active_session_tx
+            .try_send(ActiveSessionMessage::ProtocolBreach { peer_id: PeerId::random() })
+            .is_ok()
+        {}
+        for _ in 2..RECEIVE_MESSAGE_BUDGET {
+            builder.active_session_rx.next().await.unwrap();
+        }
+
+        let drop_timeout = Duration::from_millis(200);
+        session.protocol_breach_request_timeout = drop_timeout;
+        let (tx, _rx) = oneshot::channel();
+        let req = PeerRequest::GetBlockBodies { request: GetBlockBodies(vec![]), response: tx };
+        session.on_internal_peer_request(req, Instant::now());
+        let stale = session.inflight_requests.values_mut().next().unwrap();
+        stale.timeout();
+        stale.timestamp = Instant::now() - drop_timeout * 2;
+
+        sent_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(poll_fn(|cx| Poll::Ready(Pin::new(&mut session).poll(cx))).await.is_pending());
+
+        assert!(matches!(
+            session.pending_message_to_session,
+            Some(ActiveSessionMessage::ValidMessage {
+                message: PeerMessage::PooledTransactions(_),
+                ..
+            })
+        ));
     }
 
     #[tokio::test(flavor = "multi_thread")]
