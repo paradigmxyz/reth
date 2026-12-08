@@ -17,18 +17,20 @@ use alloy_consensus::BlockHeader;
 use alloy_eips::{eip1898::BlockWithParent, BlockNumHash, NumHash};
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::{PayloadStatus, PayloadStatusEnum};
+use reth_concurrency::sync::time::FastInstant as Instant;
 use reth_consensus::Consensus;
 use reth_engine_primitives::{ConsensusEngineEvent, ExecutionPayload, SlowBlockInfo};
 use reth_errors::{ConsensusError, ProviderResult};
 use reth_evm::ConfigureEvm;
 use reth_network_p2p::full_block::SealedBlockWithAccessList;
 use reth_payload_primitives::{BuiltPayload, NewPayloadError, PayloadTypes};
-use reth_primitives_traits::{FastInstant as Instant, NodePrimitives, SealedBlock, SealedHeader};
+use reth_primitives_traits::{NodePrimitives, SealedBlock, SealedHeader};
 use reth_provider::{
-    BalProvider, BlockReader, ChangeSetReader, DatabaseProviderFactory, PruneCheckpointReader,
-    StageCheckpointReader, StateProviderFactory, StateReader, StorageChangeSetReader,
-    StorageSettingsCache,
+    BalProvider, BlockReader, ChangeSetReader, DatabaseProviderFactory, HeaderProvider,
+    PruneCheckpointReader, StageCheckpointReader, StateProviderFactory, StateReader,
+    StorageChangeSetReader, StorageSettingsCache,
 };
+use reth_stages_api::StageId;
 use tracing::{debug, error, instrument, trace, warn};
 
 impl<N, P, T, V, C> EngineApiTreeHandler<N, P, T, V, C>
@@ -124,21 +126,24 @@ where
         // record pre-execution phase duration
         self.metrics.block_validation.record_payload_validation(start.elapsed().as_secs_f64());
 
-        let mut outcome = if self.backfill_sync_state.is_idle() {
-            self.try_insert_payload(payload)?.into_outcome()
-        } else {
-            TreeOutcome::new(self.try_buffer_payload(payload)?)
-        };
+        let outcome = if self.backfill_sync_state.is_idle() {
+            let mut outcome = self.try_insert_payload(payload)?.into_outcome();
 
-        // if the block is valid and it is the current sync target head, make it canonical
-        if outcome.outcome.is_valid() && self.is_sync_target_head(block_hash) {
-            // Only create the canonical event if this block isn't already the canonical head
-            if self.state.tree_state.canonical_block_hash() != block_hash {
-                outcome = outcome.with_event(TreeEvent::TreeAction(TreeAction::MakeCanonical {
-                    sync_target_head: block_hash,
-                }));
+            // if the block is valid and it is the current sync target head, make it canonical
+            if outcome.outcome.is_valid() && self.is_sync_target_head(block_hash) {
+                // Only create the canonical event if this block isn't already the canonical head
+                if self.state.tree_state.canonical_block_hash() != block_hash {
+                    outcome =
+                        outcome.with_event(TreeEvent::TreeAction(TreeAction::MakeCanonical {
+                            sync_target_head: block_hash,
+                        }));
+                }
             }
-        }
+            outcome
+        } else {
+            // The pipeline owns the database, so a known block is not made canonical here.
+            self.try_buffer_payload(payload)?.into_outcome()
+        };
 
         // record total newPayload duration
         self.metrics.block_validation.total_duration.record(start.elapsed().as_secs_f64());
@@ -202,28 +207,37 @@ where
     /// so they are buffered (stored in memory) until their parent blocks are synced.
     ///
     /// Returns:
+    /// - `Valid`: Block is already known, so it is not validated again
     /// - `Syncing`: Payload successfully buffered
     /// - Error status: Payload is malformed or invalid
     pub(super) fn try_buffer_payload(
         &mut self,
         payload: T::ExecutionData,
-    ) -> Result<PayloadStatus, InsertBlockProcessingError> {
+    ) -> Result<TryInsertPayloadResult, InsertBlockProcessingError> {
         let parent_hash = payload.parent_hash();
         let num_hash = payload.num_hash();
 
-        match self.payload_validator.convert_payload_to_block(payload) {
-            // if the block is well-formed, buffer it for later
+        let status = match self.payload_validator.convert_payload_to_block(payload) {
+            // if the block is well-formed and not already known, buffer it for later
             Ok(block) => {
+                if self.is_block_known(num_hash).map_err(InsertBlockFatalError::from)? {
+                    return Ok(TryInsertPayloadResult {
+                        status: PayloadStatus::new(PayloadStatusEnum::Valid, Some(num_hash.hash)),
+                        already_seen: true,
+                    })
+                }
                 if let Err(error) = self.buffer_block(block) {
-                    self.on_insert_block_error(error)
+                    self.on_insert_block_error(error)?
                 } else {
-                    Ok(PayloadStatus::from_status(PayloadStatusEnum::Syncing))
+                    PayloadStatus::from_status(PayloadStatusEnum::Syncing)
                 }
             }
-            Err(error) => Ok(self
+            Err(error) => self
                 .on_new_payload_error(error, num_hash, parent_hash)
-                .map_err(InsertBlockFatalError::from)?),
-        }
+                .map_err(InsertBlockFatalError::from)?,
+        };
+
+        Ok(TryInsertPayloadResult { status, already_seen: false })
     }
 
     /// Returns `true` if a block with the given hash is known, either in memory or in the
@@ -235,6 +249,27 @@ where
         } else {
             self.provider.is_known(hash)
         }
+    }
+
+    /// Returns `true` if the block was already validated: it is in memory, or persisted at or
+    /// below the last persisted block and executed with its state root checked.
+    fn is_block_known(&self, block: BlockNumHash) -> ProviderResult<bool> {
+        if self.state.tree_state.contains_hash(&block.hash) {
+            return Ok(true)
+        }
+        // Backfill writes headers above the last persisted block before executing them.
+        if block.number > self.persistence_state.last_persisted_block.number {
+            return Ok(false)
+        }
+        // An import without state advances Finish without executing, so check both state stages.
+        let provider = self.provider.database_provider_ro()?;
+        for stage in [StageId::Execution, StageId::MerkleExecute] {
+            let checkpoint = provider.get_stage_checkpoint(stage)?.unwrap_or_default();
+            if checkpoint.block_number < block.number {
+                return Ok(false)
+            }
+        }
+        Ok(provider.sealed_header_by_hash(block.hash)?.is_some())
     }
 
     /// Return sealed block header from in-memory state or database by hash.
@@ -264,6 +299,15 @@ where
             .lowest_ancestor(&hash)
             .map(|block| block.parent_hash())
             .unwrap_or_else(|| hash)
+    }
+
+    /// Returns `true` if the block, one of its buffered ancestors, or the parent of the lowest
+    /// buffered ancestor is a known invalid block.
+    pub(super) fn has_rejected_buffered_ancestor(&mut self, hash: B256) -> bool {
+        std::iter::successors(Some(hash), |hash| {
+            self.state.buffer.block(hash).map(|block| block.parent_hash())
+        })
+        .any(|hash| self.state.invalid_headers.get(&hash).is_some())
     }
 
     /// Validate if block is correct and satisfies all the consensus rules that concern the header
@@ -406,25 +450,15 @@ where
         let block_num_hash = block_id.block;
         debug!(target: "engine::tree", block=?block_num_hash, parent = ?block_id.parent, "Inserting new block into tree");
 
-        // Check if block already exists - first in memory, then DB only if it could be persisted
-        if self.state.tree_state.contains_hash(&block_num_hash.hash) {
-            convert_to_block(self, input)?;
-            return Ok(InsertPayloadOk::AlreadySeen(BlockStatus::Valid));
-        }
-
-        // Only query DB if block could be persisted (number <= last persisted block).
-        // New blocks from CL always have number > last persisted, so skip DB lookup for them.
-        if block_num_hash.number <= self.persistence_state.last_persisted_block.number {
-            match self.provider.sealed_header_by_hash(block_num_hash.hash) {
-                Err(err) => {
-                    let block = convert_to_block(self, input)?;
-                    return Err(InsertBlockError::new(block.split().0, err.into()).into());
-                }
-                Ok(Some(_)) => {
-                    convert_to_block(self, input)?;
-                    return Ok(InsertPayloadOk::AlreadySeen(BlockStatus::Valid));
-                }
-                Ok(None) => {}
+        match self.is_block_known(block_num_hash) {
+            Ok(true) => {
+                convert_to_block(self, input)?;
+                return Ok(InsertPayloadOk::AlreadySeen(BlockStatus::Valid));
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let block = convert_to_block(self, input)?;
+                return Err(InsertBlockError::new(block.split().0, err.into()).into());
             }
         }
 

@@ -1,14 +1,12 @@
-//! Builds the [`ChainConfig`] reported by `debug_chainConfig` and `admin_nodeInfo`.
+//! Builds the genesis chain configuration from the active chain specification.
 
+use crate::{EthChainSpec, EthereumHardfork, EthereumHardforks, ForkCondition};
 use alloy_genesis::ChainConfig;
-use reth_chainspec::{EthChainSpec, EthereumHardfork, EthereumHardforks, ForkCondition};
 
-/// Returns the chain config of the given spec.
-///
-/// The config starts from the genesis file, which is empty for the bundled specs and can be
-/// outdated for custom ones, and is completed with the activations and blob params of the spec's
-/// hardforks.
-pub(crate) fn chain_config<C>(spec: &C) -> ChainConfig
+/// Returns the genesis configuration for export and RPC reporting, including the chain ID,
+/// hardfork activations and blob schedule from the spec. Retains genesis extensions and
+/// explicitly configured blob parameters when forks share an activation timestamp.
+pub fn chain_config<C>(spec: &C) -> ChainConfig
 where
     C: EthChainSpec + EthereumHardforks + ?Sized,
 {
@@ -65,6 +63,12 @@ where
         bpo5_time => Bpo5,
     );
 
+    if let ForkCondition::TTD { fork_block, .. } =
+        spec.ethereum_fork_activation(EthereumHardfork::Paris)
+    {
+        config.merge_netsplit_block = fork_block;
+    }
+
     if config.dao_fork_block.is_some() {
         config.dao_fork_support = true;
     }
@@ -87,8 +91,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ChainSpec, HOODI, MAINNET, SEPOLIA};
     use alloy_eips::eip7840::BlobParams;
-    use reth_chainspec::{ChainSpec, HOODI, MAINNET, SEPOLIA};
 
     #[test]
     fn mainnet_config_is_derived_from_hardforks() {

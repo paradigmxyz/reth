@@ -36,6 +36,9 @@ pub trait HeaderDownloader:
     fn update_local_head(&mut self, head: SealedHeader<Self::Header>);
 
     /// Updates the target we want to sync to.
+    ///
+    /// Once the target changes, the first batch for the new target starts at it. Batches already
+    /// finished for the old target may still be returned before it.
     fn update_sync_target(&mut self, target: SyncTarget);
 
     /// Sets the headers batch size that the Stream should return.

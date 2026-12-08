@@ -19,7 +19,9 @@ use alloy_rpc_types_engine::{
 };
 use jsonrpsee_core::{server::RpcModule, RpcResult};
 use reth_chainspec::EthereumHardforks;
-use reth_engine_primitives::{ConsensusEngineHandle, EngineApiValidator, EngineTypes};
+use reth_engine_primitives::{
+    ConsensusEngineHandle, EngineApiValidator, EngineTypes, PayloadWitnessRequest,
+};
 use reth_network_api::{CellCustody, NetworkInfo};
 use reth_payload_builder::PayloadStore;
 use reth_payload_primitives::{
@@ -27,8 +29,10 @@ use reth_payload_primitives::{
     PayloadOrAttributes, PayloadTypes,
 };
 use reth_primitives_traits::{AlloyBlockHeader, Block, BlockBody};
-use reth_rpc_api::{EngineApiServer, IntoEngineApiRpcModule};
-use reth_storage_api::{BalProvider, BlockReader, BlockSource, StateProviderFactory};
+use reth_rpc_api::{EngineApiServer, IntoEngineApiRpcModule, PayloadStatusWithRlpWitness};
+use reth_storage_api::{
+    errors::ProviderError, BalProvider, BlockReader, BlockSource, StateProviderFactory,
+};
 use reth_tasks::Runtime;
 use reth_transaction_pool::{BestTransactions, TransactionPool};
 use std::{
@@ -105,6 +109,14 @@ where
         network: impl NetworkInfo + 'static,
     ) -> Self {
         let cell_custody = network.cell_custody().clone();
+        let capabilities = if beacon_consensus.witness_requests().is_some_and(|r| r.is_enabled()) {
+            capabilities
+        } else {
+            EngineCapabilities::new(capabilities.list().into_iter().filter(|method| {
+                method != "engine_newPayloadWithWitnessV4" &&
+                    method != "engine_newPayloadWithWitnessV5"
+            }))
+        };
         let is_syncing = Arc::new(move || network.is_syncing());
         let inner = Arc::new(EngineApiInner {
             provider,
@@ -426,7 +438,7 @@ where
         custody_columns: Option<B128>,
     ) -> EngineApiResult<ForkchoiceUpdated> {
         if let Some(custody_columns) = custody_columns {
-            self.inner.cell_custody.set_from_engine_api(custody_columns);
+            self.inner.cell_custody.set(BlobCellMask::new(custody_columns));
         }
         self.validate_and_execute_forkchoice(EngineApiMessageVersion::V4, state, payload_attrs)
             .await
@@ -455,7 +467,7 @@ where
         custody_columns: Option<B128>,
     ) -> EngineApiResult<ForkchoiceUpdatedResponseV2> {
         if let Some(custody_columns) = custody_columns {
-            self.inner.cell_custody.set_from_engine_api(custody_columns);
+            self.inner.cell_custody.set(BlobCellMask::new(custody_columns));
         }
 
         // Todo: Validate IL and populate `inclusion_list_satisfied` properly and test.
@@ -518,9 +530,13 @@ where
             .map_err(|_| EngineApiError::UnknownPayload)
     }
 
-    /// Helper function for validating the payload timestamp and retrieving & converting the payload
-    /// into desired envelope.
-    async fn get_payload_inner<R>(
+    /// Retrieves and converts a built payload after validating its timestamp for `version`.
+    ///
+    /// Use `EngineT::BuiltPayload` as `R` to retain the resolved snapshot. Returns
+    /// [`UnsupportedFork`](reth_payload_primitives::EngineObjectValidationError::UnsupportedFork)
+    /// if the payload timestamp is invalid for `version`, and [`EngineApiError::UnknownPayload`]
+    /// for an unknown job or a resolution/conversion failure.
+    pub async fn get_payload_inner<R>(
         &self,
         payload_id: PayloadId,
         version: EngineApiMessageVersion,
@@ -751,9 +767,8 @@ where
                 }
                 let block_result = inner.provider.block(BlockHashOrNumber::Number(num));
                 match block_result {
-                    Ok(block) => {
-                        result.push(block.map(&f));
-                    }
+                    Ok(block) => result.push(block.map(&f)),
+                    Err(ProviderError::BlockExpired { .. }) => result.push(None),
                     Err(err) => {
                         tx.send(Err(EngineApiError::Internal(Box::new(err)))).ok();
                         return;
@@ -893,9 +908,8 @@ where
 
                 let block_result = inner.provider.find_block_by_hash(hash, BlockSource::Any);
                 match block_result {
-                    Ok(block) => {
-                        result.push(block.map(&f));
-                    }
+                    Ok(block) => result.push(block.map(&f)),
+                    Err(ProviderError::BlockExpired { .. }) => result.push(None),
                     Err(err) => {
                         let _ = tx.send(Err(EngineApiError::Internal(Box::new(err))));
                         return;
@@ -1149,13 +1163,14 @@ where
     }
 
     /// Metered version of `get_blobs_v1`.
-    pub fn get_blobs_v1_metered(
+    pub async fn get_blobs_v1_metered(
         &self,
         versioned_hashes: Vec<B256>,
     ) -> EngineApiResult<Vec<Option<BlobAndProofV1>>> {
         let hashes_len = versioned_hashes.len();
         let start = Instant::now();
-        let res = Self::get_blobs_v1(self, versioned_hashes);
+        let res =
+            self.on_blocking_task(move |this| Self::get_blobs_v1(this, versioned_hashes)).await;
         self.inner.metrics.latency.get_blobs_v1.record(start.elapsed());
 
         if let Ok(blobs) = &res {
@@ -1184,6 +1199,11 @@ where
 
         if versioned_hashes.len() > MAX_BLOB_LIMIT {
             return Err(EngineApiError::BlobRequestTooLarge { len: versioned_hashes.len() })
+        }
+
+        // Spec requires returning `null` if syncing.
+        if (*self.inner.is_syncing)() {
+            return Ok(None)
         }
 
         self.inner
@@ -1226,8 +1246,7 @@ where
         versioned_hashes: Vec<B256>,
         indices_bitarray: B128,
     ) -> EngineApiResult<Option<Vec<Option<BlobCellsAndProofsV1>>>> {
-        // Engine API bitvectors encode the lowest cell indices in the first byte.
-        let cell_mask = BlobCellMask::from_bits(u128::from_le_bytes(indices_bitarray.into()));
+        let cell_mask = BlobCellMask::new(indices_bitarray);
         let current_timestamp =
             SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
         if !self.inner.chain_spec.is_osaka_active_at_timestamp(current_timestamp) {
@@ -1253,14 +1272,20 @@ where
     }
 
     /// Metered version of `get_blobs_v2`.
-    pub fn get_blobs_v2_metered(
+    pub async fn get_blobs_v2_metered(
         &self,
         versioned_hashes: Vec<B256>,
     ) -> EngineApiResult<Option<Vec<BlobAndProofV2>>> {
         let hashes_len = versioned_hashes.len();
         let start = Instant::now();
-        let res = Self::get_blobs_v2(self, versioned_hashes);
+        let res =
+            self.on_blocking_task(move |this| Self::get_blobs_v2(this, versioned_hashes)).await;
         self.inner.metrics.latency.get_blobs_v2.record(start.elapsed());
+
+        // A `null` answer while syncing says nothing about the blob pool, which was not queried.
+        if matches!(res, Ok(None)) && (*self.inner.is_syncing)() {
+            return res
+        }
 
         if let Ok(blobs) = &res {
             let blobs_found = blobs.iter().flatten().count();
@@ -1289,13 +1314,14 @@ where
     }
 
     /// Metered version of `get_blobs_v3`.
-    pub fn get_blobs_v3_metered(
+    pub async fn get_blobs_v3_metered(
         &self,
         versioned_hashes: Vec<B256>,
     ) -> EngineApiResult<Option<Vec<Option<BlobAndProofV2>>>> {
         let hashes_len = versioned_hashes.len();
         let start = Instant::now();
-        let res = Self::get_blobs_v3(self, versioned_hashes);
+        let res =
+            self.on_blocking_task(move |this| Self::get_blobs_v3(this, versioned_hashes)).await;
         self.inner.metrics.latency.get_blobs_v3.record(start.elapsed());
 
         if let Ok(Some(blobs)) = &res {
@@ -1310,14 +1336,18 @@ where
     }
 
     /// Metered version of `get_blobs_v4`.
-    pub fn get_blobs_v4_metered(
+    pub async fn get_blobs_v4_metered(
         &self,
         versioned_hashes: Vec<B256>,
         indices_bitarray: B128,
     ) -> EngineApiResult<Option<Vec<Option<BlobCellsAndProofsV1>>>> {
         let hashes_len = versioned_hashes.len();
         let start = Instant::now();
-        let res = Self::get_blobs_v4(self, versioned_hashes, indices_bitarray);
+        let res = self
+            .on_blocking_task(move |this| {
+                Self::get_blobs_v4(this, versioned_hashes, indices_bitarray)
+            })
+            .await;
         self.inner.metrics.latency.get_blobs_v4.record(start.elapsed());
 
         if let Ok(Some(blobs)) = &res {
@@ -1329,6 +1359,19 @@ where
         }
 
         res
+    }
+
+    // Runs `f` on a blocking task, since blob reads hit the disk store and may compute cells.
+    async fn on_blocking_task<R: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Self) -> EngineApiResult<R> + Send + 'static,
+    ) -> EngineApiResult<R> {
+        let (tx, rx) = oneshot::channel();
+        let this = Self { inner: self.inner.clone() };
+        self.inner.task_spawner.spawn_blocking_task(async move {
+            tx.send(f(&this)).ok();
+        });
+        rx.await.map_err(|err| EngineApiError::Internal(Box::new(err)))?
     }
 }
 
@@ -1438,6 +1481,50 @@ where
         };
 
         self.new_payload_v5_metered(payload).await
+    }
+
+    async fn new_payload_with_witness_v4(
+        &self,
+        payload: ExecutionPayloadV3,
+        versioned_hashes: Vec<B256>,
+        parent_beacon_block_root: B256,
+        requests: RequestsOrHash,
+    ) -> RpcResult<PayloadStatusWithRlpWitness> {
+        let capture = register_witness_request(
+            &self.inner.beacon_consensus,
+            payload.payload_inner.payload_inner.block_hash,
+        )?;
+        let status = EngineApiServer::<EngineT>::new_payload_v4(
+            self,
+            payload,
+            versioned_hashes,
+            parent_beacon_block_root,
+            requests,
+        )
+        .await?;
+        witness_response(status, &capture)
+    }
+
+    async fn new_payload_with_witness_v5(
+        &self,
+        payload: ExecutionPayloadV4,
+        versioned_hashes: Vec<B256>,
+        parent_beacon_block_root: B256,
+        requests: RequestsOrHash,
+    ) -> RpcResult<PayloadStatusWithRlpWitness> {
+        let capture = register_witness_request(
+            &self.inner.beacon_consensus,
+            payload.payload_inner.payload_inner.payload_inner.block_hash,
+        )?;
+        let status = EngineApiServer::<EngineT>::new_payload_v5(
+            self,
+            payload,
+            versioned_hashes,
+            parent_beacon_block_root,
+            requests,
+        )
+        .await?;
+        witness_response(status, &capture)
     }
 
     /// Handler for `engine_newPayloadV6`.
@@ -1738,7 +1825,7 @@ where
         versioned_hashes: Vec<B256>,
     ) -> RpcResult<Vec<Option<BlobAndProofV1>>> {
         trace!(target: "rpc::engine", "Serving engine_getBlobsV1");
-        Ok(self.get_blobs_v1_metered(versioned_hashes)?)
+        Ok(self.get_blobs_v1_metered(versioned_hashes).await?)
     }
 
     async fn get_blobs_v2(
@@ -1746,7 +1833,7 @@ where
         versioned_hashes: Vec<B256>,
     ) -> RpcResult<Option<Vec<BlobAndProofV2>>> {
         trace!(target: "rpc::engine", "Serving engine_getBlobsV2");
-        Ok(self.get_blobs_v2_metered(versioned_hashes)?)
+        Ok(self.get_blobs_v2_metered(versioned_hashes).await?)
     }
 
     async fn get_blobs_v3(
@@ -1754,7 +1841,7 @@ where
         versioned_hashes: Vec<B256>,
     ) -> RpcResult<Option<Vec<Option<BlobAndProofV2>>>> {
         trace!(target: "rpc::engine", "Serving engine_getBlobsV3");
-        Ok(self.get_blobs_v3_metered(versioned_hashes)?)
+        Ok(self.get_blobs_v3_metered(versioned_hashes).await?)
     }
 
     async fn get_blobs_v4(
@@ -1763,7 +1850,7 @@ where
         indices_bitarray: B128,
     ) -> RpcResult<Option<Vec<Option<BlobCellsAndProofsV1>>>> {
         trace!(target: "rpc::engine", "Serving engine_getBlobsV4");
-        Ok(self.get_blobs_v4_metered(versioned_hashes, indices_bitarray)?)
+        Ok(self.get_blobs_v4_metered(versioned_hashes, indices_bitarray).await?)
     }
 }
 
@@ -1796,6 +1883,41 @@ where
     fn clone(&self) -> Self {
         Self { inner: Arc::clone(&self.inner) }
     }
+}
+
+/// Registers a witness request, rejecting the call when the validator cannot capture witnesses.
+fn register_witness_request<Payload: PayloadTypes>(
+    beacon_consensus: &ConsensusEngineHandle<Payload>,
+    block_hash: B256,
+) -> RpcResult<PayloadWitnessRequest> {
+    let requests = beacon_consensus
+        .witness_requests()
+        .filter(|requests| requests.is_enabled())
+        .ok_or_else(|| {
+            jsonrpsee_types::ErrorObjectOwned::from(
+                jsonrpsee_types::error::ErrorCode::MethodNotFound,
+            )
+        })?;
+    Ok(requests.register(block_hash))
+}
+
+/// Attaches capture only to a valid response, without changing consensus validation results.
+fn witness_response(
+    status: PayloadStatus,
+    capture: &PayloadWitnessRequest,
+) -> RpcResult<PayloadStatusWithRlpWitness> {
+    let witness = if status.is_valid() {
+        capture.result().cloned().transpose().map_err(|error| {
+            jsonrpsee_types::ErrorObjectOwned::owned(
+                jsonrpsee_types::error::INTERNAL_ERROR_CODE,
+                error.to_string(),
+                None::<()>,
+            )
+        })?
+    } else {
+        None
+    };
+    Ok(PayloadStatusWithRlpWitness { payload_status: status, witness })
 }
 
 /// The container type for the engine API internals.
@@ -1931,7 +2053,8 @@ mod tests {
         let api = EngineApi::new(
             provider.clone(),
             chain_spec.clone(),
-            ConsensusEngineHandle::new(to_engine),
+            // Like the node launcher, attach a registry that no validator has enabled.
+            ConsensusEngineHandle::new(to_engine).with_witness_requests(Default::default()),
             payload_store.into(),
             tx_pool,
             task_executor,
@@ -1943,6 +2066,36 @@ mod tests {
         );
         let handle = EngineApiTestHandle { chain_spec, provider, from_api: engine_rx };
         (handle, api)
+    }
+
+    /// Builds an Osaka engine API whose network reports syncing.
+    fn setup_syncing_engine_api<Pool>(
+        tx_pool: Pool,
+    ) -> EngineApi<Arc<MockEthProvider>, EthEngineTypes, Pool, EthereumEngineValidator, ChainSpec>
+    where
+        Pool: TransactionPool + 'static,
+    {
+        let chain_spec: Arc<ChainSpec> =
+            Arc::new(ChainSpecBuilder::mainnet().osaka_activated().build());
+        let (to_engine, _engine_rx) = unbounded_channel::<BeaconEngineMessage<EthEngineTypes>>();
+        EngineApi::new(
+            Arc::new(MockEthProvider::default()),
+            chain_spec.clone(),
+            ConsensusEngineHandle::new(to_engine),
+            spawn_test_payload_service::<EthEngineTypes>().into(),
+            tx_pool,
+            Runtime::test(),
+            ClientVersionV1 {
+                code: ClientCode::RH,
+                name: "Reth".to_string(),
+                version: "v0.0.0-test".to_string(),
+                commit: "test".to_string(),
+            },
+            EngineCapabilities::default(),
+            EthereumEngineValidator::new(chain_spec),
+            false,
+            TestNetworkInfo { syncing: true },
+        )
     }
 
     #[tokio::test]
@@ -2249,6 +2402,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn witness_endpoints_require_a_connected_validator() {
+        let (_handle, api) = setup_engine_api();
+        assert!(!api.capabilities().as_set().contains("engine_newPayloadWithWitnessV4"));
+        assert!(!api.capabilities().as_set().contains("engine_newPayloadWithWitnessV5"));
+        let error = EngineApiServer::<EthEngineTypes>::new_payload_with_witness_v4(
+            &api,
+            ExecutionPayloadV3::from_block_slow(&Block::default()),
+            Vec::new(),
+            B256::ZERO,
+            RequestsOrHash::Requests(Requests::default()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), jsonrpsee_types::error::METHOD_NOT_FOUND_CODE);
+    }
+
+    #[test]
+    fn witness_response_preserves_status_and_omits_invalid_capture() {
+        let requests = reth_engine_primitives::PayloadWitnessRequests::default();
+        let capture = requests.register(B256::ZERO);
+        requests.pending(&B256::ZERO).unwrap().publish(Ok(Bytes::from_static(b"witness")));
+        let status = PayloadStatus::new(PayloadStatusEnum::Valid, Some(B256::ZERO));
+        let response = witness_response(status.clone(), &capture).unwrap();
+        assert_eq!(response.payload_status, status);
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            serde_json::json!({
+                "status": "VALID", "latestValidHash": B256::ZERO, "validationError": null,
+                "witness": "0x7769746e657373"
+            })
+        );
+        for status in [
+            PayloadStatusEnum::Syncing,
+            PayloadStatusEnum::Invalid { validation_error: "invalid".into() },
+        ] {
+            let status = PayloadStatus::from_status(status);
+            let response = witness_response(status.clone(), &capture).unwrap();
+            assert!(response.witness.is_none());
+            assert_eq!(
+                serde_json::to_value(response).unwrap(),
+                serde_json::to_value(status).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn witness_failure_is_separate_from_payload_validity() {
+        let requests = reth_engine_primitives::PayloadWitnessRequests::default();
+        let capture = requests.register(B256::ZERO);
+        let valid = PayloadStatus::new(PayloadStatusEnum::Valid, Some(B256::ZERO));
+        assert!(witness_response(valid.clone(), &capture).unwrap().witness.is_none());
+        let missing = ProviderError::HeaderNotFound(B256::ZERO.into());
+        requests.pending(&B256::ZERO).unwrap().publish(Err(missing.clone()));
+        let error = witness_response(valid, &capture).unwrap_err();
+        assert_eq!(error.code(), jsonrpsee_types::error::INTERNAL_ERROR_CODE);
+        assert_eq!(error.message(), missing.to_string());
+        assert!(witness_response(PayloadStatus::from_status(PayloadStatusEnum::Syncing), &capture)
+            .is_ok());
+    }
+
+    #[tokio::test]
     async fn forwards_responses_to_consensus_engine() {
         let (mut handle, api) = setup_engine_api();
 
@@ -2441,7 +2655,7 @@ mod tests {
             withdrawals: Some(vec![]),
             parent_beacon_block_root: Some(B256::ZERO),
             slot_number: Some(1),
-            ..Default::default()
+            target_gas_limit: Some(30_000_000),
         };
 
         let api_task = tokio::spawn(async move {
@@ -2526,64 +2740,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_blobs_v2_returns_null_when_syncing() {
+        let api = setup_syncing_engine_api(reth_transaction_pool::test_utils::testing_pool());
+
+        // The pool answers an empty request with an empty list, so only the syncing check
+        // makes the answer `null`.
+        let res = api.get_blobs_v2_metered(vec![]).await;
+        assert_matches!(res, Ok(None));
+    }
+
+    #[tokio::test]
     async fn get_blobs_v3_returns_null_when_syncing() {
-        let chain_spec: Arc<ChainSpec> =
-            Arc::new(ChainSpecBuilder::mainnet().osaka_activated().build());
-        let provider = Arc::new(MockEthProvider::default());
-        let payload_store = spawn_test_payload_service::<EthEngineTypes>();
-        let (to_engine, _engine_rx) = unbounded_channel::<BeaconEngineMessage<EthEngineTypes>>();
+        let api = setup_syncing_engine_api(NoopTransactionPool::default());
 
-        let api = EngineApi::new(
-            provider,
-            chain_spec.clone(),
-            ConsensusEngineHandle::new(to_engine),
-            payload_store.into(),
-            NoopTransactionPool::default(),
-            Runtime::test(),
-            ClientVersionV1 {
-                code: ClientCode::RH,
-                name: "Reth".to_string(),
-                version: "v0.0.0-test".to_string(),
-                commit: "test".to_string(),
-            },
-            EngineCapabilities::default(),
-            EthereumEngineValidator::new(chain_spec),
-            false,
-            TestNetworkInfo { syncing: true },
-        );
-
-        let res = api.get_blobs_v3_metered(vec![B256::ZERO]);
+        let res = api.get_blobs_v3_metered(vec![B256::ZERO]).await;
         assert_matches!(res, Ok(None));
     }
 
     #[tokio::test]
     async fn get_blobs_v4_returns_null_when_syncing() {
-        let chain_spec: Arc<ChainSpec> =
-            Arc::new(ChainSpecBuilder::mainnet().osaka_activated().build());
-        let provider = Arc::new(MockEthProvider::default());
-        let payload_store = spawn_test_payload_service::<EthEngineTypes>();
-        let (to_engine, _engine_rx) = unbounded_channel::<BeaconEngineMessage<EthEngineTypes>>();
+        let api = setup_syncing_engine_api(NoopTransactionPool::default());
 
-        let api = EngineApi::new(
-            provider,
-            chain_spec.clone(),
-            ConsensusEngineHandle::new(to_engine),
-            payload_store.into(),
-            NoopTransactionPool::default(),
-            Runtime::test(),
-            ClientVersionV1 {
-                code: ClientCode::RH,
-                name: "Reth".to_string(),
-                version: "v0.0.0-test".to_string(),
-                commit: "test".to_string(),
-            },
-            EngineCapabilities::default(),
-            EthereumEngineValidator::new(chain_spec),
-            false,
-            TestNetworkInfo { syncing: true },
-        );
-
-        let res = api.get_blobs_v4_metered(vec![B256::ZERO], B128::from(1u128.to_le_bytes()));
+        let res = api.get_blobs_v4_metered(vec![B256::ZERO], B128::from(1u128.to_le_bytes())).await;
         assert_matches!(res, Ok(None));
     }
 
@@ -2622,7 +2800,7 @@ mod tests {
             finalized_block_hash: B256::ZERO,
         };
         let custody_columns = B128::from(0b1010u128.to_le_bytes());
-        let expected_custody_columns = B128::from(0b1010u128);
+        let expected_custody_columns = BlobCellMask::from_bits(0b1010);
 
         let api_task = tokio::spawn(async move {
             api.fork_choice_updated_v4(state, None, Some(custody_columns)).await
@@ -2698,7 +2876,7 @@ mod tests {
             ..Default::default()
         };
         let custody_columns = B128::from(0b1010u128.to_le_bytes());
-        let expected_custody_columns = B128::from(0b1010u128);
+        let expected_custody_columns = BlobCellMask::from_bits(0b1010);
 
         let api_task = tokio::spawn(async move {
             api.fork_choice_updated_v4(state, Some(payload_attributes), Some(custody_columns)).await

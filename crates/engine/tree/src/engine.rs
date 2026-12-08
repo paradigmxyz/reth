@@ -5,12 +5,13 @@ use crate::{
     chain::{ChainHandler, FromOrchestrator, HandlerEvent},
     download::{BlockDownloader, DownloadAction, DownloadOutcome},
 };
+use alloy_eips::BlockNumHash;
 use alloy_primitives::{map::B256Set, B256};
-use crossbeam_channel::Sender;
 use futures::{Stream, StreamExt};
+use reth_concurrency::sync::channel::Sender;
 use reth_engine_primitives::{BeaconEngineMessage, ConsensusEngineEvent};
 use reth_ethereum_primitives::EthPrimitives;
-use reth_network_p2p::full_block::SealedBlockWithAccessList;
+use reth_network_p2p::full_block::{SealedBlockWithAccessList, StartNumberMismatch};
 use reth_payload_primitives::{BuiltPayloadExecutedBlock, PayloadTypes};
 use reth_primitives_traits::{Block, NodePrimitives};
 use std::{
@@ -117,9 +118,15 @@ where
 
             // advance the downloader
             if let Poll::Ready(outcome) = self.downloader.poll(cx) {
-                if let DownloadOutcome::Blocks(blocks) = outcome {
+                match outcome {
                     // delegate the downloaded blocks to the handler
-                    self.handler.on_event(FromEngine::DownloadedBlocks(blocks));
+                    DownloadOutcome::Blocks(blocks) => {
+                        self.handler.on_event(FromEngine::DownloadedBlocks(blocks))
+                    }
+                    DownloadOutcome::StartNumberMismatch(mismatch) => {
+                        self.handler.on_event(FromEngine::StartNumberMismatch(mismatch))
+                    }
+                    DownloadOutcome::NewDownloadStarted { .. } => {}
                 }
                 continue
             }
@@ -310,6 +317,8 @@ pub enum FromEngine<Req, B: Block> {
     Request(Req),
     /// Downloaded blocks from the network.
     DownloadedBlocks(Vec<SealedBlockWithAccessList<B>>),
+    /// A range download ended because its start header is not at the requested block number.
+    StartNumberMismatch(StartNumberMismatch<B::Header>),
 }
 
 impl<Req: Display, B: Block> Display for FromEngine<Req, B> {
@@ -319,6 +328,9 @@ impl<Req: Display, B: Block> Display for FromEngine<Req, B> {
             Self::Request(req) => write!(f, "Request({req})"),
             Self::DownloadedBlocks(blocks) => {
                 write!(f, "DownloadedBlocks({} blocks)", blocks.len())
+            }
+            Self::StartNumberMismatch(mismatch) => {
+                write!(f, "StartNumberMismatch({:?})", mismatch.header.num_hash())
             }
         }
     }
@@ -351,8 +363,9 @@ pub enum DownloadRequest {
     },
     /// Download the given range of blocks.
     BlockRange {
-        /// The hash of the highest block of the range.
-        hash: B256,
+        /// The highest block of the range. If the header at `start.hash` has another number, the
+        /// download ends with [`DownloadOutcome::StartNumberMismatch`].
+        start: BlockNumHash,
         /// The number of blocks to download.
         count: u64,
         /// Whether to also attempt to download the blocks' access lists.
@@ -371,9 +384,9 @@ impl DownloadRequest {
         Self::BlockSet { hashes, access_lists: false }
     }
 
-    /// Returns a [`DownloadRequest`] for the given range of blocks.
-    pub const fn block_range(hash: B256, count: u64) -> Self {
-        Self::BlockRange { hash, count, access_lists: false }
+    /// Returns a [`DownloadRequest`] for `count` blocks, from `start` down.
+    pub const fn block_range(start: BlockNumHash, count: u64) -> Self {
+        Self::BlockRange { start, count, access_lists: false }
     }
 
     /// Configures whether the download should also attempt to fetch the blocks' access lists.

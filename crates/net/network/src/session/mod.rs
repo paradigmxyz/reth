@@ -501,11 +501,16 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                 target: "net::session",
                 "gracefully disconnecting incoming connection"
             );
-            if let Ok(stream) = get_ecies_stream(stream, secret_key, Direction::Incoming).await {
-                let mut unauth = UnauthedP2PStream::new(stream);
-                let _ = unauth.send_disconnect(reason).await;
-                drop(guard);
-            }
+            let _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
+                if let Ok(stream) = get_ecies_stream(stream, secret_key, Direction::Incoming).await
+                {
+                    let mut unauth = UnauthedP2PStream::new(stream);
+                    let _ = unauth.send_disconnect(reason).await;
+                }
+            })
+            .await;
+            // Holds the slot until the handshake and disconnect finish or time out.
+            drop(guard);
         });
     }
 
@@ -723,6 +728,7 @@ impl<N: NetworkPrimitives> SessionManager<N> {
                     local_range_info: self.local_range_info.clone(),
                     range_update_interval,
                     last_sent_latest_block: None,
+                    disconnect_deadline: None,
                 };
 
                 let supports_snap = session.conn.supports_snap();
@@ -1319,7 +1325,7 @@ async fn authenticate_stream<N: NetworkPrimitives>(
     // Before trying status handshake, set up the version to negotiated shared version
     status.set_eth_version(eth_version);
 
-    let (conn, their_status) = if p2p_stream.shared_capabilities().len() == 1 {
+    let (mut conn, their_status) = if p2p_stream.shared_capabilities().len() == 1 {
         // if the shared caps are 1, we know both support the eth version
         // if the hello handshake was successful we can try status handshake
 
@@ -1413,6 +1419,10 @@ async fn authenticate_stream<N: NetworkPrimitives>(
 
         (multiplex_stream.into(), their_status)
     };
+
+    // The limit applies after the Status handshake, which keeps its own. Oversized eth frames are
+    // then rejected from their snappy header, before any frame is decompressed.
+    EthRlpxConnection::inner_mut(&mut conn).set_eth_max_message_size(eth_max_message_size);
 
     // `port` field is effectively deprecated, so we treat 0 value as a missing port.
     let peer_listen_port = (their_hello.port != 0).then_some(their_hello.port);

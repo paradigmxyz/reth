@@ -300,13 +300,13 @@ impl<N: NetworkPrimitives> NetworkState<N> {
     /// Bans the [`IpAddr`] in the discovery service.
     pub(crate) fn ban_ip_discovery(&self, ip: IpAddr) {
         trace!(target: "net", ?ip, "Banning discovery");
-        self.discovery.ban_ip(ip)
+        self.discovery.ban_ip(ip, self.peers_manager.ban_duration())
     }
 
     /// Bans the [`PeerId`] and [`IpAddr`] in the discovery service.
     pub(crate) fn ban_discovery(&self, peer_id: PeerId, ip: IpAddr) {
         trace!(target: "net", ?peer_id, ?ip, "Banning discovery");
-        self.discovery.ban(peer_id, ip)
+        self.discovery.ban(peer_id, ip, self.peers_manager.ban_duration())
     }
 
     /// Marks the given peer as trusted.
@@ -516,6 +516,14 @@ impl<N: NetworkPrimitives> NetworkState<N> {
         if let Some(outcome) = outcome {
             self.on_block_response_outcome(outcome);
         }
+    }
+
+    /// Returns the request channel for the peer's active session, if any.
+    pub(crate) fn session_requests(
+        &self,
+        peer_id: &PeerId,
+    ) -> Option<&PeerRequestSender<PeerRequest<N>>> {
+        self.active_peers.get(peer_id).map(|peer| &peer.request_tx)
     }
 
     /// Advances the state

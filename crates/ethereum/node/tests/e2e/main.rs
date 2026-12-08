@@ -16,9 +16,11 @@ mod prestate;
 mod reorg;
 mod restart;
 mod rpc;
+mod rpc_gas_cap;
 mod selfdestruct;
 mod simulate;
 mod snap;
 mod utils;
+mod witness;
 
 const fn main() {}
