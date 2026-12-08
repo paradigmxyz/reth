@@ -2,7 +2,7 @@
 
 use crate::{
     budget::DEFAULT_BUDGET_TRY_DRAIN_DOWNLOADERS, metered_poll_nested_stream_with_budget,
-    metrics::EthRequestHandlerMetrics,
+    metrics::EthRequestHandlerMetrics, transactions::PropagatingPeers,
 };
 use alloy_consensus::{constants::KECCAK_EMPTY, BlockHeader, ReceiptWithBloom};
 use alloy_eips::{
@@ -449,7 +449,7 @@ where
 
     fn on_cells_request(
         &self,
-        _peer_id: PeerId,
+        peer_id: PeerId,
         request: GetCells,
         response: oneshot::Sender<RequestResult<Cells>>,
     ) {
@@ -458,6 +458,9 @@ where
             let _ = response.send(Err(RequestError::InvalidRequest));
             return
         }
+        // Peers the propagation policy excludes get no cells, like `GetPooledTransactions`.
+        let cell_source =
+            self.cell_source.as_ref().filter(|cell_source| cell_source.serves(&peer_id));
         let mut cells_response = Cells {
             cell_mask: match &request.cell_mask {
                 CellMasks::Shared(mask) => (*mask).into(),
@@ -481,9 +484,7 @@ where
             if cell_mask.count() == 0 || (shared_mask.is_some() && !seen.insert(hash)) {
                 continue
             }
-            let Some(cells) = self
-                .cell_source
-                .as_ref()
+            let Some(cells) = cell_source
                 .and_then(|source| source.get_cells(hash, cell_mask).unwrap_or_default())
             else {
                 continue;
@@ -1184,6 +1185,11 @@ pub(crate) trait CellSource: fmt::Debug + Send + Sync {
         tx: B256,
         cell_mask: BlobCellMask,
     ) -> Result<Option<Vec<Cell>>, BlobStoreError>;
+
+    /// Returns whether `peer` may be served any cells.
+    fn serves(&self, _peer: &PeerId) -> bool {
+        true
+    }
 }
 
 /// Serves the cells of pool transactions that may be propagated, like `GetPooledTransactions`.
@@ -1193,13 +1199,15 @@ pub(crate) trait CellSource: fmt::Debug + Send + Sync {
 pub(crate) struct PoolCells<P> {
     pool: P,
     blob_store: Box<dyn BlobStore>,
+    // Kept by the transactions manager, which owns the propagation policy.
+    peers: PropagatingPeers,
 }
 
 impl<P: TransactionPool> PoolCells<P> {
     /// Creates a cell source for the blob store of `pool`.
-    pub(crate) fn new(pool: P) -> Self {
+    pub(crate) fn new(pool: P, peers: PropagatingPeers) -> Self {
         let blob_store = pool.blob_store();
-        Self { pool, blob_store }
+        Self { pool, blob_store, peers }
     }
 }
 
@@ -1214,29 +1222,43 @@ impl<P: TransactionPool> CellSource for PoolCells<P> {
         }
         self.blob_store.get_cells(tx, cell_mask)
     }
+
+    fn serves(&self, peer: &PeerId) -> bool {
+        self.peers.read().contains(peer)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{config::rng_secret_key, NetworkConfigBuilder, NetworkManager};
+    use crate::{
+        config::rng_secret_key, transactions::config::TransactionPropagationKind,
+        NetworkConfigBuilder, NetworkManager,
+    };
     use alloy_consensus::{constants::EMPTY_ROOT_HASH, Header, TxType};
     use alloy_eips::eip7594::BYTES_PER_CELL;
     use alloy_primitives::{keccak256, Address, Log, LogData, TxHash, B128, U256};
     use alloy_rlp::{Decodable, Encodable};
     use reth_eth_wire::{message::RequestPair, EthMessage, EthStreamInner, EthVersion};
     use reth_ethereum_primitives::Receipt;
+    use reth_network_api::{
+        events::{PeerEvent, SessionInfo},
+        NetworkEvent, PeerKind, PeerRequestSender,
+    };
     use reth_primitives_traits::Account;
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
         test_utils::{blob_tx_without_blobs, testing_pool, MockTransaction},
-        TransactionOrigin, TransactionPool,
+        TransactionOrigin,
     };
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
+    use std::{
+        net::SocketAddr,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
     };
     use test_case::test_case;
     use tokio::sync::mpsc;
@@ -1269,14 +1291,17 @@ mod tests {
         }
     }
 
-    #[test_case(Some(TransactionOrigin::External), false, true; "propagated")]
-    #[test_case(Some(TransactionOrigin::Private), false, false; "private")]
-    #[test_case(None, false, false; "not in the pool")]
-    #[test_case(Some(TransactionOrigin::External), true, false; "tx gossip disabled")]
+    #[test_case(Some(TransactionOrigin::External), false, PeerKind::Basic, true; "propagated")]
+    #[test_case(Some(TransactionOrigin::Private), false, PeerKind::Basic, false; "private")]
+    #[test_case(None, false, PeerKind::Basic, false; "not in the pool")]
+    #[test_case(Some(TransactionOrigin::External), true, PeerKind::Basic, false; "tx gossip disabled")]
+    #[test_case(Some(TransactionOrigin::External), false, PeerKind::Trusted, true; "trusted peer, trusted policy")]
+    #[test_case(Some(TransactionOrigin::External), false, PeerKind::Static, false; "untrusted peer, trusted policy")]
     #[tokio::test]
     async fn builder_request_handler_serves_cells_from_the_pool(
         origin: Option<TransactionOrigin>,
         disable_tx_gossip: bool,
+        peer_kind: PeerKind,
         served: bool,
     ) {
         let pool = testing_pool();
@@ -1295,22 +1320,48 @@ mod tests {
             .disable_discovery()
             .disable_tx_gossip(disable_tx_gossip)
             .build(NoopProvider::default());
+        // Basic peers stand for the default policy, other kinds for the trusted one.
+        let policy = if peer_kind == PeerKind::Basic {
+            TransactionPropagationKind::All
+        } else {
+            TransactionPropagationKind::Trusted
+        };
         // Mapping the transactions manager keeps its pool's cells.
-        let (_, _, handler) = NetworkManager::new(config)
+        let (_, mut transactions, handler) = NetworkManager::new(config)
             .await
             .unwrap()
             .into_builder()
-            .transactions(pool, Default::default())
+            .transactions_with_policy(pool, Default::default(), policy)
             .map_transactions(std::convert::identity)
             .request_handler(NoopProvider::default())
             .split();
-        let (response, rx) = oneshot::channel();
+        let peer_id = PeerId::random();
+        let info = SessionInfo {
+            peer_id,
+            remote_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            client_version: Arc::from(""),
+            capabilities: Arc::new(Vec::new().into()),
+            status: Arc::new(Default::default()),
+            version: EthVersion::Eth72,
+            peer_kind,
+        };
+        let messages = PeerRequestSender::new(peer_id, mpsc::channel(1).0);
+        transactions.on_network_event(NetworkEvent::ActivePeerSession { info, messages });
         let request =
             GetCells { hashes: vec![hash], cell_mask: B128::from(1u128.to_le_bytes()).into() };
-        handler.on_cells_request(PeerId::default(), request, response);
-
+        let (response, rx) = oneshot::channel();
+        handler.on_cells_request(peer_id, request.clone(), response);
         let expected = if served { vec![hash] } else { Vec::new() };
         assert_eq!(rx.await.unwrap().unwrap().hashes, expected);
+
+        // A closed session is no longer served.
+        transactions.on_network_event(NetworkEvent::Peer(PeerEvent::SessionClosed {
+            peer_id,
+            reason: None,
+        }));
+        let (response, rx) = oneshot::channel();
+        handler.on_cells_request(peer_id, request, response);
+        assert!(rx.await.unwrap().unwrap().hashes.is_empty());
     }
 
     #[tokio::test]

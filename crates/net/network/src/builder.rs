@@ -75,7 +75,7 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
     /// Creates a new [`EthRequestHandler`] and wires it to the network.
     ///
     /// Serves cells from the pool of [`Self::transactions`] if that was called first, only for
-    /// transactions it may propagate and never with tx gossip disabled.
+    /// transactions and peers it may propagate to, and never with tx gossip disabled.
     pub fn request_handler<Client>(
         self,
         client: Client,
@@ -149,10 +149,8 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
         network.set_transactions(tx);
         let handle = network.handle().clone();
         let policies = NetworkPolicies::new(propagation_policy, announcement_policy);
-        // Peers get no cells when tx gossip is disabled, like `GetPooledTransactions`. The
-        // propagation policy isn't applied, it needs the transactions manager's peer state.
-        let cell_source = (!handle.tx_gossip_disabled())
-            .then(|| Box::new(PoolCells::new(pool.clone())) as Box<dyn CellSource>);
+        // Peers get no cells when tx gossip is disabled, like `GetPooledTransactions`.
+        let cell_pool = (!handle.tx_gossip_disabled()).then(|| pool.clone());
 
         let transactions = TransactionsManager::with_policy(
             handle,
@@ -161,6 +159,9 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
             transactions_manager_config,
             policies,
         );
+        let cell_source = cell_pool.map(|pool| {
+            Box::new(PoolCells::new(pool, transactions.propagating_peers())) as Box<dyn CellSource>
+        });
         NetworkBuilder { network, request_handler, transactions, cell_source }
     }
 }
