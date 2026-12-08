@@ -62,6 +62,7 @@ use alloy_primitives::{
 use alloy_rlp::Encodable;
 use constants::SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE;
 use futures::{stream::FuturesUnordered, Future, StreamExt};
+use parking_lot::RwLock;
 use reth_eth_wire::{
     BroadcastPoolTransactions, Cells, DisconnectReason, EthNetworkPrimitives, EthVersion, GetCells,
     GetPooledTransactions, LazyEncoded, LazyEncodedTransaction, NetworkPrimitives,
@@ -104,6 +105,9 @@ use std::{
 use tokio::sync::{mpsc, oneshot, oneshot::error::RecvError};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, trace};
+
+/// Peers the propagation policy allows, shared with the eth request handler to serve cells.
+pub(crate) type PropagatingPeers = Arc<RwLock<HashSet<PeerId>>>;
 
 /// The future for importing transactions into the pool.
 ///
@@ -423,6 +427,8 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     config: TransactionsManagerConfig,
     /// Network Policies
     policies: NetworkPolicies<N>,
+    /// Connected peers the propagation policy allows, as of their session start.
+    propagating_peers: PropagatingPeers,
     /// `TransactionsManager` metrics
     metrics: TransactionsManagerMetrics,
     /// `AnnouncedTxTypes` metrics
@@ -513,6 +519,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             transaction_events: from_network,
             config: transactions_manager_config,
             policies,
+            propagating_peers: Default::default(),
             metrics,
             announced_tx_types_metrics: AnnouncedTxTypesMetrics::default(),
         }
@@ -527,6 +534,11 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
     pub fn with_sender_recovery_cache(mut self, cache: SenderRecoveryCache) -> Self {
         self.sender_recovery_cache = Some(cache);
         self
+    }
+
+    /// Returns the peers the propagation policy allows, updated as sessions start and close.
+    pub(crate) fn propagating_peers(&self) -> PropagatingPeers {
+        Arc::clone(&self.propagating_peers)
     }
 
     /// Returns whether pending pool imports are below the soft limit.
@@ -597,6 +609,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
 
     /// Handles a closed peer session, removing the peer from transaction-local tracking state.
     fn on_peer_session_closed(&mut self, peer_id: &PeerId) {
+        self.propagating_peers.write().remove(peer_id);
         if let Some(mut peer) = self.peers.remove(peer_id) {
             self.policies.propagation_policy_mut().on_session_closed(&mut peer);
         }
@@ -1299,6 +1312,12 @@ where
         };
 
         self.policies.propagation_policy_mut().on_session_established(peer);
+        // A new session replaces the peer's grant, also one a missed close left behind.
+        if self.policies.propagation_policy().can_propagate(peer) {
+            self.propagating_peers.write().insert(peer_id);
+        } else {
+            self.propagating_peers.write().remove(&peer_id);
+        }
 
         // Send a `NewPooledTransactionHashes` to the peer with up to
         // `SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE`
@@ -1336,7 +1355,7 @@ where
     }
 
     /// Handles a received event related to common network events.
-    fn on_network_event(&mut self, event_result: NetworkEvent<PeerRequest<N>>) {
+    pub(crate) fn on_network_event(&mut self, event_result: NetworkEvent<PeerRequest<N>>) {
         match event_result {
             NetworkEvent::Peer(PeerEvent::SessionClosed { peer_id, .. }) => {
                 self.on_peer_session_closed(&peer_id);
