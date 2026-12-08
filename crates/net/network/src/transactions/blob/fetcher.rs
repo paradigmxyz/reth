@@ -1533,11 +1533,13 @@ mod tests {
         assert!(!fetcher.pending.contains_key(tx.hash()));
     }
 
-    #[test]
-    fn announcement_of_a_held_body_does_not_fetch_it_again() {
-        let (tx, _) = blob_tx_without_blobs(1);
+    #[tokio::test]
+    async fn announcement_of_a_held_body_does_not_fetch_it_again() {
+        let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
         let (first, second) = (PeerId::random(), PeerId::random());
+        let (metadata, mut rx) = peer(first);
+        let peers = HashMap::from_iter([(first, metadata)]);
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
         let mut announcement = announcement(&[hash], BlobCellMask::ALL);
         fetcher.on_announcement(first, &mut announcement);
@@ -1548,6 +1550,17 @@ mod tests {
         fetcher.on_announcement(second, &mut announcement);
         assert!(announcement.is_empty());
         assert!(fetcher.pending[&hash].providers.iter().any(|(id, _)| *id == second));
+
+        // A check takes the body out, and an announcement during it doesn't fetch it again.
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut rx);
+        response.send(Ok(reply(hash, &cells, request.cell_mask(0).unwrap()))).unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        assert_eq!(fetcher.pending[&hash].state, State::Verifying);
+        let mut announcement = self::announcement(&[hash], BlobCellMask::ALL);
+        fetcher.on_announcement(PeerId::random(), &mut announcement);
+        assert!(announcement.is_empty());
     }
 
     #[test]
