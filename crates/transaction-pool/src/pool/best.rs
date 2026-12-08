@@ -1,7 +1,10 @@
 use crate::{
     error::{Eip4844PoolTransactionError, InvalidPoolTransactionError},
     identifier::{SenderId, TransactionId},
-    pool::pending::PendingTransaction,
+    pool::{
+        pending::{DependentTx, PendingTransaction},
+        priority_index::ChunkedRevCursor,
+    },
     PoolTransaction, Priority, TransactionOrdering, ValidPoolTransaction,
 };
 use alloy_consensus::Transaction;
@@ -9,7 +12,7 @@ use alloy_primitives::map::AddressSet;
 use core::fmt;
 use imbl::OrdMap;
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::Arc,
@@ -93,14 +96,30 @@ impl<T: TransactionOrdering> Iterator for BestTransactionsWithFees<T> {
 /// transaction with the current on chain nonce.
 #[derive(Debug)]
 pub struct BestTransactions<T: TransactionOrdering> {
-    /// Contains a copy of _all_ transactions of the pending pool at the point in time this
-    /// iterator was created.
-    pub(crate) all: OrdMap<TransactionId, PendingTransaction<T>>,
-    /// Transactions that can be executed right away: these have the expected nonce.
+    /// Snapshot of all dependent transactions (`nonce > sender.independent.nonce`).
     ///
-    /// Once an `independent` transaction with the nonce `N` is returned, it unlocks `N+1`, which
-    /// then can be moved from the `all` set to the `independent` set.
-    pub(crate) independent: BTreeSet<PendingTransaction<T>>,
+    /// Empty for single-tx-per-sender pools and read-only during iteration (no path-copying on
+    /// pop).
+    pub(crate) dependents: OrdMap<TransactionId, DependentTx<T>>,
+    /// Base fee at snapshot creation, used to shift capped dependent priorities on unlock.
+    snapshot_base_fee: u64,
+    /// Transactions added after snapshot creation (live broadcast arrivals or unlocked
+    /// transactions), keyed by [`TransactionId`].
+    pub(crate) overlay_by_id: FxHashMap<TransactionId, PendingTransaction<T>>,
+    /// Descending cursor over snapshot non-local independent transactions.
+    pub(crate) non_local_cursor: ChunkedRevCursor<T>,
+    /// Descending cursor over snapshot local independent transactions.
+    pub(crate) local_cursor: ChunkedRevCursor<T>,
+    /// Unlocked descendants and live-arrived independent transactions ready to yield.
+    pub(crate) live_independent: BTreeSet<PendingTransaction<T>>,
+    /// Lazily populated map of still-unyielded snapshot independent transactions `(sender ->
+    /// nonce)`, built only if a live arrival or unlocked transaction needs an ancestor check.
+    remaining_snapshot_indep: Option<FxHashMap<SenderId, u64>>,
+    /// Dependent transaction IDs already popped from `dependents`, tracked only when live updates
+    /// or overlay transactions may query `has_unyielded_ancestor`.
+    yielded_dependents: FxHashSet<TransactionId>,
+    /// Remaining unyielded transaction count for `size_hint`.
+    remaining: usize,
     /// There might be the case where a yielded transactions is invalid, this will track it.
     pub(crate) invalid: FxHashSet<SenderId>,
     /// Used to receive any new pending transactions that have been added to the pool after this
@@ -120,6 +139,45 @@ pub struct BestTransactions<T: TransactionOrdering> {
 }
 
 impl<T: TransactionOrdering> BestTransactions<T> {
+    /// Creates a new [`BestTransactions`] snapshot iterator.
+    pub(crate) fn new(
+        dependents: OrdMap<TransactionId, DependentTx<T>>,
+        snapshot_base_fee: u64,
+        non_local_cursor: ChunkedRevCursor<T>,
+        local_cursor: ChunkedRevCursor<T>,
+        remaining: usize,
+        new_transaction_receiver: Receiver<PendingTransaction<T>>,
+    ) -> Self {
+        Self {
+            dependents,
+            snapshot_base_fee,
+            overlay_by_id: Default::default(),
+            non_local_cursor,
+            local_cursor,
+            live_independent: Default::default(),
+            remaining_snapshot_indep: None,
+            yielded_dependents: Default::default(),
+            remaining,
+            invalid: Default::default(),
+            new_transaction_receiver: Some(new_transaction_receiver),
+            last_priority: None,
+            skip_blobs: false,
+            allow_updates_out_of_order: false,
+        }
+    }
+
+    /// Inserts an unlocked transaction into this iterator (used by
+    /// `PendingPool::best_with_unlocked_and_attributes`).
+    pub(crate) fn insert_unlocked(&mut self, tx: PendingTransaction<T>) {
+        let tx_id = *tx.transaction.id();
+        if !self.has_unyielded_ancestor(&tx_id) {
+            self.live_independent.insert(tx.clone());
+        }
+        if self.overlay_by_id.insert(tx_id, tx).is_none() {
+            self.remaining += 1;
+        }
+    }
+
     /// Mark the transaction and its descendants as invalid.
     pub(crate) fn mark_invalid(
         &mut self,
@@ -129,12 +187,58 @@ impl<T: TransactionOrdering> BestTransactions<T> {
         self.invalid.insert(tx.sender_id());
     }
 
-    /// Returns the ancestor the given transaction, the transaction with `nonce - 1`.
-    ///
-    /// Note: for a transaction with nonce higher than the current on chain nonce this will always
-    /// return an ancestor since all transactions in this pool are gapless.
-    pub(crate) fn ancestor(&self, id: &TransactionId) -> Option<&PendingTransaction<T>> {
-        self.all.get(&id.unchecked_ancestor()?)
+    /// Returns whether the immediate ancestor (`nonce - 1`) of `id` is still unyielded in this
+    /// iterator.
+    fn has_unyielded_ancestor(&mut self, id: &TransactionId) -> bool {
+        let Some(anc) = id.unchecked_ancestor() else { return false };
+
+        if !self.overlay_by_id.is_empty() && self.overlay_by_id.contains_key(&anc) {
+            return true
+        }
+        if !self.dependents.is_empty() &&
+            self.dependents.contains_key(&anc) &&
+            !self.yielded_dependents.contains(&anc)
+        {
+            return true
+        }
+        if !self.non_local_cursor.is_empty() || !self.local_cursor.is_empty() {
+            let map = self.remaining_snapshot_indep.get_or_insert_with(|| {
+                let mut map = FxHashMap::default();
+                self.non_local_cursor.for_each_remaining(|tx| {
+                    map.insert(tx.transaction.sender_id(), tx.transaction.nonce());
+                });
+                self.local_cursor.for_each_remaining(|tx| {
+                    map.insert(tx.transaction.sender_id(), tx.transaction.nonce());
+                });
+                map
+            });
+            if map.get(&anc.sender) == Some(&anc.nonce) {
+                return true
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    fn independent_len(&self) -> usize {
+        self.non_local_cursor.remaining_len() +
+            self.local_cursor.remaining_len() +
+            self.live_independent.len()
+    }
+
+    #[cfg(test)]
+    fn contains_id(&self, id: &TransactionId) -> bool {
+        self.overlay_by_id.contains_key(id) ||
+            (self.dependents.contains_key(id) && !self.yielded_dependents.contains(id)) ||
+            self.non_local_cursor.contains_id(id) ||
+            self.local_cursor.contains_id(id)
+    }
+
+    #[cfg(test)]
+    fn contains_independent(&self, tx: &PendingTransaction<T>) -> bool {
+        self.live_independent.contains(tx) ||
+            self.non_local_cursor.contains_tx(tx) ||
+            self.local_cursor.contains_tx(tx)
     }
 
     /// Non-blocking read on the new pending transactions subscription channel
@@ -169,36 +273,103 @@ impl<T: TransactionOrdering> BestTransactions<T> {
         }
     }
 
-    /// Removes the currently best independent transaction from the independent set and the total
-    /// set.
+    /// Removes the currently best independent transaction from the iterator.
     fn pop_best(&mut self) -> Option<PendingTransaction<T>> {
-        self.independent.pop_last().inspect(|best| {
-            self.all.remove(best.transaction.id());
-        })
+        // Fast path: only non-local snapshot transactions remain.
+        if self.local_cursor.is_empty() && self.live_independent.is_empty() {
+            let best = self.non_local_cursor.pop()?;
+            if let Some(map) = &mut self.remaining_snapshot_indep {
+                map.remove(&best.transaction.sender_id());
+            }
+            self.remaining = self.remaining.saturating_sub(1);
+            return Some(best)
+        }
+
+        let mut best_src: Option<u8> = None;
+        let mut best_key: Option<(&Priority<T::PriorityValue>, u64)> = None;
+
+        let is_better = |cand: (&Priority<T::PriorityValue>, u64),
+                         cur: (&Priority<T::PriorityValue>, u64)| {
+            cand.0.cmp(cur.0).then_with(|| cur.1.cmp(&cand.1)) == std::cmp::Ordering::Greater
+        };
+
+        if let Some(key) = self.non_local_cursor.peek_key() {
+            best_src = Some(0);
+            best_key = Some(key);
+        }
+        if let Some(key) = self.local_cursor.peek_key() &&
+            best_key.is_none_or(|b| is_better(key, b))
+        {
+            best_src = Some(1);
+            best_key = Some(key);
+        }
+        if let Some(tx) = self.live_independent.last() &&
+            best_key.is_none_or(|b| is_better((&tx.priority, tx.submission_id), b))
+        {
+            best_src = Some(2);
+        }
+
+        let best = match best_src? {
+            0 => {
+                let tx = self.non_local_cursor.pop().expect("peeked");
+                if let Some(map) = &mut self.remaining_snapshot_indep {
+                    map.remove(&tx.transaction.sender_id());
+                }
+                tx
+            }
+            1 => {
+                let tx = self.local_cursor.pop().expect("peeked");
+                if let Some(map) = &mut self.remaining_snapshot_indep {
+                    map.remove(&tx.transaction.sender_id());
+                }
+                tx
+            }
+            2 => {
+                let tx = self.live_independent.pop_last().expect("peeked");
+                let tx_id = *tx.transaction.id();
+                if !self.overlay_by_id.is_empty() {
+                    self.overlay_by_id.remove(&tx_id);
+                }
+                if !self.dependents.is_empty() && self.new_transaction_receiver.is_some() {
+                    self.yielded_dependents.insert(tx_id);
+                }
+                tx
+            }
+            _ => unreachable!(),
+        };
+
+        self.remaining = self.remaining.saturating_sub(1);
+        Some(best)
     }
 
     /// Checks for new transactions that have come into the `PendingPool` after this iterator was
     /// created and inserts them
     fn add_new_transactions(&mut self) {
+        if self.new_transaction_receiver.is_none() {
+            return
+        }
         for _ in 0..MAX_NEW_TRANSACTIONS_PER_BATCH {
             if let Some(pending_tx) = self.try_recv() {
-                //  same logic as PendingPool::add_transaction/PendingPool::best_with_unlocked
-
+                // same logic as PendingPool::add_transaction/PendingPool::best_with_unlocked
                 match pending_tx {
                     IncomingTransaction::Process(tx) => {
                         let tx_id = *tx.transaction.id();
-                        if self.ancestor(&tx_id).is_none() {
-                            self.independent.insert(tx.clone());
+                        if !self.has_unyielded_ancestor(&tx_id) {
+                            self.live_independent.insert(tx.clone());
                         }
-                        self.all.insert(tx_id, tx);
+                        if self.overlay_by_id.insert(tx_id, tx).is_none() {
+                            self.remaining += 1;
+                        }
                     }
                     IncomingTransaction::Stash(tx) => {
                         let tx_id = *tx.transaction.id();
-                        self.all.insert(tx_id, tx);
+                        if self.overlay_by_id.insert(tx_id, tx).is_none() {
+                            self.remaining += 1;
+                        }
                     }
                 }
             } else {
-                break;
+                break
             }
         }
     }
@@ -225,8 +396,16 @@ impl<T: TransactionOrdering> BestTransactions<T> {
             }
 
             // Insert transactions that just got unlocked.
-            if let Some(unlocked) = self.all.get(&best.unlocks()) {
-                self.independent.insert(unlocked.clone());
+            if !self.overlay_by_id.is_empty() || !self.dependents.is_empty() {
+                let unlocks = best.unlocks();
+                let unlocked = self.overlay_by_id.get(&unlocks).cloned().or_else(|| {
+                    self.dependents
+                        .get(&unlocks)
+                        .map(|dep| dep.effective_tx(self.snapshot_base_fee))
+                });
+                if let Some(unlocked) = unlocked {
+                    self.live_independent.insert(unlocked);
+                }
             }
 
             if self.skip_blobs && best.transaction.is_eip4844() {
@@ -306,7 +485,7 @@ impl<T: TransactionOrdering> Iterator for BestTransactions<T> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, self.new_transaction_receiver.is_none().then_some(self.all.len()))
+        (0, self.new_transaction_receiver.is_none().then_some(self.remaining))
     }
 }
 
@@ -505,12 +684,12 @@ mod tests {
         }
 
         let mut best = pool.best();
-        assert_eq!(best.all.len(), num_tx as usize);
-        assert_eq!(best.independent.len(), 1);
+        assert_eq!(best.remaining, num_tx as usize);
+        assert_eq!(best.independent_len(), 1);
 
         // check tx are returned in order
         for nonce in 0..num_tx {
-            assert_eq!(best.independent.len(), 1);
+            assert_eq!(best.independent_len(), 1);
             let tx = best.next().unwrap();
             assert_eq!(tx.nonce(), nonce);
         }
@@ -617,9 +796,9 @@ mod tests {
         let mut best = pool.best();
 
         // mark the first tx as invalid
-        let invalid = best.independent.iter().next().unwrap();
+        let invalid = best.non_local_cursor.peek().unwrap().transaction.clone();
         best.mark_invalid(
-            &invalid.transaction.clone(),
+            &invalid,
             InvalidPoolTransactionError::Consensus(InvalidTransactionError::TxTypeNotSupported),
         );
 
@@ -850,13 +1029,13 @@ mod tests {
         // Add new transactions to the iterator
         best.add_new_transactions();
 
-        // Verify that the new transaction has been added to the 'all' map
-        assert_eq!(best.all.len(), 6);
-        assert!(best.all.contains_key(valid_new_tx.id()));
+        // Verify that the new transaction has been added
+        assert_eq!(best.remaining, 6);
+        assert!(best.contains_id(valid_new_tx.id()));
 
-        // Verify that the new transaction has been added to the 'independent' set
-        assert_eq!(best.independent.len(), 2);
-        assert!(best.independent.contains(&pending_tx));
+        // Verify that the new transaction has been added to the independent set
+        assert_eq!(best.independent_len(), 2);
+        assert!(best.contains_independent(&pending_tx));
     }
 
     #[test]
@@ -897,13 +1076,13 @@ mod tests {
         // Add new transactions to the iterator
         best.add_new_transactions();
 
-        // Verify that the new transaction has been added to the 'all' map
-        assert_eq!(best.all.len(), 6);
-        assert!(best.all.contains_key(valid_new_tx1.id()));
+        // Verify that the new transaction has been added
+        assert_eq!(best.remaining, 6);
+        assert!(best.contains_id(valid_new_tx1.id()));
 
-        // Verify that the new transaction has been added to the 'independent' set
-        assert_eq!(best.independent.len(), 2);
-        assert!(best.independent.contains(&pending_tx1));
+        // Verify that the new transaction has been added to the independent set
+        assert_eq!(best.independent_len(), 2);
+        assert!(best.contains_independent(&pending_tx1));
 
         // Attempt to add a new transaction with a different nonce (not a duplicate)
         let base_tx2 = base_tx1.with_nonce(6);
@@ -920,13 +1099,13 @@ mod tests {
         // Add new transactions to the iterator
         best.add_new_transactions();
 
-        // Verify that the new transaction has been added to 'all'
-        assert_eq!(best.all.len(), 7);
-        assert!(best.all.contains_key(valid_new_tx2.id()));
+        // Verify that the new transaction has been added
+        assert_eq!(best.remaining, 7);
+        assert!(best.contains_id(valid_new_tx2.id()));
 
-        // Verify that the new transaction has not been added to the 'independent' set
-        assert_eq!(best.independent.len(), 2);
-        assert!(!best.independent.contains(&pending_tx2));
+        // Verify that the new transaction has not been added to the independent set
+        assert_eq!(best.independent_len(), 2);
+        assert!(!best.contains_independent(&pending_tx2));
     }
 
     #[test]

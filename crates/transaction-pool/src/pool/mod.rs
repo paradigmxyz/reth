@@ -129,6 +129,7 @@ mod blob;
 pub mod listener;
 mod parked;
 pub mod pending;
+mod priority_index;
 pub mod size;
 pub(crate) mod state;
 pub mod txpool;

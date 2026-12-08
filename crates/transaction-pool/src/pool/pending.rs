@@ -4,17 +4,17 @@ use crate::{
     identifier::{SenderId, TransactionId},
     pool::{
         best::{BestTransactions, BestTransactionsWithFees},
+        priority_index::{cmp_effective_asc, SegmentedIter, TwoRegimePrioritySet},
         size::SizeTracker,
     },
     LocalTransactionConfig, Priority, SubPoolLimit, TransactionOrdering, ValidPoolTransaction,
 };
 use imbl::OrdMap;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     cmp::Ordering,
-    collections::{btree_set, hash_map::Entry, BTreeSet},
-    iter::Peekable,
-    ops::Bound::{Excluded, Included, Unbounded},
+    collections::hash_map::Entry,
+    ops::Bound::{Excluded, Included},
     sync::Arc,
 };
 use tokio::sync::broadcast;
@@ -37,22 +37,29 @@ pub struct PendingPool<T: TransactionOrdering> {
     ///
     /// This way we can determine when transactions were submitted to the pool.
     submission_id: u64,
-    /// _All_ Transactions that are currently inside the pool grouped by their identifier.
-    by_id: OrdMap<TransactionId, PendingTransaction<T>>,
-    /// The highest nonce transactions for each sender - like the `independent` set, but the
-    /// highest instead of lowest nonce.
-    highest_nonces: FxHashMap<SenderId, PendingTransaction<T>>,
-    /// The values of `highest_nonces`, ordered from worst to best.
-    ///
-    /// This is the order in which [`Self::remove_to_limit`] removes transactions. `None` means
-    /// that it is not built. [`Self::remove_to_limit`] builds it and every later change of
-    /// `highest_nonces` updates it. A fee update that rebuilds the pool drops it, and so does
-    /// [`Self::clear_highest_nonces_by_priority`]. A pool that stays within its limit never
-    /// builds it.
-    highest_nonces_by_priority: Option<HighestNoncesByPriority<T>>,
-    /// Independent transactions that can be included directly and don't require other
-    /// transactions.
-    independent_transactions: FxHashMap<SenderId, PendingTransaction<T>>,
+    /// Per-sender head state: the lowest-nonce (independent) transaction and, when a sender has
+    /// more than one pending transaction, its highest-nonce transaction.
+    senders: FxHashMap<SenderId, SenderPending<T>>,
+    /// Dependent transactions (`nonce > sender.independent.nonce`), stored in an [`OrdMap`] for
+    /// O(1) copy-on-write snapshots in [`BestTransactions`]. Empty for single-tx-per-sender pools.
+    /// Dependent transactions (`nonce > sender.independent.nonce`), keyed by `(sender, nonce)`.
+    /// Empty for single-tx-per-sender pools; cloned in O(1) by [`BestTransactions`].
+    dependents: OrdMap<TransactionId, DependentTx<T>>,
+    /// Non-local independent transactions ordered ascending (worst to best).
+    non_local_independent: TwoRegimePrioritySet<T>,
+    /// Local independent transactions ordered ascending (worst to best).
+    local_independent: TwoRegimePrioritySet<T>,
+    /// Highest-nonce transactions of multi-tx non-local senders, ordered ascending.
+    multi_tx_highest_non_local: TwoRegimePrioritySet<T>,
+    /// Highest-nonce transactions of multi-tx local senders, ordered ascending.
+    multi_tx_highest_local: TwoRegimePrioritySet<T>,
+    /// Active EIP-4844 transactions in this subpool, enabling O(blobs) blob-fee updates.
+    pending_blobs: FxHashSet<TransactionId>,
+    /// Highest base fee seen since the last [`Self::update_base_fee`], used with
+    /// [`TransactionOrdering::priority_invariant_up_to_base_fee`] to skip uncapped transactions.
+    max_seen_base_fee: u64,
+    /// Active base fee for the capped regime in [`TwoRegimePrioritySet`].
+    current_base_fee: u64,
     /// Keeps track of the size of this pool.
     ///
     /// See also [`reth_primitives_traits::InMemorySize::size`].
@@ -62,6 +69,31 @@ pub struct PendingPool<T: TransactionOrdering> {
     new_transaction_notifier: broadcast::Sender<PendingTransaction<T>>,
     /// Which transactions count as local, which `truncate_pool` removes last.
     local_transactions_config: Arc<LocalTransactionConfig>,
+}
+
+/// Per-sender endpoints in a [`PendingPool`].
+#[derive(Debug, Clone)]
+struct SenderPending<T: TransactionOrdering> {
+    /// Lowest-nonce (independent) transaction for this sender.
+    independent: PendingTransaction<T>,
+    /// Highest-nonce transaction for this sender when it has more than one pending transaction.
+    /// When `None`, `independent` is also the sender's highest-nonce transaction.
+    highest: Option<PendingTransaction<T>>,
+    /// Whether `independent` currently lives in the `capped` regime of [`TwoRegimePrioritySet`].
+    independent_capped: bool,
+    /// Whether `highest` currently lives in the `capped` regime of `multi_tx_highest_*`.
+    highest_capped: bool,
+}
+
+#[cfg(test)]
+impl<T: TransactionOrdering> SenderPending<T> {
+    /// Returns the sender's highest-nonce pending transaction.
+    const fn highest(&self) -> &PendingTransaction<T> {
+        match &self.highest {
+            Some(tx) => tx,
+            None => &self.independent,
+        }
+    }
 }
 
 // === impl PendingPool ===
@@ -78,10 +110,15 @@ impl<T: TransactionOrdering> PendingPool<T> {
         Self {
             ordering,
             submission_id: 0,
-            by_id: Default::default(),
-            independent_transactions: Default::default(),
-            highest_nonces: Default::default(),
-            highest_nonces_by_priority: Default::default(),
+            senders: Default::default(),
+            dependents: Default::default(),
+            non_local_independent: Default::default(),
+            local_independent: Default::default(),
+            multi_tx_highest_non_local: Default::default(),
+            multi_tx_highest_local: Default::default(),
+            pending_blobs: FxHashSet::default(),
+            max_seen_base_fee: 0,
+            current_base_fee: 0,
             size_of: Default::default(),
             new_transaction_notifier,
             local_transactions_config: Default::default(),
@@ -93,23 +130,107 @@ impl<T: TransactionOrdering> PendingPool<T> {
     /// By default, only transactions with a local origin are.
     pub fn with_local_transactions_config(mut self, config: Arc<LocalTransactionConfig>) -> Self {
         self.local_transactions_config = config;
-        // The eviction order splits transactions by the old config.
-        self.clear_highest_nonces_by_priority();
+        if !self.senders.is_empty() {
+            let mut non_local_indep = TwoRegimePrioritySet::default();
+            let mut local_indep = TwoRegimePrioritySet::default();
+            let mut multi_non_local = TwoRegimePrioritySet::default();
+            let mut multi_local = TwoRegimePrioritySet::default();
+
+            for entry in self.senders.values_mut() {
+                let mut tx = entry.independent.clone();
+                if entry.independent_capped {
+                    tx.priority =
+                        self.ordering.priority(&tx.transaction.transaction, self.current_base_fee);
+                    entry.independent.priority = tx.priority.clone();
+                }
+                let is_local = tx.is_local(&self.local_transactions_config);
+                let target = if is_local { &mut local_indep } else { &mut non_local_indep };
+                entry.independent_capped =
+                    target.insert(tx, &self.ordering, self.current_base_fee, self.current_base_fee);
+                if let Some(highest) = &mut entry.highest {
+                    if entry.highest_capped {
+                        highest.priority = self
+                            .ordering
+                            .priority(&highest.transaction.transaction, self.current_base_fee);
+                    }
+                    let target = if highest.is_local(&self.local_transactions_config) {
+                        &mut multi_local
+                    } else {
+                        &mut multi_non_local
+                    };
+                    entry.highest_capped = target.insert(
+                        highest.clone(),
+                        &self.ordering,
+                        self.current_base_fee,
+                        self.current_base_fee,
+                    );
+                }
+            }
+
+            self.non_local_independent = non_local_indep;
+            self.local_independent = local_indep;
+            self.multi_tx_highest_non_local = multi_non_local;
+            self.multi_tx_highest_local = multi_local;
+        }
         self
     }
 
-    /// Clear all transactions from the pool without resetting other values.
-    /// Used for atomic reordering during basefee update.
-    ///
-    /// # Returns
-    ///
-    /// Returns all transactions by id.
-    fn clear_transactions(&mut self) -> OrdMap<TransactionId, PendingTransaction<T>> {
-        self.independent_transactions.clear();
-        self.highest_nonces.clear();
-        self.highest_nonces_by_priority = None;
-        self.size_of.reset();
-        std::mem::take(&mut self.by_id)
+    /// Inserts `tx` into the local or non-local independent priority set.
+    fn insert_independent_priority(&mut self, tx: PendingTransaction<T>, base_fee: u64) -> bool {
+        if tx.is_local(&self.local_transactions_config) {
+            self.local_independent.insert(tx, &self.ordering, base_fee, self.current_base_fee)
+        } else {
+            self.non_local_independent.insert(tx, &self.ordering, base_fee, self.current_base_fee)
+        }
+    }
+
+    /// Removes `tx` from the local or non-local independent priority set.
+    fn remove_independent_priority(&mut self, tx: &PendingTransaction<T>, is_capped: bool) {
+        if tx.is_local(&self.local_transactions_config) {
+            self.local_independent.remove(tx, is_capped);
+        } else {
+            self.non_local_independent.remove(tx, is_capped);
+        }
+    }
+
+    /// Inserts `tx` into the local or non-local multi-tx highest-nonce set, returning `is_capped`.
+    fn insert_multi_highest(&mut self, tx: PendingTransaction<T>, base_fee: u64) -> bool {
+        if tx.is_local(&self.local_transactions_config) {
+            self.multi_tx_highest_local.insert(tx, &self.ordering, base_fee, self.current_base_fee)
+        } else {
+            self.multi_tx_highest_non_local.insert(
+                tx,
+                &self.ordering,
+                base_fee,
+                self.current_base_fee,
+            )
+        }
+    }
+
+    /// Removes `tx` from the local or non-local multi-tx highest-nonce set.
+    fn remove_multi_highest(&mut self, tx: &PendingTransaction<T>, is_capped: bool) {
+        if tx.is_local(&self.local_transactions_config) {
+            self.multi_tx_highest_local.remove(tx, is_capped);
+        } else {
+            self.multi_tx_highest_non_local.remove(tx, is_capped);
+        }
+    }
+
+    /// Builds a [`DependentTx`] with two-regime classification at `self.current_base_fee`.
+    fn make_dependent(&self, mut tx: PendingTransaction<T>, tx_base_fee: u64) -> DependentTx<T> {
+        let kink = self.ordering.priority_invariant_up_to_base_fee(&tx.transaction.transaction);
+        if tx_base_fee == self.current_base_fee &&
+            tx.transaction.max_fee_per_gas() >= self.current_base_fee as u128 &&
+            let Some(cap_prio) = self.ordering.capped_priority(&tx.transaction.transaction)
+        {
+            if kink > 0 && kink >= self.current_base_fee {
+                return DependentTx { tx, kink, is_capped: false }
+            }
+            tx.priority = cap_prio;
+            return DependentTx { tx, kink, is_capped: true }
+        }
+        let eff_kink = if tx_base_fee == self.current_base_fee { kink } else { 0 };
+        DependentTx { tx, kink: eff_kink, is_capped: false }
     }
 
     /// Returns an iterator over all transactions that are _currently_ ready.
@@ -131,15 +252,14 @@ impl<T: TransactionOrdering> PendingPool<T> {
     /// which case the transaction's subgraph is also automatically marked invalid, See (1.).
     /// Invalid transactions are skipped.
     pub fn best(&self) -> BestTransactions<T> {
-        BestTransactions {
-            all: self.by_id.clone(),
-            independent: self.independent_transactions.values().cloned().collect(),
-            invalid: Default::default(),
-            new_transaction_receiver: Some(self.new_transaction_notifier.subscribe()),
-            last_priority: None,
-            skip_blobs: false,
-            allow_updates_out_of_order: false,
-        }
+        BestTransactions::new(
+            self.dependents.clone(),
+            self.current_base_fee,
+            self.non_local_independent.rev_cursor(self.current_base_fee),
+            self.local_independent.rev_cursor(self.current_base_fee),
+            self.len(),
+            self.new_transaction_notifier.subscribe(),
+        )
     }
 
     /// Same as `best` but only returns transactions that satisfy the given basefee and blobfee.
@@ -169,14 +289,10 @@ impl<T: TransactionOrdering> PendingPool<T> {
     ) -> BestTransactionsWithFees<T> {
         let mut best = self.best();
         for (submission_id, tx) in (self.submission_id + 1..).zip(unlocked) {
-            debug_assert!(!best.all.contains_key(tx.id()), "transaction already included");
+            debug_assert!(!self.contains(tx.id()), "transaction already included");
             let priority = self.ordering.priority(&tx.transaction, base_fee);
-            let tx_id = *tx.id();
             let transaction = PendingTransaction { submission_id, transaction: tx, priority };
-            if best.ancestor(&tx_id).is_none() {
-                best.independent.insert(transaction.clone());
-            }
-            best.all.insert(tx_id, transaction);
+            best.insert_unlocked(transaction);
         }
 
         BestTransactionsWithFees { best, base_fee, base_fee_per_blob_gas }
@@ -186,7 +302,13 @@ impl<T: TransactionOrdering> PendingPool<T> {
     pub(crate) fn all(
         &self,
     ) -> impl ExactSizeIterator<Item = Arc<ValidPoolTransaction<T::Transaction>>> + '_ {
-        self.by_id.values().map(|tx| tx.transaction.clone())
+        let len = self.len();
+        let iter = self
+            .senders
+            .values()
+            .map(|entry| entry.independent.transaction.clone())
+            .chain(self.dependents.values().map(|dep| dep.tx.transaction.clone()));
+        ExactLenIter { iter, len }
     }
 
     /// Updates the pool with the new blob fee. Removes
@@ -202,49 +324,47 @@ impl<T: TransactionOrdering> PendingPool<T> {
         &mut self,
         blob_fee: u128,
     ) -> Vec<Arc<ValidPoolTransaction<T::Transaction>>> {
-        let priced_out = |tx: &PendingTransaction<T>| {
-            tx.transaction.is_eip4844() && tx.transaction.max_fee_per_blob_gas() < Some(blob_fee)
-        };
-        // The blob fee does not order the pool, so the pool only changes if a transaction no
-        // longer satisfies the fee.
-        if !self.by_id.values().any(priced_out) {
+        if self.pending_blobs.is_empty() {
             return Vec::new()
         }
 
-        // Create a collection for removed transactions.
-        let mut removed = Vec::new();
-
-        // Drain and iterate over all transactions.
-        let mut transactions_iter = self.clear_transactions().into_iter().peekable();
-        let mut highest: Option<TransactionId> = None;
-        while let Some((id, tx)) = transactions_iter.next() {
-            self.flush_highest_nonce(&mut highest, Some(id.sender));
-            if priced_out(&tx) {
-                // Add this tx to the removed collection since it no longer satisfies the blob fee
-                // condition. Decrease the total pool size.
-                removed.push(Arc::clone(&tx.transaction));
-
-                // Remove all dependent transactions. Draining the rest of the sender here is what
-                // keeps the tracked `highest` correct, see `flush_highest_nonce`.
-                'this: while let Some((next_id, next_tx)) = transactions_iter.peek() {
-                    if next_id.sender != id.sender {
-                        break 'this
-                    }
-                    removed.push(Arc::clone(&next_tx.transaction));
-                    transactions_iter.next();
-                }
-            } else {
-                self.size_of += tx.transaction.size();
-                if highest.is_none() {
-                    // first kept transaction of this sender, hence the independent one
-                    self.independent_transactions.insert(id.sender, tx.clone());
-                }
-                highest = Some(id);
-                self.by_id.insert(id, tx);
+        let mut priced_out_ids = Vec::new();
+        for id in &self.pending_blobs {
+            if let Some(tx) = self.get(id) &&
+                tx.transaction.max_fee_per_blob_gas() < Some(blob_fee)
+            {
+                priced_out_ids.push(*id);
             }
         }
-        self.flush_highest_nonce(&mut highest, None);
+        if priced_out_ids.is_empty() {
+            return Vec::new()
+        }
 
+        // Process lowest nonce per sender first so removing an earlier tx cascades to descendants.
+        priced_out_ids.sort_unstable();
+        let mut removed = Vec::new();
+        for id in priced_out_ids {
+            let Some((indep, is_capped)) =
+                self.senders.get(&id.sender).map(|e| (e.independent.clone(), e.independent_capped))
+            else {
+                continue
+            };
+            if indep.transaction.nonce() == id.nonce {
+                self.remove_independent_priority(&indep, is_capped);
+                self.remove_sender_all(id.sender, &mut removed);
+            } else if self.dependents.contains_key(&id) {
+                let to_remove: Vec<TransactionId> = self
+                    .dependents
+                    .range(id..=TransactionId::new(id.sender, u64::MAX))
+                    .map(|(k, _)| *k)
+                    .collect();
+                for rem_id in to_remove {
+                    if let Some(tx) = self.remove_transaction(&rem_id) {
+                        removed.push(tx);
+                    }
+                }
+            }
+        }
         removed
     }
 
@@ -261,95 +381,224 @@ impl<T: TransactionOrdering> PendingPool<T> {
         &mut self,
         base_fee: u64,
     ) -> Vec<Arc<ValidPoolTransaction<T::Transaction>>> {
-        // Create a collection for removed transactions.
         let mut removed = Vec::new();
+        let mut removed_senders = Vec::new();
+        let old_base_fee = self.current_base_fee;
+        let max_seen_base_fee = self.max_seen_base_fee;
+        let ordering = &self.ordering;
+        let senders = &mut self.senders;
 
-        // Drain and iterate over all transactions.
-        let mut transactions_iter = self.clear_transactions().into_iter().peekable();
-        let mut highest: Option<TransactionId> = None;
-        while let Some((id, mut tx)) = transactions_iter.next() {
-            self.flush_highest_nonce(&mut highest, Some(id.sender));
-            if tx.transaction.max_fee_per_gas() < base_fee as u128 {
-                // Add this tx to the removed collection since it no longer satisfies the base fee
-                // condition. Decrease the total pool size.
-                removed.push(Arc::clone(&tx.transaction));
-
-                // Remove all dependent transactions. Draining the rest of the sender here is what
-                // keeps the tracked `highest` correct, see `flush_highest_nonce`.
-                'this: while let Some((next_id, next_tx)) = transactions_iter.peek() {
-                    if next_id.sender != id.sender {
-                        break 'this
+        for set in [&mut self.non_local_independent, &mut self.local_independent] {
+            set.update_base_fee(
+                old_base_fee,
+                base_fee,
+                max_seen_base_fee,
+                ordering,
+                &mut removed_senders,
+                |sender, new_prio, is_capped| {
+                    if let Some(entry) = senders.get_mut(&sender) {
+                        if let Some(prio) = new_prio {
+                            entry.independent.priority = prio;
+                        }
+                        entry.independent_capped = is_capped;
                     }
-                    removed.push(Arc::clone(&next_tx.transaction));
-                    transactions_iter.next();
-                }
-            } else {
-                // Re-insert the transaction with new priority.
-                tx.priority = self.ordering.priority(&tx.transaction.transaction, base_fee);
-
-                self.size_of += tx.transaction.size();
-                if highest.is_none() {
-                    // first kept transaction of this sender, hence the independent one
-                    self.independent_transactions.insert(id.sender, tx.clone());
-                }
-                highest = Some(id);
-                self.by_id.insert(id, tx);
-            }
+                },
+            );
         }
-        self.flush_highest_nonce(&mut highest, None);
 
+        for sender in removed_senders {
+            self.remove_sender_all(sender, &mut removed);
+        }
+
+        self.current_base_fee = base_fee;
+        self.max_seen_base_fee = base_fee;
+        if !self.dependents.is_empty() {
+            self.update_dependents_base_fee(base_fee, &mut removed);
+        }
         removed
     }
 
-    /// Writes the transaction tracked by a rebuild loop (`update_base_fee`, `update_blob_fee`) to
-    /// `highest_nonces` if the loop has moved on to `next_sender`.
-    ///
-    /// The pool is drained in ascending `(sender, nonce)` order, so the highest kept nonce of a
-    /// sender is only known once the drain reaches the next sender or the end of the pool. This
-    /// relies on the loops removing all remaining transactions of a sender once one of them no
-    /// longer satisfies the fee, otherwise the tracked transaction would not be the highest kept
-    /// one.
-    fn flush_highest_nonce(
+    /// Removes a sender's independent transaction (already removed from its priority set) and all
+    /// of its dependent transactions, appending all removed transactions to `removed`.
+    fn remove_sender_all(
         &mut self,
-        tracked: &mut Option<TransactionId>,
-        next_sender: Option<SenderId>,
+        sender: SenderId,
+        removed: &mut Vec<Arc<ValidPoolTransaction<T::Transaction>>>,
     ) {
-        if let Some(id) = tracked.take_if(|id| Some(id.sender) != next_sender) &&
-            let Some(tx) = self.by_id.get(&id).cloned()
-        {
-            self.highest_nonces.insert(id.sender, tx);
+        let Some(entry) = self.senders.remove(&sender) else { return };
+        self.decrement_tracking(&entry.independent.transaction);
+        removed.push(entry.independent.transaction);
+
+        if let Some(highest) = entry.highest {
+            self.remove_multi_highest(&highest, entry.highest_capped);
+            let dep_ids: Vec<TransactionId> = self
+                .dependents
+                .range((sender.start_bound(), Included(TransactionId::new(sender, u64::MAX))))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in dep_ids {
+                if let Some(dep) = self.dependents.remove(&id) {
+                    self.decrement_tracking(&dep.tx.transaction);
+                    removed.push(dep.tx.transaction);
+                }
+            }
         }
     }
 
-    /// Updates the independent transaction and highest nonces set, assuming the given transaction
-    /// is being _added_ to the pool.
-    fn update_independents_and_highest_nonces(&mut self, tx: &PendingTransaction<T>) {
-        match self.highest_nonces.entry(tx.transaction.sender_id()) {
-            Entry::Occupied(mut entry) => {
-                if entry.get().transaction.nonce() < tx.transaction.nonce() {
-                    if let Some(index) = &mut self.highest_nonces_by_priority {
-                        index.remove(entry.get(), &self.local_transactions_config);
-                        index.insert(tx.clone(), &self.local_transactions_config);
-                    }
-                    *entry.get_mut() = tx.clone();
+    /// Updates `self.dependents` and `multi_tx_highest_*` for a new `base_fee`, pruning priced-out
+    /// dependents and their higher-nonce siblings while touching only changed entries in two-regime
+    /// mode.
+    fn update_dependents_base_fee(
+        &mut self,
+        base_fee: u64,
+        removed: &mut Vec<Arc<ValidPoolTransaction<T::Transaction>>>,
+    ) {
+        if self.ordering.capped_base_fee_cutoff(base_fee).is_some() {
+            // Two-regime fast path: read-only scan skips all unchanged uncapped and already-capped
+            // dependents without path-copying `imbl::OrdMap`.
+            let mut to_remove: Vec<TransactionId> = Vec::new();
+            let mut to_flip: Vec<(TransactionId, bool)> = Vec::new();
+            let mut skip_sender: Option<SenderId> = None;
+
+            for (&id, dep) in &self.dependents {
+                if skip_sender == Some(id.sender) {
+                    to_remove.push(id);
+                    continue
+                }
+                if dep.tx.transaction.max_fee_per_gas() < base_fee as u128 {
+                    skip_sender = Some(id.sender);
+                    to_remove.push(id);
+                } else if !dep.is_capped && (dep.kink == 0 || dep.kink < base_fee) {
+                    to_flip.push((id, true));
+                } else if dep.is_capped && dep.kink > 0 && dep.kink >= base_fee {
+                    to_flip.push((id, false));
                 }
             }
-            Entry::Vacant(entry) => {
-                if let Some(index) = &mut self.highest_nonces_by_priority {
-                    index.insert(tx.clone(), &self.local_transactions_config);
+
+            // Remove priced-out dependents in reverse order so each sender's highest is updated
+            // cleanly when its tail is pruned.
+            let mut affected_senders: Vec<SenderId> = Vec::new();
+            for id in to_remove {
+                if let Some(dep) = self.dependents.remove(&id) {
+                    self.decrement_tracking(&dep.tx.transaction);
+                    removed.push(dep.tx.transaction);
+                    if affected_senders.last() != Some(&id.sender) {
+                        affected_senders.push(id.sender);
+                    }
                 }
-                entry.insert(tx.clone());
+            }
+
+            // Reconcile regime and priority only for the small set of kink-crossing dependents.
+            for (id, _) in to_flip {
+                if let Some(mut dep) = self.dependents.get(&id).cloned() {
+                    let real_kink = if dep.kink == 0 {
+                        self.ordering
+                            .priority_invariant_up_to_base_fee(&dep.tx.transaction.transaction)
+                    } else {
+                        dep.kink
+                    };
+                    dep.kink = real_kink;
+                    let now_capped = real_kink == 0 || real_kink < base_fee;
+                    dep.is_capped = now_capped;
+                    dep.tx.priority = if now_capped {
+                        self.ordering
+                            .capped_priority(&dep.tx.transaction.transaction)
+                            .expect("two-regime ordering provides capped_priority")
+                    } else {
+                        self.ordering.priority(&dep.tx.transaction.transaction, base_fee)
+                    };
+                    let is_highest = self
+                        .senders
+                        .get(&id.sender)
+                        .and_then(|e| e.highest.as_ref())
+                        .is_some_and(|h| h.transaction.nonce() == id.nonce);
+                    self.dependents.insert(id, dep);
+                    if is_highest {
+                        affected_senders.push(id.sender);
+                    }
+                }
+            }
+
+            if !affected_senders.is_empty() {
+                affected_senders.sort_unstable();
+                affected_senders.dedup();
+                for sender in affected_senders {
+                    let new_high = self
+                        .dependents
+                        .range((
+                            sender.start_bound(),
+                            Included(TransactionId::new(sender, u64::MAX)),
+                        ))
+                        .next_back()
+                        .map(|(_, dep)| dep.effective_tx(base_fee));
+                    self.sync_sender_highest(sender, new_high, base_fee);
+                }
+            }
+            return
+        }
+
+        // Custom-ordering fallback: recompute priorities for all dependents.
+        let old_dependents = std::mem::take(&mut self.dependents);
+        let mut iter = old_dependents.into_iter().peekable();
+        let mut current_sender: Option<SenderId> = None;
+        let mut kept_highest: Option<PendingTransaction<T>> = None;
+
+        while let Some((id, mut dep)) = iter.next() {
+            if current_sender != Some(id.sender) {
+                if let Some(prev_sender) = current_sender {
+                    self.sync_sender_highest(prev_sender, kept_highest.take(), base_fee);
+                }
+                current_sender = Some(id.sender);
+            }
+
+            if dep.tx.transaction.max_fee_per_gas() < base_fee as u128 {
+                self.decrement_tracking(&dep.tx.transaction);
+                removed.push(dep.tx.transaction);
+                while let Some((next_id, _)) = iter.peek() {
+                    if next_id.sender != id.sender {
+                        break
+                    }
+                    let (_, next_dep) = iter.next().expect("peeked");
+                    self.decrement_tracking(&next_dep.tx.transaction);
+                    removed.push(next_dep.tx.transaction);
+                }
+            } else {
+                dep.tx.priority = self.ordering.priority(&dep.tx.transaction.transaction, base_fee);
+                dep.is_capped = false;
+                kept_highest = Some(dep.tx.clone());
+                self.dependents.insert(id, dep);
             }
         }
-        match self.independent_transactions.entry(tx.transaction.sender_id()) {
-            Entry::Occupied(mut entry) => {
-                if entry.get().transaction.nonce() > tx.transaction.nonce() {
-                    *entry.get_mut() = tx.clone();
-                }
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(tx.clone());
-            }
+
+        if let Some(prev_sender) = current_sender {
+            self.sync_sender_highest(prev_sender, kept_highest.take(), base_fee);
+        }
+    }
+
+    /// Synchronizes `sender.highest` and `multi_tx_highest_*` after pruning/updating dependents.
+    fn sync_sender_highest(
+        &mut self,
+        sender: SenderId,
+        new_highest: Option<PendingTransaction<T>>,
+        base_fee: u64,
+    ) {
+        let Some(entry) = self.senders.get_mut(&sender) else { return };
+        let old_was_capped = entry.highest_capped;
+        let old_highest = std::mem::replace(&mut entry.highest, new_highest.clone());
+        if let Some(old) = old_highest {
+            self.remove_multi_highest(&old, old_was_capped);
+        }
+        let new_capped = new_highest.is_some_and(|new| self.insert_multi_highest(new, base_fee));
+        if let Some(entry) = self.senders.get_mut(&sender) {
+            entry.highest_capped = new_capped;
+        }
+    }
+
+    #[inline]
+    fn decrement_tracking(&mut self, tx: &ValidPoolTransaction<T::Transaction>) {
+        self.size_of -= tx.size();
+        if tx.is_eip4844() {
+            self.pending_blobs.remove(tx.id());
         }
     }
 
@@ -369,23 +618,111 @@ impl<T: TransactionOrdering> PendingPool<T> {
             self.get(tx.id()).unwrap().transaction
         );
 
-        // keep track of size
+        // keep track of size and blob count
         self.size_of += tx.size();
+        if tx.is_eip4844() {
+            self.pending_blobs.insert(*tx.id());
+        }
+        if self.senders.is_empty() {
+            self.current_base_fee = base_fee;
+            self.max_seen_base_fee = base_fee;
+        } else {
+            self.max_seen_base_fee = self.max_seen_base_fee.max(base_fee);
+        }
 
         let tx_id = *tx.id();
-
         let submission_id = self.next_id();
         let priority = self.ordering.priority(&tx.transaction, base_fee);
         let tx = PendingTransaction { submission_id, transaction: tx, priority };
-
-        self.update_independents_and_highest_nonces(&tx);
 
         // send the new transaction to any existing pendingpool static file iterators
         if self.new_transaction_notifier.receiver_count() > 0 {
             let _ = self.new_transaction_notifier.send(tx.clone());
         }
 
-        self.by_id.insert(tx_id, tx);
+        match self.senders.entry(tx_id.sender) {
+            Entry::Vacant(entry) => {
+                let is_capped = if tx.is_local(&self.local_transactions_config) {
+                    self.local_independent.insert(
+                        tx.clone(),
+                        &self.ordering,
+                        base_fee,
+                        self.current_base_fee,
+                    )
+                } else {
+                    self.non_local_independent.insert(
+                        tx.clone(),
+                        &self.ordering,
+                        base_fee,
+                        self.current_base_fee,
+                    )
+                };
+                entry.insert(SenderPending {
+                    independent: tx,
+                    highest: None,
+                    independent_capped: is_capped,
+                    highest_capped: false,
+                });
+            }
+            Entry::Occupied(mut entry) => {
+                let sender_entry = entry.get_mut();
+                if tx_id.nonce < sender_entry.independent.transaction.nonce() {
+                    let old_was_capped = sender_entry.independent_capped;
+                    let mut old_indep =
+                        std::mem::replace(&mut sender_entry.independent, tx.clone());
+                    if old_was_capped {
+                        old_indep.priority = self
+                            .ordering
+                            .priority(&old_indep.transaction.transaction, self.current_base_fee);
+                    }
+                    let old_id = *old_indep.transaction.id();
+                    let new_highest = sender_entry.highest.is_none();
+                    if new_highest {
+                        sender_entry.highest = Some(old_indep.clone());
+                    }
+                    self.remove_independent_priority(&old_indep, old_was_capped);
+                    let is_capped = self.insert_independent_priority(tx, base_fee);
+                    if let Some(entry) = self.senders.get_mut(&tx_id.sender) {
+                        entry.independent_capped = is_capped;
+                    }
+                    let dep_old = self.make_dependent(old_indep.clone(), self.current_base_fee);
+                    if new_highest {
+                        let hc = self.insert_multi_highest(old_indep, self.current_base_fee);
+                        if let Some(entry) = self.senders.get_mut(&tx_id.sender) {
+                            entry.highest_capped = hc;
+                        }
+                    }
+                    self.dependents.insert(old_id, dep_old);
+                } else {
+                    let old_highest_capped = sender_entry.highest_capped;
+                    let prev_highest = match &sender_entry.highest {
+                        Some(h) if h.transaction.nonce() < tx_id.nonce => {
+                            sender_entry.highest.replace(tx.clone())
+                        }
+                        None => {
+                            sender_entry.highest = Some(tx.clone());
+                            None
+                        }
+                        Some(_) => None,
+                    };
+                    let replaced_highest = sender_entry
+                        .highest
+                        .as_ref()
+                        .is_some_and(|h| h.transaction.nonce() == tx_id.nonce);
+                    let dep_tx = self.make_dependent(tx.clone(), base_fee);
+                    if let Some(prev) = prev_highest {
+                        self.remove_multi_highest(&prev, old_highest_capped);
+                    }
+                    if replaced_highest {
+                        let hc = self.insert_multi_highest(tx, base_fee);
+                        if let Some(entry) = self.senders.get_mut(&tx_id.sender) {
+                            entry.highest_capped = hc;
+                        }
+                    }
+                    self.dependents.insert(tx_id, dep_tx);
+                }
+            }
+        }
     }
 
     /// Removes the transaction from the pool.
@@ -396,60 +733,105 @@ impl<T: TransactionOrdering> PendingPool<T> {
         &mut self,
         id: &TransactionId,
     ) -> Option<Arc<ValidPoolTransaction<T::Transaction>>> {
-        if let Some(lowest) = self.independent_transactions.get(&id.sender) &&
-            lowest.transaction.nonce() == id.nonce
-        {
-            self.independent_transactions.remove(&id.sender);
-            // Mark the sender's next transaction as independent. It need not be the descendant: a
-            // canonical update can prune a mined nonce before it discards the stale lower one.
-            if let Some((_, unlocked)) = self
-                .by_id
-                .range((Excluded(*id), Included(TransactionId::new(id.sender, u64::MAX))))
-                .next()
-            {
-                self.independent_transactions.insert(id.sender, unlocked.clone());
-            }
-        }
-
-        let tx = self.by_id.remove(id)?;
-        self.size_of -= tx.transaction.size();
-
-        match self.highest_nonces.entry(id.sender) {
+        match self.senders.entry(id.sender) {
+            Entry::Vacant(_) => None,
             Entry::Occupied(mut entry) => {
-                if entry.get().transaction.nonce() == id.nonce {
-                    if let Some(index) = &mut self.highest_nonces_by_priority {
-                        index.remove(entry.get(), &self.local_transactions_config);
+                if entry.get().highest.is_none() {
+                    if entry.get().independent.transaction.nonce() != id.nonce {
+                        return None
                     }
-                    // we just removed the tx with the highest nonce for this sender, find the
-                    // highest remaining tx from that sender
-                    if let Some((_, new_highest)) = self
-                        .by_id
-                        .range((
-                            id.sender.start_bound(),
-                            Included(TransactionId::new(id.sender, u64::MAX)),
-                        ))
-                        .next_back()
-                    {
-                        // insert the new highest nonce for this sender
-                        if let Some(index) = &mut self.highest_nonces_by_priority {
-                            index.insert(new_highest.clone(), &self.local_transactions_config);
+                    let removed_entry = entry.remove();
+                    let removed = removed_entry.independent;
+                    self.remove_independent_priority(&removed, removed_entry.independent_capped);
+                    self.decrement_tracking(&removed.transaction);
+                    return Some(removed.transaction)
+                }
+
+                if entry.get().independent.transaction.nonce() == id.nonce {
+                    let next_id = self
+                        .dependents
+                        .range((Excluded(*id), Included(TransactionId::new(id.sender, u64::MAX))))
+                        .next()
+                        .map(|(k, _)| *k);
+                    let next_tx = next_id
+                        .and_then(|k| self.dependents.remove(&k))
+                        .map(|dep| dep.effective_tx(self.current_base_fee));
+
+                    if let Some(next_tx) = next_tx {
+                        let sender_entry = entry.get_mut();
+                        let old_was_capped = sender_entry.independent_capped;
+                        let old_highest_capped = sender_entry.highest_capped;
+                        let removed =
+                            std::mem::replace(&mut sender_entry.independent, next_tx.clone());
+                        let old_highest =
+                            if sender_entry.highest.as_ref().is_some_and(|h| {
+                                h.transaction.nonce() == next_tx.transaction.nonce()
+                            }) {
+                                sender_entry.highest_capped = false;
+                                sender_entry.highest.take()
+                            } else {
+                                None
+                            };
+                        self.remove_independent_priority(&removed, old_was_capped);
+                        let is_capped =
+                            self.insert_independent_priority(next_tx, self.current_base_fee);
+                        if let Some(entry) = self.senders.get_mut(&id.sender) {
+                            entry.independent_capped = is_capped;
                         }
-                        entry.insert(new_highest.clone());
-                    } else {
-                        entry.remove();
+                        if let Some(old_highest) = old_highest {
+                            self.remove_multi_highest(&old_highest, old_highest_capped);
+                        }
+                        self.decrement_tracking(&removed.transaction);
+                        return Some(removed.transaction)
+                    }
+
+                    let removed_entry = entry.remove();
+                    let removed = removed_entry.independent;
+                    self.remove_independent_priority(&removed, removed_entry.independent_capped);
+                    self.decrement_tracking(&removed.transaction);
+                    return Some(removed.transaction)
+                }
+
+                let removed = self.dependents.remove(id)?;
+                let mut old_highest_to_remove = None;
+                let mut new_highest_to_insert = None;
+                {
+                    let sender_entry = entry.get_mut();
+                    if sender_entry
+                        .highest
+                        .as_ref()
+                        .is_some_and(|h| h.transaction.nonce() == id.nonce)
+                    {
+                        let old_hc = sender_entry.highest_capped;
+                        sender_entry.highest_capped = false;
+                        old_highest_to_remove = sender_entry.highest.take().map(|h| (h, old_hc));
+                        if let Some((_, new_dep)) = self
+                            .dependents
+                            .range((
+                                id.sender.start_bound(),
+                                Included(TransactionId::new(id.sender, u64::MAX)),
+                            ))
+                            .next_back()
+                        {
+                            let new_high = new_dep.effective_tx(self.current_base_fee);
+                            sender_entry.highest = Some(new_high.clone());
+                            new_highest_to_insert = Some(new_high);
+                        }
                     }
                 }
-            }
-            Entry::Vacant(_) => {
-                debug_assert!(
-                    false,
-                    "removed transaction without a tracked highest nonce {:?}",
-                    id
-                );
+                if let Some((old_high, old_hc)) = old_highest_to_remove {
+                    self.remove_multi_highest(&old_high, old_hc);
+                }
+                if let Some(new_high) = new_highest_to_insert {
+                    let hc = self.insert_multi_highest(new_high, self.current_base_fee);
+                    if let Some(entry) = self.senders.get_mut(&id.sender) {
+                        entry.highest_capped = hc;
+                    }
+                }
+                self.decrement_tracking(&removed.tx.transaction);
+                Some(removed.tx.transaction)
             }
         }
-
-        Some(tx.transaction)
     }
 
     const fn next_id(&mut self) -> u64 {
@@ -491,35 +873,26 @@ impl<T: TransactionOrdering> PendingPool<T> {
             // we can reuse the temp array
             removed.clear();
 
-            // We prefer removing transactions with lower ordering. The first pass builds the
-            // index if it is not built.
-            let mut worst_transactions = self
-                .highest_nonces_by_priority
-                .get_or_insert_with(|| {
-                    HighestNoncesByPriority::new(
-                        self.highest_nonces.values().cloned(),
-                        &self.local_transactions_config,
-                    )
-                })
-                .iter(remove_locals)
-                .peekable();
-
-            // no eligible transactions left to remove
-            if worst_transactions.peek().is_none() {
-                return
-            }
-
-            // Each pass removes at most one transaction per sender (its highest nonce), so only
-            // the worst few senders can be relevant in this pass. The estimate may fall short for
-            // size-based limits, in which case the outer loop runs another pass.
+            // Collect the worst highest-nonce transactions in a single merged pass without
+            // building a separate eviction tree.
             let current_len = original_length - total_removed;
             let current_size = original_size - total_size;
             let excess_txs = current_len.saturating_sub(limit.max_txs);
             let avg_tx_size = (current_size / current_len.max(1)).max(1);
             let excess_size_txs = current_size.saturating_sub(limit.max_size).div_ceil(avg_tx_size);
-            // Number of worst senders to consider for removal in this pass: enough to cover the
-            // count and (estimated) size excess.
             let removal_candidates = excess_txs.max(excess_size_txs).max(1);
+
+            self.non_local_independent.prepare_for_eviction();
+            self.multi_tx_highest_non_local.prepare_for_eviction();
+            if remove_locals {
+                self.local_independent.prepare_for_eviction();
+                self.multi_tx_highest_local.prepare_for_eviction();
+            }
+
+            let mut worst_transactions = self.worst_highest_nonces(remove_locals).peekable();
+            if worst_transactions.peek().is_none() {
+                return
+            }
 
             // loop through the highest nonces set, removing transactions until we reach the limit
             for tx in worst_transactions.take(removal_candidates) {
@@ -593,8 +966,26 @@ impl<T: TransactionOrdering> PendingPool<T> {
     /// Call this before an update that changes many transactions and does not evict, such as a
     /// block update. Building the order once is cheaper than keeping it up to date through such
     /// an update.
-    pub(crate) fn clear_highest_nonces_by_priority(&mut self) {
-        self.highest_nonces_by_priority = None;
+    pub(crate) const fn clear_highest_nonces_by_priority(&self) {}
+
+    /// Returns an iterator over all senders' highest-nonce transactions ordered worst to best.
+    fn worst_highest_nonces(&self, include_locals: bool) -> WorstHighestNoncesIter<'_, T> {
+        let single_only = self.dependents.is_empty();
+        WorstHighestNoncesIter {
+            senders: if single_only { None } else { Some(&self.senders) },
+            non_local_indep: self.non_local_independent.iter(self.current_base_fee).peekable(),
+            multi_non_local: self.multi_tx_highest_non_local.iter(self.current_base_fee).peekable(),
+            local_indep: include_locals
+                .then(|| self.local_independent.iter(self.current_base_fee).peekable()),
+            multi_local: include_locals
+                .then(|| self.multi_tx_highest_local.iter(self.current_base_fee).peekable()),
+        }
+    }
+
+    /// Returns all independent transactions keyed by sender (test helper).
+    #[cfg(test)]
+    pub(crate) fn independent(&self) -> FxHashMap<SenderId, PendingTransaction<T>> {
+        self.senders.iter().map(|(&sender, entry)| (sender, entry.independent.clone())).collect()
     }
 
     /// Returns true if the pool exceeds the given limit
@@ -610,17 +1001,7 @@ impl<T: TransactionOrdering> PendingPool<T> {
 
     /// Number of transactions in the entire pool
     pub(crate) fn len(&self) -> usize {
-        self.by_id.len()
-    }
-
-    /// All transactions grouped by id
-    pub const fn by_id(&self) -> &OrdMap<TransactionId, PendingTransaction<T>> {
-        &self.by_id
-    }
-
-    /// Independent transactions
-    pub const fn independent_transactions(&self) -> &FxHashMap<SenderId, PendingTransaction<T>> {
-        &self.independent_transactions
+        self.senders.len() + self.dependents.len()
     }
 
     /// Subscribes to new transactions
@@ -631,12 +1012,20 @@ impl<T: TransactionOrdering> PendingPool<T> {
     /// Whether the pool is empty
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.by_id.is_empty()
+        self.senders.is_empty()
     }
 
     /// Returns `true` if the transaction with the given id is already included in this pool.
     pub(crate) fn contains(&self, id: &TransactionId) -> bool {
-        self.by_id.contains_key(id)
+        if let Some(entry) = self.senders.get(&id.sender) {
+            if entry.independent.transaction.nonce() == id.nonce {
+                return true
+            }
+            if entry.highest.is_some() {
+                return self.dependents.contains_key(id)
+            }
+        }
+        false
     }
 
     /// Get transactions by sender
@@ -649,106 +1038,154 @@ impl<T: TransactionOrdering> PendingPool<T> {
         &self,
         sender: SenderId,
     ) -> impl Iterator<Item = &TransactionId> + '_ {
-        self.by_id
-            .range((sender.start_bound(), Unbounded))
-            .take_while(move |(other, _)| sender == other.sender)
-            .map(|(tx_id, _)| tx_id)
+        let (indep, has_deps) = match self.senders.get(&sender) {
+            Some(entry) => (Some(entry.independent.transaction.id()), entry.highest.is_some()),
+            None => (None, false),
+        };
+        let deps = has_deps.then(|| {
+            self.dependents
+                .range((sender.start_bound(), Included(TransactionId::new(sender, u64::MAX))))
+                .map(|(tx_id, _)| tx_id)
+        });
+        indep.into_iter().chain(deps.into_iter().flatten())
     }
 
-    /// Returns an iterator over all transactions for the given sender, using a `BTree` range
-    /// query.
+    /// Returns an iterator over all transactions for the given sender.
     pub(crate) fn txs_by_sender(
         &self,
         sender: SenderId,
     ) -> impl Iterator<Item = Arc<ValidPoolTransaction<T::Transaction>>> + '_ {
-        self.by_id
-            .range((sender.start_bound(), Unbounded))
-            .take_while(move |(other, _)| sender == other.sender)
-            .map(|(_, tx)| tx.transaction.clone())
+        let (indep, has_deps) = match self.senders.get(&sender) {
+            Some(entry) => (Some(entry.independent.transaction.clone()), entry.highest.is_some()),
+            None => (None, false),
+        };
+        let deps = has_deps.then(|| {
+            self.dependents
+                .range((sender.start_bound(), Included(TransactionId::new(sender, u64::MAX))))
+                .map(|(_, dep)| dep.tx.transaction.clone())
+        });
+        indep.into_iter().chain(deps.into_iter().flatten())
     }
 
     /// Retrieves a transaction with the given ID from the pool, if it exists.
     fn get(&self, id: &TransactionId) -> Option<&PendingTransaction<T>> {
-        self.by_id.get(id)
+        let entry = self.senders.get(&id.sender)?;
+        if entry.independent.transaction.nonce() == id.nonce {
+            return Some(&entry.independent)
+        }
+        entry.highest.as_ref()?;
+        self.dependents.get(id).map(|dep| &dep.tx)
     }
 
-    /// Returns a reference to the independent transactions in the pool
-    #[cfg(test)]
-    pub(crate) const fn independent(&self) -> &FxHashMap<SenderId, PendingTransaction<T>> {
-        &self.independent_transactions
-    }
-
-    /// Asserts that the per-sender side maps are consistent with `by_id`.
-    ///
-    /// Every sender in `by_id` must be tracked with its lowest nonce transaction in
-    /// `independent_transactions` and its highest nonce transaction in `highest_nonces`, no other
-    /// sender may be tracked, `highest_nonces_by_priority` must hold exactly the values of
-    /// `highest_nonces` if it is built, each in the set of its local policy, and the tracked size
-    /// must match the size of all transactions.
+    /// Asserts that all internal indices are consistent.
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn assert_invariants(&self) {
-        let mut senders = 0;
-        let mut txs = self.by_id.iter().peekable();
-        while let Some((lowest_id, lowest)) = txs.next() {
-            let sender = lowest_id.sender;
-            senders += 1;
+        self.non_local_independent.assert_invariants();
+        self.local_independent.assert_invariants();
 
-            let mut highest = lowest;
-            while let Some((_, tx)) = txs.next_if(|(id, _)| id.sender == sender) {
-                highest = tx;
+        assert_eq!(
+            self.non_local_independent.len() + self.local_independent.len(),
+            self.senders.len(),
+            "independent priority sets len != senders.len()"
+        );
+
+        let mut expected_size = 0usize;
+        let mut expected_blobs = 0usize;
+        let mut multi_senders = 0usize;
+
+        for (&sender, entry) in &self.senders {
+            expected_size += entry.independent.transaction.size();
+            if entry.independent.transaction.is_eip4844() {
+                expected_blobs += 1;
             }
 
-            let independent = self
-                .independent_transactions
-                .get(&sender)
-                .unwrap_or_else(|| panic!("no independent transaction tracked for {sender:?}"));
-            assert_eq!(
-                independent, lowest,
-                "independent transaction of {sender:?} does not match its lowest nonce pool entry"
+            let indep_set = if entry.independent.is_local(&self.local_transactions_config) {
+                &self.local_independent
+            } else {
+                &self.non_local_independent
+            };
+            assert!(
+                indep_set.contains(&entry.independent, entry.independent_capped),
+                "independent tx of {sender:?} missing from priority set"
             );
-            let tracked_highest = self
-                .highest_nonces
-                .get(&sender)
-                .unwrap_or_else(|| panic!("no highest nonce tracked for {sender:?}"));
-            assert_eq!(
-                tracked_highest, highest,
-                "highest nonce of {sender:?} does not match its highest nonce pool entry"
-            );
-            if let Some(index) = &self.highest_nonces_by_priority {
-                let by_priority = if tracked_highest.is_local(&self.local_transactions_config) {
-                    &index.local
-                } else {
-                    &index.non_local
-                };
+
+            let mut deps = self
+                .dependents
+                .range((sender.start_bound(), Included(TransactionId::new(sender, u64::MAX))));
+            let mut last_dep: Option<&DependentTx<T>> = None;
+            for (dep_id, dep) in &mut deps {
                 assert!(
-                    by_priority.contains(tracked_highest),
-                    "highest nonce of {sender:?} is not tracked in highest_nonces_by_priority"
+                    dep_id.nonce > entry.independent.transaction.nonce(),
+                    "dependent nonce must be > independent nonce for {sender:?}"
                 );
+                expected_size += dep.tx.transaction.size();
+                if dep.tx.transaction.is_eip4844() {
+                    expected_blobs += 1;
+                }
+                last_dep = Some(dep);
+            }
+
+            match (&entry.highest, last_dep) {
+                (Some(tracked), Some(actual)) => {
+                    multi_senders += 1;
+                    assert_eq!(
+                        tracked.submission_id, actual.tx.submission_id,
+                        "highest nonce mismatch for {sender:?}"
+                    );
+                    let high_set = if tracked.is_local(&self.local_transactions_config) {
+                        &self.multi_tx_highest_local
+                    } else {
+                        &self.multi_tx_highest_non_local
+                    };
+                    assert!(
+                        high_set.contains(tracked, entry.highest_capped),
+                        "highest nonce of {sender:?} missing from multi_tx_highest"
+                    );
+                }
+                (None, None) => {}
+                (tracked, actual) => {
+                    panic!(
+                        "highest/dependents mismatch for {sender:?}: tracked={tracked:?}, actual={actual:?}"
+                    );
+                }
             }
         }
 
         assert_eq!(
-            self.independent_transactions.len(),
-            senders,
-            "independent_transactions tracks senders without transactions"
+            self.multi_tx_highest_non_local.len() + self.multi_tx_highest_local.len(),
+            multi_senders,
+            "multi_tx_highest tracks stale senders"
         );
-        assert_eq!(
-            self.highest_nonces.len(),
-            senders,
-            "highest_nonces tracks senders without transactions"
-        );
-        if let Some(index) = &self.highest_nonces_by_priority {
-            assert_eq!(
-                index.non_local.len() + index.local.len(),
-                senders,
-                "highest_nonces_by_priority tracks transactions that are not a highest nonce"
-            );
+        assert_eq!(self.size(), expected_size, "size_of does not match sum of tx sizes");
+        assert_eq!(self.pending_blobs.len(), expected_blobs, "pending_blobs mismatch");
+    }
+}
+
+/// Dependent transaction entry stored in [`PendingPool::dependents`] with two-regime metadata so
+/// `update_base_fee` skips unchanged uncapped and already-capped dependents without path-copying.
+#[derive(Debug)]
+pub(crate) struct DependentTx<T: TransactionOrdering> {
+    pub(crate) tx: PendingTransaction<T>,
+    kink: u64,
+    is_capped: bool,
+}
+
+impl<T: TransactionOrdering> Clone for DependentTx<T> {
+    fn clone(&self) -> Self {
+        Self { tx: self.tx.clone(), kink: self.kink, is_capped: self.is_capped }
+    }
+}
+
+impl<T: TransactionOrdering> DependentTx<T> {
+    #[inline]
+    pub(crate) fn effective_tx(&self, base_fee: u64) -> PendingTransaction<T> {
+        let mut tx = self.tx.clone();
+        if self.is_capped &&
+            let Some(shifted) = T::shift_capped_priority(&tx.priority, base_fee)
+        {
+            tx.priority = shifted;
         }
-        assert_eq!(
-            self.size(),
-            self.by_id.values().map(|tx| tx.transaction.size()).sum::<usize>(),
-            "size_of does not match the size of all transactions"
-        );
+        tx
     }
 }
 
@@ -811,86 +1248,98 @@ impl<T: TransactionOrdering> Ord for PendingTransaction<T> {
     }
 }
 
-/// The highest nonce transaction of each sender in a [`PendingPool`], ordered from worst to best.
-///
-/// Local transactions are kept in their own set, so that an iteration without them never visits
-/// them. The local policy decides which set holds a transaction, and changing it drops the index,
-/// so a transaction is always looked up in the set it was inserted into.
-#[derive(Debug, Clone)]
-struct HighestNoncesByPriority<T: TransactionOrdering> {
-    /// The transactions that are not local.
-    non_local: BTreeSet<PendingTransaction<T>>,
-    /// The local transactions.
-    local: BTreeSet<PendingTransaction<T>>,
+/// Merged worst-to-best iterator over every sender's highest-nonce pending transaction.
+struct WorstHighestNoncesIter<'a, T: TransactionOrdering> {
+    /// Present only when multi-tx senders exist, used to skip non-highest independent txs.
+    senders: Option<&'a FxHashMap<SenderId, SenderPending<T>>>,
+    non_local_indep: std::iter::Peekable<SegmentedIter<'a, T>>,
+    multi_non_local: std::iter::Peekable<SegmentedIter<'a, T>>,
+    local_indep: Option<std::iter::Peekable<SegmentedIter<'a, T>>>,
+    multi_local: Option<std::iter::Peekable<SegmentedIter<'a, T>>>,
 }
 
-impl<T: TransactionOrdering> HighestNoncesByPriority<T> {
-    /// Sorts the transactions into the local and non-local sets of `config`.
-    fn new(
-        txs: impl Iterator<Item = PendingTransaction<T>>,
-        config: &LocalTransactionConfig,
-    ) -> Self {
-        let (local, non_local) = txs.partition::<Vec<_>, _>(|tx| tx.is_local(config));
-        // Partitioning into the sets directly would insert one transaction at a time. Collecting
-        // a `Vec` sorts it once.
-        Self { non_local: non_local.into_iter().collect(), local: local.into_iter().collect() }
-    }
-
-    /// Inserts the transaction into its set.
-    fn insert(&mut self, tx: PendingTransaction<T>, config: &LocalTransactionConfig) {
-        self.set_mut(&tx, config).insert(tx);
-    }
-
-    /// Removes the transaction from its set.
-    fn remove(&mut self, tx: &PendingTransaction<T>, config: &LocalTransactionConfig) {
-        self.set_mut(tx, config).remove(tx);
-    }
-
-    /// Returns the transactions from worst to best, with the local transactions only if
-    /// `include_locals` is set.
-    fn iter(&self, include_locals: bool) -> HighestNoncesByPriorityIter<'_, T> {
-        let local = if include_locals { self.local.iter() } else { btree_set::Iter::default() };
-        HighestNoncesByPriorityIter {
-            non_local: self.non_local.iter().peekable(),
-            local: local.peekable(),
-        }
-    }
-
-    /// Returns the set that holds the given transaction.
-    fn set_mut(
-        &mut self,
-        tx: &PendingTransaction<T>,
-        config: &LocalTransactionConfig,
-    ) -> &mut BTreeSet<PendingTransaction<T>> {
-        if tx.is_local(config) {
-            &mut self.local
-        } else {
-            &mut self.non_local
+impl<'a, T: TransactionOrdering> WorstHighestNoncesIter<'a, T> {
+    fn advance_single_only(
+        iter: &mut std::iter::Peekable<SegmentedIter<'a, T>>,
+        senders: Option<&'a FxHashMap<SenderId, SenderPending<T>>>,
+    ) {
+        let Some(senders) = senders else { return };
+        while let Some((tx, _)) = iter.peek() {
+            if senders.get(&tx.transaction.sender_id()).is_some_and(|e| e.highest.is_none()) {
+                break
+            }
+            iter.next();
         }
     }
 }
 
-/// An iterator over the transactions of a [`HighestNoncesByPriority`], from worst to best.
-///
-/// This is a named type because [`PendingPool::remove_to_limit`] removes transactions while its
-/// iterator is in scope, and the borrow checker assumes that an `impl Iterator` has a destructor.
-struct HighestNoncesByPriorityIter<'a, T: TransactionOrdering> {
-    non_local: Peekable<btree_set::Iter<'a, PendingTransaction<T>>>,
-    local: Peekable<btree_set::Iter<'a, PendingTransaction<T>>>,
-}
-
-impl<'a, T: TransactionOrdering> Iterator for HighestNoncesByPriorityIter<'a, T> {
+impl<'a, T: TransactionOrdering> Iterator for WorstHighestNoncesIter<'a, T> {
     type Item = &'a PendingTransaction<T>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // No two transactions compare equal, so the merged order is unique.
-        match (self.non_local.peek(), self.local.peek()) {
-            (Some(non_local), Some(local)) if local < non_local => self.local.next(),
-            (Some(_), _) => self.non_local.next(),
-            (None, _) => self.local.next(),
+        Self::advance_single_only(&mut self.non_local_indep, self.senders);
+        if let Some(local) = &mut self.local_indep {
+            Self::advance_single_only(local, self.senders);
+        }
+
+        let (mut best_src, mut best_tx) = match self.non_local_indep.peek() {
+            Some(&item) => (Some(0u8), Some(item)),
+            None => (None, None),
+        };
+        if let Some(&item) = self.multi_non_local.peek() &&
+            best_tx
+                .is_none_or(|(b, bs)| cmp_effective_asc(item.0, item.1, b, bs) == Ordering::Less)
+        {
+            best_src = Some(1);
+            best_tx = Some(item);
+        }
+        if let Some(local) = &mut self.local_indep &&
+            let Some(&item) = local.peek() &&
+            best_tx
+                .is_none_or(|(b, bs)| cmp_effective_asc(item.0, item.1, b, bs) == Ordering::Less)
+        {
+            best_src = Some(2);
+            best_tx = Some(item);
+        }
+        if let Some(multi_local) = &mut self.multi_local &&
+            let Some(&item) = multi_local.peek() &&
+            best_tx
+                .is_none_or(|(b, bs)| cmp_effective_asc(item.0, item.1, b, bs) == Ordering::Less)
+        {
+            best_src = Some(3);
+        }
+
+        match best_src? {
+            0 => self.non_local_indep.next().map(|(tx, _)| tx),
+            1 => self.multi_non_local.next().map(|(tx, _)| tx),
+            2 => self.local_indep.as_mut().expect("selected").next().map(|(tx, _)| tx),
+            3 => self.multi_local.as_mut().expect("selected").next().map(|(tx, _)| tx),
+            _ => unreachable!(),
         }
     }
 }
+
+/// Wrapper providing [`ExactSizeIterator`] when the exact total length is known up front.
+struct ExactLenIter<I> {
+    iter: I,
+    len: usize,
+}
+
+impl<I: Iterator> Iterator for ExactLenIter<I> {
+    type Item = I::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.iter.next()?;
+        self.len -= 1;
+        Some(item)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.len, Some(self.len))
+    }
+}
+
+impl<I: Iterator> ExactSizeIterator for ExactLenIter<I> {}
 
 #[cfg(test)]
 mod tests {
@@ -939,8 +1388,8 @@ mod tests {
         assert!(pool.contains(descendant_tx.id()));
         assert_eq!(pool.len(), 2);
 
-        assert_eq!(pool.independent_transactions.len(), 1);
-        assert_eq!(pool.highest_nonces.len(), 1);
+        assert_eq!(pool.senders.len(), 1);
+        assert_eq!(pool.non_local_independent.len() + pool.local_independent.len(), 1);
 
         let removed = pool.update_base_fee(0);
         assert!(removed.is_empty());
@@ -987,10 +1436,10 @@ mod tests {
         assert_eq!(removed[0].hash(), a1.hash());
 
         pool.assert_invariants();
-        assert_eq!(pool.highest_nonces[&a0.sender_id()].transaction.nonce(), a0.nonce());
-        assert_eq!(pool.independent_transactions[&a0.sender_id()].transaction.nonce(), a0.nonce());
-        assert_eq!(pool.highest_nonces[&b1.sender_id()].transaction.nonce(), b1.nonce());
-        assert_eq!(pool.independent_transactions[&b0.sender_id()].transaction.nonce(), b0.nonce());
+        assert_eq!(pool.senders[&a0.sender_id()].highest().transaction.nonce(), a0.nonce());
+        assert_eq!(pool.senders[&a0.sender_id()].independent.transaction.nonce(), a0.nonce());
+        assert_eq!(pool.senders[&b1.sender_id()].highest().transaction.nonce(), b1.nonce());
+        assert_eq!(pool.senders[&b0.sender_id()].independent.transaction.nonce(), b0.nonce());
     }
 
     #[test]
@@ -1030,7 +1479,7 @@ mod tests {
 
         // First transaction should be evicted.
         assert_eq!(
-            pool.highest_nonces.values().min().map(|tx| *tx.transaction.hash()),
+            pool.senders.values().map(|e| e.highest()).min().map(|tx| *tx.transaction.hash()),
             Some(*t.hash())
         );
 
@@ -1080,9 +1529,12 @@ mod tests {
             .map(|tx| (tx.sender(), tx.nonce()))
             .collect::<HashSet<_>>();
         let actual_highest_nonces = pool
-            .highest_nonces
+            .senders
             .values()
-            .map(|tx| (tx.transaction.sender(), tx.transaction.nonce()))
+            .map(|e| {
+                let tx = e.highest();
+                (tx.transaction.sender(), tx.transaction.nonce())
+            })
             .collect::<HashSet<_>>();
         assert_eq!(expected_highest_nonces, actual_highest_nonces);
         pool.assert_invariants();
@@ -1676,7 +2128,7 @@ mod tests {
         let sender_id = f.ids.sender_id(&sender).unwrap();
         let mid_id = TransactionId::new(sender_id, 1);
         let _ = pool.remove_transaction(&mid_id);
-        let highest = pool.highest_nonces.get(&sender_id).unwrap();
+        let highest = pool.senders.get(&sender_id).unwrap().highest();
         assert_eq!(highest.transaction.nonce(), 2);
         pool.assert_invariants();
     }
@@ -1694,11 +2146,11 @@ mod tests {
         let sender_id = f.ids.sender_id(&sender).unwrap();
         let id3 = TransactionId::new(sender_id, 3);
         let _ = pool.remove_transaction(&id3);
-        let highest = pool.highest_nonces.get(&sender_id).unwrap();
+        let highest = pool.senders.get(&sender_id).unwrap().highest();
         assert_eq!(highest.transaction.nonce(), 2);
         let id2 = TransactionId::new(sender_id, 2);
         let _ = pool.remove_transaction(&id2);
-        let highest = pool.highest_nonces.get(&sender_id).unwrap();
+        let highest = pool.senders.get(&sender_id).unwrap().highest();
         assert_eq!(highest.transaction.nonce(), 1);
         pool.assert_invariants();
     }
@@ -1716,7 +2168,7 @@ mod tests {
         let sender_id = f.ids.sender_id(&sender).unwrap();
         let id0 = TransactionId::new(sender_id, 0);
         let _ = pool.remove_transaction(&id0);
-        assert!(!pool.highest_nonces.contains_key(&sender_id));
+        assert!(!pool.senders.contains_key(&sender_id));
         pool.assert_invariants();
     }
 }

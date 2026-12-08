@@ -56,6 +56,45 @@ pub trait TransactionOrdering: Debug + Send + Sync + 'static {
         transaction: &Self::Transaction,
         base_fee: u64,
     ) -> Priority<Self::PriorityValue>;
+
+    /// Returns the highest base fee (clamped to `u64::MAX`) up to which `transaction`'s priority is
+    /// guaranteed to remain constant, or `0` if any base-fee change may alter its priority.
+    ///
+    /// A non-zero value `k` promises that for any `base_fee <= k`, both
+    /// `transaction.max_fee_per_gas() >= base_fee as u128` and
+    /// `self.priority(transaction, base_fee)` is constant across all `base_fee <= k`.
+    #[inline]
+    fn priority_invariant_up_to_base_fee(&self, _transaction: &Self::Transaction) -> u64 {
+        0
+    }
+
+    /// Returns the base-fee-independent capped priority key (e.g. `max_fee_per_gas`) if this
+    /// ordering supports two-regime decomposition where capped transactions satisfy
+    /// `priority(tx, base_fee) == shift_capped_priority(capped_priority(tx), base_fee)`.
+    #[inline]
+    fn capped_priority(
+        &self,
+        _transaction: &Self::Transaction,
+    ) -> Option<Priority<Self::PriorityValue>> {
+        None
+    }
+
+    /// Returns the capped priority cutoff corresponding to `base_fee` so priced-out capped
+    /// transactions (`capped_priority < cutoff`) can be binary-searched without dereferencing
+    /// transactions.
+    #[inline]
+    fn capped_base_fee_cutoff(&self, _base_fee: u64) -> Option<Priority<Self::PriorityValue>> {
+        None
+    }
+
+    /// Shifts a `capped_priority` value by `base_fee` to recover the effective priority.
+    #[inline]
+    fn shift_capped_priority(
+        _capped_priority: &Priority<Self::PriorityValue>,
+        _base_fee: u64,
+    ) -> Option<Priority<Self::PriorityValue>> {
+        None
+    }
 }
 
 /// Default ordering for the pool.
@@ -82,6 +121,36 @@ where
         base_fee: u64,
     ) -> Priority<Self::PriorityValue> {
         transaction.effective_tip_per_gas(base_fee).into()
+    }
+
+    #[inline]
+    fn priority_invariant_up_to_base_fee(&self, transaction: &Self::Transaction) -> u64 {
+        let Some(tip) = transaction.max_priority_fee_per_gas() else { return 0 };
+        transaction.max_fee_per_gas().saturating_sub(tip).min(u64::MAX as u128) as u64
+    }
+
+    #[inline]
+    fn capped_priority(
+        &self,
+        transaction: &Self::Transaction,
+    ) -> Option<Priority<Self::PriorityValue>> {
+        Some(Priority::Value(transaction.max_fee_per_gas()))
+    }
+
+    #[inline]
+    fn capped_base_fee_cutoff(&self, base_fee: u64) -> Option<Priority<Self::PriorityValue>> {
+        Some(Priority::Value(base_fee as u128))
+    }
+
+    #[inline]
+    fn shift_capped_priority(
+        capped_priority: &Priority<Self::PriorityValue>,
+        base_fee: u64,
+    ) -> Option<Priority<Self::PriorityValue>> {
+        match capped_priority {
+            Priority::Value(max_fee) => Some(max_fee.checked_sub(base_fee as u128).into()),
+            Priority::None => Some(Priority::None),
+        }
     }
 }
 
