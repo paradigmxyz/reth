@@ -345,17 +345,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             self.remove(hash);
         }
         for hash in added {
-            let Some(pending) = self.pending.get_mut(&hash) else { continue };
-            let heir = pending.providers.iter().map(|(id, _)| *id).find(|id| {
-                self.added_by_peer.get(id).copied().unwrap_or_default() < MAX_PENDING_PER_PEER
-            });
-            if let Some(heir) = heir {
-                decrement(&mut self.added_by_peer, *peer, 1);
-                *self.added_by_peer.entry(heir).or_default() += 1;
-                pending.added_by = heir;
-            } else {
-                self.remove(&hash);
-            }
+            self.move_slot(&hash);
         }
     }
 
@@ -688,12 +678,33 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             self.remove(&hash);
             return
         }
+        // `drop_peer` keeps the slot of a fetch being checked, so a departed announcer's is moved
+        // here, once the fetch is reopened.
+        let departed = !pending.providers.iter().any(|(id, _)| *id == pending.added_by);
         pending.state = State::Idle;
         pending.providers.retain(|(peer, _)| !senders.contains(peer));
         pending.excluded = Some(senders);
         pending.declined = Some(DeclinedBody { bytes, asked: None });
         if !pending.covers_target() && !pending.fetch_in_full(&self.metrics) {
             self.remove(&hash);
+        } else if departed {
+            self.move_slot(&hash);
+        }
+    }
+
+    // Moves the slot of `hash` from its departed announcer to a remaining provider with room,
+    // dropping the fetch if none has any.
+    fn move_slot(&mut self, hash: &B256) {
+        let Some(pending) = self.pending.get_mut(hash) else { return };
+        let heir = pending.providers.iter().map(|(id, _)| *id).find(|id| {
+            self.added_by_peer.get(id).copied().unwrap_or_default() < MAX_PENDING_PER_PEER
+        });
+        if let Some(heir) = heir {
+            decrement(&mut self.added_by_peer, pending.added_by, 1);
+            *self.added_by_peer.entry(heir).or_default() += 1;
+            pending.added_by = heir;
+        } else {
+            self.remove(hash);
         }
     }
 }
@@ -1566,7 +1577,11 @@ mod tests {
         corrupted.cells[0][0][31] ^= 1;
         response.send(Ok(corrupted)).unwrap();
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        // The announcer leaves during the check, so the retry moves its slot to the third.
+        fetcher.drop_peer(&ids[0]);
         drain_checks(&mut fetcher, &peers).await;
+        assert_eq!(fetcher.pending[&hash].added_by, ids[2]);
+        assert_consistent(&fetcher);
         // The body fetched again is charged as the first one was.
         assert_eq!(fetcher.pending[&hash].declined.map(|declined| declined.bytes), Some(charged));
 
