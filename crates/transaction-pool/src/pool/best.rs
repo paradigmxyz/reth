@@ -96,6 +96,12 @@ pub struct BestTransactions<T: TransactionOrdering> {
     /// Contains a copy of _all_ transactions of the pending pool at the point in time this
     /// iterator was created.
     pub(crate) all: OrdMap<TransactionId, PendingTransaction<T>>,
+    /// Transaction ids yielded from `all`, deferred to avoid persistent map path-copying per pop.
+    pub(crate) yielded: FxHashSet<TransactionId>,
+    /// Upper bound on `yielded` before flushing tombstones from `all`.
+    pub(crate) max_yielded: usize,
+    /// Set once a live update overwrites an existing id in `all`.
+    pub(crate) replaced: bool,
     /// Transactions that can be executed right away: these have the expected nonce.
     ///
     /// Once an `independent` transaction with the nonce `N` is returned, it unlocks `N+1`, which
@@ -134,7 +140,16 @@ impl<T: TransactionOrdering> BestTransactions<T> {
     /// Note: for a transaction with nonce higher than the current on chain nonce this will always
     /// return an ancestor since all transactions in this pool are gapless.
     pub(crate) fn ancestor(&self, id: &TransactionId) -> Option<&PendingTransaction<T>> {
-        self.all.get(&id.unchecked_ancestor()?)
+        self.get(&id.unchecked_ancestor()?)
+    }
+
+    fn get(&self, id: &TransactionId) -> Option<&PendingTransaction<T>> {
+        self.all.get(id).filter(|_| !self.yielded.contains(id))
+    }
+
+    fn insert(&mut self, id: TransactionId, tx: PendingTransaction<T>) {
+        self.yielded.remove(&id);
+        self.replaced |= self.all.insert(id, tx).is_some();
     }
 
     /// Non-blocking read on the new pending transactions subscription channel
@@ -172,9 +187,20 @@ impl<T: TransactionOrdering> BestTransactions<T> {
     /// Removes the currently best independent transaction from the independent set and the total
     /// set.
     fn pop_best(&mut self) -> Option<PendingTransaction<T>> {
-        self.independent.pop_last().inspect(|best| {
-            self.all.remove(best.transaction.id());
-        })
+        loop {
+            let best = self.independent.pop_last()?;
+            let id = *best.transaction.id();
+            if self.replaced && self.get(&id).is_none() {
+                continue
+            }
+            self.yielded.insert(id);
+            if self.yielded.len() > self.max_yielded {
+                for id in self.yielded.drain() {
+                    self.all.remove(&id);
+                }
+            }
+            return Some(best)
+        }
     }
 
     /// Checks for new transactions that have come into the `PendingPool` after this iterator was
@@ -190,11 +216,11 @@ impl<T: TransactionOrdering> BestTransactions<T> {
                         if self.ancestor(&tx_id).is_none() {
                             self.independent.insert(tx.clone());
                         }
-                        self.all.insert(tx_id, tx);
+                        self.insert(tx_id, tx);
                     }
                     IncomingTransaction::Stash(tx) => {
                         let tx_id = *tx.transaction.id();
-                        self.all.insert(tx_id, tx);
+                        self.insert(tx_id, tx);
                     }
                 }
             } else {
@@ -225,7 +251,7 @@ impl<T: TransactionOrdering> BestTransactions<T> {
             }
 
             // Insert transactions that just got unlocked.
-            if let Some(unlocked) = self.all.get(&best.unlocks()) {
+            if let Some(unlocked) = self.get(&best.unlocks()) {
                 self.independent.insert(unlocked.clone());
             }
 
@@ -306,7 +332,12 @@ impl<T: TransactionOrdering> Iterator for BestTransactions<T> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (0, self.new_transaction_receiver.is_none().then_some(self.all.len()))
+        (
+            0,
+            self.new_transaction_receiver
+                .is_none()
+                .then_some(self.all.len().saturating_sub(self.yielded.len())),
+        )
     }
 }
 
@@ -489,6 +520,7 @@ mod tests {
         test_utils::{MockOrdering, MockTransaction, MockTransactionFactory},
         BestTransactions, Priority,
     };
+    use alloy_primitives::Address;
 
     #[test]
     fn test_best_iter() {
@@ -1255,5 +1287,87 @@ mod tests {
             "expected a full blob block (5+1 blobs across senders)"
         );
         assert_eq!(included_txs, 2, "expected one 5-blob tx and one 1-blob tx in the block");
+    }
+
+    #[test]
+    fn test_best_tombstone_flush_and_size_hint() {
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let mut f = MockTransactionFactory::default();
+        let sender = Address::with_last_byte(0x11);
+        for nonce in 0..4u64 {
+            let tx = MockTransaction::eip1559()
+                .set_sender(sender)
+                .set_nonce(nonce)
+                .set_max_fee(100)
+                .set_priority_fee(10)
+                .clone();
+            pool.add_transaction(Arc::new(f.validated(tx)), 0);
+        }
+
+        let mut best = pool.best();
+        best.new_transaction_receiver = None;
+        best.max_yielded = 2;
+
+        assert_eq!(best.size_hint(), (0, Some(4)));
+        assert_eq!(best.next().unwrap().nonce(), 0);
+        assert_eq!(best.yielded.len(), 1);
+        assert_eq!(best.size_hint(), (0, Some(3)));
+
+        assert_eq!(best.next().unwrap().nonce(), 1);
+        assert_eq!(best.yielded.len(), 2);
+        assert_eq!(best.size_hint(), (0, Some(2)));
+
+        // Third pop exceeds `max_yielded` and flushes tombstones from `all`.
+        assert_eq!(best.next().unwrap().nonce(), 2);
+        assert!(best.yielded.is_empty());
+        assert_eq!(best.all.len(), 1);
+        assert_eq!(best.size_hint(), (0, Some(1)));
+
+        assert_eq!(best.next().unwrap().nonce(), 3);
+        assert_eq!(best.size_hint(), (0, Some(0)));
+        assert!(best.next().is_none());
+    }
+
+    #[test]
+    fn test_best_replaced_tx_yielded_once() {
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let mut f = MockTransactionFactory::default();
+
+        let tx_high = MockTransaction::eip1559()
+            .set_sender(Address::with_last_byte(0x01))
+            .set_nonce(0)
+            .set_max_fee(100)
+            .set_priority_fee(50)
+            .clone();
+        let tx_a = Arc::new(
+            f.validated(
+                MockTransaction::eip1559()
+                    .set_sender(Address::with_last_byte(0x02))
+                    .set_nonce(0)
+                    .set_max_fee(100)
+                    .set_priority_fee(20)
+                    .clone(),
+            ),
+        );
+        pool.add_transaction(Arc::new(f.validated(tx_high)), 0);
+        pool.add_transaction(tx_a.clone(), 0);
+
+        let mut best = pool.best();
+        assert_eq!(best.next().unwrap().sender(), Address::with_last_byte(0x01));
+
+        // Live replacement with higher priority than original `tx_a` but <= `last_priority`.
+        let replacement = MockTransaction::eip1559()
+            .set_sender(Address::with_last_byte(0x02))
+            .set_nonce(0)
+            .set_max_fee(100)
+            .set_priority_fee(40)
+            .clone();
+        let replacement_hash = *replacement.hash();
+        let _ = pool.remove_transaction(tx_a.id());
+        pool.add_transaction(Arc::new(f.validated(replacement)), 0);
+
+        let rest: Vec<_> = best.collect();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(*rest[0].hash(), replacement_hash);
     }
 }
