@@ -455,9 +455,6 @@ pub struct DecodedMultiProofV2 {
 }
 
 impl DecodedMultiProofV2 {
-    // Small account batches do not amortize building the path index.
-    const MIN_INDEXED_ACCOUNTS: usize = 16;
-
     /// Returns true if there are no proofs
     pub fn is_empty(&self) -> bool {
         self.account_proofs.is_empty() && self.storage_proofs.is_empty()
@@ -487,13 +484,6 @@ impl DecodedMultiProofV2 {
         &self,
         targets: &[(Address, Vec<B256>)],
     ) -> Result<Vec<AccountProof>, alloy_rlp::Error> {
-        if targets.len() < Self::MIN_INDEXED_ACCOUNTS {
-            return targets
-                .iter()
-                .map(|(address, slots)| self.account_proof(*address, slots))
-                .collect();
-        }
-
         let mut paths =
             targets.iter().map(|(address, _)| (keccak256(address), Vec::new())).collect::<Vec<_>>();
         let leaves = fill_proof_paths(
@@ -1372,13 +1362,14 @@ mod tests {
             vec![proof.storage_proofs[0].clone(); 3]
         );
 
-        let count = DecodedMultiProofV2::MIN_INDEXED_ACCOUNTS;
-        let targets = vec![(Address::ZERO, vec![B256::ZERO]); count];
-        assert_eq!(multiproof.account_proofs(&targets).unwrap(), vec![proof.clone(); count]);
-
         // A slot outside the child's first nibble still needs the branch to prove absence.
         let other = multiproof.account_proof(Address::ZERO, &[B256::with_last_byte(1)]).unwrap();
         assert_eq!(other.storage_proofs[0].proof, proof.storage_proofs[0].proof);
+
+        assert_eq!(
+            multiproof.account_proofs(&[(Address::ZERO, vec![B256::ZERO])]).unwrap(),
+            [proof]
+        );
     }
 
     #[test]
@@ -2254,23 +2245,18 @@ mod tests {
             ),
             ..Default::default()
         };
-        let cutoff = DecodedMultiProofV2::MIN_INDEXED_ACCOUNTS;
         let targets = [
             (addresses[2], vec![]),
             (Address::with_last_byte(3), vec![]),
             (addresses[0], vec![B256::ZERO; 2]),
             (addresses[1], vec![]),
             (addresses[0], vec![]),
-        ]
-        .into_iter()
-        .cycle()
-        .take(cutoff + 1)
-        .collect::<Vec<_>>();
+        ];
         let expected = targets
             .iter()
             .map(|(address, slots)| proof.account_proof(*address, slots).unwrap())
             .collect::<Vec<_>>();
-        for len in [0, 1, cutoff - 1, cutoff, cutoff + 1] {
+        for len in 0..=targets.len() {
             let batch = proof.account_proofs(&targets[..len]).unwrap();
             assert_eq!(batch, expected[..len]);
             for account in batch {
@@ -2293,8 +2279,7 @@ mod tests {
                 .into(),
             ..Default::default()
         };
-        let mut targets = vec![(first, vec![]); DecodedMultiProofV2::MIN_INDEXED_ACCOUNTS];
-        targets[1].0 = second;
+        let mut targets = [(first, vec![]), (second, vec![])];
         assert_eq!(proof.account_proofs(&targets).unwrap_err(), alloy_rlp::Error::InputTooShort);
         targets.swap(0, 1);
         assert_eq!(proof.account_proofs(&targets).unwrap_err(), alloy_rlp::Error::UnexpectedString);
