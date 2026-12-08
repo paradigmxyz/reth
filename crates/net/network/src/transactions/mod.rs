@@ -2908,6 +2908,8 @@ mod tests {
             cell_mask: mask.to_b128().into(),
         };
         corrupted.cells[0][0][31] ^= 1;
+        // The retry's deadline is set on the paused clock, so advancing it below is exact.
+        tokio::time::pause();
         response.send(Ok(corrupted)).unwrap();
         // The retry then waits behind it for another provider.
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -2923,7 +2925,6 @@ mod tests {
         // Its body is discarded and drops the queued request, so no provider is asked until the
         // refetch times out.
         body_response.send(Ok(PooledTransactions(vec![body.clone()]))).unwrap();
-        tokio::time::pause();
         tokio::time::advance(INITIAL_REQUEST_TIMEOUT - Duration::from_millis(1)).await;
         poll_once(&mut manager).await;
         assert!(rxs.iter_mut().all(|rx| rx.try_recv().is_err()));
