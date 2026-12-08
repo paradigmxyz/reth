@@ -72,6 +72,10 @@ You can manually export block data from your database to ERA1 files using the [`
 
 The CLI reads block headers, bodies, and receipts from your local database and packages them into the standardized ERA1 format with up to 8,192 blocks per file.
 
+Reth stores the success flag for each transaction. Before Byzantium, receipts recorded a post-state root that the database cannot reproduce. If the range includes a pre-Byzantium block with receipts, the command reports the affected range before writing any files. Ranges of empty blocks before Byzantium can still be exported.
+
+The exporter verifies each block’s receipts against its header before writing the file that contains it. If this check fails in a later file, the files already completed remain in the output directory.
+
 #### Set up
 The export command allows you to specify:
 

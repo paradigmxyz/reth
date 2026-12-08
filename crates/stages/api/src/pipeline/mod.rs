@@ -116,6 +116,11 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         });
     }
 
+    /// Returns a sender for the tip, which can move it while the pipeline runs.
+    pub fn tip_sender(&self) -> Option<watch::Sender<B256>> {
+        self.tip_tx.clone()
+    }
+
     /// Listen for events on the pipeline.
     pub fn events(&self) -> EventStream<PipelineEvent> {
         self.event_sender.new_listener()
@@ -154,7 +159,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     pub fn run_as_fut(mut self, target: Option<PipelineTarget>) -> PipelineFut<N> {
         let _ = self.register_metrics();
         Box::pin(async move {
-            // NOTE: the tip should only be None if we are in continuous sync mode.
+            // NOTE: without a target, the pipeline runs to the tip the caller already set, if any.
             if let Some(target) = target {
                 match target {
                     PipelineTarget::Sync(tip) => self.set_tip(tip),
@@ -543,7 +548,12 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
 
         let stage_id = self.stage(stage_index).id();
         let mut made_progress = false;
-        let target = self.max_block.or(previous_stage);
+        // A stage can only process blocks the previous stage reached, so the max block only caps
+        // the target. Past it, stages that wait for data, such as bodies, would stay pending.
+        let target = match (self.max_block, previous_stage) {
+            (Some(max_block), Some(previous_stage)) => Some(max_block.min(previous_stage)),
+            (max_block, previous_stage) => max_block.or(previous_stage),
+        };
 
         loop {
             let prev_checkpoint = self.provider_factory.get_stage_checkpoint(stage_id)?;
@@ -934,6 +944,42 @@ mod tests {
 
         assert_eq!(post_execute_commit_counter_b.load(Ordering::Relaxed), 1);
         assert_eq!(post_unwind_commit_counter_b.load(Ordering::Relaxed), 0);
+    }
+
+    /// A stage targets the block the previous stage reached when it is below the max block, so a
+    /// pass to a tip below the max block does not wait for blocks the previous stage never got.
+    #[tokio::test]
+    async fn run_pipeline_below_max_block() {
+        let provider_factory = create_test_provider_factory();
+
+        let mut pipeline = Pipeline::<MockNodeTypesWithDB>::builder()
+            .add_stage(
+                TestStage::new(StageId::Other("A"))
+                    .add_exec(Ok(ExecOutput::done(StageCheckpoint::new(5)))),
+            )
+            .add_stage(
+                TestStage::new(StageId::Other("B"))
+                    .add_exec(Ok(ExecOutput::done(StageCheckpoint::new(5)))),
+            )
+            .with_max_block(10)
+            .build(
+                provider_factory.clone(),
+                StaticFileProducer::new(provider_factory.clone(), PruneModes::default()),
+            );
+        let events = pipeline.events();
+
+        tokio::spawn(async move {
+            pipeline.run_loop().await.unwrap();
+        });
+
+        let targets = events
+            .filter_map(|event| match event {
+                PipelineEvent::Prepare { stage_id, target, .. } => Some((stage_id, target)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .await;
+        assert_eq!(targets, vec![(StageId::Other("A"), Some(10)), (StageId::Other("B"), Some(5))]);
     }
 
     /// Unwinds a simple pipeline.

@@ -2,7 +2,7 @@
 
 use super::constants::DEFAULT_MAX_TX_INPUT_BYTES;
 use crate::{
-    blobstore::{BlobStore, PooledBlobSidecar},
+    blobstore::{cells::to_full_sidecar, BlobStore, PooledBlobSidecar},
     error::{
         Eip4844PoolTransactionError, Eip7702PoolTransactionError, InvalidPoolTransactionError,
     },
@@ -832,7 +832,7 @@ where
                         ))
                     }
                 }
-                EthBlobTransactionSidecar::Present(sidecar) => {
+                EthBlobTransactionSidecar::Present(mut sidecar) => {
                     let now = Instant::now();
 
                     // EIP-7594 sidecar version handling
@@ -861,6 +861,37 @@ where
                         }
                     }
 
+                    // Fetched cells that can rebuild the blobs are validated like any full sidecar.
+                    // A sampler keeps fewer, which are checked against their proofs and kept as is.
+                    if let Some(cells) = sidecar.cells() {
+                        if cells.mask().count() == 0 {
+                            self.validation_metrics.invalid_4844.increment(1);
+                            return Err(InvalidPoolTransactionError::Eip4844(
+                                Eip4844PoolTransactionError::TooFewEip7594Cells,
+                            ))
+                        }
+                        if !cells.is_recoverable() {
+                            let hashes = transaction.blob_versioned_hashes().unwrap_or_default();
+                            if let Err(err) = cells.validate(hashes, self.kzg_settings.get()) {
+                                self.validation_metrics.invalid_4844.increment(1);
+                                return Err(InvalidPoolTransactionError::Eip4844(
+                                    Eip4844PoolTransactionError::InvalidEip4844Blob(err),
+                                ))
+                            }
+                            self.validation_metrics.blob_validation_duration.record(now.elapsed());
+                            return Ok(Some(sidecar))
+                        }
+                        match to_full_sidecar(cells, self.kzg_settings.get()) {
+                            Ok(full) => sidecar.set_full_sidecar(full),
+                            Err(err) => {
+                                self.validation_metrics.invalid_4844.increment(1);
+                                return Err(InvalidPoolTransactionError::Eip4844(
+                                    Eip4844PoolTransactionError::InvalidEip4844Blob(err),
+                                ))
+                            }
+                        }
+                    }
+
                     // validate the blob
                     if let Err(err) = transaction.validate_blob(&sidecar, self.kzg_settings.get()) {
                         self.validation_metrics.invalid_4844.increment(1);
@@ -868,6 +899,8 @@ where
                             Eip4844PoolTransactionError::InvalidEip4844Blob(err),
                         ))
                     }
+                    // Every blob is now present, including those rebuilt from fetched cells.
+                    sidecar.availability().set_full();
                     // Record the duration of successful blob validation as histogram
                     self.validation_metrics.blob_validation_duration.record(now.elapsed());
                     // store the extracted blob
@@ -1600,21 +1633,28 @@ pub fn ensure_intrinsic_gas<T: EthPoolTransaction>(
 mod tests {
     use super::*;
     use crate::{
-        blobstore::InMemoryBlobStore, error::PoolErrorKind, test_utils::TransactionBuilder,
-        traits::PoolTransaction, CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool,
+        blobstore::{BlobTransactionCellSidecar, InMemoryBlobStore},
+        error::PoolErrorKind,
+        test_utils::TransactionBuilder,
+        traits::PoolTransaction,
+        CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionPool,
     };
-    use alloy_consensus::{Header, Transaction};
+    use alloy_consensus::{
+        Header, SignableTransaction, Transaction, TxEip4844, TxEip4844WithSidecar,
+    };
     use alloy_eips::{
         eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M,
         eip2718::{Decodable2718, Encodable2718},
         eip2930::{AccessList, AccessListItem},
+        eip4844::{env_settings::EnvKzgSettings, Blob, BlobTransactionValidationError},
+        eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, Cell, CELLS_PER_EXT_BLOB},
         eip7702::Authorization,
     };
     use alloy_primitives::{hex, Address, Bytes, Signature, B256, U256};
     use reth_chainspec::{ChainSpecBuilder, MAINNET};
     use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_evm_ethereum::EthEvmConfig;
-    use reth_primitives_traits::SignedTransaction;
+    use reth_primitives_traits::{Recovered, SignedTransaction};
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 
     fn test_evm_config() -> EthEvmConfig {
@@ -2503,5 +2543,104 @@ mod tests {
             validator.validate_stateless(TransactionOrigin::External, &transaction(gas_limit + 1)),
             Err(InvalidPoolTransactionError::ExceedsGasLimit(60_000_001, 60_000_000))
         ));
+    }
+
+    #[test]
+    fn validate_blob_tx_fetched_as_cells() {
+        let settings = EnvKzgSettings::Default.get();
+        // A non-zero blob, so its cell proofs differ.
+        let mut blob = Blob::default();
+        blob[31] = 1;
+        let full = BlobTransactionSidecarEip7594::try_from_blobs(vec![blob]).unwrap();
+        let all = BlobTransactionCellSidecar::try_from_sidecar(&full, settings).unwrap();
+        let sidecar = |mask: BlobCellMask, cells, proofs| {
+            PooledBlobSidecar::from_cells(
+                BlobTransactionCellSidecar::new(all.commitments().to_vec(), proofs, cells, mask)
+                    .unwrap(),
+            )
+        };
+        let data = BlobCellMask::from_bits(u64::MAX.into());
+        let body = PooledTransactionVariant::Eip4844(
+            TxEip4844WithSidecar {
+                tx: TxEip4844 {
+                    blob_versioned_hashes: all.versioned_hashes().collect(),
+                    ..Default::default()
+                },
+                sidecar: all.without_blobs().into(),
+            }
+            .into_signed(Signature::test_signature()),
+        );
+        let validator = EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config())
+            .set_osaka(true)
+            .build(InMemoryBlobStore::default());
+        let validate = |cells: PooledBlobSidecar| {
+            let mut tx = EthPooledTransaction::from_pooled(Recovered::new_unchecked(
+                body.clone(),
+                Address::ZERO,
+            ));
+            assert!(tx.set_blob_sidecar(cells));
+            validator.validate_eip4844(&mut tx)
+        };
+
+        // A sampler's cells can't rebuild the blob, so they are only checked against their proofs
+        // and kept as they are.
+        let mask = BlobCellMask::from_bits(0b101 | 1 << 100);
+        let sampled =
+            validate(sidecar(mask, all.matching_cells(mask).unwrap(), all.proofs().to_vec()))
+                .unwrap()
+                .unwrap();
+        assert_eq!(sampled.cells().unwrap().cells(), all.matching_cells(mask).unwrap());
+        assert_eq!(sampled.availability().get(), mask);
+        let mut bad = all.matching_cells(mask).unwrap();
+        bad[2] = Cell::repeat_byte(1);
+        assert!(matches!(
+            validate(sidecar(mask, bad, all.proofs().to_vec())),
+            Err(InvalidPoolTransactionError::Eip4844(
+                Eip4844PoolTransactionError::InvalidEip4844Blob(
+                    BlobTransactionValidationError::InvalidProof
+                )
+            ))
+        ));
+
+        // A bad cell rebuilds a wrong blob, whether joined from the data columns or recovered.
+        let half = BlobCellMask::from_bits(u128::MAX / 3);
+        for mask in [data, half] {
+            let mut bad = all.matching_cells(mask).unwrap();
+            bad[0] = Cell::repeat_byte(1);
+            assert!(matches!(
+                validate(sidecar(mask, bad, all.proofs().to_vec())),
+                Err(InvalidPoolTransactionError::Eip4844(
+                    Eip4844PoolTransactionError::InvalidEip4844Blob(_)
+                ))
+            ));
+        }
+
+        // Cells that can rebuild the blob, from the data columns, any other half or every column,
+        // become the full sidecar.
+        for mask in [data, half, BlobCellMask::from_bits(u128::MAX)] {
+            let sidecar =
+                validate(sidecar(mask, all.matching_cells(mask).unwrap(), all.proofs().to_vec()))
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(sidecar.cells(), None);
+            assert_eq!(sidecar.as_eip7594(), Some(&full));
+            assert!(sidecar.availability().is_full());
+        }
+
+        // A wrong proof of a column that isn't kept is caught once its cell is rebuilt, and leaves
+        // only the kept columns available.
+        let mut proofs = all.proofs().to_vec();
+        proofs[CELLS_PER_EXT_BLOB - 1] = proofs[CELLS_PER_EXT_BLOB - 2];
+        let cells = sidecar(data, all.matching_cells(data).unwrap(), proofs);
+        let availability = cells.availability().clone();
+        assert!(matches!(
+            validate(cells),
+            Err(InvalidPoolTransactionError::Eip4844(
+                Eip4844PoolTransactionError::InvalidEip4844Blob(
+                    BlobTransactionValidationError::InvalidProof
+                )
+            ))
+        ));
+        assert_eq!(availability.get(), data);
     }
 }

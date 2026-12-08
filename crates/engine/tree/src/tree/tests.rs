@@ -11,6 +11,7 @@ use crate::{
         TreeConfig,
     },
 };
+use reth_concurrency::sync::channel::mpsc::{channel, Receiver, Sender};
 use reth_storage_overlay::OverlayManager;
 
 use alloy_eip7928::bal::DecodedBal;
@@ -29,33 +30,28 @@ use reth_chain_state::{
     NewCanonicalChain,
 };
 use reth_chainspec::{ChainSpec, HOLESKY, MAINNET};
+use reth_concurrency::sync::thread;
 use reth_engine_primitives::{
     BeaconForkChoiceUpdateError, ConsensusEngineHandle, EngineApiValidator, ForkchoiceStatus,
     NoopInvalidBlockHook, DEFAULT_BACKFILL_RUN_THRESHOLD,
 };
+use reth_errors::ProviderError;
 use reth_ethereum_consensus::EthBeaconConsensus;
-use reth_ethereum_engine_primitives::{EthEngineTypes, EthPayloadAttributes};
+use reth_ethereum_engine_primitives::{EthEngineTypes, EthPayloadAttributes, EthPayloadTypes};
 use reth_ethereum_primitives::{Block, EthPrimitives};
 use reth_evm_ethereum::MockEvmConfig;
-use reth_network_p2p::full_block::SealedBlockWithAccessList;
+use reth_network_p2p::full_block::{SealedBlockWithAccessList, StartNumberMismatch};
 use reth_payload_builder::PayloadServiceCommand;
-use reth_payload_primitives::NewPayloadError;
+use reth_payload_primitives::{NewPayloadError, PayloadTypes};
 use reth_primitives_traits::{Block as _, RecoveredBlock, SealedBlock, SealedHeader};
 use reth_provider::{
     test_utils::MockEthProvider, BalStoreHandle, BlockExecutionOutput, HeaderProvider,
     InMemoryBalStore, RawBal,
 };
-use reth_stages_api::ControlFlow;
-use reth_tasks::spawn_os_thread;
+use reth_stages_api::{ControlFlow, StageCheckpoint, StageId};
+use reth_tasks::spawn_thread;
 use reth_trie_common::SortedTrieData;
-use std::{
-    str::FromStr,
-    sync::{
-        mpsc::{channel, Receiver, Sender},
-        Arc,
-    },
-    time::Duration,
-};
+use std::{str::FromStr, sync::Arc, time::Duration};
 use tokio::sync::oneshot;
 use tracing::{span::Attributes, Id, Subscriber};
 use tracing_subscriber::{layer::Context, prelude::*, registry::LookupSpan, Layer};
@@ -78,14 +74,14 @@ impl reth_engine_primitives::PayloadValidator<EthEngineTypes> for MockEngineVali
         &self,
         payload: ExecutionData,
     ) -> Result<
-        reth_primitives_traits::SealedBlock<Self::Block>,
+        Arc<reth_primitives_traits::SealedBlock<Self::Block>>,
         reth_payload_primitives::NewPayloadError,
     > {
         let ExecutionData { payload, sidecar } = payload;
         let block = payload.try_into_block_with_sidecar(&sidecar).map_err(|e| {
             reth_payload_primitives::NewPayloadError::Other(format!("{e:?}").into())
         })?;
-        Ok(block.seal_slow())
+        Ok(Arc::new(block.seal_slow()))
     }
 }
 
@@ -134,7 +130,7 @@ impl<T: Send + 'static> TestChannel<T> {
         let handle = TestChannelHandle::new(release_tx);
         let test_channel = Self { release: release_rx, tx: wrapped_tx, rx: original_rx };
         // spawn the task that listens and releases stuff
-        std::thread::spawn(move || test_channel.intercept_loop());
+        thread::spawn(move || test_channel.intercept_loop());
         (original_tx, wrapped_rx, handle)
     }
 
@@ -174,9 +170,7 @@ struct TestHarness {
         BasicEngineValidator<MockEthProvider, MockEvmConfig, MockEngineValidator>,
         MockEvmConfig,
     >,
-    to_tree_tx: crossbeam_channel::Sender<
-        FromEngine<EngineApiRequest<EthEngineTypes, EthPrimitives>, Block>,
-    >,
+    to_tree_tx: channel::Sender<FromEngine<EngineApiRequest<EthEngineTypes, EthPrimitives>, Block>>,
     from_tree_rx: UnboundedReceiver<EngineApiEvent>,
     payload_command_rx: UnboundedReceiver<PayloadServiceCommand<EthEngineTypes>>,
     blocks: Vec<ExecutedBlock>,
@@ -469,11 +463,11 @@ impl ValidatorTestHarness {
     fn start_persistence_operation(&mut self, action: CurrentPersistenceAction) {
         match action {
             CurrentPersistenceAction::SavingBlocks { highest } => {
-                let (_tx, rx) = crossbeam_channel::bounded(1);
+                let (_tx, rx) = channel::bounded(1);
                 self.harness.tree.persistence_state.start_save(highest, rx);
             }
             CurrentPersistenceAction::RemovingBlocks { new_tip_num } => {
-                let (_tx, rx) = crossbeam_channel::bounded(1);
+                let (_tx, rx) = channel::bounded(1);
                 self.harness.tree.persistence_state.start_remove(new_tip_num, rx);
             }
         }
@@ -543,7 +537,7 @@ impl TestBlockFactory {
     }
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_tree_persist_block_batch() {
     let tree_config = TreeConfig::default();
     let chain_spec = MAINNET.clone();
@@ -583,7 +577,7 @@ fn test_tree_persist_block_batch() {
     }
 }
 
-#[test]
+#[reth_concurrency::test]
 fn block_access_list_decode_returns_invalid_with_null_latest_valid_hash() {
     let mut test_harness = TestHarness::new(MAINNET.clone());
     let parent_hash = test_harness.tree.state.tree_state.canonical_block_hash();
@@ -599,7 +593,7 @@ fn block_access_list_decode_returns_invalid_with_null_latest_valid_hash() {
     assert_eq!(status.latest_valid_hash, None);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn payload_decode_error_returns_invalid_with_null_latest_valid_hash() {
     let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(1..2).collect();
     let mut test_harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks);
@@ -626,7 +620,7 @@ fn payload_decode_error_returns_invalid_with_null_latest_valid_hash() {
     assert_eq!(status.latest_valid_hash, Some(parent_hash));
 }
 
-#[test]
+#[reth_concurrency::test]
 fn block_access_list_decode_resend_returns_null_latest_valid_hash() {
     let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(1..2).collect();
     let mut test_harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks);
@@ -679,6 +673,7 @@ fn block_access_list_decode_resend_returns_null_latest_valid_hash() {
 }
 
 #[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_tree_persist_blocks() {
     let tree_config = TreeConfig::default();
     let chain_spec = MAINNET.clone();
@@ -690,7 +685,7 @@ async fn test_tree_persist_blocks() {
         .get_executed_blocks(1..tree_config.persistence_threshold() + 2)
         .collect();
     let test_harness = TestHarness::new(chain_spec).with_blocks(blocks.clone());
-    spawn_os_thread("engine", || test_harness.tree.run());
+    spawn_thread("engine", || test_harness.tree.run());
 
     // send a message to the tree to enter the main loop.
     test_harness.to_tree_tx.send(FromEngine::DownloadedBlocks(vec![])).unwrap();
@@ -713,7 +708,7 @@ async fn test_tree_persist_blocks() {
     }
 }
 
-#[test]
+#[reth_concurrency::test]
 fn on_new_persisted_block_queues_sparse_trie_prune_request() {
     let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(1..4).collect();
     let mut test_harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
@@ -725,7 +720,7 @@ fn on_new_persisted_block_queues_sparse_trie_prune_request() {
     assert!(test_harness.tree.state.pending_sparse_trie_prune());
 }
 
-#[test]
+#[reth_concurrency::test]
 fn on_new_persisted_block_skips_sparse_trie_prune_when_state_root_task_disabled() {
     let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(1..4).collect();
     let configs = [
@@ -762,7 +757,7 @@ fn payload_build_tracker_notifies_after_last_lease_drops() {
     assert_eq!(finished.try_recv(), Ok(()));
 }
 
-#[test]
+#[reth_concurrency::test]
 fn persistence_completion_does_not_wait_for_active_payload_jobs() {
     let config = TreeConfig::default()
         .with_has_enough_parallelism(true)
@@ -794,7 +789,7 @@ fn persistence_completion_does_not_wait_for_active_payload_jobs() {
     assert!(test_harness.tree.canonical_in_memory_state().state_by_hash(persisted_hash).is_none());
 }
 
-#[test]
+#[reth_concurrency::test]
 fn backfill_action_waits_while_payload_build_is_active() {
     let (mut test_harness, _, action) = deferred_backfill_harness();
     let payload_build = test_harness.tree.payload_builds.acquire();
@@ -817,7 +812,7 @@ fn backfill_action_waits_while_payload_build_is_active() {
     assert_eq!(emitted_action, action);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn forkchoice_notifies_active_backfill_of_a_new_head() {
     let mut harness = TestHarness::with_config(MAINNET.clone(), TreeConfig::default());
     harness.tree.backfill_sync_state = BackfillSyncState::Active;
@@ -831,16 +826,56 @@ fn forkchoice_notifies_active_backfill_of_a_new_head() {
     assert!(harness.tree.validate_forkchoice_state(state).unwrap().is_some());
     assert!(matches!(
         harness.from_tree_rx.try_recv().unwrap(),
-        EngineApiEvent::BackfillAction(BackfillAction::UpdateTarget(target)) if target == head
+        EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { head: target, backfill_target })
+            if target == head && backfill_target == finalized
     ));
     assert!(matches!(
         harness.from_tree_rx.try_recv().unwrap(),
         EngineApiEvent::BackfillAction(BackfillAction::UpdateFinalized(hash)) if hash == finalized
     ));
     assert!(harness.tree.backfill_sync_state.is_active());
+
+    // On the op stack the backfill target is the head.
+    harness.tree.engine_kind = EngineApiKind::OpStack;
+    assert!(harness.tree.validate_forkchoice_state(state).unwrap().is_some());
+    assert!(matches!(
+        harness.from_tree_rx.try_recv().unwrap(),
+        EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { backfill_target, .. })
+            if backfill_target == head
+    ));
+    assert!(matches!(
+        harness.from_tree_rx.try_recv().unwrap(),
+        EngineApiEvent::BackfillAction(BackfillAction::UpdateFinalized(hash)) if hash == finalized
+    ));
+
+    // Without finality an ethereum run follows each new head, as an optimistic run starts there.
+    harness.tree.engine_kind = EngineApiKind::Ethereum;
+    for head in [B256::repeat_byte(0x43), B256::repeat_byte(0x44)] {
+        let state = ForkchoiceState { head_block_hash: head, ..Default::default() };
+        assert!(harness.tree.validate_forkchoice_state(state).unwrap().is_some());
+        assert!(matches!(
+            harness.from_tree_rx.try_recv().unwrap(),
+            EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { backfill_target, .. })
+                if backfill_target == head
+        ));
+        assert!(harness.from_tree_rx.try_recv().is_err());
+    }
+
+    // No run starts for a block the node already has, so it is no target to move to.
+    harness.provider.add_header(finalized, Default::default());
+    assert!(harness.tree.validate_forkchoice_state(state).unwrap().is_some());
+    assert!(matches!(
+        harness.from_tree_rx.try_recv().unwrap(),
+        EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { head: target, backfill_target })
+            if target == head && backfill_target.is_zero()
+    ));
+    assert!(matches!(
+        harness.from_tree_rx.try_recv().unwrap(),
+        EngineApiEvent::BackfillAction(BackfillAction::UpdateFinalized(hash)) if hash == finalized
+    ));
 }
 
-#[test]
+#[reth_concurrency::test]
 fn forkchoice_does_not_notify_a_backfill_awaiting_revalidation() {
     let mut harness = TestHarness::with_config(MAINNET.clone(), TreeConfig::default());
     harness.tree.backfill_sync_state = BackfillSyncState::PendingRevalidation;
@@ -874,7 +909,7 @@ fn deferred_backfill_harness() -> (TestHarness, Vec<ExecutedBlock>, BackfillActi
     (test_harness, canonical_blocks, BackfillAction::Start(target_hash.into()))
 }
 
-#[test]
+#[reth_concurrency::test]
 fn backfill_action_catches_up_state_trie_before_starting_pipeline() {
     let (mut test_harness, blocks, action) = deferred_backfill_harness();
     let state_trie_tip = blocks[2].recovered_block().num_hash();
@@ -928,7 +963,7 @@ fn backfill_action_catches_up_state_trie_before_starting_pipeline() {
     assert_eq!(emitted_action, action);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn deferred_backfill_is_dropped_when_target_becomes_local() {
     let (mut test_harness, blocks, action) = deferred_backfill_harness();
     let state_trie_tip = blocks[2].recovered_block().num_hash();
@@ -958,7 +993,7 @@ fn deferred_backfill_is_dropped_when_target_becomes_local() {
     assert!(test_harness.from_tree_rx.try_recv().is_err());
 }
 
-#[test]
+#[reth_concurrency::test]
 fn deferred_backfill_uses_latest_sync_target() {
     let (mut test_harness, blocks, original_action) = deferred_backfill_harness();
     let database_tip = blocks[4].recovered_block().num_hash();
@@ -994,12 +1029,12 @@ fn deferred_backfill_uses_latest_sync_target() {
     assert_ne!(BackfillAction::Start(target), original_action);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn backfill_request_is_preserved_while_persistence_is_in_flight() {
     let (mut test_harness, blocks, action) = deferred_backfill_harness();
     let state_trie_tip = blocks[2].recovered_block().num_hash();
     let database_tip = blocks[4].recovered_block().num_hash();
-    let (persistence_tx, persistence_rx) = crossbeam_channel::bounded(1);
+    let (persistence_tx, persistence_rx) = channel::bounded(1);
     test_harness.tree.persistence_state.start_save(database_tip, persistence_rx);
 
     test_harness.tree.emit_event(EngineApiEvent::BackfillAction(action.clone()));
@@ -1041,7 +1076,7 @@ fn backfill_request_is_preserved_while_persistence_is_in_flight() {
     assert_eq!(emitted_action, action);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn a_backfill_starts_with_the_latest_finalized_block() {
     let mut harness = TestHarness::with_config(MAINNET.clone(), TreeConfig::default());
     let finalized = B256::repeat_byte(0x41);
@@ -1064,7 +1099,7 @@ fn a_backfill_starts_with_the_latest_finalized_block() {
     ));
 }
 
-#[test]
+#[reth_concurrency::test]
 fn configured_persistence_suppression_tracks_payload_job_lifetime() {
     let config = TreeConfig::default()
         .with_has_enough_parallelism(true)
@@ -1081,7 +1116,7 @@ fn configured_persistence_suppression_tracks_payload_job_lifetime() {
     assert!(test_harness.tree.get_save_blocks_input(PersistTarget::Threshold).is_some());
 }
 
-#[test]
+#[reth_concurrency::test]
 fn remove_blocks_clears_pending_sparse_trie_prune_request() {
     let mut test_harness = TestHarness::new(MAINNET.clone());
     test_harness.tree.persistence_state.last_persisted_block =
@@ -1093,7 +1128,7 @@ fn remove_blocks_clears_pending_sparse_trie_prune_request() {
     assert!(!test_harness.tree.state.pending_sparse_trie_prune());
 }
 
-#[test]
+#[reth_concurrency::test]
 fn process_payload_attributes_shares_sparse_trie_during_validation_fallback() {
     let config = TreeConfig::default()
         .with_has_enough_parallelism(true)
@@ -1136,6 +1171,7 @@ fn process_payload_attributes_shares_sparse_trie_during_validation_fallback() {
 }
 
 #[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_in_memory_state_trait_impl() {
     let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(0..10).collect();
     let test_harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
@@ -1160,6 +1196,7 @@ async fn test_in_memory_state_trait_impl() {
 }
 
 #[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_engine_request_during_backfill() {
     let tree_config = TreeConfig::default();
     let blocks: Vec<_> = TestBlockBuilder::eth()
@@ -1191,7 +1228,7 @@ async fn test_engine_request_during_backfill() {
     assert!(resp.payload_status.is_syncing());
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_disconnected_payload() {
     let s = include_str!("../../test-data/holesky/2.rlp");
     let data = Bytes::from_str(s).unwrap();
@@ -1218,7 +1255,7 @@ fn test_disconnected_payload() {
     assert_eq!(*buffered, sealed_clone);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_disconnected_block() {
     let s = include_str!("../../test-data/holesky/2.rlp");
     let data = Bytes::from_str(s).unwrap();
@@ -1240,7 +1277,7 @@ fn test_disconnected_block() {
     );
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_validated_payload_bal_is_inserted_into_store() {
     let mut block_builder = TestBlockBuilder::eth();
     let parent = block_builder.get_executed_block_with_number(1, B256::ZERO);
@@ -1278,6 +1315,7 @@ fn test_validated_payload_bal_is_inserted_into_store() {
 }
 
 #[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_holesky_payload() {
     let s = include_str!("../../test-data/holesky/1.rlp");
     let data = Bytes::from_str(s).unwrap();
@@ -1310,7 +1348,7 @@ async fn test_holesky_payload() {
     assert!(resp.is_syncing());
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_backpressure_waits_for_persistence_before_reading_incoming() {
     let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(1..4).collect();
     let mut test_harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
@@ -1321,7 +1359,7 @@ fn test_backpressure_waits_for_persistence_before_reading_incoming() {
         .with_memory_block_buffer_target(0)
         .with_persistence_backpressure_threshold(1);
 
-    let (persist_tx, persist_rx) = crossbeam_channel::bounded(1);
+    let (persist_tx, persist_rx) = channel::bounded(1);
     let persisted = blocks.last().unwrap().recovered_block().num_hash();
     test_harness.tree.persistence_state.start_save(persisted, persist_rx);
     assert!(test_harness.tree.should_backpressure());
@@ -1346,8 +1384,8 @@ fn test_backpressure_waits_for_persistence_before_reading_incoming() {
     test_harness.to_tree_tx.send(FromEngine::DownloadedBlocks(vec![])).unwrap();
     assert_eq!(test_harness.tree.incoming.len(), 2);
 
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(10));
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(10));
         persist_tx
             .send(PersistenceResult {
                 last_block: persisted,
@@ -1381,7 +1419,7 @@ fn test_backpressure_waits_for_persistence_before_reading_incoming() {
     assert_eq!(test_harness.tree.incoming.len(), 0);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_backpressure_excludes_in_memory_buffer() {
     for (canonical_tip, expected_backpressure) in [(14_u64, false), (15, true)] {
         let blocks: Vec<_> =
@@ -1394,7 +1432,7 @@ fn test_backpressure_excludes_in_memory_buffer() {
             .with_memory_block_buffer_target(5)
             .with_persistence_backpressure_threshold(10);
 
-        let (_persist_tx, persist_rx) = crossbeam_channel::bounded(1);
+        let (_persist_tx, persist_rx) = channel::bounded(1);
         let persisted = blocks.last().unwrap().recovered_block().num_hash();
         test_harness.tree.persistence_state.start_save(persisted, persist_rx);
 
@@ -1403,6 +1441,7 @@ fn test_backpressure_excludes_in_memory_buffer() {
 }
 
 #[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_tree_state_on_new_head_reorg() {
     reth_tracing::init_test_tracing();
     let chain_spec = MAINNET.clone();
@@ -1535,7 +1574,7 @@ async fn test_tree_state_on_new_head_reorg() {
     );
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_tree_state_on_new_head_deep_fork() {
     reth_tracing::init_test_tracing();
 
@@ -1602,7 +1641,7 @@ fn test_tree_state_on_new_head_deep_fork() {
     }
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_tree_state_on_new_head_genesis() {
     let mut test_harness = TestHarness::new(MAINNET.clone());
     let genesis = TestBlockBuilder::eth().get_executed_block_with_number(0, B256::ZERO);
@@ -1619,6 +1658,7 @@ fn test_tree_state_on_new_head_genesis() {
 }
 
 #[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_get_canonical_blocks_to_persist() {
     let chain_spec = MAINNET.clone();
     let mut test_harness = TestHarness::new(chain_spec);
@@ -1683,7 +1723,7 @@ async fn test_get_canonical_blocks_to_persist() {
     );
 }
 
-#[test]
+#[reth_concurrency::test]
 fn threshold_persistence_uses_canonical_in_memory_chain_length() {
     let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(0..10).collect();
     let mut test_harness = TestHarness::new(MAINNET.clone()).with_blocks(blocks.clone());
@@ -1702,7 +1742,7 @@ fn threshold_persistence_uses_canonical_in_memory_chain_length() {
     assert!(test_harness.tree.get_save_blocks_input(PersistTarget::Threshold).is_some());
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_threshold_persistence_with_state_masking_blocks() {
     let mut test_harness = TestHarness::new(MAINNET.clone());
     let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(0..9).collect();
@@ -1752,6 +1792,7 @@ fn test_threshold_persistence_with_state_masking_blocks() {
 }
 
 #[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_engine_tree_fcu_missing_head() {
     let chain_spec = MAINNET.clone();
     let mut test_harness = TestHarness::new(chain_spec.clone());
@@ -1780,6 +1821,7 @@ async fn test_engine_tree_fcu_missing_head() {
 }
 
 #[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_engine_tree_live_sync_transition_required_blocks_requested() {
     reth_tracing::init_test_tracing();
 
@@ -1843,7 +1885,7 @@ async fn test_engine_tree_live_sync_transition_required_blocks_requested() {
     let event = test_harness.from_tree_rx.recv().await.unwrap();
     match event {
         EngineApiEvent::Download(DownloadRequest::BlockRange {
-            hash: initial_hash,
+            start: initial_start,
             count: total_blocks,
             ..
         }) => {
@@ -1851,13 +1893,13 @@ async fn test_engine_tree_live_sync_transition_required_blocks_requested() {
                 total_blocks,
                 (main_chain.len() - backfill_finished_block_number as usize - 1) as u64
             );
-            assert_eq!(initial_hash, main_chain.last().unwrap().parent_hash);
+            assert_eq!(initial_start, main_chain.last().unwrap().parent_num_hash());
         }
         _ => panic!("Unexpected event: {event:#?}"),
     }
 }
 
-#[test]
+#[reth_concurrency::test]
 fn backfill_finish_drops_in_memory_blocks_through_the_backfill_height() {
     let mut test_harness = TestHarness::new(MAINNET.clone());
     let blocks: Vec<_> = test_harness.block_builder.get_executed_blocks(0..5).collect();
@@ -1890,7 +1932,7 @@ fn backfill_finish_drops_in_memory_blocks_through_the_backfill_height() {
     }
 }
 
-#[test]
+#[reth_concurrency::test]
 fn backfill_finish_drops_in_memory_blocks_below_the_backfill_height_off_the_persisted_chain() {
     let mut test_harness = TestHarness::new(MAINNET.clone());
     let blocks: Vec<_> = test_harness.block_builder.get_executed_blocks(0..5).collect();
@@ -1926,6 +1968,7 @@ fn backfill_finish_drops_in_memory_blocks_below_the_backfill_height_off_the_pers
 }
 
 #[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_fcu_with_canonical_ancestor_updates_latest_block() {
     // Test for issue where FCU with canonical ancestor doesn't update Latest block state
     // This was causing "nonce too low" errors when discard_reorged_transactions is enabled
@@ -2008,6 +2051,7 @@ async fn test_fcu_with_canonical_ancestor_updates_latest_block() {
 }
 
 #[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_fcu_with_canonical_ancestor_below_finalized_is_rejected() {
     reth_tracing::init_test_tracing();
     let chain_spec = MAINNET.clone();
@@ -2093,6 +2137,7 @@ async fn test_fcu_with_canonical_ancestor_below_finalized_is_rejected() {
 }
 
 #[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_fcu_with_canonical_ancestor_above_finalized_starts_payload_build() {
     reth_tracing::init_test_tracing();
     let chain_spec = MAINNET.clone();
@@ -2148,7 +2193,7 @@ async fn test_fcu_with_canonical_ancestor_above_finalized_starts_payload_build()
 }
 
 /// Test that verifies the happy path where a new payload extends the canonical chain
-#[test]
+#[reth_concurrency::test]
 fn test_on_new_payload_canonical_insertion() {
     reth_tracing::init_test_tracing();
 
@@ -2185,7 +2230,7 @@ fn test_on_new_payload_canonical_insertion() {
 }
 
 /// Test that ensures payloads are rejected when linking to a known-invalid ancestor
-#[test]
+#[reth_concurrency::test]
 fn test_on_new_payload_invalid_ancestor() {
     reth_tracing::init_test_tracing();
 
@@ -2245,7 +2290,7 @@ fn test_on_new_payload_invalid_ancestor() {
 }
 
 /// Test that confirms payloads received during backfill sync are buffered and reported as syncing
-#[test]
+#[reth_concurrency::test]
 fn test_on_new_payload_backfill_buffering() {
     reth_tracing::init_test_tracing();
 
@@ -2287,8 +2332,314 @@ fn test_on_new_payload_backfill_buffering() {
     assert_eq!(*buffered_block, sealed, "Buffered block should match submitted payload");
 }
 
+/// A known block is answered `VALID` during backfill instead of being validated and buffered again,
+/// without making it canonical while the pipeline owns the database.
+#[reth_concurrency::test]
+fn test_on_new_payload_known_block_during_backfill() {
+    reth_tracing::init_test_tracing();
+
+    let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(1..4).collect();
+    let known = blocks[1].recovered_block().clone_sealed_block();
+    let mut test_harness = TestHarness::new(MAINNET.clone())
+        .with_blocks(blocks)
+        .with_backfill_state(BackfillSyncState::Active);
+    test_harness.tree.state.forkchoice_state_tracker.set_latest(
+        ForkchoiceState {
+            head_block_hash: known.hash(),
+            safe_block_hash: known.hash(),
+            finalized_block_hash: known.hash(),
+        },
+        ForkchoiceStatus::Syncing,
+    );
+
+    let outcome = test_harness
+        .tree
+        .on_new_payload(EthPayloadTypes::block_to_payload(known.clone(), None))
+        .unwrap();
+
+    assert_eq!(outcome.outcome, PayloadStatus::new(PayloadStatusEnum::Valid, Some(known.hash())));
+    assert!(outcome.already_seen);
+    assert!(outcome.event.is_none());
+    assert!(test_harness.tree.state.buffer.block(&known.hash()).is_none());
+}
+
+/// During backfill a block counts as known only at or below the last persisted block, and only
+/// once `Execution` and `MerkleExecute` reached it.
+#[reth_concurrency::test]
+fn test_on_new_payload_persisted_block_during_backfill() {
+    reth_tracing::init_test_tracing();
+
+    let blocks: Vec<_> = TestBlockBuilder::eth()
+        .get_executed_blocks(1..4)
+        .map(|block| block.recovered_block().clone())
+        .collect();
+    for lagging in [StageId::Execution, StageId::MerkleExecute] {
+        let mut test_harness =
+            TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+        test_harness.persist_blocks(blocks.clone());
+        test_harness.tree.persistence_state.last_persisted_block = blocks[1].num_hash();
+        test_harness.provider.enable_database_provider();
+        for stage in [StageId::Execution, StageId::MerkleExecute] {
+            let block = if stage == lagging { &blocks[0] } else { &blocks[1] };
+            test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(block.number));
+        }
+
+        let persisted = test_harness
+            .tree
+            .on_new_payload(EthPayloadTypes::block_to_payload(
+                blocks[0].sealed_block().clone(),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(
+            persisted.outcome,
+            PayloadStatus::new(PayloadStatusEnum::Valid, Some(blocks[0].hash()))
+        );
+        for block in &blocks[1..] {
+            let outcome = test_harness
+                .tree
+                .on_new_payload(EthPayloadTypes::block_to_payload(
+                    block.sealed_block().clone(),
+                    None,
+                ))
+                .unwrap();
+            assert!(outcome.outcome.is_syncing(), "{lagging}, block {}", block.number);
+            assert!(test_harness.tree.state.buffer.block(&block.hash()).is_some());
+        }
+    }
+
+    // Both stages reached the block, but it is above the last persisted block.
+    let mut test_harness =
+        TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+    test_harness.persist_blocks(blocks.clone());
+    test_harness.tree.persistence_state.last_persisted_block = blocks[1].num_hash();
+    test_harness.provider.enable_database_provider();
+    for stage in [StageId::Execution, StageId::MerkleExecute] {
+        test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(blocks[2].number));
+    }
+    let outcome = test_harness
+        .tree
+        .on_new_payload(EthPayloadTypes::block_to_payload(blocks[2].sealed_block().clone(), None))
+        .unwrap();
+    assert!(outcome.outcome.is_syncing());
+    assert!(test_harness.tree.state.buffer.block(&blocks[2].hash()).is_some());
+
+    // A block at a persisted height that is not on disk is not known.
+    let fork =
+        test_harness.block_builder.generate_random_block(blocks[0].number, blocks[0].parent_hash());
+    let outcome = test_harness
+        .tree
+        .on_new_payload(EthPayloadTypes::block_to_payload(fork.clone(), None))
+        .unwrap();
+    assert!(outcome.outcome.is_syncing());
+    assert!(test_harness.tree.state.buffer.block(&fork.hash()).is_some());
+}
+
+/// After an unwind that leaves every stage at the target, the target becomes the canonical and
+/// persisted head without another backfill run.
+#[reth_concurrency::test]
+fn test_on_backfill_sync_finished_full_unwind() {
+    reth_tracing::init_test_tracing();
+
+    let blocks: Vec<_> = TestBlockBuilder::eth()
+        .get_executed_blocks(1..5)
+        .map(|block| block.recovered_block().clone())
+        .collect();
+    let mut test_harness =
+        TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+    test_harness.persist_blocks(blocks.clone());
+    test_harness.tree.persistence_state.last_persisted_block = blocks[3].num_hash();
+    test_harness.provider.enable_database_provider();
+    for stage in [StageId::Finish, StageId::Execution, StageId::MerkleExecute] {
+        test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(2));
+    }
+
+    test_harness
+        .tree
+        .on_backfill_sync_finished(ControlFlow::Unwind {
+            target: 2,
+            bad_block: Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash())),
+        })
+        .unwrap();
+
+    assert_eq!(test_harness.tree.persistence_state.last_persisted_block, blocks[1].num_hash());
+    assert_eq!(test_harness.tree.state.tree_state.canonical_head(), &blocks[1].num_hash());
+    assert!(test_harness.tree.backfill_sync_state.is_idle());
+    while let Ok(event) = test_harness.from_tree_rx.try_recv() {
+        assert!(!matches!(event, EngineApiEvent::BackfillAction(_)), "{event:?}");
+    }
+}
+
+/// After an unwind that leaves `Finish`, `Execution` or `MerkleExecute` below the target, the
+/// tree resumes from the lowest of them and reruns backfill to the target.
+#[reth_concurrency::test]
+fn test_on_backfill_sync_finished_partial_unwind() {
+    reth_tracing::init_test_tracing();
+
+    let blocks: Vec<_> = TestBlockBuilder::eth()
+        .get_executed_blocks(1..5)
+        .map(|block| block.recovered_block().clone())
+        .collect();
+    for lagging in [StageId::Finish, StageId::Execution, StageId::MerkleExecute] {
+        let mut test_harness =
+            TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+        test_harness.persist_blocks(blocks.clone());
+        test_harness.tree.persistence_state.last_persisted_block = blocks[3].num_hash();
+        test_harness.provider.enable_database_provider();
+        for stage in [StageId::Finish, StageId::Execution, StageId::MerkleExecute] {
+            let block = if stage == lagging { &blocks[0] } else { &blocks[1] };
+            test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(block.number));
+        }
+        // With a sync target, anything past the repair run would request its head.
+        let unknown = B256::repeat_byte(0x11);
+        test_harness.tree.state.forkchoice_state_tracker.set_latest(
+            ForkchoiceState {
+                head_block_hash: unknown,
+                safe_block_hash: unknown,
+                finalized_block_hash: unknown,
+            },
+            ForkchoiceStatus::Syncing,
+        );
+
+        test_harness
+            .tree
+            .on_backfill_sync_finished(ControlFlow::Unwind {
+                target: 2,
+                bad_block: Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash())),
+            })
+            .unwrap();
+
+        assert_eq!(
+            test_harness.tree.persistence_state.last_persisted_block,
+            blocks[0].num_hash(),
+            "{lagging}"
+        );
+        assert_eq!(test_harness.tree.state.tree_state.canonical_head(), &blocks[0].num_hash());
+        assert!(test_harness.tree.backfill_sync_state.is_pending());
+        assert_matches!(
+            test_harness.from_tree_rx.try_recv().unwrap(),
+            EngineApiEvent::BackfillAction(BackfillAction::UpdateFinalized(hash)) if hash == unknown
+        );
+        assert_matches!(
+            test_harness.from_tree_rx.try_recv().unwrap(),
+            EngineApiEvent::BackfillAction(BackfillAction::Start(target))
+                if target.sync_target() == Some(blocks[1].hash())
+        );
+        assert!(test_harness.from_tree_rx.try_recv().is_err());
+
+        // A forkchoice update to an unknown head does not move the repair run off the disk.
+        let head = B256::repeat_byte(0x42);
+        let state = ForkchoiceState { head_block_hash: head, ..Default::default() };
+        assert!(test_harness.tree.validate_forkchoice_state(state).unwrap().is_some());
+        assert_matches!(
+            test_harness.from_tree_rx.try_recv().unwrap(),
+            EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { head: target, backfill_target })
+                if target == head && backfill_target.is_zero()
+        );
+
+        let outcome = test_harness
+            .tree
+            .on_new_payload(EthPayloadTypes::block_to_payload(
+                blocks[1].sealed_block().clone(),
+                None,
+            ))
+            .unwrap();
+        assert!(outcome.outcome.is_syncing());
+
+        // Once the repair run ends, a running backfill follows forkchoice targets again.
+        test_harness
+            .tree
+            .on_backfill_sync_finished(ControlFlow::Continue { block_number: blocks[1].number })
+            .unwrap();
+        while test_harness.from_tree_rx.try_recv().is_ok() {}
+        test_harness.tree.backfill_sync_state = BackfillSyncState::Active;
+        assert!(test_harness.tree.validate_forkchoice_state(state).unwrap().is_some());
+        assert_matches!(
+            test_harness.from_tree_rx.try_recv().unwrap(),
+            EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { backfill_target, .. })
+                if backfill_target == head
+        );
+    }
+
+    // A missing unwind target header fails before the tree state changes or a backfill starts.
+    let mut test_harness =
+        TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+    test_harness.persist_blocks(blocks.clone());
+    test_harness.tree.persistence_state.last_persisted_block = blocks[3].num_hash();
+    test_harness.provider.enable_database_provider();
+    test_harness.provider.add_stage_checkpoint(StageId::Finish, StageCheckpoint::new(1));
+    let err = test_harness
+        .tree
+        .on_backfill_sync_finished(ControlFlow::Unwind {
+            target: 10,
+            bad_block: Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash())),
+        })
+        .unwrap_err();
+    assert_matches!(
+        err,
+        InsertBlockFatalError::Provider(ProviderError::HeaderNotFound(block)) if block == 10.into()
+    );
+    assert_eq!(test_harness.tree.persistence_state.last_persisted_block, blocks[3].num_hash());
+    assert!(test_harness.tree.backfill_sync_state.is_idle());
+    assert!(test_harness.from_tree_rx.try_recv().is_err());
+}
+
+/// When the pass after an unwind finishes, a distant target on top of the rejected block,
+/// rejected itself, or above a buffered rejected block gets no other pass.
+#[reth_concurrency::test]
+fn test_on_backfill_sync_finished_skips_rejected_target() {
+    reth_tracing::init_test_tracing();
+
+    let blocks: Vec<_> = TestBlockBuilder::eth()
+        .get_executed_blocks(1..4)
+        .map(|block| block.recovered_block().clone())
+        .collect();
+    let mut test_harness =
+        TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+    test_harness.persist_blocks(blocks.clone());
+    test_harness.tree.persistence_state.last_persisted_block = blocks[0].num_hash();
+    test_harness.provider.enable_database_provider();
+    test_harness
+        .tree
+        .state
+        .invalid_headers
+        .insert(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash()));
+
+    let number = blocks[1].number + DEFAULT_BACKFILL_RUN_THRESHOLD + 1;
+    let on_rejected = test_harness.block_builder.generate_random_block(number, blocks[2].hash());
+    let rejected = test_harness.block_builder.generate_random_block(number, blocks[1].hash());
+    test_harness.tree.state.invalid_headers.insert(rejected.block_with_parent());
+    let buffered_rejected =
+        test_harness.block_builder.generate_random_block(blocks[1].number + 1, B256::random());
+    test_harness.tree.state.invalid_headers.insert(buffered_rejected.block_with_parent());
+    let middle =
+        test_harness.block_builder.generate_random_block(number - 1, buffered_rejected.hash());
+    let above_rejected = test_harness.block_builder.generate_random_block(number, middle.hash());
+    test_harness.tree.state.buffer.insert_block(buffered_rejected.into());
+    test_harness.tree.state.buffer.insert_block(middle.into());
+    for target in [on_rejected, rejected, above_rejected] {
+        test_harness.tree.state.buffer.insert_block(target.clone().into());
+        test_harness.tree.state.forkchoice_state_tracker.set_latest(
+            ForkchoiceState {
+                head_block_hash: target.hash(),
+                safe_block_hash: target.hash(),
+                finalized_block_hash: target.hash(),
+            },
+            ForkchoiceStatus::Syncing,
+        );
+        test_harness
+            .tree
+            .on_backfill_sync_finished(ControlFlow::Continue { block_number: blocks[1].number })
+            .unwrap();
+        assert!(test_harness.tree.backfill_sync_state.is_idle());
+        while let Ok(event) = test_harness.from_tree_rx.try_recv() {
+            assert!(!matches!(event, EngineApiEvent::BackfillAction(_)), "{event:?}");
+        }
+    }
+}
+
 /// Test that captures the Engine-API rule where malformed payloads report latestValidHash = None
-#[test]
+#[reth_concurrency::test]
 fn test_on_new_payload_malformed_payload() {
     reth_tracing::init_test_tracing();
 
@@ -2335,7 +2686,7 @@ fn test_on_new_payload_malformed_payload() {
 }
 
 /// Test different state-root job paths: the sparse-trie job and the synchronous fallback.
-#[test]
+#[reth_concurrency::test]
 fn test_state_root_strategy_paths() {
     reth_tracing::init_test_tracing();
 
@@ -2403,7 +2754,7 @@ fn test_state_root_strategy_paths() {
 // - Different validation scenarios (valid, invalid consensus, invalid execution blocks)
 
 /// Test `Synchronous` strategy when persistence is active
-#[test]
+#[reth_concurrency::test]
 fn test_validate_block_synchronous_strategy_during_persistence() {
     reth_tracing::init_test_tracing();
 
@@ -2429,7 +2780,7 @@ fn test_validate_block_synchronous_strategy_during_persistence() {
 
 /// Test multiple validation scenarios including valid, consensus-invalid, and execution-invalid
 /// blocks with proper result validation
-#[test]
+#[reth_concurrency::test]
 fn test_validate_block_multiple_scenarios() {
     reth_tracing::init_test_tracing();
 
@@ -2467,7 +2818,7 @@ mod check_invalid_ancestors_tests {
     use super::*;
 
     /// Test that `find_invalid_ancestor` returns None when no invalid ancestors exist
-    #[test]
+    #[reth_concurrency::test]
     fn test_find_invalid_ancestor_no_invalid() {
         reth_tracing::init_test_tracing();
 
@@ -2490,7 +2841,7 @@ mod check_invalid_ancestors_tests {
     }
 
     /// Test that `find_invalid_ancestor` detects an invalid parent
-    #[test]
+    #[reth_concurrency::test]
     fn test_find_invalid_ancestor_with_invalid_parent() {
         reth_tracing::init_test_tracing();
 
@@ -2540,7 +2891,7 @@ mod check_invalid_ancestors_tests {
     }
 
     /// Test genesis block handling (`parent_hash` = `B256::ZERO`)
-    #[test]
+    #[reth_concurrency::test]
     fn test_genesis_block_handling() {
         reth_tracing::init_test_tracing();
 
@@ -2564,7 +2915,7 @@ mod check_invalid_ancestors_tests {
     }
 
     /// Test malformed payload with invalid ancestor scenario
-    #[test]
+    #[reth_concurrency::test]
     fn test_malformed_payload_with_invalid_ancestor() {
         reth_tracing::init_test_tracing();
 
@@ -2595,7 +2946,7 @@ mod check_invalid_ancestors_tests {
     }
 
     /// Test that `find_invalid_ancestor` detects the block itself in the invalid cache
-    #[test]
+    #[reth_concurrency::test]
     fn test_find_invalid_ancestor_detects_block_itself() {
         reth_tracing::init_test_tracing();
 
@@ -2654,7 +3005,7 @@ mod payload_execution_tests {
     use super::*;
 
     /// Test `try_insert_payload` with different `InsertPayloadOk` variants
-    #[test]
+    #[reth_concurrency::test]
     fn test_try_insert_payload_variants() {
         reth_tracing::init_test_tracing();
 
@@ -2676,7 +3027,7 @@ mod payload_execution_tests {
     }
 
     /// Test `try_buffer_payload` with validation errors
-    #[test]
+    #[reth_concurrency::test]
     fn test_buffer_payload_validation_errors() {
         reth_tracing::init_test_tracing();
 
@@ -2688,7 +3039,7 @@ mod payload_execution_tests {
         // Test buffering during backfill sync
         let result = test_harness.tree.try_buffer_payload(malformed_payload);
         assert!(result.is_ok(), "Should handle malformed payload gracefully");
-        let status = result.unwrap();
+        let status = result.unwrap().status;
         assert!(
             status.is_invalid() || status.is_syncing(),
             "Should return invalid or syncing status for malformed payload"
@@ -2696,7 +3047,7 @@ mod payload_execution_tests {
     }
 
     /// Test `try_buffer_payload` with valid payload
-    #[test]
+    #[reth_concurrency::test]
     fn test_buffer_payload_valid_payload() {
         reth_tracing::init_test_tracing();
 
@@ -2714,7 +3065,7 @@ mod payload_execution_tests {
         // Test buffering during backfill sync
         let result = test_harness.tree.try_buffer_payload(payload);
         assert!(result.is_ok(), "Should handle valid payload gracefully");
-        let status = result.unwrap();
+        let status = result.unwrap().status;
         // The payload may be invalid due to missing withdrawals root, so accept either status
         assert!(
             status.is_syncing() || status.is_invalid(),
@@ -2752,6 +3103,7 @@ mod forkchoice_updated_tests {
 
     /// Test that validates the forkchoice state pre-validation logic
     #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
     async fn test_validate_forkchoice_state() {
         let chain_spec = MAINNET.clone();
         let mut test_harness = TestHarness::new(chain_spec);
@@ -2798,6 +3150,7 @@ mod forkchoice_updated_tests {
 
     /// Test that verifies canonical head handling
     #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
     async fn test_handle_canonical_head() {
         let chain_spec = MAINNET.clone();
         let mut test_harness = TestHarness::new(chain_spec);
@@ -2834,6 +3187,7 @@ mod forkchoice_updated_tests {
 
     /// Test that verifies chain update application
     #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
     async fn test_apply_chain_update() {
         let chain_spec = MAINNET.clone();
         let mut test_harness = TestHarness::new(chain_spec);
@@ -2870,6 +3224,7 @@ mod forkchoice_updated_tests {
 
     /// Test that verifies missing block handling
     #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
     async fn test_handle_missing_block() {
         let chain_spec = MAINNET.clone();
         let test_harness = TestHarness::new(chain_spec);
@@ -2899,6 +3254,7 @@ mod forkchoice_updated_tests {
 
     /// Test the complete `on_forkchoice_updated` flow with all helper methods
     #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
     async fn test_on_forkchoice_updated_integration() {
         reth_tracing::init_test_tracing();
 
@@ -2949,6 +3305,7 @@ mod forkchoice_updated_tests {
 
     /// Test edge case: FCU with invalid ancestor
     #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
     async fn test_fcu_with_invalid_ancestor() {
         let chain_spec = MAINNET.clone();
         let mut test_harness = TestHarness::new(chain_spec);
@@ -2974,6 +3331,7 @@ mod forkchoice_updated_tests {
 
     /// Test `OpStack` specific behavior with canonical head
     #[tokio::test]
+    #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
     async fn test_opstack_canonical_head_behavior() {
         let chain_spec = MAINNET.clone();
         let mut test_harness = TestHarness::new(chain_spec);
@@ -2999,7 +3357,7 @@ mod forkchoice_updated_tests {
         assert!(result.is_some(), "OpStack should handle canonical head");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_update_reorg_metrics() {
         let chain_spec = MAINNET.clone();
         let mut test_harness = TestHarness::new(chain_spec);
@@ -3023,7 +3381,7 @@ mod forkchoice_updated_tests {
     }
 
     /// Test that engine termination persists all blocks and signals completion.
-    #[test]
+    #[reth_concurrency::test]
     fn test_engine_termination_with_everything_persisted() {
         let chain_spec = MAINNET.clone();
         let mut test_block_builder = TestBlockBuilder::eth().with_chain_spec((*chain_spec).clone());
@@ -3040,7 +3398,7 @@ mod forkchoice_updated_tests {
         let action_rx = test_harness.action_rx;
 
         // Spawn tree in background thread
-        spawn_os_thread("engine", || test_harness.tree.run());
+        spawn_thread("engine", || test_harness.tree.run());
 
         // Send terminate request
         to_tree_tx
@@ -3074,6 +3432,7 @@ mod forkchoice_updated_tests {
     }
 
     #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
     fn test_engine_termination_catches_up_state_trie_at_database_tip() {
         let chain_spec = MAINNET.clone();
         let mut test_block_builder = TestBlockBuilder::eth().with_chain_spec((*chain_spec).clone());
@@ -3087,7 +3446,7 @@ mod forkchoice_updated_tests {
         let (terminate_tx, terminate_rx) = oneshot::channel();
         let to_tree_tx = test_harness.to_tree_tx.clone();
         let action_rx = test_harness.action_rx;
-        spawn_os_thread("engine", || test_harness.tree.run());
+        spawn_thread("engine", || test_harness.tree.run());
 
         to_tree_tx
             .send(FromEngine::Event(FromOrchestrator::Terminate { tx: terminate_tx }))
@@ -3125,7 +3484,7 @@ mod forkchoice_updated_tests {
 /// Reproduces the hive test failure:
 ///   "Sync after 2 blocks - Withdrawals on Block 2 - Multiple Withdrawal Accounts -
 ///    No Transactions: Timeout while waiting for secondary client to sync"
-#[test]
+#[reth_concurrency::test]
 fn test_on_valid_downloaded_non_head_sync_target_continues_to_head() {
     reth_tracing::init_test_tracing();
 
@@ -3193,7 +3552,7 @@ fn test_on_valid_downloaded_non_head_sync_target_continues_to_head() {
 
 /// Tests that `on_valid_downloaded_block` returns `MakeCanonical` when the downloaded block
 /// IS the sync target head (the normal non-buggy path).
-#[test]
+#[reth_concurrency::test]
 fn test_on_valid_downloaded_head_sync_target_returns_make_canonical() {
     reth_tracing::init_test_tracing();
 
@@ -3238,7 +3597,7 @@ fn test_on_valid_downloaded_head_sync_target_returns_make_canonical() {
 
 /// Tests that canonicalizing a downloaded sync target head also applies the tracked finalized
 /// block from the original `SYNCING` forkchoice state.
-#[test]
+#[reth_concurrency::test]
 fn test_canonicalizing_downloaded_sync_target_head_updates_finalized() {
     reth_tracing::init_test_tracing();
 
@@ -3300,7 +3659,7 @@ fn test_canonicalizing_downloaded_sync_target_head_updates_finalized() {
 
 /// Tests that pipeline backfill reaching a syncing FCU with `head == finalized` applies the
 /// finalized block without waiting for another FCU.
-#[test]
+#[reth_concurrency::test]
 fn test_backfill_reaching_sync_target_head_updates_finalized() {
     reth_tracing::init_test_tracing();
 
@@ -3354,7 +3713,7 @@ fn test_backfill_reaching_sync_target_head_updates_finalized() {
 // branch targets finalized. When the CL has no finalized hash yet, the optimistic fallback to
 // head is handled by `backfill_sync_target`.
 
-#[test]
+#[reth_concurrency::test]
 fn test_backfill_target_hash_eth_returns_finalized() {
     let test_harness = TestHarness::new(MAINNET.clone());
     let head = B256::repeat_byte(0xAA);
@@ -3368,7 +3727,7 @@ fn test_backfill_target_hash_eth_returns_finalized() {
     assert_eq!(test_harness.tree.backfill_target_hash(state), finalized);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_backfill_target_hash_eth_returns_zero_finalized() {
     let test_harness = TestHarness::new(MAINNET.clone());
     let head = B256::repeat_byte(0xAA);
@@ -3381,7 +3740,7 @@ fn test_backfill_target_hash_eth_returns_zero_finalized() {
     assert_eq!(test_harness.tree.backfill_target_hash(state), B256::ZERO);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_backfill_target_hash_opstack_returns_head() {
     let mut test_harness = TestHarness::new(MAINNET.clone());
     test_harness.tree.engine_kind = EngineApiKind::OpStack;
@@ -3397,7 +3756,7 @@ fn test_backfill_target_hash_opstack_returns_head() {
     assert_eq!(test_harness.tree.backfill_target_hash(state), head);
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_exceeds_backfill_run_threshold_uses_configured_value() {
     let mut test_harness = TestHarness::new(MAINNET.clone());
     let default_threshold = DEFAULT_BACKFILL_RUN_THRESHOLD;
@@ -3410,7 +3769,7 @@ fn test_exceeds_backfill_run_threshold_uses_configured_value() {
     assert!(!test_harness.tree.exceeds_backfill_run_threshold(10, 9));
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_backfill_sync_target_without_sync_state_returns_none() {
     let test_harness = TestHarness::new(MAINNET.clone());
     assert_eq!(
@@ -3421,7 +3780,7 @@ fn test_backfill_sync_target_without_sync_state_returns_none() {
 
 /// On OP Stack, a disconnected downloaded block whose missing parent is far ahead of the
 /// canonical tip should trigger a backfill targeting `head_block_hash`, not finalized.
-#[test]
+#[reth_concurrency::test]
 fn test_on_disconnected_downloaded_block_opstack_targets_head() {
     let mut test_harness = TestHarness::new(MAINNET.clone());
     test_harness.tree.engine_kind = EngineApiKind::OpStack;
@@ -3463,7 +3822,7 @@ fn test_on_disconnected_downloaded_block_opstack_targets_head() {
 
 /// On Ethereum, a disconnected downloaded block whose missing parent is far ahead of the
 /// canonical tip should trigger a backfill targeting `finalized_block_hash`.
-#[test]
+#[reth_concurrency::test]
 fn test_on_disconnected_downloaded_block_eth_targets_finalized() {
     let mut test_harness = TestHarness::new(MAINNET.clone());
 
@@ -3504,7 +3863,7 @@ fn test_on_disconnected_downloaded_block_eth_targets_finalized() {
 
 /// On Ethereum, a zero finalized hash means optimistic sync. The helper still selects finalized,
 /// but the sync-target builder falls back to `head_block_hash`.
-#[test]
+#[reth_concurrency::test]
 fn test_on_disconnected_downloaded_block_eth_zero_finalized_targets_head() {
     let mut test_harness = TestHarness::new(MAINNET.clone());
 
@@ -3610,12 +3969,20 @@ async fn assert_post_backfill_recheck_uses_threshold(
                 "post-backfill recheck should retrigger backfill to the buffered target"
             );
         }
-        EngineApiEvent::Download(_) if !expect_backfill => {}
+        // The buffered head's parent starts the range, at the number the head implies.
+        EngineApiEvent::Download(DownloadRequest::BlockRange { start, .. })
+            if !expect_backfill && engine_kind.is_opstack() =>
+        {
+            assert_eq!(start, target_block.parent_num_hash());
+        }
+        EngineApiEvent::Download(DownloadRequest::BlockSet { .. })
+            if !expect_backfill && !engine_kind.is_opstack() => {}
         _ => panic!("Unexpected post-backfill event: {event:#?}"),
     }
 }
 
 #[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_on_backfill_sync_finished_opstack_retriggers_backfill_to_buffered_head() {
     assert_post_backfill_recheck_uses_threshold(
         EngineApiKind::OpStack,
@@ -3626,6 +3993,7 @@ async fn test_on_backfill_sync_finished_opstack_retriggers_backfill_to_buffered_
 }
 
 #[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_on_backfill_sync_finished_eth_retriggers_backfill_to_buffered_finalized() {
     assert_post_backfill_recheck_uses_threshold(
         EngineApiKind::Ethereum,
@@ -3636,13 +4004,14 @@ async fn test_on_backfill_sync_finished_eth_retriggers_backfill_to_buffered_fina
 }
 
 #[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_on_backfill_sync_finished_resumes_live_sync_with_higher_threshold() {
     for engine_kind in [EngineApiKind::Ethereum, EngineApiKind::OpStack] {
         assert_post_backfill_recheck_uses_threshold(engine_kind, 100, false).await;
     }
 }
 
-#[test]
+#[reth_concurrency::test]
 fn test_backfill_threshold_above_header_limit_triggers_backfill() {
     let mut test_harness = TestHarness::new(MAINNET.clone());
     let target_hash = B256::repeat_byte(0xAA);
@@ -3668,8 +4037,8 @@ fn test_backfill_threshold_above_header_limit_triggers_backfill() {
         match gap {
             1024 => assert!(matches!(
                 event,
-                Some(TreeEvent::Download(DownloadRequest::BlockRange { hash, count: 1024, .. }))
-                    if hash == parent_hash
+                Some(TreeEvent::Download(DownloadRequest::BlockRange { start, count: 1024, .. }))
+                    if start == missing_parent
             )),
             _ => assert!(matches!(
                 event,
@@ -3680,8 +4049,74 @@ fn test_backfill_threshold_above_header_limit_triggers_backfill() {
     }
 }
 
+/// A range start below the number its buffered child claims rejects that child.
+#[reth_concurrency::test]
+fn test_start_number_mismatch_rejects_buffered_child() {
+    let mut test_harness = TestHarness::new(MAINNET.clone());
+    let backfill_tip = test_harness.block_builder.get_executed_block_with_number(1, B256::ZERO);
+    let backfill_tip = backfill_tip.recovered_block().clone_sealed_block();
+    let parent = backfill_tip.sealed_header().clone();
+    let child = test_harness.block_builder.generate_random_block(parent.number + 10, parent.hash());
+    let grandchild =
+        test_harness.block_builder.generate_random_block(child.number + 1, child.hash());
+    test_harness.tree.state.buffer.insert_block(child.clone().into());
+    test_harness.tree.state.buffer.insert_block(grandchild.clone().into());
+    test_harness.tree.state.forkchoice_state_tracker.set_latest(
+        ForkchoiceState {
+            head_block_hash: grandchild.hash(),
+            safe_block_hash: backfill_tip.hash(),
+            finalized_block_hash: backfill_tip.hash(),
+        },
+        ForkchoiceStatus::Syncing,
+    );
+
+    let _ = test_harness
+        .tree
+        .on_engine_message(FromEngine::StartNumberMismatch(StartNumberMismatch { header: parent }))
+        .unwrap();
+
+    assert!(test_harness.tree.state.invalid_headers.get(&child.hash()).is_some());
+    assert!(test_harness.tree.state.buffer.block(&child.hash()).is_none());
+    // the grandchild stays buffered on top of the invalid child, which rejects it.
+    assert_eq!(test_harness.tree.lowest_buffered_ancestor_or(grandchild.hash()), child.hash());
+
+    assert_matches!(
+        test_harness.from_tree_rx.try_recv(),
+        Ok(EngineApiEvent::BeaconConsensus(ConsensusEngineEvent::InvalidBlock { .. }))
+    );
+    let block_number = backfill_tip.number();
+    test_harness.provider.add_block(backfill_tip.hash(), backfill_tip.into_block());
+    test_harness.provider.enable_database_provider();
+    test_harness.tree.on_backfill_sync_finished(ControlFlow::Continue { block_number }).unwrap();
+    assert_matches!(
+        test_harness.from_tree_rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    );
+
+    // A distant finalized block below the rejected head still gets another backfill run.
+    let finalized = test_harness
+        .block_builder
+        .generate_random_block(block_number + DEFAULT_BACKFILL_RUN_THRESHOLD + 1, B256::random());
+    test_harness.tree.state.buffer.insert_block(finalized.clone().into());
+    test_harness.tree.state.forkchoice_state_tracker.set_latest(
+        ForkchoiceState {
+            head_block_hash: grandchild.hash(),
+            safe_block_hash: finalized.hash(),
+            finalized_block_hash: finalized.hash(),
+        },
+        ForkchoiceStatus::Syncing,
+    );
+    test_harness.tree.on_backfill_sync_finished(ControlFlow::Continue { block_number }).unwrap();
+    test_harness.expect_finalized_forwarded();
+    assert_matches!(
+        test_harness.from_tree_rx.try_recv(),
+        Ok(EngineApiEvent::BackfillAction(BackfillAction::Start(target)))
+            if target.sync_target() == Some(finalized.hash())
+    );
+}
+
 /// A stale persisted hash must not count as an ancestor after an in-memory reorg.
-#[test]
+#[reth_concurrency::test]
 fn test_forkchoice_rejects_stale_persisted_prefix_hash() {
     let mut test_harness = TestHarness::new(MAINNET.clone());
     let old: Vec<_> = test_harness.block_builder.get_executed_blocks(0..3).collect();
@@ -3763,21 +4198,25 @@ async fn assert_fcu_back_to_reorged_out_head_with_pending_disk_reorg(sibling_len
 
 /// A reorged-out head must become canonical again while its disk reorg is still pending.
 #[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_fcu_back_to_reorged_out_head_with_pending_disk_reorg() {
     assert_fcu_back_to_reorged_out_head_with_pending_disk_reorg(3).await;
 }
 
 /// Same as above, but the reorged-out head is above the tip of the shorter sibling branch.
 #[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_fcu_back_to_reorged_out_head_above_shorter_branch_with_pending_disk_reorg() {
     assert_fcu_back_to_reorged_out_head_with_pending_disk_reorg(1).await;
 }
 
 proptest::proptest! {
-    // Each case constructs a full engine harness.
+    // Each case constructs a full engine harness with native Tokio workers. Keep this mixed
+    // boundary outside the synchronous simulation, including the tracing collector below.
     #![proptest_config(proptest::test_runner::Config::with_cases(32))]
 
     #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
     fn engine_messages_keep_sender_parent_on_another_thread(
         requests in proptest::collection::vec((0..2usize, 0..3u8), 1..16),
     ) {
@@ -3806,7 +4245,7 @@ proptest::proptest! {
             }
             let messages = (0..requests.len()).map(|_| rx.try_recv().unwrap()).collect::<Vec<_>>();
             let expected = requests.iter().map(|&(caller, _)| callers[caller].id()).collect::<Vec<_>>();
-            std::thread::scope(|scope| {
+            thread::scope(|scope| {
                 scope.spawn(|| {
                     tracing::dispatcher::with_default(&dispatch, || {
                         let mut harness = TestHarness::new(MAINNET.clone());
