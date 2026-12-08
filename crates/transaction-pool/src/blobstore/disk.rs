@@ -894,14 +894,16 @@ impl DiskFileBlobStoreInner {
                 return Ok(None)
             };
             let mut data = vec![0; range.len()];
-            fs::File::open(&path)
-                .and_then(|mut file| {
-                    file.seek(SeekFrom::Start(range.start as u64))?;
-                    file.read_exact(&mut data)
-                })
-                .map_err(|e| {
-                    BlobStoreError::Other(Box::new(DiskFileBlobStoreError::ReadFile(tx, path, e)))
-                })?;
+            let read = match fs::File::open(&path) {
+                Ok(mut file) => file
+                    .seek(SeekFrom::Start(range.start as u64))
+                    .and_then(|_| file.read_exact(&mut data)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => Err(e),
+            };
+            read.map_err(|e| {
+                BlobStoreError::Other(Box::new(DiskFileBlobStoreError::ReadFile(tx, path, e)))
+            })?;
             data
         };
         let mut buf = data.as_slice();
@@ -1858,6 +1860,11 @@ mod tests {
             store.get_without_blobs(tx),
             Err(BlobStoreError::DecodeError(alloy_rlp::Error::UnexpectedString))
         ));
+
+        // A missing file is no sidecar, as for whole-file reads.
+        fs::remove_file(&path).unwrap();
+        assert!(store.inner.cell_sidecars.read().contains_key(&tx));
+        assert_eq!(store.get_without_blobs(tx).unwrap(), None);
     }
 
     #[test]
