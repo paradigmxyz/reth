@@ -32,7 +32,8 @@ pub trait SnapStorageStore {
     /// origin and records their final progress once.
     ///
     /// A contract starts at the zero slot, dropping whatever an earlier attempt left for it, and
-    /// otherwise continues only where its last chunk ended. Discard the transaction on error.
+    /// otherwise continues only where its last chunk ended. Validation errors leave the transaction
+    /// unchanged. Discard the transaction if the write phase fails.
     fn commit_storage_chunks(
         &self,
         write: SnapWrite,
@@ -285,10 +286,12 @@ impl<T: MetadataProvider> SnapStorageStore for T {
         }
 
         let mut progress = self.storage_progress(write, origin)?;
-        for chunk in chunks {
-            let complete = progress.complete;
-            progress = progress.advance(&chunk)?;
+        let mut complete = progress.complete;
+        for chunk in &chunks {
+            progress = progress.advance(chunk)?;
+        }
 
+        for chunk in chunks {
             if chunk.next.is_none() {
                 // Skipped accounts have empty storage at this pivot. Clear earlier attempts' slots
                 // before the completion watermark makes them eligible for reuse and BAL updates.
@@ -298,6 +301,7 @@ impl<T: MetadataProvider> SnapStorageStore for T {
                 if let Some(start) = start {
                     self.remove::<tables::HashedStorages>(start..chunk.account)?;
                 }
+                complete = Some(chunk.account);
             }
             if chunk.from.is_zero() {
                 self.remove::<tables::HashedStorages>(chunk.account..=chunk.account)?;
@@ -588,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn rejected_response_does_not_checkpoint_its_first_chunk() {
+    fn rejected_response_does_not_write_its_first_chunk() {
         let (factory, write) = started();
         let provider = factory.database_provider_rw().unwrap();
         let result = provider.commit_storage_chunks(
@@ -600,6 +604,7 @@ mod tests {
             result,
             Err(SnapSyncError::OutOfOrderStorage { account: CONTRACT, from: B256::ZERO })
         ));
+        assert!(stored_slots(&provider, CONTRACT).is_empty());
         assert_eq!(provider.storage_progress(write, B256::ZERO).unwrap(), StorageProgress::START);
         drop(provider);
 
