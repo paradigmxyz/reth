@@ -2423,6 +2423,16 @@ fn test_on_new_payload_persisted_block_during_backfill() {
         .unwrap();
     assert!(outcome.outcome.is_syncing());
     assert!(test_harness.tree.state.buffer.block(&blocks[2].hash()).is_some());
+
+    // A block at a persisted height that is not on disk is not known.
+    let fork =
+        test_harness.block_builder.generate_random_block(blocks[0].number, blocks[0].parent_hash());
+    let outcome = test_harness
+        .tree
+        .on_new_payload(EthPayloadTypes::block_to_payload(fork.clone(), None))
+        .unwrap();
+    assert!(outcome.outcome.is_syncing());
+    assert!(test_harness.tree.state.buffer.block(&fork.hash()).is_some());
 }
 
 /// After an unwind that leaves every stage at the target, the target becomes the canonical and
@@ -2480,6 +2490,16 @@ fn test_on_backfill_sync_finished_partial_unwind() {
             let block = if stage == lagging { &blocks[0] } else { &blocks[1] };
             test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(block.number));
         }
+        // With a sync target, anything past the repair run would request its head.
+        let unknown = B256::repeat_byte(0x11);
+        test_harness.tree.state.forkchoice_state_tracker.set_latest(
+            ForkchoiceState {
+                head_block_hash: unknown,
+                safe_block_hash: unknown,
+                finalized_block_hash: unknown,
+            },
+            ForkchoiceStatus::Syncing,
+        );
 
         test_harness
             .tree
@@ -2498,9 +2518,14 @@ fn test_on_backfill_sync_finished_partial_unwind() {
         assert!(test_harness.tree.backfill_sync_state.is_pending());
         assert_matches!(
             test_harness.from_tree_rx.try_recv().unwrap(),
+            EngineApiEvent::BackfillAction(BackfillAction::UpdateFinalized(hash)) if hash == unknown
+        );
+        assert_matches!(
+            test_harness.from_tree_rx.try_recv().unwrap(),
             EngineApiEvent::BackfillAction(BackfillAction::Start(target))
                 if target.sync_target() == Some(blocks[1].hash())
         );
+        assert!(test_harness.from_tree_rx.try_recv().is_err());
 
         // A forkchoice update to an unknown head does not move the repair run off the disk.
         let head = B256::repeat_byte(0x42);
