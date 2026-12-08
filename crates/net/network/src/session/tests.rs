@@ -23,7 +23,7 @@ use std::{sync::Mutex, task::Waker};
 use tokio::{net::TcpListener, sync::Notify};
 
 // Smaller than a Status, which keeps its own limit; later eth frames are checked against it.
-const ETH_LIMIT: usize = 16;
+const ETH_MAX_MESSAGE_SIZE: usize = 16;
 
 /// Extra `RLPx` protocol that records which identity the session hands to it.
 #[derive(Clone, Debug, Default)]
@@ -261,7 +261,7 @@ async fn matching_identity_establishes_session() {
         let (incoming, remote_addr) = listener.accept().await.unwrap();
         start_pending_incoming_session::<EthNetworkPrimitives>(
             Arc::new(EthHandshake::default()),
-            ETH_LIMIT,
+            ETH_MAX_MESSAGE_SIZE,
             MAX_PAYLOAD_SIZE,
             disconnect_rx,
             SessionId(0),
@@ -297,7 +297,7 @@ async fn matching_identity_establishes_session() {
             .handshake::<EthNetworkPrimitives>(status, fork_filter())
             .await
             .unwrap();
-        eth_stream.inner_mut().send(Bytes::from(vec![0; ETH_LIMIT + 1])).await.unwrap();
+        eth_stream.inner_mut().send(Bytes::from(vec![0; ETH_MAX_MESSAGE_SIZE + 1])).await.unwrap();
 
         let _ = keep_alive_rx.await;
     });
@@ -318,7 +318,7 @@ async fn matching_identity_establishes_session() {
     assert!(matches!(
         session.await.unwrap(),
         Some(Err(EthStreamError::P2PStreamError(P2PStreamError::SubprotocolMessageTooBig {
-            max_size: ETH_LIMIT,
+            max_size: ETH_MAX_MESSAGE_SIZE,
             ..
         })))
     ));
