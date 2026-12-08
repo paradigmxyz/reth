@@ -148,6 +148,12 @@ where
         self.version
     }
 
+    /// Returns the maximum allowed size of an incoming message.
+    #[inline]
+    pub const fn max_message_size(&self) -> usize {
+        self.max_message_size
+    }
+
     /// Sets whether to reject block announcement messages (`NewBlock`, `NewBlockHashes`) before
     /// RLP decoding.
     pub const fn set_reject_block_announcements(&mut self, reject: bool) {
