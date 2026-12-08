@@ -15,6 +15,7 @@ use shuttle::{
 use std::{
     cell::RefCell,
     collections::HashMap,
+    mem,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     rc::Rc,
     sync::{Arc, Mutex},
@@ -351,8 +352,16 @@ fn notify_timers(ready: Vec<TimerNotification>) {
             panics.push(panic);
         }
     }
-    // A failed callback must not discard other notifications already removed from the clock.
-    if let Some(panic) = panics.into_iter().next() {
+    // Dispose of secondary payloads before resuming the first panic: their destructors can panic.
+    let mut panics = panics.into_iter();
+    let first_panic = panics.next();
+    for panic in panics {
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| drop(panic))) {
+            // Dropping this new payload could recurse into another destructor panic.
+            mem::forget(panic);
+        }
+    }
+    if let Some(panic) = first_panic {
         resume_unwind(panic);
     }
 }
