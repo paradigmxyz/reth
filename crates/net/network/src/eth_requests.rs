@@ -1174,6 +1174,7 @@ pub enum IncomingEthRequest<N: NetworkPrimitives = EthNetworkPrimitives> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{config::rng_secret_key, NetworkConfigBuilder, NetworkManager};
     use alloy_consensus::{constants::EMPTY_ROOT_HASH, Header, TxType};
     use alloy_eips::{
         eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
@@ -1186,8 +1187,11 @@ mod tests {
     use reth_primitives_traits::Account;
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_storage_api::noop::NoopProvider;
-    use reth_transaction_pool::blobstore::{
-        BlobStoreCleanupStat, BlobStoreError, PooledBlobSidecar,
+    use reth_tasks::Runtime;
+    use reth_transaction_pool::{
+        blobstore::{BlobStoreCleanupStat, BlobStoreError, PooledBlobSidecar},
+        test_utils::{blob_tx_without_blobs, testing_pool},
+        PoolTransaction,
     };
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -1315,6 +1319,34 @@ mod tests {
         fn blobs_len(&self) -> usize {
             0
         }
+    }
+
+    #[tokio::test]
+    async fn builder_request_handler_serves_cells_from_the_pool() {
+        let pool = testing_pool();
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        pool.blob_store().insert_cells(hash, cells).unwrap();
+
+        let config = NetworkConfigBuilder::eth(rng_secret_key(), Runtime::test())
+            .listener_port(0)
+            .disable_discovery()
+            .build(NoopProvider::default());
+        // Mapping the transactions manager keeps its pool's blob store.
+        let (_, _, handler) = NetworkManager::new(config)
+            .await
+            .unwrap()
+            .into_builder()
+            .transactions(pool, Default::default())
+            .map_transactions(std::convert::identity)
+            .request_handler(NoopProvider::default())
+            .split();
+        let (response, rx) = oneshot::channel();
+        let request =
+            GetCells { hashes: vec![hash], cell_mask: B128::from(1u128.to_le_bytes()).into() };
+        handler.on_cells_request(PeerId::default(), request, response);
+
+        assert_eq!(rx.await.unwrap().unwrap().hashes, vec![hash]);
     }
 
     #[tokio::test]

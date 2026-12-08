@@ -28,6 +28,8 @@ pub struct NetworkBuilder<Tx, Eth, N: NetworkPrimitives = EthNetworkPrimitives> 
     pub(crate) network: NetworkManager<N>,
     pub(crate) transactions: Tx,
     pub(crate) request_handler: Eth,
+    // Blob store of the transactions manager's pool, served by `Self::request_handler`.
+    pub(crate) blob_store: Option<Box<dyn BlobStore>>,
 }
 
 // === impl NetworkBuilder ===
@@ -38,13 +40,13 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
     where
         F: FnOnce(Tx) -> NewTx,
     {
-        let Self { network, transactions, request_handler } = self;
-        NetworkBuilder { network, transactions: f(transactions), request_handler }
+        let Self { network, transactions, request_handler, blob_store } = self;
+        NetworkBuilder { network, transactions: f(transactions), request_handler, blob_store }
     }
 
     /// Consumes the type and returns all fields.
     pub fn split(self) -> (NetworkManager<N>, Tx, Eth) {
-        let Self { network, transactions, request_handler } = self;
+        let Self { network, transactions, request_handler, .. } = self;
         (network, transactions, request_handler)
     }
 
@@ -65,12 +67,14 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
 
     /// Consumes the type and returns all fields and also return a [`NetworkHandle`].
     pub fn split_with_handle(self) -> (NetworkHandle<N>, NetworkManager<N>, Tx, Eth) {
-        let Self { network, transactions, request_handler } = self;
+        let Self { network, transactions, request_handler, .. } = self;
         let handle = network.handle().clone();
         (handle, network, transactions, request_handler)
     }
 
     /// Creates a new [`EthRequestHandler`] and wires it to the network.
+    ///
+    /// Serves cells from the pool of [`Self::transactions`] if that was called first.
     pub fn request_handler<Client>(
         self,
         client: Client,
@@ -78,11 +82,14 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
     where
         Client: BalProvider,
     {
-        let Self { mut network, transactions, .. } = self;
+        let Self { mut network, transactions, blob_store, .. } = self;
         let (tx, rx) = mpsc::channel(ETH_REQUEST_CHANNEL_CAPACITY);
         network.set_eth_request_handler(tx);
-        let request_handler = EthRequestHandler::new(client, rx);
-        NetworkBuilder { network, request_handler, transactions }
+        let mut request_handler = EthRequestHandler::new(client, rx);
+        if let Some(blob_store) = blob_store {
+            request_handler = request_handler.with_blob_store(blob_store);
+        }
+        NetworkBuilder { network, request_handler, transactions, blob_store: None }
     }
 
     /// Creates a new [`EthRequestHandler`] with access to a blob store and wires it to the network.
@@ -94,10 +101,10 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
     where
         Client: BalProvider,
     {
-        let NetworkBuilder { network, transactions, request_handler } =
+        let NetworkBuilder { network, transactions, request_handler, .. } =
             self.request_handler(client);
         let request_handler = request_handler.with_blob_store(blob_store);
-        NetworkBuilder { network, request_handler, transactions }
+        NetworkBuilder { network, request_handler, transactions, blob_store: None }
     }
 
     /// Creates a new [`TransactionsManager`] and wires it to the network.
@@ -153,6 +160,7 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
         network.set_transactions(tx);
         let handle = network.handle().clone();
         let policies = NetworkPolicies::new(propagation_policy, announcement_policy);
+        let blob_store = Some(pool.blob_store());
 
         let transactions = TransactionsManager::with_policy(
             handle,
@@ -161,6 +169,6 @@ impl<Tx, Eth, N: NetworkPrimitives> NetworkBuilder<Tx, Eth, N> {
             transactions_manager_config,
             policies,
         );
-        NetworkBuilder { network, request_handler, transactions }
+        NetworkBuilder { network, request_handler, transactions, blob_store }
     }
 }
