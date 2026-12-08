@@ -872,7 +872,10 @@ where
                         }
                         if !cells.is_recoverable() {
                             let hashes = transaction.blob_versioned_hashes().unwrap_or_default();
-                            if let Err(err) = cells.validate(hashes, self.kzg_settings.get()) {
+                            // Verified cells were already checked by the network before the import.
+                            if !sidecar.cells_verified() &&
+                                let Err(err) = cells.validate(hashes, self.kzg_settings.get())
+                            {
                                 self.validation_metrics.invalid_4844.increment(1);
                                 return Err(InvalidPoolTransactionError::Eip4844(
                                     Eip4844PoolTransactionError::InvalidEip4844Blob(err),
@@ -2594,13 +2597,24 @@ mod tests {
         let mut bad = all.matching_cells(mask).unwrap();
         bad[2] = Cell::repeat_byte(1);
         assert!(matches!(
-            validate(sidecar(mask, bad, all.proofs().to_vec())),
+            validate(sidecar(mask, bad.clone(), all.proofs().to_vec())),
             Err(InvalidPoolTransactionError::Eip4844(
                 Eip4844PoolTransactionError::InvalidEip4844Blob(
                     BlobTransactionValidationError::InvalidProof
                 )
             ))
         ));
+        // Cells the network already verified aren't checked against their proofs again.
+        let verified = PooledBlobSidecar::from_verified_cells(
+            BlobTransactionCellSidecar::new(
+                all.commitments().to_vec(),
+                all.proofs().to_vec(),
+                bad,
+                mask,
+            )
+            .unwrap(),
+        );
+        assert!(validate(verified).is_ok());
 
         // A bad cell rebuilds a wrong blob, whether joined from the data columns or recovered.
         let half = BlobCellMask::from_bits(u128::MAX / 3);

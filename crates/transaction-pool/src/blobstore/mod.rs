@@ -116,6 +116,8 @@ pub struct PooledBlobSidecar {
     sidecar: BlobTransactionSidecarVariant,
     availability: BlobCellAvailability,
     cells: Option<Arc<BlobTransactionCellSidecar>>,
+    // Whether the cells were already checked against their proofs, set only by local code.
+    cells_verified: bool,
 }
 
 impl PooledBlobSidecar {
@@ -124,7 +126,7 @@ impl PooledBlobSidecar {
         sidecar: BlobTransactionSidecarVariant,
         availability: BlobCellAvailability,
     ) -> Self {
-        Self { sidecar, availability, cells: None }
+        Self { sidecar, availability, cells: None, cells_verified: false }
     }
 
     /// Creates a sidecar from fetched cells. Validation keeps the full sidecar they rebuild, or
@@ -134,7 +136,14 @@ impl PooledBlobSidecar {
             sidecar: cells.without_blobs().into(),
             availability: BlobCellAvailability::new(cells.mask()),
             cells: Some(Arc::new(cells)),
+            cells_verified: false,
         }
+    }
+
+    /// Like [`Self::from_cells`], for cells already validated against the versioned hashes of the
+    /// transaction they're attached to, so pool validation skips their proof check.
+    pub fn from_verified_cells(cells: BlobTransactionCellSidecar) -> Self {
+        Self { cells_verified: true, ..Self::from_cells(cells) }
     }
 
     /// Returns the wrapped sidecar.
@@ -160,6 +169,11 @@ impl PooledBlobSidecar {
     /// Returns the fetched cells, if this sidecar was created with [`Self::from_cells`].
     pub fn cells(&self) -> Option<&BlobTransactionCellSidecar> {
         self.cells.as_deref()
+    }
+
+    /// Returns whether the cells were created with [`Self::from_verified_cells`].
+    pub const fn cells_verified(&self) -> bool {
+        self.cells_verified
     }
 
     // Takes the fetched cells out, leaving none.

@@ -177,7 +177,9 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
                 keep,
             )?
         };
-        transaction.set_blob_sidecar(PooledBlobSidecar::from_cells(sidecar)).then_some(())?;
+        transaction
+            .set_blob_sidecar(PooledBlobSidecar::from_verified_cells(sidecar))
+            .then_some(())?;
         Some((peer, transaction))
     }
 }
@@ -226,6 +228,8 @@ mod tests {
         };
         let (_, sampled) = verify(cells.matching_cells(dropped).unwrap()).unwrap();
         assert_eq!(sampled.blob_cell_availability().unwrap().get(), kept);
+        // The pool skips the proof check of cells checked here.
+        assert!(sampled.blob_sidecar().unwrap().cells_verified());
         assert!(verify(vec![Cell::repeat_byte(1)]).is_none());
     }
 
