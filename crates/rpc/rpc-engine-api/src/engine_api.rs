@@ -18,7 +18,9 @@ use alloy_rpc_types_engine::{
 };
 use jsonrpsee_core::{server::RpcModule, RpcResult};
 use reth_chainspec::EthereumHardforks;
-use reth_engine_primitives::{ConsensusEngineHandle, EngineApiValidator, EngineTypes};
+use reth_engine_primitives::{
+    ConsensusEngineHandle, EngineApiValidator, EngineTypes, PayloadWitnessRequest,
+};
 use reth_network_api::{CellCustody, NetworkInfo};
 use reth_payload_builder::PayloadStore;
 use reth_payload_primitives::{
@@ -26,7 +28,7 @@ use reth_payload_primitives::{
     PayloadOrAttributes, PayloadTypes,
 };
 use reth_primitives_traits::{AlloyBlockHeader, Block, BlockBody};
-use reth_rpc_api::{EngineApiServer, IntoEngineApiRpcModule};
+use reth_rpc_api::{EngineApiServer, IntoEngineApiRpcModule, PayloadStatusWithRlpWitness};
 use reth_storage_api::{
     errors::ProviderError, BalProvider, BlockReader, BlockSource, StateProviderFactory,
 };
@@ -106,6 +108,14 @@ where
         network: impl NetworkInfo + 'static,
     ) -> Self {
         let cell_custody = network.cell_custody().clone();
+        let capabilities = if beacon_consensus.witness_requests().is_some_and(|r| r.is_enabled()) {
+            capabilities
+        } else {
+            EngineCapabilities::new(capabilities.list().into_iter().filter(|method| {
+                method != "engine_newPayloadWithWitnessV4" &&
+                    method != "engine_newPayloadWithWitnessV5"
+            }))
+        };
         let is_syncing = Arc::new(move || network.is_syncing());
         let inner = Arc::new(EngineApiInner {
             provider,
@@ -1382,6 +1392,50 @@ where
         self.new_payload_v5_metered(payload).await
     }
 
+    async fn new_payload_with_witness_v4(
+        &self,
+        payload: ExecutionPayloadV3,
+        versioned_hashes: Vec<B256>,
+        parent_beacon_block_root: B256,
+        requests: RequestsOrHash,
+    ) -> RpcResult<PayloadStatusWithRlpWitness> {
+        let capture = register_witness_request(
+            &self.inner.beacon_consensus,
+            payload.payload_inner.payload_inner.block_hash,
+        )?;
+        let status = EngineApiServer::<EngineT>::new_payload_v4(
+            self,
+            payload,
+            versioned_hashes,
+            parent_beacon_block_root,
+            requests,
+        )
+        .await?;
+        witness_response(status, &capture)
+    }
+
+    async fn new_payload_with_witness_v5(
+        &self,
+        payload: ExecutionPayloadV4,
+        versioned_hashes: Vec<B256>,
+        parent_beacon_block_root: B256,
+        requests: RequestsOrHash,
+    ) -> RpcResult<PayloadStatusWithRlpWitness> {
+        let capture = register_witness_request(
+            &self.inner.beacon_consensus,
+            payload.payload_inner.payload_inner.payload_inner.block_hash,
+        )?;
+        let status = EngineApiServer::<EngineT>::new_payload_v5(
+            self,
+            payload,
+            versioned_hashes,
+            parent_beacon_block_root,
+            requests,
+        )
+        .await?;
+        witness_response(status, &capture)
+    }
+
     /// Handler for `engine_forkchoiceUpdatedV1`
     /// See also <https://github.com/ethereum/execution-apis/blob/3d627c95a4d3510a8187dd02e0250ecb4331d27e/src/engine/paris.md#engine_forkchoiceupdatedv1>
     ///
@@ -1687,6 +1741,41 @@ where
     }
 }
 
+/// Registers a witness request, rejecting the call when the validator cannot capture witnesses.
+fn register_witness_request<Payload: PayloadTypes>(
+    beacon_consensus: &ConsensusEngineHandle<Payload>,
+    block_hash: B256,
+) -> RpcResult<PayloadWitnessRequest> {
+    let requests = beacon_consensus
+        .witness_requests()
+        .filter(|requests| requests.is_enabled())
+        .ok_or_else(|| {
+            jsonrpsee_types::ErrorObjectOwned::from(
+                jsonrpsee_types::error::ErrorCode::MethodNotFound,
+            )
+        })?;
+    Ok(requests.register(block_hash))
+}
+
+/// Attaches capture only to a valid response, without changing consensus validation results.
+fn witness_response(
+    status: PayloadStatus,
+    capture: &PayloadWitnessRequest,
+) -> RpcResult<PayloadStatusWithRlpWitness> {
+    let witness = if status.is_valid() {
+        capture.result().cloned().transpose().map_err(|error| {
+            jsonrpsee_types::ErrorObjectOwned::owned(
+                jsonrpsee_types::error::INTERNAL_ERROR_CODE,
+                error.to_string(),
+                None::<()>,
+            )
+        })?
+    } else {
+        None
+    };
+    Ok(PayloadStatusWithRlpWitness { payload_status: status, witness })
+}
+
 /// The container type for the engine API internals.
 struct EngineApiInner<Provider, PayloadT: PayloadTypes, Pool, Validator, ChainSpec> {
     /// The provider to interact with the chain.
@@ -1781,7 +1870,8 @@ mod tests {
         let api = EngineApi::new(
             provider.clone(),
             chain_spec.clone(),
-            ConsensusEngineHandle::new(to_engine),
+            // Like the node launcher, attach a registry that no validator has enabled.
+            ConsensusEngineHandle::new(to_engine).with_witness_requests(Default::default()),
             payload_store.into(),
             tx_pool,
             task_executor,
@@ -2010,6 +2100,67 @@ mod tests {
         chain_spec: Arc<ChainSpec>,
         provider: Arc<MockEthProvider>,
         from_api: UnboundedReceiver<BeaconEngineMessage<EthEngineTypes>>,
+    }
+
+    #[tokio::test]
+    async fn witness_endpoints_require_a_connected_validator() {
+        let (_handle, api) = setup_engine_api();
+        assert!(!api.capabilities().as_set().contains("engine_newPayloadWithWitnessV4"));
+        assert!(!api.capabilities().as_set().contains("engine_newPayloadWithWitnessV5"));
+        let error = EngineApiServer::<EthEngineTypes>::new_payload_with_witness_v4(
+            &api,
+            ExecutionPayloadV3::from_block_slow(&Block::default()),
+            Vec::new(),
+            B256::ZERO,
+            RequestsOrHash::Requests(Requests::default()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), jsonrpsee_types::error::METHOD_NOT_FOUND_CODE);
+    }
+
+    #[test]
+    fn witness_response_preserves_status_and_omits_invalid_capture() {
+        let requests = reth_engine_primitives::PayloadWitnessRequests::default();
+        let capture = requests.register(B256::ZERO);
+        requests.pending(&B256::ZERO).unwrap().publish(Ok(Bytes::from_static(b"witness")));
+        let status = PayloadStatus::new(PayloadStatusEnum::Valid, Some(B256::ZERO));
+        let response = witness_response(status.clone(), &capture).unwrap();
+        assert_eq!(response.payload_status, status);
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            serde_json::json!({
+                "status": "VALID", "latestValidHash": B256::ZERO, "validationError": null,
+                "witness": "0x7769746e657373"
+            })
+        );
+        for status in [
+            PayloadStatusEnum::Syncing,
+            PayloadStatusEnum::Invalid { validation_error: "invalid".into() },
+        ] {
+            let status = PayloadStatus::from_status(status);
+            let response = witness_response(status.clone(), &capture).unwrap();
+            assert!(response.witness.is_none());
+            assert_eq!(
+                serde_json::to_value(response).unwrap(),
+                serde_json::to_value(status).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn witness_failure_is_separate_from_payload_validity() {
+        let requests = reth_engine_primitives::PayloadWitnessRequests::default();
+        let capture = requests.register(B256::ZERO);
+        let valid = PayloadStatus::new(PayloadStatusEnum::Valid, Some(B256::ZERO));
+        assert!(witness_response(valid.clone(), &capture).unwrap().witness.is_none());
+        let missing = ProviderError::HeaderNotFound(B256::ZERO.into());
+        requests.pending(&B256::ZERO).unwrap().publish(Err(missing.clone()));
+        let error = witness_response(valid, &capture).unwrap_err();
+        assert_eq!(error.code(), jsonrpsee_types::error::INTERNAL_ERROR_CODE);
+        assert_eq!(error.message(), missing.to_string());
+        assert!(witness_response(PayloadStatus::from_status(PayloadStatusEnum::Syncing), &capture)
+            .is_ok());
     }
 
     #[tokio::test]
