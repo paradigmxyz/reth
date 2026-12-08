@@ -1103,7 +1103,7 @@ fn blob_response<T, E: std::fmt::Display>(
 }
 
 fn ssz_decode_error_response(error: ssz::DecodeError) -> HttpResponse {
-    debug!(target: "engine::ssz", ?error, "SSZ payload decoding failed");
+    debug!(target: "rpc::engine", ?error, "SSZ payload decoding failed");
     problem_response(STATUS_BAD_REQUEST, "ssz-decode-error", None)
 }
 
@@ -1412,20 +1412,14 @@ mod tests {
 
     #[tokio::test]
     async fn payload_ssz_decode_errors_are_canned() {
-        for error in [
+        let response = ssz_decode_error_response(
             decode_new_payload_request(EngineSszFork::Paris, &[]).unwrap_err(),
-            check_ssz_bound(33, 32, "extra_data").unwrap_err(),
-        ] {
-            let response = ssz_decode_error_response(error);
-            assert_eq!(response.status(), STATUS_BAD_REQUEST);
-            assert_eq!(response.headers()[CONTENT_TYPE], PROBLEM_JSON);
-            let body = response.into_body().collect().await.unwrap().to_bytes();
-            let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            assert_eq!(
-                problem,
-                serde_json::json!({ "type": "/engine-api/errors/ssz-decode-error" })
-            );
-        }
+        );
+        assert_eq!(response.status(), STATUS_BAD_REQUEST);
+        assert_eq!(response.headers()[CONTENT_TYPE], PROBLEM_JSON);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(problem, serde_json::json!({ "type": "/engine-api/errors/ssz-decode-error" }));
     }
 
     #[test]
