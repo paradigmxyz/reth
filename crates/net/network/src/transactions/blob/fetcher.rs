@@ -192,7 +192,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     /// Stores the body of a blob transaction that `peer` sent without blobs, if its cells are
     /// being fetched.
     ///
-    /// Returns `false` if the body is malformed. A body larger than the pool accepts by default
+    /// Returns `false` if the body is malformed. A body whose input is over the configured limit
     /// stops the fetch. A full buffer evicts bodies of the peers holding the most to make room if
     /// that frees enough, and a body still without room is fetched again later, see
     /// [`Self::poll_refetches`].
@@ -992,6 +992,22 @@ mod tests {
         TransactionAnnouncement::from_message(&msg.into(), &mut Default::default()).unwrap()
     }
 
+    // A blob transaction whose input is one byte over the default limit.
+    fn oversized_blob_tx() -> EthPooledTransaction {
+        let (_, cells) = blob_tx_without_blobs(1);
+        let tx = TxEip4844 {
+            blob_versioned_hashes: cells.versioned_hashes().collect(),
+            input: vec![0; DEFAULT_MAX_TX_INPUT_BYTES + 1].into(),
+            ..Default::default()
+        };
+        let tx = Signed::new_unhashed(
+            TxEip4844WithSidecar { tx, sidecar: cells.without_blobs().into() },
+            Signature::test_signature(),
+        );
+        let pooled = PooledTransactionVariant::Eip4844(tx).try_into_recovered().unwrap();
+        EthPooledTransaction::from_pooled(pooled)
+    }
+
     #[tokio::test]
     async fn fetches_the_cells_needed_to_rebuild_the_blobs() {
         let (tx, cells) = blob_tx_without_blobs(2);
@@ -1539,22 +1555,6 @@ mod tests {
         fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
         assert!(fetcher.body(id, tx.clone()));
         assert!(fetcher.pending[tx.hash()].tx.blobs().is_some());
-    }
-
-    // A blob transaction whose input is one byte over the default limit.
-    fn oversized_blob_tx() -> EthPooledTransaction {
-        let (_, cells) = blob_tx_without_blobs(1);
-        let tx = TxEip4844 {
-            blob_versioned_hashes: cells.versioned_hashes().collect(),
-            input: vec![0; DEFAULT_MAX_TX_INPUT_BYTES + 1].into(),
-            ..Default::default()
-        };
-        let tx = Signed::new_unhashed(
-            TxEip4844WithSidecar { tx, sidecar: cells.without_blobs().into() },
-            Signature::test_signature(),
-        );
-        let pooled = PooledTransactionVariant::Eip4844(tx).try_into_recovered().unwrap();
-        EthPooledTransaction::from_pooled(pooled)
     }
 
     #[test]
