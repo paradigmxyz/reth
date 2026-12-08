@@ -17,7 +17,7 @@ use tokio::{
 /// Downloaded index page filename
 const INDEX_HTML_FILE: &str = "index.html";
 
-/// Write buffer for archive downloads, batching small HTTP chunks into fewer file writes.
+/// Write buffer for downloads, batching small HTTP chunks into fewer file writes.
 const DOWNLOAD_WRITE_BUFFER_SIZE: usize = 64 * 1024;
 
 /// Accesses the network over HTTP.
@@ -273,12 +273,14 @@ impl<Http: HttpClient + Clone> EraClient<Http> {
     // Helper to download a file to a specified path
     async fn download_file_to_path(&self, url: Url, path: &Path) -> eyre::Result<()> {
         let mut stream = self.client.get(url).await?;
-        let mut file = File::create(path).await?;
+        let file = File::create(path).await?;
+        let mut writer = io::BufWriter::with_capacity(DOWNLOAD_WRITE_BUFFER_SIZE, file);
 
         while let Some(item) = stream.next().await.transpose()? {
-            io::copy(&mut item.as_ref(), &mut file).await?;
+            writer.write_all(&item).await?;
         }
 
+        writer.flush().await?;
         Ok(())
     }
 
