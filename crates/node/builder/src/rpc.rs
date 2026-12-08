@@ -58,6 +58,7 @@ use reth_rpc_eth_types::{
 };
 use reth_tokio_util::EventSender;
 use reth_tracing::tracing::{debug, info};
+use reth_transaction_pool::BatchTxLimits;
 use std::{
     fmt::{self, Debug},
     future::Future,
@@ -1176,7 +1177,17 @@ where
             .prewarm_bals
             .map(|count| (count, node.provider().canonical_state_stream()));
 
-        let eth_config = config.rpc.eth_config().max_batch_size(config.txpool.max_batch_size());
+        // RPC admission follows the pending sub-pool limits, so raising pool capacity for
+        // throughput also raises how much submitted work can be in flight.
+        let pending_limit = config.txpool.pool_config().pending_limit;
+        let eth_config = config
+            .rpc
+            .eth_config()
+            .max_batch_size(config.txpool.max_batch_size())
+            .tx_admission_limits(BatchTxLimits {
+                max_transactions: pending_limit.max_txs,
+                max_size_bytes: pending_limit.max_size,
+            });
         let ctx = EthApiCtx {
             components: &node,
             config: eth_config,
