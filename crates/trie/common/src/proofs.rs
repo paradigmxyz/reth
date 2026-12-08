@@ -471,10 +471,7 @@ impl DecodedMultiProofV2 {
     ) -> Result<AccountProof, alloy_rlp::Error> {
         let hashed_address = keccak256(address);
         let nibbles = Nibbles::unpack(hashed_address);
-        let leaf = matching_v2_proof_nodes(&self.account_proofs, &nibbles)
-            .last()
-            .and_then(|node| matching_leaf_value(node, &nibbles));
-        let proof = encode_path_proof_nodes(&self.account_proofs, &nibbles);
+        let (proof, leaf) = encode_proof_path(&self.account_proofs, &nibbles);
         self.account_proof_from_path(address, hashed_address, slots, proof, leaf)
     }
 
@@ -660,38 +657,28 @@ impl DecodedMultiProofV2 {
     }
 }
 
-/// Returns proof nodes matching `path` in root-to-leaf order.
-fn matching_v2_proof_nodes<'a>(
+/// Encodes the path in root-to-leaf order and returns the matching leaf value, if present.
+fn encode_proof_path<'a>(
     nodes: &'a [ProofTrieNode],
-    path: &'a Nibbles,
-) -> impl Iterator<Item = &'a ProofTrieNode> {
-    nodes.iter().rev().filter(move |node| path.starts_with(&node.path))
-}
-
-/// Encodes the proof nodes matching `path` in root-to-leaf order.
-///
-/// A matching extension is followed by its child branch even when `path` diverges within the
-/// extension key, which some proof consumers need to verify absence.
-fn encode_path_proof_nodes(proof_nodes: &[ProofTrieNode], path: &Nibbles) -> Vec<Bytes> {
-    let mut nodes = Vec::new();
-    for (index, node) in proof_nodes.iter().enumerate().rev() {
+    path: &Nibbles,
+) -> (Vec<Bytes>, Option<&'a [u8]>) {
+    let mut proof = Vec::new();
+    let mut terminal = None;
+    for (index, node) in nodes.iter().enumerate().rev() {
         if !path.starts_with(&node.path) {
             continue
         }
-        nodes.push(node);
-        if let Some(branch) = index.checked_sub(1).map(|i| &proof_nodes[i]) &&
+        terminal = Some(node);
+        proof.extend(encode_v2_proof_node(node));
+        // A child branch off the requested path still proves absence below this extension.
+        if let Some(branch) = index.checked_sub(1).map(|i| &nodes[i]) &&
             is_extension_child(branch, node) &&
             !path.starts_with(&branch.path)
         {
-            nodes.push(branch);
+            proof.extend(encode_v2_proof_node(branch));
         }
     }
-    encode_v2_proof_nodes(nodes.into_iter())
-}
-
-/// Encodes V2 proof nodes as standard MPT proof nodes.
-fn encode_v2_proof_nodes<'a>(nodes: impl Iterator<Item = &'a ProofTrieNode>) -> Vec<Bytes> {
-    nodes.filter_map(encode_v2_proof_node).collect()
+    (proof, terminal.and_then(|node| matching_leaf_value(node, path)))
 }
 
 /// Inline children are already encoded in their parent and must not be emitted separately.
@@ -1575,7 +1562,7 @@ mod tests {
         let nodes = &proof.storage_proofs[&B256::ZERO];
         for (path, value) in [(leaf_0_path, 1), (leaf_1_path, 2)] {
             let key = path.join(&leaf_key);
-            let encoded = encode_v2_proof_nodes(matching_v2_proof_nodes(nodes, &key));
+            let (encoded, _) = encode_proof_path(nodes, &key);
             assert_eq!(encoded, vec![witness[&storage_root].clone()]);
             verify_proof(storage_root, key, Some(alloy_rlp::encode(U256::from(value))), &encoded)
                 .unwrap();
@@ -1587,9 +1574,9 @@ mod tests {
         let leaf = LeafNode::new(Nibbles::default(), vec![1]);
         let encoded = alloy_rlp::encode(&leaf);
         assert!(encoded.len() < 32);
-        let nodes =
-            [ProofTrieNode { path: Nibbles::default(), node: TrieNode::Leaf(leaf), masks: None }];
-        assert_eq!(encode_v2_proof_nodes(nodes.iter()), vec![Bytes::from(encoded)]);
+        let node =
+            ProofTrieNode { path: Nibbles::default(), node: TrieNode::Leaf(leaf), masks: None };
+        assert_eq!(encode_v2_proof_node(&node), Some(Bytes::from(encoded)));
     }
 
     #[test]
@@ -2211,7 +2198,7 @@ mod tests {
             let proof = StorageProof::new(slot);
             StorageProof {
                 value: U256::ONE,
-                proof: encode_path_proof_nodes(&nodes, &proof.nibbles),
+                proof: encode_proof_path(&nodes, &proof.nibbles).0,
                 ..proof
             }
         });
