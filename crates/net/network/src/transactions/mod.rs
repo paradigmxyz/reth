@@ -2656,7 +2656,6 @@ mod tests {
         error::{RequestError, RequestResult},
         sync::{NetworkSyncUpdater, SyncState},
     };
-    use reth_network_types::session::config::INITIAL_REQUEST_TIMEOUT;
     use reth_primitives_traits::transaction::error::InvalidTransactionError;
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
@@ -2908,8 +2907,6 @@ mod tests {
             cell_mask: mask.to_b128().into(),
         };
         corrupted.cells[0][0][31] ^= 1;
-        // The retry's deadline is set on the paused clock, so advancing it below is exact.
-        tokio::time::pause();
         response.send(Ok(corrupted)).unwrap();
         // The retry then waits behind it for another provider.
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -2922,18 +2919,12 @@ mod tests {
         .unwrap();
         assert_eq!(manager.transaction_fetcher.candidate_peers(&hash), [ids[0], ids[1]]);
 
-        // Its body is discarded and drops the queued request, so no provider is asked until the
-        // refetch times out.
+        // Its body is discarded and drops the queued request, so the retry asks the second peer
+        // again at once.
         body_response.send(Ok(PooledTransactions(vec![body.clone()]))).unwrap();
-        tokio::time::advance(INITIAL_REQUEST_TIMEOUT - Duration::from_millis(1)).await;
         poll_once(&mut manager).await;
-        assert!(rxs.iter_mut().all(|rx| rx.try_recv().is_err()));
-        assert!(!manager.pool.contains(&hash));
-        tokio::time::advance(Duration::from_millis(1)).await;
-        poll_once(&mut manager).await;
-        let (id, rx) = ids.iter().zip(&mut rxs).find(|(_, rx)| !rx.is_empty()).unwrap();
-        assert_ne!(*id, ids[0]);
-        let Ok(PeerRequest::GetPooledTransactions { response, .. }) = rx.try_recv() else {
+        assert!(rxs[0].is_empty() && rxs[2].is_empty());
+        let Ok(PeerRequest::GetPooledTransactions { response, .. }) = rxs[1].try_recv() else {
             panic!("expected a body request")
         };
         response.send(Ok(PooledTransactions(vec![body]))).unwrap();

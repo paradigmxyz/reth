@@ -201,7 +201,15 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         let hash = *tx.hash();
         // Cells are only fetched for pending transactions, so other bodies would only take room.
         let Some(pending) = self.pending.get_mut(&hash) else { return true };
-        if pending.state == State::Verifying || pending.excludes(&peer) {
+        if pending.state == State::Verifying {
+            return true
+        }
+        // An excluded peer's body ends the request the retry queued behind it, so the retry asks
+        // another provider now.
+        if pending.excludes(&peer) {
+            if let Some(declined) = &mut pending.declined {
+                declined.asked = None;
+            }
             return true
         }
         let sent = self.bytes_by_peer.get(&peer).copied().unwrap_or_default();
