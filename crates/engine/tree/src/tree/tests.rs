@@ -35,6 +35,7 @@ use reth_engine_primitives::{
     BeaconForkChoiceUpdateError, ConsensusEngineHandle, EngineApiValidator, ForkchoiceStatus,
     NoopInvalidBlockHook, DEFAULT_BACKFILL_RUN_THRESHOLD,
 };
+use reth_errors::ProviderError;
 use reth_ethereum_consensus::EthBeaconConsensus;
 use reth_ethereum_engine_primitives::{EthEngineTypes, EthPayloadAttributes, EthPayloadTypes};
 use reth_ethereum_primitives::{Block, EthPrimitives};
@@ -2510,6 +2511,28 @@ fn test_on_backfill_sync_finished_partial_unwind() {
             .unwrap();
         assert!(outcome.outcome.is_syncing());
     }
+
+    // A missing unwind target header fails before the tree state changes or a backfill starts.
+    let mut test_harness =
+        TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+    test_harness.persist_blocks(blocks.clone());
+    test_harness.tree.persistence_state.last_persisted_block = blocks[3].num_hash();
+    test_harness.provider.enable_database_provider();
+    test_harness.provider.add_stage_checkpoint(StageId::Finish, StageCheckpoint::new(1));
+    let err = test_harness
+        .tree
+        .on_backfill_sync_finished(ControlFlow::Unwind {
+            target: 10,
+            bad_block: Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash())),
+        })
+        .unwrap_err();
+    assert_matches!(
+        err,
+        InsertBlockFatalError::Provider(ProviderError::HeaderNotFound(block)) if block == 10.into()
+    );
+    assert_eq!(test_harness.tree.persistence_state.last_persisted_block, blocks[3].num_hash());
+    assert!(test_harness.tree.backfill_sync_state.is_idle());
+    assert!(test_harness.from_tree_rx.try_recv().is_err());
 }
 
 /// When the pass after an unwind finishes, a distant target on top of the rejected block,
