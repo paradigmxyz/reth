@@ -2398,10 +2398,14 @@ mod tests {
         let db_ptr = db_items.as_ptr();
         let items = provider.get_in_memory_or_storage_by_block_range_while(
             0..=1,
-            |_, _, _| Ok(db_items),
+            |_, range, _| {
+                assert_eq!(range, 0..=1);
+                Ok(db_items)
+            },
             |_, _| unreachable!(),
             |_| true,
         )?;
+        assert_eq!(items, [0, 1]);
         assert_eq!(items.as_ptr(), db_ptr);
         Ok(())
     }
