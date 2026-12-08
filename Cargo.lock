@@ -696,7 +696,7 @@ dependencies = [
  "alloy-sol-types",
  "alloy-trie",
  "arbitrary",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "serde",
  "serde_json",
  "serde_with",
@@ -885,7 +885,7 @@ source = "git+https://github.com/figtracer/alloy?rev=7be818c3363cd7320cd1543d05d
 dependencies = [
  "alloy-json-rpc",
  "alloy-transport",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "reqwest",
  "serde_json",
  "tower",
@@ -7930,7 +7930,6 @@ dependencies = [
  "alloy-rpc-types",
  "alloy-rpc-types-eth",
  "aquamarine",
- "backon",
  "blake3",
  "clap",
  "http-body-util",
@@ -8014,14 +8013,12 @@ dependencies = [
  "clap",
  "evm2",
  "eyre",
- "jsonrpsee",
  "metrics",
  "metrics-util",
  "reth-chainspec",
  "reth-cli-util",
  "reth-consensus",
  "reth-engine-primitives",
- "reth-errors",
  "reth-ethereum-cli",
  "reth-ethereum-forks",
  "reth-ethereum-primitives",
@@ -8034,7 +8031,6 @@ dependencies = [
  "reth-node-version-build",
  "reth-primitives-traits",
  "reth-provider",
- "reth-storage-api",
  "reth-storage-errors",
  "tracing",
 ]
@@ -8370,8 +8366,6 @@ dependencies = [
  "reth-static-file-types",
  "reth-storage-errors",
  "rustc-hash",
- "serde",
- "serde_json",
  "strum 0.27.2",
  "sysinfo",
  "tempfile",
@@ -8735,6 +8729,7 @@ dependencies = [
  "alloy-eips",
  "alloy-primitives",
  "alloy-rlp",
+ "alloy-rpc-types-debug",
  "alloy-rpc-types-engine",
  "assert_matches",
  "dashmap",
@@ -9354,7 +9349,6 @@ dependencies = [
  "alloy-consensus",
  "alloy-eips",
  "alloy-primitives",
- "alloy-rlp",
  "alloy-rpc-client",
  "alloy-rpc-types-debug",
  "evm2",
@@ -10424,6 +10418,7 @@ dependencies = [
  "reth-testing-utils",
  "reth-transaction-pool",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -11359,9 +11354,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.5"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
+checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
  "bitflags 2.13.2",
  "errno",
