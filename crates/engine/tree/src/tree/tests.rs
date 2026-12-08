@@ -19,9 +19,8 @@ use alloy_eips::{eip1898::BlockWithParent, NumHash};
 use alloy_primitives::{map::B256Set, Bytes, B256};
 use alloy_rlp::Decodable;
 use alloy_rpc_types_engine::{
-    ExecutionData, ExecutionPayload, ExecutionPayloadSidecar, ExecutionPayloadV1,
-    ExecutionPayloadV4, ForkchoiceState, ForkchoiceUpdateError, PayloadError,
-    PayloadValidationError,
+    ExecutionData, ExecutionPayloadSidecar, ExecutionPayloadV1, ExecutionPayloadV4,
+    ForkchoiceState, ForkchoiceUpdateError, PayloadError, PayloadValidationError,
 };
 use assert_matches::assert_matches;
 use evm2::evm::Bal as EvmBal;
@@ -37,12 +36,12 @@ use reth_engine_primitives::{
     NoopInvalidBlockHook, DEFAULT_BACKFILL_RUN_THRESHOLD,
 };
 use reth_ethereum_consensus::EthBeaconConsensus;
-use reth_ethereum_engine_primitives::{EthEngineTypes, EthPayloadAttributes};
+use reth_ethereum_engine_primitives::{EthEngineTypes, EthPayloadAttributes, EthPayloadTypes};
 use reth_ethereum_primitives::{Block, EthPrimitives};
 use reth_evm_ethereum::MockEvmConfig;
 use reth_network_p2p::full_block::{SealedBlockWithAccessList, StartNumberMismatch};
 use reth_payload_builder::PayloadServiceCommand;
-use reth_payload_primitives::NewPayloadError;
+use reth_payload_primitives::{NewPayloadError, PayloadTypes};
 use reth_primitives_traits::{Block as _, RecoveredBlock, SealedBlock, SealedHeader};
 use reth_provider::{
     test_utils::MockEthProvider, BalStoreHandle, BlockExecutionOutput, HeaderProvider,
@@ -61,13 +60,6 @@ fn downloaded_blocks<B: reth_primitives_traits::Block>(
     blocks: Vec<reth_primitives_traits::SealedBlock<B>>,
 ) -> Vec<SealedBlockWithAccessList<B>> {
     blocks.into_iter().map(SealedBlockWithAccessList::from_block).collect()
-}
-
-/// Converts a block into the payload the consensus layer would send for it.
-fn execution_data(block: &SealedBlock<Block>) -> ExecutionData {
-    let (payload, sidecar) =
-        ExecutionPayload::from_block_unchecked(block.hash(), &block.clone().into_block());
-    ExecutionData { payload, sidecar }
 }
 
 /// Mock engine validator for tests
@@ -2359,7 +2351,10 @@ fn test_on_new_payload_known_block_during_backfill() {
         ForkchoiceStatus::Syncing,
     );
 
-    let outcome = test_harness.tree.on_new_payload(execution_data(&known)).unwrap();
+    let outcome = test_harness
+        .tree
+        .on_new_payload(EthPayloadTypes::block_to_payload(known.clone(), None))
+        .unwrap();
 
     assert_eq!(outcome.outcome, PayloadStatus::new(PayloadStatusEnum::Valid, Some(known.hash())));
     assert!(outcome.already_seen);
@@ -2388,15 +2383,25 @@ fn test_on_new_payload_persisted_block_during_backfill() {
             test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(block.number));
         }
 
-        let persisted =
-            test_harness.tree.on_new_payload(execution_data(blocks[0].sealed_block())).unwrap();
+        let persisted = test_harness
+            .tree
+            .on_new_payload(EthPayloadTypes::block_to_payload(
+                blocks[0].sealed_block().clone(),
+                None,
+            ))
+            .unwrap();
         assert_eq!(
             persisted.outcome,
             PayloadStatus::new(PayloadStatusEnum::Valid, Some(blocks[0].hash()))
         );
         for block in &blocks[1..] {
-            let outcome =
-                test_harness.tree.on_new_payload(execution_data(block.sealed_block())).unwrap();
+            let outcome = test_harness
+                .tree
+                .on_new_payload(EthPayloadTypes::block_to_payload(
+                    block.sealed_block().clone(),
+                    None,
+                ))
+                .unwrap();
             assert!(outcome.outcome.is_syncing(), "{lagging}, block {}", block.number);
             assert!(test_harness.tree.state.buffer.block(&block.hash()).is_some());
         }
@@ -2411,8 +2416,10 @@ fn test_on_new_payload_persisted_block_during_backfill() {
     for stage in [StageId::Execution, StageId::MerkleExecute] {
         test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(blocks[2].number));
     }
-    let outcome =
-        test_harness.tree.on_new_payload(execution_data(blocks[2].sealed_block())).unwrap();
+    let outcome = test_harness
+        .tree
+        .on_new_payload(EthPayloadTypes::block_to_payload(blocks[2].sealed_block().clone(), None))
+        .unwrap();
     assert!(outcome.outcome.is_syncing());
     assert!(test_harness.tree.state.buffer.block(&blocks[2].hash()).is_some());
 }
@@ -2494,8 +2501,13 @@ fn test_on_backfill_sync_finished_partial_unwind() {
                 if target.sync_target() == Some(blocks[1].hash())
         );
 
-        let outcome =
-            test_harness.tree.on_new_payload(execution_data(blocks[1].sealed_block())).unwrap();
+        let outcome = test_harness
+            .tree
+            .on_new_payload(EthPayloadTypes::block_to_payload(
+                blocks[1].sealed_block().clone(),
+                None,
+            ))
+            .unwrap();
         assert!(outcome.outcome.is_syncing());
     }
 }
