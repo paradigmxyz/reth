@@ -33,7 +33,7 @@ fn chain_spec() -> Arc<reth_chainspec::ChainSpec> {
         EXPIRY_VERIFIER,
         alloy_genesis::GenesisAccount {
             nonce: Some(1),
-            code: Some(Bytes::copy_from_slice(EXPIRY_VERIFIER_RUNTIME)),
+            code: Some(Bytes::copy_from_slice(&EXPIRY_VERIFIER_RUNTIME)),
             ..Default::default()
         },
     );
