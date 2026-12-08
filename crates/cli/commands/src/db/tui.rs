@@ -140,7 +140,8 @@ impl<'a> DbListTUI<'a> {
         Ok(())
     }
 
-    /// Keeps the current selection if a probe past a full last page finds no more rows.
+    /// Fetches up to `len` rows after skipping `start` matches and learns the total from a short
+    /// page. Returns `false` and keeps the current page and selection if no rows are left.
     fn fetch_page(&mut self, start: usize, len: usize) -> eyre::Result<bool> {
         let len = self.total_entries.map_or(len, |total| len.min(total.saturating_sub(start)));
         let page = (self.fetch)(start, len)?;
