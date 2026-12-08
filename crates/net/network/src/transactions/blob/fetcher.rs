@@ -582,19 +582,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         self.last_custody = custody;
         let mut rng = rand::rng();
         for pending in self.pending.values_mut() {
-            let sampled = pending.role;
-            if let Role::Sampler { available, .. } = sampled &&
-                pending.state != State::Verifying
-            {
-                pending.role = sampled.add_custody(custody, pending.tx.columns(), &mut rng);
-                // Providers of the old columns may not hold the new ones. A sample they can't
-                // finish, or one that can't take them, keeps its old columns unless it can be
-                // fetched in full.
-                if pending.role == Role::Provider || (available && !pending.covers_target()) {
-                    pending.role = sampled;
-                    pending.fetch_in_full(&self.metrics);
-                }
-            }
+            pending.add_custody(custody, &self.metrics, &mut rng);
         }
     }
 
@@ -695,6 +683,8 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         pending.providers.retain(|(peer, _)| !senders.contains(peer));
         pending.excluded = Some(senders);
         pending.declined = Some(DeclinedBody { bytes, asked: None });
+        // A custody gained during the check was skipped, and applies to the retry's requests.
+        pending.add_custody(self.last_custody, &self.metrics, &mut rand::rng());
         if !pending.covers_target() && !pending.fetch_in_full(&self.metrics) {
             self.remove(&hash);
         } else if departed {
@@ -817,6 +807,27 @@ impl<T: PoolTransaction> Pending<T> {
             (requested.count() > 0)
                 .then(|| (peer, self.role.with_extra(requested, announced, self.tx.columns(), rng)))
         })
+    }
+
+    // Adds `custody` to a sample that isn't being checked. Providers of the old columns may not
+    // hold the new ones, so a sample they can't finish, or one that can't take them, keeps its old
+    // columns unless it can be fetched in full.
+    fn add_custody(
+        &mut self,
+        custody: BlobCellMask,
+        metrics: &BlobFetcherMetrics,
+        rng: &mut impl Rng,
+    ) {
+        let sampled = self.role;
+        if let Role::Sampler { available, .. } = sampled &&
+            self.state != State::Verifying
+        {
+            self.role = sampled.add_custody(custody, self.tx.columns(), rng);
+            if self.role == Role::Provider || (available && !self.covers_target()) {
+                self.role = sampled;
+                self.fetch_in_full(metrics);
+            }
+        }
     }
 
     // Turns a sample that can't finish into a full fetch if its data cells and providers cover
@@ -1250,7 +1261,9 @@ mod tests {
         handle.set(gained.union(BlobCellMask::from_bits(0b11 << 90)));
         fetcher.add_custody_columns();
         assert_eq!(fetcher.pending[&hash].role.target(), sampled.union(extra));
-        fetcher.pending.get_mut(&hash).unwrap().state = State::Idle;
+        // Its retry after a failed check takes them.
+        fetcher.on_failed_check(hash, 0, false);
+        assert!(fetcher.last_custody.is_subset_of(fetcher.pending[&hash].role.target()));
         handle.set(BlobCellMask::ALL.first(64));
         fetcher.add_custody_columns();
         assert_eq!(fetcher.pending[&hash].role, Role::Provider);
