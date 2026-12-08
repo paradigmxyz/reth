@@ -620,10 +620,14 @@ jobs:
           # A re-run of an older run must not overwrite the verdict a newer, finished run already
           # sent. First attempts always send, and queued or running newer runs don't count, so a
           # failed bump is never dropped in favour of a run that hasn't decided anything yet.
+          # Re-runs are started by hand, so a failed lookup fails the job instead of guessing.
           if [ "$GITHUB_RUN_ATTEMPT" -gt 1 ]; then
-            NEWER_DONE=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow update-evm2.yml --branch main \
+            if ! NEWER_DONE=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow update-evm2.yml --branch main \
               --status completed --limit 20 --json databaseId \
-              --jq "[.[] | select(.databaseId > $GITHUB_RUN_ID)][0].databaseId // empty" 2>/dev/null || true)
+              --jq "[.[] | select(.databaseId > $GITHUB_RUN_ID)][0].databaseId // empty"); then
+              echo "::error::Could not list update-evm2 runs to check for a newer verdict; not sending"
+              exit 1
+            fi
             if [ -n "$NEWER_DONE" ]; then
               echo "Newer update-evm2 run $NEWER_DONE already finished; leaving the incident.io alert to it"
               exit 0
