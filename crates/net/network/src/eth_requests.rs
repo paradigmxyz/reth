@@ -133,7 +133,7 @@ pub struct EthRequestHandler<C, N: NetworkPrimitives = EthNetworkPrimitives> {
     /// The client type that can interact with the chain.
     client: C,
     /// Source of the blob cells served to peers, if any.
-    cells: Option<Box<dyn CellSource>>,
+    cell_source: Option<Box<dyn CellSource>>,
     /// Incoming request from the [`NetworkManager`](crate::NetworkManager).
     incoming_requests: ReceiverStream<IncomingEthRequest<N>>,
     /// Metrics for the eth request handler.
@@ -148,7 +148,7 @@ impl<C, N: NetworkPrimitives> EthRequestHandler<C, N> {
     pub fn new(client: C, incoming: Receiver<IncomingEthRequest<N>>) -> Self {
         Self {
             client,
-            cells: None,
+            cell_source: None,
             incoming_requests: ReceiverStream::new(incoming),
             metrics: Default::default(),
             state_range_requests: Default::default(),
@@ -158,8 +158,8 @@ impl<C, N: NetworkPrimitives> EthRequestHandler<C, N> {
     /// Sets the source of the blob cells served to peers.
     ///
     /// The source decides what may be served, see [`PoolCells`]. Without one, no cells are served.
-    pub fn with_cell_source(mut self, cells: Box<dyn CellSource>) -> Self {
-        self.cells = Some(cells);
+    pub(crate) fn with_cell_source(mut self, cell_source: Box<dyn CellSource>) -> Self {
+        self.cell_source = Some(cell_source);
         self
     }
 }
@@ -482,9 +482,9 @@ where
                 continue
             }
             let Some(cells) = self
-                .cells
+                .cell_source
                 .as_ref()
-                .and_then(|cells| cells.get_cells(hash, cell_mask).unwrap_or_default())
+                .and_then(|source| source.get_cells(hash, cell_mask).unwrap_or_default())
             else {
                 continue;
             };
@@ -1177,7 +1177,7 @@ pub enum IncomingEthRequest<N: NetworkPrimitives = EthNetworkPrimitives> {
 }
 
 /// Source of the blob cells an [`EthRequestHandler`] serves to peers.
-pub trait CellSource: fmt::Debug + Send + Sync {
+pub(crate) trait CellSource: fmt::Debug + Send + Sync {
     /// Returns the cells of `tx` selected by `cell_mask`, or `None` if they can't be served.
     fn get_cells(
         &self,
@@ -1190,14 +1190,14 @@ pub trait CellSource: fmt::Debug + Send + Sync {
 ///
 /// Cells of private transactions, or of ones no longer in the pool, are not served.
 #[derive(Debug)]
-pub struct PoolCells<P> {
+pub(crate) struct PoolCells<P> {
     pool: P,
     blob_store: Box<dyn BlobStore>,
 }
 
 impl<P: TransactionPool> PoolCells<P> {
     /// Creates a cell source for the blob store of `pool`.
-    pub fn new(pool: P) -> Self {
+    pub(crate) fn new(pool: P) -> Self {
         let blob_store = pool.blob_store();
         Self { pool, blob_store }
     }
