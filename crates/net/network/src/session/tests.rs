@@ -5,7 +5,10 @@ use crate::{
     error::SessionError,
     protocol::{ConnectionHandler, DynConnectionHandler},
 };
-use alloy_primitives::bytes::{Bytes, BytesMut};
+use alloy_primitives::{
+    bytes::{Bytes, BytesMut},
+    B256,
+};
 use futures::{stream::BoxStream, SinkExt, StreamExt};
 use reth_chainspec::MAINNET;
 use reth_eth_wire::{
@@ -21,6 +24,10 @@ use reth_ethereum_forks::EthereumHardfork;
 use reth_network_peers::pk2id;
 use std::{sync::Mutex, task::Waker};
 use tokio::{net::TcpListener, sync::Notify};
+
+// One hash, while every Status carries the genesis and head hashes, so a Status only gets
+// through under its own handshake limit.
+const ETH_MAX_MESSAGE_SIZE: usize = B256::len_bytes();
 
 /// Extra `RLPx` protocol that records which identity the session hands to it.
 #[derive(Clone, Debug, Default)]
@@ -258,7 +265,7 @@ async fn matching_identity_establishes_session() {
         let (incoming, remote_addr) = listener.accept().await.unwrap();
         start_pending_incoming_session::<EthNetworkPrimitives>(
             Arc::new(EthHandshake::default()),
-            MAX_MESSAGE_SIZE,
+            ETH_MAX_MESSAGE_SIZE,
             MAX_PAYLOAD_SIZE,
             disconnect_rx,
             SessionId(0),
@@ -290,10 +297,11 @@ async fn matching_identity_establishes_session() {
 
         let mut status = status();
         status.set_eth_version(p2p_stream.shared_capabilities().eth_version().unwrap());
-        let _eth_stream = UnauthedEthStream::new(p2p_stream)
+        let (mut eth_stream, _) = UnauthedEthStream::new(p2p_stream)
             .handshake::<EthNetworkPrimitives>(status, fork_filter())
             .await
             .unwrap();
+        eth_stream.inner_mut().send(Bytes::from(vec![0; ETH_MAX_MESSAGE_SIZE + 1])).await.unwrap();
 
         let _ = keep_alive_rx.await;
     });
@@ -311,9 +319,15 @@ async fn matching_identity_establishes_session() {
     tokio::time::timeout(Duration::from_secs(5), spy.message_received.notified()).await.unwrap();
     assert_eq!(spy.connected(), vec![remote_id]);
     assert_eq!(spy.seen.lock().unwrap().messages, vec![BytesMut::from(&[0, 0x80][..])]);
+    assert!(matches!(
+        session.await.unwrap(),
+        Some(Err(EthStreamError::P2PStreamError(P2PStreamError::SubprotocolMessageTooBig {
+            max_size: ETH_MAX_MESSAGE_SIZE,
+            ..
+        })))
+    ));
     let _ = keep_alive_tx.send(());
     remote.await.unwrap();
-    session.abort();
 }
 
 /// A remote that completes `Hello` but never sends `Status` must not reach an extra protocol,
