@@ -2656,6 +2656,7 @@ mod tests {
         error::{RequestError, RequestResult},
         sync::{NetworkSyncUpdater, SyncState},
     };
+    use reth_network_types::session::config::INITIAL_REQUEST_TIMEOUT;
     use reth_primitives_traits::transaction::error::InvalidTransactionError;
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
@@ -2667,7 +2668,8 @@ mod tests {
             blob_tx_without_blobs, testing_pool, MockTransaction, MockTransactionFactory,
             OkValidator, TestPool, TransactionGenerator,
         },
-        CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin, ValidPoolTransaction,
+        CoinbaseTipOrdering, EthBlobTransactionSidecar, EthPoolTransaction, EthPooledTransaction,
+        Pool, TransactionOrigin, ValidPoolTransaction,
     };
     use secp256k1::SecretKey;
     use std::{
@@ -2800,6 +2802,15 @@ mod tests {
         (transactions, network)
     }
 
+    // Polls the manager once.
+    async fn poll_once(manager: &mut TransactionsManager<EthTestPool, EthNetworkPrimitives>) {
+        poll_fn(|cx| {
+            let _ = manager.poll_unpin(cx);
+            Poll::Ready(())
+        })
+        .await
+    }
+
     #[tokio::test]
     async fn blob_fetcher_samples_the_custody_set_on_the_network_handle() {
         let (mut manager, _network) = new_eth_tx_manager(OkValidator::default()).await;
@@ -2843,6 +2854,112 @@ mod tests {
             manager.blob_fetcher.remove(&hash);
         }
         panic!("never sampled")
+    }
+
+    #[tokio::test]
+    async fn failed_cell_check_recovers_after_an_excluded_peers_body() {
+        let (mut manager, _network) = new_eth_tx_manager(OkValidator::default()).await;
+        let ids = [1, 2, 3].map(PeerId::repeat_byte);
+        let mut rxs = ids.map(|id| {
+            let (peer, rx) = new_mock_session(id, EthVersion::Eth72);
+            manager.peers.insert(id, peer);
+            rx
+        });
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let mut body = tx.clone();
+        let EthBlobTransactionSidecar::Present(sidecar) = body.take_blob() else {
+            panic!("expected a sidecar")
+        };
+        let body =
+            body.try_into_pooled_eip4844(Arc::new(sidecar.sidecar().clone())).unwrap().into_inner();
+        let announcement = NewPooledTransactionHashes72 {
+            types: vec![EIP4844_TX_TYPE_ID],
+            sizes: vec![body.encode_2718_len()],
+            hashes: vec![hash],
+            cell_mask: Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
+        };
+        for id in ids {
+            manager.on_new_pooled_transaction_hashes(id, announcement.clone().into());
+        }
+        poll_once(&mut manager).await;
+        let Ok(PeerRequest::GetPooledTransactions { response, .. }) = rxs[0].try_recv() else {
+            panic!("expected a body request")
+        };
+        response.send(Ok(PooledTransactions(vec![body.clone()]))).unwrap();
+        poll_once(&mut manager).await;
+        let Ok(PeerRequest::GetCells { request, response }) = rxs[0].try_recv() else {
+            panic!("expected a cell request")
+        };
+        let mask = request.cell_mask(0).unwrap();
+
+        // The first peer announces it again, and the check of its corrupted cells fails while its
+        // body request is in flight.
+        manager.on_new_pooled_transaction_hashes(ids[0], announcement.into());
+        poll_once(&mut manager).await;
+        let Ok(PeerRequest::GetPooledTransactions { response: body_response, .. }) =
+            rxs[0].try_recv()
+        else {
+            panic!("expected a body request")
+        };
+        let mut corrupted = Cells {
+            hashes: vec![hash],
+            cells: vec![cells.matching_cells(mask).unwrap()],
+            cell_mask: mask.to_b128().into(),
+        };
+        corrupted.cells[0][0][31] ^= 1;
+        response.send(Ok(corrupted)).unwrap();
+        // The retry then waits behind it for another provider.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while manager.transaction_fetcher.candidate_peers(&hash).len() < 2 {
+                poll_once(&mut manager).await;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(manager.transaction_fetcher.candidate_peers(&hash), [ids[0], ids[1]]);
+
+        // Its body is discarded and drops the queued request, so no provider is asked until the
+        // refetch times out.
+        body_response.send(Ok(PooledTransactions(vec![body.clone()]))).unwrap();
+        tokio::time::pause();
+        tokio::time::advance(INITIAL_REQUEST_TIMEOUT - Duration::from_millis(1)).await;
+        poll_once(&mut manager).await;
+        assert!(rxs.iter_mut().all(|rx| rx.try_recv().is_err()));
+        assert!(!manager.pool.contains(&hash));
+        tokio::time::advance(Duration::from_millis(1)).await;
+        poll_once(&mut manager).await;
+        let (id, rx) = ids.iter().zip(&mut rxs).find(|(_, rx)| !rx.is_empty()).unwrap();
+        assert_ne!(*id, ids[0]);
+        let Ok(PeerRequest::GetPooledTransactions { response, .. }) = rx.try_recv() else {
+            panic!("expected a body request")
+        };
+        response.send(Ok(PooledTransactions(vec![body]))).unwrap();
+        poll_once(&mut manager).await;
+        // The cells come from a provider that wasn't excluded, and the transaction is imported.
+        assert!(rxs[0].is_empty());
+        let Some(PeerRequest::GetCells { request, response }) =
+            rxs.iter_mut().find_map(|rx| rx.try_recv().ok())
+        else {
+            panic!("expected a cell request")
+        };
+        let mask = request.cell_mask(0).unwrap();
+        response
+            .send(Ok(Cells {
+                hashes: vec![hash],
+                cells: vec![cells.matching_cells(mask).unwrap()],
+                cell_mask: mask.to_b128().into(),
+            }))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !manager.pool.contains(&hash) {
+                poll_once(&mut manager).await;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     fn valid_eth_pool_transaction(
