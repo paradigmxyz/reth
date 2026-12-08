@@ -181,10 +181,10 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     /// Stores the body of a blob transaction that `peer` sent without blobs, if its cells are
     /// being fetched.
     ///
-    /// Returns `false` if the body is malformed. A body larger than the pool accepts by default
-    /// stops the fetch. A full buffer evicts bodies of the peers holding the most to make room if
-    /// that frees enough, and a body still without room is fetched again later, see
-    /// [`Self::poll_refetches`].
+    /// Returns `false` if the body is malformed. A body larger than the pool accepts by default, or
+    /// of a transaction type that can't carry a sidecar, stops the fetch. A full buffer evicts
+    /// bodies of the peers holding the most to make room if that frees enough, and a body still
+    /// without room is fetched again later, see [`Self::poll_refetches`].
     pub(crate) fn body(&mut self, peer: PeerId, tx: T) -> bool {
         let hash = *tx.hash();
         // Cells are only fetched for pending transactions, so other bodies would only take room.
@@ -220,7 +220,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 pending.declined = Some(DeclinedBody { bytes, asked: None });
                 true
             }
-            Err(StoreError::TooLarge) => {
+            Err(StoreError::TooLarge | StoreError::Unsupported) => {
                 self.remove(&hash);
                 true
             }
@@ -871,6 +871,7 @@ mod tests {
     use super::*;
     use crate::test_utils::transactions::new_tx_manager;
     use alloy_consensus::{Signed, TxEip4844, TxEip4844WithSidecar};
+    use alloy_eips::eip7594::BlobTransactionSidecarVariant;
     use alloy_primitives::Signature;
     use futures::task::{noop_waker_ref, waker, ArcWake};
     use reth_eth_wire::{
@@ -881,8 +882,10 @@ mod tests {
     use reth_network_p2p::error::RequestResult;
     use reth_primitives_traits::SignerRecoverable;
     use reth_transaction_pool::{
-        blobstore::BlobTransactionCellSidecar, test_utils::blob_tx_without_blobs,
-        validate::DEFAULT_MAX_TX_INPUT_BYTES, EthPooledTransaction,
+        blobstore::{BlobTransactionCellSidecar, PooledBlobSidecar},
+        test_utils::{blob_tx_without_blobs, MockTransaction},
+        validate::DEFAULT_MAX_TX_INPUT_BYTES,
+        EthPooledTransaction,
     };
     use std::sync::Arc;
     use tokio::sync::{mpsc, Notify};
@@ -1528,6 +1531,28 @@ mod tests {
         // The body isn't malformed, so its peer isn't reported.
         assert!(fetcher.body(id, tx.clone()));
         assert!(!fetcher.pending.contains_key(tx.hash()));
+    }
+
+    #[test]
+    fn body_without_sidecar_support_stops_the_fetch() {
+        // `MockTransaction` keeps the default `blob_sidecar`, so it never holds a sidecar.
+        let tx = MockTransaction::eip4844();
+        let id = PeerId::random();
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
+        // The local type is at fault, so the peer isn't reported.
+        assert!(fetcher.body(id, tx.clone()));
+        assert!(!fetcher.pending.contains_key(tx.hash()));
+
+        // A body of a type with the hook but without an eth/72 sidecar is the peer's fault, so
+        // the peer is reported and the fetch goes on.
+        let (mut tx, _) = blob_tx_without_blobs(1);
+        let sidecar = BlobTransactionSidecarVariant::Eip4844(Default::default());
+        assert!(tx.set_blob_sidecar(PooledBlobSidecar::from(sidecar)));
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
+        assert!(!fetcher.body(id, tx.clone()));
+        assert!(fetcher.pending.contains_key(tx.hash()));
     }
 
     #[test]
