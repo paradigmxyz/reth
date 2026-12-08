@@ -15,6 +15,7 @@ use shuttle::{
 use std::{
     cell::RefCell,
     collections::HashMap,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     rc::Rc,
     sync::{Arc, Mutex},
     thread_local,
@@ -344,8 +345,15 @@ impl Clock {
 fn notify_timers(ready: Vec<TimerNotification>) {
     // Release this batch's freeze even if a user waker panics.
     let _guard = TimerWakeGuard;
+    let mut panics = Vec::new();
     for notification in ready {
-        notification.notify();
+        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| notification.notify())) {
+            panics.push(panic);
+        }
+    }
+    // A failed callback must not discard other notifications already removed from the clock.
+    if let Some(panic) = panics.into_iter().next() {
+        resume_unwind(panic);
     }
 }
 
