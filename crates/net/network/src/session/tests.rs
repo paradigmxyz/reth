@@ -22,6 +22,9 @@ use reth_network_peers::pk2id;
 use std::{sync::Mutex, task::Waker};
 use tokio::{net::TcpListener, sync::Notify};
 
+// Smaller than a Status, which keeps its own limit; later eth frames are checked against it.
+const ETH_LIMIT: usize = 16;
+
 /// Extra `RLPx` protocol that records which identity the session hands to it.
 #[derive(Clone, Debug, Default)]
 struct ProtocolSpy {
@@ -258,7 +261,7 @@ async fn matching_identity_establishes_session() {
         let (incoming, remote_addr) = listener.accept().await.unwrap();
         start_pending_incoming_session::<EthNetworkPrimitives>(
             Arc::new(EthHandshake::default()),
-            MAX_MESSAGE_SIZE,
+            ETH_LIMIT,
             MAX_PAYLOAD_SIZE,
             disconnect_rx,
             SessionId(0),
@@ -290,10 +293,11 @@ async fn matching_identity_establishes_session() {
 
         let mut status = status();
         status.set_eth_version(p2p_stream.shared_capabilities().eth_version().unwrap());
-        let _eth_stream = UnauthedEthStream::new(p2p_stream)
+        let (mut eth_stream, _) = UnauthedEthStream::new(p2p_stream)
             .handshake::<EthNetworkPrimitives>(status, fork_filter())
             .await
             .unwrap();
+        eth_stream.inner_mut().send(Bytes::from(vec![0; ETH_LIMIT + 1])).await.unwrap();
 
         let _ = keep_alive_rx.await;
     });
@@ -311,9 +315,15 @@ async fn matching_identity_establishes_session() {
     tokio::time::timeout(Duration::from_secs(5), spy.message_received.notified()).await.unwrap();
     assert_eq!(spy.connected(), vec![remote_id]);
     assert_eq!(spy.seen.lock().unwrap().messages, vec![BytesMut::from(&[0, 0x80][..])]);
+    assert!(matches!(
+        session.await.unwrap(),
+        Some(Err(EthStreamError::P2PStreamError(P2PStreamError::SubprotocolMessageTooBig {
+            max_size: ETH_LIMIT,
+            ..
+        })))
+    ));
     let _ = keep_alive_tx.send(());
     remote.await.unwrap();
-    session.abort();
 }
 
 /// A remote that completes `Hello` but never sends `Status` must not reach an extra protocol,
