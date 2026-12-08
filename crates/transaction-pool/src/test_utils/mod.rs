@@ -12,8 +12,10 @@ pub use mock::*;
 mod okvalidator;
 pub use okvalidator::*;
 
+#[cfg(test)]
 mod blobstore;
-pub use blobstore::*;
+#[cfg(test)]
+pub(crate) use blobstore::*;
 
 /// A [Pool] used for testing
 pub type TestPool =

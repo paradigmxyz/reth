@@ -14,16 +14,16 @@ use std::sync::{
     Arc,
 };
 
-/// An [`InMemoryBlobStore`] that counts [`BlobStore::get_without_blobs`] calls.
+// An `InMemoryBlobStore` that counts `BlobStore::get_without_blobs` calls.
 #[derive(Debug, Default)]
-pub struct CountingBlobStore {
+pub(crate) struct CountingBlobStore {
     inner: InMemoryBlobStore,
     get_without_blobs_calls: AtomicUsize,
 }
 
 impl CountingBlobStore {
-    /// Returns the number of [`BlobStore::get_without_blobs`] calls so far.
-    pub fn get_without_blobs_calls(&self) -> usize {
+    // Returns the number of `BlobStore::get_without_blobs` calls so far.
+    pub(crate) fn get_without_blobs_calls(&self) -> usize {
         self.get_without_blobs_calls.load(Ordering::Relaxed)
     }
 }

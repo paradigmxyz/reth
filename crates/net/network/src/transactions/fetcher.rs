@@ -1618,6 +1618,7 @@ mod tests {
     use reth_transaction_pool::{
         test_utils::MockTransactionFactory, EthPooledTransaction, PoolTransaction,
     };
+    use test_case::test_case;
     use tokio::sync::mpsc;
 
     type Fetcher = TransactionFetcher<EthNetworkPrimitives>;
@@ -2123,8 +2124,9 @@ mod tests {
         assert!(rig.fetcher.queued_hashes(&peer_a).is_empty());
     }
 
-    #[test]
-    fn blob_capped_response_keeps_peer_for_tail() {
+    #[test_case(false; "capped")]
+    #[test_case(true; "padded with a duplicate")]
+    fn blob_capped_response_keeps_peer_for_tail(padded: bool) {
         let mut rig = Rig::new();
         let peer_a = peer(1);
         rig.add_peer(peer_a);
@@ -2149,9 +2151,18 @@ mod tests {
         rig.dispatch();
 
         // Fewer than half are served, with a skipped sidecar, but the blob cap keeps the tail.
-        rig.respond(peer_a, txs[1..=served].to_vec());
+        // A duplicate isn't counted, so one transaction short of the cap drops it instead.
+        let mut response = txs[1..=served].to_vec();
+        if padded {
+            response[served - 1] = txs[1].clone();
+        }
+        rig.respond(peer_a, response);
         assert!(rig.fetcher.candidate_peers(&hashes[0]).is_empty());
-        assert_eq!(rig.fetcher.queued_hashes(&peer_a), hashes[served + 1..]);
+        if padded {
+            assert!(rig.fetcher.queued_hashes(&peer_a).is_empty());
+        } else {
+            assert_eq!(rig.fetcher.queued_hashes(&peer_a), hashes[served + 1..]);
+        }
     }
 
     #[test]

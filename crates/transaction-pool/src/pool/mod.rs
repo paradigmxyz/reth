@@ -139,8 +139,9 @@ pub const PENDING_TX_LISTENER_BUFFER_SIZE: usize = 2048;
 /// Bound on number of new transactions from `reth_network::TransactionsManager` to buffer.
 pub const NEW_TX_LISTENER_BUFFER_SIZE: usize = 1024;
 
-/// Served blobs after which one eth/72 response reads no more sidecars. Failed reads have their
-/// own budget of the same size. The transaction that crosses either is still read.
+/// Blobs after which an eth/72 `PooledTransactions` or `Cells` response ends. Pooled responses
+/// give failed sidecar reads their own budget of the same size. The transaction that crosses the
+/// cap is still served.
 pub const MAX_SIDECAR_BLOBS_SERVE: usize = 128;
 
 const BLOB_SIDECAR_LISTENER_BUFFER_SIZE: usize = 512;
@@ -437,7 +438,7 @@ where
         let mut size = 0;
         let (mut served, mut failed) = (0, 0);
         for transaction in transactions {
-            let blobs = transaction.transaction.blob_versioned_hashes().map_or(0, |h| h.len());
+            let blobs = transaction.transaction.blob_count().unwrap_or_default() as usize;
             if encoding == BlobSidecarEncoding::WithoutBlobs &&
                 blobs > 0 &&
                 served.max(failed) >= MAX_SIDECAR_BLOBS_SERVE
