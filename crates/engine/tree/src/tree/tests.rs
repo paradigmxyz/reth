@@ -2502,6 +2502,16 @@ fn test_on_backfill_sync_finished_partial_unwind() {
                 if target.sync_target() == Some(blocks[1].hash())
         );
 
+        // A forkchoice update to an unknown head does not move the repair run off the disk.
+        let head = B256::repeat_byte(0x42);
+        let state = ForkchoiceState { head_block_hash: head, ..Default::default() };
+        assert!(test_harness.tree.validate_forkchoice_state(state).unwrap().is_some());
+        assert_matches!(
+            test_harness.from_tree_rx.try_recv().unwrap(),
+            EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { head: target, backfill_target })
+                if target == head && backfill_target.is_zero()
+        );
+
         let outcome = test_harness
             .tree
             .on_new_payload(EthPayloadTypes::block_to_payload(
@@ -2510,6 +2520,20 @@ fn test_on_backfill_sync_finished_partial_unwind() {
             ))
             .unwrap();
         assert!(outcome.outcome.is_syncing());
+
+        // Once the repair run ends, a running backfill follows forkchoice targets again.
+        test_harness
+            .tree
+            .on_backfill_sync_finished(ControlFlow::Continue { block_number: blocks[1].number })
+            .unwrap();
+        while test_harness.from_tree_rx.try_recv().is_ok() {}
+        test_harness.tree.backfill_sync_state = BackfillSyncState::Active;
+        assert!(test_harness.tree.validate_forkchoice_state(state).unwrap().is_some());
+        assert_matches!(
+            test_harness.from_tree_rx.try_recv().unwrap(),
+            EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { backfill_target, .. })
+                if backfill_target == head
+        );
     }
 
     // A missing unwind target header fails before the tree state changes or a backfill starts.

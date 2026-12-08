@@ -109,6 +109,7 @@ where
     ) -> Result<(), InsertBlockFatalError> {
         debug!(target: "engine::tree", "received backfill sync finished event");
         self.backfill_sync_state = BackfillSyncState::Idle;
+        self.backfill_repair = false;
 
         // The header is read from the database, because the provider prefers the canonical
         // in-memory blocks, which can still hold a block that backfill replaced at this height.
@@ -192,6 +193,7 @@ where
         // Lagging stages catch up to the unwind target before the tree builds on it. Nothing ran
         // during backfill, so this skips the deferral checks of `emit_event`.
         if let Some(hash) = repair_target {
+            self.backfill_repair = true;
             self.dispatch_backfill_action(BackfillAction::Start(hash.into()));
             return Ok(())
         }
