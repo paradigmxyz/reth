@@ -39,7 +39,7 @@ const GAS_BUDGET_BLOCKS: u64 = 2;
 /// and payload building use to seed their own caches. If the job records results, it also stores
 /// each transaction's result and reads, which block prewarming may reuse.
 ///
-/// Per head, the worker executes at most [`GAS_BUDGET_BLOCKS`] block gas limits worth of
+/// Per head, the worker stops once it spent [`GAS_BUDGET_BLOCKS`] block gas limits executing
 /// transactions. Every new cache entry costs execution gas, except for a few per transaction, so
 /// this bounds the cache and the cost of publishing it no matter what pending transactions read.
 /// Expensive transactions may exhaust the budget early, which only skips warming for that head.
@@ -273,7 +273,17 @@ where
                 evm.transact_result(&tx_env).map(|result| result.execution_gas_spent())
             };
             match result {
-                Ok(gas_spent) => self.gas_spent = self.gas_spent.saturating_add(gas_spent),
+                Ok(gas_spent) => {
+                    self.gas_spent = self.gas_spent.saturating_add(gas_spent);
+                    if self.gas_spent >= gas_budget {
+                        debug!(
+                            target: "engine::tree::txpool_prewarm",
+                            ?parent_hash,
+                            gas_spent = self.gas_spent,
+                            "txpool prewarming gas budget spent"
+                        );
+                    }
+                }
                 Err(err) => trace!(
                     target: "engine::tree::txpool_prewarm",
                     %err,
@@ -361,8 +371,8 @@ enum BatchEnd {
     /// Batch again right away: the refresh deadline passed or a command interrupted the batch
     /// while transactions may still be ready.
     GoAgain,
-    /// Idle until something changes: the pool had no transaction ready, or no state provider
-    /// could be built.
+    /// Idle until something changes: the pool had no transaction ready, the head's gas budget is
+    /// spent, or no state provider could be built.
     Rest,
 }
 
@@ -667,10 +677,20 @@ mod tests {
         let snapshot = harness.published_for(first);
         assert!(!warmed(&snapshot, over_budget), "the budget must stop warming");
 
-        // A new head starts with a fresh budget.
-        harness.start_with(second, None, 21_000);
-        harness.pool.push(second, transfer(0xC0));
-        harness.published(|snapshot| snapshot.parent_hash() == second && warmed(snapshot, 0xC0));
+        // A new head starts with a fresh budget, which also bounds recorded transactions.
+        for recipient in 0xB0..=over_budget {
+            harness.pool.push(second, transfer(recipient));
+        }
+        let results = Arc::new(PoolResults::default());
+        harness.start_with(second, Some(Arc::clone(&results)), 21_000);
+        wait_until("the budget's last transaction is recorded", || {
+            results.get(&B256::repeat_byte(over_budget - 1)).is_some()
+        });
+        thread::sleep(REFRESH_INTERVAL * 2);
+        assert!(
+            results.get(&B256::repeat_byte(over_budget)).is_none(),
+            "the budget must stop recording"
+        );
     }
 
     #[reth_concurrency::test]
