@@ -2327,10 +2327,8 @@ fn test_on_new_payload_known_block_during_backfill() {
     assert!(test_harness.tree.state.buffer.block(&known.hash()).is_none());
 }
 
-/// During backfill only blocks persisted at or below the last persisted block count as known,
-/// because backfill writes headers above it before executing their blocks. They also need to be
-/// executed with their state root checked, because an import without state advances the last
-/// persisted block without executing.
+/// During backfill a block counts as known only at or below the last persisted block, and only
+/// once `Execution` and `MerkleExecute` reached it.
 #[reth_concurrency::test]
 fn test_on_new_payload_persisted_block_during_backfill() {
     reth_tracing::init_test_tracing();
@@ -2380,7 +2378,9 @@ fn test_on_backfill_sync_finished_full_unwind() {
     test_harness.persist_blocks(blocks.clone());
     test_harness.tree.persistence_state.last_persisted_block = blocks[3].num_hash();
     test_harness.provider.enable_database_provider();
-    test_harness.provider.add_stage_checkpoint(StageId::Finish, StageCheckpoint::new(2));
+    for stage in [StageId::Finish, StageId::Execution, StageId::MerkleExecute] {
+        test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(2));
+    }
 
     test_harness
         .tree
@@ -2398,8 +2398,8 @@ fn test_on_backfill_sync_finished_full_unwind() {
     }
 }
 
-/// After an unwind that leaves stages below the target, the tree resumes from the Finish
-/// checkpoint and reruns backfill to the target instead of treating unprocessed blocks as valid.
+/// After an unwind that leaves `Finish`, `Execution` or `MerkleExecute` below the target, the
+/// tree resumes from the lowest of them and reruns backfill to the target.
 #[reth_concurrency::test]
 fn test_on_backfill_sync_finished_partial_unwind() {
     reth_tracing::init_test_tracing();
@@ -2408,33 +2408,42 @@ fn test_on_backfill_sync_finished_partial_unwind() {
         .get_executed_blocks(1..5)
         .map(|block| block.recovered_block().clone())
         .collect();
-    let mut test_harness =
-        TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
-    test_harness.persist_blocks(blocks.clone());
-    test_harness.tree.persistence_state.last_persisted_block = blocks[3].num_hash();
-    test_harness.provider.enable_database_provider();
-    test_harness.provider.add_stage_checkpoint(StageId::Finish, StageCheckpoint::new(1));
+    for lagging in [StageId::Finish, StageId::Execution, StageId::MerkleExecute] {
+        let mut test_harness =
+            TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+        test_harness.persist_blocks(blocks.clone());
+        test_harness.tree.persistence_state.last_persisted_block = blocks[3].num_hash();
+        test_harness.provider.enable_database_provider();
+        for stage in [StageId::Finish, StageId::Execution, StageId::MerkleExecute] {
+            let block = if stage == lagging { &blocks[0] } else { &blocks[1] };
+            test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(block.number));
+        }
 
-    test_harness
-        .tree
-        .on_backfill_sync_finished(ControlFlow::Unwind {
-            target: 2,
-            bad_block: Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash())),
-        })
-        .unwrap();
+        test_harness
+            .tree
+            .on_backfill_sync_finished(ControlFlow::Unwind {
+                target: 2,
+                bad_block: Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash())),
+            })
+            .unwrap();
 
-    assert_eq!(test_harness.tree.persistence_state.last_persisted_block, blocks[0].num_hash());
-    assert_eq!(test_harness.tree.state.tree_state.canonical_head(), &blocks[0].num_hash());
-    assert!(test_harness.tree.backfill_sync_state.is_pending());
-    assert_matches!(
-        test_harness.from_tree_rx.try_recv().unwrap(),
-        EngineApiEvent::BackfillAction(BackfillAction::Start(target))
-            if target.sync_target() == Some(blocks[1].hash())
-    );
+        assert_eq!(
+            test_harness.tree.persistence_state.last_persisted_block,
+            blocks[0].num_hash(),
+            "{lagging}"
+        );
+        assert_eq!(test_harness.tree.state.tree_state.canonical_head(), &blocks[0].num_hash());
+        assert!(test_harness.tree.backfill_sync_state.is_pending());
+        assert_matches!(
+            test_harness.from_tree_rx.try_recv().unwrap(),
+            EngineApiEvent::BackfillAction(BackfillAction::Start(target))
+                if target.sync_target() == Some(blocks[1].hash())
+        );
 
-    let outcome =
-        test_harness.tree.on_new_payload(execution_data(blocks[1].sealed_block())).unwrap();
-    assert!(outcome.outcome.is_syncing());
+        let outcome =
+            test_harness.tree.on_new_payload(execution_data(blocks[1].sealed_block())).unwrap();
+        assert!(outcome.outcome.is_syncing());
+    }
 }
 
 /// When the pass after an unwind finishes, a distant target on top of the rejected block,

@@ -97,8 +97,8 @@ where
     ///  - making the backfill block the canonical head
     ///
     /// In case backfill resulted in an unwind, this will remove all in-memory blocks, use the
-    /// Finish checkpoint as the backfill height, and run backfill again if some stages are still
-    /// below the unwind target.
+    /// lowest of the Finish, Execution and `MerkleExecute` checkpoints as the backfill height, and
+    /// run backfill again if it is below the unwind target.
     ///
     /// If the header of the backfill block is not found in the database, the in-memory blocks, the
     /// canonical head and the persisted block stay as they are. An error reading it is returned
@@ -121,18 +121,21 @@ where
             // update the `invalid_headers` cache with the new invalid header
             self.state.invalid_headers.insert(**bad_block);
 
-            // A stage error unwinds only the stages above the target, so the stages after the
-            // failing one can still be below it. The Finish checkpoint is the highest block every
-            // stage reached, and an unwind never leaves it above the target.
-            let finish = provider.get_stage_checkpoint(StageId::Finish)?.unwrap_or_default();
-            if finish.block_number < *target {
+            // Stages below the unwind target are not unwound, and an import without state leaves
+            // `Execution` and `MerkleExecute` behind `Finish`, so resume from the lowest.
+            let mut height = *target;
+            for stage in [StageId::Finish, StageId::Execution, StageId::MerkleExecute] {
+                let checkpoint = provider.get_stage_checkpoint(stage)?.unwrap_or_default();
+                height = height.min(checkpoint.block_number);
+            }
+            if height < *target {
                 repair_target = Some(
                     provider
                         .block_hash(*target)?
                         .ok_or_else(|| ProviderError::HeaderNotFound((*target).into()))?,
                 );
             }
-            Some(finish.block_number)
+            Some(height)
         } else {
             // backfill height is the block number that the backfill finished at
             ctrl.block_number()
@@ -186,12 +189,9 @@ where
             self.on_canonicalized_sync_target(backfill_num_hash.hash);
         }
 
-        // The database holds blocks up to the unwind target that not every stage has processed.
-        // Run the lagging stages up to it before the tree executes or persists on top of them.
+        // Lagging stages catch up to the unwind target before the tree builds on it. Nothing ran
+        // during backfill, so this skips the deferral checks of `emit_event`.
         if let Some(hash) = repair_target {
-            // Unlike `emit_event`, this doesn't defer for payload jobs, persistence or state trie
-            // catch-up: no payload job or persistence runs during backfill, and
-            // `persistence_state.finish` above made the persisted and state trie blocks equal.
             self.dispatch_backfill_action(BackfillAction::Start(hash.into()));
             return Ok(())
         }

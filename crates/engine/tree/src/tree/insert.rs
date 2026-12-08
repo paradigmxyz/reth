@@ -253,19 +253,15 @@ where
 
     /// Returns `true` if the block was already validated: it is in memory, or persisted at or
     /// below the last persisted block and executed with its state root checked.
-    ///
-    /// The last persisted block never exceeds the Finish checkpoint, the highest block every stage
-    /// processed. Backfill writes headers above it before executing their blocks. A backfill run
-    /// that unwinds below it ends right away, and the last persisted block is lowered before any
-    /// headers are written again. An import without state advances the Finish checkpoint without
-    /// executing, so the execution and merkle checkpoints bound the known blocks as well.
     fn is_block_known(&self, block: BlockNumHash) -> ProviderResult<bool> {
         if self.state.tree_state.contains_hash(&block.hash) {
             return Ok(true)
         }
+        // Backfill writes headers above the last persisted block before executing them.
         if block.number > self.persistence_state.last_persisted_block.number {
             return Ok(false)
         }
+        // An import without state advances Finish without executing, so check both state stages.
         let provider = self.provider.database_provider_ro()?;
         for stage in [StageId::Execution, StageId::MerkleExecute] {
             let checkpoint = provider.get_stage_checkpoint(stage)?.unwrap_or_default();
