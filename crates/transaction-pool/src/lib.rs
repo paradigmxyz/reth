@@ -281,7 +281,7 @@ pub use alloy_consensus::transaction::eip8141::TxEip8141ValidationError;
 pub use imbl::OrdMap;
 
 pub use crate::{
-    batcher::{BatchTxProcessor, BatchTxRequest},
+    batcher::{BatchTxLimits, BatchTxProcessor, BatchTxRequest, BatchTxSendError, BatchTxSender},
     blobstore::{BlobStore, BlobStoreError},
     config::{
         LocalTransactionConfig, PoolConfig, PriceBumpConfig, SubPoolLimit,

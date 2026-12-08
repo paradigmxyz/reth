@@ -1655,6 +1655,13 @@ pub trait PoolTransaction:
     fn requires_nonce_check(&self) -> bool {
         true
     }
+
+    /// Returns the memory retained while this transaction waits for validation, including
+    /// attached payloads. Implementations whose [`InMemorySize::size`] excludes such payloads
+    /// must include them here. Network size estimates may count data that is not present.
+    fn admission_size(&self) -> usize {
+        self.size()
+    }
 }
 
 /// Super trait for transactions that can be converted to and from Eth transactions intended for the
@@ -1977,6 +1984,12 @@ impl PoolTransaction for EthPooledTransaction {
         }
         self.attach_blob_sidecar(sidecar);
         true
+    }
+
+    fn admission_size(&self) -> usize {
+        self.size().saturating_add(self.blob_sidecar().map_or(0, |sidecar| {
+            sidecar.sidecar().size().saturating_add(sidecar.cells().map_or(0, |cells| cells.size()))
+        }))
     }
 }
 
@@ -2774,14 +2787,25 @@ mod tests {
         ));
         assert_eq!(pooled.blob_cell_availability().unwrap().get(), BlobCellMask::from_bits(0));
         assert_eq!(pooled.encoded_length(), with_blobs.encode_2718_len());
+        assert_eq!(pooled.admission_size(), pooled.size() + cells.without_blobs().size());
 
         assert!(pooled.set_blob_sidecar(PooledBlobSidecar::from_cells(cells.clone())));
         assert_eq!(pooled.blob_cell_availability().unwrap().get(), cells.mask());
         assert_eq!(pooled.blob_sidecar().and_then(PooledBlobSidecar::cells), Some(&cells));
+        assert_eq!(
+            pooled.admission_size(),
+            pooled.size() + cells.without_blobs().size() + cells.size()
+        );
 
         // Both sizes follow the attached sidecar, however the transaction was built.
         let full = BlobTransactionSidecarVariant::Eip7594(full);
-        for sidecar in [PooledBlobSidecar::from_cells(cells.clone()), full.into()] {
+        for (sidecar, retained) in [
+            (
+                PooledBlobSidecar::from_cells(cells.clone()),
+                cells.without_blobs().size() + cells.size(),
+            ),
+            (full.clone().into(), full.size()),
+        ] {
             let built = EthPooledTransaction::new(
                 Recovered::new_unchecked(
                     EthPooledTransaction::pooled_into_consensus(with_blobs.clone()),
@@ -2793,6 +2817,7 @@ mod tests {
                 assert!(pooled.set_blob_sidecar(sidecar.clone()));
                 assert_eq!(pooled.encoded_length(), with_blobs.encode_2718_len());
                 assert_eq!(pooled.encoded_length_eth72(), Some(without_blobs.encode_2718_len()));
+                assert_eq!(pooled.admission_size(), pooled.size() + retained);
             }
         }
 
@@ -2803,8 +2828,11 @@ mod tests {
             vec![Bytes48::default(); 2],
         ));
         assert!(pooled.set_blob_sidecar(legacy.clone().into()));
+        assert_eq!(pooled.admission_size(), pooled.size() + legacy.size());
         assert_eq!(pooled.encoded_length(), blob_tx(legacy).encode_2718_len());
         assert_eq!(pooled.encoded_length_eth72(), None);
+        drop(pooled.take_blob());
+        assert_eq!(pooled.admission_size(), pooled.size());
 
         // Blobs without commitments still count, so pending imports are charged for them.
         let malformed = blob_tx(
