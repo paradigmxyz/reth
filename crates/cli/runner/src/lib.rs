@@ -394,19 +394,24 @@ const DEFAULT_RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pool teardown can block, so it runs on a separate thread, selected logically in DST.
 fn runtime_shutdown(rt: reth_tasks::Runtime, wait: bool) {
     let (tx, rx) = mpsc::channel();
-    thread::Builder::new()
+    let shutdown = thread::Builder::new()
         .name("rt-shutdown".to_string())
         .spawn(move || {
             rt.shutdown_timeout(DEFAULT_RUNTIME_SHUTDOWN_TIMEOUT);
             let _ = tx.send(());
         })
         .unwrap();
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    drop(shutdown);
 
     if wait {
         let _ = rx.recv_timeout(DEFAULT_RUNTIME_SHUTDOWN_TIMEOUT).inspect_err(|err| {
             tracing::warn!(target: "reth::cli", %err, "runtime shutdown timed out");
         });
     }
+    // Logical threads must finish before the outer simulation checks for pending timers.
+    #[cfg(all(feature = "fuzz", dst))]
+    shutdown.join().unwrap();
 }
 
 #[cfg(test)]
