@@ -380,7 +380,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     /// Advances requests and checks, and sends new requests to `peers`.
     ///
     /// Returns the checks that finished: each transaction whose cells passed with the peer that
-    /// sent its body, or a peer whose cells are proven invalid.
+    /// sent its body, or a peer whose cells are proven invalid or don't match the body.
     pub(crate) fn poll<N: NetworkPrimitives>(
         &mut self,
         cx: &mut Context<'_>,
@@ -414,7 +414,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         while let Poll::Ready(Some((hash, peer, id, response))) = self.requests.poll_next_unpin(cx)
         {
             decrement(&mut self.requests_by_peer, peer, 1);
-            self.on_response(hash, peer, id, response);
+            if self.on_response(hash, peer, id, response) {
+                checked.push(Err(peer));
+            }
         }
 
         self.expire_if_due(Instant::now());
@@ -560,14 +562,15 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
 
     // Stores the cells of a reply, keeping `peer` as a provider only if the reply brought columns
     // it was asked for or the target still needs. A sample left without coverage is fetched in
-    // full, or dropped.
-    fn on_response(&mut self, hash: B256, peer: PeerId, id: u64, response: Option<Cells>) {
+    // full, or dropped. Returns whether `peer` sent cells for another blob count than the body's.
+    fn on_response(&mut self, hash: B256, peer: PeerId, id: u64, response: Option<Cells>) -> bool {
         // A reply to a fetch that expired since only belongs to that fetch.
-        let Some(pending) = self.pending.get_mut(&hash) else { return };
-        let State::Requested(request, asked) = pending.state else { return };
+        let Some(pending) = self.pending.get_mut(&hash) else { return false };
+        let State::Requested(request, asked) = pending.state else { return false };
         if request != id {
-            return
+            return false
         }
+        let mut invalid = false;
         pending.state = State::Idle;
         // The session checked the reply against the request, so it only holds requested columns
         // with whole cells per blob, which the body's bytes already cover. EIP-8070 lets a peer
@@ -576,7 +579,10 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             let Some(cells) = cells.into_iter().next()
         {
             let mask = cell_mask.mask_at(0).map(BlobCellMask::new).unwrap_or_default();
-            let stored = pending.tx.cells(peer, mask, cells).is_ok();
+            let stored = pending.tx.cells(peer, mask, cells);
+            // The hash binds the body's blob count, so only the sender is at fault for another.
+            invalid = mask.count() > 0 && stored == Err(StoreError::Invalid);
+            let stored = stored.is_ok();
             if stored {
                 pending.senders.push(peer);
             }
@@ -598,6 +604,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         if !pending.covers_target() && !pending.fetch_in_full(&self.metrics) {
             self.remove(&hash);
         }
+        invalid
     }
 
     // Adds the columns the consensus client started to custody to the pending samples, as EIP-8070
@@ -1627,6 +1634,43 @@ mod tests {
         drain_checks(&mut fetcher, &peers).await;
         assert!(fetcher.pending.is_empty());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn cells_for_another_blob_count_are_reported() {
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let ids = [PeerId::random(), PeerId::random()];
+        let (mut peers, mut rxs) = (Peers::default(), Vec::new());
+        for id in ids {
+            let (metadata, rx) = peer(id);
+            peers.insert(id, metadata);
+            rxs.push(rx);
+        }
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        for id in ids {
+            fetcher.announce(hash, id, BlobCellMask::ALL);
+        }
+        assert!(fetcher.body(ids[0], tx));
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        // A reply without cells, which EIP-8070 allows under load, isn't reported.
+        let (request, response) = next_request(&mut rxs[0]);
+        let mut empty = reply(hash, &cells, request.cell_mask(0).unwrap());
+        empty.cells[0].clear();
+        empty.cell_mask = BlobCellMask::default().to_b128().into();
+        response.send(Ok(empty)).unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        // Cells for two blobs, while the body has one.
+        let (request, response) = next_request(&mut rxs[1]);
+        let mut doubled = reply(hash, &cells, request.cell_mask(0).unwrap());
+        let copy = doubled.cells[0].clone();
+        doubled.cells[0].extend(copy);
+        response.send(Ok(doubled)).unwrap();
+        let Poll::Ready(checked) = fetcher.poll(&mut cx, &peers) else {
+            panic!("expected the sender to be reported")
+        };
+        assert_eq!(checked.into_iter().map(Result::unwrap_err).collect::<Vec<_>>(), [ids[1]]);
     }
 
     #[test]
