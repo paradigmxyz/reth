@@ -11,7 +11,7 @@ use alloy_rlp::{encode_fixed_size, Decodable, Encodable, EMPTY_STRING_CODE};
 use alloy_trie::{
     nodes::TrieNode,
     proof::{verify_proof, DecodedProofNodes, ProofNodes, ProofVerificationError},
-    EMPTY_ROOT_HASH,
+    TrieMask, EMPTY_ROOT_HASH,
 };
 use derive_more::{Deref, DerefMut, IntoIterator};
 use itertools::Itertools;
@@ -681,7 +681,12 @@ fn fill_storage_proofs(
     // Index the requested paths. Each node covers a contiguous range in this order, while the
     // output and leaf decoding stay in request order, including repeated slots.
     let mut terminals = alloc::vec![None; proofs.len()];
-    let mut targets = proofs.iter_mut().zip(&mut terminals).collect::<Vec<_>>();
+    let mut first_nibbles = TrieMask::default();
+    let mut targets = Vec::with_capacity(proofs.len());
+    for (proof, terminal) in proofs.iter_mut().zip(&mut terminals) {
+        first_nibbles.set_bit(proof.nibbles.get_unchecked(0));
+        targets.push((proof, terminal));
+    }
     targets.sort_unstable_by_key(|(proof, _)| proof.nibbles);
     for (index, node) in nodes.iter().enumerate().rev() {
         // An extension's child also proves absence for slots that diverge within its key.
@@ -689,6 +694,10 @@ fn fill_storage_proofs(
             .get(index + 1)
             .filter(|parent| is_extension_child(node, parent))
             .map_or(&node.path, |parent| &parent.path);
+        // A shared multiproof can contain whole subtries that none of these slots requested.
+        if prefix.first().is_some_and(|nibble| !first_nibbles.is_bit_set(nibble)) {
+            continue
+        }
         let start = targets.partition_point(|(proof, _)| &proof.nibbles < prefix);
         let mut encoded = None;
         for (proof, terminal) in
@@ -1250,7 +1259,7 @@ mod tests {
     use alloy_trie::{
         nodes::{BranchNode, ExtensionNode, LeafNode, RlpNode},
         proof::ProofRetainer,
-        HashBuilder, TrieMask,
+        HashBuilder,
     };
 
     #[cfg(feature = "eip1186")]
@@ -1317,6 +1326,10 @@ mod tests {
             multiproof.account_proof(Address::ZERO, &[B256::ZERO; 3]).unwrap().storage_proofs,
             vec![proof.storage_proofs[0].clone(); 3]
         );
+
+        // A slot outside the child's first nibble still needs the branch to prove absence.
+        let other = multiproof.account_proof(Address::ZERO, &[B256::with_last_byte(1)]).unwrap();
+        assert_eq!(other.storage_proofs[0].proof, proof.storage_proofs[0].proof);
     }
 
     #[test]
