@@ -1586,20 +1586,25 @@ mod tests {
         assert_eq!(fetcher.pending[&hash].declined.map(|declined| declined.bytes), Some(charged));
 
         // Both are dropped, and can't supply the retry when they announce it, even without
-        // cells, or send it again.
+        // cells or after reconnecting, or send it again.
         let without_cells = NewPooledTransactionHashes72 {
             types: vec![EIP4844_TX_TYPE_ID],
             sizes: vec![1_000],
             hashes: vec![hash],
             cell_mask: None,
         };
-        for mut announcement in [
-            announcement(&[hash], BlobCellMask::ALL),
-            TransactionAnnouncement::from_message(&without_cells.into(), &mut Default::default())
+        for id in [ids[0], ids[1]] {
+            for mut announcement in [
+                announcement(&[hash], BlobCellMask::ALL),
+                TransactionAnnouncement::from_message(
+                    &without_cells.clone().into(),
+                    &mut Default::default(),
+                )
                 .unwrap(),
-        ] {
-            fetcher.on_announcement(ids[1], &mut announcement);
-            assert!(announcement.is_empty());
+            ] {
+                fetcher.on_announcement(id, &mut announcement);
+                assert!(announcement.is_empty());
+            }
         }
         assert!(fetcher.body(ids[1], tx.clone()));
         assert_eq!(fetcher.pending[&hash].tx.bytes(), 0);
