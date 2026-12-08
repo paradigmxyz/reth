@@ -2387,7 +2387,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn storage_only_block_range_reuses_db_allocation() -> eyre::Result<()> {
         let (factory, writer) =
             create_test_provider_factory_with_in_memory_state_writer(MAINNET.clone());
