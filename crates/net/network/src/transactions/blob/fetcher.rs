@@ -378,24 +378,25 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
 
     /// Advances requests and checks, and sends new requests to `peers`.
     ///
-    /// Returns the cell checks that finished, see [`Checked`].
+    /// Returns the checks that finished: each transaction whose cells passed with the peer that
+    /// sent its body, or a body's sender whose own cells failed.
     pub(crate) fn poll<N: NetworkPrimitives>(
         &mut self,
         cx: &mut Context<'_>,
         peers: &HashMap<PeerId, PeerMetadata<N>, FbBuildHasher<64>>,
-    ) -> Poll<Checked<T>> {
-        let mut checked = Checked { verified: Vec::new(), invalid: Vec::new() };
+    ) -> Poll<Vec<Result<(PeerId, T), PeerId>>> {
+        let mut checked = Vec::new();
         while let Poll::Ready(Some((hash, result))) = self.verifications.poll_next_unpin(cx) {
             match result {
                 Ok(tx) => {
                     self.remove(&hash);
                     self.metrics.verified.increment(1);
-                    checked.verified.push(tx);
+                    checked.push(Ok(tx));
                 }
                 Err((bytes, invalid)) => {
                     self.metrics.invalid.increment(1);
                     self.on_failed_check(hash, bytes);
-                    checked.invalid.extend(invalid);
+                    checked.extend(invalid.map(Err));
                 }
             }
         }
@@ -426,7 +427,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 cx.waker().wake_by_ref();
             }
         }
-        if checked.verified.is_empty() && checked.invalid.is_empty() {
+        if checked.is_empty() {
             Poll::Pending
         } else {
             Poll::Ready(checked)
@@ -750,15 +751,6 @@ fn release<T: PoolTransaction>(
     }
 }
 
-/// The cell checks that finished in one [`BlobFetcher::poll`].
-#[derive(Debug)]
-pub(crate) struct Checked<T> {
-    /// Transactions whose cells passed, with the peer that sent each body.
-    pub(crate) verified: Vec<(PeerId, T)>,
-    /// Peers whose cells failed against their own body.
-    pub(crate) invalid: Vec<PeerId>,
-}
-
 // A transaction whose cells are being fetched.
 #[derive(Debug)]
 struct Pending<T> {
@@ -1004,7 +996,9 @@ mod tests {
         )
         .await
         .unwrap()
-        .verified
+        .into_iter()
+        .map(Result::unwrap)
+        .collect()
     }
 
     // Polls until the pending checks finish, expecting no transaction to pass.
@@ -1014,7 +1008,7 @@ mod tests {
                 if let Poll::Ready(checked) =
                     std::future::poll_fn(|cx| Poll::Ready(fetcher.poll(cx, peers))).await
                 {
-                    assert!(checked.verified.is_empty());
+                    assert!(checked.iter().all(Result::is_err));
                 }
                 tokio::task::yield_now().await;
             }

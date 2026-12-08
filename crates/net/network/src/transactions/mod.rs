@@ -1858,16 +1858,23 @@ where
             |event| this.on_fetch_event(event),
         );
 
-        // Import blob transactions whose cells passed their check. Peers sending invalid cells
-        // must be disconnected, see <https://github.com/ethereum/devp2p/blob/master/caps/eth.md#cells-0x15>,
-        // but only a body's sender failing its own proofs is certainly at fault.
+        // Import blob transactions whose cells passed their check.
         if this.has_capacity_for_pending_pool_imports() &&
             let Poll::Ready(checked) = this.blob_fetcher.poll(cx, &this.peers)
         {
-            for peer_id in checked.invalid {
-                this.disconnect_for_breach(peer_id, ReputationChangeKind::BadTransactions);
+            let mut verified = Vec::with_capacity(checked.len());
+            for result in checked {
+                match result {
+                    Ok(tx) => verified.push(tx),
+                    // Peers sending invalid cells must be disconnected, see
+                    // <https://github.com/ethereum/devp2p/blob/master/caps/eth.md#cells-0x15>, but
+                    // only a body's sender failing its own proofs is certainly at fault.
+                    Err(peer_id) => {
+                        this.disconnect_for_breach(peer_id, ReputationChangeKind::BadTransactions)
+                    }
+                }
             }
-            this.import_verified_blob_transactions(checked.verified);
+            this.import_verified_blob_transactions(verified);
         }
         // Bodies that had no room in the cell fetcher are fetched again once they have.
         for (peer_id, tx) in this.blob_fetcher.poll_refetches(cx) {
