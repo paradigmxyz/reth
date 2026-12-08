@@ -5,6 +5,7 @@ use std::{
 
 use reth_chainspec::MAINNET;
 use reth_discv4::{Discv4Config, NatResolver, DEFAULT_DISCOVERY_ADDR};
+use reth_eth_wire::{errors::P2PHandshakeError, HelloMessageWithProtocols, ProtocolVersion};
 use reth_network::{
     config::rng_secret_key,
     error::{NetworkError, ServiceKind},
@@ -182,4 +183,27 @@ async fn test_node_record_address_with_nat_disable_discovery() {
     let record = network.handle().local_node_record();
 
     assert_eq!(record.address, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_unsupported_protocol_version() {
+    let builder = NetworkConfigBuilder::eth(rng_secret_key(), Runtime::test())
+        .disable_discovery()
+        .listener_port(0);
+    let hello = HelloMessageWithProtocols::builder(builder.get_peer_id())
+        .protocol_version(ProtocolVersion::V4)
+        .build();
+    let config = builder.hello_message(hello).build(NoopProvider::default());
+
+    // A hello below v5 is rejected before the network starts dialing peers.
+    let err = NetworkManager::new(config).await.err().unwrap();
+    assert!(
+        matches!(
+            err,
+            NetworkError::InvalidHello(P2PHandshakeError::UnsupportedLocalProtocolVersion(
+                ProtocolVersion::V4
+            ))
+        ),
+        "{err:?}"
+    );
 }

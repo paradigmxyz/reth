@@ -1,6 +1,6 @@
 //! Shared blob cell custody state.
 
-use alloy_primitives::B128;
+use alloy_eips::eip7594::BlobCellMask;
 use std::sync::{
     atomic::{AtomicU64, AtomicU8, Ordering},
     Arc,
@@ -25,36 +25,29 @@ impl CellCustody {
     /// Reads are intentionally cheap and eventually consistent. Concurrent custom-to-custom
     /// updates may briefly expose an in-flight bitmap, which is acceptable because custody is only
     /// used to steer future sampling requests.
-    pub fn get(&self) -> B128 {
+    pub fn get(&self) -> BlobCellMask {
         match self.inner.state.load(Ordering::Relaxed) {
-            CELL_CUSTODY_NONE => B128::from(0u128),
-            CELL_CUSTODY_FULL => B128::from(u128::MAX),
+            CELL_CUSTODY_NONE => BlobCellMask::default(),
+            CELL_CUSTODY_FULL => BlobCellMask::ALL,
             _ => {
                 let high = self.inner.high.load(Ordering::Relaxed) as u128;
                 let low = self.inner.low.load(Ordering::Relaxed) as u128;
-
-                B128::from((high << 64) | low)
+                BlobCellMask::from_bits((high << 64) | low)
             }
         }
     }
 
     /// Updates the blob cell custody bitmap.
-    pub fn set(&self, custody_columns: B128) {
-        let custody_columns = u128::from(custody_columns);
-        match custody_columns {
+    pub fn set(&self, custody_columns: BlobCellMask) {
+        match custody_columns.bits() {
             0 => self.inner.state.store(CELL_CUSTODY_NONE, Ordering::Relaxed),
             u128::MAX => self.inner.state.store(CELL_CUSTODY_FULL, Ordering::Relaxed),
-            _ => {
+            custody_columns => {
                 self.inner.high.store((custody_columns >> 64) as u64, Ordering::Relaxed);
                 self.inner.low.store(custody_columns as u64, Ordering::Relaxed);
                 self.inner.state.store(CELL_CUSTODY_CUSTOM, Ordering::Relaxed);
             }
         }
-    }
-
-    /// Updates the custody bitmap from the Engine API's little-endian bitvector encoding.
-    pub fn set_from_engine_api(&self, custody_columns: B128) {
-        self.set(B128::from(u128::from_le_bytes(custody_columns.into())));
     }
 }
 
@@ -74,10 +67,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sets_engine_api_bitvector_as_numeric_mask() {
+    fn stores_empty_full_and_partial_masks() {
         let custody = CellCustody::default();
-        custody.set_from_engine_api(B128::from(0b1010u128.to_le_bytes()));
-
-        assert_eq!(custody.get(), B128::from(0b1010u128));
+        for mask in [BlobCellMask::from_bits(0b1010), BlobCellMask::ALL, BlobCellMask::default()] {
+            custody.set(mask);
+            assert_eq!(custody.get(), mask);
+        }
     }
 }

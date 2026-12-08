@@ -42,7 +42,10 @@ use crate::{
 use futures::{Future, StreamExt};
 use parking_lot::Mutex;
 use reth_chainspec::EnrForkIdEntry;
-use reth_eth_wire::{DisconnectReason, EthNetworkPrimitives, NetworkPrimitives};
+use reth_eth_wire::{
+    errors::P2PHandshakeError, DisconnectReason, EthNetworkPrimitives, NetworkPrimitives,
+    ProtocolVersion,
+};
 use reth_fs_util::{self as fs, FsPathError};
 use reth_metrics::common::mpsc::MemoryBoundedSender;
 use reth_network_api::{
@@ -212,6 +215,13 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
         &self.handle
     }
 
+    #[cfg(test)]
+    pub(crate) fn try_recv_handle_message(
+        &mut self,
+    ) -> Result<NetworkHandleMessage<N>, mpsc::error::TryRecvError> {
+        self.from_handle_rx.as_mut().try_recv()
+    }
+
     /// Returns the secret key used for authenticating sessions.
     pub const fn secret_key(&self) -> SecretKey {
         self.swarm.sessions().secret_key()
@@ -264,6 +274,15 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             p2p_max_payload_size,
             required_block_hashes,
         } = config;
+
+        // Sessions always compress with snappy, which needs `p2p` version 5 (EIP-706), so a lower
+        // version fails here instead of on every dial.
+        if hello_message.protocol_version < ProtocolVersion::V5 {
+            return Err(P2PHandshakeError::UnsupportedLocalProtocolVersion(
+                hello_message.protocol_version,
+            )
+            .into())
+        }
 
         let peers_manager = PeersManager::new(peers_config);
         let peers_handle = peers_manager.handle();
@@ -740,6 +759,15 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             }
             NetworkHandleMessage::DisconnectPeer(peer_id, reason) => {
                 self.swarm.sessions_mut().disconnect(peer_id, reason);
+            }
+            NetworkHandleMessage::DisconnectSession(requests, reason) => {
+                let peer_id = *requests.peer_id();
+                // A reconnect gets a fresh request channel even when the peer ID stays the same.
+                if self.swarm.state().session_requests(&peer_id).is_some_and(|active| {
+                    active.to_session_tx.same_channel(&requests.to_session_tx)
+                }) {
+                    self.swarm.sessions().disconnect(peer_id, Some(reason));
+                }
             }
             NetworkHandleMessage::BanPeer(peer_id) => {
                 self.swarm.peers_mut().ban_peer_by_admin(peer_id);
@@ -1220,6 +1248,7 @@ mod tests {
     use crate::{NetworkConfigBuilder, PeersConfig, SessionsConfig};
     use futures::{future::poll_fn, task::noop_waker_ref};
     use metrics::{atomics::AtomicU64, Gauge};
+    use reth_network_api::NetworkEventListenerProvider;
     use reth_network_types::{PeerAddr, PeerKind, SessionLimits};
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
@@ -1383,5 +1412,89 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(f64::from_bits(total_pending.load(Ordering::Relaxed)), 0.0);
+    }
+
+    #[tokio::test]
+    async fn queued_disconnect_only_closes_its_target_session() {
+        let config = || {
+            NetworkConfigBuilder::<EthNetworkPrimitives>::new(
+                SecretKey::new(&mut rand::rng()),
+                Runtime::test(),
+            )
+            .disable_discovery()
+            .listener_addr("127.0.0.1:0".parse().unwrap())
+            .peer_config(PeersConfig {
+                incoming_ip_throttle_duration: Duration::ZERO,
+                ..PeersConfig::test()
+            })
+            .build(NoopProvider::default())
+        };
+        let mut local = NetworkManager::new(config()).await.unwrap();
+        let mut remote = NetworkManager::new(config()).await.unwrap();
+        let local_peer = *local.peer_id();
+        let remote_peer = *remote.peer_id();
+
+        let mut queued_disconnect = None;
+        for connected in [true, false, true] {
+            if connected {
+                remote.swarm.sessions_mut().dial_outbound(local.local_addr(), local_peer);
+            } else {
+                let requests = local.swarm.state().session_requests(&remote_peer).unwrap();
+                local.handle().send_message(NetworkHandleMessage::DisconnectSession(
+                    requests.clone(),
+                    DisconnectReason::ProtocolBreach,
+                ));
+                // Pause command handling until the remote has reconnected under the same ID.
+                let Poll::Ready(Some(command)) = futures::poll!(local.from_handle_rx.next()) else {
+                    panic!("expected a queued disconnect")
+                };
+                queued_disconnect = Some(command);
+                local.swarm.sessions().disconnect(remote_peer, None);
+            }
+
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                poll_fn(|cx| {
+                    assert!(Pin::new(&mut local).poll(cx).is_pending());
+                    assert!(Pin::new(&mut remote).poll(cx).is_pending());
+                    if local.swarm.state().session_requests(&remote_peer).is_some() == connected &&
+                        remote.swarm.state().session_requests(&local_peer).is_some() == connected
+                    {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }),
+            )
+            .await
+            .expect("both managers must observe the connection change");
+        }
+
+        let mut events = remote.handle().event_listener();
+        local.on_handle_message(queued_disconnect.unwrap());
+        let requests = local.swarm.state().session_requests(&remote_peer).unwrap();
+        // A distinct reason distinguishes this disconnect from the stale one.
+        local.handle().send_message(NetworkHandleMessage::DisconnectSession(
+            requests.clone(),
+            DisconnectReason::DisconnectRequested,
+        ));
+
+        let closed = tokio::time::timeout(
+            Duration::from_secs(5),
+            poll_fn(|cx| {
+                assert!(Pin::new(&mut local).poll(cx).is_pending());
+                assert!(Pin::new(&mut remote).poll(cx).is_pending());
+                while let Some(event) = std::task::ready!(events.poll_next_unpin(cx)) {
+                    if let NetworkEvent::Peer(PeerEvent::SessionClosed { peer_id, reason }) = event
+                    {
+                        return Poll::Ready((peer_id, reason))
+                    }
+                }
+                panic!("network events closed")
+            }),
+        )
+        .await
+        .expect("the replacement session must close only for its own disconnect");
+        assert_eq!(closed, (local_peer, Some(DisconnectReason::DisconnectRequested)));
     }
 }

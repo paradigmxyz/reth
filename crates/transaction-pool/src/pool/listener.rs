@@ -131,14 +131,7 @@ impl<T: PoolTransaction> PoolEventBroadcast<T> {
     pub fn subscribe(&mut self, tx_hash: TxHash) -> TransactionEvents {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
 
-        match self.broadcasters_by_hash.entry(tx_hash) {
-            Entry::Occupied(mut entry) => {
-                entry.get_mut().senders.push(tx);
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(PoolEventBroadcaster { senders: vec![tx] });
-            }
-        };
+        self.subscribe_with_sender(tx_hash, tx);
         TransactionEvents { hash: tx_hash, events: rx }
     }
 
@@ -216,6 +209,22 @@ impl<T: PoolTransaction> PoolEventBroadcast<T> {
             TransactionEvent::Mined(block_hash),
             FullTransactionEvent::Mined { tx_hash: *tx, block_hash },
         );
+    }
+
+    /// Registers an existing channel for the given transaction hash.
+    pub(super) fn subscribe_with_sender(
+        &mut self,
+        tx_hash: TxHash,
+        sender: UnboundedSender<TransactionEvent>,
+    ) {
+        match self.broadcasters_by_hash.entry(tx_hash) {
+            Entry::Occupied(mut entry) => {
+                entry.get_mut().senders.push(sender);
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(PoolEventBroadcaster { senders: vec![sender] });
+            }
+        }
     }
 }
 

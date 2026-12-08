@@ -287,6 +287,9 @@ where
     persistence_state: PersistenceState,
     /// Flag indicating the state of the node's backfill synchronization process.
     backfill_sync_state: BackfillSyncState,
+    /// Set only while a run that catches lagging stages up to an unwind target is pending or
+    /// active. That run must keep its target, so forkchoice updates do not move it.
+    backfill_repair: bool,
     /// Changes the state of the canonical chain that isn't persisted yet: its executed blocks,
     /// its chain info, and the notifications it sends.
     ///
@@ -332,6 +335,7 @@ where
             .field("persistence", &self.persistence)
             .field("persistence_state", &self.persistence_state)
             .field("backfill_sync_state", &self.backfill_sync_state)
+            .field("backfill_repair", &self.backfill_repair)
             .field("canonical_in_memory_state_writer", &self.canonical_in_memory_state_writer)
             .field("payload_builder", &self.payload_builder)
             .field("config", &self.config)
@@ -396,6 +400,7 @@ where
             persistence,
             persistence_state,
             backfill_sync_state: BackfillSyncState::Idle,
+            backfill_repair: false,
             state,
             canonical_in_memory_state_writer,
             payload_builder,
@@ -910,6 +915,9 @@ where
                 if let Some(event) = self.on_downloaded(blocks)? {
                     self.on_tree_event(event)?;
                 }
+            }
+            FromEngine::StartNumberMismatch(mismatch) => {
+                self.on_start_number_mismatch(mismatch.header)
             }
         }
         Ok(ops::ControlFlow::Continue(()))
