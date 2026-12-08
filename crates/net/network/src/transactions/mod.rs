@@ -2660,7 +2660,7 @@ mod tests {
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
-        blobstore::{BlobStore, InMemoryBlobStore, DATA_COLUMNS},
+        blobstore::{BlobStore, InMemoryBlobStore},
         error::{Eip4844PoolTransactionError, InvalidPoolTransactionError, PoolError},
         identifier::SenderIdentifiers,
         test_utils::{
@@ -2834,7 +2834,7 @@ mod tests {
                 panic!("expected a GetCells request")
             };
             let requested = request.cell_mask(0).unwrap();
-            if requested != DATA_COLUMNS {
+            if requested != BlobCellMask::DATA_COLUMNS {
                 // The custody columns and the sample's extra column.
                 assert_eq!(requested.count(), custody.count() + 1);
                 assert!(custody.is_subset_of(requested));
