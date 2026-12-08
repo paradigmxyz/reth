@@ -2668,6 +2668,7 @@ mod tests {
             blob_tx_without_blobs, testing_pool, MockTransaction, MockTransactionFactory,
             OkValidator, TestPool, TransactionGenerator,
         },
+        validate::DEFAULT_MAX_TX_INPUT_BYTES,
         CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin, ValidPoolTransaction,
     };
     use secp256k1::SecretKey;
@@ -2844,6 +2845,69 @@ mod tests {
             manager.blob_fetcher.remove(&hash);
         }
         panic!("never sampled")
+    }
+
+    #[tokio::test]
+    async fn blob_fetcher_keeps_bodies_within_the_configured_input_limit() {
+        let (_, cells) = blob_tx_without_blobs(1);
+        let tx = TxEip4844 {
+            blob_versioned_hashes: cells.versioned_hashes().collect(),
+            input: vec![0; DEFAULT_MAX_TX_INPUT_BYTES + 1].into(),
+            ..Default::default()
+        };
+        let tx = TxEip4844WithSidecar { tx, sidecar: cells.without_blobs().into() }
+            .into_signed(Signature::test_signature());
+        let tx = EthPooledTransaction::from_pooled(
+            PooledTransactionVariant::Eip4844(tx).try_into_recovered().unwrap(),
+        );
+        let msg = NewPooledTransactionHashes::Eth72(NewPooledTransactionHashes72 {
+            types: vec![EIP4844_TX_TYPE_ID],
+            sizes: vec![tx.encoded_length()],
+            hashes: vec![*tx.hash()],
+            cell_mask: Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
+        });
+        let peer_id = PeerId::repeat_byte(1);
+        let raised = TransactionsManagerConfig {
+            max_tx_input_bytes: 2 * DEFAULT_MAX_TX_INPUT_BYTES,
+            ..Default::default()
+        };
+
+        // The body's input is one byte over the default limit, so only the raised one keeps it.
+        for (config, kept) in [(TransactionsManagerConfig::default(), false), (raised, true)] {
+            let network_config =
+                NetworkConfigBuilder::new(SecretKey::new(&mut rand::rng()), Runtime::test())
+                    .listener_port(0)
+                    .disable_discovery()
+                    .build(NoopProvider::default());
+            let pool = Pool::new(
+                OkValidator::default(),
+                CoinbaseTipOrdering::default(),
+                InMemoryBlobStore::default(),
+                Default::default(),
+            );
+            let (_handle, _network, mut manager, _) = NetworkManager::new(network_config)
+                .await
+                .unwrap()
+                .into_builder()
+                .transactions(pool, config)
+                .split_with_handle();
+            let (peer, mut rx) = new_mock_session(peer_id, EthVersion::Eth72);
+            manager.peers.insert(peer_id, peer);
+            let mut announcement =
+                TransactionAnnouncement::from_message(&msg, &mut B256Set::default()).unwrap();
+            manager.blob_fetcher.on_announcement(peer_id, &mut announcement);
+            assert!(manager.blob_fetcher.body(peer_id, tx.clone()));
+            let mut cx = Context::from_waker(noop_waker_ref());
+            assert!(manager.blob_fetcher.poll(&mut cx, &manager.peers).is_pending());
+
+            // A kept body has its cells fetched.
+            let requested = match rx.try_recv() {
+                Ok(PeerRequest::GetCells { request, .. }) => request.hashes,
+                Ok(request) => panic!("unexpected request {request:?}"),
+                Err(_) => Vec::new(),
+            };
+            assert_eq!(requested, if kept { vec![*tx.hash()] } else { Vec::new() });
+        }
     }
 
     fn valid_eth_pool_transaction(
