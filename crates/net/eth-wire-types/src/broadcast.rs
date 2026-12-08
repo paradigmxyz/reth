@@ -793,11 +793,11 @@ pub struct NewPooledTransactionHashes72 {
     pub sizes: Vec<usize>,
     /// Transaction hashes for new transactions that have appeared on the network.
     pub hashes: Vec<B256>,
-    /// Cell availability mask for type 3 (blob) transactions announced by this message.
+    /// Cell availability mask for blob-carrying transactions announced by this message.
     ///
     /// Per [EIP-8070](https://eips.ethereum.org/EIPS/eip-8070), this is a `B_16`
     /// bitarray over `CELLS_PER_EXT_BLOB`; bit `i` is set when the announcer has column
-    /// `i` available for every type 3 transaction in the message.
+    /// `i` available for every blob-carrying transaction in the message.
     ///
     /// On the wire this field is always encoded as a 16 byte string, zero-filled when no
     /// type 3 transactions are announced: go-ethereum decodes the mask into a fixed
@@ -878,7 +878,7 @@ impl NewPooledTransactionHashes72 {
         self.hashes.push(*tx.tx_hash());
         self.sizes.push(tx.encode_2718_len());
         self.types.push(tx.ty());
-        if tx.is_eip4844() {
+        if !tx.is_broadcastable_in_full() {
             self.cell_mask = Some(Self::ALL_CELLS_MASK);
         }
     }

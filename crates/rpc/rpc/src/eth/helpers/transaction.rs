@@ -128,13 +128,16 @@ mod tests {
 
     use super::*;
     use crate::eth::helpers::{signer::DevSigner, types::EthRpcConverter};
-    use alloy_consensus::{BlobTransactionSidecar, Block, Header, Transaction};
+    use alloy_consensus::{BlobTransactionSidecar, Block, Header, Transaction, TxEip8141};
     use alloy_eips::{
         eip2718::Encodable2718,
         eip4844::{Blob, Bytes48},
+        eip8141::{Frame, FrameAddress, FrameLimits, FrameMode},
     };
     use alloy_primitives::{bytes, map::AddressMap, Address, Bytes, Signature, U256};
-    use alloy_rpc_types_eth::request::TransactionRequest;
+    use alloy_rpc_types_eth::{
+        request::TransactionRequest, state::EvmOverrides, BlockOverrides, FrameRequest,
+    };
     use reth_chainspec::{ChainSpec, ChainSpecBuilder};
     use reth_ethereum_primitives::TransactionSigned;
     use reth_evm::SenderRecoveryCache;
@@ -145,7 +148,11 @@ mod tests {
         test_utils::{ExtendedAccount, MockEthProvider},
         ChainSpecProvider,
     };
-    use reth_rpc_eth_api::{helpers::SpawnBlocking, node::RpcNodeCoreAdapter};
+    use reth_rpc_eth_api::{
+        helpers::{EthCall, SpawnBlocking},
+        node::RpcNodeCoreAdapter,
+    };
+    use reth_rpc_eth_types::GasCap;
     use reth_transaction_pool::{
         test_utils::{testing_pool, TestPool, TransactionGenerator},
         PoolPooledTx, TransactionOrigin, TransactionPool,
@@ -178,19 +185,19 @@ mod tests {
         RpcNodeCoreAdapter<MockEthProvider, TestPool, NoopNetwork, EthEvmConfig>,
         EthRpcConverter<ChainSpec>,
     > {
-        mock_eth_api_builder(accounts)
+        mock_eth_api_builder(accounts, ChainSpecBuilder::mainnet().cancun_activated().build())
             .send_raw_transaction_sync_timeout(send_raw_transaction_sync_timeout)
             .build()
     }
 
     fn mock_eth_api_builder(
         accounts: AddressMap<ExtendedAccount>,
+        chain_spec: ChainSpec,
     ) -> crate::EthApiBuilder<
         RpcNodeCoreAdapter<MockEthProvider, TestPool, NoopNetwork, EthEvmConfig>,
         EthRpcConverter<ChainSpec>,
     > {
-        let mock_provider = MockEthProvider::default()
-            .with_chain_spec(ChainSpecBuilder::mainnet().cancun_activated().build());
+        let mock_provider = MockEthProvider::default().with_chain_spec(chain_spec);
         mock_provider.extend_accounts(accounts);
 
         let evm_config = EthEvmConfig::new(mock_provider.chain_spec());
@@ -203,13 +210,44 @@ mod tests {
             excess_blob_gas: Some(0),
             base_fee_per_gas: Some(1000000000),
             blob_gas_used: Some(0),
+            parent_beacon_block_root: Some(B256::ZERO),
+            slot_number: mock_provider.chain_spec().is_bogota_active_at_timestamp(1).then_some(1),
             ..Default::default()
         };
 
-        let genesis_hash = B256::ZERO;
+        let genesis_hash = genesis_header.hash_slow();
         mock_provider.add_block(genesis_hash, Block::new(genesis_header, Default::default()));
 
         EthApi::builder(mock_provider, pool, NoopNetwork::default(), evm_config)
+    }
+
+    fn mock_frame_eth_api(
+        accounts: AddressMap<ExtendedAccount>,
+    ) -> EthApi<
+        RpcNodeCoreAdapter<MockEthProvider, TestPool, NoopNetwork, EthEvmConfig>,
+        EthRpcConverter<ChainSpec>,
+    > {
+        mock_eth_api_builder(accounts, ChainSpecBuilder::mainnet().bogota_activated().build())
+            .send_raw_transaction_sync_timeout(Duration::from_secs(30))
+            .build()
+    }
+
+    fn proof_frame(sender: Address, witness: &[u8]) -> Frame {
+        let mut data = vec![0; 12];
+        data.extend_from_slice(sender.as_slice());
+        data.extend_from_slice(&[0; 32]);
+        data.extend_from_slice(witness);
+        Frame {
+            mode: FrameMode::Proof,
+            target: alloy_eips::eip8141::SECP256K1_VERIFIER.into(),
+            data: data.into(),
+            limits: FrameLimits { execution: 3100, state: 0 },
+            ..Default::default()
+        }
+    }
+
+    fn proof_request(sender: Address, witness: &[u8]) -> serde_json::Value {
+        serde_json::to_value(FrameRequest::from(proof_frame(sender, witness))).unwrap()
     }
 
     fn raw_transfer_tx() -> Bytes {
@@ -220,9 +258,12 @@ mod tests {
     #[tokio::test]
     async fn raw_transaction_recovery_shares_sender_cache() {
         let cache = SenderRecoveryCache::new(16);
-        let eth_api = mock_eth_api_builder(Default::default())
-            .sender_recovery_cache(Some(cache.clone()))
-            .build();
+        let eth_api = mock_eth_api_builder(
+            Default::default(),
+            ChainSpecBuilder::mainnet().cancun_activated().build(),
+        )
+        .sender_recovery_cache(Some(cache.clone()))
+        .build();
         let mut generator = TransactionGenerator::new(rand::rng());
 
         for (transaction, warm_cache) in [
@@ -254,9 +295,12 @@ mod tests {
         let raw = raw_transfer_tx();
         for enabled in [false, true] {
             let cache = SenderRecoveryCache::new(16);
-            let eth_api = mock_eth_api_builder(Default::default())
-                .sender_recovery_cache(enabled.then(|| cache.clone()))
-                .build();
+            let eth_api = mock_eth_api_builder(
+                Default::default(),
+                ChainSpecBuilder::mainnet().cancun_activated().build(),
+            )
+            .sender_recovery_cache(enabled.then(|| cache.clone()))
+            .build();
 
             // MockTransaction's raw hooks retain the input length instead of its in-memory size.
             for _ in 0..2 {
@@ -278,9 +322,12 @@ mod tests {
 
         for enabled in [false, true] {
             let cache = SenderRecoveryCache::new(16);
-            let eth_api = mock_eth_api_builder(Default::default())
-                .sender_recovery_cache(enabled.then(|| cache.clone()))
-                .build();
+            let eth_api = mock_eth_api_builder(
+                Default::default(),
+                ChainSpecBuilder::mainnet().cancun_activated().build(),
+            )
+            .sender_recovery_cache(enabled.then(|| cache.clone()))
+            .build();
             let valid = eth_api.recover_raw_pool_transaction(&raw_transfer_tx()).unwrap();
             assert_eq!(cache.get(valid.hash()), enabled.then_some(valid.sender()));
             for (raw, expected) in [
@@ -688,6 +735,384 @@ mod tests {
             eth_api.fill_transaction(tx_req).await.expect("fill_transaction should succeed");
 
         assert_eq!(filled.tx.nonce(), nonce);
+    }
+
+    #[tokio::test]
+    async fn fill_frame_transaction_preserves_frame_limits() {
+        let address = Address::random();
+        let nonce = 42u64;
+        let limits = FrameLimits { execution: 45_000, state: 7_000 };
+        let accounts = AddressMap::from_iter([(
+            address,
+            ExtendedAccount::new(nonce, U256::from(10_000_000_000_000_000_000u64)),
+        )]);
+        let eth_api = mock_frame_eth_api(accounts);
+
+        let tx_req = TransactionRequest {
+            from: Some(address),
+            transaction_type: Some(0x06),
+            frames: Some(vec![Frame { limits, ..Default::default() }.into()]),
+            ..Default::default()
+        };
+
+        let filled = eth_api.fill_transaction(tx_req).await.expect("frame fill should succeed");
+        let frame_tx = filled.tx.frame_transaction().expect("filled transaction should be a frame");
+
+        assert_eq!(frame_tx.sender, address);
+        assert_eq!(frame_tx.nonce, nonce);
+        assert_eq!(frame_tx.nonce_keys, Some(vec![]));
+        assert_eq!(frame_tx.chain_id, 1);
+        assert_eq!(frame_tx.frames[0].limits, limits);
+        assert_eq!(frame_tx.frames.len(), 1);
+        assert_eq!(filled.tx.gas_limit(), frame_tx.calculate_gas_limit());
+    }
+
+    #[tokio::test]
+    async fn fill_frame_transaction_preserves_proof_placeholders() {
+        let address = Address::random();
+        let nonce = 42u64;
+        let limits = FrameLimits { execution: 45_000, state: 7_000 };
+        let accounts = AddressMap::from_iter([(
+            address,
+            ExtendedAccount::new(nonce, U256::from(10_000_000_000_000_000_000u64)),
+        )]);
+        let eth_api = mock_frame_eth_api(accounts);
+
+        let tx_req = TransactionRequest {
+            from: Some(address),
+            transaction_type: Some(0x06),
+            frames: Some(vec![
+                proof_frame(address, &[]).into(),
+                Frame { limits, ..Default::default() }.into(),
+            ]),
+            ..Default::default()
+        };
+
+        let filled = eth_api.fill_transaction(tx_req).await.expect("frame fill should succeed");
+        let frame_tx = filled.tx.frame_transaction().expect("filled transaction should be a frame");
+
+        assert_eq!(frame_tx.sender, address);
+        assert_eq!(frame_tx.nonce, nonce);
+        assert_eq!(frame_tx.nonce_keys, Some(vec![]));
+        assert_eq!(frame_tx.chain_id, 1);
+        assert_eq!(frame_tx.frames[1].limits, limits);
+        assert_eq!(frame_tx.frames.len(), 2);
+        assert!(frame_tx.frames[0].proof().unwrap().proof.is_empty());
+        let mut completed = frame_tx.clone();
+        completed.frames[0] = proof_frame(address, &[0; 65]);
+        let fee_rate = U256::from(2_000_000_000u64) + frame_tx.fees.max_priority_fee_per_gas;
+        assert!(frame_tx.fees.max_fee >= U256::from(completed.gas_limit()) * fee_rate);
+        let json = serde_json::to_value(&filled).unwrap();
+        assert!(json["tx"].get("signatures").is_none());
+        assert_eq!(frame_tx.frames[0].data.len(), 64);
+        assert_eq!(filled.tx.gas_limit(), frame_tx.calculate_gas_limit());
+    }
+
+    #[tokio::test]
+    async fn fill_frame_transaction_estimates_missing_limits_and_preserves_zero() {
+        let address = Address::random();
+        let accounts = AddressMap::from_iter([(
+            address,
+            ExtendedAccount::new(0, U256::from(10_000_000_000_000_000_000u64)),
+        )]);
+        let api = mock_frame_eth_api(accounts);
+        for state in [None, Some("0x0")] {
+            let mut frame = serde_json::json!({"mode":"0x1", "flags":"0x3", "data":"0x"});
+            if let Some(state) = state {
+                frame["stateGas"] = state.into();
+            }
+            let request: TransactionRequest = serde_json::from_value(serde_json::json!({
+                "type":"0x6", "from": address, "frames":[proof_request(address, &[]), frame]
+            }))
+            .unwrap();
+            let estimated = EthCall::estimate_gas_at(
+                &api,
+                request.clone(),
+                BlockId::latest(),
+                EvmOverrides::default(),
+            )
+            .await
+            .unwrap();
+            assert!(estimated > U256::ZERO);
+            EthCall::call(&api, request.clone(), Some(BlockId::latest()), EvmOverrides::default())
+                .await
+                .unwrap();
+            let filled = api.fill_transaction(request).await.unwrap();
+            let transaction = filled.tx.frame_transaction().unwrap();
+            assert!(transaction.frames[1].limits.execution > 0);
+            assert_eq!(transaction.frames[1].limits.state, 0);
+            assert!(transaction.frames[1].limits.execution < 100_000);
+        }
+    }
+
+    #[tokio::test]
+    async fn fill_frame_transaction_estimates_omitted_native_proof_gas() {
+        let sender = Address::repeat_byte(0x11);
+        let api = mock_frame_eth_api(AddressMap::from_iter([(
+            sender,
+            ExtendedAccount::new(0, U256::MAX),
+        )]));
+        let mut proof = proof_request(sender, &[]);
+        proof.as_object_mut().unwrap().remove("executionGas");
+        proof.as_object_mut().unwrap().remove("stateGas");
+        let request = serde_json::from_value(serde_json::json!({
+            "type":"0x6", "from":sender,
+            "frames":[proof, {"mode":"0x1", "flags":"0x3", "data":"0x"}]
+        }))
+        .unwrap();
+        let filled = api.fill_transaction(request).await.unwrap();
+        let frames = &filled.tx.frame_transaction().unwrap().frames;
+        assert!((3100..4000).contains(&frames[0].limits.execution));
+        assert_eq!(frames[0].limits.state, 0);
+        assert!(frames[1].limits.execution > 0);
+    }
+
+    #[tokio::test]
+    async fn fill_frame_transaction_uses_execution_budget_without_reserving_unused_state() {
+        let sender = Address::random();
+        let target = Address::random();
+        let cap = 120_000;
+        let accounts = AddressMap::from_iter([
+            (
+                sender,
+                ExtendedAccount::new(0, U256::MAX)
+                    .with_bytecode(bytes!("610bb85b60019003806003575060035f5faa00")),
+            ),
+            (target, ExtendedAccount::new(0, U256::ZERO).with_bytecode(bytes!("00"))),
+        ]);
+        let api =
+            mock_eth_api_builder(accounts, ChainSpecBuilder::mainnet().bogota_activated().build())
+                .gas_cap(GasCap(cap))
+                .build();
+        let request = TransactionRequest {
+            from: Some(sender),
+            frames: Some(vec![
+                FrameRequest { mode: FrameMode::Verify, flags: 3, ..Default::default() },
+                FrameRequest {
+                    mode: FrameMode::Default,
+                    target: target.into(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let filled = api.fill_transaction(request).await.unwrap();
+        let tx = filled.tx.frame_transaction().unwrap();
+        assert!(tx.frames[0].limits.execution > cap / 2);
+        assert!(tx.frames.iter().all(|frame| frame.limits.state == 0));
+        assert!(tx.calculate_gas_limit() <= cap);
+    }
+
+    #[tokio::test]
+    async fn fill_frame_transaction_preserves_state_between_frames() {
+        let sender = Address::random();
+        let target = Address::random();
+        let code = alloy_primitives::hex!("5f35156011575f546001146016575f5ffd5b60015f555b00");
+        let api = mock_frame_eth_api(AddressMap::from_iter([
+            (sender, ExtendedAccount::new(0, U256::from(10_000_000_000_000_000_000u64))),
+            (
+                target,
+                ExtendedAccount::new(0, U256::ZERO).with_bytecode(Bytes::copy_from_slice(&code)),
+            ),
+        ]));
+        let request = serde_json::from_value(serde_json::json!({
+            "type":"0x6", "from":sender,
+            "frames":[
+                proof_request(sender, &[]),
+                {"mode":"0x1", "flags":"0x3", "data":"0x"},
+                {"mode":"0x2", "target":target},
+                {"mode":"0x2", "target":target, "data":"0x0000000000000000000000000000000000000000000000000000000000000001"}
+            ]
+        })).unwrap();
+        let filled = api.fill_transaction(request).await.unwrap();
+        let frames = &filled.tx.frame_transaction().unwrap().frames;
+        assert!(frames[2].limits.state > 0);
+        assert_eq!(frames[3].limits.state, 0);
+        assert!(frames[2].limits.execution > 0);
+    }
+
+    #[tokio::test]
+    async fn fill_frame_limits_preserves_independent_block_budgets() {
+        let sender = Address::repeat_byte(0x11);
+        let target = Address::repeat_byte(0xbb);
+        let block_limit = 1_000_000;
+        let accounts = AddressMap::from_iter([(
+            sender,
+            ExtendedAccount::new(0, U256::MAX).with_bytecode(bytes!("60035f5faa00")),
+        )]);
+        let api = mock_frame_eth_api(accounts.clone());
+        let request = TransactionRequest {
+            from: Some(sender),
+            frames: Some(vec![
+                Frame {
+                    mode: FrameMode::Verify,
+                    flags: 3,
+                    limits: FrameLimits { execution: 20_000, state: 0 },
+                    ..Default::default()
+                }
+                .into(),
+                Frame {
+                    mode: FrameMode::Default,
+                    target: target.into(),
+                    limits: FrameLimits { execution: 500_000, state: 600_000 },
+                    ..Default::default()
+                }
+                .into(),
+                FrameRequest {
+                    mode: FrameMode::Default,
+                    target: target.into(),
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        let overrides = EvmOverrides {
+            block: Some(Box::new(BlockOverrides {
+                gas_limit: Some(block_limit),
+                base_fee: Some(U256::ONE),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let available_permits = api.blocking_io_task_guard().available_permits();
+        let estimated =
+            EthCall::estimate_gas_at(&api, request.clone(), BlockId::latest(), overrides.clone())
+                .await
+                .unwrap();
+        assert!(estimated > U256::from(block_limit));
+        assert_eq!(api.blocking_io_task_guard().available_permits(), available_permits);
+        for (execution, state, expected) in [
+            (block_limit, 600_000, "frame transaction exceeds the execution gas cap"),
+            (500_000, block_limit + 1, "frame transaction exceeds the state gas cap"),
+        ] {
+            let mut request = request.clone();
+            let frame = &mut request.frames.as_mut().unwrap()[1];
+            frame.execution_gas = Some(execution);
+            frame.state_gas = Some(state);
+            assert_eq!(
+                EthCall::estimate_gas_at(&api, request, BlockId::latest(), overrides.clone())
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+        }
+        let mut fee_capped = request.clone();
+        fee_capped.max_fee = Some(U256::from(block_limit));
+        assert_eq!(
+            EthCall::estimate_gas_at(&api, fee_capped, BlockId::latest(), overrides.clone())
+                .await
+                .unwrap_err()
+                .to_string(),
+            "frame transaction exceeds the gas cap"
+        );
+        let rpc_capped =
+            mock_eth_api_builder(accounts, ChainSpecBuilder::mainnet().bogota_activated().build())
+                .gas_cap(GasCap(block_limit))
+                .build();
+        assert_eq!(
+            EthCall::estimate_gas_at(
+                &rpc_capped,
+                request.clone(),
+                BlockId::latest(),
+                overrides.clone()
+            )
+            .await
+            .unwrap_err()
+            .to_string(),
+            "frame transaction exceeds the gas cap"
+        );
+        api.blocking_io_task_guard().close();
+        assert!(matches!(
+            EthCall::estimate_gas_at(&api, request, BlockId::latest(), overrides).await,
+            Err(EthApiError::InternalEthError)
+        ));
+    }
+
+    #[tokio::test]
+    async fn fill_frame_transaction_rejects_missing_limits_with_supplied_proof() {
+        let address = Address::random();
+        let api = mock_frame_eth_api(AddressMap::from_iter([(
+            address,
+            ExtendedAccount::new(0, U256::MAX),
+        )]));
+        let request = serde_json::from_value(serde_json::json!({
+            "type":"0x6", "from":address, "frames":[proof_request(address, &[1]), {"mode":"0x1", "flags":"0x3", "data":"0x"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            api.fill_transaction(request).await.unwrap_err().to_string(),
+            "signed frame transactions must include nonceKeys before filling"
+        );
+    }
+
+    #[tokio::test]
+    async fn fill_frame_transaction_does_not_replace_explicit_zero_execution() {
+        let address = Address::random();
+        let api = mock_frame_eth_api(AddressMap::from_iter([(
+            address,
+            ExtendedAccount::new(0, U256::MAX),
+        )]));
+        let request = serde_json::from_value(serde_json::json!({
+            "type":"0x6", "from":address, "frames":[proof_request(address, &[]), {"mode":"0x1", "flags":"0x3", "data":"0x", "executionGas":"0x0"}]
+        })).unwrap();
+        assert!(matches!(
+            api.fill_transaction(request).await.unwrap_err(),
+            EthApiError::InvalidTransaction(
+                reth_rpc_eth_types::RpcInvalidTransactionError::FrameTransaction(
+                    evm2::registry::HandlerError::InvalidFrameTransaction(
+                        evm2::registry::FrameTransactionError::VerifyFrameFailed
+                    )
+                )
+            )
+        ));
+    }
+
+    #[tokio::test]
+    async fn estimate_frame_transaction_returns_derived_outer_limit() {
+        let address = Address::random();
+        let limits = FrameLimits { execution: 45_000, state: 7_000 };
+        let accounts = AddressMap::from_iter([(
+            address,
+            ExtendedAccount::new(0, U256::from(10_000_000_000_000_000_000u64))
+                .with_bytecode(Bytes::from_static(&[0x60, 0x03, 0x5f, 0x5f, 0xaa, 0x00])),
+        )]);
+        let eth_api = mock_frame_eth_api(accounts);
+        let tx_req = TransactionRequest {
+            from: Some(address),
+            transaction_type: Some(0x06),
+            // The outer RPC field must not override the canonical reservation derived from the
+            // frame execution and state limits.
+            gas: Some(1),
+            frames: Some(vec![Frame {
+                mode: FrameMode::Verify,
+                flags: 3,
+                target: FrameAddress::from(address),
+                limits,
+                ..Default::default()
+            }
+            .into()]),
+            ..Default::default()
+        };
+        let expected = eth_api
+            .converter()
+            .build_simulate_v1_transaction(TransactionRequest {
+                nonce: Some(0),
+                nonce_keys: Some(vec![]),
+                gas: None,
+                max_fee: Some(U256::MAX),
+                max_priority_fee_per_gas: Some(0),
+                ..tx_req.clone()
+            })
+            .expect("frame request should convert")
+            .gas_limit();
+
+        let estimated =
+            EthCall::estimate_gas_at(&eth_api, tx_req, BlockId::latest(), EvmOverrides::default())
+                .await
+                .expect("frame gas estimation should succeed");
+
+        assert_eq!(estimated, U256::from(expected));
     }
 
     #[tokio::test]

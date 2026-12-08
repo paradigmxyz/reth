@@ -21,7 +21,7 @@ use crate::transactions::{
     constants::tx_manager::MIN_BLOB_FETCH_PROBABILITY,
     PeerMetadata,
 };
-use alloy_consensus::constants::EIP4844_TX_TYPE_ID;
+use alloy_consensus::constants::{EIP4844_TX_TYPE_ID, EIP8141_TX_TYPE_ID};
 use alloy_eips::eip7594::BlobCellMask;
 use alloy_primitives::{
     map::{hash_map::Entry, B256Map, FbBuildHasher, HashMap},
@@ -172,9 +172,14 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     ) {
         let Some(mask) = announcement.cell_mask() else { return };
         let mask = BlobCellMask::new(mask);
-        announcement.retain(|tx| {
-            !tx.metadata.is_some_and(|metadata| metadata.tx_type == EIP4844_TX_TYPE_ID) ||
-                self.announce(tx.hash, peer, mask)
+        announcement.retain(|tx| match tx.metadata.map(|metadata| metadata.tx_type) {
+            Some(EIP4844_TX_TYPE_ID) => self.announce(tx.hash, peer, mask),
+            Some(EIP8141_TX_TYPE_ID) => {
+                // Its body determines whether a frame transaction actually carries blobs.
+                self.announce(tx.hash, peer, mask);
+                true
+            }
+            _ => true,
         });
     }
 
@@ -979,6 +984,32 @@ mod tests {
             cell_mask: Some(mask.to_b128()),
         };
         TransactionAnnouncement::from_message(&msg.into(), &mut Default::default()).unwrap()
+    }
+
+    #[test]
+    fn frame_announcements_start_cell_fetches() {
+        let hashes = [B256::random(), B256::random()];
+        let msg = NewPooledTransactionHashes72 {
+            types: vec![EIP4844_TX_TYPE_ID, EIP8141_TX_TYPE_ID],
+            sizes: vec![1_000; 2],
+            hashes: hashes.to_vec(),
+            cell_mask: Some(BlobCellMask::ALL.to_b128()),
+        };
+        for full in [false, true] {
+            let mut announcement =
+                TransactionAnnouncement::from_message(&msg.clone().into(), &mut Default::default())
+                    .unwrap();
+            let mut fetcher = BlobFetcher::<EthPooledTransaction>::new(CellCustody::default(), 100);
+            let peer = PeerId::random();
+            if full {
+                fetcher.added_by_peer.insert(peer, MAX_PENDING_PER_PEER);
+            }
+            fetcher.on_announcement(peer, &mut announcement);
+            assert_eq!(fetcher.pending.len(), if full { 0 } else { 2 });
+            // Capacity may decline known blobs, but must not suppress potentially blobless frames.
+            assert!(announcement.iter().any(|tx| tx.hash == hashes[1]));
+            assert_eq!(announcement.len(), if full { 1 } else { 2 });
+        }
     }
 
     #[tokio::test]

@@ -192,25 +192,43 @@ struct CellReply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_consensus::{
+        transaction::{Recovered, TxEip8141WithSidecar},
+        TxEip8141,
+    };
     use alloy_eips::{
         eip4844::Blob,
         eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant},
     };
+    use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_transaction_pool::{test_utils::blob_tx_without_blobs, EthPooledTransaction};
 
     #[test]
     fn body_and_cells_are_verified() {
         let (tx, cells) = blob_tx_without_blobs(1);
-        let peer = PeerId::random();
-        let mut unverified = UnverifiedBlobTx::default();
-        unverified.body(peer, tx, usize::MAX).unwrap();
-        assert!(!unverified.is_ready(DATA_COLUMNS));
-        let data = cells.matching_cells(DATA_COLUMNS).unwrap();
-        assert_eq!(unverified.cells(DATA_COLUMNS, data), Ok(()));
-        assert!(unverified.is_ready(DATA_COLUMNS));
-        let (sender, tx) = unverified.verify(DATA_COLUMNS).unwrap();
-        assert_eq!(sender, peer);
-        assert_eq!(tx.blob_cell_availability().unwrap().get(), DATA_COLUMNS);
+        let frame = TxEip8141WithSidecar::new(
+            TxEip8141 {
+                blob_versioned_hashes: cells.versioned_hashes().collect(),
+                ..Default::default()
+            },
+            cells.without_blobs(),
+        );
+        let frame = EthPooledTransaction::from_pooled(Recovered::new_unchecked(
+            PooledTransactionVariant::from(frame),
+            Default::default(),
+        ));
+        for tx in [tx, frame] {
+            let peer = PeerId::random();
+            let mut unverified = UnverifiedBlobTx::default();
+            unverified.body(peer, tx, usize::MAX).unwrap();
+            assert!(!unverified.is_ready(DATA_COLUMNS));
+            let data = cells.matching_cells(DATA_COLUMNS).unwrap();
+            assert_eq!(unverified.cells(DATA_COLUMNS, data), Ok(()));
+            assert!(unverified.is_ready(DATA_COLUMNS));
+            let (sender, tx) = unverified.verify(DATA_COLUMNS).unwrap();
+            assert_eq!(sender, peer);
+            assert_eq!(tx.blob_cell_availability().unwrap().get(), DATA_COLUMNS);
+        }
     }
 
     #[test]

@@ -1240,7 +1240,7 @@ where
             TransactionsCommand::BroadcastTransactions(mut txs) => {
                 // Use the pooled sizes and only announce blobs the pool allows peers to fetch.
                 let blob_txs = txs
-                    .extract_if(.., |tx| tx.tx_type() == EIP4844_TX_TYPE_ID)
+                    .extract_if(.., |tx| !tx.is_broadcastable_in_full())
                     .map(|tx| *tx.tx_hash())
                     .collect();
                 txs.extend(
@@ -1384,7 +1384,7 @@ where
                 // ensure we didn't receive any blob transactions as these are disallowed to be
                 // broadcasted in full
 
-                let has_blob_txs = msg.has_eip4844();
+                let has_blob_txs = msg.iter().any(|tx| !tx.is_broadcastable_in_full());
 
                 let non_blob_txs = msg
                     .into_iter()
@@ -1554,8 +1554,12 @@ where
         // eth/72 peers send blob transactions without their blobs, per EIP-8070. Their bodies
         // wait in the blob fetcher for their cells, which then hands them back for the import.
         if version.is_eth72_or_newer() {
-            for tx in new_txs.extract_if(.., |tx| tx.is_eip4844()) {
+            for tx in new_txs.extract_if(.., |tx| tx.is_blob_transaction()) {
                 has_bad_transactions |= !self.blob_fetcher.body(peer_id, tx);
+            }
+            // A frame announcement cannot reveal whether its optional blobs are present.
+            for tx in new_txs.iter().filter(|tx| tx.is_eip8141()) {
+                self.blob_fetcher.remove(tx.hash());
             }
         }
 
@@ -2010,9 +2014,9 @@ impl PropagateTransaction {
         Self {
             is_broadcastable_in_full,
             propagation_size,
-            propagation_size_without_blobs: (!transaction.is_eip4844()).then_some(propagation_size),
+            propagation_size_without_blobs: is_broadcastable_in_full.then_some(propagation_size),
             // Without its sidecar a blob transaction can't be served, so it's never announced.
-            cell_mask: transaction.is_eip4844().then(BlobCellMask::default),
+            cell_mask: (!is_broadcastable_in_full).then(BlobCellMask::default),
             transaction: LazyEncoded::new(transaction),
         }
     }
@@ -2326,10 +2330,14 @@ impl PooledTransactionsHashesBuilder {
             Self::Eth72(messages) => {
                 let Some(size) = eth72_size else { return };
                 // The mask only describes blob transactions, so others join any announcement.
-                let cell_mask = (ty == EIP4844_TX_TYPE_ID).then(|| {
-                    cell_mask
-                        .map_or(NewPooledTransactionHashes72::ALL_CELLS_MASK, BlobCellMask::to_b128)
-                });
+                let cell_mask = if ty == EIP4844_TX_TYPE_ID {
+                    Some(cell_mask.map_or(
+                        NewPooledTransactionHashes72::ALL_CELLS_MASK,
+                        BlobCellMask::to_b128,
+                    ))
+                } else {
+                    cell_mask.map(BlobCellMask::to_b128)
+                };
                 let index = messages
                     .iter()
                     .position(|msg| {
@@ -2637,8 +2645,8 @@ mod tests {
         NetworkConfigBuilder, NetworkManager,
     };
     use alloy_consensus::{
-        transaction::{Recovered, TxEip4844WithSidecar},
-        SignableTransaction, TxEip1559, TxEip4844, TxLegacy,
+        transaction::{Recovered, TxEip4844WithSidecar, TxEip8141WithSidecar},
+        SignableTransaction, Transaction as _, TxEip1559, TxEip4844, TxEip8141, TxLegacy,
     };
     use alloy_eips::{
         eip1559::MIN_PROTOCOL_BASE_FEE,
@@ -2646,7 +2654,7 @@ mod tests {
         eip4844::{Blob, BlobTransactionSidecar, BlobTransactionValidationError, Bytes48},
         eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB},
     };
-    use alloy_primitives::{address, hex, Address, Signature, TxKind, B256, U256};
+    use alloy_primitives::{address, hex, Address, Sealable, Signature, TxKind, B256, U256};
     use alloy_rlp::Decodable;
     use futures::{task::noop_waker_ref, FutureExt};
     use reth_chainspec::MIN_TRANSACTION_GAS;
@@ -2656,6 +2664,7 @@ mod tests {
         error::{RequestError, RequestResult},
         sync::{NetworkSyncUpdater, SyncState},
     };
+    use reth_network_types::ReputationChangeWeights;
     use reth_primitives_traits::transaction::error::InvalidTransactionError;
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
@@ -2870,6 +2879,20 @@ mod tests {
             tx_gen.transaction().nonce(nonce).into_eip1559().try_into_recovered().unwrap(),
         )
         .unwrap()
+    }
+
+    fn frame_transaction(with_blob: bool) -> TransactionSigned {
+        TransactionSigned::Eip8141(
+            TxEip8141 {
+                blob_versioned_hashes: if with_blob {
+                    vec![B256::repeat_byte(1)]
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            }
+            .seal_slow(),
+        )
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3708,18 +3731,30 @@ mod tests {
             vec![Bytes48::repeat_byte(2)],
             vec![Bytes48::repeat_byte(3); CELLS_PER_EXT_BLOB],
         );
-        let blob_tx = |nonce, mask| {
-            let tx = PooledTransactionVariant::Eip4844(
-                TxEip4844WithSidecar {
-                    tx: TxEip4844 {
+        let blob_tx = |nonce, mask, frame| {
+            let tx = if frame {
+                PooledTransactionVariant::from(TxEip8141WithSidecar::new(
+                    TxEip8141 {
                         nonce,
-                        blob_versioned_hashes: vec![B256::ZERO],
+                        frames: vec![Default::default()],
+                        blob_versioned_hashes: sidecar.versioned_hashes().collect(),
                         ..Default::default()
                     },
-                    sidecar: sidecar.clone().into(),
-                }
-                .into_signed(Signature::test_signature()),
-            );
+                    sidecar.clone(),
+                ))
+            } else {
+                PooledTransactionVariant::Eip4844(
+                    TxEip4844WithSidecar {
+                        tx: TxEip4844 {
+                            nonce,
+                            blob_versioned_hashes: vec![B256::ZERO],
+                            ..Default::default()
+                        },
+                        sidecar: sidecar.clone().into(),
+                    }
+                    .into_signed(Signature::test_signature()),
+                )
+            };
             let mut tx =
                 EthPooledTransaction::from_pooled(Recovered::new_unchecked(tx, Address::ZERO));
             tx.blob_cell_availability = Some(BlobCellAvailability::new(mask));
@@ -3729,14 +3764,19 @@ mod tests {
         let custody = BlobCellMask::from_bits(0b11);
         let plain =
             valid_eth_pool_transaction(TransactionGenerator::new(rand::rng()).gen_eip1559_pooled());
-        let provider = blob_tx(0, all);
-        let sampler = blob_tx(1, custody);
+        let plain_frame = valid_eth_pool_transaction(EthPooledTransaction::new(
+            Recovered::new_unchecked(frame_transaction(false), Address::ZERO),
+            0,
+        ));
+        let provider = blob_tx(0, all, false);
+        let frame_provider = blob_tx(1, all, true);
+        let sampler = blob_tx(2, custody, true);
 
         // An eth/72 announcement has one mask for its blob transactions, so each mask gets its own
         // announcement, while other transactions join the first one.
         for push in [true, false] {
             let mut builder = PooledTransactionsHashesBuilder::new(EthVersion::Eth72);
-            for tx in [&sampler, &plain, &provider] {
+            for tx in [&sampler, &plain, &plain_frame, &provider, &frame_provider] {
                 if push {
                     builder.push(&PropagateTransaction::pool_tx(tx.clone()));
                 } else {
@@ -3747,15 +3787,23 @@ mod tests {
                 .build()
                 .iter()
                 .map(|msg| {
-                    let msg = msg.as_eth72().unwrap();
-                    (msg.hashes.clone(), msg.cell_mask)
+                    let encoded = alloy_rlp::encode(msg.as_eth72().unwrap());
+                    let msg =
+                        NewPooledTransactionHashes72::decode(&mut encoded.as_slice()).unwrap();
+                    (msg.hashes, msg.cell_mask)
                 })
                 .collect();
             assert_eq!(
                 announced,
                 [
-                    (vec![*sampler.hash(), *plain.hash()], Some(custody.to_b128())),
-                    (vec![*provider.hash()], Some(NewPooledTransactionHashes72::ALL_CELLS_MASK)),
+                    (
+                        vec![*sampler.hash(), *plain.hash(), *plain_frame.hash()],
+                        Some(custody.to_b128()),
+                    ),
+                    (
+                        vec![*provider.hash(), *frame_provider.hash()],
+                        Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
+                    ),
                 ]
             );
         }
@@ -3881,6 +3929,76 @@ mod tests {
         assert_eq!(pooled.len(), 1);
         let txs = txs.full.unwrap();
         assert_eq!(txs.len(), 1);
+    }
+
+    #[test]
+    fn frame_blob_transactions_use_hash_only_propagation() {
+        for with_blob in [false, true] {
+            let transaction = frame_transaction(with_blob);
+            let hash = *transaction.tx_hash();
+            let pooled = EthPooledTransaction::new(
+                transaction.clone().with_signer(Default::default()),
+                transaction.encode_2718_len(),
+            );
+            for transaction in [
+                PropagateTransaction::new(transaction),
+                PropagateTransaction::pool_tx(valid_eth_pool_transaction(pooled)),
+            ] {
+                let mut builder = PropagateTransactionsBuilder::full(EthVersion::Eth68, 1);
+                builder.push(&transaction);
+                let messages = builder.build();
+                if with_blob {
+                    assert!(messages.full.is_none());
+                    let [announcement] = &messages.pooled[..] else {
+                        panic!("expected one pooled announcement")
+                    };
+                    assert_eq!(announcement.hashes().as_slice(), &[hash]);
+                } else {
+                    assert!(messages.pooled.is_empty());
+                    let full = messages.full.unwrap();
+                    assert_eq!(full.0.len(), 1);
+                    assert_eq!(full.0[0].tx_hash(), &hash);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn full_blob_frame_broadcast_penalizes_peer_and_preserves_blobless_frame() {
+        let (mut manager, network) = new_eth_tx_manager(OkValidator::default()).await;
+        let handle = network.handle().clone();
+        let peer_id = PeerId::repeat_byte(1);
+        let (peer, _session_rx) = new_mock_session(peer_id, EthVersion::Eth68);
+        manager.peers.insert(peer_id, peer);
+        handle.update_sync_state(SyncState::Idle);
+        handle.set_network_hibernate();
+        handle.add_peer_kind(
+            peer_id,
+            Some(PeerKind::Basic),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            None,
+        );
+        let task = tokio::spawn(network);
+        let blobless = frame_transaction(false);
+        let blob = frame_transaction(true);
+        let blobless_hash = *blobless.tx_hash();
+        let blob_hash = *blob.tx_hash();
+        let reputation = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            assert_eq!(handle.reputation_by_id(peer_id).await.unwrap(), Some(0));
+            manager.on_network_tx_event(NetworkTransactionEvent::IncomingTransactions {
+                peer_id,
+                msg: Transactions(vec![blobless, blob]),
+            });
+            handle.reputation_by_id(peer_id).await.unwrap()
+        })
+        .await
+        .unwrap();
+        task.abort();
+
+        assert_eq!(reputation, Some(ReputationChangeWeights::default().bad_transactions));
+        assert!(manager.transactions_by_peers.contains_key(&blobless_hash));
+        assert!(!manager.transactions_by_peers.contains_key(&blob_hash));
+        assert!(!manager.bad_imports.contains(&blob_hash));
     }
 
     #[test]
