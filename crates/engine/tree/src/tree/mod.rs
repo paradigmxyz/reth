@@ -286,8 +286,8 @@ where
     persistence_state: PersistenceState,
     /// Flag indicating the state of the node's backfill synchronization process.
     backfill_sync_state: BackfillSyncState,
-    // Set only while a run that catches lagging stages up to an unwind target is pending or
-    // active. That run must keep its target, so forkchoice updates are not forwarded to it.
+    /// Set only while a run that catches lagging stages up to an unwind target is pending or
+    /// active. That run must keep its target, so forkchoice updates do not move it.
     backfill_repair: bool,
     /// Changes the state of the canonical chain that isn't persisted yet: its executed blocks,
     /// its chain info, and the notifications it sends.
