@@ -273,16 +273,34 @@ impl<T: MetadataProvider> SnapStorageStore for T {
     where
         Self: MetadataWriter + StateWriter + DBProvider<Tx: DbTxMut>,
     {
-        let coverage = self.account_coverage(write)?.ok_or(SnapSyncError::NoCoverage)?;
-        if coverage.next() != Some(origin) {
-            return Err(SnapSyncError::OutOfOrderRange { expected: coverage.next(), got: origin })
-        }
-        if chunk.account < origin || chunk.storage_root == EMPTY_ROOT_HASH {
-            return Err(SnapSyncError::UnexpectedStorage { account: chunk.account })
-        }
-        let progress = self.storage_progress(write, origin)?;
+        commit_storage_chunks(self, write, origin, [chunk])
+    }
+}
+
+/// Writes the chunks of one nonempty verified response and records their final progress in the same
+/// transaction. The caller must discard the transaction on error.
+pub(super) fn commit_storage_chunks(
+    provider: &(impl MetadataProvider + MetadataWriter + StateWriter + DBProvider<Tx: DbTxMut>),
+    write: SnapWrite,
+    origin: B256,
+    chunks: impl AsRef<[StorageChunk]> + IntoIterator<Item = StorageChunk>,
+) -> Result<StorageProgress, SnapSyncError> {
+    let coverage = provider.account_coverage(write)?.ok_or(SnapSyncError::NoCoverage)?;
+    if coverage.next() != Some(origin) {
+        return Err(SnapSyncError::OutOfOrderRange { expected: coverage.next(), got: origin })
+    }
+    if let Some(chunk) = chunks
+        .as_ref()
+        .iter()
+        .find(|chunk| chunk.account < origin || chunk.storage_root == EMPTY_ROOT_HASH)
+    {
+        return Err(SnapSyncError::UnexpectedStorage { account: chunk.account })
+    }
+
+    let mut progress = provider.storage_progress(write, origin)?;
+    for chunk in chunks {
         let complete = progress.complete;
-        let progress = progress.advance(&chunk)?;
+        progress = progress.advance(&chunk)?;
 
         if chunk.next.is_none() {
             // Skipped accounts have empty storage at this pivot. Clear earlier attempts' slots
@@ -291,20 +309,20 @@ impl<T: MetadataProvider> SnapStorageStore for T {
                 U256::from_be_bytes(account.0).checked_add(U256::ONE).map(B256::from)
             });
             if let Some(start) = start {
-                self.remove::<tables::HashedStorages>(start..chunk.account)?;
+                provider.remove::<tables::HashedStorages>(start..chunk.account)?;
             }
         }
         if chunk.from.is_zero() {
-            self.remove::<tables::HashedStorages>(chunk.account..=chunk.account)?;
+            provider.remove::<tables::HashedStorages>(chunk.account..=chunk.account)?;
         }
         let state = HashedPostState::default()
             .with_storages([(chunk.account, HashedStorage::from_iter(chunk.slots))])
             .into_sorted();
-        self.write_hashed_state(&state)?;
-        let stored = StoredProgress::new(write, origin, progress);
-        stored.write(self)?;
-        Ok(stored.progress)
+        provider.write_hashed_state(&state)?;
     }
+    let stored = StoredProgress::new(write, origin, progress);
+    stored.write(provider)?;
+    Ok(stored.progress)
 }
 
 /// Root of the storage persisted for `account`, streamed so a large contract is never held in
@@ -574,5 +592,23 @@ mod tests {
                 Err(SnapSyncError::UnreadableRecord { .. })
             ));
         }
+    }
+
+    #[test]
+    fn rejected_response_does_not_checkpoint_its_first_chunk() {
+        let (factory, write) = started();
+        let provider = factory.database_provider_rw().unwrap();
+        let result =
+            commit_storage_chunks(&provider, write, B256::ZERO, [whole(CONTRACT), whole(CONTRACT)]);
+        assert!(matches!(
+            result,
+            Err(SnapSyncError::OutOfOrderStorage { account: CONTRACT, from: B256::ZERO })
+        ));
+        assert_eq!(provider.storage_progress(write, B256::ZERO).unwrap(), StorageProgress::START);
+        drop(provider);
+
+        let provider = factory.database_provider_ro().unwrap();
+        assert!(stored_slots(&provider, CONTRACT).is_empty());
+        assert_eq!(provider.storage_progress(write, B256::ZERO).unwrap(), StorageProgress::START);
     }
 }
