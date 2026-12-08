@@ -163,8 +163,8 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     }
 
     /// Records the blob transactions in an eth/72 `announcement` from `peer`, with the cells it
-    /// keeps, and removes those it declines so their bodies aren't fetched only to be dropped.
-    /// Announcements without a cell mask are ignored.
+    /// keeps. Removes those it declines so their bodies aren't fetched only to be dropped, and
+    /// those whose body it already holds. Announcements without a cell mask are ignored.
     pub(crate) fn on_announcement(
         &mut self,
         peer: PeerId,
@@ -174,7 +174,10 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         let mask = BlobCellMask::new(mask);
         announcement.retain(|tx| {
             !tx.metadata.is_some_and(|metadata| metadata.tx_type == EIP4844_TX_TYPE_ID) ||
-                self.announce(tx.hash, peer, mask)
+                self.announce(tx.hash, peer, mask) &&
+                    self.pending.get(&tx.hash).is_some_and(|pending| {
+                        pending.state != State::Verifying && pending.tx.blobs().is_none()
+                    })
         });
     }
 
@@ -1528,6 +1531,23 @@ mod tests {
         // The body isn't malformed, so its peer isn't reported.
         assert!(fetcher.body(id, tx.clone()));
         assert!(!fetcher.pending.contains_key(tx.hash()));
+    }
+
+    #[test]
+    fn announcement_of_a_held_body_does_not_fetch_it_again() {
+        let (tx, _) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let (first, second) = (PeerId::random(), PeerId::random());
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        let mut announcement = announcement(&[hash], BlobCellMask::ALL);
+        fetcher.on_announcement(first, &mut announcement);
+        assert_eq!(announcement.len(), 1);
+        assert!(fetcher.body(first, tx));
+        // The second announcer only provides cells.
+        let mut announcement = self::announcement(&[hash], BlobCellMask::ALL);
+        fetcher.on_announcement(second, &mut announcement);
+        assert!(announcement.is_empty());
+        assert!(fetcher.pending[&hash].providers.iter().any(|(id, _)| *id == second));
     }
 
     #[test]
