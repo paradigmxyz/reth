@@ -664,8 +664,8 @@ mod tests {
         const LIMIT: usize = 1024;
         let (mut client, mut server) = eth_snap_pair_with_max_message_size(LIMIT).await;
 
-        let request = get_byte_codes(7, LIMIT / B256::len_bytes());
-        client.send(EthSnapMessage::Snap(request)).await.unwrap();
+        // Unsolicited, so a size check after the response check or decoding would fail differently.
+        client.send(EthSnapMessage::Snap(byte_codes(7, LIMIT))).await.unwrap();
         assert!(matches!(
             server.next().await.unwrap(),
             Err(EthStreamError::MessageTooBig(size)) if size > LIMIT
