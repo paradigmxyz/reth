@@ -1840,6 +1840,9 @@ where
         {
             this.import_verified_blob_transactions(verified);
         }
+        for peer_id in this.blob_fetcher.take_timed_out() {
+            this.report_peer(peer_id, ReputationChangeKind::Timeout);
+        }
         // Bodies that had no room in the cell fetcher are fetched again once they have.
         for (peer_id, tx) in this.blob_fetcher.poll_refetches(cx) {
             this.transaction_fetcher.on_announcement(peer_id, [tx]);

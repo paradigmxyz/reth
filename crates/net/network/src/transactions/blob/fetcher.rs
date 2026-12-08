@@ -43,7 +43,7 @@ use std::{
 };
 use tokio::{
     sync::oneshot,
-    time::{self, Sleep},
+    time::{self, error::Elapsed, Sleep},
 };
 
 /// Most transactions waiting for their cells. This bounds the entries, while
@@ -129,13 +129,17 @@ pub(crate) struct BlobFetcher<T> {
     fetch_probability: u8,
     // Wakes the transaction manager at the earliest outstanding body refetch deadline.
     refetch_timer: Option<Pin<Box<Sleep>>>,
+    // Peers that didn't answer a `GetCells` request in time, to report.
+    timed_out: Vec<PeerId>,
     metrics: BlobFetcherMetrics,
 }
 
 // `T` is only stored by value in maps and moved into boxed futures, never pinned in place.
 impl<T> Unpin for BlobFetcher<T> {}
 
-type RequestFuture = Pin<Box<dyn Future<Output = (B256, PeerId, u64, Option<Cells>)> + Send>>;
+// The reply is `Err` if the peer didn't answer in time.
+type RequestFuture =
+    Pin<Box<dyn Future<Output = (B256, PeerId, u64, Result<Option<Cells>, Elapsed>)> + Send>>;
 
 type VerifyFuture<T> = Pin<Box<dyn Future<Output = (B256, Option<(PeerId, T)>)> + Send>>;
 
@@ -158,6 +162,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             custody,
             fetch_probability: fetch_probability.max(MIN_BLOB_FETCH_PROBABILITY),
             refetch_timer: None,
+            timed_out: Vec::new(),
             metrics: Default::default(),
         }
     }
@@ -376,6 +381,10 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         while let Poll::Ready(Some((hash, peer, id, response))) = self.requests.poll_next_unpin(cx)
         {
             decrement(&mut self.requests_by_peer, peer, 1);
+            let response = response.unwrap_or_else(|_| {
+                self.timed_out.push(peer);
+                None
+            });
             self.on_response(hash, peer, id, response);
         }
 
@@ -404,6 +413,11 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         } else {
             Poll::Ready(verified)
         }
+    }
+
+    /// Returns the peers that didn't answer a `GetCells` request in time since the last call.
+    pub(crate) fn take_timed_out(&mut self) -> Vec<PeerId> {
+        std::mem::take(&mut self.timed_out)
     }
 
     // Records that `peer` announced the blob transaction `hash` with the cells in `mask`. Returns
@@ -658,9 +672,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             self.requests.push(Box::pin(async move {
                 let response = tokio::time::timeout(REQUEST_TIMEOUT, rx)
                     .await
-                    .ok()
-                    .and_then(Result::ok)
-                    .and_then(Result::ok);
+                    .map(|reply| reply.ok().and_then(Result::ok));
                 (hash, peer, id, response)
             }));
         }
@@ -1493,6 +1505,28 @@ mod tests {
         drain_checks(&mut fetcher, &peers).await;
         assert!(fetcher.pending.is_empty());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_request_reports_the_peer() {
+        let (tx, _) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let id = PeerId::random();
+        let (metadata, mut rx) = peer(id);
+        let peers = HashMap::from_iter([(id, metadata)]);
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        fetcher.announce(hash, id, BlobCellMask::ALL);
+        assert!(fetcher.body(id, tx));
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (_request, _response) = next_request(&mut rx);
+        // The first poll of the request starts its timer.
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        assert!(fetcher.take_timed_out().is_empty());
+
+        time::advance(REQUEST_TIMEOUT).await;
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        assert_eq!(fetcher.take_timed_out(), vec![id]);
     }
 
     #[tokio::test]
