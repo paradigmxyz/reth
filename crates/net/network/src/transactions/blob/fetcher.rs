@@ -171,6 +171,10 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         peer: PeerId,
         announcement: &mut TransactionAnnouncement,
     ) {
+        // Peers excluded after a failed check can't take the body fetch, with or without cells.
+        announcement.retain(|tx| {
+            !self.pending.get(&tx.hash).is_some_and(|pending| pending.excludes(&peer))
+        });
         let Some(mask) = announcement.cell_mask() else { return };
         let mask = BlobCellMask::new(mask);
         announcement.retain(|tx| {
@@ -442,9 +446,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             self.pending.insert(hash, Pending::new(peer, now, role));
         }
         let Some(pending) = self.pending.get_mut(&hash) else { return false };
-        if pending.excludes(&peer) {
-            return false
-        }
         let target = pending.role.target();
         let providers = &mut pending.providers;
         if let Some((_, announced)) = providers.iter_mut().find(|(id, _)| *id == peer) {
@@ -1565,8 +1566,22 @@ mod tests {
         // The body fetched again is charged as the first one was.
         assert_eq!(fetcher.pending[&hash].declined.map(|declined| declined.bytes), Some(charged));
 
-        // Both are dropped, and can't supply the retry when they announce or send it again.
-        assert!(!fetcher.announce(hash, ids[1], BlobCellMask::ALL));
+        // Both are dropped, and can't supply the retry when they announce it, even without
+        // cells, or send it again.
+        let without_cells = NewPooledTransactionHashes72 {
+            types: vec![EIP4844_TX_TYPE_ID],
+            sizes: vec![1_000],
+            hashes: vec![hash],
+            cell_mask: None,
+        };
+        for mut announcement in [
+            announcement(&[hash], BlobCellMask::ALL),
+            TransactionAnnouncement::from_message(&without_cells.into(), &mut Default::default())
+                .unwrap(),
+        ] {
+            fetcher.on_announcement(ids[1], &mut announcement);
+            assert!(announcement.is_empty());
+        }
         assert!(fetcher.body(ids[1], tx.clone()));
         assert_eq!(fetcher.pending[&hash].tx.bytes(), 0);
         // The body and cells are fetched again from the third.
