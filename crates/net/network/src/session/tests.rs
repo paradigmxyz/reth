@@ -5,7 +5,10 @@ use crate::{
     error::SessionError,
     protocol::{ConnectionHandler, DynConnectionHandler},
 };
-use alloy_primitives::bytes::{Bytes, BytesMut};
+use alloy_primitives::{
+    bytes::{Bytes, BytesMut},
+    B256,
+};
 use futures::{stream::BoxStream, SinkExt, StreamExt};
 use reth_chainspec::MAINNET;
 use reth_eth_wire::{
@@ -22,8 +25,9 @@ use reth_network_peers::pk2id;
 use std::{sync::Mutex, task::Waker};
 use tokio::{net::TcpListener, sync::Notify};
 
-// Smaller than a Status, which keeps its own limit; later eth frames are checked against it.
-const ETH_MAX_MESSAGE_SIZE: usize = 16;
+// One hash, while every Status carries the genesis and head hashes, so a Status only gets
+// through under its own handshake limit.
+const ETH_MAX_MESSAGE_SIZE: usize = B256::len_bytes();
 
 /// Extra `RLPx` protocol that records which identity the session hands to it.
 #[derive(Clone, Debug, Default)]
