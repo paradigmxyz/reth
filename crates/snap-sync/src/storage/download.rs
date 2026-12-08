@@ -1,6 +1,5 @@
 //! Downloads the storage of an account range's contracts, committing every verified response.
 
-use super::store::commit_storage_chunks;
 use crate::{
     common::DownloadContext, SnapAccountStore, SnapStorageStore, SnapSyncError, StorageChunk,
     StorageProgress, VerifiedRange, MAX_HASH,
@@ -119,7 +118,7 @@ where
         // One response's chunks commit together.
         let committed = self
             .context
-            .commit(move |provider| commit_storage_chunks(provider, write, origin, chunks))
+            .commit(move |provider| provider.commit_storage_chunks(write, origin, chunks))
             .await?;
         Ok(StorageRangeStep::Committed(committed))
     }
