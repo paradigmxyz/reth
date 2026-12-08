@@ -213,6 +213,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 {
                     let tx = std::mem::take(&mut pending.tx);
                     release(&mut self.bytes, &mut self.bytes_by_peer, &tx);
+                    pending.senders.clear();
                     pending.declined = Some(DeclinedBody { bytes: size, asked: None });
                 }
                 true
@@ -1791,6 +1792,7 @@ mod tests {
         assert!(fetcher.body(other, new.clone()));
         assert!(fetcher.pending.contains_key(incomplete.hash()));
         assert_eq!(fetcher.pending[new.hash()].tx.bytes(), 0);
+        assert!(fetcher.pending[new.hash()].senders.is_empty());
         assert!(fetcher.pending[new.hash()].declined.is_some());
         fetcher.bytes -= others;
         assert_consistent(&fetcher);
