@@ -2751,7 +2751,7 @@ mod tests {
             chain_id: 1,
             sender,
             nonce,
-            nonce_keys: nonce_keys.clone(),
+            nonce_keys,
             frames: vec![Frame::default()],
             fees: TransactionFees { max_priority_fee_per_gas: U256::ZERO, max_fee: U256::ZERO },
             ..Default::default()

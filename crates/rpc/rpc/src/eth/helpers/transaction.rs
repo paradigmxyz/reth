@@ -128,7 +128,7 @@ mod tests {
 
     use super::*;
     use crate::eth::helpers::{signer::DevSigner, types::EthRpcConverter};
-    use alloy_consensus::{BlobTransactionSidecar, Block, Header, Transaction, TxEip8141};
+    use alloy_consensus::{BlobTransactionSidecar, Block, Header, Transaction};
     use alloy_eips::{
         eip2718::Encodable2718,
         eip4844::{Blob, Bytes48},
@@ -633,7 +633,10 @@ mod tests {
             address,
             ExtendedAccount::new(0, U256::from(10_000_000_000_000_000_000u64)),
         )]);
-        let eth_api = mock_eth_api_builder(accounts).max_blocking_io_requests(1).build();
+        let eth_api =
+            mock_eth_api_builder(accounts, ChainSpecBuilder::mainnet().cancun_activated().build())
+                .max_blocking_io_requests(1)
+                .build();
         eth_api.signers().write().extend(signers);
 
         // No gas limit, so the request runs a gas estimate.

@@ -1,7 +1,8 @@
 //! Structural public-mempool policy for EIP-8141 validation prefixes.
 
+use super::constants::MAX_VERIFY_GAS;
 use alloy_consensus::TxEip8141;
-use alloy_eips::eip8141::{Frame, FrameMode, MAX_VERIFY_GAS, MAX_VERIFY_STATE_GAS};
+use alloy_eips::eip8141::{Frame, FrameMode, MAX_VERIFY_STATE_GAS};
 use alloy_primitives::Address;
 
 /// The structurally recognized public-mempool validation prefix.
@@ -28,7 +29,7 @@ impl FrameValidationPolicy {
         Self::with_max_verify_gas(tx, MAX_VERIFY_GAS)
     }
 
-    /// Recognizes a public prefix using a node cap bounded by [`MAX_VERIFY_GAS`].
+    /// Recognizes a public prefix using a node cap bounded by the devnet admission limit.
     pub fn with_max_verify_gas(tx: &TxEip8141, max_verify_gas: u64) -> Result<Self, &'static str> {
         if tx.frames.len() > alloy_eips::eip8141::MAX_FRAMES {
             return Err("too many frames");
@@ -208,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn configured_public_validation_gas_cannot_exceed_the_spec_cap() {
+    fn configured_public_validation_gas_cannot_exceed_the_devnet_cap() {
         let mut transaction = tx(vec![frame(FrameMode::Verify, 3, sender())]);
         transaction.frames[0].limits.execution = MAX_VERIFY_GAS;
         assert!(FrameValidationPolicy::with_max_verify_gas(&transaction, MAX_VERIFY_GAS).is_ok());
@@ -229,9 +230,9 @@ mod tests {
     #[test]
     fn validation_respects_the_devnet_three_gas_cap() {
         let mut transaction = tx(vec![frame(FrameMode::Verify, 3, sender())]);
-        transaction.frames[0].limits.execution = 100_000;
+        transaction.frames[0].limits.execution = 300_000;
         assert!(FrameValidationPolicy::new(&transaction).is_ok());
-        transaction.frames[0].limits.execution = 100_001;
+        transaction.frames[0].limits.execution = 300_001;
         assert_eq!(
             FrameValidationPolicy::new(&transaction),
             Err("verification gas budget exceeded")

@@ -2030,9 +2030,9 @@ mod tests {
         },
         validate::{FrameValidation, FrameValidationError, ValidTransaction},
         BlockInfo, CoinbaseTipOrdering, EthPooledTransaction, FullTransactionEvent,
-        GetPooledTransactionLimit, PoolConfig, PoolUpdateKind, SubPool, SubPoolLimit,
-        TransactionEvent, TransactionListenerKind, TransactionOrigin, TransactionPool,
-        TransactionPoolExt, TransactionValidationOutcome, ValidPoolTransaction,
+        GetPooledTransactionLimit, PoolConfig, SubPool, SubPoolLimit, TransactionEvent,
+        TransactionListenerKind, TransactionOrigin, TransactionPool, TransactionPoolExt,
+        TransactionValidationOutcome, ValidPoolTransaction,
     };
     use alloy_consensus::{
         transaction::TxEip4844WithSidecar, SignableTransaction, Transaction, TxEip4844, TxEip8141,
@@ -2049,7 +2049,6 @@ mod tests {
     use alloy_primitives::{Address, Sealable, Signature, B256, U256};
     use futures_util::{FutureExt, StreamExt};
     use reth_ethereum_primitives::{PooledTransactionVariant, TransactionSigned};
-    use reth_primitives_traits::SealedBlock;
     use std::{collections::VecDeque, sync::Arc};
     use tokio::sync::{mpsc::error::TryRecvError, oneshot};
 

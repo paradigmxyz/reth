@@ -2646,7 +2646,7 @@ mod tests {
     };
     use alloy_consensus::{
         transaction::{Recovered, TxEip4844WithSidecar, TxEip8141WithSidecar},
-        SignableTransaction, Transaction as _, TxEip1559, TxEip4844, TxEip8141, TxLegacy,
+        SignableTransaction, TxEip1559, TxEip4844, TxEip8141, TxLegacy,
     };
     use alloy_eips::{
         eip1559::MIN_PROTOCOL_BASE_FEE,

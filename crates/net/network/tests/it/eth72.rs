@@ -5,17 +5,9 @@
 //! response per [EIP-8070](https://eips.ethereum.org/EIPS/eip-8070).
 
 use crate::utils::funded_transaction;
-use alloy_consensus::{
-    constants::EIP4844_TX_TYPE_ID,
-    transaction::{TxEip4844WithSidecar, TxHashRef},
-    Header, SignableTransaction, TxEip4844,
-};
-use alloy_eips::{
-    eip2718::Encodable2718,
-    eip4844::VERSIONED_HASH_VERSION_KZG,
-    eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant},
-};
-use alloy_primitives::{Address, B128, B256, U256};
+use alloy_consensus::{constants::EIP4844_TX_TYPE_ID, Header};
+use alloy_eips::{eip2718::Encodable2718, eip7594::BlobTransactionSidecarVariant};
+use alloy_primitives::{B128, B256, U256};
 use futures::{SinkExt, StreamExt};
 use reth_chainspec::MAINNET;
 use reth_ecies::stream::ECIESStream;

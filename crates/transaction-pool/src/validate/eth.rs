@@ -1,6 +1,9 @@
 //! Ethereum transaction validator.
 
-use super::{constants::DEFAULT_MAX_TX_INPUT_BYTES, FrameValidation};
+use super::{
+    constants::{DEFAULT_MAX_TX_INPUT_BYTES, MAX_VERIFY_GAS},
+    FrameValidation,
+};
 use crate::{
     blobstore::{cells::to_full_sidecar, BlobStore, PooledBlobSidecar},
     error::{
@@ -23,7 +26,7 @@ use alloy_consensus::{
 };
 use alloy_eips::{
     eip2718::EIP8141_TX_TYPE_ID, eip4844::env_settings::EnvKzgSettings, eip7840::BlobParams,
-    eip8141::MAX_VERIFY_GAS, merge::SLOT_DURATION_SECS, BlockId,
+    merge::SLOT_DURATION_SECS, BlockId,
 };
 use alloy_primitives::U256;
 use alloy_rlp::Encodable;
@@ -216,7 +219,7 @@ impl<Client, Tx, Evm> EthTransactionValidator<Client, Tx, Evm> {
         self.with_frame_validation_max_verify_gas(MAX_VERIFY_GAS)
     }
 
-    /// Enables public frame validation with a cap no higher than [`MAX_VERIFY_GAS`].
+    /// Enables public frame validation with a cap no higher than the devnet admission limit.
     pub fn with_frame_validation_max_verify_gas(mut self, max_verify_gas: u64) -> Self
     where
         Client: StateProviderFactory
