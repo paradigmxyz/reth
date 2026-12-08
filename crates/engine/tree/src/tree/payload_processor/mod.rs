@@ -760,7 +760,7 @@ mod tests {
         test_runner::{Config, TestRunner},
     };
     use reth_chainspec::ChainSpec;
-    use reth_concurrency::sync::{channel::RecvTimeoutError, Mutex};
+    use reth_concurrency::sync::{channel::RecvTimeoutError, thread, Mutex};
     use reth_evm::WithConversionCost;
     use reth_evm_ethereum::EthEvmConfig;
     use reth_execution_cache::CachedStatus;
@@ -834,7 +834,7 @@ mod tests {
         let (_, receiver) = processor.spawn_tx_iterator(
             WithConversionCost::new(
                 ((0..count).collect::<Vec<_>>(), move |idx: usize| {
-                    converted.lock().unwrap()[idx] = Some(std::thread::current().id());
+                    converted.lock().unwrap()[idx] = Some(thread::current().id());
                     Ok::<_, std::io::Error>(converted_tx())
                 }),
                 count * 1000,
