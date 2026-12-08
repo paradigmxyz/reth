@@ -2439,8 +2439,9 @@ mod tests {
         };
         let read = MAX_SIDECAR_BLOBS_SERVE.div_ceil(blobs);
         let mut hashes = vec![with_sidecar(&legacy)];
-        hashes.extend((0..=read).map(|_| with_sidecar(&sidecar)));
+        hashes.extend((0..read).map(|_| with_sidecar(&sidecar)));
         hashes.push(add(ValidTransaction::new(MockTransaction::eip1559(), None)));
+        hashes.push(with_sidecar(&sidecar));
 
         let served = pool
             .get_pooled_transaction_elements(
@@ -2451,9 +2452,20 @@ mod tests {
             .iter()
             .map(|tx| *tx.hash())
             .collect::<Vec<_>>();
-        // The unservable legacy sidecar doesn't count, so the served blobs reach the cap.
-        assert_eq!(served, hashes[1..=read]);
+        // The unservable legacy sidecar doesn't count, so the served blobs reach the cap. A
+        // transaction without blobs is still served past it.
+        assert_eq!(served, hashes[1..=read + 1]);
         assert_eq!(pool.blob_store().get_without_blobs_calls(), read + 1);
+        // Replies with blobs aren't capped.
+        assert_eq!(
+            pool.get_pooled_transaction_elements(
+                hashes.clone(),
+                GetPooledTransactionLimit::None,
+                BlobSidecarEncoding::WithBlobs,
+            )
+            .len(),
+            hashes.len()
+        );
 
         // Failed reads stop at their own budget.
         let failed = (0..=read).map(|_| with_sidecar(&legacy)).collect();
