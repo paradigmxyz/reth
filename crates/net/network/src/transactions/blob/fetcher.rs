@@ -46,6 +46,11 @@ use tokio::{
     time::{self, Sleep},
 };
 
+type RequestFuture = Pin<Box<dyn Future<Output = (B256, PeerId, u64, Option<Cells>)> + Send>>;
+
+// A failed check yields the bytes the body was charged, to fetch it again.
+type VerifyFuture<T> = Pin<Box<dyn Future<Output = (B256, Result<(PeerId, T), usize>)> + Send>>;
+
 /// Most transactions waiting for their cells. This bounds the entries, while
 /// `MAX_BUFFERED_BYTES` bounds the bodies and cells they hold.
 const MAX_PENDING_TRANSACTIONS: usize = 4096;
@@ -134,11 +139,6 @@ pub(crate) struct BlobFetcher<T> {
 
 // `T` is only stored by value in maps and moved into boxed futures, never pinned in place.
 impl<T> Unpin for BlobFetcher<T> {}
-
-type RequestFuture = Pin<Box<dyn Future<Output = (B256, PeerId, u64, Option<Cells>)> + Send>>;
-
-// A failed check yields the bytes the body was charged, to fetch it again.
-type VerifyFuture<T> = Pin<Box<dyn Future<Output = (B256, Result<(PeerId, T), usize>)> + Send>>;
 
 impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     /// Creates an empty fetcher that samples the columns in `custody`, and fetches a transaction
