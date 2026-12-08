@@ -439,11 +439,14 @@ where
         let (mut served, mut failed) = (0, 0);
         for transaction in transactions {
             let blobs = transaction.transaction.blob_count().unwrap_or_default() as usize;
-            if encoding == BlobSidecarEncoding::WithoutBlobs &&
-                blobs > 0 &&
-                served.max(failed) >= MAX_SIDECAR_BLOBS_SERVE
-            {
-                break
+            if encoding == BlobSidecarEncoding::WithoutBlobs && blobs > 0 {
+                if served >= MAX_SIDECAR_BLOBS_SERVE {
+                    break
+                }
+                // Unservable sidecars only stop further sidecar reads, not the reply.
+                if failed >= MAX_SIDECAR_BLOBS_SERVE {
+                    continue
+                }
             }
             let encoded_len = transaction.encoded_length();
             let Some(pooled) = self.to_pooled_transaction(transaction, encoding) else {
@@ -2467,16 +2470,23 @@ mod tests {
             hashes.len()
         );
 
-        // Failed reads stop at their own budget.
-        let failed = (0..=read).map(|_| with_sidecar(&legacy)).collect();
+        // Failed reads stop sidecar reads at their own budget, but ordinary transactions after
+        // it are still served.
+        let mut failed = (0..=read).map(|_| with_sidecar(&legacy)).collect::<Vec<_>>();
+        failed.push(with_sidecar(&sidecar));
+        let ordinary = add(ValidTransaction::new(MockTransaction::eip1559(), None));
+        failed.push(ordinary);
         let reads = pool.blob_store().get_without_blobs_calls();
-        assert!(pool
+        let served = pool
             .get_pooled_transaction_elements(
                 failed,
                 GetPooledTransactionLimit::None,
                 BlobSidecarEncoding::WithoutBlobs,
             )
-            .is_empty());
+            .iter()
+            .map(|tx| *tx.hash())
+            .collect::<Vec<_>>();
+        assert_eq!(served, [ordinary]);
         assert_eq!(pool.blob_store().get_without_blobs_calls() - reads, read);
     }
 
