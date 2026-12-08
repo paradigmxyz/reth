@@ -204,7 +204,8 @@ where
                 let mut hasher = Keccak256::new();
 
                 let mut blob_gas_used = 0u64;
-                let mut results = Vec::with_capacity(txs.len());
+                // Not sized from `txs`, which are not decoded yet. Block gas bounds the pushes.
+                let mut results = Vec::new();
                 // Starts here, so waiting for the permit does not count.
                 let deadline = Instant::now() + timeout;
                 for tx in txs {
