@@ -517,6 +517,7 @@ mod tests {
         index: Arc<Mutex<String>>,
         checksums: Arc<Mutex<Vec<u8>>>,
         fail: Arc<AtomicBool>,
+        fail_body: Arc<AtomicBool>,
         calls: Arc<AtomicUsize>,
     }
 
@@ -535,7 +536,11 @@ mod tests {
             } else {
                 self.index.lock().await.clone().into_bytes()
             };
-            Ok(futures_util::stream::iter([Ok(Bytes::from(body))]))
+            let mut items = vec![Ok(Bytes::from(body))];
+            if self.fail_body.load(Ordering::Relaxed) {
+                items.push(Err(eyre!("body stream failed")));
+            }
+            Ok(futures_util::stream::iter(items))
         }
     }
 
@@ -674,5 +679,19 @@ mod tests {
         second.unwrap();
         assert_eq!(http.calls.load(Ordering::Relaxed), 4);
         assert_eq!(clone.expected_checksum(0).await.unwrap(), vec![0]);
+    }
+
+    #[tokio::test]
+    async fn failed_sidecar_download_flushes_received_bytes() {
+        let folder = tempfile::tempdir().unwrap();
+        let http = ListingClient::default();
+        let index = "<a href=\"mainnet-00000-consensus.era\">\n";
+        *http.index.lock().await = index.to_owned();
+        http.fail_body.store(true, Ordering::Relaxed);
+        let client =
+            EraClient::new(http, Url::parse("https://example.com/").unwrap(), folder.path());
+        assert_eq!(client.fetch_file_list().await.unwrap_err().to_string(), "body stream failed");
+        // The buffered bytes reach the file only if the error path flushes the writer.
+        assert_eq!(fs::read_to_string(folder.path().join(INDEX_HTML_FILE)).await.unwrap(), index);
     }
 }
