@@ -2466,29 +2466,55 @@ mod tests {
         (request, response)
     }
 
+    // `starting_hash` and `limit_hash` of an account range request, and the accounts served.
+    fn account_range(
+        from: u64,
+        limit: u64,
+        accounts: impl IntoIterator<Item = u64>,
+        proof: bool,
+    ) -> (SnapProtocolMessage, SnapResponse) {
+        let key = |n: u64| B256::left_padding_from(&n.to_be_bytes());
+        let request = SnapProtocolMessage::GetAccountRange(GetAccountRangeMessage {
+            request_id: 1,
+            root_hash: B256::ZERO,
+            starting_hash: key(from),
+            limit_hash: key(limit),
+            response_bytes: 512 * 1024,
+        });
+        let response = SnapResponse::AccountRange(AccountRangeMessage {
+            request_id: 1,
+            accounts: accounts
+                .into_iter()
+                .map(|n| AccountData::from_trie_account(key(n), &Default::default()))
+                .collect(),
+            proof: if proof { vec![Bytes::from_static(&[0xc0])] } else { Vec::new() },
+        });
+        (request, response)
+    }
+
     #[test_case(storage(5, u64::MAX, [5], true), true; "one-slot storage continuation")]
-    #[test_case(byte_codes(128, 1, 100), true; "one of many bytecodes")]
     #[test_case(
         (
-            SnapProtocolMessage::GetAccountRange(GetAccountRangeMessage {
+            SnapProtocolMessage::GetStorageRanges(GetStorageRangesMessage {
                 request_id: 1,
                 root_hash: B256::ZERO,
-                starting_hash: B256::with_last_byte(5),
-                limit_hash: B256::repeat_byte(0xff),
+                account_hashes: vec![B256::repeat_byte(0x22), B256::repeat_byte(0x33)],
+                starting_hash: B256::ZERO.into(),
+                limit_hash: B256::repeat_byte(0xff).into(),
                 response_bytes: 512 * 1024,
             }),
-            SnapResponse::AccountRange(AccountRangeMessage {
-                request_id: 1,
-                accounts: vec![AccountData::from_trie_account(B256::with_last_byte(5), &Default::default())],
-                proof: vec![Bytes::from_static(&[0xc0])],
-            }),
+            storage(0, u64::MAX, [5], false).1,
         ),
         true;
-        "one-account range continuation"
+        "one of two storage tries"
     )]
+    #[test_case(byte_codes(128, 1, 100), true; "one of many bytecodes")]
+    #[test_case(account_range(5, u64::MAX, [5], true), true; "one-account range continuation")]
     #[test_case(storage(5, u64::MAX, 5..5 + 8193, true), false; "page cut at the byte budget")]
     #[test_case(storage(0, u64::MAX, [5, 6], false), false; "storage trie served whole")]
     #[test_case(storage(5, 5, [5], true), false; "range reaching its limit")]
+    #[test_case(account_range(0, u64::MAX, [5, 6], false), false; "account trie served whole")]
+    #[test_case(account_range(5, 5, [5], true), false; "account range reaching its limit")]
     #[test_case(
         (
             storage(5, 5, [5], true).0,
