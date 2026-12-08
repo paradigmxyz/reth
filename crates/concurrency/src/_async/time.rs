@@ -98,15 +98,16 @@ impl Future for Sleep {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        if this.is_elapsed() {
-            this.timer = None;
-            return Poll::Ready(());
-        }
+        // Reset must retain the last poller even when this deadline is already elapsed.
         if this.waker.as_ref().is_none_or(|waker| !waker.will_wake(cx.waker())) {
             this.waker = Some(cx.waker().clone());
             if let Some(timer) = &this.timer {
                 timer.set_waker(cx.waker().clone());
             }
+        }
+        if this.is_elapsed() {
+            this.timer = None;
+            return Poll::Ready(());
         }
         if this.timer.is_none() {
             this.timer = Some(Timer::new_async(this.deadline, cx.waker().clone()));
