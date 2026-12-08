@@ -90,6 +90,7 @@ jobs:
       new_label: ${{ steps.update.outputs.new_label }}
       kind: ${{ steps.update.outputs.kind }}
       new_value: ${{ steps.update.outputs.new_value }}
+      on_main: ${{ steps.update.outputs.on_main }}
       lease: ${{ steps.branch.outputs.lease }}
       clippy_passed: ${{ steps.clippy-loop.outputs.passed }}
       test_passed: ${{ steps.test-loop.outputs.passed }}
@@ -244,6 +245,14 @@ jobs:
           if python3 -c "$EVM2_PIN_CHECK" "$KIND" "$NEW" > /dev/null; then
             echo "bumped=false" >> "$GITHUB_OUTPUT"
             echo "Already on evm2 $KIND $NEW."
+            # Tells the incident-io job when main itself pins the target, so a bump that failed
+            # earlier has since landed.
+            MAIN=$(mktemp -d)
+            git show origin/main:Cargo.toml > "$MAIN/Cargo.toml"
+            git show origin/main:Cargo.lock > "$MAIN/Cargo.lock"
+            if (cd "$MAIN" && python3 -c "$EVM2_PIN_CHECK" "$KIND" "$NEW" > /dev/null); then
+              echo "on_main=true" >> "$GITHUB_OUTPUT"
+            fi
             exit 0
           fi
 
@@ -605,6 +614,7 @@ jobs:
           UPDATE_RESULT: ${{ needs.update.result }}
           PUBLISH_RESULT: ${{ needs.publish.result }}
           BUMPED: ${{ needs.update.outputs.bumped }}
+          ON_MAIN: ${{ needs.update.outputs.on_main }}
           OLD_REF: ${{ needs.update.outputs.old_ref }}
           NEW_REF: ${{ needs.update.outputs.new_ref }}
           CLIPPY_PASSED: ${{ needs.update.outputs.clippy_passed }}
@@ -635,15 +645,20 @@ jobs:
           fi
 
           # Two alerts, so each resolves on a run that re-checks what failed:
-          # - reth:update-evm2:setup fires when the update job fails before it picks an evm2 rev
-          #   (GitHub API, checkout, rebase, rev check) and resolves on the next run that gets past
-          #   that point, bump or not.
+          # - reth:update-evm2:setup fires when a nightly update job fails before it picks the evm2
+          #   rev or version to bump to (GitHub or crates.io API, checkout, rebase, pin check), and
+          #   resolves on the next run that gets past that point, bump or not. Manual runs don't
+          #   fire it: there it is usually a bad rev or version input, which whoever started the
+          #   run sees.
           # - reth:update-evm2 fires when a bump fails (update, clippy, tests or publish) and
-          #   resolves only on a run that bumps evm2 and publishes: a run with no new evm2 rev
-          #   re-verifies nothing about an earlier failed bump.
+          #   resolves on a run that bumps evm2 and publishes, or that finds main already pinning
+          #   the target evm2. Any other run with nothing to bump re-verifies nothing about an
+          #   earlier failed bump.
           EVENTS=()
           if [ "$UPDATE_RESULT" = "failure" ] && [ "$BUMPED" != "true" ]; then
-            EVENTS+=("reth:update-evm2:setup firing")
+            if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+              EVENTS+=("reth:update-evm2:setup firing")
+            fi
           else
             if [ "$UPDATE_RESULT" = "success" ] || [ "$BUMPED" = "true" ]; then
               EVENTS+=("reth:update-evm2:setup resolved")
@@ -655,6 +670,9 @@ jobs:
               [ "$CLIPPY_PASSED" = "true" ] && [ "$TEST_PASSED" = "true" ]; then
               # Resolve only on explicit passes from both fix loops; the bump PR's own CI re-checks
               # the final published commit.
+              EVENTS+=("reth:update-evm2 resolved")
+            elif [ "$UPDATE_RESULT" = "success" ] && [ "$ON_MAIN" = "true" ]; then
+              # The bump landed on main through a reviewed PR.
               EVENTS+=("reth:update-evm2 resolved")
             fi
           fi
@@ -676,7 +694,7 @@ jobs:
             if [ "$KEY" = "reth:update-evm2:setup" ]; then
               if [ "$STATUS" = "firing" ]; then
                 TITLE="evm2 update failed before bumping"
-                OUTCOME="failed before picking an evm2 rev (GitHub API, checkout, rebase or rev check)"
+                OUTCOME="failed before picking the evm2 rev or version to bump to (GitHub or crates.io API, checkout, rebase or pin check)"
               else
                 TITLE="evm2 update setup recovered"
                 OUTCOME="got past setup again"
@@ -685,9 +703,12 @@ jobs:
               if [ "$STATUS" = "firing" ]; then
                 TITLE="evm2 update failed"
                 OUTCOME="failed"
-              else
+              elif [ "$BUMPED" = "true" ]; then
                 TITLE="evm2 update recovered"
                 OUTCOME="succeeded"
+              else
+                TITLE="evm2 update recovered"
+                OUTCOME="found main already pinning the target evm2"
               fi
               if [ "$BUMPED" = "true" ] && [ -n "$OLD_REF" ] && [ -n "$NEW_REF" ]; then
                 DETAILS+="evm2: https://github.com/alloy-rs/evm2/compare/${OLD_REF}...${NEW_REF}"$'\n'
