@@ -141,6 +141,9 @@ pub const NEW_TX_LISTENER_BUFFER_SIZE: usize = 1024;
 
 /// Blobs after which an eth/72 `PooledTransactions` or `Cells` response ends. The transaction
 /// that crosses the cap is still served.
+///
+/// Neither response carries whole blobs, but a blob stored in full is read whole to serve it, and
+/// all its cells are computed for `Cells`, so the response size alone doesn't bound the work.
 pub const MAX_SIDECAR_BLOBS_SERVE: usize = 128;
 
 const BLOB_SIDECAR_LISTENER_BUFFER_SIZE: usize = 512;
