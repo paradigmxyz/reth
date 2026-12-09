@@ -354,12 +354,16 @@ impl BlobStore for DiskFileBlobStore {
         // The blob cache can outlive a deleted sidecar, so cells stored since are read from disk.
         // Checked before the file lock, which other sidecars don't wait on.
         if self.inner.cell_sidecars.read().contains_key(&tx) {
-            return self.inner.read_cells_without_blobs(tx)
-        }
-        // Cloned out, so the proofs aren't copied under the lock.
-        let cached = self.inner.blob_cache.lock().get(&tx).cloned();
-        if let Some(sidecar) = cached {
-            return Ok(sidecar.as_eip7594().map(without_blobs))
+            // `None` if the cells were replaced since the check: the whole file is read below.
+            if let Some(sidecar) = self.inner.read_cells_without_blobs(tx)? {
+                return Ok(Some(sidecar))
+            }
+        } else {
+            // Cloned out, so the proofs aren't copied under the lock.
+            let cached = self.inner.blob_cache.lock().get(&tx).cloned();
+            if let Some(sidecar) = cached {
+                return Ok(sidecar.as_eip7594().map(without_blobs))
+            }
         }
         Ok(self.inner.read_one(tx)?.and_then(|stored| match stored {
             StoredSidecar::Cells(cells) => Some(cells.without_blobs()),
