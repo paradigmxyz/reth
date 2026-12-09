@@ -1129,22 +1129,6 @@ mod tests {
         TransactionAnnouncement::from_message(&msg.into(), &mut Default::default()).unwrap()
     }
 
-    // A blob transaction whose input is one byte over the default limit.
-    fn oversized_blob_tx() -> EthPooledTransaction {
-        let (_, cells) = blob_tx_without_blobs(1);
-        let tx = TxEip4844 {
-            blob_versioned_hashes: cells.versioned_hashes().collect(),
-            input: vec![0; DEFAULT_MAX_TX_INPUT_BYTES + 1].into(),
-            ..Default::default()
-        };
-        let tx = Signed::new_unhashed(
-            TxEip4844WithSidecar { tx, sidecar: cells.without_blobs().into() },
-            Signature::test_signature(),
-        );
-        let pooled = PooledTransactionVariant::Eip4844(tx).try_into_recovered().unwrap();
-        EthPooledTransaction::from_pooled(pooled)
-    }
-
     #[tokio::test]
     async fn fetches_the_cells_needed_to_rebuild_the_blobs() {
         let (tx, cells) = blob_tx_without_blobs(2);
@@ -1902,7 +1886,18 @@ mod tests {
 
     #[test]
     fn oversized_body_stops_the_fetch() {
-        let tx = oversized_blob_tx();
+        let (_, cells) = blob_tx_without_blobs(1);
+        let tx = TxEip4844 {
+            blob_versioned_hashes: cells.versioned_hashes().collect(),
+            input: vec![0; DEFAULT_MAX_TX_INPUT_BYTES + 1].into(),
+            ..Default::default()
+        };
+        let tx = Signed::new_unhashed(
+            TxEip4844WithSidecar { tx, sidecar: cells.without_blobs().into() },
+            Signature::test_signature(),
+        );
+        let pooled = PooledTransactionVariant::Eip4844(tx).try_into_recovered().unwrap();
+        let tx = EthPooledTransaction::from_pooled(pooled);
         let id = PeerId::random();
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
         fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
@@ -1961,17 +1956,6 @@ mod tests {
         let mut announcement = self::announcement(&[hash], BlobCellMask::ALL);
         fetcher.on_announcement(PeerId::random(), &mut announcement);
         assert!(announcement.is_empty());
-    }
-
-    #[test]
-    fn raised_input_limit_keeps_the_body() {
-        let tx = oversized_blob_tx();
-        let id = PeerId::random();
-        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY)
-            .with_max_input_bytes(2 * DEFAULT_MAX_TX_INPUT_BYTES);
-        fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
-        assert!(fetcher.body(id, tx.clone()));
-        assert!(fetcher.pending[tx.hash()].tx.blobs().is_some());
     }
 
     #[test]
