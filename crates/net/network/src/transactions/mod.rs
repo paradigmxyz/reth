@@ -1797,8 +1797,11 @@ where
     // Scans the pool for samples lacking custody columns when the custody changed or a rescan is
     // due, and announces the samples each finished fetch filled. One fetch runs at a time.
     fn poll_custody_gains(&mut self, cx: &mut Context<'_>) {
+        let cell_custody = reth_network_api::NetworkInfo::cell_custody(&self.network).clone();
+        // Registered before reading, so a change after the read still wakes the manager.
+        cell_custody.register(cx.waker());
         loop {
-            let custody = reth_network_api::NetworkInfo::cell_custody(&self.network).get();
+            let custody = cell_custody.get();
             let rescan = self.poll_custody_rescan(cx);
             if self.custody_gain_fetches.is_empty() && (rescan || custody != self.pooled_custody) {
                 self.scan_custody_gains(custody, rescan);
