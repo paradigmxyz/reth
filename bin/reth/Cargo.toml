@@ -89,6 +89,8 @@ zstd.workspace = true
 reth-node-version-build.workspace = true
 
 [features]
+# Experimental redb storage backend replacing MDBX.
+redb = ["reth-db/redb", "reth-ethereum-cli/redb"]
 default = [
     "jemalloc",
     "otlp",

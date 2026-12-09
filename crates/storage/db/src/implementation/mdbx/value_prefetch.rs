@@ -15,7 +15,7 @@ impl<'a> TableObject for PrefetchValue<'a> {
         txn: *const ffi::MDBX_txn,
         value: ffi::MDBX_val,
     ) -> reth_libmdbx::Result<Self> {
-        #[cfg(test)]
+        #[cfg(all(test, not(feature = "redb")))]
         tests::PREFETCH_READS.with(|count| count.set(count.get() + 1));
         // SAFETY: MDBX invokes this decoder with a value from the live transaction.
         if let Some((start, len)) = unsafe { prefetch_range::<K>(txn, value) } {
@@ -61,7 +61,7 @@ fn page_range(address: usize, len: usize, page_size: usize) -> Option<(usize, us
     Some((start, end.checked_sub(start)?))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "redb")))]
 mod tests {
     use super::*;
     use crate::{

@@ -40,6 +40,7 @@ derive_more.workspace = true
 rustc-hash = { workspace = true, optional = true, features = ["std"] }
 sysinfo = { workspace = true, features = ["system"] }
 parking_lot = { workspace = true, optional = true }
+redb = { workspace = true, optional = true }
 
 # arbitrary utils
 strum = { workspace = true, features = ["derive"], optional = true }
@@ -94,3 +95,4 @@ arbitrary = [
     "reth-prune-types/arbitrary",
 ]
 disable-lock = []
+redb = ["mdbx", "dep:redb", "parking_lot"]

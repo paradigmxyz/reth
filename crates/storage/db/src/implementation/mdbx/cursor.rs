@@ -400,7 +400,7 @@ impl<T: DupSort> DbDupCursorRW<T> for Cursor<RW, T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "redb")))]
 mod tests {
 
     use crate::{

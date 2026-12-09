@@ -6,6 +6,8 @@ use std::path::Path;
 use tracing::{info, warn};
 
 pub use crate::implementation::mdbx::*;
+#[cfg(feature = "redb")]
+pub use crate::implementation::redb::{cursor, tx, DatabaseEnv};
 use crate::version::{check_db_version_file, create_db_version_file, DatabaseVersionError};
 pub use reth_libmdbx::*;
 
