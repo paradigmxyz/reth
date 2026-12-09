@@ -428,7 +428,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         while let Poll::Ready(Some((hash, peer, id, response))) = self.requests.poll_next_unpin(cx)
         {
             decrement(&mut self.requests_by_peer, peer, 1);
-            if response.is_none() {
             let no_reply = response.is_none();
             // The reply just came from the session that sent it.
             let invalid = self.on_response(hash, peer, id, response);

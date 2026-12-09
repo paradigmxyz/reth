@@ -3580,7 +3580,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Bytes reserved for blob transaction bodies and their cells.",
+      "description": "Bytes reserved for blob transaction bodies and their cells, released once a body's check starts.",
       "fieldConfig": {
         "defaults": {
           "color": {
