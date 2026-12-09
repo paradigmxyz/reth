@@ -158,8 +158,8 @@ pub use reth_network_p2p::sync::{NetworkSyncUpdater, SyncState};
 pub use reth_network_types::{PeersConfig, SessionsConfig};
 pub use session::{
     ActiveSessionHandle, ActiveSessionMessage, Direction, EthRlpxConnection, PeerInfo,
-    PendingSessionEvent, PendingSessionHandle, PendingSessionHandshakeError, SessionCommand,
-    SessionEvent, SessionId, SessionManager,
+    PendingSessionEvent, PendingSessionHandle, PendingSessionHandshakeError, SatelliteSnap,
+    SessionCommand, SessionEvent, SessionId, SessionManager,
 };
 
 pub use builder::NetworkBuilder;

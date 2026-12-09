@@ -4,8 +4,11 @@
 use alloy_primitives::{bytes::BytesMut, B256};
 use futures::Stream;
 use reth_eth_wire::{
-    capability::SharedCapabilities, multiplex::ProtocolConnection, protocol::Protocol,
-    snap::GetAccountRangeMessage, Capability, EthVersion,
+    capability::SharedCapabilities,
+    multiplex::ProtocolConnection,
+    protocol::Protocol,
+    snap::{AccountRangeMessage, GetAccountRangeMessage},
+    Capability, EthVersion,
 };
 use reth_network::{
     eth_requests::SOFT_RESPONSE_LIMIT,
@@ -14,7 +17,7 @@ use reth_network::{
     BlockDownloaderProvider,
 };
 use reth_network_api::{Direction, PeerId};
-use reth_network_p2p::{error::RequestError, snap::client::SnapClient};
+use reth_network_p2p::snap::client::{SnapClient, SnapResponse};
 use reth_provider::test_utils::MockEthProvider;
 use std::{
     net::SocketAddr,
@@ -89,13 +92,11 @@ impl Stream for InertConnection {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn eth_snap_and_third_satellite_protocol_fails_fast_on_snap_request() {
+async fn eth_snap_and_third_satellite_protocol_serves_snap_request() {
     reth_tracing::init_test_tracing();
 
-    // Snap is only wired up for the dedicated eth+snap/2 connection; a third negotiated
-    // capability forces the satellite multiplexer instead, which does not serve snap. A snap
-    // request over such a session must fail fast with a typed error rather than hang waiting for
-    // a response that will never come.
+    // A third negotiated capability puts the session on the satellite multiplexer instead of the
+    // dedicated eth+snap/2 stream. Snap must still be served there.
     let les_protocol = Protocol::new(Capability::new_static("les", 1), 1);
     let protocols = vec![EthVersion::Eth71.into(), Protocol::snap_2(), les_protocol.clone()];
 
@@ -122,5 +123,14 @@ async fn eth_snap_and_third_satellite_protocol_fails_fast_on_snap_request() {
     .await
     .expect("request should not hang");
 
-    assert_eq!(result.unwrap_err(), RequestError::UnsupportedCapability);
+    let response = result.unwrap();
+    assert_eq!(response.peer_id(), *net.peers()[1].peer_id());
+    assert_eq!(
+        response.into_data(),
+        SnapResponse::AccountRange(AccountRangeMessage {
+            request_id: 51,
+            accounts: vec![],
+            proof: vec![],
+        })
+    );
 }

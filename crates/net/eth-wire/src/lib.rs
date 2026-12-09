@@ -37,7 +37,7 @@ pub use tokio_util::codec::{
 
 pub use crate::{
     disconnect::CanDisconnect,
-    eth_snap::{EthSnapMessage, EthSnapStream},
+    eth_snap::{EthSnapMessage, EthSnapStream, SnapStreamInner},
     ethstream::{EthStream, EthStreamInner, UnauthedEthStream},
     hello::{HelloMessage, HelloMessageBuilder, HelloMessageWithProtocols},
     p2pstream::{

@@ -26,9 +26,9 @@ use futures::{
 use reth_ecies::{stream::ECIESStream, ECIESError};
 use reth_eth_wire::{
     errors::EthStreamError, handshake::EthRlpxHandshake, multiplex::RlpxProtocolMultiplexer,
-    BlockRangeUpdate, Capabilities, DisconnectReason, EthSnapStream, EthStream, EthVersion,
-    HelloMessageWithProtocols, NetworkPrimitives, UnauthedP2PStream, UnifiedStatus,
-    HANDSHAKE_TIMEOUT,
+    protocol::ProtocolIngressLimits, BlockRangeUpdate, Capabilities, Capability, DisconnectReason,
+    EthSnapStream, EthStream, EthVersion, HelloMessageWithProtocols, NetworkPrimitives,
+    UnauthedP2PStream, UnifiedStatus, HANDSHAKE_TIMEOUT,
 };
 use reth_ethereum_forks::{ForkFilter, ForkId, ForkTransition, Head};
 use reth_metrics::common::mpsc::MeteredPollSender;
@@ -58,7 +58,7 @@ use tracing::{instrument, trace};
 use crate::session::active::{
     request_timeout_interval, BroadcastItemCounter, RANGE_UPDATE_INTERVAL,
 };
-pub use conn::EthRlpxConnection;
+pub use conn::{EthRlpxConnection, SatelliteSnap};
 use handle::SessionCommandSender;
 pub use handle::{
     ActiveSessionHandle, ActiveSessionMessage, PendingSessionEvent, PendingSessionHandle,
@@ -1351,8 +1351,8 @@ async fn authenticate_stream<N: NetworkPrimitives>(
     } else if p2p_stream.shared_capabilities().is_exact_eth_snap_v2() {
         // Exactly `eth` + `snap/2` (no other extras): use the dedicated stream instead of the
         // general-purpose satellite multiplexer. If `snap/2` is negotiated alongside other extra
-        // capabilities, fall through to the satellite path — the dedicated stream only composes
-        // `eth` and `snap/2`.
+        // capabilities, fall through to the satellite path, which installs its own `snap/2`
+        // receiver — the dedicated stream only composes `eth` and `snap/2`.
         match EthSnapStream::handshake(
             p2p_stream,
             status,
@@ -1401,6 +1401,24 @@ async fn authenticate_stream<N: NetworkPrimitives>(
                 .expect("remaining handler capability was negotiated");
         }
 
+        let mut snap = None;
+        let caps = multiplex_stream.shared_capabilities();
+        if let Ok(eth) = caps.eth() &&
+            let Some(shared_snap) = caps.find(&Capability::snap_2())
+        {
+            // Shared capabilities are ordered by name, so `snap/2` always follows `eth`.
+            let eth_to_snap_offset =
+                shared_snap.relative_message_id_offset() - eth.relative_message_id_offset();
+            // Like on the dedicated stream, `snap/2` frames share the `eth` message size limit.
+            let limits = ProtocolIngressLimits::new(eth_max_message_size.max(1));
+            multiplex_stream
+                .install_protocol_with_limits(&Capability::snap_2(), limits, |inbound| {
+                    snap = Some(SatelliteSnap::new(inbound, eth_to_snap_offset));
+                    stream::pending()
+                })
+                .expect("snap/2 was negotiated");
+        }
+
         let (multiplex_stream, their_status) = match multiplex_stream
             .into_eth_satellite_stream(status, fork_filter, handshake, eth_max_message_size)
             .await
@@ -1417,7 +1435,7 @@ async fn authenticate_stream<N: NetworkPrimitives>(
         };
         protocol_start.send_replace(true);
 
-        (multiplex_stream.into(), their_status)
+        (EthRlpxConnection::Satellite(Box::new(multiplex_stream), snap), their_status)
     };
 
     // The limit applies after the Status handshake, which keeps its own. Oversized eth frames are
