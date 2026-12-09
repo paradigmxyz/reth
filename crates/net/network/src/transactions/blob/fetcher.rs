@@ -30,7 +30,10 @@ use alloy_primitives::{
 use futures::{stream::FuturesUnordered, Future, StreamExt};
 use rand::Rng;
 use reth_eth_wire::{Cells, GetCells, NetworkPrimitives};
-use reth_metrics::{metrics::Counter, Metrics};
+use reth_metrics::{
+    metrics::{Counter, Gauge},
+    Metrics,
+};
 use reth_network_api::{CellCustody, PeerRequest};
 use reth_network_peers::PeerId;
 use reth_network_types::session::config::INITIAL_REQUEST_TIMEOUT;
@@ -434,9 +437,14 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         while let Poll::Ready(Some((hash, peer, id, response))) = self.requests.poll_next_unpin(cx)
         {
             decrement(&mut self.requests_by_peer, peer, 1);
+            let no_reply = response.is_none();
             // The reply just came from the session that sent it.
-            if self.on_response(hash, peer, id, response) {
+            let invalid = self.on_response(hash, peer, id, response);
+            if invalid {
                 checked.push(Err((peer, true)));
+            }
+            if no_reply || invalid {
+                self.metrics.failed_cell_requests.increment(1);
             }
         }
 
@@ -465,6 +473,14 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         } else {
             Poll::Ready(checked)
         }
+    }
+
+    /// Updates the gauges. Called on every manager poll, since `poll` is skipped while pool
+    /// imports are at capacity.
+    pub(crate) fn update_metrics(&self) {
+        self.metrics.pending_transactions.set(self.pending.len() as f64);
+        self.metrics.body_bytes.set(self.bytes as f64);
+        self.metrics.inflight_cell_requests.set(self.requests.len() as f64);
     }
 
     // Records that `peer` announced the blob transaction `hash` with the cells in `mask`. Returns
@@ -724,6 +740,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             self.next_request_id += 1;
             pending.state = State::Requested(id, requested.intersection(pending.role.target()));
             queued = true;
+            self.metrics.cell_requests.increment(1);
             self.requests.push(Box::pin(async move {
                 let response = tokio::time::timeout(REQUEST_TIMEOUT, rx)
                     .await
@@ -972,6 +989,16 @@ struct BlobFetcherMetrics {
     samples_fetched_in_full: Counter,
     /// Bodies fetched again after arriving without room or failing a check.
     refetched: Counter,
+    /// Transactions whose cells are being fetched or checked.
+    pending_transactions: Gauge,
+    /// Bytes reserved for stored bodies and their cells, released once a body's check starts.
+    body_bytes: Gauge,
+    /// `GetCells` requests in flight.
+    inflight_cell_requests: Gauge,
+    /// `GetCells` requests sent.
+    cell_requests: Counter,
+    /// `GetCells` requests that timed out, failed or sent cells for another blob count.
+    failed_cell_requests: Counter,
 }
 
 #[cfg(test)]
