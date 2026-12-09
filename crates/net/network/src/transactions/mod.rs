@@ -810,10 +810,8 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         let has_eth68_metadata = announcement.version().has_eth68_metadata();
 
         announcement.retain(|tx| {
-            // A blob transaction held for a nonce gap was already fetched and checked.
             if self.transactions_by_peers.contains_key(&tx.hash) ||
-                self.bad_imports.contains(&tx.hash) ||
-                self.nonce_gapped_blob_txs.iter().any(|(_, (_, held))| *held.hash() == tx.hash)
+                self.bad_imports.contains(&tx.hash)
             {
                 return false
             }
@@ -3368,20 +3366,6 @@ mod tests {
         // The cells of the second transaction passed the check first.
         import_verified(&mut tx_manager, second.clone()).await;
         assert!(!tx_manager.pool.contains(second.hash()));
-        // Announcing it again doesn't fetch it again while it waits.
-        let peer_id = PeerId::random();
-        let (peer, _rx) = new_mock_session(peer_id, EthVersion::Eth68);
-        tx_manager.peers.insert(peer_id, peer);
-        tx_manager.on_new_pooled_transaction_hashes(
-            peer_id,
-            NewPooledTransactionHashes68 {
-                hashes: vec![*second.hash()],
-                types: vec![EIP4844_TX_TYPE_ID],
-                sizes: vec![second.encoded_length()],
-            }
-            .into(),
-        );
-        assert!(tx_manager.transaction_fetcher.queued_hashes(&peer_id).is_empty());
 
         import_verified(&mut tx_manager, first.clone()).await;
         let results = tx_manager.pool_imports.next().await.unwrap();
