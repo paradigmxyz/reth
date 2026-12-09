@@ -119,6 +119,8 @@ impl<C: ChainSpecParser> EnvironmentArgs<C> {
 
         let mut config = Config::from_path(&config_path)
             .wrap_err_with(|| format!("Could not load config file {config_path:?}"))?;
+        config.static_files = self.static_files.merge_with_config(config.static_files, false);
+        config.static_files.validate()?;
 
         // Make sure ETL doesn't default to /tmp/, but to whatever datadir is set to
         if config.stages.etl.dir.is_none() {
@@ -130,22 +132,26 @@ impl<C: ChainSpecParser> EnvironmentArgs<C> {
 
         info!(target: "reth::cli", ?db_path, ?sf_path, "Opening storage");
         let genesis_block_number = self.chain.genesis().number.unwrap_or_default();
-        let (db, sfp) = match access {
+        let (db, sf_builder) = match access {
             AccessRights::RW | AccessRights::RwInconsistent => (
                 init_db(db_path, self.db.database_args())?,
-                StaticFileProviderBuilder::read_write(sf_path)
-                    .with_metrics()
-                    .with_genesis_block_number(genesis_block_number)
-                    .build()?,
+                StaticFileProviderBuilder::read_write(sf_path),
             ),
             AccessRights::RO | AccessRights::RoInconsistent => (
                 open_db_read_only(&db_path, self.db.database_args())?,
-                StaticFileProviderBuilder::read_only(sf_path)
-                    .with_metrics()
-                    .with_genesis_block_number(genesis_block_number)
-                    .build()?,
+                StaticFileProviderBuilder::read_only(sf_path),
             ),
         };
+        let blocks_per_file = if access.is_read_write() {
+            config.static_files.blocks_per_file_with_pruning(config.prune.segments.receipts)
+        } else {
+            config.static_files.as_blocks_per_file_map()
+        };
+        let sfp = sf_builder
+            .with_metrics()
+            .with_blocks_per_file_for_segments(&blocks_per_file)
+            .with_genesis_block_number(genesis_block_number)
+            .build()?;
         let rocksdb_provider = if !access.is_read_write() && !RocksDBProvider::exists(&rocksdb_path)
         {
             // RocksDB database doesn't exist yet (e.g. datadir restored from a snapshot

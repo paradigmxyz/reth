@@ -534,13 +534,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{Block, BlockBody, Header};
+    use alloy_consensus::{Block, BlockBody, Header, TxLegacy};
     use alloy_eips::{
         eip4844::DATA_GAS_PER_BLOB, eip7702::Authorization, BlockId, BlockNumberOrTag,
     };
     use alloy_genesis::{Genesis, GenesisAccount};
     use alloy_network::TransactionBuilder;
-    use alloy_primitives::{Address, Bytes, Signature, B256, U256, U64};
+    use alloy_primitives::{Address, Bytes, Signature, TxKind, B256, U256, U64};
     use alloy_rpc_types::FeeHistory;
     use alloy_rpc_types_eth::{
         simulate::{SimBlock, SimulatePayload},
@@ -573,11 +573,16 @@ mod tests {
     };
     use reth_rpc_convert::{EthTxEnvError, TryIntoTxEnv};
     use reth_rpc_eth_api::{
-        helpers::{Call, EthBlocks, EthCall, EthTransactions, LoadPendingBlock, SpawnBlocking},
+        helpers::{
+            Call, EthBlocks, EthCall, EthTransactions, GetBlockAccessList, LoadPendingBlock,
+            SpawnBlocking,
+        },
         node::RpcNodeCoreAdapter,
         EthApiServer,
     };
-    use reth_rpc_eth_types::{receipt::EthReceiptConverter, EthConfig, RpcInvalidTransactionError};
+    use reth_rpc_eth_types::{
+        receipt::EthReceiptConverter, EthConfig, EthStateCacheConfig, RpcInvalidTransactionError,
+    };
     use reth_rpc_server_types::constants::DEFAULT_MAX_CALL_MANY_CALLS;
     use reth_storage_api::{
         BalProvider, BlockReaderIdExt, NodePrimitivesProvider, StateProviderFactory,
@@ -1777,6 +1782,94 @@ mod tests {
         });
     }
 
+    /// A dropped `eth_getBlockAccessList` request stops its replay at the next transaction, so the
+    /// replay does not finish and cache its result.
+    #[tokio::test]
+    #[expect(clippy::await_holding_lock, reason = "the held lock stalls the replay")]
+    async fn block_access_list_replay_stops_when_cancelled() {
+        let provider = MockEthProvider::default();
+        let key = generators::generate_key(&mut rand::rng());
+        let transactions = (0..2)
+            .map(|nonce| {
+                generators::sign_tx_with_key_pair(
+                    key,
+                    reth_ethereum_primitives::Transaction::Legacy(TxLegacy {
+                        chain_id: Some(1),
+                        nonce,
+                        gas_price: 1_000_000_000,
+                        gas_limit: 21_000,
+                        to: TxKind::Call(Address::repeat_byte(0xaa)),
+                        ..Default::default()
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        let sender = transactions[0].recover_signer().unwrap();
+        provider.add_account(sender, ExtendedAccount::new(0, U256::MAX));
+        let block = Block {
+            header: Header {
+                number: 13_000_000,
+                timestamp: 1_629_000_000,
+                base_fee_per_gas: Some(1_000_000_000),
+                gas_limit: 30_000_000,
+                ..Default::default()
+            },
+            body: BlockBody { transactions, ..Default::default() },
+        };
+        let block_hash = block.header.hash_slow();
+        provider.add_block(block_hash, block.clone());
+        // The cache reads from its own provider, so the replay's parent state is the request's
+        // only clone of `provider`.
+        let cache_provider = MockEthProvider::default();
+        cache_provider.add_block(block_hash, block);
+        let cache_config = EthStateCacheConfig { cache_computed_bals: true, ..Default::default() };
+        let api = EthApiBuilder::new(
+            provider.clone(),
+            testing_pool(),
+            NoopNetwork::default(),
+            EthEvmConfig::new(provider.chain_spec()),
+        )
+        .eth_cache(EthStateCache::spawn_with(cache_provider, cache_config, Runtime::test()))
+        .eth_state_cache_config(cache_config)
+        .build();
+        let permits = api.blocking_io_task_guard().available_permits();
+
+        // Holding the accounts stalls the replay on the first transaction's sender.
+        let accounts = provider.accounts.lock();
+        let mut request = Box::pin(api.get_block_access_list(block_hash.into()));
+        // The replay clones the provider for its parent state once its task has started, so
+        // dropping the request after that cancels a running replay. Other clones held by the
+        // API's background tasks are only dropped, so the lowest count seen is the baseline.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut providers = Arc::strong_count(&provider.accounts);
+            loop {
+                assert!(futures::poll!(&mut request).is_pending());
+                let count = Arc::strong_count(&provider.accounts);
+                if count > providers && api.blocking_io_task_guard().available_permits() < permits {
+                    break
+                }
+                providers = providers.min(count);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(request);
+        drop(accounts);
+        // Completes once the replay has exited and released its permit.
+        drop(
+            api.blocking_io_task_guard()
+                .clone()
+                .acquire_many_owned(u32::try_from(permits).unwrap())
+                .await
+                .unwrap(),
+        );
+        assert!(api.cache().get_bal(block_hash).await.unwrap().is_none());
+
+        api.get_block_access_list(block_hash.into()).await.unwrap().unwrap();
+        assert!(api.cache().get_bal(block_hash).await.unwrap().is_some());
+    }
+
     #[tokio::test]
     async fn header_responses_omit_size_while_blocks_keep_it() {
         let provider = MockEthProvider::default();
@@ -1879,7 +1972,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn call_preserves_block_number_and_saturates_fee_overrides() {
+    async fn call_preserves_block_number_and_fee_overrides() {
         let contract = Address::repeat_byte(0xaa);
         let sender = Address::repeat_byte(0x11);
         let provider = MockEthProvider::default()
@@ -1898,38 +1991,39 @@ mod tests {
             },
         );
         let api = build_test_eth_api(provider);
-        // Return NUMBER, BASEFEE, and BLOBBASEFEE.
-        let overrides = EvmOverrides::state(Some(StateOverride::from_iter([(
-            contract,
-            AccountOverride {
-                code: Some(alloy_primitives::bytes!("43600052486020524a60405260606000f3")),
+        let request = TransactionRequest::default()
+            .with_from(sender)
+            .with_to(contract)
+            .with_gas_limit(100_000);
+        let fee = U256::from(u64::MAX) + U256::ONE;
+        for (request, fee, gas_price) in [
+            (TransactionRequest { gas_price: Some(1), ..request.clone() }, U256::MAX, U256::ONE),
+            // The gas price is derived from the fee cap and the base fee override.
+            (request.max_fee_per_gas(u128::MAX).max_priority_fee_per_gas(0), fee, fee),
+        ] {
+            // Return NUMBER, BASEFEE, BLOBBASEFEE, and GASPRICE.
+            let overrides = EvmOverrides::state(Some(StateOverride::from_iter([(
+                contract,
+                AccountOverride {
+                    code: Some(alloy_primitives::bytes!(
+                        "43600052486020524a6040523a60605260806000f3"
+                    )),
+                    ..Default::default()
+                },
+            )])))
+            .with_block(Box::new(BlockOverrides {
+                number: Some(U256::MAX),
+                base_fee: Some(fee),
+                blob_base_fee: Some(fee),
                 ..Default::default()
-            },
-        )])))
-        .with_block(Box::new(BlockOverrides {
-            number: Some(U256::MAX),
-            base_fee: Some(U256::MAX),
-            blob_base_fee: Some(U256::MAX),
-            ..Default::default()
-        }));
-        let result = EthCall::call(
-            &api,
-            TransactionRequest {
-                gas_price: Some(1),
-                ..TransactionRequest::default()
-                    .with_from(sender)
-                    .with_to(contract)
-                    .with_gas_limit(100_000)
-            },
-            None,
-            overrides,
-        )
-        .await
-        .unwrap();
-        assert_eq!(result.len(), 96);
-        assert_eq!(U256::from_be_slice(&result[..32]), U256::MAX);
-        assert_eq!(U256::from_be_slice(&result[32..64]), U256::from(u64::MAX));
-        assert_eq!(U256::from_be_slice(&result[64..]), U256::from(u128::MAX));
+            }));
+            let result = EthCall::call(&api, request, None, overrides).await.unwrap();
+            assert_eq!(result.len(), 128);
+            assert_eq!(U256::from_be_slice(&result[..32]), U256::MAX);
+            assert_eq!(U256::from_be_slice(&result[32..64]), fee);
+            assert_eq!(U256::from_be_slice(&result[64..96]), fee);
+            assert_eq!(U256::from_be_slice(&result[96..]), gas_price);
+        }
     }
 
     #[tokio::test]
