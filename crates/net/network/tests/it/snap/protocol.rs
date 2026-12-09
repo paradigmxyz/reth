@@ -4,11 +4,8 @@
 use alloy_primitives::{bytes::BytesMut, B256};
 use futures::Stream;
 use reth_eth_wire::{
-    capability::SharedCapabilities,
-    multiplex::ProtocolConnection,
-    protocol::Protocol,
-    snap::{AccountRangeMessage, GetAccountRangeMessage},
-    Capability, EthVersion,
+    capability::SharedCapabilities, multiplex::ProtocolConnection, protocol::Protocol,
+    snap::GetAccountRangeMessage, Capability, EthVersion,
 };
 use reth_network::{
     eth_requests::SOFT_RESPONSE_LIMIT,
@@ -17,10 +14,7 @@ use reth_network::{
     BlockDownloaderProvider,
 };
 use reth_network_api::{Direction, PeerId};
-use reth_network_p2p::{
-    error::RequestError,
-    snap::client::{SnapClient, SnapResponse},
-};
+use reth_network_p2p::{error::RequestError, snap::client::SnapClient};
 use reth_provider::test_utils::MockEthProvider;
 use std::{
     net::SocketAddr,
@@ -95,11 +89,13 @@ impl Stream for InertConnection {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn eth_snap_and_third_satellite_protocol_serves_snap_request() {
+async fn eth_snap_and_third_satellite_protocol_fails_fast_on_snap_request() {
     reth_tracing::init_test_tracing();
 
-    // A third negotiated capability puts the session on the satellite multiplexer instead of the
-    // dedicated eth+snap/2 stream. Snap must still be served there.
+    // Snap is only wired up for the dedicated eth+snap/2 connection; a third negotiated
+    // capability forces the satellite multiplexer instead, which does not serve snap. A snap
+    // request over such a session must fail fast with a typed error rather than hang waiting for
+    // a response that will never come.
     let les_protocol = Protocol::new(Capability::new_static("les", 1), 1);
     let protocols = vec![EthVersion::Eth71.into(), Protocol::snap_2(), les_protocol.clone()];
 
@@ -117,105 +113,6 @@ async fn eth_snap_and_third_satellite_protocol_serves_snap_request() {
         Duration::from_secs(5),
         fetch.get_account_range(GetAccountRangeMessage {
             request_id: 51,
-            root_hash: B256::ZERO,
-            starting_hash: B256::ZERO,
-            limit_hash: B256::repeat_byte(0xff),
-            response_bytes: SOFT_RESPONSE_LIMIT as u64,
-        }),
-    )
-    .await
-    .expect("request should not hang");
-
-    let response = result.unwrap();
-    assert_eq!(response.peer_id(), *net.peers()[1].peer_id());
-    assert_eq!(
-        response.into_data(),
-        SnapResponse::AccountRange(AccountRangeMessage {
-            request_id: 51,
-            accounts: vec![],
-            proof: vec![],
-        })
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn embedder_snap_handler_takes_precedence_only_without_built_in_snap() {
-    reth_tracing::init_test_tracing();
-
-    // With built-in snap/2 off, an embedder's snap/2 handler owns the capability, so the session
-    // neither reports snap support nor shadows that handler. With built-in snap/2 on, the
-    // embedder's handler is dropped from the hello and the built-in receiver serves snap/2.
-    let les_protocol = Protocol::new(Capability::new_static("les", 1), 1);
-    for built_in_snap in [false, true] {
-        let mut protocols = vec![EthVersion::Eth71.into(), les_protocol.clone()];
-        if built_in_snap {
-            protocols.push(Protocol::snap_2());
-        }
-
-        let provider = Arc::new(MockEthProvider::default());
-        let peer = || PeerConfig::new(provider.clone()).with_protocols(protocols.clone());
-        let mut net = Testnet::from_configs([peer(), peer()]).await.with_request_handlers();
-        net.for_each_mut(|peer| {
-            peer.add_rlpx_sub_protocol(InertProtocolHandler::new(les_protocol.clone()));
-            peer.add_rlpx_sub_protocol(InertProtocolHandler::new(Protocol::snap_2()));
-        });
-        let net = net.spawn();
-        net.connect_peers().await;
-        let fetch = net.peers()[0].network().fetch_client().await.unwrap();
-
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            fetch.get_account_range(GetAccountRangeMessage {
-                request_id: 52,
-                root_hash: B256::ZERO,
-                starting_hash: B256::ZERO,
-                limit_hash: B256::repeat_byte(0xff),
-                response_bytes: SOFT_RESPONSE_LIMIT as u64,
-            }),
-        )
-        .await
-        .expect("request should not hang");
-
-        if built_in_snap {
-            assert_eq!(
-                result.unwrap().into_data(),
-                SnapResponse::AccountRange(AccountRangeMessage {
-                    request_id: 52,
-                    accounts: vec![],
-                    proof: vec![],
-                })
-            );
-        } else {
-            assert_eq!(result.unwrap_err(), RequestError::UnsupportedCapability);
-        }
-    }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn built_in_snap_yields_to_extra_snap_handler_of_other_version() {
-    reth_tracing::init_test_tracing();
-
-    // An extra handler for another `snap` version is negotiated over the built-in `snap/2`. The
-    // session must leave that capability to the handler instead of sending `snap/2` on it.
-    let snap_258 = Protocol::new(Capability::new_static("snap", 258), 3);
-    let tst_protocol = Protocol::new(Capability::new_static("tst", 1), 1);
-    let protocols = vec![EthVersion::Eth71.into(), Protocol::snap_2()];
-
-    let provider = Arc::new(MockEthProvider::default());
-    let peer = || PeerConfig::new(provider.clone()).with_protocols(protocols.clone());
-    let mut net = Testnet::from_configs([peer(), peer()]).await.with_request_handlers();
-    net.for_each_mut(|peer| {
-        peer.add_rlpx_sub_protocol(InertProtocolHandler::new(snap_258.clone()));
-        peer.add_rlpx_sub_protocol(InertProtocolHandler::new(tst_protocol.clone()));
-    });
-    let net = net.spawn();
-    net.connect_peers().await;
-    let fetch = net.peers()[0].network().fetch_client().await.unwrap();
-
-    let result = tokio::time::timeout(
-        Duration::from_secs(5),
-        fetch.get_account_range(GetAccountRangeMessage {
-            request_id: 53,
             root_hash: B256::ZERO,
             starting_hash: B256::ZERO,
             limit_hash: B256::repeat_byte(0xff),

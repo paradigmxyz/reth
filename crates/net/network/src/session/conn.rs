@@ -5,14 +5,13 @@ use reth_ecies::stream::ECIESStream;
 use reth_eth_wire::{
     errors::{EthStreamError, P2PStreamError},
     message::EthBroadcastMessage,
-    multiplex::{ProtocolConnection, ProtocolProxy, RlpxSatelliteStream},
+    multiplex::{ProtocolProxy, RlpxSatelliteStream},
     snap::SnapProtocolMessage,
     EthMessage, EthNetworkPrimitives, EthSnapMessage, EthSnapStream, EthStream, EthVersion,
-    NetworkPrimitives, P2PStream, SnapStreamInner,
+    NetworkPrimitives, P2PStream,
 };
 use reth_eth_wire_types::RawCapabilityMessage;
 use std::{
-    io,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -43,9 +42,7 @@ pub enum EthRlpxConnection<N: NetworkPrimitives = EthNetworkPrimitives> {
     /// A dedicated connection that supports the ETH protocol and `snap/2` (EIP-8189).
     EthSnap(Box<EthSnapConnection<N>>),
     /// A connection that supports the ETH protocol and __at least one other__ `RLPx` protocol.
-    ///
-    /// Carries a [`SatelliteSnap`] if `snap/2` is one of them.
-    Satellite(Box<EthSatelliteConnection<N>>, Option<SatelliteSnap>),
+    Satellite(Box<EthSatelliteConnection<N>>),
 }
 
 impl<N: NetworkPrimitives> EthRlpxConnection<N> {
@@ -55,14 +52,14 @@ impl<N: NetworkPrimitives> EthRlpxConnection<N> {
         match self {
             Self::EthOnly(conn) => conn.version(),
             Self::EthSnap(conn) => conn.version(),
-            Self::Satellite(conn, _) => conn.primary().version(),
+            Self::Satellite(conn) => conn.primary().version(),
         }
     }
 
     /// Returns `true` if `snap/2` was negotiated on this connection.
     #[inline]
     pub(crate) const fn supports_snap(&self) -> bool {
-        matches!(self, Self::EthSnap(_) | Self::Satellite(_, Some(_)))
+        matches!(self, Self::EthSnap(_))
     }
 
     /// Consumes this type and returns the wrapped [`P2PStream`].
@@ -71,7 +68,7 @@ impl<N: NetworkPrimitives> EthRlpxConnection<N> {
         match self {
             Self::EthOnly(conn) => conn.into_inner(),
             Self::EthSnap(conn) => conn.into_inner(),
-            Self::Satellite(conn, _) => conn.into_inner(),
+            Self::Satellite(conn) => conn.into_inner(),
         }
     }
 
@@ -81,7 +78,7 @@ impl<N: NetworkPrimitives> EthRlpxConnection<N> {
         match self {
             Self::EthOnly(conn) => conn.inner_mut(),
             Self::EthSnap(conn) => conn.inner_mut(),
-            Self::Satellite(conn, _) => conn.inner_mut(),
+            Self::Satellite(conn) => conn.inner_mut(),
         }
     }
 
@@ -91,7 +88,7 @@ impl<N: NetworkPrimitives> EthRlpxConnection<N> {
         match self {
             Self::EthOnly(conn) => conn.inner(),
             Self::EthSnap(conn) => conn.inner(),
-            Self::Satellite(conn, _) => conn.inner(),
+            Self::Satellite(conn) => conn.inner(),
         }
     }
 
@@ -104,7 +101,7 @@ impl<N: NetworkPrimitives> EthRlpxConnection<N> {
         match self {
             Self::EthOnly(conn) => conn.start_send_broadcast(item),
             Self::EthSnap(conn) => conn.start_send_broadcast(item),
-            Self::Satellite(conn, _) => conn.primary_mut().start_send_broadcast(item),
+            Self::Satellite(conn) => conn.primary_mut().start_send_broadcast(item),
         }
     }
 
@@ -113,7 +110,7 @@ impl<N: NetworkPrimitives> EthRlpxConnection<N> {
         match self {
             Self::EthOnly(conn) => conn.start_send_raw(msg),
             Self::EthSnap(conn) => conn.start_send_raw(msg),
-            Self::Satellite(conn, _) => conn.primary_mut().start_send_raw(msg),
+            Self::Satellite(conn) => conn.primary_mut().start_send_raw(msg),
         }
     }
 
@@ -124,16 +121,7 @@ impl<N: NetworkPrimitives> EthRlpxConnection<N> {
     pub fn start_send_snap(&mut self, msg: SnapProtocolMessage) -> Result<(), EthStreamError> {
         match self {
             Self::EthSnap(conn) => conn.start_send_unpin(EthSnapMessage::Snap(msg)),
-            Self::Satellite(conn, Some(snap)) => {
-                let mut msg = snap.codec.encode_message(msg);
-                // The primary adds the `eth` offset, so the id only needs the distance to `snap/2`.
-                msg[0] = msg[0]
-                    .checked_add(snap.eth_to_snap_offset)
-                    .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-                conn.primary_mut().inner_mut().start_send_unpin(msg.freeze())?;
-                Ok(())
-            }
-            Self::EthOnly(_) | Self::Satellite(_, None) => {
+            Self::EthOnly(_) | Self::Satellite(_) => {
                 Err(P2PStreamError::CapabilityNotShared.into())
             }
         }
@@ -145,7 +133,7 @@ impl<N: NetworkPrimitives> EthRlpxConnection<N> {
         match self {
             Self::EthOnly(conn) => conn.set_reject_block_announcements(reject),
             Self::EthSnap(conn) => conn.set_reject_block_announcements(reject),
-            Self::Satellite(conn, _) => conn.primary_mut().set_reject_block_announcements(reject),
+            Self::Satellite(conn) => conn.primary_mut().set_reject_block_announcements(reject),
         }
     }
 }
@@ -167,17 +155,27 @@ impl<N: NetworkPrimitives> From<EthSnapConnection<N>> for EthRlpxConnection<N> {
 impl<N: NetworkPrimitives> From<EthSatelliteConnection<N>> for EthRlpxConnection<N> {
     #[inline]
     fn from(conn: EthSatelliteConnection<N>) -> Self {
-        Self::Satellite(Box::new(conn), None)
+        Self::Satellite(Box::new(conn))
     }
 }
 
 /// Delegates a call to the active variant's boxed stream (every variant is `Unpin`).
+///
+/// The second form runs `$adapt` on the eth-only variants to lift their result into the shared
+/// item type; the snap variant already yields it.
 macro_rules! delegate_call {
     ($self:ident.$method:ident($($args:ident),+)) => {
         match $self.get_mut() {
             Self::EthOnly(l) => l.$method($($args),+),
             Self::EthSnap(s) => s.$method($($args),+),
-            Self::Satellite(r, _) => r.$method($($args),+),
+            Self::Satellite(r) => r.$method($($args),+),
+        }
+    };
+    ($self:ident.$method:ident($($args:ident),+) => $adapt:expr) => {
+        match $self.get_mut() {
+            Self::EthOnly(l) => $adapt(l.$method($($args),+)),
+            Self::Satellite(r) => $adapt(r.$method($($args),+)),
+            Self::EthSnap(s) => s.$method($($args),+),
         }
     };
 }
@@ -186,27 +184,7 @@ impl<N: NetworkPrimitives> Stream for EthRlpxConnection<N> {
     type Item = Result<EthSnapMessage<N>, EthStreamError>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match self.get_mut() {
-            Self::EthOnly(l) => lift_eth(l.poll_next_unpin(cx)),
-            Self::EthSnap(s) => s.poll_next_unpin(cx),
-            Self::Satellite(r, None) => lift_eth(r.poll_next_unpin(cx)),
-            Self::Satellite(r, Some(snap)) => {
-                // Drain buffered `snap/2` frames before the satellite reads more from the wire, so
-                // neither protocol's inbound queue grows while the other is polled.
-                if let Poll::Ready(Some(msg)) = snap.poll_next_message(cx) {
-                    return Poll::Ready(Some(msg))
-                }
-                if let Some(end) = snap.end.take() {
-                    return Poll::Ready(end.map(Err))
-                }
-                match r.poll_next_unpin(cx) {
-                    Poll::Ready(Some(Ok(msg))) => Poll::Ready(Some(Ok(EthSnapMessage::Eth(msg)))),
-                    Poll::Ready(Some(Err(err))) => snap.poll_end(cx, Some(err)),
-                    Poll::Ready(None) => snap.poll_end(cx, None),
-                    Poll::Pending => snap.poll_next_message(cx),
-                }
-            }
-        }
+        delegate_call!(self.poll_next_unpin(cx) => lift_eth)
     }
 }
 
@@ -220,7 +198,7 @@ impl<N: NetworkPrimitives> Sink<EthMessage<N>> for EthRlpxConnection<N> {
     fn start_send(self: Pin<&mut Self>, item: EthMessage<N>) -> Result<(), Self::Error> {
         match self.get_mut() {
             Self::EthOnly(l) => l.start_send_unpin(item),
-            Self::Satellite(r, _) => r.start_send_unpin(item),
+            Self::Satellite(r) => r.start_send_unpin(item),
             Self::EthSnap(s) => s.start_send_unpin(EthSnapMessage::Eth(item)),
         }
     }
@@ -231,54 +209,6 @@ impl<N: NetworkPrimitives> Sink<EthMessage<N>> for EthRlpxConnection<N> {
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         delegate_call!(self.poll_close_unpin(cx))
-    }
-}
-
-/// The `snap/2` side of an [`EthRlpxConnection::Satellite`] connection.
-///
-/// Inbound `snap/2` frames arrive through a protocol installed on the multiplexer. Outbound ones
-/// are sent through the `eth` primary, so they share its queue and backpressure.
-#[derive(Debug)]
-pub struct SatelliteSnap {
-    /// Inbound `snap/2` frames with snap-relative message ids.
-    inbound: ProtocolConnection,
-    /// Distance from the `eth` message id offset to the `snap/2` one.
-    eth_to_snap_offset: u8,
-    /// Transport-free `snap/2` codec.
-    codec: SnapStreamInner,
-    /// End of the connection (`None`) or its error, held back until the `snap/2` frames queued
-    /// before it are delivered.
-    end: Option<Option<EthStreamError>>,
-}
-
-impl SatelliteSnap {
-    /// Creates the `snap/2` side from its installed protocol connection.
-    pub(crate) fn new(inbound: ProtocolConnection, eth_to_snap_offset: u8) -> Self {
-        Self { inbound, eth_to_snap_offset, codec: SnapStreamInner::default(), end: None }
-    }
-
-    /// Polls and decodes the next buffered inbound `snap/2` frame.
-    fn poll_next_message<N: NetworkPrimitives>(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<EthSnapMessage<N>, EthStreamError>>> {
-        self.inbound.poll_next_unpin(cx).map(|frame| {
-            frame.map(|frame| self.codec.decode_message(&frame).map(EthSnapMessage::Snap))
-        })
-    }
-
-    /// Ends the connection with `end`, after the `snap/2` frames that the poll which reached the
-    /// end queued before it, as the dedicated stream would deliver them first.
-    fn poll_end<N: NetworkPrimitives>(
-        &mut self,
-        cx: &mut Context<'_>,
-        end: Option<EthStreamError>,
-    ) -> Poll<Option<Result<EthSnapMessage<N>, EthStreamError>>> {
-        if let Poll::Ready(Some(msg)) = self.poll_next_message(cx) {
-            self.end = Some(end);
-            return Poll::Ready(Some(msg))
-        }
-        Poll::Ready(end.map(Err))
     }
 }
 

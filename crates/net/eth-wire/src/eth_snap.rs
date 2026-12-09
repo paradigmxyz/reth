@@ -49,8 +49,12 @@ pub struct EthSnapStream<St, N: NetworkPrimitives = EthNetworkPrimitives> {
     /// or above it are snap, rebased to snap-relative and validated by
     /// [`SnapProtocolMessage::decode_versioned`].
     snap_offset: u8,
-    /// Transport-free `snap/2` codec.
-    snap: SnapStreamInner,
+    /// Responses the remote owes for `snap/2` requests sent on this stream, keyed by request id.
+    ///
+    /// Like the `eth` codec's pending requests, a snap response is only decoded if it answers one
+    /// of these, and the entry is removed when it does, so the map is bounded by the snap requests
+    /// the owner keeps in flight.
+    pending_snap_responses: BTreeMap<u64, PendingSnapResponse>,
 }
 
 impl<St, N> EthSnapStream<St, N>
@@ -78,7 +82,7 @@ where
             handshake.handshake(&mut conn, status, fork_filter, HANDSHAKE_TIMEOUT).await?;
 
         let eth = EthStreamInner::with_max_message_size(eth_version, eth_max_message_size);
-        Ok((Self { conn, eth, snap_offset, snap: SnapStreamInner::default() }, their_status))
+        Ok((Self { conn, eth, snap_offset, pending_snap_responses: BTreeMap::new() }, their_status))
     }
 }
 
@@ -111,6 +115,51 @@ impl<St, N: NetworkPrimitives> EthSnapStream<St, N> {
     #[inline]
     pub fn into_inner(self) -> P2PStream<St> {
         self.conn
+    }
+
+    /// Consumes the pending request a framed `snap/2` response answers, without decoding the
+    /// response's lists.
+    ///
+    /// Like the `eth` codec, this rejects a response before decoding allocates per list entry if
+    /// nobody asked for it, if it holds more entries than requested, or if its range proof holds
+    /// more than [`MAX_RANGE_PROOF_NODES`] nodes. Messages that are not responses pass through.
+    fn take_pending_snap_response(&mut self, bytes: &[u8]) -> Result<(), SnapProtocolError> {
+        let Some((&id, mut buf)) = bytes.split_first() else { return Ok(()) };
+        let Some(message_id) = [
+            SnapMessageId::AccountRange,
+            SnapMessageId::StorageRanges,
+            SnapMessageId::ByteCodes,
+            SnapMessageId::BlockAccessLists,
+        ]
+        .into_iter()
+        .find(|response| *response as u8 == id) else {
+            return Ok(())
+        };
+
+        // Every response is a list that starts with the request id.
+        let mut payload = Header::decode_bytes(&mut buf, true)?;
+        let request_id = u64::decode(&mut payload)?;
+
+        let Some(pending) = self
+            .pending_snap_responses
+            .remove(&request_id)
+            .filter(|pending| pending.message_id == message_id)
+        else {
+            return Err(SnapProtocolError::UnsolicitedResponse { message_id, request_id })
+        };
+
+        // The request sizes the list right after the request id; range responses follow it with
+        // their proof.
+        let max_items = if list_exceeds_items(&mut payload, pending.max_items)? {
+            pending.max_items
+        } else if matches!(message_id, SnapMessageId::AccountRange | SnapMessageId::StorageRanges) &&
+            list_exceeds_items(&mut payload, MAX_RANGE_PROOF_NODES)?
+        {
+            MAX_RANGE_PROOF_NODES
+        } else {
+            return Ok(())
+        };
+        Err(SnapProtocolError::ResponseExceedsRequest { message_id, request_id, max_items })
     }
 }
 
@@ -175,7 +224,14 @@ where
             return Poll::Ready(Some(Err(EthStreamError::MessageTooBig(bytes.len()))))
         }
         bytes[0] = snap_id;
-        Poll::Ready(Some(this.snap.decode_message(&bytes).map(EthSnapMessage::Snap)))
+        if let Err(err) = this.take_pending_snap_response(&bytes) {
+            return Poll::Ready(Some(Err(err.into())))
+        }
+        Poll::Ready(Some(
+            SnapProtocolMessage::decode_versioned(SnapVersion::V2, &bytes)
+                .map(EthSnapMessage::Snap)
+                .map_err(Into::into),
+        ))
     }
 }
 
@@ -195,8 +251,13 @@ where
         let bytes = match item {
             EthSnapMessage::Eth(msg) => this.eth.encode_message(msg)?,
             EthSnapMessage::Snap(msg) => {
-                // Rebase the snap-relative id into the combined message space.
-                let mut buf = this.snap.encode_message(msg);
+                if let Some((request_id, response)) = PendingSnapResponse::for_request(&msg) {
+                    this.pending_snap_responses.insert(request_id, response);
+                }
+                // Reclaim the freshly-encoded buffer as mutable without copying the payload, then
+                // rebase the snap-relative id into the combined message space.
+                let mut buf =
+                    msg.encode().0.try_into_mut().unwrap_or_else(|b| BytesMut::from(b.as_ref()));
                 mask_snap(&mut buf, this.snap_offset)?;
                 buf.freeze()
             }
@@ -213,86 +274,7 @@ where
     }
 }
 
-/// Transport-free `snap/2` codec for snap-relative message ids, shared by [`EthSnapStream`] and
-/// connections that carry `snap/2` next to other capabilities.
-#[derive(Debug, Default)]
-pub struct SnapStreamInner {
-    /// Responses the remote owes for `snap/2` requests encoded by [`Self::encode_message`], keyed
-    /// by request id.
-    ///
-    /// Like the `eth` codec's pending requests, a snap response is only decoded if it answers one
-    /// of these, and the entry is removed when it does, so the map is bounded by the snap requests
-    /// the owner keeps in flight.
-    pending_snap_responses: BTreeMap<u64, PendingSnapResponse>,
-}
-
-impl SnapStreamInner {
-    /// Decodes a `snap/2` message whose first byte is the snap-relative message id.
-    ///
-    /// Returns an error for a response that answers no request encoded by
-    /// [`Self::encode_message`], or that holds more entries than that request allows.
-    pub fn decode_message(&mut self, bytes: &[u8]) -> Result<SnapProtocolMessage, EthStreamError> {
-        self.take_pending_snap_response(bytes)?;
-        Ok(SnapProtocolMessage::decode_versioned(SnapVersion::V2, bytes)?)
-    }
-
-    /// Encodes a `snap/2` message with its snap-relative message id, recording requests so that
-    /// [`Self::decode_message`] accepts their responses.
-    pub fn encode_message(&mut self, msg: SnapProtocolMessage) -> BytesMut {
-        if let Some((request_id, response)) = PendingSnapResponse::for_request(&msg) {
-            self.pending_snap_responses.insert(request_id, response);
-        }
-        // Reclaim the freshly-encoded buffer as mutable without copying the payload.
-        msg.encode().0.try_into_mut().unwrap_or_else(|b| BytesMut::from(b.as_ref()))
-    }
-
-    /// Consumes the pending request a framed `snap/2` response answers, without decoding the
-    /// response's lists.
-    ///
-    /// Like the `eth` codec, this rejects a response before decoding allocates per list entry if
-    /// nobody asked for it, if it holds more entries than requested, or if its range proof holds
-    /// more than [`MAX_RANGE_PROOF_NODES`] nodes. Messages that are not responses pass through.
-    fn take_pending_snap_response(&mut self, bytes: &[u8]) -> Result<(), SnapProtocolError> {
-        let Some((&id, mut buf)) = bytes.split_first() else { return Ok(()) };
-        let Some(message_id) = [
-            SnapMessageId::AccountRange,
-            SnapMessageId::StorageRanges,
-            SnapMessageId::ByteCodes,
-            SnapMessageId::BlockAccessLists,
-        ]
-        .into_iter()
-        .find(|response| *response as u8 == id) else {
-            return Ok(())
-        };
-
-        // Every response is a list that starts with the request id.
-        let mut payload = Header::decode_bytes(&mut buf, true)?;
-        let request_id = u64::decode(&mut payload)?;
-
-        let Some(pending) = self
-            .pending_snap_responses
-            .remove(&request_id)
-            .filter(|pending| pending.message_id == message_id)
-        else {
-            return Err(SnapProtocolError::UnsolicitedResponse { message_id, request_id })
-        };
-
-        // The request sizes the list right after the request id; range responses follow it with
-        // their proof.
-        let max_items = if list_exceeds_items(&mut payload, pending.max_items)? {
-            pending.max_items
-        } else if matches!(message_id, SnapMessageId::AccountRange | SnapMessageId::StorageRanges) &&
-            list_exceeds_items(&mut payload, MAX_RANGE_PROOF_NODES)?
-        {
-            MAX_RANGE_PROOF_NODES
-        } else {
-            return Ok(())
-        };
-        Err(SnapProtocolError::ResponseExceedsRequest { message_id, request_id, max_items })
-    }
-}
-
-/// The response the remote owes for a `snap/2` request encoded by a [`SnapStreamInner`].
+/// The response the remote owes for a `snap/2` request sent on an [`EthSnapStream`].
 #[derive(Clone, Copy, Debug)]
 struct PendingSnapResponse {
     /// Message id the response must carry.

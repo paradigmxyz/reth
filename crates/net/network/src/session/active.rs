@@ -1177,7 +1177,7 @@ pub(crate) enum OutgoingMessage<N: NetworkPrimitives> {
     Broadcast(EthBroadcastMessage<N>),
     /// A raw capability message
     Raw(RawCapabilityMessage),
-    /// A `snap/2` message to send on a connection that negotiated `snap/2`.
+    /// A `snap/2` message to send over the dedicated `eth`+`snap` stream.
     Snap(SnapProtocolMessage),
 }
 
