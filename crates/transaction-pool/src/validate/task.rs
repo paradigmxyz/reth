@@ -317,6 +317,10 @@ where
     fn on_new_head_block(&self, new_tip_block: &SealedBlock<Self::Block>) {
         self.validator.on_new_head_block(new_tip_block)
     }
+
+    fn max_tx_input_bytes(&self) -> usize {
+        self.validator.max_tx_input_bytes()
+    }
 }
 
 /// Decrements the pending-send count even if the send future is cancelled.
