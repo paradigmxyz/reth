@@ -139,7 +139,10 @@ Networking:
           [default: 200]
 
       --snap.v2
-          Advertise and serve experimental snap/2. `reth node` also bootstraps a fresh database with it, and uses the staged pipeline while the chain head predates block access lists
+          Advertise and serve snap/2. `reth node` also bootstraps a fresh database with it, and uses the staged pipeline while the chain head predates block access lists
+
+      --eth.v72
+          Advertise eth/72 (EIP-8070), which exchanges blob transactions as cells. Needs Osaka: legacy EIP-4844 sidecars can't travel over eth/72
 
       --trusted-peers <TRUSTED_PEERS>
           Comma separated enode URLs or ENRs of trusted peers for P2P connections.
