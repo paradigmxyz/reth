@@ -30,7 +30,10 @@ use alloy_primitives::{
 use futures::{stream::FuturesUnordered, Future, StreamExt};
 use rand::Rng;
 use reth_eth_wire::{Cells, GetCells, NetworkPrimitives};
-use reth_metrics::{metrics::Counter, Metrics};
+use reth_metrics::{
+    metrics::{Counter, Gauge},
+    Metrics,
+};
 use reth_network_api::{CellCustody, PeerRequest};
 use reth_network_peers::PeerId;
 use reth_network_types::session::config::INITIAL_REQUEST_TIMEOUT;
@@ -425,6 +428,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         while let Poll::Ready(Some((hash, peer, id, response))) = self.requests.poll_next_unpin(cx)
         {
             decrement(&mut self.requests_by_peer, peer, 1);
+            if response.is_none() {
+                self.metrics.failed_requests.increment(1);
+            }
             // The reply just came from the session that sent it.
             if self.on_response(hash, peer, id, response) {
                 checked.push(Err((peer, true)));
@@ -437,6 +443,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         let mut queued = self.queue_verifications();
         let (sent, sample_deadline) = self.send_requests(peers);
         queued |= sent;
+        self.metrics.pending.set(self.pending.len() as f64);
+        self.metrics.buffered_bytes.set(self.bytes as f64);
+        self.metrics.inflight_requests.set(self.requests.len() as f64);
         // New futures need a first poll to register their wakers.
         if queued {
             cx.waker().wake_by_ref();
@@ -715,6 +724,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             self.next_request_id += 1;
             pending.state = State::Requested(id, requested.intersection(pending.role.target()));
             queued = true;
+            self.metrics.requests.increment(1);
             self.requests.push(Box::pin(async move {
                 let response = tokio::time::timeout(REQUEST_TIMEOUT, rx)
                     .await
@@ -963,6 +973,16 @@ struct BlobFetcherMetrics {
     samples_fetched_in_full: Counter,
     /// Bodies fetched again after arriving without room or failing a check.
     refetched: Counter,
+    /// Transactions whose cells are being fetched or checked.
+    pending: Gauge,
+    /// Bytes held for stored bodies.
+    buffered_bytes: Gauge,
+    /// `GetCells` requests in flight.
+    inflight_requests: Gauge,
+    /// `GetCells` requests sent.
+    requests: Counter,
+    /// `GetCells` requests that timed out or got no reply.
+    failed_requests: Counter,
 }
 
 #[cfg(test)]
