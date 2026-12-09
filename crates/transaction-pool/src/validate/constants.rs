@@ -11,7 +11,5 @@ pub const TX_SLOT_BYTE_SIZE: usize = 32 * 1024;
 /// which defaults to 32 KiB, so 128 KiB.
 pub const DEFAULT_MAX_TX_INPUT_BYTES: usize = 4 * TX_SLOT_BYTE_SIZE; // 128KB
 
-/// Maximum validation-prefix execution gas admitted by the Bogota devnet public pool.
-///
-/// This devnet follows EIP-8141's 100,000-gas public-mempool policy.
-pub(super) const MAX_VERIFY_GAS: u64 = 100_000;
+/// Maximum validation-prefix execution gas admitted by the public pool.
+pub(super) use alloy_eips::eip8141::MAX_VERIFY_GAS;
