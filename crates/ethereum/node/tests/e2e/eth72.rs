@@ -63,7 +63,6 @@ async fn peer_connecting_later_fetches_every_pooled_blob_tx() -> eyre::Result<()
         eth72_setup().with_num_nodes(2).with_connect_nodes(false).build().await?;
     let [source, sink] = &mut nodes[..] else { unreachable!() };
 
-    // Alternate blob counts so the sidecar assertion can detect a mix-up between payloads.
     let mut hashes = Vec::new();
     for signer in 0_u32..20 {
         let blobs = if signer.is_multiple_of(2) { 5 } else { 6 };

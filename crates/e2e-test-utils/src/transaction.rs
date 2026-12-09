@@ -131,7 +131,7 @@ impl TransactionTestContext {
     }
 
     /// Creates a blob transaction at `nonce` with `blobs` blobs in an EIP-7594 sidecar and signs
-    /// it. Transactions with the same number of blobs carry the same blobs.
+    /// it. The blobs differ by signer, nonce and index.
     pub async fn eip7594_blob_tx(
         chain_id: u64,
         wallet: PrivateKeySigner,
@@ -139,11 +139,15 @@ impl TransactionTestContext {
         blobs: u8,
     ) -> eyre::Result<TxEnvelope> {
         let mut tx = tx(chain_id, 210000, None, None, nonce, Some(20e9 as u128));
+        let address = wallet.address();
         let blobs = (0..blobs)
             .map(|index| {
-                // The last byte of the first field element keeps it below the modulus.
+                // Each value fills the low bytes of its own field element, keeping it below the
+                // modulus.
                 let mut blob = Blob::default();
                 blob[31] = index;
+                blob[44..64].copy_from_slice(address.as_slice());
+                blob[88..96].copy_from_slice(&nonce.to_be_bytes());
                 blob
             })
             .collect();
