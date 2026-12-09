@@ -4,8 +4,8 @@ pub use alloy_eips::eip7594::BlobTransactionCellSidecar;
 use alloy_eips::{
     eip4844::{env_settings::EnvKzgSettings, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
     eip7594::{
-        BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell,
-        BYTES_PER_CELL, CELLS_PER_EXT_BLOB,
+        blob_data_cells, BlobCellMask, BlobTransactionSidecarEip7594,
+        BlobTransactionSidecarVariant, Cell,
     },
 };
 use alloy_primitives::{map::FbBuildHasher, TxHash, B256};
@@ -45,9 +45,6 @@ const MAX_COMPUTED_CELL_BLOBS: u32 = 32;
 
 /// Refill of one blob to compute, ~15 ms of work a second at ~1.9 ms per blob.
 const COMPUTED_CELL_BLOB_REFILL: Duration = Duration::from_millis(125);
-
-/// The first half of the columns, whose cells are the blob itself.
-pub const DATA_COLUMNS: BlobCellMask = BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2);
 
 /// Blob cell availability stored for a transaction.
 ///
@@ -555,10 +552,10 @@ impl ComputedCells {
         cell_mask: BlobCellMask,
         now: impl FnOnce() -> Instant,
     ) -> Result<Option<Vec<Cell>>, BlobStoreError> {
-        if cell_mask.is_subset_of(DATA_COLUMNS) {
+        if cell_mask.is_subset_of(BlobCellMask::DATA_COLUMNS) {
             let mut cells = Vec::with_capacity(sidecar.blobs.len() * cell_mask.count());
             for blob in &sidecar.blobs {
-                let data = blob.as_chunks::<BYTES_PER_CELL>().0;
+                let data = blob_data_cells(blob);
                 cells.extend(cell_mask.selected_indices().map(|index| Cell::from(data[index])));
             }
             return Ok(Some(cells))
@@ -600,7 +597,7 @@ impl ComputedCells {
 
     /// Whether the cells of `tx` at `cell_mask` are free to serve or fit in the budget.
     pub(crate) fn can_compute(&self, tx: &TxHash, cell_mask: BlobCellMask) -> bool {
-        if cell_mask.is_subset_of(DATA_COLUMNS) {
+        if cell_mask.is_subset_of(BlobCellMask::DATA_COLUMNS) {
             return true
         }
         let cache = self.cache.lock();
@@ -669,7 +666,7 @@ pub struct BlobStoreCleanupStat {
 mod tests {
     use super::*;
     use crate::blobstore::cells::tests::{fixture, subset};
-    use alloy_eips::eip4844::Blob;
+    use alloy_eips::{eip4844::Blob, eip7594::CELLS_PER_EXT_BLOB};
 
     // A store with the sizes it counts for a cell sidecar and for the full sidecar.
     struct TestStore {
@@ -763,7 +760,7 @@ mod tests {
         let all = full.compute_cells().unwrap();
         let computed = ComputedCells::default();
 
-        for mask in [DATA_COLUMNS, BlobCellMask::from_bits(0b1011 << 60)] {
+        for mask in [BlobCellMask::DATA_COLUMNS, BlobCellMask::from_bits(0b1011 << 60)] {
             let expected = mask.matching_cells_from_computed_cells(&all);
             assert_eq!(computed.matching_cells(B256::ZERO, &full, mask).unwrap(), expected);
         }
@@ -829,9 +826,11 @@ mod tests {
         );
         assert_eq!(
             computed
-                .matching_cells_with_clock(uncached, full, DATA_COLUMNS, || before_refill)
+                .matching_cells_with_clock(uncached, full, BlobCellMask::DATA_COLUMNS, || {
+                    before_refill
+                })
                 .unwrap(),
-            all.matching_cells(DATA_COLUMNS)
+            all.matching_cells(BlobCellMask::DATA_COLUMNS)
         );
         assert_eq!(
             computed.matching_cells_with_clock(uncached, full, parity, || refill).unwrap(),

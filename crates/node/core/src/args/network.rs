@@ -251,10 +251,15 @@ pub struct NetworkArgs {
     #[command(flatten)]
     pub discovery: DiscoveryArgs,
 
-    /// Advertise and serve experimental snap/2. `reth node` also bootstraps a fresh database with
-    /// it, and uses the staged pipeline while the chain head predates block access lists.
+    /// Advertise and serve snap/2. `reth node` also bootstraps a fresh database with it, and uses
+    /// the staged pipeline while the chain head predates block access lists.
     #[arg(long = "snap.v2")]
     pub snap_v2: bool,
+
+    /// Advertise eth/72 (EIP-8070), which exchanges blob transactions as cells. Needs
+    /// Osaka: legacy EIP-4844 sidecars can't travel over eth/72.
+    #[arg(long = "eth.v72")]
+    pub eth_v72: bool,
 
     #[expect(clippy::doc_markdown)]
     /// Comma separated enode URLs or ENRs of trusted peers for P2P connections.
@@ -625,6 +630,7 @@ impl NetworkArgs {
         // Configure basic network stack
         NetworkConfigBuilder::<N>::new(secret_key, executor)
             .with_snap(self.snap_v2)
+            .with_eth72(self.eth_v72)
             .external_ip_resolver(self.nat.clone())
             .sessions_config(
                 config.sessions.clone().with_upscaled_event_buffer(peers_config.max_peers()),
@@ -756,6 +762,7 @@ impl Default for NetworkArgs {
         Self {
             discovery: DiscoveryArgs::default(),
             snap_v2: false,
+            eth_v72: false,
             trusted_peers: vec![],
             trusted_only: false,
             bootnodes: None,
@@ -1671,6 +1678,29 @@ mod tests {
                 .map(|protocol| protocol.cap.version)
                 .collect::<Vec<_>>();
             assert_eq!(versions, if enabled { vec![2] } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn eth_v72_flag_controls_advertisement() {
+        for (cli, enabled) in [(vec!["reth"], false), (vec!["reth", "--eth.v72"], true)] {
+            let args = CommandParser::<NetworkArgs>::parse_from(cli).args;
+            assert_eq!(args.eth_v72, enabled);
+            let config = args
+                .network_config::<EthNetworkPrimitives>(
+                    &Config::default(),
+                    MAINNET.clone(),
+                    SecretKey::from_secret_bytes([1u8; 32]).unwrap(),
+                    PathBuf::new(),
+                    Runtime::test(),
+                )
+                .build_with_noop_provider(MAINNET.clone());
+            let advertised = config
+                .hello_message
+                .protocols
+                .iter()
+                .any(|protocol| protocol.cap.name == "eth" && protocol.cap.version == 72);
+            assert_eq!(advertised, enabled);
         }
     }
 
