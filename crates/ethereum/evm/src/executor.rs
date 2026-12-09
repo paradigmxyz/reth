@@ -174,6 +174,13 @@ where
         self.inner.validate_transaction_gas_limit(transaction_gas_limit)
     }
 
+    fn validate_transaction_gas(
+        &mut self,
+        transaction: &Self::Transaction,
+    ) -> Result<(), BlockExecutionError> {
+        self.inner.validate_transaction_gas(transaction)
+    }
+
     fn execute_transaction_with_commit_condition(
         &mut self,
         transaction: impl ExecutorTx<Self>,
@@ -585,6 +592,13 @@ where
         gas_limit: u64,
     ) -> Result<(), BlockExecutionError> {
         self.inner.validate_transaction_gas_limit(gas_limit)
+    }
+
+    fn validate_transaction_gas(
+        &mut self,
+        transaction: &Self::Transaction,
+    ) -> Result<(), BlockExecutionError> {
+        self.inner.validate_transaction_gas(transaction)
     }
 
     fn execute_transaction_with_commit_condition(
@@ -1240,12 +1254,22 @@ mod tests {
         let transaction =
             Recovered::new_unchecked(TransactionSigned::Eip8141(payload.seal_slow()), sender);
         assert!(gas.maximum > 1_000_000);
+        executor.validate_transaction_gas(transaction.inner()).unwrap();
         executor.execute_transaction_without_commit(transaction.clone()).unwrap();
         for (execution_used, state_used, required) in
             [(1_000_001 - gas.execution, 0, gas.execution), (0, 1_000_001 - gas.state, gas.state)]
         {
             executor.inner.block_regular_gas_used = execution_used;
             executor.inner.block_state_gas_used = state_used;
+            assert!(matches!(
+                executor.validate_transaction_gas(transaction.inner()),
+                Err(BlockExecutionError::Validation(
+                    BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                        transaction_gas_limit,
+                        block_available_gas,
+                    }
+                )) if transaction_gas_limit == required && block_available_gas == required - 1
+            ));
             assert!(
                 matches!(executor.execute_transaction_without_commit(transaction.clone()), Err(BlockExecutionError::Validation(
                 BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {

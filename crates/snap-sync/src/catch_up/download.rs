@@ -247,8 +247,8 @@ mod tests {
         },
         SnapAccountStore, SnapGeneration,
     };
-    use alloy_eip7928::{AccountChanges, BalanceChange, BlockAccessIndex, CodeChange};
-    use alloy_primitives::{bytes, keccak256, Address, B256, U256};
+    use alloy_eip7928::{AccountChanges, BalanceChange, BlockAccessIndex};
+    use alloy_primitives::{keccak256, Address, B256, U256};
     use reth_db_api::{cursor::DbCursorRO, tables, transaction::DbTx};
     use reth_network_p2p::{error::PeerRequestResult, snap::client::SnapResponse};
     use reth_provider::{
@@ -748,49 +748,5 @@ mod tests {
         let lists: Vec<_> = lists.iter().map(|list| list.as_bal().to_vec()).collect();
         assert_eq!(lists, [credit(10), credit(20), credit(30)]);
         assert_eq!(*client.block_requests(), [hashes.clone(), hashes[1..].to_vec()]);
-    }
-    #[tokio::test]
-    async fn hash_only_code_changes_are_rejected_without_fetching_code() {
-        let code = bytes!("600100");
-        let hash = keccak256(&code);
-        let source = (1..=u8::MAX)
-            .map(Address::repeat_byte)
-            .find(|address| keccak256(address) > keccak256(CHANGED))
-            .unwrap();
-        let mut adoption = vec![
-            AccountChanges::new(source),
-            AccountChanges::new(CHANGED)
-                .with_code_change(CodeChange::new_hash(BlockAccessIndex::new(1), hash)),
-        ];
-        adoption.sort_by_key(AccountChanges::address);
-        let chain = BalChain::new(PIVOT, [credit(10), adoption]);
-        // The source's range has not been downloaded; the adopter's old range has.
-        let mut initial = accounts();
-        let mut source_account = account(1);
-        source_account.code_hash = hash;
-        initial.push((keccak256(source), source_account));
-        initial.sort_by_key(|(key, _)| *key);
-        let served = initial.iter().position(|(key, _)| *key == keccak256(CHANGED)).unwrap() + 1;
-        assert!(initial[served..].iter().any(|(key, _)| *key == keccak256(source)));
-        let (factory, write) = partially_downloaded(&chain, &initial, served);
-        let mut target = initial.clone();
-        target.iter_mut().find(|(key, _)| *key == keccak256(CHANGED)).unwrap().1.code_hash = hash;
-        target.iter_mut().find(|(key, _)| *key == keccak256(CHANGED)).unwrap().1.balance =
-            U256::from(10);
-        let tip = chain.tip().number;
-        let chain = chain.with_state_roots(&[(tip, state_root(&target))]);
-        chain.replace_after(&factory, PIVOT);
-        let write = advance(&factory, write, &chain, 2, &target);
-        let (client, mut catch_up) =
-            catch_up([chain.response(1, [Some(1), Some(2)])], factory.clone());
-        assert!(matches!(
-            catch_up.next(write, PIVOT + 2).await,
-            Err(SnapSyncError::UnsupportedCodeAdoption)
-        ));
-        assert!(client.code_requests().is_empty());
-        // The refused batch does not persist its earlier balance change.
-        assert_eq!(balance(&factory), account(2).balance);
-        let provider = factory.database_provider_ro().unwrap();
-        assert!(provider.tx_ref().get::<tables::Bytecodes>(hash).unwrap().is_none());
     }
 }

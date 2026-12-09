@@ -110,7 +110,7 @@ use crate::tree::{
     CacheWaitDurations, CachedStateProvider, EngineApiMetrics, EngineApiTreeState, ExecutionEnv,
     PayloadHandle, TreeConfig, WaitForCaches,
 };
-use alloy_consensus::{transaction::Either, Transaction as _};
+use alloy_consensus::transaction::Either;
 use alloy_eip7928::{
     bal::{Bal, DecodedBal},
     BlockAccessList,
@@ -1433,7 +1433,7 @@ where
         index: usize,
         tx: &TxTy<N>,
     ) -> Result<Result<(), ReuseMiss>, BlockExecutionError> {
-        executor.validate_transaction_gas_limit(tx.gas_limit())?;
+        executor.validate_transaction_gas(tx)?;
         let result = match results
             .take_valid(index, executor.evm_mut().state_db_mut())
             .map_err(BlockExecutionError::other)?

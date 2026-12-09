@@ -898,8 +898,7 @@ mod tests {
             let original = Account::new(transaction.nonce(), U256::MAX, Some(original.hash_slow()));
             let account = Account::new(transaction.nonce(), U256::MAX, Some(code.hash_slow()));
             let state = ExecutionOutcome::<()>::new_init(
-                [(sender, (Some(original), Some(account), Default::default()))]
-                    .into_iter()
+                std::iter::once((sender, (Some(original), Some(account), Default::default())))
                     .collect(),
                 Default::default(),
                 [(code.hash_slow(), code)],

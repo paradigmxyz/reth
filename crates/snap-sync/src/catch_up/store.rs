@@ -194,13 +194,6 @@ impl<T: MetadataProvider> SnapCatchUpStore for T {
     {
         let mut update = BalStateUpdate::default();
         for account_changes in bal {
-            if account_changes
-                .code_changes()
-                .iter()
-                .any(|change| change.adopted_code_hash().is_some())
-            {
-                return Err(SnapSyncError::UnsupportedCodeAdoption)
-            }
             let account_info = account_changes.account_info();
             // Read-only entries record accesses, not changes.
             if !account_info.changes_state_root(account_changes) {

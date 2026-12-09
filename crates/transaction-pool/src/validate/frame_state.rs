@@ -26,7 +26,7 @@ pub struct FrameValidation {
     pub payer: Address,
     /// Signed maximum fee reserved for the frame, independent of current base fees.
     pub max_cost: U256,
-    /// Payer balance at validation time.
+    /// Payer balance available after reserving any canonical paymaster withdrawal.
     pub payer_balance: U256,
     /// Head against which this metadata was validated.
     pub head_hash: B256,
