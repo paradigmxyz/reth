@@ -62,16 +62,15 @@ where
         .await
 }
 
-// Checks the `cells` at the columns in `mask` against the pooled sample of `hash` and stores them
-// with its cells. Returns `None` if the sample is gone or the cells are invalid.
+// Checks the `cells` at the columns in `mask` against the pooled sample of `hash` and adds them to
+// its cells. Returns `None` if the sample is gone or the cells are invalid.
 fn store_cells<P: TransactionPool>(
     pool: &P,
     hash: B256,
     mask: BlobCellMask,
     cells: Vec<Cell>,
 ) -> Option<()> {
-    let store = pool.blob_store();
-    let stored = store.get_cell_sidecar(hash).ok()??;
+    let stored = pool.blob_store().get_cell_sidecar(hash).ok()??;
     let reply = BlobTransactionCellSidecar::new(
         stored.commitments().to_vec(),
         stored.proofs().to_vec(),
@@ -80,32 +79,7 @@ fn store_cells<P: TransactionPool>(
     )?;
     let hashes = stored.versioned_hashes().collect::<Vec<_>>();
     reply.validate(&hashes, EnvKzgSettings::Default.get()).ok()?;
-    let (kept, added) = (stored.mask(), mask.difference(stored.mask()));
-    if added.count() == 0 {
-        return Some(())
-    }
-    let columns = kept.union(added);
-    let new_cells = reply.matching_cells(added)?;
-    let mut merged = Vec::with_capacity(hashes.len() * columns.count());
-    for (old, new) in
-        stored.cells().chunks_exact(kept.count()).zip(new_cells.chunks_exact(added.count()))
-    {
-        let (mut old, mut new) = (old.iter(), new.iter());
-        for column in columns.selected_indices() {
-            merged.push(*if kept.contains(column) { old.next() } else { new.next() }?);
-        }
-    }
-    let merged = BlobTransactionCellSidecar::new(
-        stored.commitments().to_vec(),
-        stored.proofs().to_vec(),
-        merged,
-        columns,
-    )?;
-    store.insert_cells(hash, merged).ok()?;
-    // A sample written after its transaction left the pool would stay, as in the pool's own insert.
-    if !pool.contains(&hash) {
-        store.delete(hash).ok()?;
-    }
+    pool.add_sample_cells(hash, reply);
     Some(())
 }
 
@@ -241,6 +215,6 @@ mod tests {
         let response = next_request(&mut rx, hash, gained).await;
         response.send(reply(hash, &cells, gained, gained)).unwrap();
         fetch.await.unwrap();
-        assert_eq!(pool.blob_store().get_cell_sidecar(hash).unwrap(), None);
+        assert_eq!(pool.blob_store().get_cell_sidecar(hash).unwrap().unwrap().mask(), kept);
     }
 }

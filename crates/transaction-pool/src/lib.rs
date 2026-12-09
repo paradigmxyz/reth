@@ -305,7 +305,10 @@ pub use crate::{
 use crate::{identifier::TransactionId, pool::PoolInner};
 use alloy_eips::{
     eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
-    eip7594::{BlobCellMask, BlobSidecarEncoding, BlobTransactionSidecarVariant},
+    eip7594::{
+        BlobCellMask, BlobSidecarEncoding, BlobTransactionCellSidecar,
+        BlobTransactionSidecarVariant,
+    },
 };
 use alloy_primitives::{map::AddressSet, Address, TxHash, B256, U256};
 use aquamarine as _;
@@ -855,6 +858,10 @@ where
 
     fn blob_store(&self) -> Box<dyn BlobStore> {
         Box::new(self.pool.blob_store().clone())
+    }
+
+    fn add_sample_cells(&self, hash: TxHash, cells: BlobTransactionCellSidecar) -> bool {
+        self.pool.add_sample_cells(hash, cells)
     }
 }
 

@@ -69,8 +69,8 @@ use alloy_eips::{
         BlobTransactionValidationError, BYTES_PER_BLOB,
     },
     eip7594::{
-        BlobCellMask, BlobSidecarEncoding, BlobTransactionSidecarEip7594,
-        BlobTransactionSidecarVariant, Encodable7594,
+        BlobCellMask, BlobSidecarEncoding, BlobTransactionCellSidecar,
+        BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Encodable7594,
     },
     eip7702::SignedAuthorization,
 };
@@ -788,6 +788,12 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
 
     /// Returns the blob store used by the pool.
     fn blob_store(&self) -> Box<dyn BlobStore>;
+
+    /// Adds the `cells` of a sampled blob transaction to the cells stored for it, and marks them
+    /// available. The cells must already be checked against the stored proofs.
+    ///
+    /// Returns `false` if the transaction isn't pooled with stored cells or gains no column.
+    fn add_sample_cells(&self, hash: TxHash, cells: BlobTransactionCellSidecar) -> bool;
 }
 
 /// Extension for [`TransactionPool`] trait that allows to set the current block info.

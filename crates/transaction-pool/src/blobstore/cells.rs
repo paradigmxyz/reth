@@ -61,6 +61,35 @@ pub(crate) fn to_full_sidecar(
     ))
 }
 
+// Adds the columns of `added` that `stored` lacks, both cells of the same transaction. Returns
+// `None` if they belong to other blobs or `added` brings no new column.
+pub(crate) fn add_columns(
+    stored: &BlobTransactionCellSidecar,
+    added: &BlobTransactionCellSidecar,
+) -> Option<BlobTransactionCellSidecar> {
+    let (kept, new) = (stored.mask(), added.mask().difference(stored.mask()));
+    if new.count() == 0 || stored.commitments() != added.commitments() {
+        return None
+    }
+    let columns = kept.union(new);
+    let new_cells = added.matching_cells(new)?;
+    let blobs = stored.commitments().len();
+    let mut cells = Vec::with_capacity(blobs * columns.count());
+    for blob in 0..blobs {
+        let mut old = stored.cells().get(blob * kept.count()..)?.iter();
+        let mut new = new_cells.get(blob * new.count()..)?.iter();
+        for column in columns.selected_indices() {
+            cells.push(*if kept.contains(column) { old.next() } else { new.next() }?);
+        }
+    }
+    BlobTransactionCellSidecar::new(
+        stored.commitments().to_vec(),
+        stored.proofs().to_vec(),
+        cells,
+        columns,
+    )
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use alloy_eips::{
