@@ -563,7 +563,7 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
     ///
     /// Not for `snap/2`, which is supported natively (see [`Self::with_snap`]). Built-in `snap/2`
     /// can't be combined with other subprotocols: the network then fails to start with
-    /// [`NetworkError::SnapWithSubprotocols`](crate::error::NetworkError::SnapWithSubprotocols).
+    /// [`NetworkError::SnapWithSubprotocols`].
     pub fn add_rlpx_sub_protocol(mut self, protocol: impl IntoRlpxSubProtocol) -> Self {
         self.extra_protocols.push(protocol);
         self
