@@ -1,11 +1,13 @@
 //! Full-node tests for eth/72 blob propagation on Osaka.
 //!
-//! - Two peers negotiate eth/72, and the receiver reconstructs a blob sidecar from fetched cells.
+//! - Two peers negotiate eth/72, and the receiver reconstructs a blob sidecar from fetched cells,
+//!   then mines the transaction with it.
 //! - A late-joining peer fetches a batch of pooled blob transactions and gets the correct sidecar
 //!   for each transaction hash.
 //! - A peer imports consecutive blob transactions from each sender after a batch announcement.
 //! - Nodes with the same custody and different full-fetch probabilities serve either complete blob
-//!   data or just the sampled custody cells.
+//!   data or just the sampled custody cells, and the sampler leaves sampled transactions out of its
+//!   blocks.
 
 use alloy_eips::{eip7594::BlobCellMask, Encodable2718};
 use alloy_primitives::{Bytes, B256};
@@ -14,6 +16,7 @@ use reth_e2e_test_utils::{
     transaction::TransactionTestContext, wait::poll_until, E2ETestSetupBuilder, E2ETestSetupExt,
 };
 use reth_eth_wire_types::{CellMasks, EthVersion};
+use reth_ethereum_engine_primitives::BlobSidecars;
 use reth_network::transactions::constants::tx_manager::MIN_BLOB_FETCH_PROBABILITY;
 use reth_network_api::{NetworkInfo, Peers};
 use reth_node_ethereum::EthereumNode;
@@ -31,8 +34,8 @@ fn eth72_setup() -> E2ETestSetupBuilder<EthereumNode> {
 async fn blob_tx_reaches_a_peer_as_cells() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    let (nodes, wallet) = eth72_setup().with_num_nodes(2).build().await?;
-    let [source, sink] = &nodes[..] else { unreachable!() };
+    let (mut nodes, wallet) = eth72_setup().with_num_nodes(2).build().await?;
+    let [source, sink] = &mut nodes[..] else { unreachable!() };
     let peer = source.inner.network.get_peer_by_id(sink.network.record().id).await?;
     assert_eq!(peer.unwrap().eth_version, EthVersion::Eth72);
 
@@ -40,7 +43,16 @@ async fn blob_tx_reaches_a_peer_as_cells() -> eyre::Result<()> {
     let hash = source.rpc.inject_tx(tx.encoded_2718().into()).await?;
 
     sink.wait_for_pooled([hash]).await?;
-    assert_sidecar_matches(hash, &source.inner.pool, &sink.inner.pool).await
+    assert_sidecar_matches(hash, &source.inner.pool, &sink.inner.pool).await?;
+
+    // The sink builds its block with the sidecar rebuilt from the cells.
+    let mined = sink.mine_pooled([hash]).await?.ensure_success()?;
+    let BlobSidecars::Eip7594(sidecars) = mined.payload.sidecars() else {
+        panic!("expected EIP-7594 sidecars")
+    };
+    let expected = source.inner.pool.get_blob(hash)?.unwrap();
+    assert_eq!(sidecars.as_slice(), [expected.as_eip7594().unwrap().clone()]);
+    Ok(())
 }
 
 #[tokio::test]
@@ -157,6 +169,15 @@ async fn blob_fetch_probability_controls_what_peers_can_serve() -> eyre::Result<
     })
     .await?;
     assert_eq!(sampler.inner.pool.get_blob(hash)?, None);
+    // The sampler still builds blocks, leaving out the transactions it holds only cells of.
+    let payload = sampler.new_payload().await?;
+    for tx in payload.block().body().transactions() {
+        assert!(
+            sampler.inner.pool.get_blob(*tx.hash())?.is_some(),
+            "sampled {} included",
+            tx.hash()
+        );
+    }
 
     let requests = first.inner.network.transactions_handle().await.unwrap();
     let first_store = first.inner.pool.blob_store();
