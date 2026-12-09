@@ -286,6 +286,11 @@ not (
     test(=trusted_peer::tests::test_resolve_dns_node_record)
   )) or
   (binary_id(=reth-network::it) and (
+    test(=eth72::nodes::blob_tx_travels_in_full_with_an_eth71_peer::test_case_1_eth71_source) or
+    test(=eth72::nodes::blob_tx_travels_in_full_with_an_eth71_peer::test_case_2_eth71_sink) or
+    test(=eth72::nodes::blob_tx_relays_over_two_eth72_sessions::test_case_1_one_blob) or
+    test(=eth72::nodes::blob_tx_relays_over_two_eth72_sessions::test_case_2_six_blobs) or
+    test(=eth72::nodes::late_eth71_peer_gets_blob_sidecar_rebuilt_by_eth72_relay) or
     test(=big_pooled_txs_req::test_large_tx_req) or
     test(=connect::test_already_connected) or
     test(=connect::test_always_accept_incoming_connections_from_trusted_peers) or
@@ -302,11 +307,11 @@ not (
     test(=connect::test_rejected_by_already_connect) or
     test(=connect::test_shutdown) or
     test(=connect::test_trusted_peer_only) or
-    test(=eth72::test_cells_and_response_form::test_case_1_eth72_shared) or
-    test(=eth72::test_cells_and_response_form::test_case_2_eth73_shared) or
-    test(=eth72::test_cells_and_response_form::test_case_3_eth73_indexed) or
-    test(=eth72::test_eth72_blob_announcements_and_elided_pooled_response::test_case_1_eth72) or
-    test(=eth72::test_eth72_blob_announcements_and_elided_pooled_response::test_case_2_eth73) or
+    test(=eth72::wire::test_cells_and_response_form::test_case_1_eth72_shared) or
+    test(=eth72::wire::test_cells_and_response_form::test_case_2_eth73_shared) or
+    test(=eth72::wire::test_cells_and_response_form::test_case_3_eth73_indexed) or
+    test(=eth72::wire::test_eth72_blob_announcements_and_elided_pooled_response::test_case_1_eth72) or
+    test(=eth72::wire::test_eth72_blob_announcements_and_elided_pooled_response::test_case_2_eth73) or
     test(=multiplex::test_connect_to_non_multiplex_peer) or
     test(=multiplex::test_proto_multiplex) or
     test(=multiplex::test_proto_multiplex_closes_session_on_rejected_eth_message) or

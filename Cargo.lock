@@ -9623,6 +9623,7 @@ dependencies = [
  "parking_lot",
  "reth-concurrency",
  "reth-consensus",
+ "reth-consensus-common",
  "reth-eth-wire-types",
  "reth-ethereum-primitives",
  "reth-network-peers",

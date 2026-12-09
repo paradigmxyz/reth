@@ -34,7 +34,10 @@ use reth_concurrency::{
     sync::time::Instant,
 };
 use reth_eth_wire::{Cells, GetCells, NetworkPrimitives};
-use reth_metrics::{metrics::Counter, Metrics};
+use reth_metrics::{
+    metrics::{Counter, Gauge},
+    Metrics,
+};
 use reth_network_api::{CellCustody, PeerRequest};
 use reth_network_peers::PeerId;
 use reth_network_types::session::config::INITIAL_REQUEST_TIMEOUT;
@@ -203,10 +206,10 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     /// Stores the body of a blob transaction that `peer` sent without blobs, if its cells are
     /// being fetched.
     ///
-    /// Returns `false` if the body is malformed. A body larger than the pool accepts by default
-    /// stops the fetch. A full buffer evicts bodies of the peers holding the most to make room if
-    /// that frees enough, and a body still without room is fetched again later, see
-    /// [`Self::poll_refetches`].
+    /// Returns `false` if the body is malformed. A body larger than the pool accepts by default, or
+    /// of a transaction type that can't carry a sidecar, stops the fetch. A full buffer evicts
+    /// bodies of the peers holding the most to make room if that frees enough, and a body still
+    /// without room is fetched again later, see [`Self::poll_refetches`].
     pub(crate) fn body(&mut self, peer: PeerId, tx: T) -> bool {
         let hash = *tx.hash();
         // Cells are only fetched for pending transactions, so other bodies would only take room.
@@ -252,7 +255,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 pending.declined = Some(DeclinedBody { bytes, asked: None });
                 true
             }
-            Err(StoreError::TooLarge) => {
+            Err(StoreError::TooLarge | StoreError::Unsupported) => {
                 self.remove(&hash);
                 true
             }
@@ -426,9 +429,14 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         while let Poll::Ready(Some((hash, peer, id, response))) = self.requests.poll_next_unpin(cx)
         {
             decrement(&mut self.requests_by_peer, peer, 1);
+            let no_reply = response.is_none();
             // The reply just came from the session that sent it.
-            if self.on_response(hash, peer, id, response) {
+            let invalid = self.on_response(hash, peer, id, response);
+            if invalid {
                 checked.push(Err((peer, true)));
+            }
+            if no_reply || invalid {
+                self.metrics.failed_cell_requests.increment(1);
             }
         }
 
@@ -457,6 +465,14 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         } else {
             Poll::Ready(checked)
         }
+    }
+
+    /// Updates the gauges. Called on every manager poll, since `poll` is skipped while pool
+    /// imports are at capacity.
+    pub(crate) fn update_metrics(&self) {
+        self.metrics.pending_transactions.set(self.pending.len() as f64);
+        self.metrics.body_bytes.set(self.bytes as f64);
+        self.metrics.inflight_cell_requests.set(self.requests.len() as f64);
     }
 
     // Records that `peer` announced the blob transaction `hash` with the cells in `mask`. Returns
@@ -716,6 +732,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             self.next_request_id += 1;
             pending.state = State::Requested(id, requested.intersection(pending.role.target()));
             queued = true;
+            self.metrics.cell_requests.increment(1);
             self.requests.push(Box::pin(async move {
                 let response = reth_concurrency::_async::time::timeout(REQUEST_TIMEOUT, rx)
                     .await
@@ -964,6 +981,16 @@ struct BlobFetcherMetrics {
     samples_fetched_in_full: Counter,
     /// Bodies fetched again after arriving without room or failing a check.
     refetched: Counter,
+    /// Transactions whose cells are being fetched or checked.
+    pending_transactions: Gauge,
+    /// Bytes reserved for stored bodies and their cells, released once a body's check starts.
+    body_bytes: Gauge,
+    /// `GetCells` requests in flight.
+    inflight_cell_requests: Gauge,
+    /// `GetCells` requests sent.
+    cell_requests: Counter,
+    /// `GetCells` requests that timed out, failed or sent cells for another blob count.
+    failed_cell_requests: Counter,
 }
 
 #[cfg(test)]
@@ -971,6 +998,7 @@ mod tests {
     use super::*;
     use crate::test_utils::transactions::new_tx_manager;
     use alloy_consensus::{Signed, TxEip4844, TxEip4844WithSidecar};
+    use alloy_eips::eip7594::BlobTransactionSidecarVariant;
     use alloy_primitives::Signature;
     use futures::task::{noop_waker_ref, waker, ArcWake};
     use reth_eth_wire::{
@@ -982,8 +1010,10 @@ mod tests {
     use reth_network_p2p::error::RequestResult;
     use reth_primitives_traits::SignerRecoverable;
     use reth_transaction_pool::{
-        blobstore::BlobTransactionCellSidecar, test_utils::blob_tx_without_blobs,
-        validate::DEFAULT_MAX_TX_INPUT_BYTES, EthPooledTransaction,
+        blobstore::{BlobTransactionCellSidecar, PooledBlobSidecar},
+        test_utils::{blob_tx_without_blobs, MockTransaction},
+        validate::DEFAULT_MAX_TX_INPUT_BYTES,
+        EthPooledTransaction,
     };
     use std::sync::Arc;
     use tokio::sync::{mpsc, Notify};
@@ -1937,6 +1967,28 @@ mod tests {
         let mut announcement = self::announcement(&[hash], BlobCellMask::ALL);
         fetcher.on_announcement(PeerId::random(), &mut announcement);
         assert!(announcement.is_empty());
+    }
+
+    #[reth_concurrency::test]
+    fn body_without_sidecar_support_stops_the_fetch() {
+        // `MockTransaction` keeps the default `blob_sidecar`, so it never holds a sidecar.
+        let tx = MockTransaction::eip4844();
+        let id = PeerId::random();
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
+        // The local type is at fault, so the peer isn't reported.
+        assert!(fetcher.body(id, tx.clone()));
+        assert!(!fetcher.pending.contains_key(tx.hash()));
+
+        // A body of a type with the hook but without an eth/72 sidecar is the peer's fault, so
+        // the peer is reported and the fetch goes on.
+        let (mut tx, _) = blob_tx_without_blobs(1);
+        let sidecar = BlobTransactionSidecarVariant::Eip4844(Default::default());
+        assert!(tx.set_blob_sidecar(PooledBlobSidecar::from(sidecar)));
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
+        assert!(!fetcher.body(id, tx.clone()));
+        assert!(fetcher.pending.contains_key(tx.hash()));
     }
 
     #[reth_concurrency::test]
