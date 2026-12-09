@@ -18,13 +18,16 @@ use crate::{
         AddedPendingTransaction, AddedTransaction, OnNewCanonicalStateOutcome,
     },
     traits::{BestTransactionsAttributes, BlockInfo, PoolSize},
-    validate::{FrameDependencies, FrameReservations},
+    validate::{FrameDependencies, FrameReservations, FrameValidationContext},
     PoolConfig, PoolResult, PoolTransaction, PoolUpdateKind, PriceBumpConfig, TransactionOrdering,
     ValidPoolTransaction, U256,
 };
-use alloy_consensus::constants::{
-    EIP1559_TX_TYPE_ID, EIP2930_TX_TYPE_ID, EIP4844_TX_TYPE_ID, EIP7702_TX_TYPE_ID, KECCAK_EMPTY,
-    LEGACY_TX_TYPE_ID,
+use alloy_consensus::{
+    constants::{
+        EIP1559_TX_TYPE_ID, EIP2930_TX_TYPE_ID, EIP4844_TX_TYPE_ID, EIP7702_TX_TYPE_ID,
+        KECCAK_EMPTY, LEGACY_TX_TYPE_ID,
+    },
+    Transaction,
 };
 use alloy_eips::{
     eip1559::{ETHEREUM_BLOCK_GAS_LIMIT_30M, MIN_PROTOCOL_BASE_FEE},
@@ -34,6 +37,7 @@ use alloy_primitives::{
     map::{AddressMap, AddressSet, B256Map, B256Set},
     Address, TxHash, B256,
 };
+use evm2::{ethereum::eip8141::FrameGas, EvmFeatures};
 use reth_primitives_traits::transaction::error::InvalidTransactionError;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -118,6 +122,8 @@ pub struct TxPool<T: TransactionOrdering> {
     blob_pool: BlobTransactions<T::Transaction>,
     /// All transactions in the pool.
     all_transactions: AllTransactions<T::Transaction>,
+    /// Execution rules and fees used by the last canonical frame update.
+    frame_validation_context: Option<FrameValidationContext>,
     /// Transaction pool metrics
     metrics: TxPoolMetrics,
 }
@@ -141,6 +147,7 @@ impl<T: TransactionOrdering> TxPool<T> {
             blob_pool: Default::default(),
             all_transactions,
             config,
+            frame_validation_context: None,
             metrics: Default::default(),
         }
     }
@@ -209,6 +216,62 @@ impl<T: TransactionOrdering> TxPool<T> {
     /// Returns every transaction currently holding a public frame reservation.
     pub(crate) fn frame_transaction_hashes(&self) -> Vec<TxHash> {
         self.all_transactions.frame_reservations.hashes().collect()
+    }
+
+    /// Selects state-dependent or newly unaffordable frames without rerunning unaffected proofs.
+    pub(crate) fn frame_transactions_for_update(
+        &mut self,
+        dependencies: &FrameDependencies,
+        timestamp: u64,
+        context: Option<FrameValidationContext>,
+        full_revalidation: bool,
+    ) -> Vec<TxHash> {
+        let previous = self.frame_validation_context;
+        self.frame_validation_context = context;
+        let Some(context) = context else {
+            return self.frame_transaction_hashes();
+        };
+        if full_revalidation || previous.is_none_or(|old| old.version != context.version) {
+            return self.frame_transaction_hashes();
+        }
+        let mut affected =
+            self.all_transactions.frame_reservations.affected(dependencies, timestamp);
+        if previous
+            .is_some_and(|old| old.base_fee != context.base_fee || old.blob_fee != context.blob_fee)
+        {
+            for hash in self.all_transactions.frame_reservations.hashes() {
+                if affected.contains(&hash) {
+                    continue;
+                }
+                let Some(frame) = self
+                    .all_transactions
+                    .by_hash
+                    .get(&hash)
+                    .and_then(|transaction| transaction.transaction.frame_transaction())
+                else {
+                    affected.insert(hash);
+                    continue;
+                };
+                let base_fee = if context.version.feature(EvmFeatures::BASE_FEE_CHECK) {
+                    context.base_fee
+                } else {
+                    U256::ZERO
+                };
+                let required = match FrameGas::calculate(frame, &context.version) {
+                    Ok(gas) => (|| {
+                        U256::from(frame.blob_versioned_hashes.len())
+                            .checked_mul(U256::from(alloy_eips::eip4844::DATA_GAS_PER_BLOB))?
+                            .checked_mul(context.blob_fee)?
+                            .checked_add(U256::from(gas.maximum).checked_mul(base_fee)?)
+                    })(),
+                    Err(_) => None,
+                };
+                if required.is_none_or(|required| required > frame.fees.max_fee) {
+                    affected.insert(hash);
+                }
+            }
+        }
+        affected.into_iter().collect()
     }
 
     /// Returns all senders in the pool
@@ -2786,6 +2849,138 @@ mod tests {
             timestamp: std::time::Instant::now(),
             origin: TransactionOrigin::External,
             authority_ids: None,
+        }
+    }
+
+    fn frame_selection_pool(
+    ) -> (TxPool<CoinbaseTipOrdering<EthPooledTransaction>>, Vec<TxHash>, FrameValidationContext)
+    {
+        let mut pool = TxPool::new(CoinbaseTipOrdering::default(), PoolConfig::default());
+        let context = FrameValidationContext {
+            version: evm2::Version::new(evm2::SpecId::BOGOTA),
+            base_fee: U256::ONE,
+            blob_fee: U256::ONE,
+        };
+        let mut hashes = Vec::new();
+        for sender in 1..=3u8 {
+            let mut tx = validated_frame(
+                Address::repeat_byte(sender),
+                SenderId::from(u64::from(sender)),
+                0,
+                u64::from(sender) * 100,
+                5,
+            );
+            let metadata = Arc::make_mut(tx.transaction.frame_validation.as_mut().unwrap());
+            if sender == 1 {
+                metadata.dependencies.code.push(Address::repeat_byte(0xaa));
+            } else if sender == 2 {
+                metadata.expires_at = Some(15);
+            }
+            hashes.push(*tx.hash());
+            pool.add_transaction(tx, U256::from(5), 0, None).unwrap();
+        }
+        pool.frame_validation_context = Some(context);
+        (pool, hashes, context)
+    }
+
+    #[test]
+    fn frame_head_update_selects_dependencies_and_expiry() {
+        let (mut pool, hashes, context) = frame_selection_pool();
+        assert!(pool
+            .frame_transactions_for_update(&FrameDependencies::default(), 15, Some(context), false)
+            .is_empty());
+        let changes =
+            FrameDependencies { accounts: vec![Address::repeat_byte(0xaa)], ..Default::default() };
+        let selected = pool
+            .frame_transactions_for_update(&changes, 16, Some(context), false)
+            .into_iter()
+            .collect::<B256Set>();
+        assert_eq!(selected, B256Set::from_iter([hashes[0], hashes[1]]));
+        let removed_payer =
+            FrameDependencies { accounts: vec![Address::repeat_byte(3)], ..Default::default() };
+        assert_eq!(
+            pool.frame_transactions_for_update(&removed_payer, 0, Some(context), false),
+            vec![hashes[2]]
+        );
+    }
+
+    #[test]
+    fn frame_head_update_rechecks_only_unaffordable_fee_budgets() {
+        let (mut pool, hashes, mut context) = frame_selection_pool();
+        context.base_fee = U256::from(150);
+        assert_eq!(
+            pool.frame_transactions_for_update(
+                &FrameDependencies::default(),
+                0,
+                Some(context),
+                false
+            ),
+            vec![hashes[0]]
+        );
+        context.base_fee = U256::MAX;
+        assert_eq!(
+            pool.frame_transactions_for_update(
+                &FrameDependencies::default(),
+                0,
+                Some(context),
+                false
+            )
+            .len(),
+            3
+        );
+    }
+
+    #[test]
+    fn frame_head_update_rechecks_blob_fee_budgets() {
+        let (mut pool, _, mut context) = frame_selection_pool();
+        let template = validated_frame(Address::repeat_byte(4), SenderId::from(4), 0, 100, 5);
+        let mut payload = template.transaction.frame_transaction().unwrap().clone();
+        payload.blob_versioned_hashes.push(B256::repeat_byte(1));
+        let mut transaction = EthPooledTransaction::new(
+            alloy_consensus::transaction::Recovered::new_unchecked(
+                TransactionSigned::Eip8141(payload.seal_slow()),
+                Address::repeat_byte(4),
+            ),
+            0,
+        );
+        transaction
+            .set_frame_validation(template.transaction.frame_validation().unwrap().clone())
+            .unwrap();
+        let mut tx = template;
+        tx.transaction = transaction;
+        let hash = *tx.hash();
+        pool.add_transaction(tx, U256::from(5), 0, None).unwrap();
+        context.blob_fee = U256::from(100);
+        assert_eq!(
+            pool.frame_transactions_for_update(
+                &FrameDependencies::default(),
+                0,
+                Some(context),
+                false
+            ),
+            vec![hash]
+        );
+    }
+
+    #[test]
+    fn frame_head_update_falls_back_for_changed_or_unknown_rules() {
+        for mode in 0..4 {
+            let (mut pool, _, mut context) = frame_selection_pool();
+            match mode {
+                0 => pool.frame_validation_context = None,
+                1 => context.version.tx_gas_limit_cap -= 1,
+                _ => {}
+            }
+            assert_eq!(
+                pool.frame_transactions_for_update(
+                    &FrameDependencies::default(),
+                    0,
+                    (mode != 2).then_some(context),
+                    mode == 3
+                )
+                .len(),
+                3
+            );
         }
     }
 

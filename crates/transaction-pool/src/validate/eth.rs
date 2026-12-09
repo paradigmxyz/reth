@@ -2,7 +2,7 @@
 
 use super::{
     constants::{DEFAULT_MAX_TX_INPUT_BYTES, MAX_VERIFY_GAS},
-    FrameValidation,
+    FrameValidation, FrameValidationContext,
 };
 use crate::{
     blobstore::{cells::to_full_sidecar, BlobStore, PooledBlobSidecar},
@@ -171,6 +171,8 @@ pub struct EthTransactionValidator<Client, T, Evm> {
     additional_stateful_validation: Option<StatefulValidationFn<T>>,
     /// Prefix executor using the pool's provider and EVM configuration.
     frame_validation: Option<FrameValidationFn<T>>,
+    /// Only the built-in prefix executor guarantees the dependencies used for selective updates.
+    standard_frame_validation: bool,
 }
 
 impl<Client, Tx, Evm> fmt::Debug for EthTransactionValidator<Client, Tx, Evm> {
@@ -204,6 +206,7 @@ impl<Client, Tx, Evm> EthTransactionValidator<Client, Tx, Evm> {
     /// Installs public frame validation. Pool admission must also enforce reservations.
     pub fn set_frame_validation(&mut self, validation: FrameValidationFn<Tx>) {
         self.frame_validation = Some(validation);
+        self.standard_frame_validation = false;
     }
 
     /// Enables public frame validation using this pool's provider and configured EVM.
@@ -234,6 +237,7 @@ impl<Client, Tx, Evm> EthTransactionValidator<Client, Tx, Evm> {
         self.set_frame_validation(Arc::new(move |tx| {
             super::frame::validate(&client, &evm_config, tx, max_verify_gas)
         }));
+        self.standard_frame_validation = true;
         self
     }
 
@@ -1211,6 +1215,26 @@ where
     fn on_new_head_block(&self, new_tip_block: &SealedBlock<Self::Block>) {
         Self::on_new_head_block(self, new_tip_block.header())
     }
+
+    fn frame_validation_context(
+        &self,
+        new_tip_block: &SealedBlock<Self::Block>,
+    ) -> Option<FrameValidationContext> {
+        if !self.standard_frame_validation ||
+            self.additional_stateless_validation.is_some() ||
+            self.additional_stateful_validation.is_some()
+        {
+            return None;
+        }
+        let Ok(env) = self.evm_config.evm_env(new_tip_block.header()) else {
+            return None;
+        };
+        Some(FrameValidationContext {
+            version: *env.version(),
+            base_fee: env.block_env().basefee,
+            blob_fee: env.block_env().blob_basefee,
+        })
+    }
 }
 
 /// A builder for [`EthTransactionValidator`] and [`TransactionValidationTaskExecutor`]
@@ -1622,6 +1646,7 @@ impl<Client, Evm> EthTransactionValidatorBuilder<Client, Evm> {
             additional_stateless_validation: None,
             additional_stateful_validation: None,
             frame_validation: None,
+            standard_frame_validation: false,
         }
     }
 
@@ -2032,6 +2057,38 @@ mod tests {
             error.downcast_ref::<FrameValidationError>(),
             Some(FrameValidationError::Unavailable("canonical head unavailable"))
         ));
+    }
+
+    #[test]
+    fn frame_context_uses_evm_rules_and_falls_back_for_custom_validation() {
+        let provider = mock_provider();
+        let mut validator: EthTransactionValidator<_, EthPooledTransaction, _> =
+            EthTransactionValidatorBuilder::new(provider, test_evm_config())
+                .build(InMemoryBlobStore::default())
+                .with_frame_validation();
+        let mut block = reth_ethereum_primitives::Block::default();
+        block.header.gas_limit = 30_000_000;
+        block.header.base_fee_per_gas = Some(7);
+        let tip = SealedBlock::seal_slow(block);
+        let env = validator.evm_config.evm_env(tip.header()).unwrap();
+        assert_eq!(
+            validator.frame_validation_context(&tip),
+            Some(FrameValidationContext {
+                version: *env.version(),
+                base_fee: env.block_env().basefee,
+                blob_fee: env.block_env().blob_basefee,
+            })
+        );
+        validator.set_additional_stateless_validation(|_, _| Ok(()));
+        assert_eq!(validator.frame_validation_context(&tip), None);
+        validator.set_additional_stateless_validation_fn_opt(None);
+        validator.set_additional_stateful_validation(|_, _, _| Ok(()));
+        assert_eq!(validator.frame_validation_context(&tip), None);
+        validator.set_additional_stateful_validation_fn_opt(None);
+        validator.set_frame_validation(Arc::new(|_| {
+            Err(FrameValidationError::Unavailable("custom prefix executor"))
+        }));
+        assert_eq!(validator.frame_validation_context(&tip), None);
     }
 
     #[test]

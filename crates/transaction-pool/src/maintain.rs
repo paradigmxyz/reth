@@ -511,10 +511,17 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 }
 
                 let mut changed_accounts = Vec::with_capacity(state.state().len());
-                for acc in state.changed_accounts() {
-                    // we can always clear the dirty flag for this account
-                    dirty_addresses.remove(&acc.address);
-                    changed_accounts.push(acc);
+                for (address, account) in state.accounts_iter() {
+                    // Include removals: an emptied payer is still a changed frame dependency.
+                    dirty_addresses.remove(&address);
+                    changed_accounts.push(account.map_or_else(
+                        || ChangedAccount::empty(address),
+                        |account| ChangedAccount {
+                            address,
+                            nonce: account.nonce,
+                            balance: account.balance,
+                        },
+                    ));
                 }
 
                 let mined_transactions = blocks.transaction_hashes_vec();

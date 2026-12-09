@@ -86,10 +86,10 @@ use crate::{
     validate::{
         FrameDependencies, TransactionValidationOutcome, ValidPoolTransaction, ValidTransaction,
     },
-    CanonicalStateUpdate, EthPoolTransaction, PoolConfig, SubPoolLimit, TransactionOrdering,
-    TransactionValidator,
+    CanonicalStateUpdate, EthPoolTransaction, PoolConfig, PoolUpdateKind, SubPoolLimit,
+    TransactionOrdering, TransactionValidator,
 };
-use alloy_consensus::Transaction;
+use alloy_consensus::{BlockHeader, Transaction};
 use alloy_primitives::{
     map::{AddressSet, B256Set},
     Address, TxHash, B256,
@@ -596,23 +596,38 @@ where
     }
 
     /// Updates the entire pool after a new block was executed.
-    /// Public frames are withdrawn atomically with advancing the canonical head.
+    /// Affected public frames are withdrawn atomically with advancing the canonical head.
     pub fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, V::Block>) {
         trace!(target: "txpool", ?update, "updating pool on canonical state change");
 
         let block_info = update.block_info();
+        let frame_context = self.validator.frame_validation_context(update.new_tip);
         let CanonicalStateUpdate {
             new_tip, changed_accounts, mined_transactions, update_kind, ..
         } = update;
         self.validator.on_new_head_block(new_tip);
 
+        let dependencies = FrameDependencies {
+            accounts: changed_accounts.iter().map(|account| account.address).collect(),
+            ..Default::default()
+        };
         let changed_senders = self.changed_senders(changed_accounts.into_iter());
 
         // update the pool
         let outcome = {
             let mut pool = self.pool.write();
-            // Recheck fork-dependent wire validity even when no selected nonce changed.
-            let affected = pool.frame_transaction_hashes();
+            let previous = pool.block_info();
+            // Reorgs and gaps may omit dependencies; a changed gas limit affects every frame.
+            let full_revalidation = update_kind == PoolUpdateKind::Reorg ||
+                previous.last_seen_block_number.checked_add(1) != Some(new_tip.number()) ||
+                new_tip.parent_hash() != previous.last_seen_block_hash ||
+                previous.block_gas_limit != block_info.block_gas_limit;
+            let affected = pool.frame_transactions_for_update(
+                &dependencies,
+                new_tip.timestamp(),
+                frame_context,
+                full_revalidation,
+            );
             let mut queue = self.frame_revalidation.lock();
             let mut discarded = Vec::new();
             for hash in &mined_transactions {
@@ -2523,6 +2538,7 @@ mod tests {
     struct FrameRevalidationValidator {
         outcomes: Mutex<VecDeque<TransactionValidationOutcome<EthPooledTransaction>>>,
         gate: Mutex<Option<oneshot::Receiver<()>>>,
+        context: Mutex<Option<crate::validate::FrameValidationContext>>,
     }
 
     impl TransactionValidator for FrameRevalidationValidator {
@@ -2539,6 +2555,13 @@ mod tests {
                 gate.await.unwrap();
             }
             self.outcomes.lock().pop_front().expect("one scripted validation per maintenance pass")
+        }
+
+        fn frame_validation_context(
+            &self,
+            _: &reth_primitives_traits::SealedBlock<Self::Block>,
+        ) -> Option<crate::validate::FrameValidationContext> {
+            *self.context.lock()
         }
     }
 
@@ -2635,6 +2658,118 @@ mod tests {
         assert!(pool.get(transaction.hash()).is_none());
         assert_eq!(pool.frame_revalidation.lock().snapshot().len(), 1);
         (pool, transaction)
+    }
+
+    #[test]
+    fn canonical_frame_update_revalidates_reorgs_gaps_and_gas_limit_changes() {
+        for mode in 0..4 {
+            let pool = PoolInner::new(
+                FrameRevalidationValidator::default(),
+                CoinbaseTipOrdering::default(),
+                InMemoryBlobStore::default(),
+                PoolConfig::default(),
+            );
+            *pool.validator.context.lock() = Some(crate::validate::FrameValidationContext {
+                version: evm2::Version::new(evm2::SpecId::BOGOTA),
+                base_fee: U256::ZERO,
+                blob_fee: U256::ZERO,
+            });
+            let mut block = reth_ethereum_primitives::Block::default();
+            block.header.gas_limit = 30_000_000;
+            let tip = reth_primitives_traits::SealedBlock::seal_slow(block.clone());
+            pool.on_canonical_state_change(CanonicalStateUpdate {
+                new_tip: &tip,
+                pending_block_base_fee: 0,
+                pending_block_blob_fee: None,
+                changed_accounts: vec![],
+                mined_transactions: vec![],
+                update_kind: PoolUpdateKind::Commit,
+            });
+            let tx = frame_revalidation_transaction(tip.hash(), 100, Address::repeat_byte(1), 0);
+            pool.add_transactions(
+                TransactionOrigin::External,
+                [frame_revalidation_outcome(tx.clone(), tip.hash())],
+            )
+            .pop()
+            .unwrap()
+            .unwrap();
+            block.header.parent_hash = if mode == 2 { B256::ZERO } else { tip.hash() };
+            block.header.number = if mode == 1 { 2 } else { 1 };
+            if mode == 3 {
+                block.header.gas_limit -= 1;
+            }
+            let next = reth_primitives_traits::SealedBlock::seal_slow(block);
+            pool.on_canonical_state_change(CanonicalStateUpdate {
+                new_tip: &next,
+                pending_block_base_fee: 0,
+                pending_block_blob_fee: None,
+                changed_accounts: vec![],
+                mined_transactions: vec![],
+                update_kind: if mode == 0 { PoolUpdateKind::Reorg } else { PoolUpdateKind::Commit },
+            });
+            assert!(pool.get(tx.hash()).is_none(), "mode {mode}");
+            assert_eq!(pool.frame_revalidation.lock().snapshot().len(), 1, "mode {mode}");
+        }
+    }
+
+    #[tokio::test]
+    async fn canonical_frame_update_keeps_unaffected_transactions_available() {
+        let pool = PoolInner::new(
+            FrameRevalidationValidator::default(),
+            CoinbaseTipOrdering::default(),
+            InMemoryBlobStore::default(),
+            PoolConfig::default(),
+        );
+        *pool.validator.context.lock() = Some(crate::validate::FrameValidationContext {
+            version: evm2::Version::new(evm2::SpecId::BOGOTA),
+            base_fee: U256::ZERO,
+            blob_fee: U256::ZERO,
+        });
+        let mut block = reth_ethereum_primitives::Block::default();
+        block.header.gas_limit = 30_000_000;
+        let tip = reth_primitives_traits::SealedBlock::seal_slow(block.clone());
+        pool.on_canonical_state_change(CanonicalStateUpdate {
+            new_tip: &tip,
+            pending_block_base_fee: 0,
+            pending_block_blob_fee: None,
+            changed_accounts: vec![],
+            mined_transactions: vec![],
+            update_kind: PoolUpdateKind::Commit,
+        });
+        let affected = frame_revalidation_transaction(tip.hash(), 100, Address::repeat_byte(1), 0);
+        let unaffected =
+            frame_revalidation_transaction(tip.hash(), 100, Address::repeat_byte(2), 0);
+        for tx in [&affected, &unaffected] {
+            pool.add_transactions(
+                TransactionOrigin::External,
+                [frame_revalidation_outcome(tx.clone(), tip.hash())],
+            )
+            .pop()
+            .unwrap()
+            .unwrap();
+        }
+        let retained = pool.get(unaffected.hash()).unwrap();
+        block.header.parent_hash = tip.hash();
+        block.header.number = 1;
+        let next = reth_primitives_traits::SealedBlock::seal_slow(block);
+        pool.on_canonical_state_change(CanonicalStateUpdate {
+            new_tip: &next,
+            pending_block_base_fee: 0,
+            pending_block_blob_fee: None,
+            changed_accounts: vec![ChangedAccount::empty(affected.sender())],
+            mined_transactions: vec![],
+            update_kind: PoolUpdateKind::Commit,
+        });
+        assert!(pool.get(affected.hash()).is_none());
+        assert!(Arc::ptr_eq(&pool.get(unaffected.hash()).unwrap(), &retained));
+        pool.validator
+            .outcomes
+            .lock()
+            .push_back(frame_revalidation_outcome(affected.clone(), next.hash()));
+        pool.revalidate_frame_transactions().await;
+        assert!(pool.get(affected.hash()).is_some());
+        assert!(Arc::ptr_eq(&pool.get(unaffected.hash()).unwrap(), &retained));
+        assert!(pool.frame_revalidation.lock().snapshot().is_empty());
     }
 
     #[tokio::test]

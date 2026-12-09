@@ -68,6 +68,17 @@ pub struct FrameDependencies {
     pub signers: Vec<FrameSignerDependency>,
 }
 
+/// State-independent inputs that can change public frame validation between heads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameValidationContext {
+    /// Active execution rules, including gas prices, limits, and feature activation.
+    pub version: evm2::Version,
+    /// Execution base fee of the canonical validation snapshot.
+    pub base_fee: U256,
+    /// Blob base fee of the canonical validation snapshot.
+    pub blob_fee: U256,
+}
+
 /// Indexed reservations for frame transactions.
 #[derive(Debug, Default)]
 pub struct FrameReservations {
