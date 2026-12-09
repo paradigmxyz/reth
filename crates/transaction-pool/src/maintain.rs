@@ -8,7 +8,7 @@ use crate::{
     BlockInfo, PoolTransaction, PoolUpdateKind, TransactionOrigin,
 };
 use alloy_consensus::{transaction::TxHashRef, BlockHeader, Transaction};
-use alloy_eips::{BlockNumberOrTag, Decodable2718};
+use alloy_eips::{BlockNumberOrTag, Decodable2718, Typed2718};
 use alloy_primitives::{
     map::{AddressSet, B256Set, HashSet},
     Address, BlockHash, BlockNumber, Bytes,
@@ -20,7 +20,7 @@ use futures_util::{
 };
 use reth_chain_state::CanonStateNotification;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
-use reth_execution_types::ChangedAccount;
+use reth_execution_types::{ChangedAccount, ExecutionOutcome};
 use reth_fs_util::FsPathError;
 use reth_primitives_traits::{
     transaction::signed::SignedTransaction, NodePrimitives, SealedHeader,
@@ -354,6 +354,9 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 }
 
                 let chain_spec = client.chain_spec();
+                if chain_spec.is_bogota_active_at_timestamp(new_tip.timestamp()) {
+                    discard_retired_sender_transactions(&pool, new_state);
+                }
 
                 // fees for the next block: `new_tip+1`
                 let pending_block_base_fee = chain_spec
@@ -461,6 +464,9 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 let (blocks, state) = new.inner();
                 let tip = blocks.tip();
                 let chain_spec = client.chain_spec();
+                if chain_spec.is_bogota_active_at_timestamp(tip.timestamp()) {
+                    discard_retired_sender_transactions(&pool, state);
+                }
 
                 // fees for the next block: `tip+1`
                 let pending_block_base_fee = chain_spec
@@ -641,6 +647,32 @@ where
     Ok(res)
 }
 
+/// Retiring ECDSA changes code without bumping the account nonce. Evict its signed transactions
+/// using the executed code changes, retaining frame transactions controlled by the wallet code.
+fn discard_retired_sender_transactions<P: TransactionPoolExt, R>(
+    pool: &P,
+    state: &ExecutionOutcome<R>,
+) {
+    let hashes = state
+        .bundle_accounts_iter()
+        .filter_map(|(address, account)| {
+            let info = account.info.as_ref()?;
+            if account.original_info.as_ref().is_some_and(|old| old.code_hash == info.code_hash) {
+                return None
+            }
+            let code = state.bytecode(&info.code_hash)?;
+            code.is_ecdsa_disabled().then_some(address)
+        })
+        .flat_map(|address| pool.get_transactions_by_sender(address))
+        .filter(|tx| !tx.transaction.is_eip8141())
+        .map(|tx| *tx.hash())
+        .collect();
+    let removed = pool.remove_transactions(hashes);
+    pool.delete_blobs(
+        removed.iter().filter(|tx| tx.is_blob_transaction()).map(|tx| *tx.hash()).collect(),
+    );
+}
+
 /// Loads transactions from a file, decodes them from the JSON or RLP format, and
 /// inserts them into the transaction pool on node boot up.
 /// The file is removed after the transactions have been successfully processed.
@@ -812,7 +844,7 @@ mod tests {
     use reth_evm_ethereum::EthEvmConfig;
     use reth_execution_types::Chain;
     use reth_fs_util as fs;
-    use reth_primitives_traits::{RecoveredBlock, SealedBlock};
+    use reth_primitives_traits::{Account, Bytecode, RecoveredBlock, SealedBlock};
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_tasks::Runtime;
 
@@ -822,6 +854,64 @@ mod tests {
         let mut copy = changed_acc.0;
         copy.nonce = 10;
         assert!(changed_acc.eq(&ChangedAccountEntry(copy)));
+    }
+
+    #[tokio::test]
+    async fn retirement_evicts_signed_transactions_without_a_nonce_change() {
+        let delegate = Address::repeat_byte(0x44);
+        for retired in [false, true] {
+            let transaction = EthPooledTransaction::try_from_consensus(
+                TransactionBuilder::default()
+                    .gas_limit(21_000)
+                    .max_fee_per_gas(1_000_000_000)
+                    .to(Address::ZERO)
+                    .into_eip1559()
+                    .try_into_recovered()
+                    .unwrap(),
+            )
+            .unwrap();
+            let sender = transaction.sender();
+            let original = Bytecode(evm2::bytecode::Bytecode::new_eip7702(delegate));
+            let code = if retired {
+                Bytecode(evm2::bytecode::Bytecode::new_eip7851(delegate))
+            } else {
+                original.clone()
+            };
+            let provider = MockEthProvider::default().with_genesis_block();
+            provider.add_account(
+                sender,
+                ExtendedAccount::new(transaction.nonce(), U256::MAX)
+                    .with_bytecode(original.original_bytes()),
+            );
+            let blob_store = InMemoryBlobStore::default();
+            let validator = EthTransactionValidatorBuilder::new(provider, EthEvmConfig::mainnet())
+                .set_prague(true)
+                .set_block_gas_limit(ETHEREUM_BLOCK_GAS_LIMIT_30M)
+                .build(blob_store.clone());
+            let pool = Pool::new(
+                validator,
+                CoinbaseTipOrdering::default(),
+                blob_store,
+                Default::default(),
+            );
+            pool.add_external_transaction(transaction.clone()).await.unwrap();
+            let original = Account::new(transaction.nonce(), U256::MAX, Some(original.hash_slow()));
+            let account = Account::new(transaction.nonce(), U256::MAX, Some(code.hash_slow()));
+            let state = ExecutionOutcome::<()>::new_init(
+                [(sender, (Some(original), Some(account), Default::default()))]
+                    .into_iter()
+                    .collect(),
+                Default::default(),
+                [(code.hash_slow(), code)],
+                Vec::new(),
+                1,
+                Vec::new(),
+            );
+
+            discard_retired_sender_transactions(&pool, &state);
+
+            assert_eq!(pool.get(transaction.hash()).is_none(), retired);
+        }
     }
 
     const EXTENSION: &str = "json";

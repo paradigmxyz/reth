@@ -11,8 +11,8 @@ use alloy_eips::eip8141::{
 use alloy_primitives::{Address, Bytes, B256, KECCAK256_EMPTY, U256};
 use evm2::{
     evm::AccountInfo,
-    interpreter::{op, opcode::OpCode, GasTracker, InstrStop, Interpreter, Message, MessageResult},
-    DatabaseError, Evm, EvmFeatures, EvmTypes, Inspector,
+    interpreter::{op, GasTracker, InstrStop, Interpreter, Message, MessageResult},
+    DatabaseError, Evm, EvmTypes, Inspector,
 };
 use reth_evm::FrameValidationResult;
 use std::{collections::BTreeSet, sync::Arc};
@@ -165,18 +165,6 @@ impl FrameValidationInspector {
         {
             self.reject("validation accessed delegated code");
             return false
-        }
-        if self.current_proof || !(sender_entry && address == self.sender) {
-            let mut instructions = code.original_byte_slice();
-            while let Some((&opcode, rest)) = instructions.split_first() {
-                if opcode == op::SETSELFDELEGATE && host.feature(EvmFeatures::EIP7851) {
-                    self.reject("validation accessed mutable code");
-                    return false
-                }
-                instructions = rest
-                    .get(usize::from(OpCode::new_or_unknown(opcode).immediate_size())..)
-                    .unwrap_or_default();
-            }
         }
         true
     }
@@ -655,16 +643,16 @@ mod tests {
     }
 
     #[test]
-    fn mutable_code_scan_skips_immediates_and_allows_only_non_proof_sender_entry() {
+    fn immutable_code_may_contain_self_delegation() {
         let sender = Address::repeat_byte(1);
         let helper = Address::repeat_byte(2);
-        for (bytes, mutable, spec) in [
-            (vec![op::SETSELFDELEGATE], true, SpecId::BOGOTA),
-            (vec![op::STOP, op::SETSELFDELEGATE], true, SpecId::BOGOTA),
-            (vec![op::PUSH1, op::SETSELFDELEGATE, op::STOP], false, SpecId::BOGOTA),
-            (vec![op::PUSH32, op::SETSELFDELEGATE], false, SpecId::BOGOTA),
-            (vec![op::PUSH1, 0, op::SETSELFDELEGATE], true, SpecId::BOGOTA),
-            (vec![op::STOP, op::SETSELFDELEGATE], false, SpecId::AMSTERDAM),
+        for (bytes, spec) in [
+            (vec![op::SETSELFDELEGATE], SpecId::BOGOTA),
+            (vec![op::STOP, op::SETSELFDELEGATE], SpecId::BOGOTA),
+            (vec![op::PUSH1, op::SETSELFDELEGATE, op::STOP], SpecId::BOGOTA),
+            (vec![op::PUSH32, op::SETSELFDELEGATE], SpecId::BOGOTA),
+            (vec![op::PUSH1, 0, op::SETSELFDELEGATE], SpecId::BOGOTA),
+            (vec![op::STOP, op::SETSELFDELEGATE], SpecId::AMSTERDAM),
         ] {
             for (address, entry) in
                 [(sender, true), (sender, false), (helper, true), (helper, false)]
@@ -684,12 +672,8 @@ mod tests {
                 for proof in [false, true] {
                     let mut inspector = FrameValidationInspector::new(sender, policy());
                     inspector.current_proof = proof;
-                    let rejected = mutable && (proof || !(address == sender && entry));
-                    assert_eq!(inspector.check_code(&mut evm, address, false, entry), !rejected);
-                    assert_eq!(
-                        inspector.error(),
-                        rejected.then_some("validation accessed mutable code")
-                    );
+                    assert!(inspector.check_code(&mut evm, address, false, entry));
+                    assert_eq!(inspector.error(), None);
                     assert_eq!(inspector.dependencies().code, vec![address]);
                 }
             }
@@ -697,30 +681,49 @@ mod tests {
     }
 
     #[test]
-    fn delegated_sender_cannot_hide_mutable_target_code() {
+    fn delegated_wallet_can_keep_rotation_code_outside_its_validation_path() {
         let sender = Address::repeat_byte(1);
         let helper = Address::repeat_byte(2);
-        let mut db = InMemoryDB::default();
-        db.insert_account_info(
-            &sender,
-            AccountInfo::default().with_code(Bytecode::new_eip7702(helper)),
-        );
-        db.insert_account_info(
-            &helper,
-            AccountInfo::default()
-                .with_code(Bytecode::new_legacy(Bytes::from_static(&[op::SETSELFDELEGATE]))),
-        );
-        let mut evm = Evm::<BaseEvmTypes>::new(
-            SpecId::BOGOTA,
-            BlockEnvExt::default(),
-            ethereum_tx_registry(SpecId::BOGOTA),
-            db,
-            Precompiles::base(SpecId::BOGOTA),
-        );
-        let mut inspector = FrameValidationInspector::new(sender, policy());
-        assert!(!inspector.check_code(&mut evm, sender, false, true));
-        assert_eq!(inspector.error(), Some("validation accessed mutable code"));
-        assert_eq!(inspector.dependencies().code, vec![sender, helper]);
+        for code in [Bytecode::new_eip7702(helper), Bytecode::new_eip7851(helper)] {
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(&sender, AccountInfo::default().with_code(code));
+            db.insert_account_info(
+                &helper,
+                AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from_static(&[
+                    op::PUSH1,
+                    3,
+                    op::PUSH0,
+                    op::PUSH0,
+                    op::APPROVE,
+                    op::SETSELFDELEGATE,
+                ]))),
+            );
+            let mut evm = Evm::<BaseEvmTypes>::new(
+                SpecId::BOGOTA,
+                BlockEnvExt::default(),
+                ethereum_tx_registry(SpecId::BOGOTA),
+                db,
+                Precompiles::base(SpecId::BOGOTA),
+            );
+            let payload = TxEip8141 {
+                chain_id: 1,
+                sender,
+                frames: vec![Frame {
+                    mode: FrameMode::Verify,
+                    flags: 3,
+                    limits: FrameLimits { execution: 10_000, state: 0 },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let policy = FrameValidationPolicy::new(&payload).unwrap();
+            evm.set_inspector(FrameValidationInspector::new(sender, policy));
+            let tx = Recovered::new_unchecked(TxEnvelope::Eip8141(payload), sender);
+            assert!(evm.validate_frame_prefix(&tx, 1).unwrap().sender_approved);
+            let inspector = evm.clear_inspector_as::<FrameValidationInspector>().unwrap();
+            assert_eq!(inspector.error(), None);
+            assert_eq!(inspector.dependencies().code, vec![sender, helper]);
+        }
     }
 
     #[test]

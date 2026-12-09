@@ -29,6 +29,9 @@ pub enum SnapSyncError {
     /// The storage layout keys state by address, which snap cannot fill in without preimages.
     #[error("snap synchronization requires the hashed state layout")]
     UnsupportedStorage,
+    /// The block access list uses the removed hash-only code-adoption format.
+    #[error("hash-only code changes are not supported")]
+    UnsupportedCodeAdoption,
     /// No attempt owns the persisted state.
     #[error("no snap attempt owns the persisted state")]
     NoAttempt,
@@ -254,6 +257,7 @@ impl SnapSyncError {
             Self::UnreadableRecord { .. } |
             Self::BlockingTask(_) => true,
             Self::Request(error) => error.is_channel_closed(),
+            Self::UnsupportedCodeAdoption |
             Self::AccountRangeRequest(_) |
             Self::StorageRequest(_) |
             Self::BlockAccessListRequest(_) |
