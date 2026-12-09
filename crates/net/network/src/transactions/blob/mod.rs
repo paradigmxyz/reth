@@ -7,5 +7,5 @@ mod fetcher;
 mod role;
 mod unverified;
 
-pub(crate) use custody::fetch_custody_gains;
+pub(crate) use custody::fetch_delta_columns;
 pub(crate) use fetcher::BlobFetcher;

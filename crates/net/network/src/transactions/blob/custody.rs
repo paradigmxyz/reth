@@ -1,29 +1,28 @@
-//! Fetches the columns a custody gain adds for blob transactions already sampled into the pool.
+//! Fetches the delta columns of blob transactions already sampled into the pool when the custody
+//! set expands.
 //!
-//! EIP-8070 requires an execution client to request the new columns when the consensus client's
-//! custody set grows. Pooled samples missing them are asked from connected peers in batched
+//! EIP-8070 requires an execution client to request the delta columns when the consensus client's
+//! custody set expands. Pooled samples are asked for them from connected peers in batched
 //! `GetCells` requests, checked against the stored proofs, and added to the stored sample, so
 //! `engine_getBlobsV4` and peers' `GetCells` serve them.
 
 use super::fetcher::REQUEST_TIMEOUT;
 use alloy_eips::{eip4844::env_settings::EnvKzgSettings, eip7594::BlobCellMask};
-use alloy_primitives::{
-    map::{B256Map, B256Set},
-    B256,
-};
+use alloy_primitives::{map::B256Set, B256};
 use reth_eth_wire::{cells::MAX_INDEXED_CELL_HASHES, Cells, GetCells, NetworkPrimitives};
 use reth_network_api::{PeerRequest, PeerRequestSender};
 use reth_transaction_pool::{blobstore::BlobTransactionCellSidecar, TransactionPool};
 use tokio::sync::oneshot;
 
-/// Fetches the `missing` columns of each pooled sample from the `providers` that saw it, in turn,
-/// and adds them to the stored samples once they pass the check. Each provider comes with the
-/// samples it saw.
+/// Fetches the `delta` columns of the pooled `samples` from the `providers` that saw them, in
+/// turn, and adds them to the stored samples once they pass the check. Each provider comes with
+/// the samples it saw.
 ///
 /// Returns the samples that gained columns, so they can be announced again.
-pub(crate) async fn fetch_custody_gains<P, N>(
+pub(crate) async fn fetch_delta_columns<P, N>(
     pool: P,
-    mut missing: B256Map<BlobCellMask>,
+    delta: BlobCellMask,
+    mut samples: B256Set,
     providers: Vec<(PeerRequestSender<PeerRequest<N>>, Vec<B256>)>,
 ) -> B256Set
 where
@@ -32,15 +31,10 @@ where
 {
     let mut gained = B256Set::default();
     'providers: for (peer, seen) in providers {
-        let seen = seen.into_iter().filter(|hash| missing.contains_key(hash)).collect::<Vec<_>>();
+        let seen = seen.into_iter().filter(|hash| samples.contains(hash)).collect::<Vec<_>>();
         for hashes in seen.chunks(MAX_INDEXED_CELL_HASHES) {
-            // One gain leaves the samples missing the same columns, so asking for all of them
-            // rarely fetches a column a sample has.
-            let mask = hashes.iter().fold(BlobCellMask::default(), |mask, hash| {
-                missing.get(hash).map_or(mask, |missing| mask.union(*missing))
-            });
             let (tx, rx) = oneshot::channel();
-            let request = GetCells { hashes: hashes.to_vec(), cell_mask: mask.to_b128().into() };
+            let request = GetCells { hashes: hashes.to_vec(), cell_mask: delta.to_b128().into() };
             if peer.try_send(PeerRequest::GetCells { request, response: tx }).is_err() {
                 continue 'providers
             }
@@ -49,22 +43,18 @@ where
             };
             let pool = pool.clone();
             let stored = tokio::task::spawn_blocking(move || store_cells(&pool, reply));
-            // Columns a short reply left out are asked from the next peer.
-            // A sample that took no cells left the pool or failed to store, so it isn't asked
-            // again here, nor announced.
             for SampleCells { hash, columns, added } in stored.await.unwrap_or_default() {
                 if added {
                     gained.insert(hash);
                 }
-                if let Some(left) = missing.get_mut(&hash) {
-                    *left = left.difference(columns);
-                    if left.count() == 0 {
-                        missing.remove(&hash);
-                    }
+                // A short reply has the next peer asked, unless the pool took nothing because
+                // the sample left it.
+                if !added || delta.is_subset_of(columns) {
+                    samples.remove(&hash);
                 }
             }
         }
-        if missing.is_empty() {
+        if samples.is_empty() {
             break
         }
     }
@@ -196,7 +186,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn pooled_samples_store_the_columns_custody_gains() {
+    async fn pooled_samples_store_the_delta_columns() {
         let pool = sample_pool();
         let kept = BlobCellMask::from_bits(0b1111 << 70);
         let (first, first_cells) = add_sample(&pool, 0, kept, true).await;
@@ -213,24 +203,24 @@ mod tests {
         let providers = [closed, invalid, silent, short, rest, unused]
             .map(|peer| (peer, both.to_vec()))
             .to_vec();
-        let missing = both.iter().map(|hash| (*hash, gained)).collect();
-        let fetch = tokio::spawn(fetch_custody_gains::<_, EthNetworkPrimitives>(
+        let fetch = tokio::spawn(fetch_delta_columns::<_, EthNetworkPrimitives>(
             pool.clone(),
-            missing,
+            gained,
+            B256Set::from_iter(both),
             providers,
         ));
 
         // Both samples share each request. A closed peer, cells failing the check and a peer that
-        // doesn't answer have the next peer asked, and a short reply has the rest asked.
+        // doesn't answer have the next peer asked, and so does a short reply.
         let samples = [(first, &first_cells), (second, &second_cells)];
         let response = next_request(&mut invalid_rx, &both, gained).await;
         response.send(reply(&samples, gained, BlobCellMask::from_bits(0b11))).unwrap();
         let _unanswered = next_request(&mut silent_rx, &both, gained).await;
-        let (low, high) = (gained.first(1), gained.difference(gained.first(1)));
+        let low = gained.first(1);
         let response = next_request(&mut short_rx, &both, gained).await;
         response.send(reply(&samples, low, low)).unwrap();
-        let response = next_request(&mut rest_rx, &both, high).await;
-        response.send(reply(&samples, high, high)).unwrap();
+        let response = next_request(&mut rest_rx, &both, gained).await;
+        response.send(reply(&samples, gained, gained)).unwrap();
         assert_eq!(fetch.await.unwrap(), B256Set::from_iter(both));
 
         // Once every gained column is stored, no other peer is asked.
@@ -251,9 +241,10 @@ mod tests {
         let (hash, cells) = add_sample(&pool, 0, kept, false).await;
         let (sender, mut rx) = peer();
         let gained = BlobCellMask::from_bits(0b11 << 80);
-        let fetch = tokio::spawn(fetch_custody_gains::<_, EthNetworkPrimitives>(
+        let fetch = tokio::spawn(fetch_delta_columns::<_, EthNetworkPrimitives>(
             pool.clone(),
-            B256Map::from_iter([(hash, gained)]),
+            gained,
+            B256Set::from_iter([hash]),
             vec![(sender, vec![hash])],
         ));
         let response = next_request(&mut rx, &[hash], gained).await;

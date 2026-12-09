@@ -24,7 +24,7 @@ pub use self::constants::{
     SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE,
 };
 use announcement::TransactionAnnouncement;
-use blob::{fetch_custody_gains, BlobFetcher};
+use blob::{fetch_delta_columns, BlobFetcher};
 use config::AnnouncementAcceptance;
 pub use config::{
     AnnouncementFilteringPolicy, TransactionFetcherConfig, TransactionIngressPolicy,
@@ -372,11 +372,11 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     transaction_fetcher: TransactionFetcher<N>,
     /// Fetches the cells of blob transactions whose bodies eth/72 peers send without blobs.
     blob_fetcher: BlobFetcher<Pool::Transaction>,
-    /// Custody whose columns the pooled samples were last asked to fetch.
-    pooled_custody: BlobCellMask,
-    /// Fetches the columns the custody gained for samples already in the pool, one at a time so
-    /// two merges into a stored sample can't overwrite each other.
-    custody_gain_fetches: FuturesUnordered<Pin<Box<dyn Future<Output = B256Set> + Send>>>,
+    /// Custody set the pooled samples were last asked to fetch.
+    sampled_custody: BlobCellMask,
+    /// Fetches the delta columns of an expanded custody set for samples already in the pool, one
+    /// at a time so two merges into a stored sample can't overwrite each other.
+    delta_fetches: FuturesUnordered<Pin<Box<dyn Future<Output = B256Set> + Send>>>,
     /// All currently pending transactions grouped by peers.
     ///
     /// This way we can track incoming transactions and prevent multiple pool imports for the same
@@ -499,7 +499,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         // Called by path: importing `NetworkInfo` would make `is_syncing` ambiguous with
         // `SyncStateProvider`'s.
         let custody = reth_network_api::NetworkInfo::cell_custody(&network).clone();
-        let pooled_custody = custody.get();
+        let sampled_custody = custody.get();
         let blob_fetcher =
             BlobFetcher::new(custody, transactions_manager_config.blob_fetch_probability);
 
@@ -510,8 +510,8 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             network_events,
             transaction_fetcher,
             blob_fetcher,
-            pooled_custody,
-            custody_gain_fetches: Default::default(),
+            sampled_custody,
+            delta_fetches: Default::default(),
             transactions_by_peers: Default::default(),
             announcement_hashes: B256Set::default(),
             pool_imports: Default::default(),
@@ -1786,41 +1786,44 @@ where
         ));
     }
 
-    // Fetches the columns the custody gains for pooled samples, one fetch at a time, and
-    // announces the samples each finished fetch filled. A change during a fetch waits for it.
-    fn poll_custody_gains(&mut self, cx: &mut Context<'_>) {
+    // Fetches the delta columns for pooled samples when the custody set expands, one fetch at
+    // a time, and announces the samples each fetch filled. A change during a fetch waits for it.
+    fn poll_custody_expansion(&mut self, cx: &mut Context<'_>) {
         let cell_custody = reth_network_api::NetworkInfo::cell_custody(&self.network).clone();
         // Registered before reading, so a change after the read still wakes the manager.
         cell_custody.register(cx.waker());
         loop {
             let custody = cell_custody.get();
-            if self.custody_gain_fetches.is_empty() && custody != self.pooled_custody {
-                self.custody_gain_fetches.extend(self.fetch_custody_gains(custody));
-                self.pooled_custody = custody;
+            if self.delta_fetches.is_empty() && custody != self.sampled_custody {
+                // A contracted set has no delta, and keeps the cells already held.
+                let delta = custody.difference(self.sampled_custody);
+                self.delta_fetches.extend(self.sample_delta_columns(delta));
+                self.sampled_custody = custody;
             }
-            let Poll::Ready(Some(gained)) = self.custody_gain_fetches.poll_next_unpin(cx) else {
-                return
-            };
-            self.announce_custody_gains(gained);
+            let Poll::Ready(Some(gained)) = self.delta_fetches.poll_next_unpin(cx) else { return };
+            self.announce_expanded_samples(gained);
         }
     }
 
-    // Returns a fetch of the `custody` columns that pooled samples lack, from the eth/72 peers
-    // that saw each, or `None` if no sample lacks any.
-    fn fetch_custody_gains(
+    // Returns a fetch of the `delta` columns for pooled samples lacking any, from the eth/72
+    // peers that saw each, or `None` if no sample lacks one.
+    fn sample_delta_columns(
         &self,
-        custody: BlobCellMask,
+        delta: BlobCellMask,
     ) -> Option<Pin<Box<dyn Future<Output = B256Set> + Send>>> {
-        let missing = self
+        if delta.count() == 0 {
+            return None
+        }
+        let samples = self
             .pool
             .all_transactions()
             .iter()
             .filter_map(|tx| {
-                let missing = custody.difference(tx.transaction.blob_cell_availability()?.get());
-                (missing.count() > 0).then(|| (*tx.hash(), missing))
+                let available = tx.transaction.blob_cell_availability()?.get();
+                (!delta.is_subset_of(available)).then(|| *tx.hash())
             })
-            .collect::<B256Map<_>>();
-        if missing.is_empty() {
+            .collect::<B256Set>();
+        if samples.is_empty() {
             return None
         }
         let providers = self
@@ -1828,17 +1831,17 @@ where
             .values()
             .filter(|peer| peer.version >= EthVersion::Eth72)
             .filter_map(|peer| {
-                let seen = missing.keys().filter(|hash| peer.seen_transactions.contains(hash));
+                let seen = samples.iter().filter(|hash| peer.seen_transactions.contains(hash));
                 let seen = seen.copied().collect::<Vec<_>>();
                 (!seen.is_empty()).then(|| (peer.request_tx.clone(), seen))
             })
             .collect();
-        Some(Box::pin(fetch_custody_gains(self.pool.clone(), missing, providers)))
+        Some(Box::pin(fetch_delta_columns(self.pool.clone(), delta, samples, providers)))
     }
 
-    // Announces the `gained` samples again to eth/72 peers, with the larger columns they now hold,
-    // as EIP-8070 recommends.
-    fn announce_custody_gains(&mut self, gained: B256Set) {
+    // Announces the `gained` samples again to eth/72 peers, with the expanded columns they now
+    // hold, as EIP-8070 recommends.
+    fn announce_expanded_samples(&mut self, gained: B256Set) {
         if self.network.tx_gossip_disabled() {
             return
         }
@@ -1965,8 +1968,8 @@ where
         for (peer_id, tx) in this.blob_fetcher.poll_refetches(cx) {
             this.transaction_fetcher.on_announcement(peer_id, [tx]);
         }
-        // Pooled samples fetch the columns the custody gains, as EIP-8070 requires.
-        this.poll_custody_gains(cx);
+        // Pooled samples fetch the delta columns of an expanded custody set, as EIP-8070 requires.
+        this.poll_custody_expansion(cx);
 
         // Remember whether response polling stopped at capacity so imports completing below
         // can trigger another poll even if the waiting response has not registered a waker yet.
