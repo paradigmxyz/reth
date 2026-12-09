@@ -443,18 +443,18 @@ mod tests {
     use alloy_eips::{
         eip1559::INITIAL_BASE_FEE,
         eip2718::Encodable2718,
-        eip4844::{Blob, BlobTransactionSidecar, Bytes48},
+        eip4844::{Blob, BlobTransactionSidecar},
         BlockNumberOrTag,
     };
     use alloy_genesis::{Genesis, GenesisAccount};
-    use alloy_primitives::{Address, Signature, TxKind};
+    use alloy_primitives::{Address, TxKind, B256};
     use reth_chain_state::{CanonicalInMemoryStateWriter, ExecutedBlock};
     use reth_chainspec::{ChainSpecBuilder, EthereumHardfork, ForkCondition};
     use reth_db_common::init::init_genesis;
     use reth_ethereum_primitives::{Block as EthBlock, PooledTransactionVariant};
     use reth_evm_ethereum::EthEvmConfig;
     use reth_network_api::noop::NoopNetwork;
-    use reth_primitives_traits::RecoveredBlock;
+    use reth_primitives_traits::{crypto::secp256k1::sign_message, RecoveredBlock};
     use reth_provider::{
         providers::BlockchainProvider,
         test_utils::{
@@ -464,7 +464,9 @@ mod tests {
     };
     use reth_rpc_eth_api::helpers::SpawnBlocking;
     use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
-    use reth_transaction_pool::test_utils::testing_pool;
+    use reth_transaction_pool::{
+        noop::NoopTransactionPool, test_utils::testing_pool, EthPooledTransaction,
+    };
 
     /// The bundle is simulated in the block after the state block, so a transaction that only
     /// covers the next block's base fee, but not the state block's, must be accepted.
@@ -721,56 +723,77 @@ mod tests {
         assert_eq!(error.to_string(), EthApiError::FailedToDecodeSignedTransaction.to_string());
     }
 
-    /// The blob transactions of a bundle share the blob gas of one block.
+    /// The blob transactions of a bundle share the blob gas of one block: two transactions that
+    /// each fit in a block are rejected when together they do not.
     #[tokio::test(flavor = "multi_thread")]
     async fn call_bundle_rejects_blob_gas_above_one_block() {
         let blob_params = BlobParams::cancun();
-        let blobs = blob_params.max_blob_count as usize + 1;
-        let sidecar = BlobTransactionSidecar::new(
-            vec![Blob::ZERO; blobs],
-            vec![Bytes48::ZERO; blobs],
-            vec![Bytes48::ZERO; blobs],
-        );
-        let tx = TxEip4844 {
-            chain_id: 1,
-            gas_limit: 21_000,
-            max_fee_per_gas: INITIAL_BASE_FEE as u128,
-            max_fee_per_blob_gas: 1,
-            blob_versioned_hashes: sidecar.versioned_hashes().collect(),
-            ..Default::default()
-        };
-        let tx = PooledTransactionVariant::Eip4844(
-            TxEip4844WithSidecar { tx, sidecar: sidecar.into() }
-                .into_signed(Signature::test_signature()),
-        );
+        let first = blob_params.max_blob_count / 2;
+        let second = blob_params.max_blob_count - first + 1;
+
+        let mut rng = generators::rng();
+        let key = generate_key(&mut rng);
+        let secret = B256::from_slice(&key.to_secret_bytes()[..]);
+        let txs: Vec<_> = [first, second]
+            .into_iter()
+            .enumerate()
+            .map(|(nonce, blobs)| {
+                let sidecar = BlobTransactionSidecar::try_from_blobs_with_settings(
+                    vec![Blob::ZERO; blobs as usize],
+                    EnvKzgSettings::Default.get(),
+                )
+                .unwrap();
+                let tx = TxEip4844 {
+                    chain_id: 1,
+                    nonce: nonce as u64,
+                    gas_limit: 21_000,
+                    max_fee_per_gas: INITIAL_BASE_FEE as u128,
+                    max_fee_per_blob_gas: 1,
+                    blob_versioned_hashes: sidecar.versioned_hashes().collect(),
+                    ..Default::default()
+                };
+                let signature = sign_message(secret, tx.signature_hash()).unwrap();
+                PooledTransactionVariant::Eip4844(
+                    TxEip4844WithSidecar { tx, sidecar: sidecar.into() }.into_signed(signature),
+                )
+            })
+            .collect();
+        let sender = txs[0].recover_signer().unwrap();
 
         let genesis = Genesis::default()
             .with_gas_limit(30_000_000)
-            .with_base_fee(Some(INITIAL_BASE_FEE as u128));
+            .with_base_fee(Some(INITIAL_BASE_FEE as u128))
+            .extend_accounts([(
+                sender,
+                GenesisAccount::default().with_balance(U256::from(10u128.pow(18))),
+            )]);
         let chain_spec =
             Arc::new(ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis).build());
         let factory = create_test_provider_factory_with_chain_spec(chain_spec);
         init_genesis(&factory).unwrap();
         let provider = BlockchainProvider::new(factory).unwrap();
 
+        // The mock pool transaction drops the blob hashes when it converts back to a consensus
+        // transaction, so use the pool transaction of a node.
         let eth_api = EthApiBuilder::new(
             provider.clone(),
-            testing_pool(),
+            NoopTransactionPool::<EthPooledTransaction>::new(),
             NoopNetwork::default(),
             EthEvmConfig::new(provider.chain_spec()),
         )
         .build();
         let api = EthBundle::new(eth_api, BlockingTaskGuard::new(4));
+        let bundle = |txs: &[PooledTransactionVariant]| EthCallBundle {
+            txs: txs.iter().map(|tx| tx.encoded_2718().into()).collect(),
+            block_number: 1,
+            state_block_number: BlockNumberOrTag::Number(0),
+            ..Default::default()
+        };
 
-        let error = api
-            .call_bundle(EthCallBundle {
-                txs: vec![tx.encoded_2718().into()],
-                block_number: 1,
-                state_block_number: BlockNumberOrTag::Number(0),
-                ..Default::default()
-            })
-            .await
-            .unwrap_err();
+        // The first transaction alone fits.
+        api.call_bundle(bundle(&txs[..1])).await.unwrap();
+
+        let error = api.call_bundle(bundle(&txs)).await.unwrap_err();
         assert_eq!(
             error.to_string(),
             EthApiError::InvalidParams(
