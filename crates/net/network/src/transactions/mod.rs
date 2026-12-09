@@ -376,7 +376,7 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     pooled_custody: BlobCellMask,
     /// Fetches the columns the custody gained for samples already in the pool, one at a time so
     /// two merges into a stored sample can't overwrite each other.
-    custody_gain_fetches: FuturesUnordered<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    custody_gain_fetches: FuturesUnordered<Pin<Box<dyn Future<Output = B256Set> + Send>>>,
     /// All currently pending transactions grouped by peers.
     ///
     /// This way we can track incoming transactions and prevent multiple pool imports for the same
@@ -1791,7 +1791,7 @@ where
     fn fetch_custody_gains(
         &self,
         custody: BlobCellMask,
-    ) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
+    ) -> Option<Pin<Box<dyn Future<Output = B256Set> + Send>>> {
         let missing = self
             .pool
             .all_transactions()
@@ -1815,6 +1815,28 @@ where
             })
             .collect();
         Some(Box::pin(fetch_custody_gains(self.pool.clone(), missing, providers)))
+    }
+
+    // Announces the `gained` samples again to eth/72 peers, with the larger columns they now hold,
+    // as EIP-8070 recommends.
+    fn announce_custody_gains(&mut self, gained: B256Set) {
+        if gained.is_empty() || self.network.tx_gossip_disabled() {
+            return
+        }
+        let policy = self.policies.propagation_policy();
+        let peers = self
+            .peers
+            .iter_mut()
+            .filter(|(_, peer)| peer.version >= EthVersion::Eth72)
+            .filter_map(|(id, peer)| policy.can_propagate(peer).then_some(*id))
+            .collect::<Vec<_>>();
+        for peer in peers {
+            self.propagate_hashes_to(
+                gained.iter().copied().collect(),
+                peer,
+                PropagationMode::Forced,
+            );
+        }
     }
 }
 
@@ -1933,7 +1955,9 @@ where
             }
             this.pooled_custody = custody;
         }
-        while let Poll::Ready(Some(())) = this.custody_gain_fetches.poll_next_unpin(cx) {}
+        while let Poll::Ready(Some(gained)) = this.custody_gain_fetches.poll_next_unpin(cx) {
+            this.announce_custody_gains(gained);
+        }
 
         // Remember whether response polling stopped at capacity so imports completing below
         // can trigger another poll even if the waiting response has not registered a waker yet.
@@ -2925,7 +2949,7 @@ mod tests {
 
     #[tokio::test]
     async fn blob_fetcher_samples_the_custody_set_on_the_network_handle() {
-        let (mut manager, _network) = new_eth_tx_manager(OkValidator::default()).await;
+        let (mut manager, mut network) = new_eth_tx_manager(OkValidator::default()).await;
         let custody = BlobCellMask::from_bits(0b1111 << 70);
         NetworkInfo::cell_custody(&manager.network).set(custody);
         let (first, second) = (PeerId::repeat_byte(1), PeerId::repeat_byte(2));
@@ -3030,6 +3054,20 @@ mod tests {
             .await;
             assert_eq!(stored.cells(), cells.matching_cells(columns).unwrap());
         }
+        // Peers are told of the columns the samples gained.
+        let announced =
+            std::iter::from_fn(|| network.try_recv_handle_message().ok()).find_map(|message| {
+                match message {
+                    NetworkHandleMessage::SendPooledTransactionHashes {
+                        peer_id,
+                        msg: NewPooledTransactionHashes::Eth72(announced),
+                    } if peer_id == second && announced.cell_mask == Some(columns.to_b128()) => {
+                        Some(announced)
+                    }
+                    _ => None,
+                }
+            });
+        assert_eq!(B256Set::from_iter(announced.unwrap().hashes), both);
 
         // Samples that left the pool ask for nothing.
         manager.pool.remove_transactions(both.into_iter().collect());

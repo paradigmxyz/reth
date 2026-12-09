@@ -8,7 +8,7 @@
 use super::fetcher::REQUEST_TIMEOUT;
 use alloy_eips::{eip4844::env_settings::EnvKzgSettings, eip7594::BlobCellMask};
 use alloy_primitives::{
-    map::{B256Map, HashMap},
+    map::{B256Map, B256Set, HashMap},
     B256,
 };
 use reth_eth_wire::{cells::MAX_INDEXED_CELL_HASHES, Cells, GetCells, NetworkPrimitives};
@@ -21,14 +21,18 @@ type Provider<N> = (PeerRequestSender<PeerRequest<N>>, Vec<B256>);
 
 /// Fetches the `missing` columns of each pooled sample from the `providers` that saw it, in turn,
 /// and adds them to the stored samples once they pass the check.
+///
+/// Returns the samples that gained columns, so they can be announced again.
 pub(crate) async fn fetch_custody_gains<P, N>(
     pool: P,
     mut missing: B256Map<BlobCellMask>,
     providers: Vec<Provider<N>>,
-) where
+) -> B256Set
+where
     P: TransactionPool + 'static,
     N: NetworkPrimitives,
 {
+    let mut gained = B256Set::default();
     'providers: for (peer, seen) in providers {
         // Samples lacking the same columns share requests, usually all of them after one gain.
         let mut batches = HashMap::<BlobCellMask, Vec<B256>>::default();
@@ -52,6 +56,7 @@ pub(crate) async fn fetch_custody_gains<P, N>(
                 let stored = tokio::task::spawn_blocking(move || store_cells(&pool, reply));
                 // Columns a short reply left out are asked from the next peer.
                 for (hash, columns) in stored.await.unwrap_or_default() {
+                    gained.insert(hash);
                     if let Some(left) = missing.get_mut(&hash) {
                         *left = left.difference(columns);
                         if left.count() == 0 {
@@ -62,9 +67,10 @@ pub(crate) async fn fetch_custody_gains<P, N>(
             }
         }
         if missing.is_empty() {
-            return
+            break
         }
     }
+    gained
 }
 
 // Checks the cells of `reply` against the stored samples' proofs and adds them to the samples.
@@ -218,7 +224,7 @@ mod tests {
         response.send(reply(&samples, low, low)).unwrap();
         let response = next_request(&mut rest_rx, &both, high).await;
         response.send(reply(&samples, high, high)).unwrap();
-        fetch.await.unwrap();
+        assert_eq!(fetch.await.unwrap(), B256Set::from_iter(both));
 
         // Once every gained column is stored, no other peer is asked.
         assert!(matches!(unused_rx.try_recv(), Err(TryRecvError::Disconnected)));
