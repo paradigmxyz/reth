@@ -48,11 +48,10 @@ use tokio::{
 
 type RequestFuture = Pin<Box<dyn Future<Output = (B256, PeerId, u64, Option<Cells>)> + Send>>;
 
-// A failed check yields the bytes the body was charged, the body and the cells that passed, and
-// the senders of those that failed.
-type CheckResult<T> = Result<(PeerId, T), (usize, UnverifiedBlobTx<T>, Vec<PeerId>)>;
-
-type VerifyFuture<T> = Pin<Box<dyn Future<Output = (B256, CheckResult<T>)> + Send>>;
+// A failed check yields the bytes the body was charged, to fetch it again, and the body's sender
+// if its own cells failed.
+type VerifyFuture<T> =
+    Pin<Box<dyn Future<Output = (B256, Result<(PeerId, T), (usize, Option<PeerId>)>)> + Send>>;
 
 /// Most transactions waiting for their cells. This bounds the entries, while
 /// `MAX_BUFFERED_BYTES` bounds the bodies and cells they hold.
@@ -380,7 +379,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     /// Advances requests and checks, and sends new requests to `peers`.
     ///
     /// Returns the checks that finished: each transaction whose cells passed with the peer that
-    /// sent its body, or a peer whose cells are proven invalid or don't match the body.
+    /// sent its body, or a peer whose own cells failed or don't match the body.
     pub(crate) fn poll<N: NetworkPrimitives>(
         &mut self,
         cx: &mut Context<'_>,
@@ -390,23 +389,14 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         while let Poll::Ready(Some((hash, result))) = self.verifications.poll_next_unpin(cx) {
             match result {
                 Ok(tx) => {
-                    // Cells that failed against a body proven valid since were invalid.
-                    if let Some(pending) = self.pending.get(&hash) {
-                        checked.extend(pending.disputed.iter().copied().map(Err));
-                    }
                     self.remove(&hash);
                     self.metrics.verified.increment(1);
                     checked.push(Ok(tx));
                 }
-                Err((bytes, tx, invalid)) => {
+                Err((bytes, invalid)) => {
                     self.metrics.invalid.increment(1);
-                    // The body's sender is at fault for cells failing against its own body.
-                    if let Some(sender) = tx.sender().filter(|sender| invalid.contains(sender)) {
-                        checked.push(Err(sender));
-                        self.on_failed_check(hash, bytes);
-                    } else if !self.dispute(hash, tx, invalid) {
-                        self.on_failed_check(hash, bytes);
-                    }
+                    self.on_failed_check(hash, bytes);
+                    checked.extend(invalid.map(Err));
                 }
             }
         }
@@ -663,18 +653,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         let mut sample_deadline: Option<Instant> = None;
         let mut rng = rand::rng();
         let now = Instant::now();
-        let mut undisputed = Vec::new();
         for (&hash, pending) in &mut self.pending {
             if self.requests.len() >= MAX_INFLIGHT_REQUESTS {
                 break
-            }
-            // A body's sender that can't settle a dispute anymore leaves it unresolved.
-            if pending.state == State::Idle &&
-                !pending.disputed.is_empty() &&
-                !pending.providers.iter().any(|(peer, _)| Some(*peer) == pending.tx.sender())
-            {
-                undisputed.push((hash, pending.tx.bytes()));
-                continue
             }
             // Fetching the data columns proves the blobs are available without those peers.
             if matches!(pending.role, Role::Sampler { available: false, .. }) {
@@ -721,39 +702,12 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 (hash, peer, id, response)
             }));
         }
-        for (hash, bytes) in undisputed {
-            self.on_failed_check(hash, bytes);
-        }
         (queued, sample_deadline)
     }
 
-    // Only cells from other peers than the body's sender failed, which invalid proofs in the body
-    // also cause. Its sender is asked for their columns: its cells passing prove theirs invalid,
-    // and failing prove its body invalid. Returns `false` if its sender can't settle it.
-    fn dispute(&mut self, hash: B256, tx: UnverifiedBlobTx<T>, invalid: Vec<PeerId>) -> bool {
-        let Some(pending) = self.pending.get_mut(&hash) else { return false };
-        let Some(sender) = tx.sender() else { return false };
-        let (size, missing) = (tx.bytes(), pending.role.target().difference(tx.columns()));
-        let sent = self.bytes_by_peer.get(&sender).copied().unwrap_or_default();
-        if invalid.is_empty() ||
-            self.bytes + size > MAX_BUFFERED_BYTES ||
-            sent + size > MAX_BUFFERED_BYTES_PER_PEER ||
-            !pending.providers.iter().any(|(peer, announced)| {
-                *peer == sender && missing.is_subset_of(pending.role.requestable(*announced))
-            })
-        {
-            return false
-        }
-        self.bytes += size;
-        *self.bytes_by_peer.entry(sender).or_default() += size;
-        pending.disputed = invalid;
-        pending.tx = tx;
-        pending.state = State::Idle;
-        true
-    }
-
-    // Either the cells or the body's proofs of `hash` are invalid. Each failure fetches it again as
-    // announced by the providers that sent none of them, within the time left to the first fetch.
+    // Either the cells or the body's proofs of `hash` are invalid. A body's sender whose own cells
+    // fail is disconnected by the manager, and each failure fetches it again as announced by the
+    // providers that sent none of them, within the time left to the first fetch.
     fn on_failed_check(&mut self, hash: B256, bytes: usize) {
         let Some(pending) = self.pending.get_mut(&hash) else { return };
         let (created, providers) = (pending.created, std::mem::take(&mut pending.providers));
@@ -776,11 +730,10 @@ async fn verify<T: PoolTransaction + 'static>(
     hash: B256,
     tx: UnverifiedBlobTx<T>,
     keep: BlobCellMask,
-) -> (B256, CheckResult<T>) {
+) -> (B256, Result<(PeerId, T), (usize, Option<PeerId>)>) {
     let bytes = tx.bytes();
     let result = tokio::task::spawn_blocking(move || tx.verify(keep)).await;
-    let result = result.unwrap_or_else(|_| Err((UnverifiedBlobTx::default(), Vec::new())));
-    (hash, result.map_err(|(tx, invalid)| (bytes, tx, invalid)))
+    (hash, result.unwrap_or(Err(None)).map_err(|invalid| (bytes, invalid)))
 }
 
 // Decrements the count of `peer` by `by`, removing it at zero.
@@ -826,9 +779,6 @@ struct Pending<T> {
     senders: Vec<PeerId>,
     // Peers that sent a body or cells that failed a check, kept out of its retries.
     excluded: Vec<PeerId>,
-    // Peers whose cells failed against the stored body, until cells from its sender settle who's
-    // at fault.
-    disputed: Vec<PeerId>,
 }
 
 impl<T: PoolTransaction> Pending<T> {
@@ -843,7 +793,6 @@ impl<T: PoolTransaction> Pending<T> {
             declined: None,
             senders: Vec::new(),
             excluded: Vec::new(),
-            disputed: Vec::new(),
         }
     }
 
@@ -872,11 +821,7 @@ impl<T: PoolTransaction> Pending<T> {
         // The body's sender is asked first, as only its invalid cells are certainly its fault.
         let sender = self.tx.sender();
         let first = self.providers.iter().filter(move |(peer, _)| Some(*peer) == sender);
-        // Only the body's sender can settle a dispute.
-        let rest = self
-            .providers
-            .iter()
-            .filter(move |(peer, _)| self.disputed.is_empty() && Some(*peer) != sender);
+        let rest = self.providers.iter().filter(move |(peer, _)| Some(*peer) != sender);
         first.chain(rest).filter_map(move |&(peer, announced)| {
             let requested = missing.intersection(self.role.requestable(announced));
             (requested.count() > 0)
@@ -1728,20 +1673,6 @@ mod tests {
         let created = fetcher.pending[&hash].created;
         fetcher.drop_peer(&ids[0]);
         drain_checks(&mut fetcher, &peers).await;
-        // The body's sender is asked for the failed columns and doesn't answer, so the dispute
-        // can't be settled.
-        let (_, response) = next_request(&mut rxs[1]);
-        drop(response);
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while !fetcher.pending[&hash].disputed.is_empty() {
-                assert!(std::future::poll_fn(|cx| Poll::Ready(fetcher.poll(cx, &peers)))
-                    .await
-                    .is_pending());
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
         assert_eq!(fetcher.pending[&hash].added_by, ids[2]);
         assert_eq!(fetcher.pending[&hash].created, created);
         assert_consistent(&fetcher);
@@ -1806,55 +1737,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn body_sender_settles_a_failed_check() {
-        let (tx, cells) = blob_tx_without_blobs(1);
-        let hash = *tx.hash();
-        let ids = [PeerId::random(), PeerId::random(), PeerId::random()];
-        let (mut peers, mut rxs) = (Peers::default(), Vec::new());
-        for id in ids {
-            let (metadata, rx) = peer(id);
-            peers.insert(id, metadata);
-            rxs.push(rx);
-        }
-        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
-        for id in ids {
-            fetcher.announce(hash, id, BlobCellMask::ALL);
-        }
-        let mut cx = Context::from_waker(noop_waker_ref());
-        // The first provider sends the body, then can't take requests, so the second sends
-        // corrupted cells.
-        assert!(fetcher.body(ids[0], tx.clone()));
-        let body_sender = peers.remove(&ids[0]).unwrap();
-        assert!(fetcher.poll(&mut cx, &peers).is_pending());
-        peers.insert(ids[0], body_sender);
-        let (request, response) = next_request(&mut rxs[1]);
-        let mut corrupted = reply(hash, &cells, request.cell_mask(0).unwrap());
-        corrupted.cells[0][0][31] ^= 1;
-        response.send(Ok(corrupted)).unwrap();
-        assert!(fetcher.poll(&mut cx, &peers).is_pending());
-        // Only the body's sender is asked for the failed columns, even while it can't take
-        // requests, and its valid cells prove the second provider's invalid.
-        let body_sender = peers.remove(&ids[0]).unwrap();
-        drain_checks(&mut fetcher, &peers).await;
-        assert!(rxs[2].try_recv().is_err());
-        peers.insert(ids[0], body_sender);
-        assert!(fetcher.poll(&mut cx, &peers).is_pending());
-        let (request, response) = next_request(&mut rxs[0]);
-        response.send(Ok(reply(hash, &cells, request.cell_mask(0).unwrap()))).unwrap();
-        let checked = tokio::time::timeout(
-            Duration::from_secs(10),
-            std::future::poll_fn(|cx| fetcher.poll(cx, &peers)),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            checked.iter().map(|result| result.as_ref().map(|(id, _)| *id)).collect::<Vec<_>>(),
-            [Err(&ids[1]), Ok(ids[0])]
-        );
-        assert_consistent(&fetcher);
-    }
-
-    #[tokio::test]
     async fn failed_checks_retry_until_a_provider_sends_valid_cells() {
         let (tx, cells) = blob_tx_without_blobs(1);
         let hash = *tx.hash();
@@ -1902,9 +1784,7 @@ mod tests {
         let txs = [blob_tx_without_blobs(1).0, blob_tx_without_blobs(2).0];
         let id = PeerId::random();
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
-        fetcher.verifications.push(Box::pin(async move {
-            (B256::ZERO, Err((0, UnverifiedBlobTx::default(), Vec::new())))
-        }));
+        fetcher.verifications.push(Box::pin(async move { (B256::ZERO, Err((0, None))) }));
         for tx in txs {
             fetcher.verifications.push(Box::pin(async move { (*tx.hash(), Ok((id, tx))) }));
         }
