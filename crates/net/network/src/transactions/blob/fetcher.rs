@@ -172,24 +172,19 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         announcement: &mut TransactionAnnouncement,
     ) {
         // Peers excluded after a failed check can't take an eth/72 body fetch until it expires,
-        // with or without cells. Legacy bodies carry their sidecar and skip the cell retry.
+        // with or without cells. Legacy bodies carry their sidecar and skip the cell retry. A zero
+        // mask decodes to none, and mustn't fetch a held body again either.
         if announcement.version().is_eth72_or_newer() {
             let now = Instant::now();
+            let without_cells = announcement.cell_mask().is_none();
             announcement.retain(|tx| {
-                !self
-                    .pending
-                    .get(&tx.hash)
-                    .is_some_and(|pending| !pending.is_expired(now) && pending.excludes(&peer))
+                !self.pending.get(&tx.hash).is_some_and(|pending| {
+                    !pending.is_expired(now) && pending.excludes(&peer) ||
+                        without_cells && pending.holds_body()
+                })
             });
         }
-        let Some(mask) = announcement.cell_mask() else {
-            // A zero mask decodes to none, and mustn't fetch a held body again either.
-            if announcement.version().is_eth72_or_newer() {
-                announcement
-                    .retain(|tx| !self.pending.get(&tx.hash).is_some_and(Pending::holds_body));
-            }
-            return
-        };
+        let Some(mask) = announcement.cell_mask() else { return };
         let mask = BlobCellMask::new(mask);
         announcement.retain(|tx| {
             !tx.metadata.is_some_and(|metadata| metadata.tx_type == EIP4844_TX_TYPE_ID) ||
