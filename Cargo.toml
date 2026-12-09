@@ -550,7 +550,6 @@ url = { version = "2.5.9", default-features = false }
 zstd = "0.14.3"
 byteorder = "1"
 fixed-cache = { version = "0.1.10", default-features = false, features = ["alloc"] }
-moka = "0.12"
 
 # metrics
 metrics = "0.24.0"
