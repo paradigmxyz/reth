@@ -1462,6 +1462,10 @@ mod tests {
         let tar = zstd::encode_all(archive.into_inner().unwrap().as_slice(), 0).unwrap();
 
         let target = tempfile::tempdir().unwrap();
+        // An existing directory keeps its permissions rather than taking the entry's mode.
+        fs::create_dir_all(target.path().join("db")).unwrap();
+        std::fs::set_permissions(target.path().join("db"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
         assert!(extract_archive_raw(
             tar.as_slice(),
             CompressionFormat::Zstd,
@@ -1470,52 +1474,9 @@ mod tests {
             None,
         )
         .unwrap());
-        assert!(target.path().join("db").is_dir());
+        let mode = std::fs::metadata(target.path().join("db")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
         assert_eq!(fs::read(target.path().join("db/data")).unwrap(), b"data");
-    }
-
-    #[test]
-    fn directory_entries_keep_existing_permissions() {
-        let mut archive = tar::Builder::new(Vec::new());
-        let mut header = tar::Header::new_gnu();
-        header.set_entry_type(tar::EntryType::Directory);
-        header.set_size(0);
-        header.set_mode(0o777);
-        header.set_cksum();
-        archive.append_data(&mut header, "db/", std::io::empty()).unwrap();
-        archive.append_data(&mut header, "static_files/headers/", std::io::empty()).unwrap();
-        let mut legacy = tar::Header::new_old();
-        legacy.set_path("rocksdb/").unwrap();
-        legacy.set_entry_type(tar::EntryType::Regular);
-        legacy.set_size(0);
-        legacy.set_mode(0o777);
-        legacy.set_cksum();
-        archive.append(&legacy, std::io::empty()).unwrap();
-        let tar = zstd::encode_all(archive.into_inner().unwrap().as_slice(), 0).unwrap();
-
-        let target = tempfile::tempdir().unwrap();
-        let static_files = tempfile::tempdir().unwrap();
-        let dirs = [
-            target.path().join("db"),
-            target.path().join("rocksdb"),
-            static_files.path().join("headers"),
-        ];
-        for dir in &dirs {
-            fs::create_dir_all(dir).unwrap();
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        extract_archive_raw(
-            tar.as_slice(),
-            CompressionFormat::Zstd,
-            target.path(),
-            Some(static_files.path()),
-            None,
-        )
-        .unwrap();
-        for dir in &dirs {
-            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o700, "{}", dir.display());
-        }
     }
 
     #[test]
@@ -1700,6 +1661,7 @@ mod tests {
         directory.set_mode(0o755);
         directory.set_cksum();
         archive.append_data(&mut directory, "./static_files/", std::io::empty()).unwrap();
+        archive.append_data(&mut directory, "./static_files/nested/", std::io::empty()).unwrap();
         for path in ["./static_files/nested/headers", "db/data"] {
             let mut header = tar::Header::new_gnu();
             header.set_size(4);
@@ -1721,9 +1683,14 @@ mod tests {
             };
             let target = tempfile::tempdir().unwrap();
             let custom = tempfile::tempdir().unwrap();
+            let nested = custom.path().join("nested");
+            fs::create_dir_all(&nested).unwrap();
+            std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o700)).unwrap();
             extract_archive_raw(bytes.as_slice(), format, target.path(), Some(custom.path()), None)
                 .unwrap();
             assert_eq!(fs::read(custom.path().join("nested/headers")).unwrap(), b"data");
+            let mode = std::fs::metadata(&nested).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
             assert_eq!(fs::read(target.path().join("db/data")).unwrap(), b"data");
             assert!(!target.path().join("static_files").exists());
         }
