@@ -1823,6 +1823,12 @@ where
         if self.network.tx_gossip_disabled() {
             return
         }
+        let gained = self
+            .pool
+            .get_all(gained.into_iter().collect())
+            .into_iter()
+            .filter_map(|tx| tx.propagate.then(|| *tx.hash()))
+            .collect::<Vec<_>>();
         let policy = self.policies.propagation_policy();
         let peers = self
             .peers
@@ -1831,11 +1837,7 @@ where
             .filter_map(|(id, peer)| policy.can_propagate(peer).then_some(*id))
             .collect::<Vec<_>>();
         for peer in peers {
-            self.propagate_hashes_to(
-                gained.iter().copied().collect(),
-                peer,
-                PropagationMode::Forced,
-            );
+            self.propagate_hashes_to(gained.clone(), peer, PropagationMode::Forced);
         }
     }
 }
@@ -2945,7 +2947,8 @@ mod tests {
 
     #[tokio::test]
     async fn blob_fetcher_samples_the_custody_set_on_the_network_handle() {
-        let (mut manager, mut network) = new_eth_tx_manager(OkValidator::default()).await;
+        let validator = OkValidator::default().set_propagate_transactions(true);
+        let (mut manager, mut network) = new_eth_tx_manager(validator).await;
         let custody = BlobCellMask::from_bits(0b1111 << 70);
         NetworkInfo::cell_custody(&manager.network).set(custody);
         let (first, second) = (PeerId::repeat_byte(1), PeerId::repeat_byte(2));
