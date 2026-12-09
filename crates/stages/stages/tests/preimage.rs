@@ -37,7 +37,7 @@ use reth_primitives_traits::{
 use reth_provider::{
     metadata::ImportRecovery, test_utils::create_test_provider_factory_with_chain_spec,
     BlockNumReader, DBProvider, DatabaseProviderFactory, HashedPostStateProvider, HeaderProvider,
-    OriginalValuesKnown, StateWriter, StoragePath,
+    MetadataWriter, OriginalValuesKnown, StateWriter, StoragePath,
 };
 use reth_prune_types::PruneModes;
 use reth_stages::{
@@ -176,17 +176,18 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
         rejected: rejected.hash(),
         no_state: false,
     };
+    provider.write_import_recovery(&record)?;
     provider.tx_ref().put::<tables::HashedStorages>(
         unknown,
         StorageEntry { key: unknown, value: U256::from(1) },
     )?;
     provider.commit()?;
-    let error = pipeline.finish_import_prefix(record).await.unwrap_err();
+    let error = pipeline.resume_import_prefix(record).await.unwrap_err();
     assert_eq!(error.to_string(), format!("missing pre-Cancun slot preimage for {unknown} after restoring retained storage history"));
     let provider = pipeline_provider_factory.database_provider_rw()?;
     provider.tx_ref().delete::<tables::HashedStorages>(unknown, None)?;
     provider.commit()?;
-    pipeline.finish_import_prefix(record).await?;
+    pipeline.resume_import_prefix(record).await?;
     assert_preimage_rows(&preimage_path, &expected_slots)?;
     assert_hashed_storage_entries(
         &pipeline_provider_factory.provider()?,

@@ -177,4 +177,12 @@ pub enum PipelineError {
     /// A partial run named a stage this pipeline does not contain.
     #[error("pipeline does not contain stage {0}")]
     MissingStage(StageId),
+    /// A node cannot finish a pending import within its configured sync limit.
+    #[error("pending import prefix at block {parent} exceeds node max block {max_block}")]
+    ImportPrefixAboveMaxBlock {
+        /// Candidate parent that still needs verification.
+        parent: u64,
+        /// Highest block the node may sync.
+        max_block: u64,
+    },
 }

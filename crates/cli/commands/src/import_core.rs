@@ -1,6 +1,5 @@
 //! Core import functionality without CLI dependencies.
 
-use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
 use futures::{FutureExt, StreamExt};
 use reth_config::Config;
@@ -15,14 +14,11 @@ use reth_evm::ConfigureEvm;
 use reth_node_api::BlockTy;
 use reth_node_events::node::NodeEvent;
 use reth_provider::{
-    metadata::ImportRecovery, providers::ProviderNodeTypes, BlockBodyIndicesProvider,
-    BlockNumReader, HeaderProvider, MetadataProvider, ProviderError, ProviderFactory,
-    StageCheckpointReader,
+    providers::ProviderNodeTypes, BlockBodyIndicesProvider, BlockNumReader, HeaderProvider,
+    MetadataProvider, ProviderError, ProviderFactory, StageCheckpointReader,
 };
 use reth_prune::PruneModes;
-use reth_stages::{
-    prelude::*, ControlFlow, Pipeline, PipelineError, StageError, StageId, StageSet,
-};
+use reth_stages::{prelude::*, ControlFlow, Pipeline, StageError, StageId, StageSet};
 use reth_static_file::StaticFileProducer;
 use std::{path::Path, sync::Arc};
 use tokio::sync::watch;
@@ -124,7 +120,7 @@ where
     let mut stopped_at = None;
     if let Some(record) = provider_factory.import_recovery()? {
         let (mut pipeline, _) = build_pipeline(FileClient::from_blocks([]), record.no_state)?;
-        if let Some((bad, error)) = pipeline.finish_import_prefix(record).await? {
+        if let Some((bad, error)) = pipeline.resume_import_prefix(record).await? {
             if import_config.fail_on_invalid_block {
                 return Err(StageError::Block { block: bad, error }.into())
             }
@@ -201,7 +197,7 @@ where
             }
         } else {
             let result = tokio::select! {
-                res = import_chunk(&mut pipeline, tip.number, import_config.no_state) => res?,
+                res = pipeline.import_chunk() => res?,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
@@ -283,25 +279,6 @@ where
     }
 
     Ok(result)
-}
-
-/// Runs a chunk and completes the valid prefix if a stage rejects a block.
-async fn import_chunk<N: ProviderNodeTypes>(
-    pipeline: &mut Pipeline<N>,
-    target: u64,
-    no_state: bool,
-) -> eyre::Result<ControlFlow> {
-    let block = match pipeline.run_to_block(target).await {
-        Err(PipelineError::Stage(StageError::Block { block, .. })) => block,
-        result => return Ok(result?),
-    };
-    let record = ImportRecovery {
-        parent: BlockNumHash::new(block.block.number.saturating_sub(1), block.parent),
-        rejected: block.block.hash,
-        no_state,
-    };
-    let bad_block = pipeline.finish_import_prefix(record).await?.map_or(block, |(bad, _)| bad);
-    Ok(ControlFlow::Unwind { target: bad_block.block.number.saturating_sub(1), bad_block })
 }
 
 /// Builds import pipeline.

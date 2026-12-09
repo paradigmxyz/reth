@@ -445,11 +445,12 @@ fn import_unwind_resumes_on_node_startup() {
 
     // Only Execution advanced beyond the verified state at 41. Reopen after the unwind intent
     // was committed, before Execution had a chance to rewind.
-    put_import_metadata(datadir, IMPORT_VALID_PREFIX, record.unwrap());
+    let record = record.unwrap();
+    put_import_metadata(datadir, IMPORT_VALID_PREFIX, record.clone());
     let unwind =
         PipelineUnwind { target: 41, stages: vec!["Execution".into()], bad_block: Some(44) };
     put_import_metadata(datadir, PIPELINE_UNWIND, serde_json::to_vec(&unwind).unwrap());
-    reth_ok(&[
+    let node = [
         "node",
         "--chain",
         chain,
@@ -459,7 +460,33 @@ fn import_unwind_resumes_on_node_startup() {
         "--ipcdisable",
         "--with-unused-ports",
         "--debug.terminate",
-    ]);
+    ];
+
+    let limited = Command::new(RETH)
+        .env("RUST_LOG", "error")
+        .args(node)
+        .args(["--debug.max-block=42", "--color=never"])
+        .output()
+        .unwrap();
+    assert_eq!(limited.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&limited.stdout)
+            .lines()
+            .find_map(|line| line.split_once("backfill sync failed err=").map(|(_, err)| err)),
+        Some("pending import prefix at block 43 exceeds node max block 42")
+    );
+    let db = open_db(datadir.join("db"), DatabaseArguments::test()).unwrap();
+    db.view(|tx| {
+        assert_eq!(tx.get::<Metadata>(IMPORT_VALID_PREFIX.into()).unwrap(), Some(record));
+        assert_eq!(
+            tx.get::<StageCheckpoints>("MerkleExecute".into()).unwrap().unwrap().block_number,
+            41
+        );
+    })
+    .unwrap();
+    drop(db);
+
+    reth_ok(&node);
 
     let db = open_db(datadir.join("db"), DatabaseArguments::test()).unwrap();
     db.view(|tx| {
