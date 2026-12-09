@@ -199,12 +199,11 @@ pub trait EstimateCall: Call {
         // Start from the admission requirement if returned state gas made it larger than spent gas.
         // The 64/63 multiplier accounts for gas forwarding rules.
         let probe_base = res.total_gas_spent.max(res.floor_gas).max(res.intrinsic_gas_required);
-        let probe = (u128::from(probe_base) + u128::from(CALL_STIPEND_GAS)) * 64 / 63;
+        let padded = probe_base.saturating_add(CALL_STIPEND_GAS);
+        // x * 64 / 63 is x + x / 63. A saturated limit cannot pass the cap check below.
+        let optimistic_gas_limit = padded.saturating_add(padded / 63);
         // Custom handlers without an intrinsic requirement reported must use the search directly.
-        if res.intrinsic_gas_required != 0 &&
-            let Ok(optimistic_gas_limit) = u64::try_from(probe) &&
-            optimistic_gas_limit < highest_gas_limit
-        {
+        if res.intrinsic_gas_required != 0 && optimistic_gas_limit < highest_gas_limit {
             let res = execute(optimistic_gas_limit)?;
             gas_used = res.tx_gas_used();
             update_estimated_gas_range::<EvmTypesFor<Self::Evm>>(
@@ -216,7 +215,7 @@ pub trait EstimateCall: Call {
         }
 
         // Prefer a point close to gas used, unless it is already below the search range.
-        let midpoint = ((highest_gas_limit as u128 + lowest_gas_limit as u128) / 2) as u64;
+        let midpoint = lowest_gas_limit.midpoint(highest_gas_limit);
         let near_gas_used = gas_used.saturating_mul(3);
         let mut mid_gas_limit =
             if near_gas_used > lowest_gas_limit { near_gas_used.min(midpoint) } else { midpoint };
@@ -260,7 +259,7 @@ pub trait EstimateCall: Call {
             }
 
             // New midpoint
-            mid_gas_limit = ((highest_gas_limit as u128 + lowest_gas_limit as u128) / 2) as u64;
+            mid_gas_limit = lowest_gas_limit.midpoint(highest_gas_limit);
         }
 
         Ok(U256::from(highest_gas_limit))
