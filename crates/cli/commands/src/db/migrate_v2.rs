@@ -507,8 +507,11 @@ mod tests {
     use reth_primitives_traits::StorageEntry;
     use reth_provider::{
         providers::BlockchainProvider,
-        test_utils::create_test_provider_factory_with_genesis_block_number, ChainSpecProvider,
-        ChangeSetReader, ProviderError, StorageChangeSetReader, StorageSettingsCache,
+        test_utils::{
+            create_test_provider_factory, create_test_provider_factory_with_genesis_block_number,
+        },
+        ChainSpecProvider, ChangeSetReader, ProviderError, StorageChangeSetReader,
+        StorageSettingsCache,
     };
     use reth_prune_types::PruneCheckpoint;
     use reth_storage_api::PruneCheckpointWriter;
@@ -594,8 +597,7 @@ mod tests {
 
     #[test]
     fn clears_legacy_tries_with_v2_settings() {
-        let factory = create_test_provider_factory_with_genesis_block_number(0);
-        factory.set_storage_settings_cache(StorageSettings::v1());
+        let factory = create_test_provider_factory();
         let provider_rw = factory.database_provider_rw().unwrap();
         let tx = provider_rw.tx_ref();
         tx.put::<tables::AccountsTrie>(
