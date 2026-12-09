@@ -170,29 +170,32 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     }
 
     /// Records the blob transactions in an eth/72 `announcement` from `peer`, with the cells it
-    /// keeps, and removes those it declines so their bodies aren't fetched only to be dropped.
-    /// Announcements without a cell mask are ignored.
+    /// keeps. Removes those it declines so their bodies aren't fetched only to be dropped, and
+    /// those whose body it already holds. Announcements without a cell mask are ignored.
     pub(crate) fn on_announcement(
         &mut self,
         peer: PeerId,
         announcement: &mut TransactionAnnouncement,
     ) {
         // Peers excluded after a failed check can't take an eth/72 body fetch until it expires,
-        // with or without cells. Legacy bodies carry their sidecar and skip the cell retry.
+        // with or without cells. Legacy bodies carry their sidecar and skip the cell retry. A zero
+        // mask decodes to none, and mustn't fetch a held body again either.
         if announcement.version().is_eth72_or_newer() {
             let now = Instant::now();
+            let without_cells = announcement.cell_mask().is_none();
             announcement.retain(|tx| {
-                !self
-                    .pending
-                    .get(&tx.hash)
-                    .is_some_and(|pending| !pending.is_expired(now) && pending.excludes(&peer))
+                !self.pending.get(&tx.hash).is_some_and(|pending| {
+                    !pending.is_expired(now) && pending.excludes(&peer) ||
+                        without_cells && pending.holds_body()
+                })
             });
         }
         let Some(mask) = announcement.cell_mask() else { return };
         let mask = BlobCellMask::new(mask);
         announcement.retain(|tx| {
             !tx.metadata.is_some_and(|metadata| metadata.tx_type == EIP4844_TX_TYPE_ID) ||
-                self.announce(tx.hash, peer, mask)
+                self.announce(tx.hash, peer, mask) &&
+                    self.pending.get(&tx.hash).is_some_and(|pending| !pending.holds_body())
         });
     }
 
@@ -818,6 +821,11 @@ impl<T: PoolTransaction> Pending<T> {
     // Returns whether `peer` sent data that failed a check, so it can't supply the retries.
     fn excludes(&self, peer: &PeerId) -> bool {
         self.excluded.contains(peer)
+    }
+
+    // Returns whether its body is stored or being checked, so it isn't fetched again.
+    fn holds_body(&self) -> bool {
+        self.state == State::Verifying || self.tx.blobs().is_some()
     }
 
     // Returns whether it's been pending for longer than `PENDING_TTL`. A running check isn't
@@ -1858,6 +1866,58 @@ mod tests {
         // The body isn't malformed, so its peer isn't reported.
         assert!(fetcher.body(id, tx.clone()));
         assert!(!fetcher.pending.contains_key(tx.hash()));
+    }
+
+    #[tokio::test]
+    async fn announcement_of_a_held_body_does_not_fetch_it_again() {
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let (first, second) = (PeerId::random(), PeerId::random());
+        let (metadata, mut rx) = peer(first);
+        let peers = HashMap::from_iter([(first, metadata)]);
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
+        let mut announcement = announcement(&[hash], BlobCellMask::ALL);
+        fetcher.on_announcement(first, &mut announcement);
+        assert_eq!(announcement.len(), 1);
+        assert!(fetcher.body(first, tx));
+        // The second announcer only provides cells.
+        let mut announcement = self::announcement(&[hash], BlobCellMask::ALL);
+        fetcher.on_announcement(second, &mut announcement);
+        assert!(announcement.is_empty());
+        assert!(fetcher.pending[&hash].providers.iter().any(|(id, _)| *id == second));
+        // A zero mask, decoded as none, doesn't fetch it again either.
+        let zero_mask = NewPooledTransactionHashes72 {
+            types: vec![EIP4844_TX_TYPE_ID],
+            sizes: vec![1_000],
+            hashes: vec![hash],
+            cell_mask: None,
+        };
+        let mut announcement =
+            TransactionAnnouncement::from_message(&zero_mask.into(), &mut Default::default())
+                .unwrap();
+        fetcher.on_announcement(PeerId::random(), &mut announcement);
+        assert!(announcement.is_empty());
+        // A legacy body carries its sidecar, so it's still fetched.
+        let legacy = NewPooledTransactionHashes68 {
+            types: vec![EIP4844_TX_TYPE_ID],
+            sizes: vec![1_000],
+            hashes: vec![hash],
+        };
+        let mut announcement =
+            TransactionAnnouncement::from_message(&legacy.into(), &mut Default::default()).unwrap();
+        fetcher.on_announcement(PeerId::random(), &mut announcement);
+        assert_eq!(announcement.len(), 1);
+
+        // A check takes the body out, and an announcement during it doesn't fetch it again.
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut rx);
+        response.send(Ok(reply(hash, &cells, request.cell_mask(0).unwrap()))).unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        assert_eq!(fetcher.pending[&hash].state, State::Verifying);
+        let mut announcement = self::announcement(&[hash], BlobCellMask::ALL);
+        fetcher.on_announcement(PeerId::random(), &mut announcement);
+        assert!(announcement.is_empty());
     }
 
     #[test]

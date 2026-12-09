@@ -2932,8 +2932,19 @@ mod tests {
         };
         let mask = request.cell_mask(0).unwrap();
 
-        // The check of the first peer's corrupted cells fails, so it's disconnected and the retry
-        // asks the second peer for the body.
+        // Announcing it again doesn't fetch the held body again. The check of the first peer's
+        // corrupted cells then fails, so it's disconnected and the retry asks the second peer for
+        // the body.
+        manager.on_new_pooled_transaction_hashes(ids[0], announcement.into());
+        poll_once(&mut manager).await;
+        assert!(rxs[0].is_empty());
+        assert!(matches!(
+            network.try_recv_handle_message(),
+            Ok(NetworkHandleMessage::ReputationChange(
+                _,
+                ReputationChangeKind::AlreadySeenTransaction
+            ))
+        ));
         let mut corrupted = Cells {
             hashes: vec![hash],
             cells: vec![cells.matching_cells(mask).unwrap()],
