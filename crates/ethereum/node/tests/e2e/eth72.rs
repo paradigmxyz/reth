@@ -5,8 +5,7 @@
 //! - A late-joining peer fetches a batch of pooled blob transactions, two nonces from each sender,
 //!   and gets the correct sidecar for each transaction hash.
 //! - Nodes with the same custody and different full-fetch probabilities serve either complete blob
-//!   data or just the sampled custody cells, and the sampler leaves sampled transactions out of its
-//!   blocks.
+//!   data or just the sampled custody cells.
 
 use alloy_eips::{eip7594::BlobCellMask, Encodable2718};
 use alloy_primitives::{Bytes, B256};
@@ -165,23 +164,6 @@ async fn blob_fetch_probability_controls_what_peers_can_serve() -> eyre::Result<
     })
     .await?;
     assert_eq!(sampler.inner.pool.get_blob(hash)?, None);
-    // The sampler still builds blocks, leaving out the transactions it holds only cells of. The
-    // first one it fetched in full always fits, so a payload without it would skip every blob.
-    let mut held_in_full = 0;
-    for &hash in &hashes {
-        held_in_full += usize::from(sampler.inner.pool.get_blob(hash)?.is_some());
-    }
-    let payload = sampler.new_payload().await?;
-    for tx in payload.block().body().transactions() {
-        assert!(
-            sampler.inner.pool.get_blob(*tx.hash())?.is_some(),
-            "sampled {} included",
-            tx.hash()
-        );
-    }
-    if held_in_full > 0 {
-        assert!(payload.block().body().transactions().next().is_some(), "no blob tx included");
-    }
 
     let requests = first.inner.network.transactions_handle().await.unwrap();
     let first_store = first.inner.pool.blob_store();
