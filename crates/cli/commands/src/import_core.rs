@@ -316,7 +316,7 @@ async fn import_chunk<N: ProviderNodeTypes>(
     target: u64,
     no_state: bool,
 ) -> eyre::Result<ControlFlow> {
-    let block = match pipeline.run_import_pass(target).await {
+    let block = match pipeline.run_to_block(target).await {
         Err(PipelineError::Stage(StageError::Block { block, .. })) => block,
         result => return Ok(result?),
     };
@@ -354,13 +354,35 @@ impl ImportRecovery {
         if factory.block_hash(parent)? == Some(self.parent.hash) &&
             factory.block_hash(parent + 1)?.is_none_or(|hash| Some(hash) == self.rejected)
         {
-            match pipeline.validate_import_prefix(parent).await {
-                Err(PipelineError::Stage(StageError::Block { block, .. })) => earlier = Some(block),
-                Ok(ControlFlow::Unwind { .. }) => {
-                    return Err(PipelineError::UnexpectedUnwind.into())
+            let mut base = parent;
+            if !self.no_state {
+                base = factory
+                    .get_stage_checkpoint(StageId::MerkleExecute)?
+                    .unwrap_or_default()
+                    .block_number
+                    .min(parent);
+                let execution = factory
+                    .get_stage_checkpoint(StageId::Execution)?
+                    .unwrap_or_default()
+                    .block_number;
+                // A retried single-block pass can finish hashing its executed block in place.
+                // Rewind a batch ahead of it without losing ancestors from earlier files.
+                if execution > base.saturating_add(1).min(parent) {
+                    pipeline.unwind_state_stages(base, parent.checked_add(1))?;
                 }
-                Ok(_) => {}
-                Err(error) => return Err(error.into()),
+            }
+            for height in base..=parent {
+                match pipeline.run_to_block(height).await {
+                    Err(PipelineError::Stage(StageError::Block { block, .. })) => {
+                        earlier = Some(block);
+                        break
+                    }
+                    Ok(ControlFlow::Unwind { .. }) => {
+                        return Err(PipelineError::UnexpectedUnwind.into())
+                    }
+                    Ok(_) => {}
+                    Err(error) => return Err(error.into()),
+                }
             }
             let bad = earlier.as_ref().map_or(parent + 1, |block| block.block.number);
             pipeline.unwind(bad.saturating_sub(1), Some(bad))?;

@@ -355,7 +355,15 @@ fn import_resumes_with_execution_behind() {
             let bytes = serde_json::to_vec(&recovery.unwrap()).unwrap();
             open_db(datadir.join("db"), DatabaseArguments::test())
                 .unwrap()
-                .update(|tx| tx.put::<Metadata>(IMPORT_VALID_PREFIX.to_owned(), bytes))
+                .update(|tx| {
+                    for (stage, height) in [("Headers", 21), ("Bodies", 21), ("Execution", 0)] {
+                        assert_eq!(
+                            tx.get::<StageCheckpoints>(stage.into())?.map(|cp| cp.block_number),
+                            Some(height)
+                        );
+                    }
+                    tx.put::<Metadata>(IMPORT_VALID_PREFIX.to_owned(), bytes)
+                })
                 .unwrap()
                 .unwrap();
             fs::write(blocks, []).unwrap();
