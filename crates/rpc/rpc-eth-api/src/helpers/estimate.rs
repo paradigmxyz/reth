@@ -8,7 +8,7 @@ use alloy_rpc_types_eth::{state::EvmOverrides, BlockId};
 use evm2::{
     evm::{CacheDB, Db, DynDatabase},
     interpreter::InstrStop,
-    EvmFeatures, TxResult,
+    EvmFeatures, TxResult, TxResultExt,
 };
 use futures::Future;
 use reth_chainspec::MIN_TRANSACTION_GAS;
@@ -29,6 +29,16 @@ use tracing::trace;
 
 /// Gas execution estimates
 pub trait EstimateCall: Call {
+    /// Returns chain-specific gas estimation hints from a successful simulation.
+    ///
+    /// The default leaves both hints unset and uses the standard execution result.
+    fn gas_estimation_hints(
+        &self,
+        _result: &TxResult<EvmTypesFor<Self::Evm>>,
+    ) -> GasEstimationHints {
+        GasEstimationHints::default()
+    }
+
     /// Estimates the gas usage of the `request` with the state.
     ///
     /// This will execute the [`RpcTxReq`] and find the best gas limit via binary search.
@@ -194,14 +204,9 @@ pub trait EstimateCall: Call {
         // NOTE: this is the gas the transaction used, which is less than the
         // transaction requires to succeed.
         let mut gas_used = res.tx_gas_used();
-        // the lowest value is capped by the gas used by the unconstrained transaction
-        let mut lowest_gas_limit = gas_used.saturating_sub(1);
-
-        // Use pre-refund gas so the calldata floor cannot hide gas already spent.
-        // The 64/63 multiplier accounts for gas forwarding rules.
-        let optimistic_gas_limit =
-            (res.total_gas_spent.max(res.floor_gas) + CALL_STIPEND_GAS) * 64 / 63;
-        if optimistic_gas_limit < highest_gas_limit {
+        let (mut lowest_gas_limit, optimistic_gas_limit) =
+            self.gas_estimation_hints(&res).initial_bounds(&res, highest_gas_limit);
+        if let Some(optimistic_gas_limit) = optimistic_gas_limit {
             match execute(optimistic_gas_limit) {
                 // Returned state gas can still make gas spent lower than upfront gas.
                 Err(err) if err.is_gas_too_low() => lowest_gas_limit = optimistic_gas_limit,
@@ -218,11 +223,11 @@ pub trait EstimateCall: Call {
             }
         };
 
-        // Pick a point that's close to the estimated gas
-        let mut mid_gas_limit = std::cmp::min(
-            gas_used * 3,
-            ((highest_gas_limit as u128 + lowest_gas_limit as u128) / 2) as u64,
-        );
+        // Prefer a point close to gas used, unless it is outside the search range.
+        let midpoint = ((highest_gas_limit as u128 + lowest_gas_limit as u128) / 2) as u64;
+        let near_gas_used = gas_used.saturating_mul(3);
+        let mut mid_gas_limit =
+            if near_gas_used > lowest_gas_limit { near_gas_used.min(midpoint) } else { midpoint };
 
         trace!(target: "rpc::eth::estimate", ?highest_gas_limit, ?lowest_gas_limit, ?mid_gas_limit, "Starting binary search for gas");
 
@@ -306,6 +311,35 @@ pub trait EstimateCall: Call {
     }
 }
 
+/// Chain-specific gas information that is not reflected in settled gas usage.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GasEstimationHints {
+    /// A gas limit below this value cannot pass transaction validation. Zero if unknown.
+    pub minimum_gas_limit: u64,
+    /// Upfront gas returned during execution and already deducted from total gas spent.
+    /// Added back only for the optimistic probe, not for gas accounting.
+    pub returned_upfront_gas: u64,
+}
+
+impl GasEstimationHints {
+    fn initial_bounds<E>(self, result: &TxResultExt<E>, highest: u64) -> (u64, Option<u64>) {
+        let lowest =
+            result.tx_gas_used().max(self.minimum_gas_limit).min(highest).saturating_sub(1);
+
+        // Use pre-refund gas so the calldata floor cannot hide gas already spent.
+        // The 64/63 multiplier accounts for gas forwarding rules.
+        let probe_base = (u128::from(result.total_gas_spent) +
+            u128::from(self.returned_upfront_gas))
+        .max(u128::from(result.floor_gas.max(self.minimum_gas_limit)));
+        let probe = (probe_base + u128::from(CALL_STIPEND_GAS)) * 64 / 63;
+        let optimistic = match u64::try_from(probe) {
+            Ok(probe) if probe > lowest && probe < highest => Some(probe),
+            _ => None,
+        };
+        (lowest, optimistic)
+    }
+}
+
 fn map_out_of_gas_result<Error, EvmTypes>(
     result: TxResult<EvmTypes>,
     requested_gas_limit: u64,
@@ -354,4 +388,25 @@ pub fn update_estimated_gas_range<EvmTypes: evm2::EvmTypes>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_bounds_include_returned_upfront_gas() {
+        let result =
+            TxResultExt::<()> { total_gas_spent: 46_004, floor_gas: 27_000, ..Default::default() };
+        let hints =
+            GasEstimationHints { minimum_gas_limit: 271_000, returned_upfront_gas: 225_000 };
+
+        assert_eq!(
+            GasEstimationHints::default().initial_bounds(&result, 50_000_000),
+            (46_003, Some(49_070))
+        );
+        assert_eq!(hints.initial_bounds(&result, 50_000_000), (270_999, Some(277_642)));
+        assert_eq!(hints.initial_bounds(&result, 275_000), (270_999, None));
+        assert_eq!(result.tx_gas_used(), 46_004);
+    }
 }
