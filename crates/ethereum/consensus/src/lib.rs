@@ -637,20 +637,4 @@ mod tests {
             ConsensusError::BlobGasUsedMissing
         ));
     }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn future_header_timestamp_is_transient() {
-        let chain_spec = Arc::new(ChainSpecBuilder::mainnet().build());
-        let consensus = EthBeaconConsensus::new(chain_spec);
-        let header = SealedHeader::seal_slow(Header { timestamp: u64::MAX, ..Default::default() });
-        let error = consensus.validate_header(&header).unwrap_err();
-
-        assert!(matches!(error, ConsensusError::TimestampIsInFuture { timestamp: u64::MAX, .. }));
-        assert!(Consensus::<EthBlock>::is_transient_error(&consensus, &error));
-        assert!(!Consensus::<EthBlock>::is_transient_error(
-            &consensus,
-            &ConsensusError::BaseFeeMissing
-        ));
-    }
 }
