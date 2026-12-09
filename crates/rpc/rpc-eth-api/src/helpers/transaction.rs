@@ -971,13 +971,11 @@ const fn ensure_no_conflicting_fee_fields(request: &TransactionRequest) -> EthRe
 
 /// Applies the node's chain ID, rejecting an explicit mismatch as in geth's `setDefaults`.
 fn set_transaction_chain_id(request: &mut TransactionRequest, chain_id: u64) -> EthResult<()> {
-    if let Some(request_chain_id) = request.chain_id &&
-        request_chain_id != chain_id
-    {
+    let requested = *request.chain_id.get_or_insert(chain_id);
+    if requested != chain_id {
         return Err(EthApiError::InvalidParams(format!(
-            "chainId does not match node's (have={request_chain_id}, want={chain_id})"
+            "chainId does not match node's (have={requested}, want={chain_id})"
         )))
     }
-    request.chain_id = Some(chain_id);
     Ok(())
 }

@@ -865,7 +865,7 @@ mod tests {
             for requested in [None, Some(chain_id)] {
                 request.chain_id = requested;
                 let raw = sign(&eth_api, request.clone()).await.unwrap();
-                let tx = TransactionSigned::decode_2718(&mut raw.as_ref()).unwrap();
+                let tx = TransactionSigned::decode_2718_exact(&raw).unwrap();
                 assert_eq!(tx.chain_id(), Some(chain_id));
             }
             request.chain_id = Some(1);
