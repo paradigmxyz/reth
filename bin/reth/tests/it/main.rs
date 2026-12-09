@@ -245,7 +245,7 @@ fn write_import_blocks(datadir: &Path, count: usize, edit: impl Fn(&mut Block)) 
     fs::write(datadir.join("blocks.rlp"), encoded).unwrap();
 }
 
-fn assert_import(datadir: &Path, flags: &[&str], height: u64, counts: &str) {
+fn assert_import(datadir: &Path, flags: &[&str], height: u64, counts: &str) -> String {
     let genesis = Path::new(IMPORT_FIXTURE).join("genesis.json");
     let input = datadir.join("blocks.rlp");
     let mut args = vec![
@@ -264,8 +264,15 @@ fn assert_import(datadir: &Path, flags: &[&str], height: u64, counts: &str) {
 
     let db = open_db(datadir.join("db"), DatabaseArguments::test()).unwrap();
     let tx = db.tx().unwrap();
-    assert_eq!(tx.get::<StageCheckpoints>("Finish".into()).unwrap().unwrap().block_number, height);
+    let checkpoint = |stage: &str| {
+        tx.get::<StageCheckpoints>(stage.into()).unwrap().map(|checkpoint| checkpoint.block_number)
+    };
+    assert_eq!(checkpoint("Finish"), Some(height));
+    if !flags.contains(&"--no-state") {
+        assert_eq!(checkpoint("Execution"), Some(height));
+    }
     assert_eq!(tx.get::<Metadata>(PIPELINE_UNWIND.to_owned()).unwrap(), None);
+    stdout
 }
 
 #[test]
@@ -281,6 +288,11 @@ fn import_retains_valid_prefix_on_execution_error() {
 
     // Recreate an interrupted unwind with the bad header still in storage.
     assert_import(dir.path(), &["--no-state"], 21, "2/2 blocks, 7/7 transactions");
+    record_interrupted_import(dir.path());
+    assert_import(dir.path(), &[], 19, "0/2 blocks, 0/7 transactions");
+}
+
+fn record_interrupted_import(datadir: &Path) {
     let unwind = PipelineUnwind {
         target: 19,
         stages: ["Headers", "Bodies", "SenderRecovery", "TransactionLookup", "Finish"]
@@ -288,14 +300,13 @@ fn import_retains_valid_prefix_on_execution_error() {
             .into(),
         bad_block: Some(20),
     };
-    open_db(dir.path().join("db"), DatabaseArguments::test())
+    open_db(datadir.join("db"), DatabaseArguments::test())
         .unwrap()
         .update(|tx| {
             tx.put::<Metadata>(PIPELINE_UNWIND.to_owned(), serde_json::to_vec(&unwind).unwrap())
         })
         .unwrap()
         .unwrap();
-    assert_import(dir.path(), &[], 19, "0/2 blocks, 0/7 transactions");
 }
 
 #[test]
@@ -307,6 +318,43 @@ fn import_retains_valid_prefix_on_consecutive_bad_roots() {
         }
     });
     assert_import(dir.path(), &[], 18, "18/20 blocks, 61/68 transactions");
+}
+
+#[test]
+fn import_resumes_with_execution_behind() {
+    for bad in [20, 19] {
+        let dir = tempfile::tempdir().unwrap();
+        let datadir = dir.path();
+        write_import_blocks(datadir, 21, |block| {
+            if block.header.number >= bad {
+                block.header.state_root[0] ^= 1;
+            }
+        });
+        assert_import(datadir, &["--no-state"], 21, "21/21 blocks, 71/71 transactions");
+        record_interrupted_import(datadir);
+
+        let blocks = datadir.join("blocks.rlp");
+        if bad == 20 {
+            // No chunk will run the lagging stages after the pending unwind completes.
+            fs::write(blocks, []).unwrap();
+            assert_import(datadir, &[], 19, "0/0 blocks, 0/0 transactions");
+        } else {
+            // Recovery rejects block 19 before decoding the replacement chain or opening file two.
+            fs::remove_file(blocks).unwrap();
+            let replacement = Path::new(IMPORT_FIXTURE).join("chain.rlp");
+            let stdout = assert_import(
+                datadir,
+                &[replacement.to_str().unwrap()],
+                18,
+                "0/0 blocks, 0/0 transactions",
+            );
+            let (_, stop) = stdout.split_once("Stopped at last valid block ").unwrap();
+            assert_eq!(
+                stop.split_once(" while importing ").unwrap().0,
+                "18 due to invalid block 19"
+            );
+        }
+    }
 }
 
 #[test]

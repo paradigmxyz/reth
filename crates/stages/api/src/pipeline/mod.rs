@@ -282,8 +282,8 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             match self.run_loop().await {
                 Err(PipelineError::Stage(StageError::Block { block, .. })) => {
                     let target = block.block.number.saturating_sub(1);
-                    // Keep downloaded ancestors, including any from earlier imports. Stages
-                    // behind the parent still need to execute and commit through it.
+                    // A checkpoint unwind can discard ancestors from earlier files that the
+                    // current file client cannot replay. Keep them for the lagging stages.
                     self.unwind(target, Some(block.block.number))?;
                     self.max_block = Some(target);
                     stopped = Some(ControlFlow::Unwind { target, bad_block: block });

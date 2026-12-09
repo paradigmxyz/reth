@@ -117,6 +117,7 @@ where
             runtime.clone(),
         )
     };
+    let mut stopped_at = None;
     if let Some(unwind) = provider_factory.pipeline_unwind()? {
         // Resume before taking the decoder's head and the initial import counts.
         let (mut pipeline, _) = build_pipeline(FileClient::from_blocks([]))?;
@@ -132,9 +133,11 @@ where
             unwind.bad_block.is_some_and(|bad| bad.checked_sub(1) == Some(unwind.target)) &&
             unwind.stages.iter().any(|stage| stage == StageId::Headers.as_str()) &&
             reached_target(StageId::Headers)? &&
-            reached_target(StageId::Bodies)?
+            reached_target(StageId::Bodies)? &&
+            let ControlFlow::Unwind { target, bad_block } =
+                pipeline.run_until_invalid_block(unwind.target).await?
         {
-            pipeline.run_until_invalid_block(unwind.target).await?;
+            stopped_at = Some((bad_block.block.number, target));
         }
     }
 
@@ -154,16 +157,15 @@ where
     let mut total_decoded_blocks = 0;
     let mut total_decoded_txns = 0;
 
-    let mut stopped_at = None;
-
     let skip_invalid_blocks = !import_config.fail_on_invalid_block;
-    while let Some(file_client) = reader
-        .next_chunk_with_invalid_block_handling::<BlockTy<N>>(
-            consensus.clone(),
-            Some(sealed_header.clone()),
-            skip_invalid_blocks,
-        )
-        .await?
+    while stopped_at.is_none() &&
+        let Some(file_client) = reader
+            .next_chunk_with_invalid_block_handling::<BlockTy<N>>(
+                consensus.clone(),
+                Some(sealed_header.clone()),
+                skip_invalid_blocks,
+            )
+            .await?
     {
         // create a new FileClient from chunk read from file
         info!(target: "reth::import",
