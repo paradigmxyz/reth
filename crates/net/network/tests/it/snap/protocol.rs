@@ -17,7 +17,10 @@ use reth_network::{
     BlockDownloaderProvider,
 };
 use reth_network_api::{Direction, PeerId};
-use reth_network_p2p::snap::client::{SnapClient, SnapResponse};
+use reth_network_p2p::{
+    error::RequestError,
+    snap::client::{SnapClient, SnapResponse},
+};
 use reth_provider::test_utils::MockEthProvider;
 use std::{
     net::SocketAddr,
@@ -133,4 +136,57 @@ async fn eth_snap_and_third_satellite_protocol_serves_snap_request() {
             proof: vec![],
         })
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn embedder_snap_handler_takes_precedence_only_without_built_in_snap() {
+    reth_tracing::init_test_tracing();
+
+    // With built-in snap/2 off, an embedder's snap/2 handler owns the capability, so the session
+    // neither reports snap support nor shadows that handler. With built-in snap/2 on, the
+    // embedder's handler is dropped from the hello and the built-in receiver serves snap/2.
+    let les_protocol = Protocol::new(Capability::new_static("les", 1), 1);
+    for built_in_snap in [false, true] {
+        let mut protocols = vec![EthVersion::Eth71.into(), les_protocol.clone()];
+        if built_in_snap {
+            protocols.push(Protocol::snap_2());
+        }
+
+        let provider = Arc::new(MockEthProvider::default());
+        let peer = || PeerConfig::new(provider.clone()).with_protocols(protocols.clone());
+        let mut net = Testnet::from_configs([peer(), peer()]).await.with_request_handlers();
+        net.for_each_mut(|peer| {
+            peer.add_rlpx_sub_protocol(InertProtocolHandler::new(les_protocol.clone()));
+            peer.add_rlpx_sub_protocol(InertProtocolHandler::new(Protocol::snap_2()));
+        });
+        let net = net.spawn();
+        net.connect_peers().await;
+        let fetch = net.peers()[0].network().fetch_client().await.unwrap();
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            fetch.get_account_range(GetAccountRangeMessage {
+                request_id: 52,
+                root_hash: B256::ZERO,
+                starting_hash: B256::ZERO,
+                limit_hash: B256::repeat_byte(0xff),
+                response_bytes: SOFT_RESPONSE_LIMIT as u64,
+            }),
+        )
+        .await
+        .expect("request should not hang");
+
+        if built_in_snap {
+            assert_eq!(
+                result.unwrap().into_data(),
+                SnapResponse::AccountRange(AccountRangeMessage {
+                    request_id: 52,
+                    accounts: vec![],
+                    proof: vec![],
+                })
+            );
+        } else {
+            assert_eq!(result.unwrap_err(), RequestError::UnsupportedCapability);
+        }
+    }
 }

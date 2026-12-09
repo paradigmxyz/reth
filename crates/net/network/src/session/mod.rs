@@ -25,10 +25,13 @@ use futures::{
 };
 use reth_ecies::{stream::ECIESStream, ECIESError};
 use reth_eth_wire::{
-    errors::EthStreamError, handshake::EthRlpxHandshake, multiplex::RlpxProtocolMultiplexer,
-    protocol::ProtocolIngressLimits, BlockRangeUpdate, Capabilities, Capability, DisconnectReason,
-    EthSnapStream, EthStream, EthVersion, HelloMessageWithProtocols, NetworkPrimitives,
-    UnauthedP2PStream, UnifiedStatus, HANDSHAKE_TIMEOUT,
+    errors::EthStreamError,
+    handshake::EthRlpxHandshake,
+    multiplex::RlpxProtocolMultiplexer,
+    protocol::{Protocol, ProtocolIngressLimits},
+    BlockRangeUpdate, Capabilities, Capability, DisconnectReason, EthSnapStream, EthStream,
+    EthVersion, HelloMessageWithProtocols, NetworkPrimitives, UnauthedP2PStream, UnifiedStatus,
+    HANDSHAKE_TIMEOUT,
 };
 use reth_ethereum_forks::{ForkFilter, ForkId, ForkTransition, Head};
 use reth_metrics::common::mpsc::MeteredPollSender;
@@ -1246,6 +1249,9 @@ async fn authenticate_stream<N: NetworkPrimitives>(
     fork_filter: ForkFilter,
     mut extra_handlers: RlpxSubProtocolHandlers,
 ) -> PendingSessionEvent<N> {
+    // Built-in `snap/2` takes precedence: a handler for a protocol already in the hello is dropped
+    // here, so the built-in receiver below never shadows an extra handler.
+    let built_in_snap = hello.contains_protocol(&Protocol::snap_2());
     // Add extra protocols to the hello message
     extra_handlers.retain(|handler| hello.try_add_protocol(handler.protocol()).is_ok());
 
@@ -1403,7 +1409,8 @@ async fn authenticate_stream<N: NetworkPrimitives>(
 
         let mut snap = None;
         let caps = multiplex_stream.shared_capabilities();
-        if let Ok(eth) = caps.eth() &&
+        if built_in_snap &&
+            let Ok(eth) = caps.eth() &&
             let Some(shared_snap) = caps.find(&Capability::snap_2())
         {
             // Shared capabilities are ordered by name, so `snap/2` always follows `eth`.
