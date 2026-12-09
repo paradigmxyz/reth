@@ -1,6 +1,7 @@
 //! Eth/72 between reth nodes: blob transactions travel without their blobs and their cells are
 //! fetched, while peers on older versions still exchange them in full.
 
+use crate::utils::poll_until;
 use alloy_consensus::Header;
 use alloy_eips::{
     eip4844::env_settings::EnvKzgSettings,
@@ -14,7 +15,7 @@ use reth_network::{
     test_utils::{PeerConfig, PeerHandle, Testnet},
     PeersInfo,
 };
-use reth_network_api::Peers;
+use reth_network_api::{PeerKind, Peers};
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use reth_transaction_pool::{
     test_utils::blob_tx_without_blobs, EthPoolTransaction, EthPooledTransaction, PoolTransaction,
@@ -22,6 +23,7 @@ use reth_transaction_pool::{
 };
 use std::{sync::Arc, time::Duration};
 use test_case::test_case;
+use tokio::time::timeout;
 
 // A provider whose tip is past Osaka, so the pools accept EIP-7594 sidecars.
 fn osaka_provider() -> MockEthProvider {
@@ -58,24 +60,16 @@ async fn eth_version<P, O>(peer: &PeerHandle<P>, other: &PeerHandle<O>) -> EthVe
     peer.network().get_peer_by_id(*other.peer_id()).await.unwrap().unwrap().eth_version
 }
 
-// Waits until `peer`'s pool holds `hash` with all the blobs of `full`.
+// Waits for `peer` to return the original full sidecar for `hash`.
 async fn wait_for_blobs<P: TransactionPool>(
     peer: &PeerHandle<P>,
     hash: B256,
     full: &BlobTransactionSidecarEip7594,
 ) {
     let pool = peer.pool().unwrap();
-    tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(sidecar) = pool.get_blob(hash).unwrap() {
-                assert_eq!(sidecar.as_eip7594().unwrap().blobs, full.blobs);
-                return
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("blob transaction never reached the pool");
+    let sidecar =
+        poll_until("the pooled blob sidecar", async || pool.get_blob(hash).unwrap()).await;
+    assert_eq!(sidecar.as_eip7594(), Some(full));
 }
 
 #[test_case(1; "one_blob")]
@@ -126,9 +120,8 @@ async fn blob_tx_travels_in_full_with_an_eth71_peer(eth71_source: bool) {
     assert_eq!(sink.network().num_connected_peers(), 1);
 }
 
-// The middle node holds only the cells it fetched, and serves them on.
 #[tokio::test(flavor = "multi_thread")]
-async fn blob_tx_relays_through_a_node_holding_cells() {
+async fn blob_tx_relays_over_two_eth72_sessions() {
     reth_tracing::init_test_tracing();
     let provider = osaka_provider();
     let net = Testnet::from_configs([0; 3].map(|_| PeerConfig::new(provider.clone()).with_eth72()))
@@ -149,5 +142,50 @@ async fn blob_tx_relays_through_a_node_holding_cells() {
     source.pool().unwrap().add_external_transaction(tx).await.unwrap();
 
     wait_for_blobs(relay, hash, &full).await;
+    wait_for_blobs(sink, hash, &full).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn late_eth71_peer_gets_blob_sidecar_rebuilt_by_eth72_relay() {
+    reth_tracing::init_test_tracing();
+    let provider = osaka_provider();
+    let net = Testnet::from_configs([
+        PeerConfig::new(provider.clone()).with_eth72(),
+        PeerConfig::new(provider.clone()).with_eth72(),
+        PeerConfig::new(provider.clone()).with_protocols([EthVersion::Eth71]),
+    ])
+    .await
+    .with_eth_pool()
+    .with_request_handlers()
+    .spawn();
+    let [source, relay, sink] = net.peers_array();
+    let (mut relay_events, mut sink_events) = (relay.event_stream(), sink.event_stream());
+    let event_timeout = Duration::from_secs(10);
+
+    source.add_peer(relay);
+    let connected = timeout(event_timeout, relay_events.next_session_established())
+        .await
+        .expect("relay should connect to the source");
+    assert_eq!(connected, Some(*source.peer_id()));
+    assert_eq!(eth_version(relay, source).await, EthVersion::Eth72);
+
+    let (tx, full) = funded_blob_tx(&provider, 2);
+    let hash = *tx.hash();
+    source.pool().unwrap().add_external_transaction(tx).await.unwrap();
+    wait_for_blobs(relay, hash, &full).await;
+
+    source.network().remove_peer(*relay.peer_id(), PeerKind::Static);
+    let (disconnected, _) = timeout(event_timeout, relay_events.next_session_closed())
+        .await
+        .expect("source should disconnect from the relay")
+        .unwrap();
+    assert_eq!(disconnected, *source.peer_id());
+
+    sink.add_peer(relay);
+    let connected = timeout(event_timeout, sink_events.next_session_established())
+        .await
+        .expect("late peer should connect to the relay");
+    assert_eq!(connected, Some(*relay.peer_id()));
+    assert_eq!(eth_version(sink, relay).await, EthVersion::Eth71);
     wait_for_blobs(sink, hash, &full).await;
 }

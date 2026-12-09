@@ -1,5 +1,9 @@
-//! Eth/72 between reth nodes: blob transactions travel without their blobs and peers fetch their
-//! cells.
+//! Full-node tests for eth/72 blob propagation on Osaka.
+//!
+//! - Two peers negotiate eth/72, and the receiver reconstructs a blob sidecar from fetched cells.
+//! - A late-joining peer fetches a batch of pooled blob transactions and gets the correct sidecar
+//!   for each transaction hash.
+//! - A peer imports consecutive blob transactions from each sender after a batch announcement.
 
 use alloy_eips::Encodable2718;
 use reth_chainspec::EthereumHardfork;
@@ -11,7 +15,7 @@ use reth_network_api::Peers;
 use reth_node_ethereum::EthereumNode;
 use reth_transaction_pool::TransactionPool;
 
-// Osaka nodes started with `--eth.v72`.
+// Advertise eth/72 from Osaka nodes.
 fn eth72_setup() -> E2ETestSetupBuilder<EthereumNode> {
     EthereumNode::test_setup_for(EthereumHardfork::Osaka).with_node_config_modifier(|mut config| {
         config.network.eth_v72 = true;
@@ -32,8 +36,8 @@ async fn blob_tx_reaches_a_peer_as_cells() -> eyre::Result<()> {
     let hash = source.rpc.inject_tx(tx.encoded_2718().into()).await?;
 
     sink.wait_for_pooled([hash]).await?;
-    // The sink rebuilt the blobs from the cells it fetched.
-    assert_eq!(sink.inner.pool.get_blob(hash)?, source.inner.pool.get_blob(hash)?);
+    let expected = source.inner.pool.get_blob(hash)?.expect("source should hold the sidecar");
+    assert_eq!(sink.inner.pool.get_blob(hash)?, Some(expected));
     Ok(())
 }
 
@@ -45,10 +49,12 @@ async fn peer_connecting_later_fetches_every_pooled_blob_tx() -> eyre::Result<()
         eth72_setup().with_num_nodes(2).with_connect_nodes(false).build().await?;
     let [source, sink] = &mut nodes[..] else { unreachable!() };
 
-    // One transaction from each funded account, 120 blobs within the pool's 20 MB.
+    // Alternate blob counts so the sidecar assertion can detect a mix-up between payloads.
     let mut hashes = Vec::new();
-    for signer in 0..20 {
-        let tx = TransactionTestContext::eip7594_blob_tx(1, wallet.signer(signer), 0, 6).await?;
+    for signer in 0_u32..20 {
+        let blobs = if signer.is_multiple_of(2) { 5 } else { 6 };
+        let tx =
+            TransactionTestContext::eip7594_blob_tx(1, wallet.signer(signer), 0, blobs).await?;
         hashes.push(source.rpc.inject_tx(tx.encoded_2718().into()).await?);
     }
     source.wait_for_pooled(hashes.clone()).await?;
@@ -57,13 +63,14 @@ async fn peer_connecting_later_fetches_every_pooled_blob_tx() -> eyre::Result<()
     sink.connect(source).await;
     sink.wait_for_pooled(hashes.clone()).await?;
     for hash in hashes {
-        assert_eq!(sink.inner.pool.get_blob(hash)?, source.inner.pool.get_blob(hash)?);
+        let expected = source.inner.pool.get_blob(hash)?.expect("source should hold the sidecar");
+        assert_eq!(sink.inner.pool.get_blob(hash)?, Some(expected), "sidecar for {hash}");
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn blob_txs_of_one_sender_reach_a_peer_in_nonce_order() -> eyre::Result<()> {
+async fn peer_pools_consecutive_blob_transactions_from_each_sender() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
     let (mut nodes, wallet) =
@@ -81,8 +88,8 @@ async fn blob_txs_of_one_sender_reach_a_peer_in_nonce_order() -> eyre::Result<()
     }
     source.wait_for_pooled(hashes.clone()).await?;
 
-    // The source announces both nonces together, the sink checks their cells in parallel, and the
-    // pool turns away a blob transaction ahead of its nonce.
+    // The source announces both nonces together, so their cells can finish verification in either
+    // order.
     sink.connect(source).await;
     sink.wait_for_pooled(hashes).await?;
     Ok(())
