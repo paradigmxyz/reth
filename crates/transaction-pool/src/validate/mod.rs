@@ -239,8 +239,9 @@ pub trait TransactionValidator: Debug + Send + Sync {
     /// This can be used to update fork specific values (timestamp).
     fn on_new_head_block(&self, _new_tip_block: &SealedBlock<Self::Block>) {}
 
-    /// Returns the largest transaction data, in bytes, this validator accepts: a blob
-    /// transaction's input plus access list, or the encoded length of any other transaction.
+    /// Returns the largest transaction data, in bytes, this validator accepts. eth/72 uses it to
+    /// skip blob bodies whose input plus access list is larger, so wrapping validators must
+    /// forward it, or they fall back to the 128 KiB default.
     fn max_tx_input_bytes(&self) -> usize {
         DEFAULT_MAX_TX_INPUT_BYTES
     }
