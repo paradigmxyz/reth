@@ -14,7 +14,7 @@ use futures_util::{
 #[cfg(all(feature = "fuzz", dst))]
 use std::{
     fmt,
-    future::Future,
+    future::{poll_fn, Future},
     pin::Pin,
     task::{ready, Context, Poll},
 };
@@ -213,13 +213,19 @@ where
     deterministic::now();
     let (sender, result) = oneshot::channel();
     let task = shuttle_tokio::task::spawn(async move {
-        // Abort can yield before cancellation takes effect. Never poll user work after
-        // shutdown starts, including work spawned by another task's destructor.
-        if deterministic::async_shutting_down() {
-            std::future::pending::<()>().await;
-        }
+        let mut future = std::pin::pin!(future);
+        // Abort can yield before cancellation takes effect. Guard every poll, including
+        // already-started tasks and work spawned by another task's destructor.
+        let output = poll_fn(|cx| {
+            if deterministic::async_shutting_down() {
+                Poll::Pending
+            } else {
+                future.as_mut().poll(cx)
+            }
+        })
+        .await;
         // Drop detached output as soon as this task finishes, even if no other task is spawned.
-        if let Err(output) = sender.send(future.await) {
+        if let Err(output) = sender.send(output) {
             drop(output);
         }
     });
