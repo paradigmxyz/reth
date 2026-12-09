@@ -694,3 +694,9 @@ walkdir = "2.3.3"
 
 # networking
 ipnet = "2.11"
+
+[patch.crates-io]
+# Remove this pin once the execution result field is released.
+evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "8b5a409dc5c553db03b6e99c3aa754890918bf48" }
+evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "8b5a409dc5c553db03b6e99c3aa754890918bf48" }
+evm2-jit = { git = "https://github.com/alloy-rs/evm2", rev = "8b5a409dc5c553db03b6e99c3aa754890918bf48" }

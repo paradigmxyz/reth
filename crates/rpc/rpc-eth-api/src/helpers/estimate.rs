@@ -194,35 +194,32 @@ pub trait EstimateCall: Call {
         // NOTE: this is the gas the transaction used, which is less than the
         // transaction requires to succeed.
         let mut gas_used = res.tx_gas_used();
-        // the lowest value is capped by the gas used by the unconstrained transaction
-        let mut lowest_gas_limit = gas_used.saturating_sub(1);
+        let mut lowest_gas_limit = gas_used.max(res.intrinsic_gas_required).saturating_sub(1);
 
-        // Use pre-refund gas so the calldata floor cannot hide gas already spent.
+        // Start from the admission requirement if returned state gas made it larger than spent gas.
         // The 64/63 multiplier accounts for gas forwarding rules.
-        let optimistic_gas_limit =
-            (res.total_gas_spent.max(res.floor_gas) + CALL_STIPEND_GAS) * 64 / 63;
-        if optimistic_gas_limit < highest_gas_limit {
-            match execute(optimistic_gas_limit) {
-                // Returned state gas can still make gas spent lower than upfront gas.
-                Err(err) if err.is_gas_too_low() => lowest_gas_limit = optimistic_gas_limit,
-                result => {
-                    let res = result?;
-                    gas_used = res.tx_gas_used();
-                    update_estimated_gas_range::<EvmTypesFor<Self::Evm>>(
-                        res,
-                        optimistic_gas_limit,
-                        &mut highest_gas_limit,
-                        &mut lowest_gas_limit,
-                    )?;
-                }
-            }
-        };
+        let probe_base = res.total_gas_spent.max(res.floor_gas).max(res.intrinsic_gas_required);
+        let probe = (u128::from(probe_base) + u128::from(CALL_STIPEND_GAS)) * 64 / 63;
+        // Custom handlers without an intrinsic requirement reported must use the search directly.
+        if res.intrinsic_gas_required != 0 &&
+            let Ok(optimistic_gas_limit) = u64::try_from(probe) &&
+            optimistic_gas_limit < highest_gas_limit
+        {
+            let res = execute(optimistic_gas_limit)?;
+            gas_used = res.tx_gas_used();
+            update_estimated_gas_range::<EvmTypesFor<Self::Evm>>(
+                res,
+                optimistic_gas_limit,
+                &mut highest_gas_limit,
+                &mut lowest_gas_limit,
+            )?;
+        }
 
-        // Pick a point that's close to the estimated gas
-        let mut mid_gas_limit = std::cmp::min(
-            gas_used * 3,
-            ((highest_gas_limit as u128 + lowest_gas_limit as u128) / 2) as u64,
-        );
+        // Prefer a point close to gas used, unless it is already below the search range.
+        let midpoint = ((highest_gas_limit as u128 + lowest_gas_limit as u128) / 2) as u64;
+        let near_gas_used = gas_used.saturating_mul(3);
+        let mut mid_gas_limit =
+            if near_gas_used > lowest_gas_limit { near_gas_used.min(midpoint) } else { midpoint };
 
         trace!(target: "rpc::eth::estimate", ?highest_gas_limit, ?lowest_gas_limit, ?mid_gas_limit, "Starting binary search for gas");
 
