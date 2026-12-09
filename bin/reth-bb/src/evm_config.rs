@@ -250,7 +250,7 @@ mod tests {
             .all(|segment| segment.evm_env.version.feature(evm2::EvmFeatures::BASE_FEE_CHECK)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn precompile_cache_is_opt_in_per_evm() {
         let recorder = DebuggingRecorder::new();
         metrics::with_local_recorder(&recorder, || {

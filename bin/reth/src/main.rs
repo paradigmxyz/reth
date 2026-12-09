@@ -18,6 +18,10 @@ use reth_node_ethereum::{snap::EthereumBackfill, EthereumNode};
 use tracing::info;
 
 fn main() {
+    reth_concurrency::Runtime::new().run(run);
+}
+
+fn run() {
     // Ethereum does not use account extensions, so refuse to run a binary that was built with
     // them, for example through feature unification.
     if let Err(err) = reth_primitives_traits::ensure_no_account_extensions() {

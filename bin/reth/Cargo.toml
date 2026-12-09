@@ -29,6 +29,7 @@ systemd-units = { enable = false, start = false, unit-name = "reth", unit-script
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-ethereum-cli.workspace = true
 reth-chainspec.workspace = true
@@ -71,6 +72,7 @@ aquamarine.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 alloy-node-bindings.workspace = true
 alloy-provider = { workspace = true, features = ["reqwest"] }
 alloy-rpc-types-eth.workspace = true
@@ -89,6 +91,25 @@ zstd.workspace = true
 reth-node-version-build.workspace = true
 
 [features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-cli-runner/fuzz",
+    "reth-db/fuzz",
+    "reth-network/fuzz",
+    "reth-node-builder/fuzz",
+    "reth-node-core/fuzz",
+    "reth-node-ethereum/fuzz",
+    "reth-node-metrics/fuzz",
+    "reth-payload-builder/fuzz",
+    "reth-provider/fuzz",
+    "reth-rpc/fuzz",
+    "reth-rpc-builder/fuzz",
+    "reth-rpc-eth-types/fuzz",
+    "reth-rpc-server-types/fuzz",
+    "reth-tasks/fuzz",
+    "reth-transaction-pool/fuzz",
+    "reth-ethereum-cli/fuzz",
+]
 default = [
     "jemalloc",
     "otlp",

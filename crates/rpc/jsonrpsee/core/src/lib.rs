@@ -65,7 +65,7 @@ mod proc_macros_support;
 pub mod __reexports {
     // Needed for the params parsing in the proc macro API.
     #[cfg(feature = "server")]
-    pub use tokio;
+    pub use reth_concurrency::_async;
 
     pub use super::proc_macros_support::*;
 }

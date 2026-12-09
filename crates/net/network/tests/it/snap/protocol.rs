@@ -88,7 +88,7 @@ impl Stream for InertConnection {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn eth_snap_and_third_satellite_protocol_fails_fast_on_snap_request() {
     reth_tracing::init_test_tracing();
 
@@ -109,7 +109,7 @@ async fn eth_snap_and_third_satellite_protocol_fails_fast_on_snap_request() {
     net.connect_peers().await;
     let fetch = net.peers()[0].network().fetch_client().await.unwrap();
 
-    let result = tokio::time::timeout(
+    let result = reth_concurrency::_async::time::timeout(
         Duration::from_secs(5),
         fetch.get_account_range(GetAccountRangeMessage {
             request_id: 51,

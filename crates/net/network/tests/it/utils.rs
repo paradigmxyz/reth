@@ -49,12 +49,12 @@ pub(crate) fn osaka_provider() -> MockEthProvider {
 
 /// Polls `f` until it returns `Some`, panicking if `condition` is not met within [`TIMEOUT`].
 pub(crate) async fn poll_until<T>(condition: &str, mut f: impl AsyncFnMut() -> Option<T>) -> T {
-    tokio::time::timeout(TIMEOUT, async {
+    reth_concurrency::_async::time::timeout(TIMEOUT, async {
         loop {
             if let Some(value) = f().await {
                 return value
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            reth_concurrency::_async::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
