@@ -2013,7 +2013,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn exact_branch_target_and_descendant_targets() {
         for (slot_a, slot_b, depth) in [
             (B256::right_padding_from(&[0x34, 0x01]), B256::right_padding_from(&[0x34, 0x11]), 2),
