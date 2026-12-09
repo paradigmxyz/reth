@@ -115,8 +115,7 @@ async fn peer_pools_consecutive_blob_transactions_from_each_sender() -> eyre::Re
     }
     source.wait_for_pooled(hashes.clone()).await?;
 
-    // The source announces both nonces together, so their cells can finish verification in either
-    // order.
+    // The source announces both nonces of each sender in one batch.
     sink.connect(source).await;
     sink.wait_for_pooled(hashes).await?;
     Ok(())
