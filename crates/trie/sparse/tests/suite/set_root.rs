@@ -1,6 +1,6 @@
 use super::*;
 use reth_execution_errors::SparseTrieErrorKind;
-use reth_trie_sparse::SparseTrieUpdates;
+use reth_trie_sparse::{RevealableSparseTrie, SparseTrieUpdates};
 
 /// Branch root initializes correctly and produces correct hash.
 ///
@@ -39,7 +39,7 @@ pub(super) fn test_set_root_with_leaf_node<T: SparseTrie>(new_trie: fn() -> T) {
 ///
 /// Two keys sharing a long common prefix produce an extension root node.
 /// After `set_root` + `reveal_nodes`, `root()` must match the reference hash.
-pub(super) fn test_set_root_with_extension_node<T: SparseTrie>(new_trie: fn() -> T) {
+pub(super) fn test_set_root_with_extension_node<T: SparseTrie + Default>(new_trie: fn() -> T) {
     // Keys that share first byte 0xAB → extension root.
     let mut key_a = B256::ZERO;
     key_a.0[0] = 0xAB;
@@ -67,6 +67,17 @@ pub(super) fn test_set_root_with_extension_node<T: SparseTrie>(new_trie: fn() ->
         other => panic!("expected Reveal error, got {other:?}"),
     }
     assert_eq!(trie.take_updates(), SparseTrieUpdates::default());
+
+    // Batch initialization must validate the extension even when its child is revealed later.
+    let mut invalid_leaf =
+        SuiteTestHarness::new(BTreeMap::from([(B256::ZERO, U256::ONE)])).root_node();
+    invalid_leaf.path = extension.key;
+    for child in [invalid_child.clone(), invalid_leaf] {
+        let mut wrapped = RevealableSparseTrie::Blind(Some(Box::new(new_trie())));
+        let wrapped_error =
+            wrapped.reveal_v2_proof_nodes(&mut [root.clone(), child], true).unwrap_err();
+        assert_eq!(wrapped_error.to_string(), error.to_string());
+    }
 
     // Rejecting a malformed child must preserve the root's retention policy.
     let mut storage = harness.storage().clone();

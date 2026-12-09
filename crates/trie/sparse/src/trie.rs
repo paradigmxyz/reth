@@ -52,7 +52,7 @@ impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
     /// Reveals the root from a V2 calculator batch, converting a blind trie into a revealed one.
     ///
     /// `nodes` must contain the root. An extension's branch child may be revealed later.
-    /// Only the root is consumed; descendants are left for [`Self::reveal_v2_proof_nodes`].
+    /// The batch is preserved so [`Self::reveal_v2_proof_nodes`] can validate root-child pairs.
     /// The retention flag controls whether trie updates should be tracked.
     ///
     /// # Returns
@@ -73,11 +73,11 @@ impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
             };
 
             let root = nodes
-                .iter_mut()
+                .iter()
                 .find(|node| node.path.is_empty())
                 .expect("calculator root batch must contain the root at the empty path");
-            let root = core::mem::replace(root, ProofTrieNode::empty());
-            revealed_trie.set_root(root, retain_updates)?;
+            // Keep the root in the batch for extension-child validation during revelation.
+            revealed_trie.set_root(root.clone(), retain_updates)?;
             *self = Self::Revealed(revealed_trie);
         }
 
