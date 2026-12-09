@@ -341,10 +341,10 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         let mut dropped = Vec::new();
         let mut added = Vec::new();
         for (&hash, pending) in &mut self.pending {
-            // A sender of data not checked yet is excluded, so a failed check reports it without
-            // disconnecting a session it opened since.
-            if pending.senders.contains(peer) && !pending.excludes(peer) {
-                pending.excluded.push(*peer);
+            // A sender of data not checked yet moves to the excluded peers, so a failed check
+            // reports it without disconnecting a session it opened since.
+            if let Some(index) = pending.senders.iter().position(|id| id == peer) {
+                pending.excluded.push(pending.senders.swap_remove(index));
             }
             let could_finish = pending.can_finish();
             pending.providers.retain(|(id, _)| id != peer);
@@ -588,7 +588,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             // The hash binds the body's blob count, so only the sender is at fault for another.
             invalid = mask.count() > 0 && stored == Err(StoreError::Invalid);
             let stored = stored.is_ok();
-            if stored {
+            if stored && !pending.senders.contains(&peer) {
                 pending.senders.push(peer);
             }
             // A sample fetched in full drops cells asked before, to stay within the data columns.
@@ -790,7 +790,7 @@ struct Pending<T> {
     tx: UnverifiedBlobTx<T>,
     // Its body, if it has to be fetched again after arriving without room or failing a check.
     declined: Option<DeclinedBody>,
-    // Peers that sent its stored body and cells, kept until its check.
+    // Peers that sent its stored body and cells, each once, kept until its check.
     senders: Vec<PeerId>,
     // Peers that sent a body or cells that failed a check, kept out of its retries.
     excluded: Vec<PeerId>,
@@ -1790,6 +1790,7 @@ mod tests {
                 fetcher.drop_peer(&id);
             }
             assert_eq!(drain_checks(&mut fetcher, &peers).await, [(id, open)]);
+            assert_eq!(fetcher.pending[&hash].excluded.iter().filter(|ex| **ex == id).count(), 1);
         }
 
         // The third provider is still asked, and its body and cells are imported.
