@@ -27,7 +27,7 @@ use reth_concurrency::sync::rayon::iter::{
 use reth_execution_errors::{SparseTrieErrorKind, SparseTrieResult};
 use reth_trie_common::{
     BranchNodeMasks, BranchNodeRef, ExtensionNodeRef, LeafNodeRef, Nibbles, ProofTrieNode,
-    ProofV2TargetParent, RlpNode, TrieNode, EMPTY_ROOT_HASH,
+    ProofV2Target, ProofV2TargetParent, RlpNode, TrieNode, EMPTY_ROOT_HASH,
 };
 use smallvec::SmallVec;
 use tracing::{instrument, trace};
@@ -376,7 +376,7 @@ struct ArenaSparseSubtrie {
     /// Reusable buffer for collecting required proofs during leaf updates.
     /// Each entry is `(index, proof)` where `index` is the position of the target in the
     /// `sorted_updates` slice passed to [`Self::update_leaves`].
-    required_proofs: Vec<(usize, ArenaRequiredProof)>,
+    required_proofs: Vec<(usize, ProofV2Target)>,
     /// Total number of revealed leaves in this subtrie.
     num_leaves: u64,
     /// Number of dirty (modified since last hash) leaves in this subtrie.
@@ -608,12 +608,10 @@ impl ArenaSparseSubtrie {
             if matches!(find_result, SeekResult::Blinded) ||
                 split_needs_proof(&self.arena, &self.buffers.cursor, &find_result, update)
             {
-                let proof_key = if matches!(find_result, SeekResult::Diverged) {
-                    ArenaParallelSparseTrie::nibbles_to_padded_b256(
-                        &self.buffers.cursor.head_logical_branch_path(&self.arena),
-                    )
+                let proof_path = if matches!(find_result, SeekResult::Diverged) {
+                    self.buffers.cursor.head_logical_branch_path(&self.arena)
                 } else {
-                    key
+                    *full_path
                 };
                 #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
                 let logical_len = self.buffers.cursor.head_logical_branch_path_len(&self.arena);
@@ -626,10 +624,8 @@ impl ArenaSparseSubtrie {
                 );
                 self.required_proofs.push((
                     idx,
-                    ArenaRequiredProof {
-                        key: proof_key,
-                        parent: blinded_proof_parent(&self.arena, &self.buffers.cursor),
-                    },
+                    ProofV2Target::from_path(proof_path)
+                        .with_parent(blinded_proof_parent(&self.arena, &self.buffers.cursor)),
                 ));
                 continue;
             }
@@ -667,7 +663,7 @@ impl ArenaSparseSubtrie {
                     // proof. The caller retries the update once that sibling is revealed.
                     if let RemoveLeafResult::NeedsProof { proof_key, parent, .. } = result {
                         self.required_proofs
-                            .push((idx, ArenaRequiredProof { key: proof_key, parent }));
+                            .push((idx, ProofV2Target::new(proof_key).with_parent(parent)));
                     }
                 }
                 LeafUpdate::Touched => {}
@@ -780,15 +776,6 @@ enum RemoveLeafResult {
     /// The branch collapse requires revealing a blinded sibling. The caller must request a
     /// proof for the given key below the revealed logical parent branch.
     NeedsProof { key: B256, proof_key: B256, parent: ProofV2TargetParent },
-}
-
-/// A proof request generated during leaf updates when a blinded node is encountered.
-#[derive(Debug, Clone)]
-struct ArenaRequiredProof {
-    /// The key requiring a proof.
-    key: B256,
-    /// The revealed logical parent branch.
-    parent: ProofV2TargetParent,
 }
 
 /// An arena-based parallel sparse trie.
@@ -2043,7 +2030,7 @@ impl ArenaParallelSparseTrie {
         arena: &NodeArena,
         cursor: &ArenaCursor,
         subtrie_updates: &[(B256, Nibbles, LeafUpdate)],
-    ) -> Option<ArenaRequiredProof> {
+    ) -> Option<ProofV2Target> {
         let num_removals = subtrie_updates
             .iter()
             .filter(|(_, _, u)| matches!(u, LeafUpdate::Changed(v) if v.is_empty()))
@@ -2105,10 +2092,11 @@ impl ArenaParallelSparseTrie {
             &sibling_path,
             &[],
         );
-        Some(ArenaRequiredProof {
-            key: Self::nibbles_to_padded_b256(&sibling_path),
-            parent: ProofV2TargetParent::new(cursor.parent_logical_branch_path(arena).len()),
-        })
+        Some(
+            ProofV2Target::new(Self::nibbles_to_padded_b256(&sibling_path)).with_parent(
+                ProofV2TargetParent::new(cursor.parent_logical_branch_path(arena).len()),
+            ),
+        )
     }
 
     /// Collapses a branch node that has exactly one remaining revealed child. The branch's
@@ -3081,6 +3069,16 @@ impl SparseTrie for ArenaParallelSparseTrie {
         updates: &mut B256Map<LeafUpdate>,
         mut proof_required_fn: impl FnMut(B256, ProofV2TargetParent),
     ) -> SparseTrieResult<()> {
+        self.update_leaves_with_proof_targets(updates, |target| {
+            proof_required_fn(target.key(), target.parent);
+        })
+    }
+
+    fn update_leaves_with_proof_targets(
+        &mut self,
+        updates: &mut B256Map<LeafUpdate>,
+        mut proof_required_fn: impl FnMut(ProofV2Target),
+    ) -> SparseTrieResult<()> {
         if updates.is_empty() {
             return Ok(());
         }
@@ -3114,12 +3112,10 @@ impl SparseTrie for ArenaParallelSparseTrie {
                     #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
                     let logical_len = cursor.head_logical_branch_path_len(&self.upper_arena);
                     let parent = blinded_proof_parent(&self.upper_arena, &cursor);
-                    let proof_key = if needs_split_proof {
-                        Self::nibbles_to_padded_b256(
-                            &cursor.head_logical_branch_path(&self.upper_arena),
-                        )
+                    let proof_path = if needs_split_proof {
+                        cursor.head_logical_branch_path(&self.upper_arena)
                     } else {
-                        key
+                        *full_path
                     };
                     trace!(target: TRACE_TARGET, ?key, ?parent, "Update hit blinded node, requesting proof");
                     #[cfg(all(feature = "fuzz", reth_sparse_trie_coverage))]
@@ -3129,7 +3125,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
                         full_path,
                         &taken,
                     );
-                    proof_required_fn(proof_key, parent);
+                    proof_required_fn(ProofV2Target::from_path(proof_path).with_parent(parent));
                     updates.insert(key, update.clone());
                 }
                 // Subtrie — forward all consecutive updates under this subtrie's prefix.
@@ -3154,8 +3150,8 @@ impl SparseTrie for ArenaParallelSparseTrie {
                         &cursor,
                         subtrie_updates,
                     ) {
-                        trace!(target: TRACE_TARGET, proof_key = ?proof.key, proof_parent = ?proof.parent, "Subtrie collapse would need blinded sibling, requesting proof");
-                        proof_required_fn(proof.key, proof.parent);
+                        trace!(target: TRACE_TARGET, proof_path = ?proof.key_nibbles, proof_parent = ?proof.parent, "Subtrie collapse would need blinded sibling, requesting proof");
+                        proof_required_fn(proof);
                         for &(key, _, ref update) in subtrie_updates {
                             updates.insert(key, update.clone());
                         }
@@ -3207,7 +3203,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
                         subtrie.update_leaves(subtrie_updates);
 
                         for (target_idx, proof) in subtrie.required_proofs.drain(..) {
-                            proof_required_fn(proof.key, proof.parent);
+                            proof_required_fn(proof);
                             let (key, _, ref update) = subtrie_updates[target_idx];
                             updates.insert(key, update.clone());
                         }
@@ -3268,7 +3264,9 @@ impl SparseTrie for ArenaParallelSparseTrie {
                         );
                         match result {
                             RemoveLeafResult::NeedsProof { key, proof_key, parent } => {
-                                proof_required_fn(proof_key, parent);
+                                proof_required_fn(
+                                    ProofV2Target::new(proof_key).with_parent(parent),
+                                );
                                 let update =
                                     mem::replace(&mut sorted[update_idx].2, LeafUpdate::Touched);
                                 updates.insert(key, update);
@@ -3328,7 +3326,7 @@ impl SparseTrie for ArenaParallelSparseTrie {
         for (child_idx, mut subtrie, range) in taken {
             let subtrie_updates = &sorted[range];
             for (target_idx, proof) in subtrie.required_proofs.drain(..) {
-                proof_required_fn(proof.key, proof.parent);
+                proof_required_fn(proof);
                 let (key, _, ref update) = subtrie_updates[target_idx];
                 updates.insert(key, update.clone());
             }
@@ -3395,7 +3393,7 @@ mod tests {
     use alloy_primitives::{map::B256Map, B256, U256};
     use rand::{seq::SliceRandom, Rng, SeedableRng};
     use reth_trie::test_utils::TrieTestHarness;
-    use reth_trie_common::{ProofV2Target, RlpNode};
+    use reth_trie_common::RlpNode;
     use std::collections::BTreeMap;
     use tracing::{info, trace};
 
