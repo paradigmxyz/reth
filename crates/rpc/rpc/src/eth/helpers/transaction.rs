@@ -741,7 +741,7 @@ mod tests {
         assert_eq!(filled.tx.nonce(), nonce);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fill_frame_transaction_preserves_frame_limits() {
         let address = Address::random();
         let nonce = 42u64;
@@ -771,7 +771,7 @@ mod tests {
         assert_eq!(filled.tx.gas_limit(), frame_tx.calculate_gas_limit());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fill_frame_transaction_preserves_proof_placeholders() {
         let address = Address::random();
         let nonce = 42u64;
@@ -812,7 +812,7 @@ mod tests {
         assert_eq!(filled.tx.gas_limit(), frame_tx.calculate_gas_limit());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fill_frame_transaction_estimates_missing_limits_and_preserves_zero() {
         let address = Address::random();
         let accounts = AddressMap::from_iter([(
@@ -849,7 +849,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fill_frame_transaction_estimates_omitted_native_proof_gas() {
         let sender = Address::repeat_byte(0x11);
         let api = mock_frame_eth_api(AddressMap::from_iter([(
@@ -871,7 +871,7 @@ mod tests {
         assert!(frames[1].limits.execution > 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fill_frame_transaction_uses_execution_budget_without_reserving_unused_state() {
         let sender = Address::random();
         let target = Address::random();
@@ -907,7 +907,7 @@ mod tests {
         assert!(tx.calculate_gas_limit() <= cap);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fill_frame_transaction_preserves_state_between_frames() {
         let sender = Address::random();
         let target = Address::random();
@@ -935,7 +935,7 @@ mod tests {
         assert!(frames[2].limits.execution > 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fill_frame_limits_preserves_independent_block_budgets() {
         let sender = Address::repeat_byte(0x11);
         let target = Address::repeat_byte(0xbb);
@@ -1033,7 +1033,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fill_frame_transaction_rejects_missing_limits_with_supplied_proof() {
         let address = Address::random();
         let api = mock_frame_eth_api(AddressMap::from_iter([(
@@ -1050,7 +1050,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn fill_frame_transaction_does_not_replace_explicit_zero_execution() {
         let address = Address::random();
         let api = mock_frame_eth_api(AddressMap::from_iter([(
@@ -1072,7 +1072,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn estimate_frame_transaction_returns_derived_outer_limit() {
         let address = Address::random();
         let limits = FrameLimits { execution: 45_000, state: 7_000 };
