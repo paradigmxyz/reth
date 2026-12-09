@@ -10,6 +10,9 @@ pub(super) enum StoreError {
     /// They can't belong to an eth/72 blob transaction or to the stored body.
     #[error("body or cells don't match an eth/72 blob transaction")]
     Invalid,
+    /// The local transaction type can't carry a sidecar, so it can't be fetched over eth/72.
+    #[error("transaction type can't carry a blob sidecar")]
+    Unsupported,
     /// The body's input is larger than the pool accepts by default.
     #[error("body larger than the pool accepts")]
     TooLarge,
