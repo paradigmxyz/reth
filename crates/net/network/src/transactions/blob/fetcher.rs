@@ -406,8 +406,12 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 Err((bytes, invalid)) => {
                     self.metrics.invalid.increment(1);
                     // A sender whose session closed during the check was excluded, see `drop_peer`.
+                    // A fetch imported meanwhile no longer tells, so a connected sender counts.
                     if let Some(peer) = invalid {
-                        let open = self.pending.get(&hash).is_some_and(|p| !p.excludes(&peer));
+                        let open = match self.pending.get(&hash) {
+                            Some(pending) => !pending.excludes(&peer),
+                            None => peers.contains_key(&peer),
+                        };
                         checked.push(Err((peer, open)));
                     }
                     self.on_failed_check(hash, bytes);
@@ -1588,7 +1592,7 @@ mod tests {
         let peers = HashMap::from_iter([(id, metadata)]);
         let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY);
         fetcher.announce(hash, id, BlobCellMask::ALL);
-        assert!(fetcher.body(id, tx));
+        assert!(fetcher.body(id, tx.clone()));
         let mut cx = Context::from_waker(noop_waker_ref());
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
         let (request, response) = next_request(&mut rx);
@@ -1599,6 +1603,19 @@ mod tests {
         assert_eq!(drain_checks(&mut fetcher, &peers).await, [(id, true)]);
         assert!(fetcher.pending.is_empty());
         assert!(rx.try_recv().is_err());
+
+        // The sender is still reported as connected when the transaction is imported by another
+        // route during the check.
+        fetcher.announce(hash, id, BlobCellMask::ALL);
+        assert!(fetcher.body(id, tx));
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        let (request, response) = next_request(&mut rx);
+        let mut corrupted = reply(hash, &cells, request.cell_mask(0).unwrap());
+        corrupted.cells[0][0][31] ^= 1;
+        response.send(Ok(corrupted)).unwrap();
+        assert!(fetcher.poll(&mut cx, &peers).is_pending());
+        fetcher.remove(&hash);
+        assert_eq!(drain_checks(&mut fetcher, &peers).await, [(id, true)]);
     }
 
     #[tokio::test]
