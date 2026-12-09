@@ -135,6 +135,13 @@ async fn blob_fetch_probability_controls_what_peers_can_serve() -> eyre::Result<
     sampler.inner.network.cell_custody().set(CUSTODY);
     full_fetcher.inner.network.cell_custody().set(CUSTODY);
 
+    // Both sources then announce each transaction right after another, well within the time a
+    // sample waits for two peers with every column before it's fetched in full.
+    sampler.connect(first).await;
+    sampler.connect(second).await;
+    full_fetcher.connect(first).await;
+    full_fetcher.connect(second).await;
+
     // At the default 15% full-fetch probability, the chance of sixteen independent full fetches
     // is below 1 in 10 trillion. Use distinct senders so their nonces don't affect admission.
     let mut hashes = Vec::new();
@@ -146,10 +153,6 @@ async fn blob_fetch_probability_controls_what_peers_can_serve() -> eyre::Result<
         hashes.push(hash);
     }
 
-    sampler.connect(first).await;
-    sampler.connect(second).await;
-    full_fetcher.connect(first).await;
-    full_fetcher.connect(second).await;
     full_fetcher.wait_for_pooled(hashes.iter().copied()).await?;
     for &hash in &hashes {
         assert_sidecar_matches(hash, &first.inner.pool, &full_fetcher.inner.pool).await?;
