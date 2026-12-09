@@ -12,12 +12,12 @@ use reth_rpc_api::PayloadStatusWithRlpWitness;
 use serde::Deserialize;
 use std::sync::Arc;
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn engine_witness_v4_captures_tree_only_parent() -> eyre::Result<()> {
     check_witness(4).await
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn engine_witness_v5_captures_tree_only_parent() -> eyre::Result<()> {
     check_witness(5).await
 }

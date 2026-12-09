@@ -934,7 +934,7 @@ mod tests {
     use reth_rpc_eth_types::cache::cache_new_blocks_task;
     use reth_transaction_pool::test_utils::testing_pool;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_call_many_defaults_to_latest() {
         let provider = MockEthProvider::default();
         let target = Address::with_last_byte(0x42);
@@ -976,7 +976,7 @@ mod tests {
         assert_eq!(response["result"], serde_json::to_value(latest).unwrap());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_call_many_applies_overrides() {
         let provider = MockEthProvider::default();
         let number = Address::with_last_byte(0x42);
@@ -1040,7 +1040,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_call_many_created_account_ignores_seeded_storage() {
         let provider = MockEthProvider::default();
         let sender = Address::with_last_byte(0x11);
@@ -1081,7 +1081,7 @@ mod tests {
         assert_eq!(U256::from_be_slice(&results[1].output), U256::ZERO);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn vm_trace_halts_past_byte_limit() {
         let provider = MockEthProvider::default();
         let target = Address::with_last_byte(0x42);
@@ -1125,7 +1125,7 @@ mod tests {
         limit
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_call_many_shares_byte_limit() {
         let provider = MockEthProvider::default();
         let target = Address::with_last_byte(0x42);
@@ -1170,7 +1170,7 @@ mod tests {
         assert_eq!(err.to_string(), "fatal error: trace recorded byte limit exceeded");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn replay_block_shares_byte_limit() {
         let provider = MockEthProvider::default();
         let target = Address::with_last_byte(0x42);
@@ -1261,7 +1261,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_filter_defaults_to_latest() {
         let provider = MockEthProvider::default();
         for number in [1, 2] {
@@ -1302,7 +1302,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_get_selects_tree_paths() {
         let provider = MockEthProvider::default();
         // The root calls 0x43 (which calls 0x44), then calls 0x45.
@@ -1412,7 +1412,7 @@ mod tests {
         assert_eq!(api.trace_get_index(hash, 2).await.unwrap().as_ref(), Some(&traces[2]));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn replay_missing_transaction_returns_null() {
         let provider = MockEthProvider::default();
         let eth_api = EthApiBuilder::new(
@@ -1437,7 +1437,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn replay_transaction_includes_transaction_hash() {
         let provider = MockEthProvider::default();
         let tx = TransactionSigned::new_unhashed(
@@ -1505,7 +1505,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn genesis_block_has_no_reward_trace() {
         // Paris is not active at genesis, so blocks after genesis carry block rewards.
         let coinbase = Address::repeat_byte(0x11);
@@ -1624,7 +1624,7 @@ mod tests {
         assert_eq!(trace_order(&paginated), vec![(1, None, true)]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn replay_block_vmtrace_includes_root_and_callcode_bytecode() {
         let provider = MockEthProvider::default();
         let target = Address::with_last_byte(0x42);

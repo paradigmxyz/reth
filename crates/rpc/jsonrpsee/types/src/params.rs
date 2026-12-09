@@ -471,7 +471,7 @@ fn invalid_params(e: impl ToString) -> ErrorObjectOwned {
     ErrorObject::owned(ErrorCode::InvalidParams.code(), message, None::<()>)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(feature = "fuzz", dst))))]
 mod test {
     use super::*;
     use crate::response::SubscriptionPayload;

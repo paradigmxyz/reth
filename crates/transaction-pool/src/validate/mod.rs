@@ -10,8 +10,9 @@ use crate::{
 use alloy_eips::eip7702::SignedAuthorization;
 use alloy_primitives::{Address, Bytes, TxHash, B256, U256};
 use futures_util::future::Either;
+use reth_concurrency::sync::time::Instant;
 use reth_primitives_traits::{Block, Recovered, SealedBlock};
-use std::{fmt, fmt::Debug, future::Future, time::Instant};
+use std::{fmt, fmt::Debug, future::Future};
 
 mod constants;
 mod eth;

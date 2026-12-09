@@ -1,11 +1,9 @@
 use crate::tree::{LinkEntry, TreeRootEntry};
 use enr::EnrKeyUnambiguous;
 use hashlink::LinkedHashSet;
+use reth_concurrency::sync::time::Instant;
 use secp256k1::SecretKey;
-use std::{
-    hash::RandomState,
-    time::{Duration, Instant},
-};
+use std::{hash::RandomState, time::Duration};
 
 /// A sync-able tree
 pub(crate) struct SyncTree<K: EnrKeyUnambiguous = SecretKey> {
@@ -207,7 +205,8 @@ mod tests {
         let _ = tree.poll(now, timeout);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn update_root_unchanged_no_action_from_active() {
         let mut tree = make_tree();
         let now = Instant::now();
@@ -220,7 +219,8 @@ mod tests {
         assert!(tree.poll(now, timeout).is_none());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn unsolicited_root_outcome_does_not_cancel_a_walk() {
         let timeout = Duration::from_secs(60);
 
@@ -245,7 +245,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn update_root_unchanged_still_rechecks_later() {
         let mut tree = make_tree();
         let timeout = Duration::from_secs(60);
@@ -267,7 +268,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn failed_root_update_still_rechecks_later() {
         let mut tree = make_tree();
         let timeout = Duration::from_secs(60);
@@ -287,7 +289,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn update_root_only_enr_changed_triggers_enr() {
         let mut tree = make_tree();
         advance_to_active(&mut tree);
@@ -303,7 +306,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn update_root_only_link_changed_triggers_link() {
         let mut tree = make_tree();
         advance_to_active(&mut tree);
@@ -319,7 +323,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn update_root_both_changed_triggers_link_then_enr() {
         let mut tree = make_tree();
         advance_to_active(&mut tree);
@@ -340,7 +345,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn duplicate_children_move_to_the_back() {
         let mut tree = make_tree();
         advance_to_active(&mut tree);

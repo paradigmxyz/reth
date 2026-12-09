@@ -2,11 +2,12 @@ use alloy_primitives::{keccak256, Address};
 use clap::Parser;
 use human_bytes::human_bytes;
 use reth_codecs::Compact;
+use reth_concurrency::sync::time::Instant;
 use reth_db_api::{cursor::DbDupCursorRO, database::Database, tables, transaction::DbTx};
 use reth_db_common::DbTool;
 use reth_node_builder::NodeTypesWithDB;
 use reth_storage_api::StorageSettingsCache;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tracing::info;
 
 /// Log progress every 5 seconds

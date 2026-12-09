@@ -49,9 +49,14 @@ use std::{
     ops::Deref,
     pin::Pin,
     sync::Arc,
-    time::Instant,
 };
 use tracing::instrument;
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use std::time::Instant;
+
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
 
 /// Factory for creating overlay state providers with optional reverts and overlays.
 ///

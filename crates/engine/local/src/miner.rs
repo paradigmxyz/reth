@@ -4,6 +4,7 @@ use alloy_primitives::{TxHash, B256};
 use alloy_rpc_types_engine::ForkchoiceState;
 use eyre::OptionExt;
 use futures_util::{stream::Fuse, Stream, StreamExt};
+use reth_concurrency::_async::time::Interval;
 use reth_engine_primitives::ConsensusEngineHandle;
 use reth_payload_builder::PayloadBuilderHandle;
 use reth_payload_primitives::{BuiltPayload, PayloadAttributesBuilder, PayloadKind, PayloadTypes};
@@ -19,7 +20,6 @@ use std::{
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::time::Interval;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::error;
 
@@ -75,8 +75,8 @@ impl<Pool: TransactionPool + Unpin> MiningMode<Pool> {
 
     /// Constructor for a [`MiningMode::Interval`]
     pub fn interval(duration: Duration) -> Self {
-        let start = tokio::time::Instant::now() + duration;
-        Self::Interval(tokio::time::interval_at(start, duration))
+        let start = reth_concurrency::_async::time::Instant::now() + duration;
+        Self::Interval(reth_concurrency::_async::time::interval_at(start, duration))
     }
 
     /// Constructor for a [`MiningMode::Trigger`]
@@ -198,9 +198,9 @@ where
 
     /// Runs the [`LocalMiner`] in a loop, polling the miner and building payloads.
     pub async fn run(mut self) {
-        let mut fcu_interval = tokio::time::interval(Duration::from_secs(1));
+        let mut fcu_interval = reth_concurrency::_async::time::interval(Duration::from_secs(1));
         loop {
-            tokio::select! {
+            reth_concurrency::_async::select! {
                 // Wait for the interval or the pool to receive a transaction
                 _ = &mut self.mode => {
                     if let Err(e) = self.advance().await {
@@ -260,7 +260,7 @@ where
         let payload_id = res.payload_id.ok_or_eyre("No payload id")?;
 
         if let Some(wait_time) = self.payload_wait_time {
-            tokio::time::sleep(wait_time).await;
+            reth_concurrency::_async::time::sleep(wait_time).await;
         }
 
         let Some(Ok(payload)) =

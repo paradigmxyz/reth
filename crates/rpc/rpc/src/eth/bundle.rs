@@ -474,7 +474,7 @@ mod tests {
 
     /// The bundle is simulated in the block after the state block, so a transaction that only
     /// covers the next block's base fee, but not the state block's, must be accepted.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn call_bundle_uses_next_block_base_fee() {
         let mut rng = generators::rng();
         let key = generate_key(&mut rng);
@@ -591,7 +591,7 @@ mod tests {
 
     /// The bundle's transactions share the block gas limit, and the simulation waits for a
     /// blocking IO permit.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn call_bundle_shares_gas_limit_and_takes_blocking_io_permit() {
         let mut rng = generators::rng();
         let key = generate_key(&mut rng);
@@ -654,7 +654,7 @@ mod tests {
 
         let bundle = EthCallBundle { gas_limit: Some(42_000), ..bundle };
         let permit = eth_api.acquire_owned_blocking_io().await.unwrap();
-        assert!(tokio::time::timeout(
+        assert!(reth_concurrency::_async::time::timeout(
             std::time::Duration::from_millis(200),
             api.call_bundle(bundle.clone())
         )
@@ -668,7 +668,8 @@ mod tests {
 
     /// A transaction is decoded and its sender recovered only when the loop reaches it, so the
     /// gas limit rejects the bundle before it looks at the transactions that follow.
-    #[tokio::test(flavor = "multi_thread")]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(flavor = "multi_thread"))]
     async fn call_bundle_recovers_transactions_as_it_reaches_them() {
         let mut rng = generators::rng();
         let tx = sign_tx_with_key_pair(
@@ -729,7 +730,7 @@ mod tests {
 
     /// The blob transactions of a bundle share the blob gas of one block: two transactions that
     /// each fit in a block are rejected when together they do not.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn call_bundle_rejects_blob_gas_above_one_block() {
         let blob_params = BlobParams::cancun();
         let first = blob_params.max_blob_count / 2;
@@ -811,7 +812,7 @@ mod tests {
     /// Under EIP-8037 the bundle admits transactions against separate regular and state gas
     /// pools, so a bundle that fits a block is accepted even when its receipt gas does not fit
     /// one pool.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn call_bundle_uses_separate_gas_pools_after_amsterdam() {
         const TX_GAS_LIMIT: u64 = 1_000_000;
 
@@ -876,7 +877,7 @@ mod tests {
 
     /// A pre-London state has no base fee check in the EVM, so the bundle must reject a fee cap
     /// below the supplied base fee instead of panicking.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn call_bundle_rejects_fee_cap_below_base_fee_before_london() {
         let mut rng = generators::rng();
         let key = generate_key(&mut rng);
@@ -993,7 +994,7 @@ mod tests {
 
     /// A pre-Cancun transaction can selfdestruct the coinbase; later fees must then be counted
     /// from a zero balance.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn call_bundle_counts_fees_after_coinbase_selfdestruct() {
         let mut rng = generators::rng();
         let key = generate_key(&mut rng);
@@ -1062,7 +1063,7 @@ mod tests {
 
     /// No transaction starts once the bundle's timeout has expired, and a zero timeout selects
     /// the default instead of expiring immediately.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn call_bundle_times_out() {
         let mut rng = generators::rng();
         let key = generate_key(&mut rng);
