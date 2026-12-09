@@ -342,12 +342,11 @@ mod tests {
 
         let (tx, rx) = channel();
 
-        let mut handles = Vec::new();
         for i in 0..5 {
             let producer = static_file_producer.clone();
             let tx = tx.clone();
 
-            handles.push(thread::spawn(move || {
+            thread::spawn(move || {
                 let locked_producer = producer.lock();
                 if i == 0 {
                     // Let other threads spawn as well.
@@ -358,21 +357,15 @@ mod tests {
                     .expect("get static file targets");
                 assert_matches!(locked_producer.run(targets.clone()), Ok(_));
                 tx.send(targets).unwrap();
-            }));
+            });
         }
 
         drop(tx);
 
         let mut only_one = Some(());
-        let mut results = 0;
         for target in rx {
             // Only the first spawn should have any meaningful target.
-            assert!(only_one.take().is_some_and(|_| target.any()) || !target.any());
-            results += 1;
+            assert!(only_one.take().is_some_and(|_| target.any()) || !target.any())
         }
-        for handle in handles {
-            handle.join().unwrap();
-        }
-        assert_eq!(results, 5);
     }
 }

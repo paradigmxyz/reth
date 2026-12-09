@@ -41,9 +41,6 @@ where
     record_results: bool,
     /// The parent, predicted environment and results of the recorded speculation, if any.
     speculation: RwLock<Option<Speculation<Evm>>>,
-    // Drop after control: disconnecting its sender lets the logical worker exit before joining.
-    #[cfg(all(feature = "fuzz", dst))]
-    _worker: WorkerGuard,
 }
 
 impl<N, P, Evm> Debug for Handle<N, P, Evm>
@@ -84,24 +81,10 @@ where
         let (control, commands) = Control::new();
         let publication = control.publication();
         let worker_evm_config = evm_config.clone();
-        let worker =
-            runtime.spawn_critical_os_thread(
-                "txpool-prewarm",
-                "txpool prewarm worker",
-                async move {
-                    worker::Worker::new(commands, publication, source, worker_evm_config).run()
-                },
-            );
-        #[cfg(not(all(feature = "fuzz", dst)))]
-        drop(worker);
-        Self {
-            control,
-            evm_config,
-            record_results,
-            speculation: RwLock::new(None),
-            #[cfg(all(feature = "fuzz", dst))]
-            _worker: WorkerGuard { thread: Some(worker) },
-        }
+        runtime.spawn_critical_os_thread("txpool-prewarm", "txpool prewarm worker", async move {
+            worker::Worker::new(commands, publication, source, worker_evm_config).run()
+        });
+        Self { control, evm_config, record_results, speculation: RwLock::new(None) }
     }
 
     /// Pauses speculative work.
@@ -251,24 +234,6 @@ struct Job<N: NodePrimitives, P, Evm: ConfigureEvm<Primitives = N>> {
     /// Where to record results of pool transactions, if `evm_env` is the predicted environment
     /// of the next block.
     results: Option<Arc<PoolResults<EvmTypesFor<Evm>>>>,
-}
-
-// Native runtimes own their OS workers. The simulator must finish this logical worker
-// before its outer execution can tear down the clock.
-#[cfg(all(feature = "fuzz", dst))]
-struct WorkerGuard {
-    thread: Option<reth_concurrency::sync::thread::JoinHandle<()>>,
-}
-
-#[cfg(all(feature = "fuzz", dst))]
-impl Drop for WorkerGuard {
-    fn drop(&mut self) {
-        if let Some(thread) = self.thread.take() &&
-            let Err(panic) = thread.join()
-        {
-            std::panic::resume_unwind(panic);
-        }
-    }
 }
 
 #[cfg(test)]

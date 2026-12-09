@@ -717,6 +717,5 @@ mod tests {
         handle.resolve_kind(id, PayloadKind::Earliest).await.unwrap().unwrap();
         assert!(dropped.load(Ordering::Acquire));
         service.abort();
-        let _ = service.await;
     }
 }
