@@ -249,7 +249,7 @@ where
     /// Visits both nodes of a compressed branch, without converting unretained nodes to owned
     /// proof nodes. Cached hashes are not materialized nodes.
     #[inline]
-    fn emit_last_child(&self, emitted: &mut Emitted) -> Option<Emission> {
+    fn emit_last_child(&self, emitted: &mut Emitted) -> Option<NodeDescriptor> {
         if *emitted == Emitted::Both {
             return None
         }
@@ -258,7 +258,7 @@ where
             return None
         }
         let path = self.last_child_path().expect("stack has a child under construction");
-        Some(Emission::from_child(emitted, path, child, false))
+        Some(NodeDescriptor::from_child(emitted, path, child, false))
     }
 
     /// Pushes a new branch onto the `branch_stack` based on the path and short key of the last
@@ -718,8 +718,8 @@ where
     pub(super) fn next(
         &mut self,
     ) -> Result<Option<VisitedNode<'_, VE::DeferredEncoder>>, StateProofError> {
-        Ok(self.advance()?.map(|emission| VisitedNode {
-            emission,
+        Ok(self.advance()?.map(|descriptor| VisitedNode {
+            descriptor,
             children: &mut self.iter.child_stack,
             free: &mut self.iter.rlp_nodes_bufs,
             buf: self.buf,
@@ -728,7 +728,7 @@ where
     }
 
     #[inline]
-    fn advance(&mut self) -> Result<Option<Emission>, StateProofError> {
+    fn advance(&mut self) -> Result<Option<NodeDescriptor>, StateProofError> {
         if let Step::Leaves(upper) = self.step {
             match self.visit_leaves(upper) {
                 Ok(Some(node)) => return Ok(Some(node)),
@@ -742,7 +742,7 @@ where
         self.advance_range()
     }
 
-    fn advance_range(&mut self) -> Result<Option<Emission>, StateProofError> {
+    fn advance_range(&mut self) -> Result<Option<NodeDescriptor>, StateProofError> {
         let mut step = core::mem::replace(&mut self.step, Step::Done);
         loop {
             step = match step {
@@ -841,12 +841,16 @@ where
                         if !DESCENDANTS {
                             self.emitted = Emitted::Branch;
                         }
-                        let node =
-                            Emission::from_child(&mut self.emitted, self.root_path, child, true);
+                        let node = NodeDescriptor::from_child(
+                            &mut self.emitted,
+                            self.root_path,
+                            child,
+                            true,
+                        );
                         self.step = Step::Root;
                         return Ok(Some(node))
                     }
-                    return Ok(self.full_trie.then_some(Emission {
+                    return Ok(self.full_trie.then_some(NodeDescriptor {
                         path: self.root_path,
                         part: NodePart::EmptyRoot,
                         root: true,
@@ -861,7 +865,7 @@ where
     fn visit_leaves(
         &mut self,
         upper: Option<Nibbles>,
-    ) -> Result<Option<Emission>, StateProofError> {
+    ) -> Result<Option<NodeDescriptor>, StateProofError> {
         while let Some(&key) =
             self.hashed.path().filter(|key| upper.is_none_or(|upper| **key < upper))
         {
@@ -1082,13 +1086,13 @@ enum Step {
 }
 
 enum PreparedChild {
-    Yield(Emission),
+    Yield(NodeDescriptor),
     Root,
     Child { nibble: u8, prefix_len: usize },
 }
 
 enum CachedPreparation {
-    Yield(Emission),
+    Yield(NodeDescriptor),
     CalculateLeaves(KeyRange),
 }
 
@@ -1107,13 +1111,13 @@ enum NodePart {
     EmptyRoot,
 }
 
-struct Emission {
+struct NodeDescriptor {
     path: Nibbles,
     part: NodePart,
     root: bool,
 }
 
-impl Emission {
+impl NodeDescriptor {
     #[inline]
     fn from_child<RF: DeferredValueEncoder>(
         emitted: &mut Emitted,
@@ -1142,7 +1146,7 @@ impl Emission {
 /// A finalized node. Dropping it leaves hashing deferred. Taking ownership transfers only the
 /// buffers needed by this node; the iterator keeps what it needs to construct the parent.
 pub(super) struct VisitedNode<'a, RF> {
-    emission: Emission,
+    descriptor: NodeDescriptor,
     children: &'a mut Vec<ProofTrieBranchChild<RF>>,
     free: &'a mut Vec<Vec<RlpNode>>,
     buf: &'a mut Vec<u8>,
@@ -1151,15 +1155,15 @@ pub(super) struct VisitedNode<'a, RF> {
 
 impl<RF: DeferredValueEncoder> VisitedNode<'_, RF> {
     pub(super) const fn path(&self) -> &Nibbles {
-        &self.emission.path
+        &self.descriptor.path
     }
 
     pub(super) const fn is_root(&self) -> bool {
-        self.emission.root
+        self.descriptor.root
     }
 
     pub(super) fn into_proof_node(self) -> Result<ProofTrieNode, StateProofError> {
-        let Emission { path, part, root } = self.emission;
+        let NodeDescriptor { path, part, root } = self.descriptor;
         if matches!(part, NodePart::EmptyRoot) {
             return Ok(ProofTrieNode::empty())
         }
@@ -1191,7 +1195,7 @@ impl<RF: DeferredValueEncoder> VisitedNode<'_, RF> {
             (NodePart::Extension, ProofTrieBranchChild::RlpNode { node, short_key, .. }) => {
                 (TrieNode::Extension(ExtensionNode::new(short_key, node)), None)
             }
-            _ => unreachable!("emission corresponds to the top child"),
+            _ => unreachable!("descriptor corresponds to the top child"),
         };
 
         if !root {
