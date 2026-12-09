@@ -393,7 +393,7 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     pool_imports: FuturesUnordered<PoolImportFuture>,
     /// Stats on pending pool imports that help the node self-monitor.
     pending_pool_imports_info: PendingPoolImportsInfo,
-    /// Bad imports.
+    /// Bad imports, including transactions whose signature failed to recover.
     bad_imports: LruCache<TxHash, FbBuildHasher<32>>,
     /// Blob transactions whose sender's previous nonce wasn't pooled, kept while their import runs
     /// so a nonce gap can be retried.
@@ -1545,30 +1545,35 @@ where
                 .increment(already_known_txns_count as u64);
         }
 
-        let txs_len = transactions.len();
-
         let recover = |tx| {
             let recovered = Pool::Transaction::try_recover_with_cache_opt(
                 tx,
                 self.sender_recovery_cache.as_ref(),
             );
-            match recovered {
-                Ok(tx) => Some(tx),
-                Err(badtx) => {
-                    trace!(target: "net::tx",
-                        peer_id=format!("{peer_id:#}"),
-                        hash=%badtx.tx_hash(),
-                        client_version=%client_version,
-                        "failed ecrecovery for transaction"
-                    );
-                    None
-                }
-            }
+            recovered.map_err(|badtx| {
+                trace!(target: "net::tx",
+                    peer_id=format!("{peer_id:#}"),
+                    hash=%badtx.tx_hash(),
+                    client_version=%client_version,
+                    "failed ecrecovery for transaction"
+                );
+                *badtx.tx_hash()
+            })
         };
 
-        let mut new_txs = transactions.into_par_iter().filter_map(recover).collect::<Vec<_>>();
-
-        has_bad_transactions |= new_txs.len() != txs_len;
+        let results = transactions.into_par_iter().map(recover).collect::<Vec<_>>();
+        // The queued import holds this allocation but is charged only for recovered transactions.
+        let mut new_txs = Vec::with_capacity(results.iter().filter(|res| res.is_ok()).count());
+        for recovered in results {
+            match recovered {
+                Ok(tx) => new_txs.push(tx),
+                Err(hash) => {
+                    // The hash commits to the signature, so this encoding can never recover.
+                    self.bad_imports.insert(hash);
+                    has_bad_transactions = true;
+                }
+            }
+        }
 
         // eth/72 peers send blob transactions without their blobs, per EIP-8070. Their bodies
         // wait in the blob fetcher for their cells, which then hands them back for the import.
@@ -3554,6 +3559,35 @@ mod tests {
         tx_manager.on_bad_import(err);
 
         assert!(tx_manager.bad_imports.contains(&hash));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_failed_recovery_cached_as_bad_import() {
+        let (mut tx_manager, _network) = new_tx_manager().await;
+        let (sender, announcer) = (PeerId::repeat_byte(1), PeerId::repeat_byte(2));
+        let (sender_session, _sender_rx) = new_mock_session(sender, EthVersion::Eth66);
+        let (announcer_session, _announcer_rx) = new_mock_session(announcer, EthVersion::Eth66);
+        tx_manager.peers.insert(sender, sender_session);
+        tx_manager.peers.insert(announcer, announcer_session);
+
+        // A high `s` fails recovery.
+        let tx = TransactionSigned::new_unhashed(
+            Transaction::Legacy(TxLegacy { chain_id: Some(1), ..Default::default() }),
+            Signature::new(U256::from(1), U256::MAX, false),
+        );
+        let hash = *tx.tx_hash();
+
+        tx_manager.on_network_tx_event(NetworkTransactionEvent::IncomingTransactions {
+            peer_id: sender,
+            msg: Transactions(vec![tx]),
+        });
+        assert!(tx_manager.bad_imports.contains(&hash));
+
+        tx_manager.on_network_tx_event(NetworkTransactionEvent::IncomingPooledTransactionHashes {
+            peer_id: announcer,
+            msg: NewPooledTransactionHashes::from(NewPooledTransactionHashes66::from(vec![hash])),
+        });
+        assert_eq!(tx_manager.transaction_fetcher.num_hashes(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]
