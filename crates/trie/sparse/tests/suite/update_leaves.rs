@@ -1,6 +1,5 @@
 use super::*;
 use reth_trie_common::ProofV2TargetParent;
-use reth_trie_sparse::RevealableSparseTrie;
 
 /// Insert a new leaf via `update_leaves` and verify root.
 ///
@@ -24,15 +23,6 @@ pub(super) fn test_update_leaves_insert_new_leaf<T: SparseTrie>(new_trie: fn() -
     // Insert the new leaf.
     let new_value = U256::from(4);
     let mut leaf_updates = SuiteTestHarness::leaf_updates(&BTreeMap::from([(new_key, new_value)]));
-    let mut blind = RevealableSparseTrie::<T>::blind();
-    let mut targets = Vec::new();
-    blind
-        .update_leaves_with_proof_targets(&mut leaf_updates, |target| targets.push(target))
-        .unwrap();
-    assert_eq!(leaf_updates.len(), 1);
-    assert_eq!(targets.len(), 1);
-    assert_eq!(targets[0].key_nibbles, Nibbles::unpack(new_key));
-    assert_eq!(targets[0].parent, ProofV2TargetParent::NONE);
     harness.reveal_and_update(&mut trie, &mut leaf_updates);
 
     // The update map should be drained on success.

@@ -34,8 +34,7 @@ const RLP_ENCODE_BUF_SIZE: usize = 1024;
 /// recalculated.
 ///
 /// The calculator:
-/// - Accepts proof targets in any order and sorts them in place by parent context, then depth-first
-///   post-order.
+/// - Accepts proof targets in any order and sorts them in place by parent context, then key.
 /// - Returns proof nodes in depth-first post-order (children before parents).
 /// - Automatically resets after each calculation
 /// - Re-uses cursors from one calculation to the next
@@ -1849,25 +1848,18 @@ mod tests {
         proof::StorageProof as LegacyStorageProof,
         test_utils::TrieTestHarness,
         trie_cursor::{
-            depth_first, mock::MockTrieCursorFactory, noop::NoopStorageTrieCursor,
-            InMemoryTrieCursor, TrieCursorFactory,
+            depth_first, noop::NoopStorageTrieCursor, InMemoryTrieCursor, TrieCursorFactory,
         },
-        witness::TrieWitness,
-        ExecutionWitnessMode,
     };
-    use alloy_primitives::{
-        map::{B256Map, B256Set},
-        Bytes,
-    };
+    use alloy_primitives::map::B256Set;
     use alloy_rlp::Decodable;
     use alloy_trie::proof::AddedRemovedKeys;
     use itertools::Itertools;
     use rand::prelude::*;
-    use reth_primitives_traits::Account;
     use reth_trie_common::{
         prefix_set::{PrefixSet, PrefixSetMut},
         updates::TrieUpdatesSorted,
-        HashedPostState, HashedStorage, LeafNode, ProofV2TargetParent, EMPTY_ROOT_HASH,
+        HashedPostState, HashedStorage, ProofV2TargetParent, EMPTY_ROOT_HASH,
     };
     use std::collections::BTreeMap;
 
@@ -1995,7 +1987,7 @@ mod tests {
             // arbitrary parent boundaries, including absence targets that diverge inside them.
             let legacy_targets = targets_vec
                 .iter()
-                .map(ProofV2Target::key)
+                .map(|target| B256::from_slice(&target.key_nibbles.pack()))
                 .chain(self.storage().keys().copied())
                 .collect::<B256Set>();
 
@@ -3506,170 +3498,6 @@ mod tests {
                     assert_eq!(root, (!parent.is_known()).then(|| harness.original_root()));
                     harness.assert_proof(targets).expect("Proof generation failed");
                 }
-            }
-        }
-    }
-
-    #[reth_concurrency::test]
-    fn witness_extension_split_omits_untouched_descendants() {
-        let address = B256::repeat_byte(0xaa);
-        let account = || Account { nonce: 1, ..Default::default() };
-        for nested in [false, true] {
-            for branch_extension in [false, true] {
-                let base_path = if nested {
-                    Nibbles::from_nibbles([1, 2, 3, 4])
-                } else {
-                    Nibbles::from_nibbles([3, 4])
-                };
-                let mut new_path = base_path;
-                new_path.pop();
-                new_path.push_unchecked(5);
-                let new_key = B256::right_padding_from(&new_path.pack());
-                let mut branch_path = base_path;
-                if branch_extension {
-                    branch_path.push_unchecked(0);
-                }
-                let key_a = B256::right_padding_from(
-                    &branch_path.join(&Nibbles::from_nibbles([0, 1])).pack(),
-                );
-                let key_b = B256::right_padding_from(
-                    &branch_path.join(&Nibbles::from_nibbles([1, 1])).pack(),
-                );
-                let depth = branch_path.len() + 1;
-                for storage in [false, true] {
-                    for deletion in [false, true] {
-                        let mut accounts = BTreeMap::new();
-                        let mut storages = B256Map::default();
-                        let state = if storage {
-                            accounts.insert(address, account());
-                            let mut slots = BTreeMap::from([
-                                (key_a, U256::MAX),
-                                (key_b, U256::MAX - U256::ONE),
-                            ]);
-                            if nested {
-                                slots.insert(B256::repeat_byte(0xfe), U256::ONE);
-                            }
-                            if deletion {
-                                slots.insert(new_key, U256::from(7));
-                            }
-                            storages.insert(address, slots);
-                            HashedPostState {
-                                accounts: B256Map::from_iter([(address, Some(account()))]),
-                                storages: B256Map::from_iter([(
-                                    address,
-                                    HashedStorage::from_iter([(
-                                        new_key,
-                                        if deletion { U256::ZERO } else { U256::from(7) },
-                                    )]),
-                                )]),
-                            }
-                        } else {
-                            accounts.extend([(key_a, account()), (key_b, account())]);
-                            if nested {
-                                accounts.insert(B256::repeat_byte(0xfe), account());
-                            }
-                            if deletion {
-                                accounts.insert(new_key, account());
-                            }
-                            HashedPostState {
-                                accounts: B256Map::from_iter([(
-                                    new_key,
-                                    (!deletion).then(account),
-                                )]),
-                                ..Default::default()
-                            }
-                        };
-                        for key in accounts
-                            .keys()
-                            .chain(state.accounts.keys())
-                            .chain(core::iter::once(&B256::ZERO))
-                        {
-                            storages.entry(*key).or_default();
-                        }
-                        let trie_factory = MockTrieCursorFactory::new(
-                            BTreeMap::new(),
-                            storages.keys().map(|key| (*key, BTreeMap::new())).collect(),
-                        );
-                        let hashed_factory = MockHashedCursorFactory::new(accounts, storages);
-                        for mode in [ExecutionWitnessMode::Canonical, ExecutionWitnessMode::Legacy]
-                        {
-                            let witness =
-                                TrieWitness::new(trie_factory.clone(), hashed_factory.clone())
-                                    .with_execution_witness_mode(mode)
-                                    .compute(state.clone())
-                                    .unwrap();
-                            for (key, value) in [(key_a, U256::MAX), (key_b, U256::MAX - U256::ONE)]
-                            {
-                                let value = if storage {
-                                    alloy_rlp::encode_fixed_size(&value).to_vec()
-                                } else {
-                                    alloy_rlp::encode(account().into_trie_account(EMPTY_ROOT_HASH))
-                                };
-                                let node = TrieNode::Leaf(LeafNode::new(
-                                    Nibbles::unpack(key).slice(depth..),
-                                    value,
-                                ));
-                                assert!(
-                                !witness.contains_key(&keccak256(alloy_rlp::encode(node))),
-                                "{mode:?}, nested={nested}, storage={storage}, deletion={deletion}",
-                            );
-                            }
-                            assert_eq!(
-                                witness.len(),
-                                (if deletion { 4 + usize::from(branch_extension) } else { 2 }) +
-                                    usize::from(storage) +
-                                    usize::from(nested) +
-                                    usize::from(!storage && !mode.is_canonical()),
-                                "{mode:?}, nested={nested}, storage={storage}, deletion={deletion}",
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[reth_concurrency::test]
-    fn exact_branch_target_and_descendant_targets() {
-        for (slot_a, slot_b, depth) in [
-            (B256::right_padding_from(&[0x34, 0x01]), B256::right_padding_from(&[0x34, 0x11]), 2),
-            (
-                B256::right_padding_from(&[0x34, 0x50, 0x01]),
-                B256::right_padding_from(&[0x34, 0x51, 0x11]),
-                3,
-            ),
-        ] {
-            let earlier = B256::right_padding_from(&[0x10]);
-            let harness = ProofTestHarness::new(BTreeMap::from([
-                (earlier, U256::MAX),
-                (slot_a, U256::MAX),
-                (slot_b, U256::MAX - U256::ONE),
-            ]));
-            let path = Nibbles::unpack(slot_a).slice(..depth);
-            for keys in [vec![], vec![slot_a], vec![slot_b], vec![slot_a, slot_b]] {
-                let mut targets = vec![ProofV2Target::new(earlier), ProofV2Target::from_path(path)];
-                targets.extend(keys.into_iter().map(ProofV2Target::new));
-                let (nodes, _) = harness.proof_v2(&mut targets);
-                for key in targets.iter().filter(|target| target.key_nibbles.len() == 64) {
-                    let mut proof = nodes
-                        .iter()
-                        .filter(|node| key.key_nibbles.starts_with(&node.path))
-                        .collect::<Vec<_>>();
-                    proof.sort_unstable_by_key(|node| node.path.len());
-                    let proof = proof
-                        .into_iter()
-                        .map(|node| alloy_rlp::encode(&node.node).into())
-                        .collect::<Vec<Bytes>>();
-                    let value = if key.key() == slot_b { U256::MAX - U256::ONE } else { U256::MAX };
-                    alloy_trie::proof::verify_proof(
-                        harness.original_root(),
-                        key.key_nibbles,
-                        Some(alloy_rlp::encode(value)),
-                        &proof,
-                    )
-                    .unwrap();
-                }
-                harness.assert_proof(targets).unwrap();
             }
         }
     }
