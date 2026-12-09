@@ -169,7 +169,7 @@ impl FrameValidationInspector {
         if self.current_proof || !(sender_entry && address == self.sender) {
             let mut instructions = code.original_byte_slice();
             while let Some((&opcode, rest)) = instructions.split_first() {
-                if opcode == op::SETCODEFROM && host.feature(EvmFeatures::EIP8298) {
+                if opcode == op::SETSELFDELEGATE && host.feature(EvmFeatures::EIP7851) {
                     self.reject("validation accessed mutable code");
                     return false
                 }
@@ -270,7 +270,7 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
             0x47 |
             0x48 |
             0x4a |
-            op::SETCODEFROM |
+            op::SETSELFDELEGATE |
             0xfe |
             0xff => self.reject("banned opcode in validation prefix"),
             0x42 if !expiry_timestamp => self.reject("TIMESTAMP outside canonical expiry verifier"),
@@ -456,7 +456,7 @@ mod tests {
             0x48,
             0x4a,
             0x4b,
-            op::SETCODEFROM,
+            op::SETSELFDELEGATE,
             0xfe,
             0xff,
         ] {
@@ -659,12 +659,12 @@ mod tests {
         let sender = Address::repeat_byte(1);
         let helper = Address::repeat_byte(2);
         for (bytes, mutable, spec) in [
-            (vec![op::SETCODEFROM], true, SpecId::BOGOTA),
-            (vec![op::STOP, op::SETCODEFROM], true, SpecId::BOGOTA),
-            (vec![op::PUSH1, op::SETCODEFROM, op::STOP], false, SpecId::BOGOTA),
-            (vec![op::PUSH32, op::SETCODEFROM], false, SpecId::BOGOTA),
-            (vec![op::PUSH1, 0, op::SETCODEFROM], true, SpecId::BOGOTA),
-            (vec![op::STOP, op::SETCODEFROM], false, SpecId::AMSTERDAM),
+            (vec![op::SETSELFDELEGATE], true, SpecId::BOGOTA),
+            (vec![op::STOP, op::SETSELFDELEGATE], true, SpecId::BOGOTA),
+            (vec![op::PUSH1, op::SETSELFDELEGATE, op::STOP], false, SpecId::BOGOTA),
+            (vec![op::PUSH32, op::SETSELFDELEGATE], false, SpecId::BOGOTA),
+            (vec![op::PUSH1, 0, op::SETSELFDELEGATE], true, SpecId::BOGOTA),
+            (vec![op::STOP, op::SETSELFDELEGATE], false, SpecId::AMSTERDAM),
         ] {
             for (address, entry) in
                 [(sender, true), (sender, false), (helper, true), (helper, false)]
@@ -708,7 +708,7 @@ mod tests {
         db.insert_account_info(
             &helper,
             AccountInfo::default()
-                .with_code(Bytecode::new_legacy(Bytes::from_static(&[op::SETCODEFROM]))),
+                .with_code(Bytecode::new_legacy(Bytes::from_static(&[op::SETSELFDELEGATE]))),
         );
         let mut evm = Evm::<BaseEvmTypes>::new(
             SpecId::BOGOTA,

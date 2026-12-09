@@ -894,7 +894,9 @@ where
         {
             let is_eip7702 = if self.fork_tracker.is_prague_activated() {
                 match state.bytecode_by_hash(code_hash) {
-                    Ok(bytecode) => bytecode.is_some_and(|b| b.is_eip7702()),
+                    Ok(bytecode) => {
+                        bytecode.is_some_and(|b| b.is_eip7702() && !b.is_ecdsa_disabled())
+                    }
                     Err(err) => {
                         return Err(TransactionValidationOutcome::Error(
                             *transaction.hash(),
