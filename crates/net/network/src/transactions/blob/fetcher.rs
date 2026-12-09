@@ -53,6 +53,10 @@ type RequestFuture = Pin<Box<dyn Future<Output = (B256, PeerId, u64, Option<Cell
 type VerifyFuture<T> =
     Pin<Box<dyn Future<Output = (B256, Result<(PeerId, T), (usize, Option<PeerId>)>)> + Send>>;
 
+// A finished check: a transaction with its body's sender, or a peer that sent invalid cells with
+// whether the session that sent them is still open.
+type Checked<T> = Result<(PeerId, T), (PeerId, bool)>;
+
 /// Most transactions waiting for their cells. This bounds the entries, while
 /// `MAX_BUFFERED_BYTES` bounds the bodies and cells they hold.
 const MAX_PENDING_TRANSACTIONS: usize = 4096;
@@ -337,6 +341,11 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         let mut dropped = Vec::new();
         let mut added = Vec::new();
         for (&hash, pending) in &mut self.pending {
+            // A sender of data not checked yet is excluded, so a failed check reports it without
+            // disconnecting a session it opened since.
+            if pending.senders.contains(peer) && !pending.excludes(peer) {
+                pending.excluded.push(*peer);
+            }
             let could_finish = pending.can_finish();
             pending.providers.retain(|(id, _)| id != peer);
             if let Some(declined) = &mut pending.declined &&
@@ -379,12 +388,13 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     /// Advances requests and checks, and sends new requests to `peers`.
     ///
     /// Returns the checks that finished: each transaction whose cells passed with the peer that
-    /// sent its body, or a peer whose own cells failed or don't match the body.
+    /// sent its body, or a peer whose own cells failed or don't match the body, with whether the
+    /// session that sent them is still open.
     pub(crate) fn poll<N: NetworkPrimitives>(
         &mut self,
         cx: &mut Context<'_>,
         peers: &HashMap<PeerId, PeerMetadata<N>, FbBuildHasher<64>>,
-    ) -> Poll<Vec<Result<(PeerId, T), PeerId>>> {
+    ) -> Poll<Vec<Checked<T>>> {
         let mut checked = Vec::new();
         while let Poll::Ready(Some((hash, result))) = self.verifications.poll_next_unpin(cx) {
             match result {
@@ -395,8 +405,12 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 }
                 Err((bytes, invalid)) => {
                     self.metrics.invalid.increment(1);
+                    // A sender whose session closed during the check was excluded, see `drop_peer`.
+                    if let Some(peer) = invalid {
+                        let open = self.pending.get(&hash).is_some_and(|p| !p.excludes(&peer));
+                        checked.push(Err((peer, open)));
+                    }
                     self.on_failed_check(hash, bytes);
-                    checked.extend(invalid.map(Err));
                 }
             }
         }
@@ -404,8 +418,9 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         while let Poll::Ready(Some((hash, peer, id, response))) = self.requests.poll_next_unpin(cx)
         {
             decrement(&mut self.requests_by_peer, peer, 1);
+            // The reply just came from the session that sent it.
             if self.on_response(hash, peer, id, response) {
-                checked.push(Err(peer));
+                checked.push(Err((peer, true)));
             }
         }
 
@@ -1009,19 +1024,24 @@ mod tests {
     }
 
     // Polls until the pending checks finish, expecting no transaction to pass.
-    async fn drain_checks(fetcher: &mut BlobFetcher<EthPooledTransaction>, peers: &Peers) {
+    async fn drain_checks(
+        fetcher: &mut BlobFetcher<EthPooledTransaction>,
+        peers: &Peers,
+    ) -> Vec<(PeerId, bool)> {
+        let mut reported = Vec::new();
         tokio::time::timeout(Duration::from_secs(10), async {
             while !fetcher.verifications.is_empty() {
                 if let Poll::Ready(checked) =
                     std::future::poll_fn(|cx| Poll::Ready(fetcher.poll(cx, peers))).await
                 {
-                    assert!(checked.iter().all(Result::is_err));
+                    reported.extend(checked.into_iter().map(Result::unwrap_err));
                 }
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
+        reported
     }
 
     // Checks that the byte, slot and request counts match the fetches they count.
@@ -1576,7 +1596,7 @@ mod tests {
         corrupted.cells[0][0][31] ^= 1;
         response.send(Ok(corrupted)).unwrap();
         assert!(fetcher.poll(&mut cx, &peers).is_pending());
-        drain_checks(&mut fetcher, &peers).await;
+        assert_eq!(drain_checks(&mut fetcher, &peers).await, [(id, true)]);
         assert!(fetcher.pending.is_empty());
         assert!(rx.try_recv().is_err());
     }
@@ -1615,7 +1635,10 @@ mod tests {
         let Poll::Ready(checked) = fetcher.poll(&mut cx, &peers) else {
             panic!("expected the sender to be reported")
         };
-        assert_eq!(checked.into_iter().map(Result::unwrap_err).collect::<Vec<_>>(), [ids[1]]);
+        assert_eq!(
+            checked.into_iter().map(Result::unwrap_err).collect::<Vec<_>>(),
+            [(ids[1], true)]
+        );
     }
 
     #[test]
@@ -1672,7 +1695,7 @@ mod tests {
         // the time left to the first fetch.
         let created = fetcher.pending[&hash].created;
         fetcher.drop_peer(&ids[0]);
-        drain_checks(&mut fetcher, &peers).await;
+        assert_eq!(drain_checks(&mut fetcher, &peers).await, []);
         assert_eq!(fetcher.pending[&hash].added_by, ids[2]);
         assert_eq!(fetcher.pending[&hash].created, created);
         assert_consistent(&fetcher);
@@ -1752,7 +1775,8 @@ mod tests {
             fetcher.announce(hash, id, BlobCellMask::ALL);
         }
         let mut cx = Context::from_waker(noop_waker_ref());
-        // The first two providers each send the body and corrupted cells.
+        // The first two providers each send the body and corrupted cells, and the first leaves
+        // during its check, so only the second's session is disconnected.
         for (id, rx) in ids.into_iter().zip(&mut rxs).take(2) {
             assert!(fetcher.body(id, tx.clone()));
             assert!(fetcher.poll(&mut cx, &peers).is_pending());
@@ -1761,7 +1785,11 @@ mod tests {
             corrupted.cells[0][0][31] ^= 1;
             response.send(Ok(corrupted)).unwrap();
             assert!(fetcher.poll(&mut cx, &peers).is_pending());
-            drain_checks(&mut fetcher, &peers).await;
+            let open = id != ids[0];
+            if !open {
+                fetcher.drop_peer(&id);
+            }
+            assert_eq!(drain_checks(&mut fetcher, &peers).await, [(id, open)]);
         }
 
         // The third provider is still asked, and its body and cells are imported.
