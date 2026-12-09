@@ -1904,6 +1904,13 @@ mod tests {
         // The body isn't malformed, so its peer isn't reported.
         assert!(fetcher.body(id, tx.clone()));
         assert!(!fetcher.pending.contains_key(tx.hash()));
+
+        // A raised pool limit keeps the same body.
+        let mut fetcher = BlobFetcher::new(CellCustody::default(), MIN_BLOB_FETCH_PROBABILITY)
+            .with_max_input_bytes(2 * DEFAULT_MAX_TX_INPUT_BYTES);
+        fetcher.announce(*tx.hash(), id, BlobCellMask::ALL);
+        assert!(fetcher.body(id, tx.clone()));
+        assert!(fetcher.pending.contains_key(tx.hash()));
     }
 
     #[tokio::test]

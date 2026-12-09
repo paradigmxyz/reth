@@ -2479,6 +2479,10 @@ mod tests {
         let large = blob_tx_with_access_list(64);
         assert!(large.input().is_empty());
         assert!(is_oversized(&large));
+
+        // The executor reports the limit, so eth/72 stores bodies by the same rule.
+        let (executor, _) = TransactionValidationTaskExecutor::new(validator);
+        assert_eq!(TransactionValidator::max_tx_input_bytes(&executor), max_tx_input_bytes);
     }
 
     #[tokio::test]
