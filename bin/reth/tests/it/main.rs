@@ -305,11 +305,22 @@ fn record_interrupted_import(datadir: &Path) {
             .into(),
         bad_block: Some(20),
     };
+    put_import_metadata(datadir, PIPELINE_UNWIND, serde_json::to_vec(&unwind).unwrap());
+}
+
+fn prefix_record(block: &Block, no_state: bool) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "parent": { "number": block.header.number - 1, "hash": block.header.parent_hash },
+        "rejected": block.header.hash_slow(),
+        "no_state": no_state,
+    }))
+    .unwrap()
+}
+
+fn put_import_metadata(datadir: &Path, key: &str, bytes: Vec<u8>) {
     open_db(datadir.join("db"), DatabaseArguments::test())
         .unwrap()
-        .update(|tx| {
-            tx.put::<Metadata>(PIPELINE_UNWIND.to_owned(), serde_json::to_vec(&unwind).unwrap())
-        })
+        .update(|tx| tx.put::<Metadata>(key.to_owned(), bytes))
         .unwrap()
         .unwrap();
 }
@@ -340,11 +351,7 @@ fn import_resumes_with_execution_behind() {
                 block.header.state_root[0] ^= 1;
             }
             if block.header.number == 20 {
-                recovery = Some(serde_json::json!({
-                    "parent": { "number": 19, "hash": block.header.parent_hash },
-                    "rejected": block.header.hash_slow(),
-                    "no_state": false,
-                }));
+                recovery = Some(prefix_record(block, false));
             }
         });
         assert_import(datadir, &["--no-state"], 21, "21/21 blocks, 71/71 transactions");
@@ -352,7 +359,7 @@ fn import_resumes_with_execution_behind() {
         let blocks = datadir.join("blocks.rlp");
         if bad == 20 {
             // State rewound to genesis, generic unwind record cleared, replay not yet started.
-            let bytes = serde_json::to_vec(&recovery.unwrap()).unwrap();
+            let bytes = recovery.unwrap();
             open_db(datadir.join("db"), DatabaseArguments::test())
                 .unwrap()
                 .update(|tx| {
@@ -386,6 +393,112 @@ fn import_resumes_with_execution_behind() {
             );
         }
     }
+}
+
+#[test]
+fn import_recovers_across_cancun() {
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path();
+    write_import_blocks(datadir, 41, |_| {});
+    assert_import(datadir, &[], 41, "41/41 blocks, 143/143 transactions");
+
+    // Block 42 activates Cancun. A bad root there must still be detected when 44 also fails.
+    write_import_blocks(datadir, 44, |block| {
+        if matches!(block.header.number, 42 | 44) {
+            block.header.state_root[0] ^= 1;
+        }
+    });
+    assert_import(datadir, &[], 41, "0/3 blocks, 0/11 transactions");
+    write_import_blocks(datadir, 44, |_| {});
+    assert_import(datadir, &[], 44, "3/3 blocks, 11/11 transactions");
+}
+
+#[test]
+fn import_repairs_legacy_recovery_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path();
+    let mut record = None;
+    write_import_blocks(datadir, 21, |block| {
+        if block.header.number == 20 {
+            record = Some(prefix_record(block, true));
+        }
+    });
+    assert_import(datadir, &[], 21, "21/21 blocks, 71/71 transactions");
+    let unwind = PipelineUnwind {
+        target: 19,
+        stages: [
+            "Headers",
+            "Bodies",
+            "SenderRecovery",
+            "Execution",
+            "MerkleUnwind",
+            "AccountHashing",
+            "StorageHashing",
+            "MerkleExecute",
+            "TransactionLookup",
+            "IndexStorageHistory",
+            "IndexAccountHistory",
+            "Prune",
+            "Finish",
+        ]
+        .map(String::from)
+        .into(),
+        bad_block: Some(20),
+    };
+    put_import_metadata(datadir, PIPELINE_UNWIND, serde_json::to_vec(&unwind).unwrap());
+    fs::write(datadir.join("blocks.rlp"), []).unwrap();
+    let stderr = failed_import(datadir, "--no-state");
+    assert_eq!(
+        stderr.lines().next(),
+        Some("Error: pending unwind requires Execution; retry import without --no-state")
+    );
+    let db = open_db(datadir.join("db"), DatabaseArguments::test()).unwrap();
+    assert_eq!(db.tx().unwrap().get::<Metadata>(IMPORT_VALID_PREFIX.to_owned()).unwrap(), None);
+    drop(db);
+
+    // An interrupted import could persist the incompatible mode before discovering the mismatch.
+    put_import_metadata(datadir, IMPORT_VALID_PREFIX, record.unwrap());
+    assert_import(datadir, &[], 19, "0/0 blocks, 0/0 transactions");
+}
+
+#[test]
+fn import_strict_reports_replay_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path();
+    let mut record = None;
+    let mut expected = String::new();
+    write_import_blocks(datadir, 20, |block| {
+        if block.header.number == 19 {
+            let root = block.header.state_root;
+            block.header.state_root[0] ^= 1;
+            expected = format!("Error: stage encountered an error in block #19: validation error: mismatched block state root: got {root}, expected {}", block.header.state_root);
+        }
+        if block.header.number == 20 {
+            record = Some(prefix_record(block, false));
+        }
+    });
+    assert_import(datadir, &["--no-state"], 20, "20/20 blocks, 68/68 transactions");
+    put_import_metadata(datadir, IMPORT_VALID_PREFIX, record.unwrap());
+    fs::write(datadir.join("blocks.rlp"), []).unwrap();
+    assert_eq!(
+        failed_import(datadir, "--fail-on-invalid-block").lines().next(),
+        Some(expected.as_str())
+    );
+    assert_import(datadir, &["--fail-on-invalid-block"], 18, "0/0 blocks, 0/0 transactions");
+}
+
+fn failed_import(datadir: &Path, flag: &str) -> String {
+    let output = Command::new(RETH)
+        .args(["import", "--color=never", "--chain"])
+        .arg(Path::new(IMPORT_FIXTURE).join("genesis.json"))
+        .arg("--datadir")
+        .arg(datadir)
+        .arg(flag)
+        .arg(datadir.join("blocks.rlp"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    String::from_utf8(output.stderr).unwrap()
 }
 
 #[test]

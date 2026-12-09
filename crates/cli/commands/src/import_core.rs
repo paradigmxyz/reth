@@ -21,7 +21,8 @@ use reth_provider::{
 };
 use reth_prune::PruneModes;
 use reth_stages::{
-    prelude::*, ControlFlow, Pipeline, PipelineError, StageError, StageId, StageSet,
+    prelude::*, stages::ExecutionStage, BlockErrorKind, ControlFlow, Pipeline, PipelineError,
+    StageError, StageId, StageSet,
 };
 use reth_static_file::StaticFileProducer;
 use serde::{Deserialize, Serialize};
@@ -122,6 +123,17 @@ where
             runtime.clone(),
         )
     };
+    let prepare_replay = |pipeline: &mut Pipeline<N>| {
+        pipeline.replace_stage(
+            ExecutionStage::from_config(
+                executor.clone(),
+                consensus.clone(),
+                config.stages.execution,
+                config.stages.execution_external_clean_threshold(),
+            )
+            .with_slot_preimage_recovery(),
+        )
+    };
     let mut stopped_at = None;
     let unwind = provider_factory.pipeline_unwind()?;
     let mut recovery = provider_factory
@@ -129,12 +141,13 @@ where
         .map(|bytes| serde_json::from_slice::<ImportRecovery>(&bytes))
         .transpose()?;
     // Recognize an interrupted import from before prefix replay had its own record.
+    let legacy_unwind = unwind.as_ref().filter(|unwind| {
+        unwind.bad_block.and_then(|bad| bad.checked_sub(1)) == Some(unwind.target) &&
+            unwind.stages.iter().any(|id| id == StageId::Headers.as_str())
+    });
     if recovery.is_none() &&
         !import_config.fail_on_invalid_block &&
-        let Some(unwind) = &unwind &&
-        let Some(bad) = unwind.bad_block &&
-        bad.checked_sub(1) == Some(unwind.target) &&
-        unwind.stages.iter().any(|stage| stage == StageId::Headers.as_str()) &&
+        let Some(unwind) = legacy_unwind &&
         provider_factory
             .get_stage_checkpoint(StageId::Headers)?
             .is_some_and(|cp| cp.block_number >= unwind.target) &&
@@ -145,13 +158,32 @@ where
     {
         recovery = Some(ImportRecovery {
             parent: parent.num_hash(),
-            rejected: provider_factory.block_hash(bad)?,
+            rejected: provider_factory.block_hash(unwind.target + 1)?,
             no_state: import_config.no_state,
         });
     }
-    if let Some(record) = recovery {
+    if let Some(mut record) = recovery {
+        // Older imports could promote this unwind using the flags from a no-state retry.
+        if record.no_state &&
+            let Some(unwind) = legacy_unwind &&
+            unwind.target == record.parent.number &&
+            let Some(stage) = StageId::STATE_REQUIRED
+                .iter()
+                .find(|stage| unwind.stages.iter().any(|id| id == stage.as_str()))
+        {
+            eyre::ensure!(
+                !import_config.no_state,
+                "pending unwind requires {stage}; retry import without --no-state"
+            );
+            record.no_state = false;
+        }
         let (mut pipeline, _) = build_pipeline(FileClient::from_blocks([]), record.no_state)?;
-        if let Some(bad) = record.finish(&provider_factory, &mut pipeline).await? {
+        if let Some((bad, error)) =
+            record.finish(&provider_factory, &mut pipeline, prepare_replay).await?
+        {
+            if import_config.fail_on_invalid_block {
+                return Err(StageError::Block { block: bad, error }.into())
+            }
             stopped_at = Some((bad.block.number, bad.block.number.saturating_sub(1)));
         }
     } else if unwind.is_some() {
@@ -225,7 +257,7 @@ where
             }
         } else {
             let result = tokio::select! {
-                res = import_chunk(&provider_factory, &mut pipeline, tip.number, import_config.no_state) => res?,
+                res = import_chunk(&provider_factory, &mut pipeline, tip.number, import_config.no_state, prepare_replay) => res?,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
@@ -315,6 +347,7 @@ async fn import_chunk<N: ProviderNodeTypes>(
     pipeline: &mut Pipeline<N>,
     target: u64,
     no_state: bool,
+    prepare_replay: impl FnOnce(&mut Pipeline<N>) -> Result<(), PipelineError>,
 ) -> eyre::Result<ControlFlow> {
     let block = match pipeline.run_to_block(target).await {
         Err(PipelineError::Stage(StageError::Block { block, .. })) => block,
@@ -325,7 +358,8 @@ async fn import_chunk<N: ProviderNodeTypes>(
         rejected: Some(block.block.hash),
         no_state,
     };
-    let bad_block = record.finish(factory, pipeline).await?.unwrap_or(block);
+    let bad_block =
+        record.finish(factory, pipeline, prepare_replay).await?.map_or(block, |(bad, _)| bad);
     Ok(ControlFlow::Unwind { target: bad_block.block.number.saturating_sub(1), bad_block })
 }
 
@@ -342,10 +376,14 @@ impl ImportRecovery {
         &self,
         factory: &ProviderFactory<N>,
         pipeline: &mut Pipeline<N>,
-    ) -> eyre::Result<Option<Box<BlockWithParent>>> {
+        prepare_replay: impl FnOnce(&mut Pipeline<N>) -> Result<(), PipelineError>,
+    ) -> eyre::Result<Option<(Box<BlockWithParent>, BlockErrorKind)>> {
         let provider = factory.database_provider_rw()?;
         provider.write_metadata(IMPORT_VALID_PREFIX, serde_json::to_vec(self)?)?;
         provider.commit()?;
+        if !self.no_state {
+            prepare_replay(pipeline)?;
+        }
         pipeline.resume_unwind()?;
 
         let parent = self.parent.number;
@@ -373,8 +411,8 @@ impl ImportRecovery {
             }
             for height in base..=parent {
                 match pipeline.run_to_block(height).await {
-                    Err(PipelineError::Stage(StageError::Block { block, .. })) => {
-                        earlier = Some(block);
+                    Err(PipelineError::Stage(StageError::Block { block, error })) => {
+                        earlier = Some((block, error));
                         break
                     }
                     Ok(ControlFlow::Unwind { .. }) => {
@@ -384,7 +422,7 @@ impl ImportRecovery {
                     Err(error) => return Err(error.into()),
                 }
             }
-            let bad = earlier.as_ref().map_or(parent + 1, |block| block.block.number);
+            let bad = earlier.as_ref().map_or(parent + 1, |(block, _)| block.block.number);
             pipeline.unwind(bad.saturating_sub(1), Some(bad))?;
         }
         let provider = factory.database_provider_rw()?;

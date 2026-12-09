@@ -133,6 +133,22 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     ) -> &mut dyn Stage<<ProviderFactory<N> as DatabaseProviderFactory>::ProviderRW> {
         &mut self.stages[idx]
     }
+
+    /// Replaces an enabled stage between pipeline passes, keeping its position and persisted
+    /// checkpoint. Returns a missing-stage error if the pipeline does not contain its ID.
+    pub fn replace_stage(
+        &mut self,
+        stage: impl Stage<<ProviderFactory<N> as DatabaseProviderFactory>::ProviderRW> + 'static,
+    ) -> Result<(), PipelineError> {
+        let id = stage.id();
+        let previous = self
+            .stages
+            .iter_mut()
+            .find(|stage| stage.id() == id)
+            .ok_or(PipelineError::MissingStage(id))?;
+        *previous = Box::new(stage);
+        Ok(())
+    }
 }
 
 impl<N: ProviderNodeTypes> Pipeline<N> {
@@ -432,15 +448,19 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         }
         let to = unwind.target;
         let bad_block = unwind.bad_block;
-        let (latest_block, prune_modes, checkpoints) = {
+        let (history_tip, prune_modes, checkpoints) = {
             let provider = self.provider_factory.provider()?;
-            (
-                provider.last_block_number()?,
-                provider.prune_modes_ref().clone(),
-                provider.get_prune_checkpoints()?,
-            )
+            // Downloaded headers can be ahead of the changesets an execution unwind needs.
+            let tip = if unwind.stages.iter().any(|id| id == StageId::Execution.as_str()) &&
+                let Some(checkpoint) = provider.get_stage_checkpoint(StageId::Execution)?
+            {
+                checkpoint.block_number
+            } else {
+                provider.last_block_number()?
+            };
+            (tip, provider.prune_modes_ref().clone(), provider.get_prune_checkpoints()?)
         };
-        prune_modes.ensure_unwind_target_unpruned(latest_block, to, &checkpoints)?;
+        prune_modes.ensure_unwind_target_unpruned(history_tip, to, &checkpoints)?;
 
         // Legacy Engine: Prevent the static file producer from racing the unwind.
         let _locked_sf_producer = self.static_file_producer.lock();
@@ -839,11 +859,16 @@ mod tests {
     use assert_matches::assert_matches;
     use reth_consensus::ConsensusError;
     use reth_errors::ProviderError;
-    use reth_provider::test_utils::{
-        create_test_provider_factory, create_test_provider_factory_with_genesis_block_number,
-        MockNodeTypesWithDB,
+    use reth_provider::{
+        test_utils::{
+            create_test_provider_factory, create_test_provider_factory_with_genesis_block_number,
+            MockNodeTypesWithDB,
+        },
+        PruneCheckpointWriter, StaticFileSegment,
     };
-    use reth_prune::PruneModes;
+    use reth_prune::{
+        PruneCheckpoint, PruneMode, PruneModes, PruneSegment, UnwindTargetPrunedError,
+    };
     use reth_testing_utils::generators::{self, random_block_with_parent};
     use tokio_stream::StreamExt;
 
@@ -1631,5 +1656,57 @@ mod tests {
         for id in [StageId::Other("A"), StageId::Other("B")] {
             assert_eq!(provider.get_stage_checkpoint(id).unwrap(), Some(StageCheckpoint::new(10)));
         }
+    }
+
+    #[test]
+    fn state_unwind_checks_executed_history() {
+        let factory = create_test_provider_factory().with_prune_modes(PruneModes {
+            account_history: Some(PruneMode::Distance(2)),
+            ..Default::default()
+        });
+        let provider = factory.database_provider_rw().unwrap();
+        let mut writer = provider.get_static_file_writer(0, StaticFileSegment::Headers).unwrap();
+        let mut parent = None;
+        let mut rng = generators::rng();
+        for number in 0..=4 {
+            let header = generators::random_header(&mut rng, number, parent);
+            writer.append_header(header.header(), &header.hash()).unwrap();
+            parent = Some(header.hash());
+        }
+        drop(writer);
+        provider.save_stage_checkpoint(StageId::Execution, StageCheckpoint::new(2)).unwrap();
+        provider.commit().unwrap();
+        assert_eq!(factory.last_block_number().unwrap(), 4);
+
+        let mut pipeline = Pipeline::builder()
+            .add_stage(
+                TestStage::new(StageId::Execution)
+                    .add_unwind(Ok(UnwindOutput { checkpoint: StageCheckpoint::new(1) })),
+            )
+            .build(
+                factory.clone(),
+                StaticFileProducer::new(factory.clone(), PruneModes::default()),
+            );
+        pipeline.unwind_state_stages(1, Some(3)).unwrap();
+
+        let provider = factory.database_provider_rw().unwrap();
+        assert_eq!(
+            provider.get_stage_checkpoint(StageId::Execution).unwrap(),
+            Some(StageCheckpoint::new(1))
+        );
+        provider
+            .save_prune_checkpoint(PruneSegment::AccountHistory, PruneCheckpoint::pruned_through(1))
+            .unwrap();
+        provider.commit().unwrap();
+        assert_matches!(
+            pipeline.unwind_state_stages(0, Some(2)),
+            Err(PipelineError::UnwindTargetPruned(
+                UnwindTargetPrunedError::TargetBelowPrunedHistory {
+                    target_block: 0,
+                    pruned_block: 1,
+                    ..
+                }
+            ))
+        );
     }
 }

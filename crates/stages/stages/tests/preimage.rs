@@ -15,7 +15,7 @@ use reth_consensus::noop::NoopConsensus;
 use reth_db::tables;
 use reth_db_api::{
     cursor::{DbCursorRO, DbDupCursorRO},
-    transaction::DbTx,
+    transaction::{DbTx, DbTxMut},
 };
 use reth_db_common::init::{init_genesis, init_genesis_with_settings};
 use reth_downloaders::{
@@ -32,7 +32,7 @@ use reth_network_p2p::{
 };
 use reth_primitives_traits::{
     proofs::{calculate_receipt_root, calculate_transaction_root},
-    RecoveredBlock, SealedBlock,
+    RecoveredBlock, SealedBlock, StorageEntry,
 };
 use reth_provider::{
     test_utils::create_test_provider_factory_with_chain_spec, BlockNumReader, DBProvider,
@@ -42,7 +42,7 @@ use reth_provider::{
 use reth_prune_types::PruneModes;
 use reth_stages::{
     sets::{ExecutionStages, HashingStages, OnlineStages},
-    stages::{slot_preimages::SlotPreimages, FinishStage},
+    stages::{slot_preimages::SlotPreimages, ExecutionStage, FinishStage},
 };
 use reth_stages_api::{Pipeline, StageSet};
 use reth_static_file::StaticFileProducer;
@@ -124,6 +124,7 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
         ],
     )?;
 
+    drop(provider);
     let local_head =
         pipeline_provider_factory.sealed_header(1)?.expect("block 1 header should exist");
     run_pipeline_range(
@@ -146,9 +147,10 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
     assert_destroyed_changeset_entries(&provider, scenario.selfdestruct_contract)?;
     assert_hashed_storage_entries(&provider, scenario.selfdestruct_contract, &[])?;
 
+    drop(provider);
     let third_local_head =
         pipeline_provider_factory.sealed_header(2)?.expect("block 2 header should exist");
-    run_pipeline_range(
+    let mut pipeline = run_pipeline_range(
         pipeline_provider_factory.clone(),
         create_file_client_from_blocks(scenario.blocks),
         third_local_head,
@@ -161,6 +163,41 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
     let provider = pipeline_provider_factory.provider()?;
     assert_eq!(provider.last_block_number()?, 3, "pipeline should sync block 3");
     assert!(!preimage_path.exists(), "preimage dir should be removed after post-Cancun execution");
+
+    drop(provider);
+    // Import recovery must restore even the slots that are absent at the Cancun tip but made
+    // live again by reverting the selfdestruct.
+    pipeline.replace_stage(
+        ExecutionStage::new_with_executor(
+            EthEvmConfig::new(pipeline_provider_factory.chain_spec()),
+            Arc::new(NoopConsensus::default()),
+        )
+        .with_slot_preimage_recovery(),
+    )?;
+    // A snapshot may contain a live slot without any retained plain key.
+    let unknown = B256::repeat_byte(0xff);
+    let provider = pipeline_provider_factory.database_provider_rw()?;
+    provider.tx_ref().put::<tables::HashedStorages>(
+        unknown,
+        StorageEntry { key: unknown, value: U256::from(1) },
+    )?;
+    provider.commit()?;
+    let error = pipeline.unwind_state_stages(1, Some(3)).unwrap_err();
+    assert_eq!(error.to_string(), format!("missing pre-Cancun slot preimage for {unknown} after restoring retained storage history"));
+    let provider = pipeline_provider_factory.database_provider_rw()?;
+    provider.tx_ref().delete::<tables::HashedStorages>(unknown, None)?;
+    provider.commit()?;
+    pipeline.unwind_state_stages(1, Some(3))?;
+    assert_preimage_rows(&preimage_path, &expected_slots)?;
+    assert_hashed_storage_entries(
+        &pipeline_provider_factory.provider()?,
+        scenario.selfdestruct_contract,
+        &[
+            (B256::with_last_byte(1), U256::from(0x2a)),
+            (B256::with_last_byte(2), U256::from(0x99)),
+            (GENESIS_SLOT, GENESIS_VALUE.into()),
+        ],
+    )?;
 
     Ok(())
 }
