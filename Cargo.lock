@@ -98,6 +98,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "alloca"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5a7d05ea6aea7e9e64d25b9156ba2fee3fdd659e34e41063cd2fc7cd020d7f4"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2429,7 +2438,7 @@ dependencies = [
  "ciborium",
  "clap",
  "codspeed",
- "criterion-plot",
+ "criterion-plot 0.5.0",
  "is-terminal",
  "itertools 0.10.5",
  "num-traits",
@@ -2777,6 +2786,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "criterion"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "950046b2aa2492f9a536f5f4f9a3de7b9e2476e575e05bd6c333371add4d98f3"
+dependencies = [
+ "alloca",
+ "anes",
+ "cast",
+ "ciborium",
+ "clap",
+ "criterion-plot 0.8.2",
+ "itertools 0.13.0",
+ "num-traits",
+ "oorandom",
+ "page_size",
+ "plotters",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_json",
+ "tinytemplate",
+ "tokio",
+ "walkdir",
+]
+
+[[package]]
 name = "criterion-plot"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2784,6 +2819,16 @@ checksum = "6b50826342786a51a89e2da3a28f1c32b06e387201bc2d19791f622c673706b1"
 dependencies = [
  "cast",
  "itertools 0.10.5",
+]
+
+[[package]]
+name = "criterion-plot"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8d80a2f4f5b554395e47b5d8305bc3d27813bacb73493eb1001e8f76dae29ea"
+dependencies = [
+ "cast",
+ "itertools 0.13.0",
 ]
 
 [[package]]
@@ -3470,6 +3515,7 @@ dependencies = [
  "rayon",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-consensus",
  "reth-db",
  "reth-db-api",
@@ -3963,9 +4009,9 @@ dependencies = [
  "clap",
  "futures-util",
  "reqwest",
+ "reth-concurrency",
  "reth-ethereum",
  "serde_json",
- "tokio",
  "tracing",
 ]
 
@@ -3979,6 +4025,7 @@ dependencies = [
  "bytes",
  "futures",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-discv4",
  "reth-engine-primitives",
  "reth-eth-wire",
@@ -4037,9 +4084,9 @@ dependencies = [
  "alloy-primitives",
  "eyre",
  "futures-util",
+ "reth-concurrency",
  "reth-ethereum",
  "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -4051,13 +4098,13 @@ dependencies = [
  "alloy-rpc-types",
  "eyre",
  "reth-basic-payload-builder",
+ "reth-concurrency",
  "reth-ethereum",
  "reth-ethereum-payload-builder",
  "reth-payload-builder",
  "reth-tracing",
  "serde",
  "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
@@ -4068,9 +4115,9 @@ dependencies = [
  "alloy-primitives",
  "evm2",
  "eyre",
+ "reth-concurrency",
  "reth-ethereum",
  "reth-tracing",
- "tokio",
 ]
 
 [[package]]
@@ -4140,6 +4187,7 @@ dependencies = [
  "alloy-primitives",
  "alloy-rpc-types-engine",
  "eyre",
+ "reth-concurrency",
  "reth-engine-tree",
  "reth-ethereum",
  "reth-evm",
@@ -4148,7 +4196,6 @@ dependencies = [
  "reth-storage-overlay",
  "reth-trie",
  "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -4166,9 +4213,9 @@ version = "0.0.0"
 dependencies = [
  "eyre",
  "futures-util",
+ "reth-concurrency",
  "reth-e2e-test-utils",
  "reth-ethereum",
- "tokio",
 ]
 
 [[package]]
@@ -4187,6 +4234,7 @@ dependencies = [
  "alloy-consensus",
  "eyre",
  "futures",
+ "reth-concurrency",
  "reth-discv4",
  "reth-ecies",
  "reth-ethereum",
@@ -4201,8 +4249,8 @@ version = "0.0.0"
 dependencies = [
  "eyre",
  "futures",
+ "reth-concurrency",
  "reth-ethereum",
- "tokio",
 ]
 
 [[package]]
@@ -4211,6 +4259,7 @@ version = "0.0.0"
 dependencies = [
  "eyre",
  "futures",
+ "reth-concurrency",
  "reth-ethereum",
  "reth-metrics",
  "reth-tracing",
@@ -4222,8 +4271,8 @@ name = "example-network-txpool"
 version = "0.0.0"
 dependencies = [
  "eyre",
+ "reth-concurrency",
  "reth-ethereum",
- "tokio",
 ]
 
 [[package]]
@@ -4242,9 +4291,9 @@ dependencies = [
  "alloy-rpc-client",
  "clap",
  "jsonrpsee",
+ "reth-concurrency",
  "reth-ethereum",
  "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -4259,12 +4308,12 @@ name = "example-polygon-p2p"
 version = "0.0.0"
 dependencies = [
  "alloy-genesis",
+ "reth-concurrency",
  "reth-discv4",
  "reth-ethereum",
  "reth-tracing",
  "secp256k1 0.33.1",
  "serde_json",
- "tokio",
  "tokio-stream",
 ]
 
@@ -4275,9 +4324,9 @@ dependencies = [
  "eyre",
  "futures",
  "jsonrpsee",
+ "reth-concurrency",
  "reth-ethereum",
  "reth-storage-overlay",
- "tokio",
 ]
 
 [[package]]
@@ -4301,6 +4350,7 @@ dependencies = [
  "eyre",
  "futures",
  "jsonrpsee",
+ "reth-concurrency",
  "reth-ethereum",
  "serde",
  "serde_json",
@@ -5701,9 +5751,9 @@ dependencies = [
  "http-body-util",
  "jsonrpsee",
  "jsonrpsee-types",
- "parking_lot",
  "pin-project",
  "rand 0.9.5",
+ "reth-concurrency",
  "rustc-hash",
  "serde",
  "serde_json",
@@ -5740,6 +5790,7 @@ dependencies = [
  "jsonrpsee-types",
  "parking_lot",
  "pin-project",
+ "reth-concurrency",
  "serde",
  "serde_json",
  "test-case",
@@ -5760,6 +5811,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "reth-concurrency",
  "serde",
  "serde_json",
  "tokio",
@@ -7915,6 +7967,7 @@ dependencies = [
  "reth-chainspec",
  "reth-cli-runner",
  "reth-cli-util",
+ "reth-concurrency",
  "reth-consensus",
  "reth-consensus-common",
  "reth-db",
@@ -7962,6 +8015,7 @@ dependencies = [
  "futures-util",
  "metrics",
  "reth-chain-state",
+ "reth-concurrency",
  "reth-ethereum-engine-primitives",
  "reth-evm",
  "reth-execution-cache",
@@ -7994,6 +8048,7 @@ dependencies = [
  "metrics-util",
  "reth-chainspec",
  "reth-cli-util",
+ "reth-concurrency",
  "reth-consensus",
  "reth-engine-primitives",
  "reth-ethereum-cli",
@@ -8167,6 +8222,7 @@ name = "reth-cli-runner"
 version = "2.12.1"
 dependencies = [
  "libc",
+ "reth-concurrency",
  "reth-tasks",
  "tokio",
  "tracing",
@@ -8230,14 +8286,19 @@ version = "2.12.1"
 dependencies = [
  "crossbeam-channel",
  "either",
+ "futures",
+ "futures-util",
+ "once_cell",
  "parking_lot",
+ "rand 0.9.5",
  "rayon",
  "reth-concurrency-macros",
- "reth-primitives-traits",
  "shuttle",
  "shuttle-parking_lot",
  "shuttle-sync",
+ "shuttle-tokio",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -8310,6 +8371,7 @@ dependencies = [
  "eyre",
  "futures",
  "reqwest",
+ "reth-concurrency",
  "reth-node-api",
  "ringbuffer",
  "serde",
@@ -8391,6 +8453,7 @@ dependencies = [
  "eyre",
  "reth-chainspec",
  "reth-codecs",
+ "reth-concurrency",
  "reth-config",
  "reth-db",
  "reth-db-api",
@@ -8441,6 +8504,7 @@ dependencies = [
  "itertools 0.14.0",
  "parking_lot",
  "rand 0.9.5",
+ "reth-concurrency",
  "reth-ethereum-forks",
  "reth-lru",
  "reth-net-banlist",
@@ -8471,6 +8535,7 @@ dependencies = [
  "multiaddr",
  "rand 0.9.5",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-ethereum-forks",
  "reth-metrics",
  "reth-network-peers",
@@ -8495,6 +8560,7 @@ dependencies = [
  "hickory-resolver",
  "rand 0.9.5",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-ethereum-forks",
  "reth-lru",
  "reth-network-peers",
@@ -8580,6 +8646,7 @@ dependencies = [
  "parking_lot",
  "reth-chainspec",
  "reth-cli-commands",
+ "reth-concurrency",
  "reth-config",
  "reth-consensus",
  "reth-db",
@@ -8634,6 +8701,7 @@ dependencies = [
  "hmac 0.12.1",
  "pin-project",
  "rand 0.9.5",
+ "reth-concurrency",
  "reth-network-peers",
  "secp256k1 0.33.1",
  "sha2 0.10.9",
@@ -8654,6 +8722,7 @@ dependencies = [
  "eyre",
  "futures-util",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-engine-primitives",
  "reth-ethereum-engine-primitives",
  "reth-payload-builder",
@@ -8661,7 +8730,6 @@ dependencies = [
  "reth-primitives-traits",
  "reth-storage-api",
  "reth-transaction-pool",
- "tokio",
  "tokio-stream",
  "tracing",
 ]
@@ -8802,6 +8870,7 @@ dependencies = [
  "ethereum_ssz_derive",
  "eyre",
  "reqwest",
+ "reth-concurrency",
  "reth-era-downloader",
  "reth-ethereum-primitives",
  "sha2 0.10.9",
@@ -8809,7 +8878,6 @@ dependencies = [
  "tempfile",
  "test-case",
  "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
@@ -8822,6 +8890,7 @@ dependencies = [
  "futures",
  "futures-util",
  "reqwest",
+ "reth-concurrency",
  "reth-era",
  "reth-fs-util",
  "sha2 0.10.9",
@@ -8841,6 +8910,7 @@ dependencies = [
  "futures-util",
  "reqwest",
  "reth-codecs",
+ "reth-concurrency",
  "reth-db-api",
  "reth-db-common",
  "reth-era",
@@ -8855,7 +8925,6 @@ dependencies = [
  "reth-static-file-types",
  "reth-storage-api",
  "tempfile",
- "tokio",
  "tokio-util",
  "tracing",
 ]
@@ -8889,6 +8958,7 @@ dependencies = [
  "proptest-arbitrary-interop",
  "rand 0.9.5",
  "reth-codecs",
+ "reth-concurrency",
  "reth-ecies",
  "reth-eth-wire-types",
  "reth-ethereum-forks",
@@ -8987,6 +9057,7 @@ dependencies = [
  "reth-cli",
  "reth-cli-commands",
  "reth-cli-runner",
+ "reth-concurrency",
  "reth-db",
  "reth-node-api",
  "reth-node-builder",
@@ -9225,10 +9296,10 @@ dependencies = [
  "futures",
  "itertools 0.14.0",
  "metrics",
- "parking_lot",
  "rand 0.9.5",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-config",
  "reth-db-common",
  "reth-ethereum-primitives",
@@ -9266,6 +9337,7 @@ dependencies = [
  "eyre",
  "futures-util",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-config",
  "reth-consensus",
  "reth-db",
@@ -9330,6 +9402,7 @@ dependencies = [
  "jsonrpsee",
  "metrics",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-engine-primitives",
  "reth-ethereum-primitives",
  "reth-evm",
@@ -9360,6 +9433,7 @@ dependencies = [
  "jsonrpsee",
  "pin-project",
  "rand 0.9.5",
+ "reth-concurrency",
  "reth-tracing",
  "serde",
  "serde_json",
@@ -9423,6 +9497,7 @@ version = "2.12.1"
 dependencies = [
  "alloy-primitives",
  "ipnet",
+ "reth-concurrency",
 ]
 
 [[package]]
@@ -9432,6 +9507,7 @@ dependencies = [
  "futures-util",
  "if-addrs",
  "reqwest",
+ "reth-concurrency",
  "reth-tracing",
  "serde_with",
  "thiserror 2.0.21",
@@ -9520,6 +9596,7 @@ dependencies = [
  "derive_more",
  "enr",
  "futures",
+ "reth-concurrency",
  "reth-eth-wire-types",
  "reth-ethereum-forks",
  "reth-network-p2p",
@@ -9544,6 +9621,7 @@ dependencies = [
  "derive_more",
  "futures",
  "parking_lot",
+ "reth-concurrency",
  "reth-consensus",
  "reth-consensus-common",
  "reth-eth-wire-types",
@@ -9565,6 +9643,7 @@ dependencies = [
  "alloy-rlp",
  "enr",
  "rand 0.9.5",
+ "reth-concurrency",
  "secp256k1 0.33.1",
  "serde_json",
  "serde_with",
@@ -9579,6 +9658,7 @@ version = "2.12.1"
 dependencies = [
  "alloy-eip2124",
  "jiff",
+ "reth-concurrency",
  "reth-net-banlist",
  "reth-network-peers",
  "serde",
@@ -9644,7 +9724,6 @@ dependencies = [
  "fdlimit",
  "futures",
  "jsonrpsee",
- "parking_lot",
  "reqwest",
  "reth-basic-payload-builder",
  "reth-chain-state",
@@ -9721,6 +9800,7 @@ dependencies = [
  "rand 0.9.5",
  "reth-chainspec",
  "reth-cli-util",
+ "reth-concurrency",
  "reth-config",
  "reth-consensus",
  "reth-db",
@@ -9750,7 +9830,6 @@ dependencies = [
  "serde",
  "strum 0.27.2",
  "thiserror 2.0.21",
- "tokio",
  "toml",
  "tracing",
  "url",
@@ -9786,6 +9865,7 @@ dependencies = [
  "reqwest",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-consensus",
  "reth-db",
  "reth-db-common",
@@ -9854,6 +9934,7 @@ dependencies = [
  "futures-util",
  "jiff",
  "reth-chain-state",
+ "reth-concurrency",
  "reth-network-api",
  "reth-primitives-traits",
  "reth-storage-api",
@@ -9880,6 +9961,7 @@ dependencies = [
  "futures",
  "pin-project",
  "reth-cli-util",
+ "reth-concurrency",
  "reth-engine-primitives",
  "reth-network-api",
  "reth-primitives-traits",
@@ -9911,6 +9993,7 @@ dependencies = [
  "pprof_util",
  "procfs",
  "reqwest",
+ "reth-concurrency",
  "reth-fs-util",
  "reth-metrics",
  "reth-tasks",
@@ -9952,6 +10035,7 @@ dependencies = [
  "futures-util",
  "metrics",
  "reth-chain-state",
+ "reth-concurrency",
  "reth-ethereum-engine-primitives",
  "reth-execution-cache",
  "reth-metrics",
@@ -10005,6 +10089,7 @@ version = "2.12.1"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
+ "reth-concurrency",
  "reth-transaction-pool",
 ]
 
@@ -10285,6 +10370,7 @@ dependencies = [
  "reqwest",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-consensus",
  "reth-db-common",
  "reth-engine-primitives",
@@ -10375,6 +10461,7 @@ dependencies = [
  "jsonrpsee-types",
  "metrics",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-engine-primitives",
  "reth-ethereum-engine-primitives",
  "reth-ethereum-primitives",
@@ -10424,6 +10511,7 @@ dependencies = [
  "parking_lot",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-errors",
  "reth-evm",
  "reth-execution-types",
@@ -10512,6 +10600,7 @@ dependencies = [
  "jsonrpsee-server",
  "pin-project",
  "reqwest",
+ "reth-concurrency",
  "tokio",
  "tower",
  "tower-http",
@@ -10563,6 +10652,7 @@ dependencies = [
  "metrics",
  "metrics-util",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-db-api",
  "reth-downloaders",
  "reth-eth-wire-types",
@@ -10585,7 +10675,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
- "tokio",
  "tokio-util",
  "tracing",
 ]
@@ -10666,6 +10755,7 @@ dependencies = [
  "metrics",
  "reth-chainspec",
  "reth-codecs",
+ "reth-concurrency",
  "reth-consensus",
  "reth-db",
  "reth-db-api",
@@ -10711,7 +10801,6 @@ version = "2.12.1"
 dependencies = [
  "alloy-primitives",
  "assert_matches",
- "parking_lot",
  "reth-codecs",
  "reth-concurrency",
  "reth-db-api",
@@ -10757,6 +10846,7 @@ dependencies = [
  "auto_impl",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-db-api",
  "reth-db-models",
  "reth-ethereum-primitives",
@@ -10829,6 +10919,7 @@ dependencies = [
  "dashmap",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-db-api",
  "reth-errors",
  "reth-ethereum-primitives",
@@ -10883,6 +10974,7 @@ dependencies = [
 name = "reth-tokio-util"
 version = "2.12.1"
 dependencies = [
+ "reth-concurrency",
  "tokio",
  "tokio-stream",
  "tracing",
@@ -10946,7 +11038,6 @@ dependencies = [
  "futures-util",
  "imbl",
  "metrics",
- "parking_lot",
  "paste",
  "pin-project",
  "proptest",
@@ -10954,6 +11045,7 @@ dependencies = [
  "rand 0.9.5",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-eth-wire-types",
  "reth-ethereum-primitives",
  "reth-evm",
@@ -11981,6 +12073,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "shuttle-tokio"
+version = "1.0.0"
+source = "git+https://github.com/awslabs/shuttle?rev=dd6df3cf67a79f2d0a278ef6f121cce5d508251c#dd6df3cf67a79f2d0a278ef6f121cce5d508251c"
+dependencies = [
+ "cfg-if",
+ "shuttle-tokio-impl",
+ "tokio",
+]
+
+[[package]]
+name = "shuttle-tokio-impl"
+version = "0.1.2"
+source = "git+https://github.com/awslabs/shuttle?rev=dd6df3cf67a79f2d0a278ef6f121cce5d508251c#dd6df3cf67a79f2d0a278ef6f121cce5d508251c"
+dependencies = [
+ "cfg-if",
+ "shuttle-tokio-impl-inner",
+ "tokio",
+]
+
+[[package]]
+name = "shuttle-tokio-impl-inner"
+version = "0.1.7"
+source = "git+https://github.com/awslabs/shuttle?rev=dd6df3cf67a79f2d0a278ef6f121cce5d508251c#dd6df3cf67a79f2d0a278ef6f121cce5d508251c"
+dependencies = [
+ "criterion",
+ "futures",
+ "pin-project",
+ "pin-project-lite",
+ "regex",
+ "shuttle",
+ "shuttle-engine",
+ "shuttle-tokio-macros-impl",
+ "smallvec",
+ "test-log",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "shuttle-tokio-macros-impl"
+version = "0.1.0"
+source = "git+https://github.com/awslabs/shuttle?rev=dd6df3cf67a79f2d0a278ef6f121cce5d508251c#dd6df3cf67a79f2d0a278ef6f121cce5d508251c"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "shuttle",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "signal-hook"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12505,6 +12649,37 @@ dependencies = [
  "serde",
  "sha1",
  "test-fuzz-internal",
+]
+
+[[package]]
+name = "test-log"
+version = "0.2.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b9c218384242b5c89b68303ab6f6fc53a312d923f0c14dc6bb860c6aeee40f1"
+dependencies = [
+ "test-log-macros",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "test-log-core"
+version = "0.2.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c26ef8b00e4d382e59f6a8ddb3cd790b3a5bb29f21a358a9a69ea2f29f13f27b"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "test-log-macros"
+version = "0.2.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "944ad38adcbb71eaa682c56bceeb079e4ca82b4b3edc2a0fde5cb297b77dac8d"
+dependencies = [
+ "syn 2.0.119",
+ "test-log-core",
 ]
 
 [[package]]

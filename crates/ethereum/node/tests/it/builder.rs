@@ -122,7 +122,7 @@ fn test_node_setup() {
         NodeBuilder::new(config).with_database(db).node(EthereumNode::default()).check_launch();
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn custom_backfill_recovers_then_builds() -> eyre::Result<()> {
     let (config, _datadir) = launch_config();
     let backfill = RecordingBackfill::default();
@@ -141,7 +141,7 @@ async fn custom_backfill_recovers_then_builds() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn failed_backfill_recovery_stops_the_launch() {
     let (config, _datadir) = launch_config();
     let backfill = RecordingBackfill { fail_recovery: true, ..Default::default() };
@@ -160,7 +160,7 @@ async fn failed_backfill_recovery_stops_the_launch() {
     assert_eq!(*calls.lock().unwrap(), ["recover"]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn pending_genesis_unwind_recovers_before_backfill() -> eyre::Result<()> {
     let (config, _datadir) = launch_config();
     let backfill = RecordingBackfill { pending_unwind: true, ..Default::default() };

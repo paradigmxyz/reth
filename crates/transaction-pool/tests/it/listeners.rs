@@ -8,7 +8,7 @@ use reth_transaction_pool::{
 use std::{future::poll_fn, task::Poll};
 use tokio_stream::StreamExt;
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn txpool_listener_by_hash() {
     let txpool = TestPoolBuilder::default();
     let mut mock_tx_factory = MockTransactionFactory::default();
@@ -28,7 +28,7 @@ async fn txpool_listener_by_hash() {
     assert_matches!(events.next().await, Some(TransactionEvent::Discarded));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn txpool_listener_pending_promotions_propagate_only() {
     let txpool =
         TestPoolBuilder::default().with_validator(MockTransactionValidator::no_propagate_local());
@@ -74,7 +74,7 @@ async fn txpool_listener_pending_promotions_propagate_only() {
     assert_eq!(inserted_network, hash_external);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn txpool_listener_replace_event() {
     let txpool = TestPoolBuilder::default();
     let mut mock_tx_factory = MockTransactionFactory::default();
@@ -111,7 +111,7 @@ async fn txpool_listener_replace_event() {
     assert_matches!(all_tx_events.next().await, Some(FullTransactionEvent::Replaced { transaction, replaced_by }) if *transaction.transaction.get_hash() == *old_transaction.get_hash() && replaced_by == *replace_transaction.get_hash());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn txpool_listener_queued_event() {
     let txpool = TestPoolBuilder::default();
     let mut mock_tx_factory = MockTransactionFactory::default();
@@ -131,7 +131,7 @@ async fn txpool_listener_queued_event() {
     assert_matches!(all_tx_events.next().await, Some(FullTransactionEvent::Queued(hash,_ )) if hash == *transaction.get_hash());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn txpool_listener_invalid_event() {
     let txpool =
         TestPoolBuilder::default().with_validator(MockTransactionValidator::return_invalid());
@@ -149,7 +149,7 @@ async fn txpool_listener_invalid_event() {
     assert_matches!(all_tx_events.next().await, Some(FullTransactionEvent::Invalid(hash)) if hash == *transaction.get_hash());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn txpool_listener_all() {
     let txpool = TestPoolBuilder::default();
     let mut mock_tx_factory = MockTransactionFactory::default();
@@ -173,7 +173,7 @@ async fn txpool_listener_all() {
     assert_matches!(all_tx_events.next().await, Some(FullTransactionEvent::Discarded(hash)) if hash == *transaction.transaction.get_hash());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn txpool_listener_propagate_only() {
     let txpool =
         TestPoolBuilder::default().with_validator(MockTransactionValidator::no_propagate_local());
@@ -197,7 +197,7 @@ async fn txpool_listener_propagate_only() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn txpool_listener_new_propagate_only() {
     let txpool =
         TestPoolBuilder::default().with_validator(MockTransactionValidator::no_propagate_local());
@@ -222,7 +222,7 @@ async fn txpool_listener_new_propagate_only() {
     .await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn txpool_listener_blob_sidecar() {
     let txpool =
         TestPoolBuilder::default().with_validator(MockTransactionValidator::no_propagate_local());

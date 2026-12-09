@@ -218,7 +218,7 @@
 //!         Default::default(),
 //!     );
 //!   let mut transactions = pool.pending_transactions_listener();
-//!   tokio::task::spawn( async move {
+//!   reth_concurrency::_async::task::spawn( async move {
 //!      while let Some(tx) = transactions.recv().await {
 //!          println!("New transaction: {:?}", tx);
 //!      }
@@ -258,7 +258,7 @@
 //!     );
 //!
 //!   // spawn a task that listens for new blocks and updates the pool's transactions, mined transactions etc..
-//!   tokio::task::spawn(maintain_transaction_pool_future(client, pool, stream, runtime.clone(), Default::default()));
+//!   reth_concurrency::_async::task::spawn(maintain_transaction_pool_future(client, pool, stream, runtime.clone(), Default::default()));
 //!
 //! # }
 //! ```

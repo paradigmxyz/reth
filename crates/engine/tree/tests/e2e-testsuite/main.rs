@@ -9,6 +9,7 @@ use alloy_rpc_types_engine::{
 use eyre::Result;
 use futures::future::BoxFuture;
 use reth_chainspec::EthereumHardfork;
+use reth_concurrency::_async::time::sleep;
 use reth_e2e_test_utils::{
     test_chain_spec,
     testsuite::{
@@ -28,7 +29,6 @@ use reth_engine_tree::tree::TreeConfig;
 use reth_ethereum_engine_primitives::EthEngineTypes;
 use reth_node_ethereum::EthereumNode;
 use std::time::{Duration, Instant};
-use tokio::time::sleep;
 
 /// Waits for in-flight persistence by resubmitting the latest built payload to a node.
 #[derive(Debug)]
@@ -293,7 +293,7 @@ fn v2_engine_tree_setup() -> Setup<EthEngineTypes> {
 ///
 /// Every canonical block is persisted, exercising `save_blocks` with plain-key changesets and
 /// history indices in MDBX.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_tree_fcu_canon_chain_insertion_v1_e2e() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -321,7 +321,7 @@ async fn test_engine_tree_fcu_canon_chain_insertion_v1_e2e() -> Result<()> {
 ///
 /// The main chain is persisted before the fork becomes canonical, so the reorg unwinds the
 /// persisted main chain blocks above the fork base and persists the fork instead.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_tree_fcu_reorg_with_all_blocks_v1_e2e() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -360,7 +360,7 @@ async fn test_engine_tree_fcu_reorg_with_all_blocks_v1_e2e() -> Result<()> {
 /// This test creates two competing fork chains starting from a common ancestor,
 /// then switches between them using forkchoice updates, verifying that the engine
 /// correctly handles chains where the canonical head is older than fork tips.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_tree_valid_forks_with_older_canonical_head_e2e() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -405,7 +405,7 @@ async fn test_engine_tree_valid_forks_with_older_canonical_head_e2e() -> Result<
 }
 
 /// Test that verifies valid and invalid forks with an older canonical head.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_tree_valid_and_invalid_forks_with_older_canonical_head_e2e() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -464,7 +464,7 @@ async fn test_engine_tree_valid_and_invalid_forks_with_older_canonical_head_e2e(
 /// Test that verifies engine tree behavior when handling invalid blocks.
 /// This test demonstrates that invalid blocks are correctly rejected and that
 /// attempts to build on top of them fail appropriately.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_tree_reorg_with_missing_ancestor_expecting_valid_e2e() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -496,7 +496,7 @@ async fn test_engine_tree_reorg_with_missing_ancestor_expecting_valid_e2e() -> R
 }
 
 /// Test that verifies buffered blocks are eventually connected when sent in reverse order.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_tree_buffered_blocks_are_eventually_connected_e2e() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -542,7 +542,7 @@ async fn test_engine_tree_buffered_blocks_are_eventually_connected_e2e() -> Resu
 /// different parts of the chain canonical in sequence, verifying that FCU properly
 /// advances the canonical head when all blocks are already available. Every canonical block
 /// is persisted as the head advances.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_tree_fcu_extends_canon_chain_v1_e2e() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -576,7 +576,7 @@ async fn test_engine_tree_fcu_extends_canon_chain_v1_e2e() -> Result<()> {
 /// 3. Node 1 still has only the short base chain as its canonical tip
 /// 4. Node 1 receives FCU pointing to Node 0's long chain tip and must sync
 /// 5. Both nodes end up with the same canonical chain through real P2P sync
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_tree_live_sync_transition_eventually_canonical_e2e() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -620,7 +620,7 @@ async fn test_engine_tree_live_sync_transition_eventually_canonical_e2e() -> Res
 
 /// Verifies that pipeline sync starts only after masked state/trie updates reach the persisted
 /// block frontier.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_tree_pipeline_sync_catches_up_masked_state_e2e() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -692,7 +692,7 @@ async fn test_engine_tree_pipeline_sync_catches_up_masked_state_e2e() -> Result<
 ///
 /// Every canonical block is persisted, exercising `save_blocks` with hashed-key changesets in
 /// static files and history indices in rocksdb.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_tree_fcu_canon_chain_insertion_v2_e2e() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -714,7 +714,7 @@ async fn test_engine_tree_fcu_canon_chain_insertion_v2_e2e() -> Result<()> {
 ///
 /// The reorg unwinds the persisted main chain blocks above the fork base from the hashed-key
 /// static file changesets and rocksdb history indices, then persists the fork instead.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_tree_fcu_reorg_with_all_blocks_v2_e2e() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -745,7 +745,7 @@ async fn test_engine_tree_fcu_reorg_with_all_blocks_v2_e2e() -> Result<()> {
 /// v2 variant: Verifies progressive canonical chain extension in v2 storage mode.
 ///
 /// Every canonical block is persisted as the head advances.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_tree_fcu_extends_canon_chain_v2_e2e() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -844,7 +844,7 @@ fn disk_reorg_test(storage_v2: bool, num_state_masking_blocks: u64) -> TestBuild
 ///
 /// Confirms `find_disk_reorg()` detects persisted blocks on the wrong fork and calls
 /// `RemoveBlocksAbove` to truncate them from disk, then persists the new canonical fork.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_tree_disk_reorg_v1_e2e() -> Result<()> {
     reth_tracing::init_test_tracing();
     disk_reorg_test(false, 0).run::<EthereumNode>().await?;
@@ -855,7 +855,7 @@ async fn test_engine_tree_disk_reorg_v1_e2e() -> Result<()> {
 ///
 /// Same scenario as v1 but with hashed changeset keys in static files and rocksdb history.
 /// Exercises `find_disk_reorg()` → `RemoveBlocksAbove` with v2 hashed key format.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_tree_disk_reorg_v2_e2e() -> Result<()> {
     reth_tracing::init_test_tracing();
     disk_reorg_test(true, 0).run::<EthereumNode>().await?;
@@ -871,7 +871,7 @@ async fn test_engine_tree_disk_reorg_v2_e2e() -> Result<()> {
 ///
 /// Extending the fork afterwards validates every new payload against the unwound database, whose
 /// state trie is masked again, and persists the extension on top of it.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_engine_tree_disk_reorg_with_masked_state_trie_e2e() -> Result<()> {
     reth_tracing::init_test_tracing();
 

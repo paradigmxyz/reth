@@ -595,7 +595,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn clears_legacy_tries_with_v2_settings() {
         let factory = create_test_provider_factory();
         let provider_rw = factory.database_provider_rw().unwrap();

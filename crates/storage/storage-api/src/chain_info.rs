@@ -4,5 +4,5 @@ pub trait CanonChainTracker: Send + Sync {
     ///
     /// Returns `None` if none was received yet, or if the type does not track them.
     #[cfg(feature = "std")]
-    fn last_received_update_timestamp(&self) -> Option<std::time::Instant>;
+    fn last_received_update_timestamp(&self) -> Option<reth_concurrency::sync::time::Instant>;
 }

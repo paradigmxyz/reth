@@ -254,7 +254,8 @@ mod tests {
     }
 
     /// Verifies `from_reverts` keeps first occurrence per key and preserves ordering guarantees.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn from_reverts_keeps_first_occurrence_and_ordering() {
         let factory = create_test_provider_factory();
         let provider = factory.provider_rw().unwrap();
@@ -331,7 +332,8 @@ mod tests {
     }
 
     /// Empty block range returns empty state.
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn from_reverts_empty_range() {
         let factory = create_test_provider_factory();
         let provider = factory.provider_rw().unwrap();
@@ -354,7 +356,8 @@ mod tests {
         assert!(sorted.storages.is_empty());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn from_reverts_with_hashed_state() {
         let factory = create_test_provider_factory();
 
@@ -461,7 +464,8 @@ mod tests {
         assert!(storage.storage_slots.windows(2).all(|w| w[0].0 <= w[1].0));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn from_reverts_legacy_keccak_hashes_all_keys() {
         let factory = create_test_provider_factory();
         let provider = factory.provider_rw().unwrap();

@@ -141,7 +141,8 @@ fn testspec_empty_storage_proof() {
     });
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn empty_state_trie_account_proof() {
     // Empty database => empty account (state) trie, root == EMPTY_ROOT_HASH.
     // The account proof generation has no `empty()` sentinel of its own, yet the hash builder

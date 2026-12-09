@@ -267,7 +267,8 @@ mod tests {
         assert!(app.guard.is_none());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_set_runner() {
         let args = vec!["reth", "config"];
         let cli = Cli::<EthereumChainSpecParser, NoArgs>::try_parse_from(args).unwrap();

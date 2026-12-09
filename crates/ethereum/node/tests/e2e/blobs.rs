@@ -6,7 +6,7 @@ use reth_e2e_test_utils::{
 use reth_ethereum_primitives::PooledTransactionVariant;
 use reth_node_ethereum::EthereumNode;
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_handle_blobs() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -45,7 +45,7 @@ async fn can_handle_blobs() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn can_send_legacy_sidecar_post_activation() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 

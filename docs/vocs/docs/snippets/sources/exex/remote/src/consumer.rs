@@ -2,7 +2,7 @@ use remote_exex::proto::{remote_ex_ex_client::RemoteExExClient, SubscribeRequest
 use reth_exex::ExExNotification;
 use reth_tracing::{tracing::info, RethTracer, Tracer};
 
-#[tokio::main]
+#[reth_concurrency::main]
 async fn main() -> eyre::Result<()> {
     let _ = RethTracer::new().init()?;
 
