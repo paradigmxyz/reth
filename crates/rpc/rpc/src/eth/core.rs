@@ -1677,10 +1677,8 @@ mod tests {
 
     #[reth_concurrency::test]
     async fn estimate_gas_7702_floor_absorbs_auth_refund() {
-        // Intrinsic gas is 21_000 + 700 * 16 + 25_000 = 57_200. The existing authority earns a
-        // 12_500 refund (capped to a fifth of the gas spent), which drops the net gas below the
-        // 21_000 + 700 * 40 = 49_000 calldata floor. The floor absorbs the refund, so the
-        // optimistic probe is based on 49_000 gas and falls below the intrinsic gas.
+        // The auth refund drops net gas below the 49_000 floor. A probe based on that
+        // floor lands below the 57_200 intrinsic gas even with the stipend and 64/63 padding.
         const INTRINSIC_GAS: u64 = 57_200;
         let provider = MockEthProvider::default()
             .with_chain_spec(ChainSpecBuilder::mainnet().osaka_activated().build());

@@ -172,18 +172,20 @@ pub trait EstimateCall: Call {
             ethres => ethres?,
         };
 
-        if !res.status {
-            return if res.stop == InstrStop::Revert {
-                // Retry with the block's gas limit to check if the revert is gas-related.
-                if tx_request_gas_limit.is_some() || tx_request_gas_price.is_some() {
-                    let retry = execute(max_gas_limit)?;
-                    map_out_of_gas_result::<_, EvmTypesFor<Self::Evm>>(retry, highest_gas_limit)
-                } else {
-                    Err(Self::Error::from_revert(res.output))
-                }
+        if !res.status && res.stop == InstrStop::Revert {
+            // if price or limit was included in the request then we can execute the request
+            // again with the block's gas limit to check if revert is gas related or not
+            return if tx_request_gas_limit.is_some() || tx_request_gas_price.is_some() {
+                let retry = execute(max_gas_limit)?;
+                map_out_of_gas_result::<_, EvmTypesFor<Self::Evm>>(retry, highest_gas_limit)
             } else {
-                Err(Self::Error::from_evm_halt(res.stop, highest_gas_limit))
+                // the transaction did revert
+                Err(Self::Error::from_revert(res.output))
             }
+        } else if !res.status {
+            // here we don't check for invalid opcode because already executed with highest gas
+            // limit
+            return Err(Self::Error::from_evm_halt(res.stop, highest_gas_limit))
         }
 
         // At this point we know the call succeeded but want to find the _best_ (lowest) gas the
@@ -195,14 +197,16 @@ pub trait EstimateCall: Call {
         // the lowest value is capped by the gas used by the unconstrained transaction
         let mut lowest_gas_limit = gas_used.saturating_sub(1);
 
-        // When the calldata floor absorbs the refund, receipt gas used plus the effective
-        // refund does not recover pre-refund gas spent. Use the higher of spent gas and the
-        // floor, then apply the 64/63 multiplier for gas forwarding.
+        // Use pre-refund gas so the calldata floor cannot hide gas already spent.
+        // The 64/63 multiplier accounts for gas forwarding rules.
         let optimistic_gas_limit =
             (res.total_gas_spent.max(res.floor_gas) + CALL_STIPEND_GAS) * 64 / 63;
         if optimistic_gas_limit < highest_gas_limit {
             match execute(optimistic_gas_limit) {
-                Ok(res) => {
+                // Returned state gas can still make gas spent lower than upfront gas.
+                Err(err) if err.is_gas_too_low() => lowest_gas_limit = optimistic_gas_limit,
+                result => {
+                    let res = result?;
                     gas_used = res.tx_gas_used();
                     update_estimated_gas_range::<EvmTypesFor<Self::Evm>>(
                         res,
@@ -211,9 +215,6 @@ pub trait EstimateCall: Call {
                         &mut lowest_gas_limit,
                     )?;
                 }
-                // Returned state gas can still make gas spent lower than upfront gas.
-                Err(err) if err.is_gas_too_low() => lowest_gas_limit = optimistic_gas_limit,
-                Err(err) => return Err(err),
             }
         };
 
