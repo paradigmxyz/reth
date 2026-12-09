@@ -2875,7 +2875,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_cell_check_recovers_after_an_excluded_peers_body() {
+    async fn failed_cell_check_fetches_the_held_body_from_another_peer() {
         let (mut manager, _network) = new_eth_tx_manager(OkValidator::default()).await;
         let ids = [1, 2, 3].map(PeerId::repeat_byte);
         let mut rxs = ids.map(|id| {
@@ -2911,15 +2911,11 @@ mod tests {
         };
         let mask = request.cell_mask(0).unwrap();
 
-        // The first peer announces it again, and the check of its corrupted cells fails while its
-        // body request is in flight.
+        // Announcing it again doesn't fetch the held body again, and the check of the first peer's
+        // corrupted cells fails.
         manager.on_new_pooled_transaction_hashes(ids[0], announcement.into());
         poll_once(&mut manager).await;
-        let Ok(PeerRequest::GetPooledTransactions { response: body_response, .. }) =
-            rxs[0].try_recv()
-        else {
-            panic!("expected a body request")
-        };
+        assert!(rxs[0].is_empty());
         let mut corrupted = Cells {
             hashes: vec![hash],
             cells: vec![cells.matching_cells(mask).unwrap()],
@@ -2927,25 +2923,21 @@ mod tests {
         };
         corrupted.cells[0][0][31] ^= 1;
         response.send(Ok(corrupted)).unwrap();
-        // The retry then waits behind it for another provider.
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while manager.transaction_fetcher.candidate_peers(&hash).len() < 2 {
+        // The retry asks another peer for the body.
+        let response = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
                 poll_once(&mut manager).await;
+                if let Some(PeerRequest::GetPooledTransactions { response, .. }) =
+                    rxs[1..].iter_mut().find_map(|rx| rx.try_recv().ok())
+                {
+                    break response
+                }
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        assert_eq!(manager.transaction_fetcher.candidate_peers(&hash), [ids[0], ids[1]]);
-
-        // Its body is discarded and drops the queued request, so the retry asks the second peer
-        // again at once.
-        body_response.send(Ok(PooledTransactions(vec![body.clone()]))).unwrap();
-        poll_once(&mut manager).await;
-        assert!(rxs[0].is_empty() && rxs[2].is_empty());
-        let Ok(PeerRequest::GetPooledTransactions { response, .. }) = rxs[1].try_recv() else {
-            panic!("expected a body request")
-        };
+        assert!(rxs[0].is_empty());
         response.send(Ok(PooledTransactions(vec![body]))).unwrap();
         poll_once(&mut manager).await;
         // The cells come from a provider that wasn't excluded, and the transaction is imported.
