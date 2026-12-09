@@ -37,3 +37,7 @@ pub use sync::Runtime;
 
 #[cfg(all(feature = "async", not(all(feature = "fuzz", dst))))]
 use futures_util as _;
+
+/// Randomness selected for native execution or deterministic replay.
+#[cfg(feature = "std")]
+pub mod rand;

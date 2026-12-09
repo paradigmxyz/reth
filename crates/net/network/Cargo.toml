@@ -108,12 +108,8 @@ url.workspace = true
 secp256k1 = { workspace = true, features = ["rand"] }
 tokio = { workspace = true, features = ["test-util"] }
 
-[target.'cfg(dst)'.dependencies]
-shuttle = { workspace = true, optional = true }
-
 [features]
 fuzz = [
-    "dep:shuttle",
     "reth-net-banlist/fuzz",
     "reth-network-types/fuzz",
     "reth-discv5/fuzz",

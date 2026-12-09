@@ -188,16 +188,7 @@ use reth_network_peers::PeerId;
 
 use smallvec as _;
 
-// Native decisions use the original RNG. DST draws its seed from the replay scheduler.
-#[cfg(not(all(feature = "fuzz", dst)))]
-pub(crate) use rand::rng;
-
-#[cfg(all(feature = "fuzz", dst))]
-pub(crate) fn rng() -> rand::rngs::StdRng {
-    <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(shuttle::rand::RngCore::next_u64(
-        &mut shuttle::rand::thread_rng(),
-    ))
-}
+pub(crate) use reth_concurrency::rand::rng;
 
 // Keep native propagation order intact; replay normalizes randomized map iteration first.
 #[cfg(not(all(feature = "fuzz", dst)))]

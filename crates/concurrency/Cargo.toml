@@ -15,6 +15,7 @@ workspace = true
 once_cell.workspace = true
 
 # std
+rand = { workspace = true, optional = true }
 reth-concurrency-macros = { workspace = true, optional = true }
 crossbeam-channel = { workspace = true, optional = true }
 rayon = { workspace = true, optional = true }
@@ -41,6 +42,7 @@ shuttle-tokio = { workspace = true, optional = true, features = ["rt", "macros"]
 [features]
 default = ["std"]
 std = [
+    "dep:rand",
     "dep:reth-concurrency-macros",
     "once_cell/std",
     "dep:crossbeam-channel",
