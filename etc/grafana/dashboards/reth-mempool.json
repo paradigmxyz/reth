@@ -3580,7 +3580,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Bytes held for blob transaction bodies waiting for their cells.",
+      "description": "Bytes reserved for blob transaction bodies and their cells.",
       "fieldConfig": {
         "defaults": {
           "color": {

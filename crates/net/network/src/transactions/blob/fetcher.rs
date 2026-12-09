@@ -980,7 +980,7 @@ struct BlobFetcherMetrics {
     refetched: Counter,
     /// Transactions whose cells are being fetched or checked.
     pending_transactions: Gauge,
-    /// Bytes held for stored bodies.
+    /// Bytes reserved for stored bodies and their cells.
     body_bytes: Gauge,
     /// `GetCells` requests in flight.
     inflight_cell_requests: Gauge,
