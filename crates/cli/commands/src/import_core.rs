@@ -19,7 +19,7 @@ use reth_node_api::BlockTy;
 use reth_node_events::node::NodeEvent;
 use reth_provider::{
     providers::ProviderNodeTypes, BlockBodyIndicesProvider, BlockNumReader, HeaderProvider,
-    ProviderError, ProviderFactory, StageCheckpointReader,
+    MetadataProvider, ProviderError, ProviderFactory, StageCheckpointReader,
 };
 use reth_prune::PruneModes;
 use reth_stages::{prelude::*, ControlFlow, Pipeline, StageId, StageSet};
@@ -114,14 +114,20 @@ where
         .cursor_read::<tables::BlockBodyIndices>()?
         .last()?
         .map_or(0, |(_, indices)| indices.next_tx_num());
+    // The pipeline resumes a pending unwind before executing. Validate file headers
+    // against the head it will keep, even if the headers stage has yet to unwind.
+    let mut head = provider.last_block_number()?;
+    if let Some(unwind) = provider.pipeline_unwind()? &&
+        unwind.stages.iter().any(|stage| stage == StageId::Headers.as_str())
+    {
+        head = head.min(unwind.target);
+    }
+    let mut sealed_header =
+        provider.sealed_header(head)?.ok_or(ProviderError::HeaderNotFound(head.into()))?;
     drop(provider);
 
     let mut total_decoded_blocks = 0;
     let mut total_decoded_txns = 0;
-
-    let mut sealed_header = provider_factory
-        .sealed_header(provider_factory.last_block_number()?)?
-        .expect("should have genesis");
 
     let static_file_producer =
         StaticFileProducer::new(provider_factory.clone(), PruneModes::default());
@@ -189,9 +195,8 @@ where
                 },
             }
         } else {
-            // Default behavior: Use run_loop() to handle unwinds gracefully
             let result = tokio::select! {
-                res = pipeline.run_loop() => res,
+                res = pipeline.run_until_invalid_block() => res,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");
                     break;

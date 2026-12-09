@@ -4,8 +4,10 @@ use alloy_node_bindings::Reth;
 use alloy_primitives::{Address, U256};
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_rpc_types_eth::TransactionRequest;
+use reth_db::{mdbx::DatabaseArguments, open_db, tables::Metadata, transaction::DbTxMut, Database};
 use reth_ethereum_cli::chainspec::chain_value_parser;
 use reth_ethereum_primitives::Block;
+use reth_provider::{metadata::keys::PIPELINE_UNWIND, PipelineUnwind};
 use std::{fs, path::Path, process::Command};
 
 mod db;
@@ -217,6 +219,62 @@ fn import_multiple_files_after_lookup_checkpoint_rewind() {
     );
     let (_, counts) = output.trim_end().rsplit_once("Import complete. Total: ").unwrap();
     assert_eq!(counts, "22/22 blocks, 75/75 transactions");
+}
+
+#[test]
+fn import_retains_valid_prefix_on_execution_error() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/rpc/rpc-e2e-tests/testdata/rpc-compat");
+    let genesis = fixture.join("genesis.json");
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("blocks.rlp");
+    let blocks = fs::read(fixture.join("chain.rlp")).unwrap();
+    let mut remaining = blocks.as_slice();
+    for _ in 1..20 {
+        Block::decode_sealed(&mut remaining).unwrap();
+    }
+    let mut encoded = blocks[..blocks.len() - remaining.len()].to_vec();
+    let mut bad = Block::decode_sealed(&mut remaining).unwrap().into_inner();
+    bad.header.receipts_root[0] ^= 1;
+    Block::rlp_encode_from_parts(&bad.header, &bad.body, &mut encoded);
+    fs::write(&input, encoded).unwrap();
+
+    let chain = genesis.to_str().unwrap();
+    let datadir = dir.path().to_str().unwrap();
+    let run = |command, args: &[&str]| {
+        let mut command = vec![command, "--chain", chain, "--datadir", datadir];
+        command.extend_from_slice(args);
+        reth_ok(&command)
+    };
+    let finish = || {
+        let saved = run("db", &["get", "mdbx", "StageCheckpoints", "Finish"]);
+        serde_json::from_str::<serde_json::Value>(&saved).unwrap()["block_number"].as_u64().unwrap()
+    };
+    let input = input.to_str().unwrap();
+    let output = run("import", &["--color=never", "--log.stdout.filter=reth::cli=info", input]);
+    let (_, counts) = output.trim_end().rsplit_once("Import complete. Total: ").unwrap();
+    assert_eq!(counts, "19/20 blocks, 64/68 transactions");
+    assert_eq!(finish(), 19);
+
+    // Recreate an interrupted unwind with the bad header still in storage.
+    run("import", &["--no-state", input]);
+    assert_eq!(finish(), 20);
+    let unwind = PipelineUnwind {
+        target: 19,
+        stages: ["Headers", "Bodies", "SenderRecovery", "TransactionLookup", "Finish"]
+            .map(String::from)
+            .into(),
+        bad_block: Some(20),
+    };
+    open_db(dir.path().join("db"), DatabaseArguments::test())
+        .unwrap()
+        .update(|tx| {
+            tx.put::<Metadata>(PIPELINE_UNWIND.to_owned(), serde_json::to_vec(&unwind).unwrap())
+        })
+        .unwrap()
+        .unwrap();
+    run("import", &[input]);
+    assert_eq!(finish(), 19);
 }
 
 #[test]
