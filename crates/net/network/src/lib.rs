@@ -83,7 +83,7 @@
 //! use reth_storage_api::noop::NoopProvider;
 //! use reth_tasks::Runtime;
 //! use reth_transaction_pool::TransactionPool;
-//! async fn launch<Pool: TransactionPool>(pool: Pool) {
+//! async fn launch<Pool: TransactionPool + 'static>(pool: Pool) {
 //!     // This block provider implementation is used for testing purposes.
 //!     let client = NoopProvider::default();
 //!

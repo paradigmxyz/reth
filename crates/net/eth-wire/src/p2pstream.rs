@@ -430,6 +430,16 @@ impl<S> P2PStream<S> {
         }
     }
 
+    /// Rejects `eth` frames larger than `max_message_size` before they are decompressed, instead of
+    /// after, when the `eth` codec checks the same limit.
+    pub fn set_eth_max_message_size(&mut self, max_message_size: usize) {
+        // Frames always hold the id byte, so a zero limit still rejects every non-empty payload.
+        if let Ok(eth) = self.shared_capabilities.eth().cloned() {
+            let limits = ProtocolIngressLimits::new(max_message_size.max(1));
+            self.set_protocol_ingress_limits(&eth, limits);
+        }
+    }
+
     fn inbound_protocol_limit(&self, message_id: u8) -> Option<&InboundProtocolLimit> {
         self.inbound_protocol_limits.iter().find(|limit| limit.contains(message_id))
     }
