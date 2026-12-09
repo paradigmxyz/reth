@@ -66,6 +66,38 @@ def main():
     assert handle and not replies
     try:
         args = {'args': {}}
+        mapping = invoke(handle, 'coverage-map', {})
+        assert mapping['coverage_size'] == len(mapping['pcs']) > 100
+        describe = library.rift_generator_describe_v1
+        describe.argtypes = [callback_type, pointer]
+        describe.restype = ctypes.c_int32
+        replies.clear()
+        assert describe(reply, None) == 0 and len(replies) == 1
+        assert json.loads(replies[0]) == {'abi_version': 1, 'input_format': 'sparse-trie-differential-v4'}
+        gen_create = library.rift_generator_create_v1
+        gen_create.argtypes, gen_create.restype = create.argtypes, pointer
+        gen_fresh = library.rift_generator_fresh_input_v1
+        gen_fresh.argtypes, gen_fresh.restype = call.argtypes, ctypes.c_int32
+        gen_destroy = library.rift_generator_destroy_v1
+        gen_destroy.argtypes = [pointer]
+        gen_destroy.restype = None
+        payload = b'{"args":{}}'
+        replies.clear()
+        generator = gen_create(payload, len(payload), reply, None)
+        assert generator and not replies
+        try:
+            for seed in [0, 1, 123, 2**64 - 1]:
+                expected = invoke(handle, 'fresh-input', {**args, 'seed': seed})
+                payload = json.dumps({**args, 'seed': seed}).encode()
+                replies.clear()
+                assert gen_fresh(generator, payload, len(payload), reply, None) == 0
+                assert len(replies) == 1 and json.loads(replies[0]) == expected
+            replies.clear()
+            assert gen_fresh(generator, None, 1, reply, None) != 0
+            assert replies == [b'null request buffer']
+        finally:
+            gen_destroy(generator)
+
         count = invoke(handle, 'seed-inputs', args)['count']
         assert count == 72
         inputs = [invoke(handle, 'seed-inputs', {**args, 'index': i})['input'] for i in range(count)]
@@ -134,6 +166,9 @@ def main():
                 result = invoke(handle, 'execute', {'input': value, 'seed': index, 'out': out})
                 assert_workers_joined(load_threads)
                 assert result['finalized']
+                assert result['coverage_kind'] == 'code'
+                assert result['coverage_id'] == mapping['coverage_id']
+                assert result['coverage_size'] == mapping['coverage_size']
                 assert result['coverage'] == sorted(result['coverage'])
                 assert all(0 <= slot < result['coverage_size'] and 1 <= count <= 255
                            for slot, count in result['coverage'])

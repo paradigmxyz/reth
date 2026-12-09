@@ -21,6 +21,8 @@ use std::{
 #[expect(dead_code, reason = "The shared example also has a standalone main function.")]
 mod core;
 
+mod generator;
+mod generator_abi;
 mod input;
 
 struct Workload {
@@ -36,6 +38,7 @@ struct CounterSpan {
 #[derive(Default)]
 struct CounterRegistry {
     spans: Vec<CounterSpan>,
+    pcs: Vec<CounterSpan>,
     invalid: bool,
 }
 
@@ -49,7 +52,7 @@ const MAX_COVERAGE_SIZE: usize = 67_108_864;
 const MAX_COUNTER_SPANS: usize = 4096;
 static COUNTERS: [AtomicU8; MAX_COVERAGE_SIZE] = [const { AtomicU8::new(0) }; MAX_COVERAGE_SIZE];
 static NATIVE_COUNTERS: Mutex<CounterRegistry> =
-    Mutex::new(CounterRegistry { spans: Vec::new(), invalid: false });
+    Mutex::new(CounterRegistry { spans: Vec::new(), pcs: Vec::new(), invalid: false });
 static COVERAGE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static COVERAGE_THREADS: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
@@ -128,6 +131,7 @@ enum Request {
         donor: Option<String>,
         donor_path: Option<Vec<String>>,
     },
+    CoverageMap {},
     Execute {
         input: String,
         seed: u64,
@@ -154,7 +158,7 @@ impl Workload {
                 Some(_) => Err(Error::Invalid("seed index is out of range")),
             },
             Request::FreshInput { args: Empty {}, seed } => {
-                Ok(json!({"input": input::generated(mix(seed))?}))
+                Ok(json!({"input": generator::generate(seed)?}))
             }
             Request::MutationOperators { args: Empty {} } => Ok(input::operators()),
             Request::MutationSites { args: Empty {}, input, operator } => {
@@ -181,6 +185,10 @@ impl Workload {
                 };
                 Ok(Value::String(input::mutate(input, &operator, &path, seed, donor)?))
             }
+            Request::CoverageMap {} => NATIVE_COUNTERS
+                .lock()
+                .map_err(|_| Error::Invalid("native coverage registry is poisoned"))?
+                .source_map(),
             Request::Execute { input, seed: _execution_seed, out } => {
                 let input = input::parse(&input)?;
                 if !Path::new(&out).is_absolute() {
@@ -237,7 +245,7 @@ fn execution_result(
             // Native edges remain available even when the oracle exits before its report.
             return Ok(json!({
                 "coverage": coverage, "coverage_size": coverage_size, "coverage_id": native.id,
-                "coverage_threads": native.threads,
+                "coverage_threads": native.threads, "coverage_kind": "code",
                 "semantic_features": [],
                 "verdict": {"status": "difference", "details": failure.details},
                 "objective_signatures": [failure.signature], "duration_ns": duration,
@@ -281,7 +289,7 @@ fn execution_result(
     Ok(json!({
         "coverage": coverage, "coverage_size": coverage_size,
         "coverage_id": native.id,
-        "coverage_threads": native.threads,
+        "coverage_threads": native.threads, "coverage_kind": "code",
         "semantic_features": features,
         "verdict": {"status": "passed", "report": report},
         "objective_signatures": [], "duration_ns": duration,
@@ -465,6 +473,44 @@ unsafe extern "C" fn __sanitizer_cov_trace_pc_guard(guard: *mut u32) {
     }
 }
 
+/// Retains compiler-generated PC tables in the same constructor order as their guards.
+///
+/// # Safety
+/// Nonempty `start..end` must be one readable, aligned static allocation of PC/flag pairs.
+/// Registration finishes before any workload call and the allocation remains mapped.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __sanitizer_cov_pcs_init(start: *const usize, end: *const usize) {
+    let mut registry = match NATIVE_COUNTERS.lock() {
+        Ok(registry) => registry,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let Some(bytes) = end.addr().checked_sub(start.addr()) else {
+        registry.invalid = true;
+        return;
+    };
+    if bytes == 0 {
+        return;
+    }
+    if start.is_null() || !start.is_aligned() || bytes % (2 * size_of::<usize>()) != 0 {
+        registry.invalid = true;
+        return;
+    }
+    let len = bytes / (2 * size_of::<usize>());
+    if registry.pcs.iter().any(|span| span.start == start.addr() && span.len == len) {
+        return;
+    }
+    if len > MAX_COVERAGE_SIZE ||
+        registry.pcs.len() == MAX_COUNTER_SPANS ||
+        registry.pcs.iter().any(|span| {
+            start.addr() < span.start + span.len * 2 * size_of::<usize>() && end.addr() > span.start
+        })
+    {
+        registry.invalid = true;
+        return;
+    }
+    registry.pcs.push(CounterSpan { start: start.addr(), len });
+}
+
 impl CounterRegistry {
     /// Registers a constructor span, rejecting invalid geometry before dereferencing it.
     ///
@@ -503,6 +549,31 @@ impl CounterRegistry {
             unsafe { start.add(index).write((offset + index + 1) as u32) };
         }
         self.spans.push(CounterSpan { start: start.addr(), len });
+    }
+
+    /// Exposes exact runtime registration for preparation to prove against the retained ELF.
+    fn source_map(&self) -> Result<Value, Error> {
+        if self.invalid ||
+            self.spans.is_empty() ||
+            self.spans.len() != self.pcs.len() ||
+            self.spans.iter().zip(&self.pcs).any(|(guards, pcs)| guards.len != pcs.len)
+        {
+            return Err(Error::Invalid("native guard/PC registration does not match"));
+        }
+        let mut slots = Vec::new();
+        let mut spans = Vec::new();
+        for (guards, pcs) in self.spans.iter().zip(&self.pcs) {
+            spans.push(json!({"guards": guards.start, "pcs": pcs.start, "len": guards.len}));
+            for index in 0..pcs.len {
+                // SAFETY: The PC constructor registered a static, aligned PC/flag allocation.
+                let pair =
+                    unsafe { slice::from_raw_parts((pcs.start as *const usize).add(index * 2), 2) };
+                slots.push(json!([pair[0], pair[1]]));
+            }
+        }
+        let coverage = self.snapshot();
+        Ok(json!({"coverage_id": coverage.id, "coverage_size": coverage.counters.len(),
+                  "spans": spans, "pcs": slots}))
     }
 
     /// Resets a measurement while the registry is locked and all target tasks are joined.
@@ -597,6 +668,7 @@ mod tests {
         .unwrap();
         assert_eq!(result["objective_signatures"], json!(["root/mismatch"]));
         assert_eq!(result["verdict"]["status"], "difference");
+        assert_eq!(result["coverage_kind"], "code");
         assert_eq!(result["finalized"], true);
     }
 
@@ -661,6 +733,7 @@ mod tests {
         assert_eq!(many["coverage"], json!([[1, 1], [2, 255]]));
         assert_eq!(one["coverage_id"], many["coverage_id"]);
         assert_eq!(one["coverage_size"], 3);
+        assert_eq!(one["coverage_kind"], "code");
         assert_eq!(one["coverage_threads"], 2);
         assert_ne!(one["semantic_features"], many["semantic_features"]);
         let empty = execution_result(
@@ -798,8 +871,11 @@ mod tests {
             assert!(registry.invalid);
             assert!(registry.spans.is_empty());
         }
-        let mut registry =
-            CounterRegistry { spans: vec![CounterSpan { start: 4, len: 2 }], invalid: false };
+        let mut registry = CounterRegistry {
+            spans: vec![CounterSpan { start: 4, len: 2 }],
+            pcs: Vec::new(),
+            invalid: false,
+        };
         unsafe {
             registry.register(ptr::without_provenance_mut(8), ptr::without_provenance_mut(16));
         }
@@ -809,7 +885,7 @@ mod tests {
             (0..MAX_COUNTER_SPANS).map(|_| CounterSpan { start: 16, len: 0 }).collect(),
             vec![CounterSpan { start: 16, len: MAX_COVERAGE_SIZE }],
         ] {
-            let mut registry = CounterRegistry { spans, invalid: false };
+            let mut registry = CounterRegistry { spans, pcs: Vec::new(), invalid: false };
             let len = registry.spans.len();
             unsafe {
                 registry.register(ptr::without_provenance_mut(4), ptr::without_provenance_mut(8));
@@ -868,5 +944,33 @@ mod tests {
         assert_eq!(result["objective_signatures"], json!([]));
         assert!(!fresh.poisoned);
         NATIVE_COUNTERS.lock().unwrap().spans.truncate(span_count);
+    }
+
+    #[test]
+    fn source_map_rejects_missing_or_mismatched_pc_registration() {
+        let mut registry = CounterRegistry::default();
+        assert_eq!(
+            registry.source_map().unwrap_err().to_string(),
+            "native guard/PC registration does not match"
+        );
+        registry.spans.push(CounterSpan { start: 0, len: 2 });
+        registry.pcs.push(CounterSpan { start: 0, len: 1 });
+        assert_eq!(
+            registry.source_map().unwrap_err().to_string(),
+            "native guard/PC registration does not match"
+        );
+    }
+
+    #[test]
+    fn source_map_retains_pc_flags_and_slot_order() {
+        let pcs = [0x1234_usize, 1, 0x5678, 0];
+        let registry = CounterRegistry {
+            spans: vec![CounterSpan { start: 0, len: 2 }],
+            pcs: vec![CounterSpan { start: pcs.as_ptr().addr(), len: 2 }],
+            invalid: false,
+        };
+        let map = registry.source_map().unwrap();
+        assert_eq!(map["coverage_size"], 2);
+        assert_eq!(map["pcs"], json!([[0x1234, 1], [0x5678, 0]]));
     }
 }

@@ -121,14 +121,15 @@ the library from the target directory's `fuzz/` subdirectory and records the pro
 in `build-info.json`. A script-generated Cargo `RUSTC_WRAPPER`
 enables `--cfg reth_sparse_trie_coverage` and appends
 `-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=3
--Cllvm-args=-sanitizer-coverage-trace-pc-guard` only when compiling
+-Cllvm-args=-sanitizer-coverage-trace-pc-guard
+-Cllvm-args=-sanitizer-coverage-pc-table` only when compiling
 `reth_trie_sparse`, preserving all original compiler arguments. Other crates,
 including the adapter and core driver, stay uninstrumented to avoid coverage
 self-observation. Existing compiler wrappers and external SanCov flags are
 rejected. The target crate's optional `fuzz` Cargo feature disables expensive
 structural assertions and orphan-node checks. This workload must run those checks,
 so the wrapper rejects that feature and requires debug assertions on the target
-crate. The `fuzz` build profile does not enable the similarly named Cargo feature. That checker detects allocated trie nodes that are no longer
+crate. The `fuzz` build profile does not enable the similarly named Cargo feature. The orphan-node checker detects allocated trie nodes that are no longer
 reachable from the root. The independent `reth_sparse_trie_coverage` cfg enables the
 sparse-trie-specific coverage buckets. These classify node
 neighborhoods by depth, target nibble and neighboring branch pattern: 28672
@@ -186,6 +187,38 @@ Objectives are counted, not relabeled as calling-interface errors. A plain
 `cargo build` is intentionally insufficient: execution rejects absent native
 coverage instead of silently falling back to semantic counters.
 
+## Code coverage and autopilot
+
+Preparation enables LLVM SanCov PC tables alongside the existing native edge counters
+(guards). Each counter has a feedback-map slot; the PC table identifies the instrumented
+machine-code address for that slot. Every execution tells Rift `coverage_kind: "code"`;
+semantic features remain separate. The prepared session's `source_map` field identifies
+the slot-to-PC descriptor. Rift's `get_coverage` tool reads live counter hits and maps
+them to source without replaying the corpus.
+
+During preparation, `source_map.py` checks runtime guard and PC registration against the exact shared library's
+ELF sections, relocations and GNU build ID. It retains the descriptor, debug information,
+checkout and dependency source with path remaps. Missing matching Rust standard-library
+source is reported explicitly. Coverage measures instrumented sites and mapped source
+lines, not exhaustive executable-line or branch coverage.
+
+The workload also opts into generator swaps: replacing only the library that creates
+new inputs, while existing inputs still execute through the original library. Rift may change only
+`src/generator.rs`, under [POLICY.md](POLICY.md), then build a self-contained generator
+with `build-generator.sh`. Rift invokes that script with `RIFT_GENERATOR_OUT` (a new
+revision directory) and `RIFT_GENERATOR_INPUT_FORMAT=sparse-trie-differential-v4`; the
+script writes `generator.so` there without instrumenting or executing the target.
+Both the original workload and the initial generator use the same deterministic generation policy. The executor, input validation, mutations, initial
+corpus and verdicts stay fixed. Generator revisions keep input format
+`sparse-trie-differential-v4`. Rift publishes a replacement library by writing
+`execution/generator.json`, the generator manifest named by the session. Until that
+file exists, Rift uses the original workload's fresh-input method.
+
+Rift autopilot is the agent that revises this generator when coverage gains diminish.
+It can use the declared code coverage for plateau detection and inspect the live
+source map when preparing a generator revision. Updating the workload source does not retrofit
+an existing run: prepare a new session to get the new instrumentation and metadata.
+
 ## Native calling interface
 
 Rift retains the loaded library and one native handle (opaque state pointer)
@@ -204,7 +237,8 @@ They invoke the synchronous borrowed-buffer callback exactly once: status zero
 means a JSON result; nonzero means a UTF-8 diagnostic. The methods below either prepare inputs or execute them. Input-planning calls
 (`seed-inputs`, `fresh-input`, `mutation-operators`, `mutation-sites` and
 `mutate-input`) require `args: {}`. `execute` runs an input; `finish` acknowledges
-its retained result.
+its retained result. `coverage-map` accepts empty parameters and returns the registered
+guard/PC metadata used only during preparation.
 
 - `seed-inputs` returns the input count, or one input when given `index`.
   `fresh-input` deterministically derives an input from the host's random `seed`.
@@ -237,7 +271,7 @@ its retained result.
   poisons its handle, rejecting later calls. Native aborts, OOM, invalid C pointers and signals cannot
   be recovered by catching Rust unwinds.
 
-Coverage is LLVM SanCov **native edge coverage** in `reth_trie_sparse`, not a
+Coverage declares `coverage_kind: "code"` and is LLVM SanCov **native edge coverage** in `reth_trie_sparse`, not a
 proxy derived from scenario names or seeds. Its compiler constructor calls
 `__sanitizer_cov_trace_pc_guard_init` to assign stable slot IDs to static guards.
 The exported `__sanitizer_cov_trace_pc_guard` callback increments adapter-owned

@@ -38,7 +38,8 @@ class PrepareTests(unittest.TestCase):
         flags = ['--cfg', 'reth_sparse_trie_coverage',
                  '--check-cfg=cfg(reth_sparse_trie_coverage)',
                  '-Cpasses=sancov-module', '-Cllvm-args=-sanitizer-coverage-level=3',
-                 '-Cllvm-args=-sanitizer-coverage-trace-pc-guard']
+                 '-Cllvm-args=-sanitizer-coverage-trace-pc-guard',
+                 '-Cllvm-args=-sanitizer-coverage-pc-table']
         for crate in [['--crate-name', 'reth_trie_sparse'], ['--crate-name=reth_trie_sparse']]:
             for assertions in [['-C', 'debug-assertions=on'], ['-Cdebug-assertions=on'],
                                ['--codegen', 'debug-assertions=on'],
@@ -154,6 +155,11 @@ class PrepareTests(unittest.TestCase):
         (workload / 'smoke.py').write_text(
             'import pathlib, sys\n'
             'assert pathlib.Path(sys.argv[1]).read_bytes() == b"fuzz-library"\n')
+        (workload / 'source_map.py').write_text(
+            'import json, pathlib, sys\n'
+            'bundle = pathlib.Path(sys.argv[2])\n'
+            'assert (bundle / "libworkload.so").read_bytes() == b"fuzz-library"\n'
+            '(bundle / "source-map-config.json").write_text(json.dumps({"format":"sancov-pc-table-v1", "maps":"./source-maps.json"}))\n')
         (root / '.env').write_text('harmless untracked sentinel\n')
         (root / '.env').chmod(0o600)
         tools = temporary / 'fake tools'
@@ -171,7 +177,9 @@ elif name == 'rustc':
         print('debug_assertions\\nfeature="std"\\nreth_sparse_trie_coverage')
     # Other rustc calls simulate a successful native compilation.
 elif name == 'cargo':
-    if sys.argv[1:] == ['--version']:
+    if sys.argv[1:2] == ['metadata']:
+        print(json.dumps({'packages': []}))
+    elif sys.argv[1:] == ['--version']:
         print('cargo test-toolchain')
     else:
         pathlib.Path(os.environ['CARGO_ARGS']).write_text(json.dumps(sys.argv[1:]))
@@ -185,7 +193,8 @@ elif name == 'git':
     if sys.argv[3] == 'ls-files':
         sys.stdout.write('contrib/sparse-trie-differential/Cargo.toml\\0'
                          'contrib/sparse-trie-differential/prepare.sh\\0'
-                         'contrib/sparse-trie-differential/smoke.py\\0')
+                         'contrib/sparse-trie-differential/smoke.py\\0'
+                         'contrib/sparse-trie-differential/source_map.py\\0')
         for extra in json.loads(os.environ.get('EXTRA_TRACKED', '[]')):
             sys.stdout.write(extra + '\\0')
         if '--others' in sys.argv:
@@ -389,7 +398,8 @@ tarfile.TarFile.addfile = addfile
             self.assertEqual([member.name for member in members], [
                 'source/contrib/sparse-trie-differential/Cargo.toml',
                 'source/contrib/sparse-trie-differential/prepare.sh',
-                'source/contrib/sparse-trie-differential/smoke.py', 'source/link'])
+                'source/contrib/sparse-trie-differential/smoke.py',
+                'source/contrib/sparse-trie-differential/source_map.py', 'source/link'])
             self.assertEqual(members[0].mode, 0o600)
             self.assertEqual(archive.extractfile(members[0]).read(),
                              (workload / 'Cargo.toml').read_bytes())
@@ -423,6 +433,7 @@ tarfile.TarFile.addfile = addfile
             'rustc', '--locked', '--profile', 'fuzz', '--manifest-path',
             str(workload / 'Cargo.toml'), '--lib', '--',
             '-C', 'link-arg=-Wl,-rpath,$ORIGIN/lib', '-C', 'link-arg=-Wl,-Bsymbolic-functions',
+            '-C', 'link-arg=-Wl,--build-id=sha1',
         ])
         self.assertFalse((target_dir / 'release').exists())
         bundle = run_dir / 'execution'

@@ -144,7 +144,8 @@ if crate == 'reth_trie_sparse':
     args += ['--cfg', 'reth_sparse_trie_coverage',
              '--check-cfg=cfg(reth_sparse_trie_coverage)',
              '-Cpasses=sancov-module', '-Cllvm-args=-sanitizer-coverage-level=3',
-             '-Cllvm-args=-sanitizer-coverage-trace-pc-guard']
+             '-Cllvm-args=-sanitizer-coverage-trace-pc-guard',
+             '-Cllvm-args=-sanitizer-coverage-pc-table']
     # Ask rustc about the effective flags, including split/compact forms and overrides.
     # --print=cfg does not compile or emit artifacts. Never infer assertions from the
     # profile name: command-line/environment overrides can disable them.
@@ -186,9 +187,11 @@ else
     cargo_bin=$(command -v cargo)
 fi
 "$cargo_bin" rustc --locked --profile fuzz --manifest-path "$script_dir/Cargo.toml" --lib -- \
-    -C 'link-arg=-Wl,-rpath,$ORIGIN/lib' -C link-arg=-Wl,-Bsymbolic-functions
+    -C 'link-arg=-Wl,-rpath,$ORIGIN/lib' -C link-arg=-Wl,-Bsymbolic-functions -C link-arg=-Wl,--build-id=sha1
 python3 "$bundle/source-snapshot.py" "$root" check
 cp -- "$CARGO_TARGET_DIR/fuzz/libsparse_trie_differential_workload.so" "$bundle/libworkload.so"
+
+"$cargo_bin" metadata --locked --format-version 1 --manifest-path "$script_dir/Cargo.toml" > "$bundle/cargo-metadata.json"
 
 # Retain the native dependencies and exact source needed to inspect or rebuild this execution.
 python3 - "$bundle" "$root" <<'PY'
@@ -230,6 +233,8 @@ for line in linked.splitlines():
 result = subprocess.run([sys.executable, str(bundle / 'source-snapshot.py'), str(root), 'archive'])
 if result.returncode:
     raise SystemExit(result.returncode)
+subprocess.run([sys.executable, str(root / 'contrib/sparse-trie-differential/source_map.py'),
+                str(root), str(bundle), str(bundle / 'cargo-metadata.json')], check=True)
 source = json.loads((bundle / 'source-info.json').read_text())
 files = {str(p.relative_to(bundle)): hashlib.sha256(p.read_bytes()).hexdigest()
          for p in bundle.rglob('*') if p.is_file()}
@@ -242,6 +247,15 @@ provenance = {**source, 'profile': 'fuzz',
 PY
 python3 "$script_dir/smoke.py" "$bundle/libworkload.so"
 python3 "$bundle/source-snapshot.py" "$root" check
-printf '%s\n' '{"version":2,"library":"./libworkload.so","args":{},"search":{"max_seeds":0,"finalize_every":1,"corpus_injection_every":100}}' > "$bundle/fuzz-session.json"
+python3 - "$bundle" <<'PYSESSION'
+import json, pathlib, sys
+bundle = pathlib.Path(sys.argv[1])
+session = {'version': 2, 'library': './libworkload.so', 'args': {},
+           'search': {'max_seeds': 0, 'finalize_every': 1, 'corpus_injection_every': 100},
+           'source_map': json.loads((bundle / 'source-map-config.json').read_text()),
+           'generator': {'manifest': './generator.json', 'input_format': 'sparse-trie-differential-v4'}}
+# A missing manifest means the immutable workload remains the baseline until a revision is published.
+(bundle / 'fuzz-session.json').write_text(json.dumps(session, indent=2) + '\n')
+PYSESSION
 printf '%s\n' '{"version":2,"execution_bundle":"execution"}' > "$run_dir/fuzz-session.json"
 echo "Prepared native session: $run_dir/fuzz-session.json"

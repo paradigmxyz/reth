@@ -1,0 +1,1 @@
+{"files":["src/generator.rs"],"build":["/bin/bash","build-generator.sh"],"build_timeout_secs":1800}
