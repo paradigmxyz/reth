@@ -42,7 +42,7 @@ where
                 continue 'providers
             };
             let pool = pool.clone();
-            let stored = tokio::task::spawn_blocking(move || store_cells(&pool, reply));
+            let stored = tokio::task::spawn_blocking(move || SampleCells::store(&pool, reply));
             for SampleCells { hash, columns, added, pooled } in stored.await.unwrap_or_default() {
                 if added {
                     gained.insert(hash);
@@ -72,31 +72,33 @@ struct SampleCells {
     pooled: bool,
 }
 
-// Checks the cells of `reply` against the stored samples' proofs and adds them to the samples.
-// Skips samples whose cells fail the check.
-fn store_cells<P: TransactionPool>(pool: &P, reply: Cells) -> Vec<SampleCells> {
-    let Cells { hashes, cells, cell_mask } = reply;
-    let store = pool.blob_store();
-    let settings = EnvKzgSettings::Default.get();
-    hashes
-        .into_iter()
-        .zip(cells)
-        .enumerate()
-        .filter_map(|(index, (hash, cells))| {
-            let mask = BlobCellMask::new(cell_mask.mask_at(index)?);
-            let stored = store.get_cell_sidecar(hash).ok()??;
-            let cells = BlobTransactionCellSidecar::new(
-                stored.commitments().to_vec(),
-                stored.proofs().to_vec(),
-                cells,
-                mask,
-            )?;
-            let versioned_hashes = stored.versioned_hashes().collect::<Vec<_>>();
-            cells.validate(&versioned_hashes, settings).ok()?;
-            let added = pool.add_sample_cells(hash, cells);
-            Some(SampleCells { hash, columns: mask, added, pooled: pool.contains(&hash) })
-        })
-        .collect()
+impl SampleCells {
+    // Checks the cells of `reply` against the stored samples' proofs and adds them to the
+    // samples. Skips samples whose cells fail the check.
+    fn store<P: TransactionPool>(pool: &P, reply: Cells) -> Vec<Self> {
+        let Cells { hashes, cells, cell_mask } = reply;
+        let store = pool.blob_store();
+        let settings = EnvKzgSettings::Default.get();
+        hashes
+            .into_iter()
+            .zip(cells)
+            .enumerate()
+            .filter_map(|(index, (hash, cells))| {
+                let mask = BlobCellMask::new(cell_mask.mask_at(index)?);
+                let stored = store.get_cell_sidecar(hash).ok()??;
+                let cells = BlobTransactionCellSidecar::new(
+                    stored.commitments().to_vec(),
+                    stored.proofs().to_vec(),
+                    cells,
+                    mask,
+                )?;
+                let versioned_hashes = stored.versioned_hashes().collect::<Vec<_>>();
+                cells.validate(&versioned_hashes, settings).ok()?;
+                let added = pool.add_sample_cells(hash, cells);
+                Some(Self { hash, columns: mask, added, pooled: pool.contains(&hash) })
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
