@@ -309,6 +309,14 @@ mod tests {
         let invalid = vec![Cell::repeat_byte(1)];
         assert_eq!(verify(body_sender, invalid.clone()).unwrap_err(), Some(body_sender));
         assert_eq!(verify(PeerId::random(), invalid.clone()).unwrap_err(), None);
+        // Among other peers' valid cells, the body's sender is at fault for its own.
+        let mut unverified = UnverifiedBlobTx::default();
+        unverified.body(body_sender, tx.clone(), usize::MAX).unwrap();
+        unverified.cells(body_sender, kept, vec![Cell::repeat_byte(1); 2]).unwrap();
+        unverified
+            .cells(PeerId::random(), dropped, cells.matching_cells(dropped).unwrap())
+            .unwrap();
+        assert_eq!(unverified.verify(kept).unwrap_err(), Some(body_sender));
         // A body's sender that sent no cells isn't at fault for another peer's.
         let mut unverified = UnverifiedBlobTx::default();
         unverified.body(body_sender, tx, usize::MAX).unwrap();
