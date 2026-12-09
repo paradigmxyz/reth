@@ -2314,6 +2314,17 @@ mod tests {
                 gained,
             )
             .unwrap();
+            // Cells checked against other proofs, as after the sample was replaced, aren't merged.
+            let mut proofs = cells.proofs().to_vec();
+            proofs[0] = Bytes48::repeat_byte(9);
+            let replaced = BlobTransactionCellSidecar::new(
+                cells.commitments().to_vec(),
+                proofs,
+                added.cells().to_vec(),
+                gained,
+            )
+            .unwrap();
+            assert!(!pool.add_sample_cells(hash, replaced));
             assert!(pool.add_sample_cells(hash, added.clone()));
             assert!(!pool.add_sample_cells(hash, added.clone()));
             let columns = mask.union(gained);

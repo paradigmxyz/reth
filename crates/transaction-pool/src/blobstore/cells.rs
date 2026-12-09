@@ -62,13 +62,16 @@ pub(crate) fn to_full_sidecar(
 }
 
 // Adds the columns of `added` that `stored` lacks, both cells of the same transaction. Returns
-// `None` if they belong to other blobs or `added` brings no new column.
+// `None` if they belong to other blobs, were checked against other proofs, or bring no new column.
 pub(crate) fn add_columns(
     stored: &BlobTransactionCellSidecar,
     added: &BlobTransactionCellSidecar,
 ) -> Option<BlobTransactionCellSidecar> {
     let (kept, new) = (stored.mask(), added.mask().difference(stored.mask()));
-    if new.count() == 0 || stored.commitments() != added.commitments() {
+    if new.count() == 0 ||
+        stored.commitments() != added.commitments() ||
+        stored.proofs() != added.proofs()
+    {
         return None
     }
     let columns = kept.union(new);
