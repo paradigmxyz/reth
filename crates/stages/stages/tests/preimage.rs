@@ -68,7 +68,7 @@ const TEST_CREATE2_SALT: B256 = B256::with_last_byte(0x42);
 /// 1. Cross-batch pre-Cancun wipe writes plain slot keys into storage changesets.
 /// 2. The destroyed account's hashed storage is removed.
 /// 3. Preimage DB exists and is usable across multiple stage executions.
-/// 4. Post-Cancun execution removes the preimage DB directory.
+/// 4. Execution keeps the preimage DB until a Cancun state root has been verified.
 ///
 /// Verifies v2 selfdestruct handling across a pre-/post-Cancun boundary.
 ///
@@ -78,15 +78,14 @@ const TEST_CREATE2_SALT: B256 = B256::with_last_byte(0x42);
 /// 2. Run block 2 (pre-Cancun selfdestruct) and assert the account's hashed storage is empty and
 ///    its storage changesets contain all three slots as plain keys with their values before the
 ///    wipe.
-/// 3. Run block 3 (post-Cancun) and assert `preimage/` is removed, since this auxiliary DB is no
-///    longer needed after Cancun semantics are active.
+/// 3. Verify the first Cancun root before removing the preimage store on the next execution.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    // Build a 3-block scenario:
+    // Build a 4-block scenario:
     // - block 1/2 are pre-Cancun (selfdestruct still clears storage)
-    // - block 3 is post-Cancun (no storage-destroy semantics; preimage DB should be cleaned up)
+    // - blocks 3 and 4 are post-Cancun transfers.
     let scenario = setup_selfdestruct_scenario()?;
 
     let (pipeline_provider_factory, pipeline_genesis) =
@@ -150,21 +149,31 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
     drop(provider);
     let third_local_head =
         pipeline_provider_factory.sealed_header(2)?.expect("block 2 header should exist");
-    let mut pipeline = run_pipeline_range(
+    run_pipeline_range(
         pipeline_provider_factory.clone(),
-        create_file_client_from_blocks(scenario.blocks),
+        create_file_client_from_blocks(scenario.blocks[..3].to_vec()),
         third_local_head,
         3..=3,
         3,
     )
     .await?;
 
-    // Phase 3 (post-Cancun): execution path removes the now-unneeded preimage DB directory.
+    // Execution of the first Cancun block preceded verification of its root.
     let provider = pipeline_provider_factory.provider()?;
     assert_eq!(provider.last_block_number()?, 3, "pipeline should sync block 3");
-    assert!(!preimage_path.exists(), "preimage dir should be removed after post-Cancun execution");
+    assert!(preimage_path.exists(), "preimages must survive until the Cancun root is verified");
 
     drop(provider);
+    let mut pipeline = run_pipeline_range(
+        pipeline_provider_factory.clone(),
+        create_file_client_from_blocks(scenario.blocks),
+        pipeline_provider_factory.sealed_header(3)?.unwrap(),
+        4..=4,
+        4,
+    )
+    .await?;
+    assert!(!preimage_path.exists(), "the verified Cancun root makes cleanup safe");
+
     // Import recovery must restore even the slots that are absent at the Cancun tip but made
     // live again by reverting the selfdestruct.
     // A snapshot may contain a live slot without any retained plain key.
@@ -175,6 +184,7 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
         parent: BlockNumHash::new(1, rejected.parent_hash),
         rejected: rejected.hash(),
         no_state: false,
+        retained_history: None,
     };
     provider.write_import_recovery(&record)?;
     provider.tx_ref().put::<tables::HashedStorages>(
@@ -500,6 +510,15 @@ fn setup_selfdestruct_scenario() -> eyre::Result<SelfdestructScenario> {
                 Bytes::new(),
                 TxKind::Call(TEST_SELFDESTRUCT_BENEFICIARY),
                 21_000_u64,
+                U256::ONE,
+            ),
+            (
+                4,
+                48,
+                3,
+                Bytes::new(),
+                TxKind::Call(TEST_SELFDESTRUCT_BENEFICIARY),
+                21_000,
                 U256::ONE,
             ),
         ] {

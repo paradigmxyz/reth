@@ -12,10 +12,11 @@ use reth_db::{
     Database,
 };
 use reth_ethereum_cli::chainspec::chain_value_parser;
-use reth_ethereum_primitives::Block;
+use reth_ethereum_primitives::{Block, EthPrimitives};
 use reth_provider::{
     metadata::keys::{IMPORT_VALID_PREFIX, PIPELINE_UNWIND},
-    PipelineUnwind,
+    providers::StaticFileProvider,
+    PipelineUnwind, StaticFileSegment,
 };
 use std::{fs, path::Path, process::Command};
 
@@ -397,8 +398,26 @@ fn import_resumes_with_execution_behind() {
 fn import_recovers_across_cancun() {
     let dir = tempfile::tempdir().unwrap();
     let datadir = dir.path();
+    let config = datadir.join("prune.toml");
+    fs::write(&config, "[static_files.blocks_per_file]\nstorage_change_sets = 4\n[prune]\nminimum_pruning_distance = 2\n[prune.segments]\nstorage_history = { before = 36 }\n").unwrap();
+    let flags = ["--storage.v2=true", "--config", config.to_str().unwrap()];
     write_import_blocks(datadir, 41, |_| {});
-    assert_import(datadir, &[], 41, "41/41 blocks, 143/143 transactions");
+    assert_import(datadir, &flags, 41, "41/41 blocks, 143/143 transactions");
+
+    let genesis = Path::new(IMPORT_FIXTURE).join("genesis.json");
+    reth_ok(&[
+        "prune",
+        "--chain",
+        genesis.to_str().unwrap(),
+        "--datadir",
+        datadir.to_str().unwrap(),
+        "--config",
+        config.to_str().unwrap(),
+    ]);
+    let files =
+        StaticFileProvider::<EthPrimitives>::read_only(datadir.join("static_files")).unwrap();
+    assert_eq!(files.get_lowest_range_start(StaticFileSegment::StorageChangeSets), Some(36));
+    drop(files);
 
     // Block 42 activates Cancun. A bad root there must still be detected when 44 also fails.
     write_import_blocks(datadir, 44, |block| {
@@ -406,9 +425,9 @@ fn import_recovers_across_cancun() {
             block.header.state_root[0] ^= 1;
         }
     });
-    assert_import(datadir, &[], 41, "0/3 blocks, 0/11 transactions");
+    assert_import(datadir, &flags, 41, "0/3 blocks, 0/11 transactions");
     write_import_blocks(datadir, 44, |_| {});
-    assert_import(datadir, &[], 44, "3/3 blocks, 11/11 transactions");
+    assert_import(datadir, &flags, 44, "3/3 blocks, 11/11 transactions");
 }
 
 #[test]
@@ -502,6 +521,28 @@ fn import_unwind_resumes_on_node_startup() {
 
     write_import_blocks(datadir, 44, |_| {});
     assert_import(datadir, &[], 44, "1/1 blocks, 3/3 transactions");
+}
+
+#[test]
+fn import_pruned_v1_keeps_receipts_in_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path();
+    let config = datadir.join("prune.toml");
+    fs::write(&config, "[prune.segments]\nreceipts = { distance = 10064 }\n").unwrap();
+    let flags = ["--storage.v2=false", "--config", config.to_str().unwrap()];
+    write_import_blocks(datadir, 20, |block| {
+        if matches!(block.header.number, 18 | 20) {
+            block.header.state_root[0] ^= 1;
+        }
+    });
+    assert_import(datadir, &flags, 17, "17/20 blocks, 58/68 transactions");
+    let files =
+        StaticFileProvider::<EthPrimitives>::read_only(datadir.join("static_files")).unwrap();
+    assert_eq!(files.get_highest_static_files().receipts, Some(0));
+    assert_eq!(files.get_highest_static_file_tx(StaticFileSegment::Receipts), None);
+    drop(files);
+    write_import_blocks(datadir, 20, |_| {});
+    assert_import(datadir, &flags, 20, "3/3 blocks, 10/10 transactions");
 }
 
 #[test]

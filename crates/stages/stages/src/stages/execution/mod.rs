@@ -16,9 +16,9 @@ use reth_primitives_traits::{format_gas_throughput, BlockBody, NodePrimitives};
 use reth_provider::{
     providers::{StaticFileProvider, StaticFileWriter},
     BlockReader, DBProvider, EitherWriter, ExecutionOutcome, HashedPostStateProvider,
-    HeaderProvider, LatestStateProviderRef, OriginalValuesKnown, ProviderError, StateProvider,
-    StateWriteConfig, StateWriter, StaticFileProviderFactory, StatsReader, StoragePath,
-    StorageSettingsCache, TransactionVariant,
+    HeaderProvider, LatestStateProviderRef, OriginalValuesKnown, ProviderError,
+    StageCheckpointReader, StateProvider, StateWriteConfig, StateWriter, StaticFileProviderFactory,
+    StatsReader, StoragePath, StorageSettingsCache, TransactionVariant,
 };
 use reth_stages_api::{
     BlockErrorKind, CheckpointBlockRange, EntitiesCheckpoint, ExecInput, ExecOutput,
@@ -321,6 +321,7 @@ where
             Primitives: NodePrimitives<BlockHeader: reth_db_api::table::Value>,
         > + StatsReader
         + StateWriter<Receipt = <E::Primitives as NodePrimitives>::Receipt>
+        + StageCheckpointReader
         + StorageSettingsCache
         + StoragePath
         + ChainSpecProvider<ChainSpec: EthereumHardforks>,
@@ -538,8 +539,12 @@ where
                     exex_state = Some(state.clone());
                 }
                 slot_preimages::inject_plain_wipe_slots(&path, provider, &mut state)?;
-            } else if path.exists() {
-                // Post-Cancun: no more self-destructs, preimage db is no longer needed.
+            } else if path.exists() &&
+                let Some(verified) = provider.get_stage_checkpoint(StageId::MerkleExecute)? &&
+                let Some(header) = provider.header_by_number(verified.block_number)? &&
+                provider.chain_spec().is_cancun_active_at_timestamp(header.timestamp())
+            {
+                // A rejected Cancun batch may still need to rewind to pre-Cancun state.
                 let _ = std::fs::remove_dir_all(&path);
             }
         }

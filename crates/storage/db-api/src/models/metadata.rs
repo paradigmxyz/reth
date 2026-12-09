@@ -4,6 +4,7 @@ use alloc::{string::String, vec::Vec};
 use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
 use reth_codecs::{add_arbitrary_tests, Compact};
+use reth_stages_types::CheckpointBlockRange;
 use serde::{Deserialize, Serialize};
 
 /// Storage configuration settings for this node.
@@ -124,4 +125,8 @@ pub struct ImportRecovery {
     pub rejected: B256,
     /// Whether the original import skipped state-dependent stages.
     pub no_state: bool,
+    /// Blocks whose Execution writes retained both account and storage changesets in this chunk.
+    /// An absent range gives recovery no exemption from configured history distances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_history: Option<CheckpointBlockRange>,
 }

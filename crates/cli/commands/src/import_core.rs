@@ -103,7 +103,7 @@ where
     let mut reader = ChunkedFileReader::new(path, import_config.chunk_len).await?;
 
     let static_file_producer =
-        StaticFileProducer::new(provider_factory.clone(), PruneModes::default());
+        StaticFileProducer::new(provider_factory.clone(), config.prune.segments.clone());
 
     let build_pipeline = |file_client, no_state| {
         build_import_pipeline_impl(

@@ -1,7 +1,7 @@
 mod ctrl;
 mod event;
 pub use crate::pipeline::ctrl::ControlFlow;
-use crate::{PipelineTarget, StageCheckpoint, StageId};
+use crate::{CheckpointBlockRange, PipelineTarget, StageCheckpoint, StageId};
 use alloy_eips::{eip1898::BlockWithParent, BlockNumHash};
 use alloy_primitives::{BlockNumber, B256};
 pub use event::*;
@@ -283,7 +283,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     /// the pipeline (for example the `Finish` stage). Or [`ControlFlow::Unwind`] of the stage
     /// that caused the unwind.
     pub async fn run_loop(&mut self) -> Result<ControlFlow, PipelineError> {
-        self.run_loop_until(None, false).await
+        self.run_loop_until(None, PipelinePass::Sync).await
     }
 
     /// Runs one pipeline pass through `last_stage`, including that stage.
@@ -318,21 +318,24 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             None => {}
         }
 
-        self.run_loop_until(Some(last_stage), false).await
+        self.run_loop_until(Some(last_stage), PipelinePass::Sync).await
     }
 
     /// Imports a file chunk up to the pipeline's configured limit. On rejection, records the
     /// candidate prefix before recovery and returns an unwind to the earliest rejected block's
     /// parent.
     pub async fn import_chunk(&mut self) -> Result<ControlFlow, PipelineError> {
-        let block = match self.run_loop_until(None, true).await {
-            Err(PipelineError::Stage(StageError::Block { block, .. })) => block,
-            result => return result,
-        };
+        let mut retained_history = None;
+        let block =
+            match self.run_loop_until(None, PipelinePass::Import(&mut retained_history)).await {
+                Err(PipelineError::Stage(StageError::Block { block, .. })) => block,
+                result => return result,
+            };
         let record = ImportRecovery {
             parent: BlockNumHash::new(block.block.number.saturating_sub(1), block.parent),
             rejected: block.block.hash,
             no_state: !self.stages.iter().any(|stage| stage.id() == StageId::Execution),
+            retained_history,
         };
         let provider = self.provider_factory.database_provider_rw()?;
         provider.write_import_recovery(&record)?;
@@ -345,18 +348,18 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     async fn run_loop_until(
         &mut self,
         last_stage: Option<StageId>,
-        return_bad_block: bool,
+        pass: PipelinePass<'_>,
     ) -> Result<ControlFlow, PipelineError> {
         self.resume_unwind()?;
         self.move_to_static_files()?;
-        self.run_stages(last_stage, self.max_block, return_bad_block).await
+        self.run_stages(last_stage, self.max_block, pass).await
     }
 
     async fn run_stages(
         &mut self,
         last_stage: Option<StageId>,
         max_block: Option<BlockNumber>,
-        return_bad_block: bool,
+        mut pass: PipelinePass<'_>,
     ) -> Result<ControlFlow, PipelineError> {
         let mut previous_stage = None;
         for stage_index in 0..self.stages.len() {
@@ -365,12 +368,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
 
             trace!(target: "sync::pipeline", stage = %stage_id, "Executing stage");
             let next = self
-                .execute_stage_to_completion(
-                    previous_stage,
-                    stage_index,
-                    max_block,
-                    return_bad_block,
-                )
+                .execute_stage_to_completion(previous_stage, stage_index, max_block, &mut pass)
                 .await?;
 
             trace!(target: "sync::pipeline", stage = %stage_id, ?next, "Completed stage");
@@ -458,7 +456,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 stages: self.stages.iter().map(|stage| stage.id().to_string()).collect(),
                 bad_block,
             },
-            false,
+            None,
         )
     }
 
@@ -478,7 +476,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
 
     async fn finish_import_prefix(
         &mut self,
-        record: ImportRecovery,
+        mut record: ImportRecovery,
     ) -> Result<Option<(Box<BlockWithParent>, BlockErrorKind)>, PipelineError> {
         let parent = record.parent.number;
         let mut earlier = None;
@@ -498,13 +496,13 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             // A retried single-block pass can finish hashing its executed block in place.
             // Rewind a batch ahead of it without losing ancestors from earlier files.
             if execution > base.saturating_add(1).min(parent) {
-                self.unwind_import_stages(base, parent + 1, true)?;
+                self.unwind_import_stages(&record, base, parent + 1, true)?;
             }
 
             // Verify each intermediate root before indexing or pruning the retained prefix.
             for height in base + 1..=parent {
                 if let Some((block, error)) =
-                    self.replay_import_to(height, Some(StageId::MerkleExecute)).await?
+                    self.replay_import_to(&mut record, height, Some(StageId::MerkleExecute)).await?
                 {
                     bad = block.block.number;
                     earlier = Some((block, error));
@@ -513,17 +511,20 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             }
         }
 
-        // Migrate v1 receipts once after replay. Finish the retained stages before the
-        // unwind can remove the candidate parent needed to resume an interrupted import.
-        self.move_to_static_files()?;
-        while let Some((block, error)) = self.replay_import_to(bad.saturating_sub(1), None).await? {
+        // Finish the retained stages before the unwind can remove the candidate parent
+        // needed to resume an interrupted import.
+        while let Some((block, error)) =
+            self.replay_import_to(&mut record, bad.saturating_sub(1), None).await?
+        {
             if block.block.number >= bad {
                 return Err(StageError::Block { block, error }.into())
             }
             bad = block.block.number;
             earlier = Some((block, error));
         }
-        self.unwind_import_stages(bad.saturating_sub(1), bad, false)?;
+        self.unwind_import_stages(&record, bad.saturating_sub(1), bad, false)?;
+        // Execution may have reached an intermediate block whose root failed verification.
+        self.move_to_static_files()?;
         self.clear_import_prefix()?;
         Ok(earlier)
     }
@@ -536,10 +537,11 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
 
     async fn replay_import_to(
         &mut self,
+        record: &mut ImportRecovery,
         height: BlockNumber,
         last_stage: Option<StageId>,
     ) -> Result<Option<(Box<BlockWithParent>, BlockErrorKind)>, PipelineError> {
-        match self.run_stages(last_stage, Some(height), true).await {
+        match self.run_stages(last_stage, Some(height), PipelinePass::Replay(record)).await {
             Err(PipelineError::Stage(StageError::Block { block, error })) => {
                 Ok(Some((block, error)))
             }
@@ -552,6 +554,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     // Keep downloaded ancestors while replaying. Once verified, unwind every enabled stage.
     fn unwind_import_stages(
         &mut self,
+        record: &ImportRecovery,
         to: BlockNumber,
         bad: BlockNumber,
         state_only: bool,
@@ -568,7 +571,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                     .collect(),
                 bad_block: Some(bad),
             },
-            true,
+            Some(record),
         )
     }
 
@@ -579,7 +582,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             // This intent was validated before it was recorded. Only resume import-specific
             // work when its owning prefix record is still present.
             let import = if let Some(bad) = unwind.bad_block {
-                self.provider_factory.import_recovery()?.is_some_and(|record| {
+                self.provider_factory.import_recovery()?.filter(|record| {
                     !record.no_state &&
                         bad.checked_sub(1).is_some_and(|parent| {
                             (parent == record.parent.number && unwind.target <= parent) ||
@@ -587,14 +590,18 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                         })
                 })
             } else {
-                false
+                None
             };
-            self.unwind_stages(unwind, import)?;
+            self.unwind_stages(unwind, import.as_ref())?;
         }
         Ok(())
     }
 
-    fn unwind_stages(&mut self, unwind: PipelineUnwind, import: bool) -> Result<(), PipelineError> {
+    fn unwind_stages(
+        &mut self,
+        unwind: PipelineUnwind,
+        import: Option<&ImportRecovery>,
+    ) -> Result<(), PipelineError> {
         // Validate the entire scope before committing anything. A different pipeline must not
         // silently clear work belonging to a disabled or custom stage.
         for id in &unwind.stages {
@@ -614,18 +621,28 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             let provider = self.provider_factory.provider()?;
             // Prefix validation retains its reverts. Ordinary execution can prune using the
             // forward target even when its committed checkpoint is behind the headers.
-            let tip = if import &&
+            let (tip, retained) = if let Some(record) = import &&
                 unwind.stages.iter().any(|id| id == StageId::Execution.as_str()) &&
                 let Some(checkpoint) = provider.get_stage_checkpoint(StageId::Execution)?
             {
-                checkpoint.block_number
+                let tip = checkpoint.block_number;
+                if tip <= to ||
+                    record.retained_history.is_some_and(|range| {
+                        to >= range.from.saturating_sub(1) && tip <= range.to
+                    })
+                {
+                    (tip, true)
+                } else {
+                    (tip.max(provider.last_block_number()?), false)
+                }
             } else {
-                provider.last_block_number()?
+                (provider.last_block_number()?, false)
             };
-            provider.prune_modes_ref().ensure_unwind_target_unpruned(
+            provider.prune_modes_ref().ensure_unwind_target_with_retained_history(
                 tip,
                 to,
                 &provider.get_prune_checkpoints()?,
+                retained,
             )?;
         }
 
@@ -642,7 +659,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 let checkpoint = provider_rw.get_stage_checkpoint(stage_id)?.unwrap_or_default();
                 if checkpoint.block_number > to {
                     let input = UnwindInput { checkpoint, unwind_to: to, bad_block };
-                    let result = if import {
+                    let result = if import.is_some() {
                         stage.validate_import_unwind(&provider_rw, input)
                     } else {
                         stage.validate_unwind(&provider_rw, input)
@@ -774,8 +791,9 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         previous_stage: Option<BlockNumber>,
         stage_index: usize,
         max_block: Option<BlockNumber>,
-        return_bad_block: bool,
+        pass: &mut PipelinePass<'_>,
     ) -> Result<ControlFlow, PipelineError> {
+        let return_bad_block = !matches!(pass, PipelinePass::Sync);
         let total_stages = self.stages.len();
 
         let stage_id = self.stage(stage_index).id();
@@ -848,6 +866,13 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
 
             match self.stage(stage_index).execute(&provider_rw, exec_input) {
                 Ok(out @ ExecOutput { checkpoint, done }) => {
+                    if stage_id == StageId::Execution {
+                        pass.record_execution(
+                            &provider_rw,
+                            prev_checkpoint.unwrap_or_default().block_number,
+                            checkpoint.block_number,
+                        )?;
+                    }
                     // Update stage checkpoint.
                     provider_rw.save_stage_checkpoint(stage_id, checkpoint)?;
 
@@ -1020,6 +1045,47 @@ impl<N: ProviderNodeTypes> std::fmt::Debug for Pipeline<N> {
             .field("event_sender", &self.event_sender)
             .field("fail_on_unwind", &self.fail_on_unwind)
             .finish()
+    }
+}
+
+/// Only import passes retain execution changesets and return rejected blocks before unwinding.
+enum PipelinePass<'a> {
+    Sync,
+    Import(&'a mut Option<CheckpointBlockRange>),
+    Replay(&'a mut ImportRecovery),
+}
+
+impl PipelinePass<'_> {
+    fn record_execution(
+        &mut self,
+        provider: &impl MetadataWriter,
+        previous: BlockNumber,
+        tip: BlockNumber,
+    ) -> Result<(), ProviderError> {
+        let history = match self {
+            Self::Sync => return Ok(()),
+            Self::Import(history) => &mut **history,
+            Self::Replay(record) => &mut record.retained_history,
+        };
+        if tip <= previous {
+            return Ok(())
+        }
+
+        let mut written = CheckpointBlockRange { from: previous + 1, to: tip };
+        if let Some(old) = history &&
+            old.to >= previous &&
+            old.from.saturating_sub(1) <= tip
+        {
+            written.from = written.from.min(old.from);
+            written.to = written.to.max(old.to);
+        }
+        // Publish new replay coverage in the same transaction as its Execution checkpoint.
+        if history.replace(written) != Some(written) &&
+            let Self::Replay(record) = self
+        {
+            provider.write_import_recovery(record)?;
+        }
+        Ok(())
     }
 }
 
@@ -1516,7 +1582,7 @@ mod tests {
                 StaticFileProducer::new(provider_factory.clone(), PruneModes::default()),
             );
         assert_matches!(
-            pipeline.run_loop_until(None, true).await,
+            pipeline.run_loop_until(None, PipelinePass::Import(&mut None)).await,
             Err(PipelineError::Stage(StageError::Block {
                 block, error: BlockErrorKind::Validation(ConsensusError::BaseFeeMissing),
             })) if block.block.number == 5
@@ -1802,6 +1868,7 @@ mod tests {
                 parent: BlockNumHash::new(3, B256::repeat_byte(3)),
                 rejected: B256::repeat_byte(4),
                 no_state: false,
+                retained_history: None,
             })
             .unwrap();
         provider.commit().unwrap();
@@ -1900,7 +1967,24 @@ mod tests {
                 }
             ))
         );
-        pipeline.unwind_import_stages(1, 3, true).unwrap();
+        let mut record = ImportRecovery {
+            parent: BlockNumHash::new(2, factory.block_hash(2).unwrap().unwrap()),
+            rejected: factory.block_hash(3).unwrap().unwrap(),
+            no_state: false,
+            retained_history: None,
+        };
+        assert_matches!(
+            pipeline.unwind_import_stages(&record, 1, 3, true),
+            Err(PipelineError::UnwindTargetPruned(
+                UnwindTargetPrunedError::TargetBeyondHistoryLimit {
+                    latest_block: 4,
+                    target_block: 1,
+                    ..
+                }
+            ))
+        );
+        record.retained_history = Some((1..=2).into());
+        pipeline.unwind_import_stages(&record, 1, 3, true).unwrap();
 
         let provider = factory.database_provider_rw().unwrap();
         assert_eq!(
@@ -1912,7 +1996,7 @@ mod tests {
             .unwrap();
         provider.commit().unwrap();
         assert_matches!(
-            pipeline.unwind_import_stages(0, 2, true),
+            pipeline.unwind_import_stages(&record, 0, 2, true),
             Err(PipelineError::UnwindTargetPruned(
                 UnwindTargetPrunedError::TargetBelowPrunedHistory {
                     target_block: 0,
@@ -1921,5 +2005,71 @@ mod tests {
                 }
             ))
         );
+    }
+
+    #[test]
+    fn import_unwind_requires_retained_history_across_the_distance_limit() {
+        let factory = create_test_provider_factory().with_prune_modes(PruneModes {
+            account_history: Some(PruneMode::Distance(2)),
+            storage_history: Some(PruneMode::Distance(2)),
+            ..Default::default()
+        });
+        let provider = factory.database_provider_rw().unwrap();
+        provider.save_stage_checkpoint(StageId::Execution, StageCheckpoint::new(4)).unwrap();
+        provider
+            .write_pipeline_unwind(Some(&PipelineUnwind {
+                target: 1,
+                stages: vec![StageId::Execution.to_string()],
+                bad_block: Some(5),
+            }))
+            .unwrap();
+        provider.commit().unwrap();
+        let mut pipeline = Pipeline::builder()
+            .add_stage(
+                TestStage::new(StageId::Execution)
+                    .add_unwind(Ok(UnwindOutput { checkpoint: StageCheckpoint::new(1) })),
+            )
+            .build(
+                factory.clone(),
+                StaticFileProducer::new(factory.clone(), PruneModes::default()),
+            );
+
+        for range in [None, Some(3..=4), Some(2..=3), Some(2..=4)] {
+            let complete = range == Some(2..=4);
+            let provider = factory.database_provider_rw().unwrap();
+            provider
+                .write_import_recovery(&ImportRecovery {
+                    parent: BlockNumHash::new(4, B256::ZERO),
+                    rejected: B256::repeat_byte(5),
+                    no_state: false,
+                    retained_history: range.map(Into::into),
+                })
+                .unwrap();
+            provider.commit().unwrap();
+            if complete {
+                pipeline.resume_unwind().unwrap();
+            } else {
+                assert_matches!(
+                    pipeline.resume_unwind(),
+                    Err(PipelineError::UnwindTargetPruned(
+                        UnwindTargetPrunedError::TargetBeyondHistoryLimit {
+                            latest_block: 4,
+                            target_block: 1,
+                            limit: 2,
+                            ..
+                        }
+                    ))
+                );
+                assert_eq!(
+                    factory.get_stage_checkpoint(StageId::Execution).unwrap().unwrap().block_number,
+                    4
+                );
+            }
+        }
+        assert_eq!(
+            factory.get_stage_checkpoint(StageId::Execution).unwrap().unwrap().block_number,
+            1
+        );
+        assert!(factory.pipeline_unwind().unwrap().is_none());
     }
 }
