@@ -228,11 +228,11 @@ mod tests {
     }
 
     #[test]
-    fn validation_respects_the_devnet_three_gas_cap() {
+    fn validation_respects_the_devnet_verify_gas_cap() {
         let mut transaction = tx(vec![frame(FrameMode::Verify, 3, sender())]);
-        transaction.frames[0].limits.execution = 300_000;
+        transaction.frames[0].limits.execution = 100_000;
         assert!(FrameValidationPolicy::new(&transaction).is_ok());
-        transaction.frames[0].limits.execution = 300_001;
+        transaction.frames[0].limits.execution = 100_001;
         assert_eq!(
             FrameValidationPolicy::new(&transaction),
             Err("verification gas budget exceeded")

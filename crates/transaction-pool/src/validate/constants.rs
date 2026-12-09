@@ -13,5 +13,5 @@ pub const DEFAULT_MAX_TX_INPUT_BYTES: usize = 4 * TX_SLOT_BYTE_SIZE; // 128KB
 
 /// Maximum validation-prefix execution gas admitted by the Bogota devnet public pool.
 ///
-/// This devnet raises EIP-8141's current 100,000-gas public-mempool policy to 300,000.
-pub(super) const MAX_VERIFY_GAS: u64 = 300_000;
+/// This devnet follows EIP-8141's 100,000-gas public-mempool policy.
+pub(super) const MAX_VERIFY_GAS: u64 = 100_000;
