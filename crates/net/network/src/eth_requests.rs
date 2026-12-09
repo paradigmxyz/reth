@@ -2320,7 +2320,12 @@ mod tests {
                 vec![(Vec::new(), empty_account), (vec![slot], slot_account)],
                 vec![Vec::new(), Vec::new(), vec![served_slot.clone()]],
             ),
-            (vec![slot_account; 3], 100, vec![(vec![slot], slot_account)], vec![vec![served_slot]]),
+            (
+                vec![slot_account; 3],
+                160,
+                vec![(vec![slot], slot_account)],
+                vec![vec![served_slot]; 2],
+            ),
         ] {
             let before = provider.snap_storage_range_requests().len();
             for (slots, _) in &lookups {
