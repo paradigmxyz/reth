@@ -55,11 +55,8 @@ reth-prune-types.workspace = true
 alloy-primitives = { workspace = true, features = ["getrandom"] }
 alloy-consensus.workspace = true
 
-serde_json.workspace = true
 tempfile.workspace = true
 parking_lot.workspace = true
-
-serde.workspace = true
 
 arbitrary = { workspace = true, features = ["derive"] }
 proptest.workspace = true
