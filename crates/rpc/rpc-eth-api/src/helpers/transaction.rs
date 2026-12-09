@@ -154,7 +154,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
         async move {
             let mut stream = this.provider().canonical_state_stream();
             let hash = EthTransactions::send_raw_transaction(&this, tx).await?;
-            tokio::time::timeout(timeout_duration, async {
+            reth_concurrency::_async::time::timeout(timeout_duration, async {
                 while let Some(notification) = stream.next().await {
                     let chain = notification.committed();
                     if let Some((block, tx, receipt, all_receipts)) =

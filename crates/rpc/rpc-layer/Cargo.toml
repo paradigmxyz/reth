@@ -11,6 +11,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 alloy-json-rpc.workspace = true
 alloy-rpc-types-engine = { workspace = true, features = ["jwt-aws-lc-rs", "serde"] }
 
@@ -24,6 +25,7 @@ tower-http = { workspace = true, features = ["compression-br", "compression-defl
 tracing.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 bytes.workspace = true
 http-body = "1"
 reqwest.workspace = true
@@ -33,3 +35,10 @@ jsonrpsee = { workspace = true, features = ["server"] }
 flate2.workspace = true
 brotli.workspace = true
 zstd.workspace = true
+
+[features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "jsonrpsee-server/fuzz",
+    "jsonrpsee/fuzz",
+]

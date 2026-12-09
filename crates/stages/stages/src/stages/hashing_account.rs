@@ -371,7 +371,7 @@ mod tests {
 
     stage_test_suite_ext!(AccountHashingTestRunner, account_hashing);
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_clean_account_hashing() {
         let (previous_stage, stage_progress) = (20, 10);
         // Set up the runner

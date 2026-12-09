@@ -135,7 +135,7 @@ mod tests {
         )
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn cancelled_snapshot_cannot_be_restored() {
         let mut factory = MockTransactionFactory::default();
         let tx = transaction(&mut factory, Address::repeat_byte(1), B256::repeat_byte(1), 0);
@@ -149,7 +149,7 @@ mod tests {
         assert!(queue.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn replacing_sender_cancels_stale_snapshot() {
         let mut factory = MockTransactionFactory::default();
         let sender = Address::repeat_byte(2);
@@ -167,7 +167,7 @@ mod tests {
         assert!(queue.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn identical_hash_with_new_arc_cannot_be_taken_via_stale_arc() {
         let mut factory = MockTransactionFactory::default();
         let sender = Address::repeat_byte(3);
@@ -183,7 +183,7 @@ mod tests {
         assert!(queue.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn successful_take_removes_transaction_once() {
         let mut factory = MockTransactionFactory::default();
         let tx = transaction(&mut factory, Address::repeat_byte(4), B256::repeat_byte(4), 0);
@@ -195,7 +195,7 @@ mod tests {
         assert!(queue.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn retry_queue_limits_cancel_oldest_snapshots() {
         let mut factory = MockTransactionFactory::default();
         let mut first = transaction(&mut factory, Address::repeat_byte(1), B256::repeat_byte(1), 0);

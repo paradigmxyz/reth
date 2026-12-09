@@ -2533,7 +2533,7 @@ mod tests {
         assert_eq!(pooled_tx.cost, U256::from(100) + U256::from(10 * 1000));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_eth_pooled_transaction_new_eip4844() {
         // Create an EIP-4844 transaction with specific parameters
         let tx = EthereumTxEnvelope::Eip4844(
@@ -2636,7 +2636,7 @@ mod tests {
         assert!(size_limit_2mb.exceeds(3 * 1024 * 1024));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn pooled_consensus_conversion_preserves_transactions_and_sidecars() {
         let sender = Address::repeat_byte(0x41);
         let frame = TxEip8141 {
@@ -2704,7 +2704,7 @@ mod tests {
         assert!(EthPooledTransaction::try_from_blob(pooled.into_consensus(), wrong).is_none());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn eth72_announced_transactions_are_served() {
         let blob_tx = |sidecar: BlobTransactionSidecarVariant| {
             PooledTransactionVariant::Eip4844(
@@ -2766,7 +2766,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn blob_transaction_fetched_as_cells_keeps_the_size_with_blobs() {
         let full = BlobTransactionSidecarEip7594::try_from_blobs(vec![Blob::default(); 2]).unwrap();
         let cells =

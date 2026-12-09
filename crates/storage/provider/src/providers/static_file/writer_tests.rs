@@ -138,7 +138,7 @@ mod tests {
 
     // ==================== APPEND CRASH SCENARIOS ====================
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_append_crash_partial_sidecar_record() {
         // SCENARIO: Crash mid-write of a 16-byte sidecar record.
         // State after crash: Sidecar has N complete records + partial bytes.
@@ -173,7 +173,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_append_crash_sidecar_synced_header_not_committed() {
         // SCENARIO: Sidecar was synced with new blocks, but header commit crashed.
         // State after crash: Sidecar has more blocks than header claims.
@@ -202,7 +202,7 @@ mod tests {
         assert_eq!(get_header_block_count(&provider, 0), 5);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_append_crash_sidecar_ahead_of_nippy_offsets() {
         // APPEND CP2: After data sync, before offsets sync.
         // SCENARIO: Sidecar was synced first (has new blocks), data file has new rows,
@@ -240,7 +240,7 @@ mod tests {
         assert_eq!(get_nippy_row_count(&provider, 0), 15);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_append_clean_no_crash() {
         // BASELINE: Normal append with no crash.
         // All three sources should be in sync.
@@ -267,7 +267,7 @@ mod tests {
 
     // ==================== PRUNE CRASH SCENARIOS ====================
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_crash_sidecar_truncated_header_stale() {
         // SCENARIO: Prune truncated sidecar but crashed before header commit.
         // State after crash: Sidecar has fewer blocks than header claims.
@@ -301,7 +301,7 @@ mod tests {
         assert_eq!(get_header_block_count(&provider, 0), 7);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_crash_sidecar_offsets_past_nippy_rows() {
         // SCENARIO: NippyJar was pruned but sidecar wasn't truncated.
         // State after crash: Sidecar has offsets pointing past actual NippyJar rows.
@@ -332,7 +332,7 @@ mod tests {
         assert_eq!(get_header_block_count(&provider, 0), 10);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_crash_nippy_offsets_truncated_data_stale() {
         // PRUNE CP1-3: Tests healing when sidecar has offsets past NippyJar.rows().
         // NippyJar heals internally, then changeset healing validates against rows().
@@ -377,7 +377,7 @@ mod tests {
         assert_eq!(get_nippy_row_count(&provider, 0), actual_rows, "NippyJar rows unchanged");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_crash_sidecar_truncate_not_synced() {
         // PRUNE CP6: Sidecar truncated but not synced (power loss could resurrect old length).
         // SCENARIO: We pruned from 10 to 7 blocks. Header was updated to 7.
@@ -444,7 +444,7 @@ mod tests {
         assert_eq!(get_header_block_count(&provider, 0), 7, "Header unchanged");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_with_unflushed_current_offset() {
         // REGRESSION (Issue #7): truncate_changesets() didn't call flush_current_changeset_offset()
         // before reading the sidecar. This caused incorrect truncation when there was an unflushed
@@ -502,7 +502,7 @@ mod tests {
         assert_eq!(get_nippy_row_count(&provider, 0), 24, "Rows stable after reopen");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_clean_no_crash() {
         // BASELINE: Normal prune with no crash.
 
@@ -535,7 +535,7 @@ mod tests {
 
     // ==================== VALIDATION EDGE CASES ====================
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_empty_segment_fresh_start() {
         // SCENARIO: Brand new segment with no data.
 
@@ -553,7 +553,7 @@ mod tests {
         assert_eq!(block_count, 0, "Fresh segment should have 0 blocks");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_all_empty_blocks_preserved_on_reopen() {
         // REGRESSION: When all blocks have empty changesets (0 rows in NippyJar),
         // healing incorrectly pruned all blocks because the validation was skipped
@@ -583,7 +583,7 @@ mod tests {
         assert_eq!(get_nippy_row_count(&provider, 0), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_empty_blocks_zero_changes() {
         // SCENARIO: Some blocks have 0 changes (empty changesets).
 
@@ -650,7 +650,7 @@ mod tests {
         assert_eq!(get_sidecar_block_count(&sidecar_path), 5);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_healing_never_enlarges_header() {
         // INVARIANT: Header is the commit marker. Healing should NEVER enlarge it.
         // Even if sidecar has more valid blocks, we trust header.
@@ -675,7 +675,7 @@ mod tests {
         assert_eq!(get_header_block_count(&provider, 0), 5, "Header unchanged");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_multiple_reopen_cycles_stable() {
         // STABILITY: Opening and closing multiple times shouldn't change anything.
 
@@ -700,7 +700,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_combined_partial_and_extra_blocks() {
         // COMBINED: Partial record AND extra complete blocks.
         // Healing should handle both: truncate partial, then validate remaining.
@@ -731,7 +731,7 @@ mod tests {
 
     // ==================== REGRESSION TESTS ====================
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_double_decrement_regression() {
         // REGRESSION: Previously, healing called set_changeset_offsets_len() then prune(),
         // causing double decrement. Now we only call prune() which handles both.
@@ -761,7 +761,7 @@ mod tests {
         assert_eq!(get_sidecar_block_count(&sidecar_path), 7);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_prune_with_uncommitted_sidecar_records() {
         // REGRESSION: truncate_changesets() previously read file size from disk instead of
         // using the committed length from header. After a crash, sidecar may have uncommitted
@@ -816,7 +816,7 @@ mod tests {
 
     /// Opening a writer for a block past the first range boundary should succeed
     /// even when no previous static file exists for the segment.
-    #[test]
+    #[reth_concurrency::test]
     fn test_get_writer_no_previous_file() {
         let (static_dir, _) = create_test_static_files_dir();
         let provider = setup_test_provider(&static_dir, 100);
@@ -853,7 +853,7 @@ mod tests {
 
     /// When a previous file DOES exist, opening a new empty writer for the next
     /// range should still update the index to point at the previous file.
-    #[test]
+    #[reth_concurrency::test]
     fn test_get_writer_with_previous_file() {
         let (static_dir, _) = create_test_static_files_dir();
         let provider = setup_test_provider(&static_dir, 100);
@@ -893,7 +893,7 @@ mod tests {
     /// start instead of erroring out.
     ///
     /// See <https://github.com/paradigmxyz/reth/issues/23463>.
-    #[test]
+    #[reth_concurrency::test]
     fn test_ensure_at_block_on_empty_non_genesis_file() {
         let static_dir = tempfile::tempdir().unwrap();
         let provider = setup_test_provider(&static_dir, 100);
@@ -912,7 +912,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_within_anchored_changesets() {
         let (static_dir, _) = create_test_static_files_dir();
         let provider = setup_test_provider(&static_dir, 100);
@@ -944,7 +944,7 @@ mod tests {
         assert!(provider.account_block_changeset(13).unwrap().is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_below_anchor_errors() {
         let (static_dir, _) = create_test_static_files_dir();
         let provider = setup_test_provider(&static_dir, 100);
@@ -973,7 +973,7 @@ mod tests {
         assert_eq!(get_nippy_row_count(&provider, 10), 4);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_anchor_outside_file_range_errors() {
         let (static_dir, _) = create_test_static_files_dir();
         let provider = setup_test_provider(&static_dir, 100);
@@ -983,7 +983,7 @@ mod tests {
         assert_eq!(writer.user_header().block_range(), None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_within_anchored_receipts() {
         let (static_dir, _) = create_test_static_files_dir();
         let provider = setup_test_provider(&static_dir, 100);
@@ -1013,7 +1013,7 @@ mod tests {
         assert_eq!(header.tx_range(), Some((100..=101).into()));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_receipts_across_empty_file() {
         let (static_dir, _) = create_test_static_files_dir();
         let provider = setup_test_provider(&static_dir, 2);
@@ -1051,7 +1051,7 @@ mod tests {
         assert!(!provider.directory().join(segment.filename(&(2..=3).into())).exists());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_within_anchor_in_later_file() {
         let (static_dir, _) = create_test_static_files_dir();
         let provider = setup_test_provider(&static_dir, 500);
@@ -1079,7 +1079,7 @@ mod tests {
         assert!(!provider.directory().join(segment.filename(&(0..=499).into())).exists());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_below_anchor_in_earlier_file_errors() {
         let (static_dir, _) = create_test_static_files_dir();
         let provider = setup_test_provider(&static_dir, 500);
@@ -1108,7 +1108,7 @@ mod tests {
         assert!(!provider.directory().join(segment.filename(&(0..=499).into())).exists());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_below_anchor_from_later_file_errors() {
         let (static_dir, _) = create_test_static_files_dir();
         let provider = setup_test_provider(&static_dir, 500);
@@ -1137,7 +1137,7 @@ mod tests {
         assert_eq!(provider.get_highest_static_file_block(segment), Some(1001));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_below_boundary_anchor_errors() {
         for committed in [false, true] {
             let (static_dir, _) = create_test_static_files_dir();
@@ -1183,7 +1183,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_unwind_within_anchor_before_first_commit() {
         let (static_dir, _) = create_test_static_files_dir();
         let provider = setup_test_provider(&static_dir, 100);

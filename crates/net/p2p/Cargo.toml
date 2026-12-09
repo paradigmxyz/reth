@@ -36,20 +36,24 @@ tokio = { workspace = true, features = ["sync"] }
 auto_impl.workspace = true
 tracing.workspace = true
 derive_more.workspace = true
-parking_lot = { workspace = true, optional = true }
+reth-concurrency = { workspace = true, default-features = false }
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-consensus = { workspace = true, features = ["test-utils"] }
 
 parking_lot.workspace = true
 test-case.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "time"] }
 
 [features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-network-types/fuzz",
+]
 default = ["std"]
 test-utils = [
     "reth-consensus/test-utils",
-    "parking_lot",
+    "reth-concurrency/std",
     "reth-network-types/test-utils",
     "reth-ethereum-primitives/test-utils",
     "reth-primitives-traits/test-utils",
@@ -69,4 +73,5 @@ std = [
     "reth-network-peers/std",
     "reth-storage-errors/std",
     "tracing/std",
+    "reth-concurrency/std",
 ]

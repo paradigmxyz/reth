@@ -12,7 +12,7 @@ use reth_transaction_pool::{
 
 // peer0: `GetPooledTransactions` requester
 // peer1: `GetPooledTransactions` responder
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_large_tx_req() {
     reth_tracing::init_test_tracing();
 

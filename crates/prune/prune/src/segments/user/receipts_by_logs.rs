@@ -251,7 +251,8 @@ mod tests {
     };
     use std::collections::BTreeMap;
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn prune_receipts_by_logs_empty_prefix() {
         for previous_block in [None, Some(1)] {
             for retain_first in [false, true] {
@@ -322,7 +323,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn prune_receipts_by_logs_empty_chain() {
         let db = TestStageDB::default();
         let blocks = random_block_range(
@@ -357,7 +359,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn prune_receipts_by_logs() {
         reth_tracing::init_test_tracing();
 

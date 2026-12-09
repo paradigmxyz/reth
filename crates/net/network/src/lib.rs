@@ -68,7 +68,7 @@
 //!
 //! // keep a handle to the network and spawn it
 //! let handle = network.handle().clone();
-//! tokio::task::spawn(network);
+//! reth_concurrency::_async::task::spawn(network);
 //!
 //! # }
 //! ```
@@ -183,5 +183,21 @@ pub mod types {
 }
 
 use aquamarine as _;
+use rand::seq::SliceRandom;
+use reth_network_peers::PeerId;
 
 use smallvec as _;
+
+pub(crate) use reth_concurrency::rand::rng;
+
+// Keep native propagation order intact; replay normalizes randomized map iteration first.
+#[cfg(not(all(feature = "fuzz", dst)))]
+pub(crate) fn shuffle_peers<T>(peers: &mut [(&PeerId, T)]) {
+    peers.shuffle(&mut rng());
+}
+
+#[cfg(all(feature = "fuzz", dst))]
+pub(crate) fn shuffle_peers<T>(peers: &mut [(&PeerId, T)]) {
+    peers.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    peers.shuffle(&mut rng());
+}

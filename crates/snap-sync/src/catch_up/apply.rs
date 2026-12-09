@@ -129,7 +129,7 @@ mod tests {
         )
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn read_only_entries_write_nothing() {
         let changes = AccountChanges::new(ACCOUNT).with_storage_read(U256::ONE);
 
@@ -138,7 +138,7 @@ mod tests {
         assert_eq!(update, BalStateUpdate::default());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn empty_slot_entries_write_nothing() {
         let changes =
             AccountChanges::new(ACCOUNT).with_storage_change(SlotChanges::new(U256::ONE, vec![]));
@@ -148,7 +148,7 @@ mod tests {
         assert_eq!(update, BalStateUpdate::default());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn accounts_not_downloaded_yet_are_left_unresolved() {
         // Even a fully determined account is left to the download against the later root.
         let changes = AccountChanges::new(ACCOUNT)
@@ -161,7 +161,7 @@ mod tests {
         assert!(update.bytecodes.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn zeroed_slots_and_cleared_code_are_written() {
         let existing = Account::new(1, U256::ONE, Some(B256::repeat_byte(1)));
         let changes = AccountChanges::new(ACCOUNT)
@@ -258,7 +258,7 @@ mod tests {
         )
     }
 
-    #[test]
+    #[reth_concurrency::test]
     #[allow(clippy::clone_on_copy)]
     fn applying_the_list_matches_execution() {
         let contract = Address::repeat_byte(0xc0);

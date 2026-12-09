@@ -283,7 +283,7 @@ mod tests {
     use reth_ethereum_primitives::PooledTransactionVariant;
     use reth_transaction_pool::{test_utils::blob_tx_without_blobs, EthPooledTransaction};
 
-    #[test]
+    #[reth_concurrency::test]
     fn body_and_cells_are_verified() {
         let (tx, cells) = blob_tx_without_blobs(1);
         let frame = TxEip8141WithSidecar::new(
@@ -314,7 +314,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn dropped_columns_are_still_checked() {
         let (tx, cells) = blob_tx_without_blobs(1);
         let (kept, dropped) = (BlobCellMask::from_bits(0b0011), BlobCellMask::from_bits(0b0100));
@@ -360,7 +360,7 @@ mod tests {
         assert!(is_peer_fault(Err(BlobTransactionValidationError::InvalidProof)));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn cells_of_several_blobs_from_several_replies_are_merged() {
         let (tx, cells) = blob_tx_without_blobs(3);
         let mut unverified = UnverifiedBlobTx::default();

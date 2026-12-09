@@ -155,6 +155,7 @@ mod tests {
     use alloy_consensus::{SignableTransaction, TxEip8141, TxLegacy};
     use alloy_eips::eip8141::{Frame, FrameLimits, TransactionFees};
     use alloy_primitives::{Address, Sealable, Signature};
+    use reth_concurrency::sync::time::Instant;
     use std::sync::Arc;
 
     fn frame(fee: U256, tip: U256) -> EthPooledTransaction {
@@ -188,13 +189,13 @@ mod tests {
                 0,
             ),
             propagate: true,
-            timestamp: std::time::Instant::now(),
+            timestamp: Instant::now(),
             origin: crate::TransactionOrigin::External,
             authority_ids: None,
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn frame_subpool_ordering_retains_high_bits() {
         let fee = U256::from(u128::MAX) + U256::from(1);
         let gas = U256::from(alloy_consensus::Transaction::gas_limit(
@@ -257,7 +258,7 @@ mod tests {
         assert!(satisfies_fee_bump(U256::from(1), U256::from(2), 10));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn frame_replacement_checks_full_fee_and_tip() {
         let fee = (U256::from(u128::MAX) + U256::from(1)) * U256::from(100);
         let bumped = fee / U256::from(100) * U256::from(110);
@@ -273,7 +274,7 @@ mod tests {
         assert!(maximum.is_replacement_underpriced(&maximum, &config));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn frame_blob_replacement_uses_blob_price_bump() {
         let fee = U256::from(u128::MAX) + U256::from(1);
         let config = PriceBumpConfig { default_price_bump: 10, replace_blob_tx_price_bump: 100 };

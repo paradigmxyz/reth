@@ -256,7 +256,7 @@ mod tests {
         bytes!("02f871018303579880850555633d1b82520894eee27662c2b8eba3cd936a23f039f3189633e4c887ad591c62bdaeb180c080a07ea72c68abfb8fca1bd964f0f99132ed9280261bdca3e549546c0205e800f7d0a05b4ef3039e9c9b9babc179a1878fb825b5aaf5aed2fa8744854150157b08d6f3")
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn raw_transaction_recovery_shares_sender_cache() {
         let cache = SenderRecoveryCache::new(16);
         let eth_api = mock_eth_api_builder(
@@ -291,7 +291,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn raw_transaction_recovery_uses_pool_overrides() {
         let raw = raw_transfer_tx();
         for enabled in [false, true] {
@@ -312,7 +312,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn raw_transaction_recovery_preserves_errors() {
         let invalid = TransactionSigned::new_unhashed(
             alloy_consensus::TxLegacy::default().into(),
@@ -348,7 +348,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn cached_raw_transaction_preserves_blob_sidecar() {
         let cache = SenderRecoveryCache::new(16);
         let provider = MockEthProvider::default();
@@ -385,7 +385,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn send_raw_transaction() {
         let eth_api = mock_eth_api(Default::default());
         let pool = eth_api.pool();
@@ -417,7 +417,7 @@ mod tests {
         assert_eq!(pool.get(&tx_2_result).unwrap().origin, TransactionOrigin::Local);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn send_raw_transaction_sync_uses_request_timeout() {
         let eth_api = mock_eth_api(Default::default());
 
@@ -431,7 +431,7 @@ mod tests {
         assert_eq!(eth_api.pool().len(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn send_raw_transaction_sync_uses_configured_timeout_when_omitted() {
         let eth_api = mock_eth_api_with_sync_timeout(Default::default(), Duration::from_millis(1));
 
@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(eth_api.pool().len(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn send_raw_transaction_sync_uses_configured_timeout_when_zero() {
         let eth_api = mock_eth_api_with_sync_timeout(Default::default(), Duration::from_millis(1));
 
@@ -459,7 +459,7 @@ mod tests {
         assert_eq!(eth_api.pool().len(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn send_raw_transaction_sync_caps_request_timeout() {
         let eth_api = mock_eth_api_with_sync_timeout(Default::default(), Duration::from_millis(1));
 
@@ -1137,7 +1137,7 @@ mod tests {
         assert_eq!(estimated, U256::from(expected));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_fill_transaction_preserves_provided_fields() {
         let address = Address::random();
         let provided_nonce = 100u64;

@@ -547,7 +547,7 @@ mod tests {
     use alloy_primitives::Address;
     use std::collections::HashSet;
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_enforce_parked_basefee() {
         let mut f = MockTransactionFactory::default();
         let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
@@ -565,7 +565,7 @@ mod tests {
         assert!(pool.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_enforce_parked_basefee_descendant() {
         let mut f = MockTransactionFactory::default();
         let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
@@ -591,7 +591,7 @@ mod tests {
         assert!(pool.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_enforce_parked_basefee_removes_only_eligible_ancestor() {
         let mut f = MockTransactionFactory::default();
         let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
@@ -612,7 +612,7 @@ mod tests {
         assert!(pool.contains(descendant_tx.id()));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn truncate_parked_by_submission_id() {
         // this test ensures that we evict from the pending pool by sender
         let mut f = MockTransactionFactory::default();
@@ -687,7 +687,7 @@ mod tests {
         assert_eq!(parked, expected_parked);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_truncate_parked_with_large_tx() {
         let mut f = MockTransactionFactory::default();
         let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
@@ -716,7 +716,7 @@ mod tests {
         assert_eq!(removed.len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_senders_by_submission_id() {
         // this test ensures that we evict from the pending pool by sender
         let mut f = MockTransactionFactory::default();
@@ -775,7 +775,7 @@ mod tests {
         assert_eq!(senders, expected_senders);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_add_sender_count_new_sender() {
         // Initialize a mock transaction factory
         let mut f = MockTransactionFactory::default();
@@ -805,7 +805,7 @@ mod tests {
         assert_eq!(submission_info.submission_id, submission_id);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_add_sender_count_existing_sender() {
         // Initialize a mock transaction factory
         let mut f = MockTransactionFactory::default();
@@ -840,7 +840,7 @@ mod tests {
         assert_eq!(submission_info.submission_id, new_submission_id);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_add_sender_count_multiple_senders() {
         // Initialize a mock transaction factory
         let mut f = MockTransactionFactory::default();
@@ -886,7 +886,7 @@ mod tests {
         assert_eq!(submission_info2.submission_id, 2);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_remove_sender_count() {
         // Initialize a mock transaction factory
         let mut f = MockTransactionFactory::default();
@@ -946,7 +946,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_pool_size() {
         let mut f = MockTransactionFactory::default();
         let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
@@ -959,7 +959,7 @@ mod tests {
         assert_eq!(pool.size(), 1024);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_pool_len() {
         let mut f = MockTransactionFactory::default();
         let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
@@ -973,7 +973,7 @@ mod tests {
         assert_eq!(pool.len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_pool_contains() {
         let mut f = MockTransactionFactory::default();
         let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
@@ -990,7 +990,7 @@ mod tests {
         assert!(pool.contains(&tx_id));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_get_transaction() {
         let mut f = MockTransactionFactory::default();
         let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
@@ -1005,7 +1005,7 @@ mod tests {
         assert_eq!(retrieved.transaction.id(), tx.id());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_all_transactions() {
         let mut f = MockTransactionFactory::default();
         let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
@@ -1025,7 +1025,7 @@ mod tests {
         assert!(all_txs.contains(tx2.id()));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_truncate_pool_edge_case() {
         let mut f = MockTransactionFactory::default();
         let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
@@ -1052,7 +1052,7 @@ mod tests {
         assert_eq!(pool.len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_satisfy_base_fee_transactions() {
         let mut f = MockTransactionFactory::default();
         let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
@@ -1069,7 +1069,7 @@ mod tests {
         assert_eq!(satisfied[0].id(), tx2.id())
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_remove_transaction() {
         let mut f = MockTransactionFactory::default();
         let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
@@ -1088,7 +1088,7 @@ mod tests {
         assert!(!pool.contains(&tx_id));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_enforce_basefee_with_handler_zero_allocation() {
         let mut f = MockTransactionFactory::default();
         let mut pool = ParkedPool::<BasefeeOrd<_>>::default();

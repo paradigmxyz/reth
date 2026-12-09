@@ -31,6 +31,11 @@ use alloy_eips::{
 use alloy_primitives::U256;
 use alloy_rlp::Encodable;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
+use reth_concurrency::sync::{
+    atomic::{AtomicBool, AtomicU64, AtomicUsize},
+    parking_lot::{RwLock, RwLockReadGuard},
+    time::Instant,
+};
 use reth_evm::{ConfigureEvm, EvmEnv, EvmTransactionValidationGasRules};
 use reth_primitives_traits::{
     transaction::error::InvalidTransactionError, Account, BlockTy, GotExpected, HeaderTy,
@@ -41,15 +46,7 @@ use reth_storage_api::{
     StateProviderFactory,
 };
 use reth_tasks::Runtime;
-use std::{
-    fmt,
-    marker::PhantomData,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize},
-        Arc,
-    },
-    time::{Instant, SystemTime},
-};
+use std::{fmt, marker::PhantomData, sync::Arc, time::SystemTime};
 
 /// Additional stateless validation function signature.
 ///
@@ -1726,14 +1723,14 @@ where
 
 /// Publishes a coherent gas schedule when the head crosses a fork boundary.
 #[derive(Debug)]
-struct AtomicTransactionValidationGasRules(parking_lot::RwLock<EvmTransactionValidationGasRules>);
+struct AtomicTransactionValidationGasRules(RwLock<EvmTransactionValidationGasRules>);
 
 impl AtomicTransactionValidationGasRules {
     const fn new(rules: EvmTransactionValidationGasRules) -> Self {
-        Self(parking_lot::RwLock::new(rules))
+        Self(RwLock::new(rules))
     }
 
-    fn load(&self) -> parking_lot::RwLockReadGuard<'_, EvmTransactionValidationGasRules> {
+    fn load(&self) -> RwLockReadGuard<'_, EvmTransactionValidationGasRules> {
         self.0.read()
     }
 
@@ -1953,7 +1950,7 @@ mod tests {
         )
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn eip8141_validated_prefix_still_checks_state_nonce() {
         let sender = Address::repeat_byte(0x41);
         for (tx_nonce, state_nonce, valid) in [(0, 0, true), (0, 1, false), (2, 1, true)] {
@@ -2013,7 +2010,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn frame_provider_failure_preserves_source_and_is_not_invalid() {
         let provider = MockEthProvider::default().with_genesis_block();
         let mut validator =
@@ -2039,7 +2036,7 @@ mod tests {
         assert_eq!(source.to_string(), "frame snapshot unavailable");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn unavailable_frame_snapshot_is_not_invalid() {
         let provider = MockEthProvider::default().with_genesis_block();
         let mut validator =
@@ -2063,7 +2060,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn frame_context_uses_evm_rules_and_falls_back_for_custom_validation() {
         let provider = mock_provider();
         let mut validator: EthTransactionValidator<_, EthPooledTransaction, _> =
@@ -2095,7 +2092,7 @@ mod tests {
         assert_eq!(validator.frame_validation_context(&tip), None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn frame_policy_failure_is_invalid() {
         let provider = MockEthProvider::default().with_genesis_block();
         let mut validator =
@@ -2124,7 +2121,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn eip8141_external_transactions_require_public_validation() {
         let provider = mock_provider();
         let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
@@ -2142,7 +2139,7 @@ mod tests {
         validator.validate_stateless(TransactionOrigin::External, &transaction).unwrap();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn eip8141_pool_validation_uses_configured_evm() {
         let sender = Address::repeat_byte(0x41);
         let balance = U256::from(1_000_000);
@@ -2233,7 +2230,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn eip8141_blob_count_obeys_active_limit() {
         let provider = mock_provider();
         let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
@@ -2255,7 +2252,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn eip8141_local_transaction_skips_eoa_and_sender_balance_checks() {
         let sender = Address::repeat_byte(0x41);
         let provider = mock_provider();
@@ -2375,7 +2372,7 @@ mod tests {
     }
 
     // <https://github.com/paradigmxyz/reth/issues/5178>
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn validate_transaction() {
         let transaction = get_transaction();
 
@@ -2407,7 +2404,8 @@ mod tests {
         assert!(tx.is_some());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn accepts_sender_with_empty_bytecode() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2423,7 +2421,8 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn validates_nonce_bound() {
         let provider = mock_provider();
         let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
@@ -2451,7 +2450,8 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn validates_configured_chain_id() {
         let provider = mock_provider();
         let validator = EthTransactionValidatorBuilder::new(provider, test_evm_config())
@@ -2481,7 +2481,8 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn only_recovers_authorities_for_matching_chain_id() {
         let validator = EthTransactionValidatorBuilder::new(mock_provider(), test_evm_config())
             .build(InMemoryBlobStore::default());
@@ -2512,7 +2513,7 @@ mod tests {
     }
 
     // <https://github.com/paradigmxyz/reth/issues/8550>
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_gas_limit_too_high() {
         let transaction = get_transaction();
 
@@ -2546,7 +2547,7 @@ mod tests {
         assert!(tx.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_fee_cap_exceeded() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2583,7 +2584,7 @@ mod tests {
         assert!(tx.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_fee_cap_exceeded_with_no_exemptions() {
         let sender = Address::repeat_byte(1);
         let tx = alloy_consensus::TxEip1559 {
@@ -2616,7 +2617,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_zero_fee_cap() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2634,7 +2635,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_normal_fee_cap() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2652,7 +2653,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_max_tx_gas_limit_exceeded() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2684,7 +2685,7 @@ mod tests {
         assert!(tx.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_max_tx_gas_limit_disabled() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2702,7 +2703,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_max_tx_gas_limit_within_limit() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -2748,7 +2749,7 @@ mod tests {
         builder.build(blob_store)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_priority_fee_lower_than_configured_minimum() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2794,7 +2795,7 @@ mod tests {
         assert!(tx.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_priority_fee_equal_to_minimum() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2807,7 +2808,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_priority_fee_above_minimum() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2823,7 +2824,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_minimum_priority_fee_disabled() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2834,7 +2835,7 @@ mod tests {
         assert!(outcome.is_valid());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn priority_fee_validation_applies_to_private_transactions() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2859,7 +2860,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_local_config_exempts_private_transactions() {
         let (transaction, provider) = setup_priority_fee_test();
 
@@ -2922,7 +2923,7 @@ mod tests {
         (txs, provider)
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_on_gas_price_lower_than_configured_minimum() {
         let gas_price = 1_000_000_000;
         let minimum_priority_fee = gas_price + 1;
@@ -2951,7 +2952,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_gas_price_at_or_above_minimum() {
         let gas_price = 1_000_000_000;
         let (txs, provider) = setup_gas_price_txs(gas_price);
@@ -2970,7 +2971,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_on_gas_price_with_minimum_priority_fee_disabled() {
         let (txs, provider) = setup_gas_price_txs(1);
         let validator = create_validator_with_minimum_fee(provider, None, None);
@@ -2981,7 +2982,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn reject_oversized_tx() {
         let mut transaction = get_transaction();
         transaction.encoded_length = DEFAULT_MAX_TX_INPUT_BYTES + 1;
@@ -2995,7 +2997,8 @@ mod tests {
         assert!(invalid.is_oversized());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn reject_blob_tx_with_oversized_access_list() {
         let max_tx_input_bytes = 512;
         let provider = MockEthProvider::default().with_genesis_block();
@@ -3036,7 +3039,7 @@ mod tests {
         assert_eq!(TransactionValidator::max_tx_input_bytes(&executor), max_tx_input_bytes);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn valid_with_disabled_balance_check() {
         let transaction = get_transaction();
         let provider = mock_provider();
@@ -3073,7 +3076,8 @@ mod tests {
         assert!(outcome.is_valid()); // Should be valid because balance check is disabled
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn block_gas_limit_from_latest_header() {
         let gas_limit = 60_000_000;
         let validator = EthTransactionValidatorBuilder::new(
@@ -3104,7 +3108,8 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn validate_blob_tx_fetched_as_cells() {
         let settings = EnvKzgSettings::Default.get();
         // A non-zero blob, so its cell proofs differ.

@@ -1,13 +1,10 @@
 use crate::{backfill::stream::SingleBlockStreamItem, StreamBackfillJob};
+use reth_concurrency::sync::time::Instant;
 use reth_evm::{
     database::StateProviderDatabase, BlockExecutionError, BlockExecutionOutput, ConfigureEvm,
     Executor,
 };
-use std::{
-    collections::BTreeMap,
-    ops::RangeInclusive,
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeMap, ops::RangeInclusive, time::Duration};
 
 use alloy_consensus::BlockHeader;
 use alloy_primitives::BlockNumber;
