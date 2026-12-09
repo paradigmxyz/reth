@@ -38,37 +38,29 @@ where
             }
             let hashes = seen[..seen.len().min(MAX_INDEXED_CELL_HASHES)].to_vec();
             let (tx, rx) = oneshot::channel();
-            let request = GetCells { hashes: hashes.clone(), cell_mask: delta.to_b128().into() };
+            let request = GetCells { hashes, cell_mask: delta.to_b128().into() };
             if peer.try_send(PeerRequest::GetCells { request, response: tx }).is_err() {
                 continue 'providers
             }
             let Ok(Ok(Ok(reply))) = tokio::time::timeout(REQUEST_TIMEOUT, rx).await else {
                 continue 'providers
             };
-            // A reply cut at the peer's limits leaves hashes out, which it's asked for again.
-            // Each round drops what it returned, or all it was asked if none, so this ends.
-            let returned = hashes
-                .iter()
-                .filter(|hash| reply.hashes.contains(hash))
-                .copied()
-                .collect::<B256Set>();
-            seen.retain(|hash| {
-                if returned.is_empty() {
-                    !hashes.contains(hash)
-                } else {
-                    !returned.contains(hash)
-                }
-            });
             let pool = pool.clone();
             let stored = tokio::task::spawn_blocking(move || SampleCells::store(&pool, reply));
+            let mut completed = false;
             for SampleCells { hash, columns, added, pooled } in stored.await.unwrap_or_default() {
                 if added {
                     gained.insert(hash);
                 }
                 // A short reply has the next peer asked, unless the sample left the pool.
                 if !pooled || delta.is_subset_of(columns) {
-                    samples.remove(&hash);
+                    completed |= samples.remove(&hash);
                 }
+            }
+            // A reply cut at the peer's limits has it asked for the rest, but only once it
+            // completed a sample, so a stalling peer can't hold the fetch.
+            if !completed {
+                continue 'providers
             }
         }
         if samples.is_empty() {
@@ -234,13 +226,14 @@ mod tests {
             providers,
         ));
 
-        // Both samples share each request. A closed peer, cells failing the check and a peer that
-        // doesn't answer have the next peer asked, and so does a short reply, even one bringing
-        // only a column the sample has.
+        // Both samples share each request. A closed peer, a reply naming one sample with cells
+        // failing the check and a peer that doesn't answer have the next peer asked, and so does
+        // a short reply, even one bringing only a column the sample has.
         let samples = [(first, &first_cells), (second, &second_cells)];
         let response = next_request(&mut invalid_rx, &both, gained).await;
-        response.send(reply(&samples, gained, BlobCellMask::from_bits(0b11))).unwrap();
+        response.send(reply(&samples[..1], gained, BlobCellMask::from_bits(0b11))).unwrap();
         let _unanswered = next_request(&mut silent_rx, &both, gained).await;
+        assert!(matches!(invalid_rx.try_recv(), Err(TryRecvError::Disconnected)));
         let response = next_request(&mut short_rx, &both, gained).await;
         response.send(reply(&samples, low, low)).unwrap();
         // A reply cut at the peer's limits has the same peer asked for the rest.
