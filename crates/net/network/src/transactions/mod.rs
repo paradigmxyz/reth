@@ -786,6 +786,10 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         // keep track of the transactions the peer knows
         let count_txns_already_seen_by_peer =
             msg.iter_hashes().filter(|hash| !peer.seen_transactions.insert(**hash)).count();
+        // EIP-8070 has a sampler announce its samples again, with a partial cell mask, once its
+        // custody expands.
+        let reannounces_samples = matches!(&msg, NewPooledTransactionHashes::Eth72(msg)
+            if msg.cell_mask.is_some_and(|mask| mask != NewPooledTransactionHashes72::ALL_CELLS_MASK));
         drop(msg);
         if count_txns_already_seen_by_peer > 0 {
             // this may occur if transactions are sent or announced to a peer, at the same time as
@@ -804,7 +808,9 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
                 "Peer sent hashes that have already been marked as seen by peer"
             );
 
-            self.report_already_seen(peer_id);
+            if !reannounces_samples {
+                self.report_already_seen(peer_id);
+            }
         }
 
         if has_duplicates {
@@ -3135,7 +3141,7 @@ mod tests {
         // Announcing it again doesn't fetch the held body again. The check of the first peer's
         // corrupted cells then fails, so it's disconnected and the retry asks the second peer for
         // the body.
-        manager.on_new_pooled_transaction_hashes(ids[0], announcement.into());
+        manager.on_new_pooled_transaction_hashes(ids[0], announcement.clone().into());
         poll_once(&mut manager).await;
         assert!(rxs[0].is_empty());
         assert!(matches!(
@@ -3200,6 +3206,22 @@ mod tests {
         })
         .await
         .unwrap();
+
+        // A sampler announcing its samples again once its custody expanded isn't reported.
+        let samples = NewPooledTransactionHashes72 {
+            cell_mask: Some(BlobCellMask::from_bits(0b11).to_b128()),
+            ..announcement
+        };
+        manager.on_new_pooled_transaction_hashes(ids[1], samples.into());
+        while let Ok(message) = network.try_recv_handle_message() {
+            assert!(!matches!(
+                message,
+                NetworkHandleMessage::ReputationChange(
+                    _,
+                    ReputationChangeKind::AlreadySeenTransaction
+                )
+            ));
+        }
     }
 
     fn valid_eth_pool_transaction(
