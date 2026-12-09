@@ -1780,7 +1780,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn announced_hashes_are_requested_from_announcing_peer() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -1832,7 +1832,7 @@ mod tests {
         assert!(rig.fetcher.poll_next_unpin(&mut cx).is_pending());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn request_is_capped_by_hash_count() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -1859,7 +1859,7 @@ mod tests {
         assert_eq!(requested, hashes[256..]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn request_is_capped_by_expected_response_size() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -1885,7 +1885,7 @@ mod tests {
         assert_eq!(requested, hashes[1..]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn announced_size_is_per_peer() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -1911,7 +1911,7 @@ mod tests {
         assert_eq!(requested, hashes[..1]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn announced_sizes_are_capped() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -1943,7 +1943,7 @@ mod tests {
         assert_eq!(candidate.request_size(), SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn hash_is_fetched_from_one_peer_at_a_time() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -1969,7 +1969,7 @@ mod tests {
         assert_eq!(rig.dispatch(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn failed_request_is_retried_with_alternate_peer() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -2006,7 +2006,7 @@ mod tests {
         assert_eq!(rig.fetcher.num_hashes(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn empty_response_drops_peer_as_candidate() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -2023,7 +2023,7 @@ mod tests {
         assert_eq!(rig.dispatch(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn reannouncing_failed_peers_do_not_overtake_untried_candidates() {
         let mut rig = Rig::new();
         let (peer_a, peer_b, honest) = (peer(1), peer(2), peer(3));
@@ -2062,7 +2062,7 @@ mod tests {
         assert_eq!(rig.fetcher.num_hashes(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn untried_candidate_is_asked_after_a_single_empty_response() {
         let mut rig = Rig::new();
         let (peer_a, honest) = (peer(1), peer(2));
@@ -2079,7 +2079,7 @@ mod tests {
         assert_eq!(rig.fetcher.fetching_peer(&h), Some(honest));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn partial_response_keeps_peer_for_truncated_tail() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -2101,7 +2101,7 @@ mod tests {
         assert_eq!(requested, hashes[2..]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn small_partial_response_drops_peer_for_all_undelivered_hashes() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -2130,46 +2130,48 @@ mod tests {
     #[test_case(MAX_BLOBS_PER_TX_FUSAKA, true; "padded with a duplicate")]
     #[test_case(MAX_SIDECAR_BLOBS_SERVE as u64, false; "one oversized transaction")]
     fn blob_capped_response_keeps_peer_for_tail(blobs: u64, padded: bool) {
-        let mut rig = Rig::new();
-        let peer_a = peer(1);
-        rig.add_peer(peer_a);
-        let blobs = blobs as usize;
-        let served = MAX_SIDECAR_BLOBS_SERVE.div_ceil(blobs);
-        let mut txs = (0..2 * served as u64)
-            .map(|nonce| {
-                let tx = TxEip4844 {
-                    nonce,
-                    blob_versioned_hashes: vec![B256::ZERO; blobs],
-                    ..Default::default()
-                };
-                let sidecar = BlobTransactionSidecarEip7594::new(vec![], vec![], vec![]).into();
-                let tx = TxEip4844WithSidecar { tx, sidecar };
-                PooledTransactionVariant::Eip4844(tx.into_signed(Signature::test_signature()))
-            })
-            .collect::<Vec<_>>();
-        txs.extend(pooled_txs(2));
-        let hashes = hashes_of(&txs);
+        reth_concurrency::sync::Runtime::new().run(move || {
+            let mut rig = Rig::new();
+            let peer_a = peer(1);
+            rig.add_peer(peer_a);
+            let blobs = blobs as usize;
+            let served = MAX_SIDECAR_BLOBS_SERVE.div_ceil(blobs);
+            let mut txs = (0..2 * served as u64)
+                .map(|nonce| {
+                    let tx = TxEip4844 {
+                        nonce,
+                        blob_versioned_hashes: vec![B256::ZERO; blobs],
+                        ..Default::default()
+                    };
+                    let sidecar = BlobTransactionSidecarEip7594::new(vec![], vec![], vec![]).into();
+                    let tx = TxEip4844WithSidecar { tx, sidecar };
+                    PooledTransactionVariant::Eip4844(tx.into_signed(Signature::test_signature()))
+                })
+                .collect::<Vec<_>>();
+            txs.extend(pooled_txs(2));
+            let hashes = hashes_of(&txs);
 
-        rig.announce(peer_a, &hashes);
-        rig.dispatch();
+            rig.announce(peer_a, &hashes);
+            rig.dispatch();
 
-        // Fewer than half are served, with a skipped sidecar, but the blob cap keeps the tail.
-        // A duplicate isn't counted, nor are blobs past the per-transaction maximum, so falling
-        // short of the cap drops it instead.
-        let mut response = txs[1..=served].to_vec();
-        if padded {
-            response[served - 1] = txs[1].clone();
-        }
-        rig.respond(peer_a, response);
-        assert!(rig.fetcher.candidate_peers(&hashes[0]).is_empty());
-        if padded || blobs > MAX_BLOBS_PER_TX_FUSAKA as usize {
-            assert!(rig.fetcher.queued_hashes(&peer_a).is_empty());
-        } else {
-            assert_eq!(rig.fetcher.queued_hashes(&peer_a), hashes[served + 1..]);
-        }
+            // Fewer than half are served, with a skipped sidecar, but the blob cap keeps the tail.
+            // A duplicate isn't counted, nor are blobs past the per-transaction maximum, so falling
+            // short of the cap drops it instead.
+            let mut response = txs[1..=served].to_vec();
+            if padded {
+                response[served - 1] = txs[1].clone();
+            }
+            rig.respond(peer_a, response);
+            assert!(rig.fetcher.candidate_peers(&hashes[0]).is_empty());
+            if padded || blobs > MAX_BLOBS_PER_TX_FUSAKA as usize {
+                assert!(rig.fetcher.queued_hashes(&peer_a).is_empty());
+            } else {
+                assert_eq!(rig.fetcher.queued_hashes(&peer_a), hashes[served + 1..]);
+            }
+        });
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn skipped_hashes_without_alternates_are_dropped() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -2187,7 +2189,7 @@ mod tests {
         assert!(rig.fetcher.candidate_peers(&hashes[0]).is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn unsolicited_and_duplicate_transactions_are_filtered_and_reported() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -2208,7 +2210,7 @@ mod tests {
         assert_eq!(rig.fetcher.num_hashes(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn response_with_only_unsolicited_transactions_is_a_bad_response() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -2233,7 +2235,7 @@ mod tests {
         assert!(rig.take_request(peer_b).is_some());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn response_contradicting_announced_metadata_is_rejected() {
         let txs = pooled_txs(2);
         let hashes = hashes_of(&txs);
@@ -2290,7 +2292,7 @@ mod tests {
         assert_eq!(rig.fetcher.queued_hashes(&peer_a), hashes[1..]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn oversized_response_is_checked_against_exact_announced_size() {
         let body = TxEip1559 { input: Bytes::from(vec![0; 4 * KIB * KIB]), ..Default::default() };
         let tx = PooledTransactionVariant::Eip1559(body.into_signed(Signature::test_signature()));
@@ -2306,7 +2308,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn duplicate_transactions_in_response_are_deduplicated() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -2347,7 +2349,7 @@ mod tests {
         ));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn announced_pool_blob_transaction_matches_its_served_body() {
         let sidecar = BlobTransactionSidecarEip7594::new(
             vec![Blob::default()],
@@ -2367,7 +2369,7 @@ mod tests {
         assert!(Candidate::queued(PeerKey(0), Some(metadata)).matches(&served));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn received_transactions_stop_tracking() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -2399,7 +2401,7 @@ mod tests {
         assert_eq!(rig.dispatch(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn response_delivering_hash_received_over_broadcast_is_still_returned() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -2421,7 +2423,7 @@ mod tests {
         assert_eq!(rig.fetcher.num_hashes(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn peer_disconnect_drops_hashes_without_alternates() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -2443,7 +2445,7 @@ mod tests {
         assert_eq!(requested, hashes[1..]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn inflight_request_of_disconnected_peer_is_rescheduled() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -2480,7 +2482,7 @@ mod tests {
         assert_eq!(rig.fetcher.num_hashes(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn per_peer_announcement_limit_is_enforced() {
         let config =
             TransactionFetcherConfig { max_announced_hashes_per_peer: 3, ..Default::default() };
@@ -2508,7 +2510,7 @@ mod tests {
         assert_eq!(rig.fetcher.candidate_peers(&hashes[3]), vec![peer_b, peer_a]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn global_capacity_evicts_oldest_pending_hash() {
         let config = TransactionFetcherConfig {
             max_capacity_cache_txns_pending_fetch: 2,
@@ -2550,7 +2552,7 @@ mod tests {
         assert_eq!(rig.fetcher.candidate_peers(&hashes[4]), vec![peer_b]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn later_announcers_are_asked_after_the_first_ones_failed() {
         let mut rig = Rig::new();
         let batch = hashes(0..3);
@@ -2596,7 +2598,7 @@ mod tests {
         assert_eq!(rig.fetcher.num_hashes(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn old_request_error_does_not_settle_a_new_request_to_the_same_peer() {
         let config =
             TransactionFetcherConfig { max_inflight_requests_per_peer: 2, ..Default::default() };
@@ -2621,7 +2623,7 @@ mod tests {
         assert_eq!(rig.fetcher.num_hashes(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn first_timeout_retries_the_only_source_once() {
         let mut rig = Rig::new();
         let p = peer(1);
@@ -2637,7 +2639,7 @@ mod tests {
         assert_eq!(rig.dispatch(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn replacing_candidates_cannot_extend_the_fetch_attempt_budget() {
         let mut rig = Rig::new();
         let h = hash(1);
@@ -2656,7 +2658,7 @@ mod tests {
         assert_eq!(rig.fetcher.num_hashes(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn self_eviction_skips_shared_and_stale_announcement_entries() {
         let mut rig = Rig::with_config(TransactionFetcherConfig {
             max_capacity_cache_txns_pending_fetch: 4,
@@ -2676,7 +2678,7 @@ mod tests {
         assert_eq!(rig.fetcher.num_hashes(), 4);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn stale_queue_entries_do_not_hide_exclusive_eviction_victims() {
         let mut rig = Rig::with_config(TransactionFetcherConfig {
             max_capacity_cache_txns_pending_fetch: 16,
@@ -2697,7 +2699,7 @@ mod tests {
         assert!(rig.fetcher.candidate_peers(&hash(9)).is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn capacity_eviction_targets_the_peer_with_the_most_hashes() {
         let config = TransactionFetcherConfig {
             max_capacity_cache_txns_pending_fetch: 100,
@@ -2729,7 +2731,7 @@ mod tests {
         assert_eq!(rig.fetcher.candidate_peers(&hashes(259..260)[0]), vec![flooders[1]]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn shared_queue_prefix_does_not_hide_exclusive_eviction_victim() {
         let mut rig = Rig::with_config(TransactionFetcherConfig {
             max_capacity_cache_txns_pending_fetch: 10,
@@ -2752,7 +2754,7 @@ mod tests {
         assert_eq!(rig.fetcher.candidate_peers(&hash(10)), vec![newcomer]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn hashes_left_exclusive_by_a_disconnect_are_evicted_first() {
         let mut rig = Rig::with_config(TransactionFetcherConfig {
             max_capacity_cache_txns_pending_fetch: 4,
@@ -2778,7 +2780,7 @@ mod tests {
         assert_eq!(rig.fetcher.num_hashes(), 4);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn hashes_left_exclusive_by_a_failed_delivery_are_evicted_first() {
         let mut rig = Rig::with_config(TransactionFetcherConfig {
             max_capacity_cache_txns_pending_fetch: 3,
@@ -2809,7 +2811,7 @@ mod tests {
         assert_eq!(rig.fetcher.num_hashes(), 3);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn capacity_fallback_keeps_the_announcer_ready() {
         let mut rig = Rig::with_config(TransactionFetcherConfig {
             max_capacity_cache_txns_pending_fetch: 9,
@@ -2832,7 +2834,7 @@ mod tests {
         assert_eq!(rig.take_request(announcer).unwrap().0, vec![hash(8)]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn capacity_eviction_preserves_coannounced_hashes() {
         let config = TransactionFetcherConfig {
             max_capacity_cache_txns_pending_fetch: 4,
@@ -2858,7 +2860,7 @@ mod tests {
         assert_eq!(rig.take_request(flooder).unwrap().0, vec![hash(2), hash(3)]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn capacity_fallback_moves_past_fetching_hashes() {
         let mut rig = Rig::with_config(TransactionFetcherConfig {
             max_capacity_cache_txns_pending_fetch: 24,
@@ -2889,7 +2891,7 @@ mod tests {
         assert_eq!(rig.take_request(honest).unwrap().0, hashes(25..28));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn capacity_with_only_shared_hashes_admits_new_announcements() {
         let config = TransactionFetcherConfig {
             max_capacity_cache_txns_pending_fetch: 2,
@@ -2911,7 +2913,7 @@ mod tests {
         assert_eq!(rig.fetcher.num_fetching_hashes(), 2);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn retracked_hash_is_not_evicted_at_its_stale_queue_position() {
         let mut rig = Rig::with_config(TransactionFetcherConfig {
             max_capacity_cache_txns_pending_fetch: 3,
@@ -2929,7 +2931,7 @@ mod tests {
         assert_eq!(rig.take_request(p).unwrap().0, vec![hash(2), hash(0), hash(3)]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn shared_fallback_ignores_stale_tracking_generations() {
         let mut rig = Rig::with_config(TransactionFetcherConfig {
             max_capacity_cache_txns_pending_fetch: 3,
@@ -2950,7 +2952,7 @@ mod tests {
         assert!(rig.fetcher.candidate_peers(&hash(1)).is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn eviction_order_stays_bounded_when_hashes_are_tracked_again() {
         let config = TransactionFetcherConfig {
             max_capacity_cache_txns_pending_fetch: 8,
@@ -2979,7 +2981,7 @@ mod tests {
         assert!(rig.fetcher.candidate_peers(&batch[0]).is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn disconnected_remembered_candidates_are_forgotten() {
         let mut rig = Rig::new();
         let hash = hash(1);
@@ -3010,7 +3012,7 @@ mod tests {
         assert_eq!(rig.fetcher.num_hashes(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn remembered_candidates_take_over_when_queued_ones_disconnect() {
         let mut rig = Rig::new();
         let hash = hash(1);
@@ -3033,7 +3035,7 @@ mod tests {
         assert_eq!(rig.fetcher.fetching_peer(&hash), Some(last));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn global_inflight_limit_defers_ready_peers() {
         let config = TransactionFetcherConfig { max_inflight_requests: 1, ..Default::default() };
         let mut rig = Rig::with_config(config);
@@ -3059,7 +3061,7 @@ mod tests {
         assert!(rig.take_request(peer_a).is_none(), "peer_b was ready first");
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn dispatch_applies_the_request_limit_independently_to_each_peer() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -3088,7 +3090,7 @@ mod tests {
         assert_eq!(requested, hashes(40..50));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn full_session_channel_rolls_back_request() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -3120,7 +3122,7 @@ mod tests {
         assert_eq!(requested, hashes);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn closed_session_channel_disconnects_peer() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -3141,7 +3143,7 @@ mod tests {
         assert_eq!(rig.fetcher.fetching_peer(&hashes[0]), Some(peer_b));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn busy_peer_queue_is_compacted() {
         let config =
             TransactionFetcherConfig { max_announced_hashes_per_peer: 4, ..Default::default() };
@@ -3165,7 +3167,7 @@ mod tests {
         assert!(rig.fetcher.queued_hashes(&peer_a).len() <= 8);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn late_response_for_reassigned_hash_is_ignored() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -3192,7 +3194,7 @@ mod tests {
         assert_eq!(rig.fetcher.num_hashes(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn random_operations_keep_invariants() {
         let mut rng = StdRng::seed_from_u64(0x5eed);
         let txs = pooled_txs(150);
@@ -3320,7 +3322,7 @@ mod tests {
         assert_eq!(rig.fetcher.num_hashes(), 0);
         assert_eq!(rig.fetcher.num_peers(), 0);
     }
-    #[test]
+    #[reth_concurrency::test]
     fn resolved_requests_are_yielded_one_per_poll() {
         let mut rig = Rig::new();
         let peers = (1..=3).map(peer).collect::<Vec<_>>();
@@ -3341,7 +3343,7 @@ mod tests {
         assert_eq!(rig.fetcher.num_inflight_requests(), 0);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn global_capacity_bounds_tracked_hashes_across_peers() {
         let config = TransactionFetcherConfig {
             max_capacity_cache_txns_pending_fetch: 40,
@@ -3378,7 +3380,7 @@ mod tests {
         rig.fetcher.assert_invariants();
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn delivery_order_does_not_matter() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -3403,7 +3405,7 @@ mod tests {
         assert_eq!(rig.fetcher.queued_hashes(&peer_b), hashes[1..3]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn partial_delivery_with_concurrent_requests_per_peer() {
         let config =
             TransactionFetcherConfig { max_inflight_requests_per_peer: 2, ..Default::default() };
@@ -3434,7 +3436,7 @@ mod tests {
         assert!(rig.fetcher.is_idle(&peer_a));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn old_request_resolves_after_peer_reconnected_and_reannounced() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -3465,7 +3467,7 @@ mod tests {
         assert_eq!(requested, hashes[..1]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn requeued_hashes_are_not_queued_twice() {
         let mut rig = Rig::new();
         let peer_a = peer(1);

@@ -1,5 +1,9 @@
 #![allow(unreachable_pub)]
 //! Standalone http tests
+#![cfg(not(all(feature = "fuzz", dst)))]
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::utils::{launch_http, launch_http_ws, launch_ws};
 use alloy_eips::{eip1898::LenientBlockNumberOrTag, BlockId, BlockNumberOrTag};
@@ -18,8 +22,7 @@ use jsonrpsee::types::error::ErrorCode;
 use reth_network_peers::NodeRecord;
 use reth_rpc_server_types::RethRpcModule;
 use reth_trie_common::ExecutionWitnessMode;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::Value;
+use serde::de::DeserializeOwned;
 use std::collections::HashSet;
 
 /// Builds the positional JSON-RPC params of a request.

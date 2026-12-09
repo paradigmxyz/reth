@@ -20,7 +20,7 @@ use reth_errors::ProviderResult;
 use reth_ethereum_primitives::EthPrimitives;
 use reth_primitives_traits::{
     dashmap::{mapref::entry::Entry, DashMap},
-    AlloyBlockHeader, FastInstant, NodePrimitives,
+    AlloyBlockHeader, NodePrimitives,
 };
 use reth_storage_api::{
     BlockNumReader, ChangeSetReader, DBProvider, PruneCheckpointReader, StageCheckpointReader,
@@ -30,23 +30,29 @@ use reth_trie::{
     proof_v2::ProofCursorMetrics, updates::TrieUpdatesSorted, HashedPostStateSorted,
     TrieInputSorted,
 };
-use std::{
-    fmt,
-    ops::RangeInclusive,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-};
+use std::{fmt, ops::RangeInclusive, sync::Arc};
 use tracing::{debug, trace};
 
 #[cfg(not(all(feature = "fuzz", dst)))]
 use parking_lot::Mutex;
 #[cfg(not(all(feature = "fuzz", dst)))]
-use std::{sync::OnceLock, time::Instant};
+use reth_primitives_traits::FastInstant;
+#[cfg(not(all(feature = "fuzz", dst)))]
+use std::{
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    },
+    time::Instant,
+};
 
 #[cfg(all(feature = "fuzz", dst))]
-use reth_concurrency::sync::{parking_lot::Mutex, time::Instant, OnceLock};
+use reth_concurrency::sync::{
+    atomic::{AtomicU64, Ordering},
+    parking_lot::Mutex,
+    time::{Instant, Instant as FastInstant},
+    OnceLock,
+};
 
 #[cfg(feature = "rayon")]
 use reth_concurrency::sync::rayon;

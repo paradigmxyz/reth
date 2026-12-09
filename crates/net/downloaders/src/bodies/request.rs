@@ -269,7 +269,7 @@ mod tests {
     use reth_testing_utils::{generators, generators::random_header_range};
 
     /// Check if future returns empty bodies without dispatching any requests.
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn request_returns_empty_bodies() {
         let mut rng = generators::rng();
         let headers = random_header_range(&mut rng, 0..20, B256::ZERO);
@@ -290,7 +290,7 @@ mod tests {
     }
 
     /// Check that the request future
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn request_submits_until_fulfilled() {
         // Generate some random blocks
         let (headers, mut bodies) = generate_bodies(0..=19);
@@ -314,7 +314,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn empty_responses_are_not_penalized() {
         let blocks = generators::random_block_range(
             &mut generators::rng(),

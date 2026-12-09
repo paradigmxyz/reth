@@ -459,7 +459,7 @@ mod tests {
     use super::*;
     use alloy_primitives::{B128, B256};
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_get_block_access_lists_version_support() {
         let (tx, _rx) = oneshot::channel();
         let req: PeerRequest<EthNetworkPrimitives> =
@@ -469,7 +469,7 @@ mod tests {
         assert!(req.is_supported_by_eth_version(EthVersion::Eth71));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_get_cells_version_support() {
         let (tx, _rx) = oneshot::channel();
         let req: PeerRequest<EthNetworkPrimitives> =
@@ -491,7 +491,7 @@ mod tests {
         assert!(req.is_supported_by_eth_version(EthVersion::Eth73));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_get_receipts_version_support() {
         let (tx, _rx) = oneshot::channel();
         let req = PeerRequest::<EthNetworkPrimitives>::GetReceipts {

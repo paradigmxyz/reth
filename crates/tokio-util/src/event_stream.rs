@@ -50,7 +50,7 @@ mod tests {
     use tokio::sync::broadcast;
     use tokio_stream::StreamExt;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_event_stream_yields_items() {
         let (tx, _) = broadcast::channel(16);
         let my_stream = EventStream::new(tx.subscribe());
@@ -67,7 +67,7 @@ mod tests {
         assert_eq!(items, vec![1, 2, 3]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_event_stream_skips_lag_errors() {
         let (tx, _) = broadcast::channel(2);
         let my_stream = EventStream::new(tx.subscribe());

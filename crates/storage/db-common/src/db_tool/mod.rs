@@ -211,7 +211,8 @@ mod tests {
     use reth_db_api::tables::CanonicalHeaders;
     use reth_provider::test_utils::create_test_provider_factory;
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn pages_skip_matching_rows_in_walk_order() {
         let tool = DbTool::new(create_test_provider_factory()).unwrap();
         let tx = tool.provider_factory.db_ref().tx_mut().unwrap();

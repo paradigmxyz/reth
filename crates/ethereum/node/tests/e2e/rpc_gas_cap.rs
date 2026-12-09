@@ -49,7 +49,7 @@ const CALL_METHODS: [CallMethod; 9] = [
 const SHAPES: [Shape; 4] =
     [Shape::ExplicitGas, Shape::BlockGasLimit, Shape::GasPriceWithOverrides, Shape::GasPrice];
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn rpc_methods_respect_gas_cap() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -150,7 +150,7 @@ async fn rpc_methods_respect_gas_cap() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn call_bundle_preserves_block_gas_limit() -> eyre::Result<()> {
     let (node, wallet) = EthereumNode::test_setup_for(EthereumHardfork::Prague)
         .with_rpc_modifier(|mut rpc| {
