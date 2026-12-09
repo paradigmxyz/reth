@@ -155,25 +155,40 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
     /// cells fail. This runs KZG checks, so it must run off the async threads.
     pub(super) fn verify(mut self, keep: BlobCellMask) -> Result<(PeerId, T), Option<PeerId>> {
         let Some((peer, mut transaction)) = self.body.take() else { return Err(None) };
-        if let Some(sidecar) = self.checked_sidecar(&transaction, keep) &&
-            transaction.set_blob_sidecar(PooledBlobSidecar::from_cells(sidecar))
-        {
-            return Ok((peer, transaction))
-        }
-        Err(self.sent_invalid_cells(peer, &transaction).then_some(peer))
+        let invalid = match self.checked_sidecar(&transaction, keep) {
+            Ok(sidecar) => {
+                if transaction.set_blob_sidecar(PooledBlobSidecar::from_cells(sidecar)) {
+                    return Ok((peer, transaction))
+                }
+                false
+            }
+            Err(invalid) => invalid,
+        };
+        // If the body's sender sent every cell, the check above was of its own cells.
+        let invalid = if self.replies.iter().all(|reply| reply.peer == peer) {
+            invalid
+        } else {
+            self.sent_invalid_cells(peer, &transaction)
+        };
+        Err(invalid.then_some(peer))
     }
 
-    // Checks all cells at once, returning those at the `keep` columns.
+    // Checks all cells at once, returning those at the `keep` columns, or on failure whether the
+    // cells were at fault.
     fn checked_sidecar(
         &self,
         transaction: &T,
         keep: BlobCellMask,
-    ) -> Option<BlobTransactionCellSidecar> {
+    ) -> Result<BlobTransactionCellSidecar, bool> {
         // `body` only stores bodies with an EIP-7594 sidecar.
-        let metadata = transaction.blob_sidecar()?.as_eip7594()?;
-        let hashes = transaction.blob_versioned_hashes()?;
-        let sidecar = self.merged(metadata, None)?;
-        sidecar.validate(hashes, EnvKzgSettings::Default.get()).ok()?;
+        let metadata = transaction.blob_sidecar().and_then(|sidecar| sidecar.as_eip7594());
+        let (Some(metadata), Some(hashes)) = (metadata, transaction.blob_versioned_hashes()) else {
+            return Err(false)
+        };
+        let sidecar = self.merged(metadata, None).ok_or(false)?;
+        sidecar
+            .validate(hashes, EnvKzgSettings::Default.get())
+            .map_err(|err| is_peer_fault(Err(err)))?;
         // A sample drops its random columns once checked, so they're never announced.
         let sidecar = if keep == self.mask {
             sidecar
@@ -181,11 +196,12 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
             BlobTransactionCellSidecar::new(
                 metadata.commitments.clone(),
                 metadata.cell_proofs.clone(),
-                sidecar.matching_cells(keep)?,
+                sidecar.matching_cells(keep).ok_or(false)?,
                 keep,
-            )?
+            )
+            .ok_or(false)?
         };
-        Some(sidecar)
+        Ok(sidecar)
     }
 
     // Merges the cells of `peer`'s replies, or of all replies, into one sidecar. Cells are laid
