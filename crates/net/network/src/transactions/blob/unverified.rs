@@ -8,7 +8,10 @@ use alloy_eips::{
         env_settings::EnvKzgSettings,
         BlobTransactionValidationError,
     },
-    eip7594::{BlobCellMask, Cell, BYTES_PER_CELL, CELLS_PER_EXT_BLOB, MAX_BLOBS_PER_TX_FUSAKA},
+    eip7594::{
+        BlobCellMask, BlobTransactionSidecarEip7594, Cell, BYTES_PER_CELL, CELLS_PER_EXT_BLOB,
+        MAX_BLOBS_PER_TX_FUSAKA,
+    },
 };
 use alloy_rlp::Encodable;
 use reth_network_peers::PeerId;
@@ -169,21 +172,7 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         // `body` only stores bodies with an EIP-7594 sidecar.
         let metadata = transaction.blob_sidecar()?.as_eip7594()?;
         let hashes = transaction.blob_versioned_hashes()?;
-        // Cells are laid out blob by blob, and each column has one reply, see `cells`.
-        let mut cells = Vec::with_capacity(metadata.commitments.len() * self.mask.count());
-        for blob in 0..metadata.commitments.len() {
-            for column in self.mask.selected_indices() {
-                let reply = self.replies.iter().find(|reply| reply.mask.contains(column))?;
-                let position = reply.mask.selected_indices().position(|index| index == column)?;
-                cells.push(*reply.cells.get(blob * reply.mask.count() + position)?);
-            }
-        }
-        let sidecar = BlobTransactionCellSidecar::new(
-            metadata.commitments.clone(),
-            metadata.cell_proofs.clone(),
-            cells,
-            self.mask,
-        )?;
+        let sidecar = self.merged(metadata, None)?;
         sidecar.validate(hashes, EnvKzgSettings::Default.get()).ok()?;
         // A sample drops its random columns once checked, so they're never announced.
         let sidecar = if keep == self.mask {
@@ -199,25 +188,45 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         Some(sidecar)
     }
 
-    // Whether cells `peer` sent fail against its own body. Cells from other peers may only fail
-    // because of the body's proofs, so their senders aren't certainly at fault.
+    // Merges the cells of `peer`'s replies, or of all replies, into one sidecar. Cells are laid
+    // out blob by blob, and each column has one reply, see `cells`.
+    fn merged(
+        &self,
+        metadata: &BlobTransactionSidecarEip7594,
+        peer: Option<PeerId>,
+    ) -> Option<BlobTransactionCellSidecar> {
+        let replies =
+            || self.replies.iter().filter(move |reply| peer.is_none_or(|p| reply.peer == p));
+        let mask = replies().fold(BlobCellMask::default(), |mask, reply| mask.union(reply.mask));
+        let mut cells = Vec::with_capacity(metadata.commitments.len() * mask.count());
+        for blob in 0..metadata.commitments.len() {
+            for column in mask.selected_indices() {
+                let reply = replies().find(|reply| reply.mask.contains(column))?;
+                let position = reply.mask.selected_indices().position(|index| index == column)?;
+                cells.push(*reply.cells.get(blob * reply.mask.count() + position)?);
+            }
+        }
+        BlobTransactionCellSidecar::new(
+            metadata.commitments.clone(),
+            metadata.cell_proofs.clone(),
+            cells,
+            mask,
+        )
+    }
+
+    // Whether cells `peer` sent fail against its own body, checked in one batch as a peer can
+    // split them over many replies. Cells from other peers may only fail because of the body's
+    // proofs, so their senders aren't certainly at fault.
     fn sent_invalid_cells(&self, peer: PeerId, transaction: &T) -> bool {
         let Some(metadata) = transaction.blob_sidecar().and_then(|sidecar| sidecar.as_eip7594())
         else {
             return false
         };
         let Some(hashes) = transaction.blob_versioned_hashes() else { return false };
-        self.replies.iter().filter(|reply| reply.peer == peer).any(|reply| {
-            BlobTransactionCellSidecar::new(
-                metadata.commitments.clone(),
-                metadata.cell_proofs.clone(),
-                reply.cells.clone(),
-                reply.mask,
-            )
-            .is_none_or(|sidecar| {
+        self.replies.iter().any(|reply| reply.peer == peer) &&
+            self.merged(metadata, Some(peer)).is_none_or(|sidecar| {
                 is_peer_fault(sidecar.validate(hashes, EnvKzgSettings::Default.get()))
             })
-        })
     }
 }
 
@@ -283,7 +292,13 @@ mod tests {
         // because of the body's proofs.
         let invalid = vec![Cell::repeat_byte(1)];
         assert_eq!(verify(body_sender, invalid.clone()).unwrap_err(), Some(body_sender));
-        assert_eq!(verify(PeerId::random(), invalid).unwrap_err(), None);
+        assert_eq!(verify(PeerId::random(), invalid.clone()).unwrap_err(), None);
+        // A body's sender that sent no cells isn't at fault for another peer's.
+        let mut unverified = UnverifiedBlobTx::default();
+        unverified.body(body_sender, tx, usize::MAX).unwrap();
+        unverified.cells(PeerId::random(), kept, cells.matching_cells(kept).unwrap()).unwrap();
+        unverified.cells(PeerId::random(), dropped, invalid).unwrap();
+        assert_eq!(unverified.verify(kept).unwrap_err(), None);
     }
 
     #[test]
