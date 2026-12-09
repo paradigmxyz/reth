@@ -433,6 +433,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             }
             // The reply just came from the session that sent it.
             if self.on_response(hash, peer, id, response) {
+                self.metrics.failed_cell_requests.increment(1);
                 checked.push(Err((peer, true)));
             }
         }
