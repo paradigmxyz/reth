@@ -336,6 +336,10 @@ pub fn apply_precompile_overrides(
 /// execution. This matches the spec rule `"gasLimit: blockGasLimit - soFarUsedGasInBlock"` and
 /// geth's per-call `sanitizeCall` behavior.
 ///
+/// Before Amsterdam, the transaction gas limit cap of the builder's EVM environment (EIP-7825)
+/// bounds that default, and a call with a higher `gas` fails with [`EthApiError::InvalidParams`].
+/// A caller that lifts the cap, as `eth_simulateV1` does without validation, disables both.
+///
 /// `call_nonce` returns the nonce for a call without one from the state before the call, or `None`
 /// to use the sender's account nonce.
 ///
@@ -388,6 +392,20 @@ where
             block_gas_limit.saturating_sub(cumulative_tx_gas_used)
         };
         let mut default_gas_limit = block_gas_remaining;
+
+        // Before Amsterdam the cap bounds the whole gas limit (EIP-7825). A supplied gas limit is
+        // checked first: the spec puts this before the block gas check, and the RPC gas cap below
+        // can lower it to the cap.
+        if !is_amsterdam {
+            if let Some(gas_limit) = call.as_ref().gas_limit() &&
+                gas_limit > tx_gas_limit_cap
+            {
+                return Err(EthApiError::InvalidParams(format!(
+                    "transaction gas limit too high (cap: {tx_gas_limit_cap}, tx: {gas_limit})"
+                )))
+            }
+            default_gas_limit = default_gas_limit.min(tx_gas_limit_cap);
+        }
 
         if let Some(gas_limit) = call.as_ref().gas_limit() &&
             gas_limit > block_gas_remaining

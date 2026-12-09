@@ -155,7 +155,7 @@ async fn test_simulate_v1_no_fields_call_defaults_to_remaining_block_gas() -> ey
     Ok(())
 }
 
-async fn assert_validation_uses_remaining_gas(fork: EthereumHardfork) -> eyre::Result<()> {
+async fn assert_validation_default_gas(fork: EthereumHardfork, expected: u64) -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
     let (node, wallet) = EthereumNode::test_setup_for(fork).build_single().await?;
@@ -190,21 +190,94 @@ async fn assert_validation_uses_remaining_gas(fork: EthereumHardfork) -> eyre::R
     assert!(result[0].calls[0].status);
     let txs = result[0].inner.transactions.as_transactions().expect("expected full transactions");
     assert_eq!(txs.len(), 1);
-    assert_eq!(txs[0].gas_limit(), 30_000_000);
-    assert!(txs[0].gas_limit() > MAX_TX_GAS_LIMIT_OSAKA);
+    assert_eq!(txs[0].gas_limit(), expected);
 
     Ok(())
 }
 
 #[tokio::test]
-async fn test_simulate_v1_validation_omitted_gas_uses_remaining_gas_osaka() -> eyre::Result<()> {
-    assert_validation_uses_remaining_gas(EthereumHardfork::Osaka).await
+async fn test_simulate_v1_validation_omitted_gas_uses_remaining_gas_prague() -> eyre::Result<()> {
+    assert_validation_default_gas(EthereumHardfork::Prague, 30_000_000).await
+}
+
+#[tokio::test]
+async fn test_simulate_v1_validation_omitted_gas_uses_tx_gas_cap_osaka() -> eyre::Result<()> {
+    assert_validation_default_gas(EthereumHardfork::Osaka, MAX_TX_GAS_LIMIT_OSAKA).await
+}
+
+#[tokio::test]
+async fn test_simulate_v1_tx_gas_cap_osaka() -> eyre::Result<()> {
+    reth_tracing::init_test_tracing();
+
+    let (node, wallet) =
+        EthereumNode::test_setup_for(EthereumHardfork::Osaka).build_single().await?;
+    let provider = node.rpc_provider_with_wallet(wallet.signer(0));
+
+    let call = TransactionRequest::default()
+        .to(Address::with_last_byte(0x42))
+        .max_fee_per_gas(0)
+        .max_priority_fee_per_gas(0);
+    let payload = |validation: bool, gas_limit: u64| {
+        let sim_block = SimBlock::default()
+            .with_block_overrides(BlockOverrides {
+                gas_limit: Some(30_000_000),
+                base_fee: Some(U256::ZERO),
+                ..Default::default()
+            })
+            .call(call.clone().gas_limit(gas_limit));
+        let mut payload = SimulatePayload::default().with_full_transactions().extend(sim_block);
+        payload.validation = validation;
+        payload
+    };
+
+    for (validation, gas_limit) in
+        [(true, MAX_TX_GAS_LIMIT_OSAKA), (false, MAX_TX_GAS_LIMIT_OSAKA + 1)]
+    {
+        let result: Vec<SimulatedBlock> = provider
+            .raw_request("eth_simulateV1".into(), (&payload(validation, gas_limit), "latest"))
+            .await?;
+        assert!(result[0].calls[0].status);
+        let txs =
+            result[0].inner.transactions.as_transactions().expect("expected full transactions");
+        assert_eq!(txs[0].gas_limit(), gas_limit);
+    }
+
+    // An RPC gas cap at the transaction gas cap must not hide the gas that the call asked for.
+    let (capped_node, _) = EthereumNode::test_setup_for(EthereumHardfork::Osaka)
+        .with_rpc_modifier(|mut rpc| {
+            rpc.rpc_gas_cap = MAX_TX_GAS_LIMIT_OSAKA;
+            rpc
+        })
+        .build_single()
+        .await?;
+    for provider in [provider, capped_node.rpc_provider_with_wallet(wallet.signer(0))] {
+        // The second gas limit is also above the block gas limit: the cap is checked first.
+        for gas_limit in [MAX_TX_GAS_LIMIT_OSAKA + 1, 30_000_001] {
+            let err = provider
+                .raw_request::<_, Vec<SimulatedBlock>>(
+                    "eth_simulateV1".into(),
+                    (&payload(true, gas_limit), "latest"),
+                )
+                .await
+                .unwrap_err();
+            let err = err.as_error_resp().expect("expected an error response");
+            assert_eq!(err.code, -32602);
+            assert_eq!(
+                err.message,
+                format!(
+                    "transaction gas limit too high (cap: {MAX_TX_GAS_LIMIT_OSAKA}, tx: {gas_limit})"
+                )
+            );
+        }
+    }
+
+    Ok(())
 }
 
 #[tokio::test]
 async fn test_simulate_v1_validation_omitted_gas_uses_remaining_gas_amsterdam() -> eyre::Result<()>
 {
-    assert_validation_uses_remaining_gas(EthereumHardfork::Amsterdam).await
+    assert_validation_default_gas(EthereumHardfork::Amsterdam, 30_000_000).await
 }
 
 #[tokio::test]
