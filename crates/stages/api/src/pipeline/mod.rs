@@ -87,6 +87,8 @@ pub struct Pipeline<N: ProviderNodeTypes> {
     /// Whether an unwind should fail the syncing process. Should only be set when downloading
     /// blocks from trusted sources and expecting them to be valid.
     fail_on_unwind: bool,
+    /// Return invalid block errors to the file import loop so it can finish the valid prefix.
+    stop_on_invalid_block: bool,
     /// Block that was chosen as a target of the last unwind triggered by
     /// [`StageError::DetachedHead`] error.
     last_detached_head_unwind_target: Option<B256>,
@@ -227,7 +229,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     /// the pipeline (for example the `Finish` stage). Or [`ControlFlow::Unwind`] of the stage
     /// that caused the unwind.
     pub async fn run_loop(&mut self) -> Result<ControlFlow, PipelineError> {
-        self.run_loop_until(None, false).await
+        self.run_loop_until(None).await
     }
 
     /// Runs one pipeline pass through `last_stage`, including that stage.
@@ -262,7 +264,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             None => {}
         }
 
-        self.run_loop_until(Some(last_stage), false).await
+        self.run_loop_until(Some(last_stage)).await
     }
 
     /// Runs a file import through `target`, finishing at the parent if a block is rejected.
@@ -273,10 +275,11 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         mut self,
         target: BlockNumber,
     ) -> Result<ControlFlow, PipelineError> {
+        self.stop_on_invalid_block = true;
         self.max_block = Some(target);
         let mut stopped = None;
         loop {
-            match self.run_loop_until(None, true).await {
+            match self.run_loop().await {
                 Err(PipelineError::Stage(StageError::Block { block, .. })) => {
                     let target = block.block.number.saturating_sub(1);
                     // Keep downloaded ancestors, including any from earlier imports. Stages
@@ -295,7 +298,6 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     async fn run_loop_until(
         &mut self,
         last_stage: Option<StageId>,
-        stop_on_invalid_block: bool,
     ) -> Result<ControlFlow, PipelineError> {
         self.resume_unwind()?;
         self.move_to_static_files()?;
@@ -306,9 +308,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             let stage_id = stage.id();
 
             trace!(target: "sync::pipeline", stage = %stage_id, "Executing stage");
-            let next = self
-                .execute_stage_to_completion(previous_stage, stage_index, stop_on_invalid_block)
-                .await?;
+            let next = self.execute_stage_to_completion(previous_stage, stage_index).await?;
 
             trace!(target: "sync::pipeline", stage = %stage_id, ?next, "Completed stage");
 
@@ -572,7 +572,6 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         &mut self,
         previous_stage: Option<BlockNumber>,
         stage_index: usize,
-        stop_on_invalid_block: bool,
     ) -> Result<ControlFlow, PipelineError> {
         let total_stages = self.stages.len();
 
@@ -621,7 +620,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
 
             if let Err(err) = self.stage(stage_index).execute_ready(exec_input).await {
                 self.event_sender.notify(PipelineEvent::Error { stage_id });
-                match self.on_stage_error(stage_id, prev_checkpoint, err, stop_on_invalid_block)? {
+                match self.on_stage_error(stage_id, prev_checkpoint, err)? {
                     Some(ctrl) => return Ok(ctrl),
                     None => continue,
                 };
@@ -684,9 +683,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                     drop(provider_rw);
                     self.event_sender.notify(PipelineEvent::Error { stage_id });
 
-                    if let Some(ctrl) =
-                        self.on_stage_error(stage_id, prev_checkpoint, err, stop_on_invalid_block)?
-                    {
+                    if let Some(ctrl) = self.on_stage_error(stage_id, prev_checkpoint, err)? {
                         return Ok(ctrl)
                     }
                 }
@@ -699,7 +696,6 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         stage_id: StageId,
         prev_checkpoint: Option<StageCheckpoint>,
         err: StageError,
-        stop_on_invalid_block: bool,
     ) -> Result<Option<ControlFlow>, PipelineError> {
         if let StageError::DetachedHead { local_head, header, error } = err {
             warn!(target: "sync::pipeline", stage = %stage_id, ?local_head, ?header, %error, "Stage encountered detached head");
@@ -765,7 +761,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 }
             }
 
-            if stop_on_invalid_block &&
+            if self.stop_on_invalid_block &&
                 !matches!(&error, BlockErrorKind::Execution(err) if err.as_internal().is_some())
             {
                 return Err(StageError::Block { block, error }.into())
@@ -1447,7 +1443,7 @@ mod tests {
                 error: Box::new(ConsensusError::BaseFeeMissing),
             };
 
-            let flow = pipeline.on_stage_error(StageId::Headers, None, error, false).unwrap();
+            let flow = pipeline.on_stage_error(StageId::Headers, None, error).unwrap();
 
             assert_eq!(
                 flow,

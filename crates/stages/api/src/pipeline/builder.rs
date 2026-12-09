@@ -88,6 +88,7 @@ impl<Provider> PipelineBuilder<Provider> {
             progress: Default::default(),
             metrics_tx,
             fail_on_unwind,
+            stop_on_invalid_block: false,
             last_detached_head_unwind_target: None,
             detached_head_attempts: 0,
         }

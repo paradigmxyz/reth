@@ -117,9 +117,7 @@ where
             runtime.clone(),
         )
     };
-    // Drop the read provider before the unwind commits changes to static files.
-    let pending_unwind = provider_factory.provider()?.pipeline_unwind()?;
-    if let Some(unwind) = pending_unwind {
+    if let Some(unwind) = provider_factory.pipeline_unwind()? {
         // Resume before taking the decoder's head and the initial import counts.
         let (mut pipeline, _) = build_pipeline(FileClient::from_blocks([]))?;
         pipeline.resume_unwind()?;
@@ -156,10 +154,7 @@ where
     let mut total_decoded_blocks = 0;
     let mut total_decoded_txns = 0;
 
-    // Track if we stopped due to an invalid block
-    let mut stopped_on_invalid_block = false;
-    let mut bad_block_number: Option<u64> = None;
-    let mut last_valid_block_number: Option<u64> = None;
+    let mut stopped_at = None;
 
     let skip_invalid_blocks = !import_config.fail_on_invalid_block;
     while let Some(file_client) = reader
@@ -175,12 +170,10 @@ where
             "Importing chain file chunk"
         );
 
-        if file_client.headers_len() == 0 {
+        let Some(tip) = file_client.tip_header().map(|header| header.num_hash()) else {
             debug!(target: "reth::import", "Skipping chain file chunk without valid blocks");
-            continue;
-        }
-
-        let tip = file_client.tip_header().ok_or(eyre::eyre!("file client has no tip"))?.num_hash();
+            continue
+        };
         info!(target: "reth::import", "Chain file chunk read");
 
         total_decoded_blocks += file_client.headers_len();
@@ -211,7 +204,7 @@ where
             }
         } else {
             let result = tokio::select! {
-                res = pipeline.run_until_invalid_block(tip.number) => res,
+                res = pipeline.run_until_invalid_block(tip.number) => res?,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
@@ -219,7 +212,7 @@ where
             };
 
             match result {
-                Ok(ControlFlow::Unwind { target, bad_block }) => {
+                ControlFlow::Unwind { target, bad_block } => {
                     // An invalid block was encountered; stop at last valid block
                     let bad = bad_block.block.number;
                     warn!(
@@ -228,20 +221,14 @@ where
                         last_valid_block = target,
                         "Invalid block encountered during import; stopping at last valid block"
                     );
-                    stopped_on_invalid_block = true;
-                    bad_block_number = Some(bad);
-                    last_valid_block_number = Some(target);
+                    stopped_at = Some((bad, target));
                     break;
                 }
-                Ok(ControlFlow::Continue { block_number }) => {
+                ControlFlow::Continue { block_number } => {
                     debug!(target: "reth::import", block_number, "Pipeline chunk completed");
                 }
-                Ok(ControlFlow::NoProgress { block_number }) => {
+                ControlFlow::NoProgress { block_number } => {
                     debug!(target: "reth::import", ?block_number, "Pipeline made no progress");
-                }
-                Err(e) => {
-                    // Propagate other pipeline errors
-                    return Err(e.into());
                 }
             }
         }
@@ -263,14 +250,15 @@ where
         provider.block_body_indices(indexed_block)?.map_or(0, |indices| indices.next_tx_num());
     let total_imported_txns = usize::try_from(indexed_txns.saturating_sub(init_txns))?;
 
+    let (bad_block, last_valid_block) = stopped_at.unzip();
     let result = ImportResult {
         total_decoded_blocks,
         total_decoded_txns,
         total_imported_blocks,
         total_imported_txns,
-        stopped_on_invalid_block,
-        bad_block: bad_block_number,
-        last_valid_block: last_valid_block_number,
+        stopped_on_invalid_block: stopped_at.is_some(),
+        bad_block,
+        last_valid_block,
     };
 
     if result.stopped_on_invalid_block {
