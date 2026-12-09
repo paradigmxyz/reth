@@ -3017,6 +3017,8 @@ mod tests {
         response.send(Ok(reply(&[hash], requested))).unwrap();
         poll_until(&mut manager, |manager| manager.pool.contains(&hash).then_some(())).await;
         manager.peers.get_mut(&first).unwrap().seen_transactions.insert(hash);
+        // The second peer never answers, and announcing to it would make it a provider.
+        manager.peers.remove(&second);
         // `OkValidator` keeps no sidecar, so the sample is stored as the pool would.
         let sample = BlobTransactionCellSidecar::new(
             cells.commitments().to_vec(),
@@ -3067,20 +3069,22 @@ mod tests {
             .await;
             assert_eq!(stored.cells(), cells.matching_cells(columns).unwrap());
         }
-        // Peers are told of the columns the samples gained.
-        let announced =
+        // Peers are told of the columns the samples gained, once the fetch ends after storing.
+        let announced = poll_until(&mut manager, |_| {
             std::iter::from_fn(|| network.try_recv_handle_message().ok()).find_map(|message| {
                 match message {
                     NetworkHandleMessage::SendPooledTransactionHashes {
                         peer_id,
                         msg: NewPooledTransactionHashes::Eth72(announced),
-                    } if peer_id == second && announced.cell_mask == Some(columns.to_b128()) => {
+                    } if peer_id == first && announced.cell_mask == Some(columns.to_b128()) => {
                         Some(announced)
                     }
                     _ => None,
                 }
-            });
-        assert_eq!(B256Set::from_iter(announced.unwrap().hashes), both);
+            })
+        })
+        .await;
+        assert_eq!(B256Set::from_iter(announced.hashes), both);
 
         // Samples that left the pool ask for nothing.
         manager.pool.remove_transactions(both.into_iter().collect());
