@@ -53,32 +53,6 @@ async fn wait_for_blobs<P: TransactionPool>(
     assert_eq!(sidecar.as_eip7594(), Some(full));
 }
 
-#[test_case(1; "one_blob")]
-#[test_case(6; "six_blobs")]
-#[tokio::test(flavor = "multi_thread")]
-async fn blob_tx_travels_between_eth72_nodes_as_cells(blobs: u8) {
-    reth_tracing::init_test_tracing();
-    let provider = osaka_provider();
-    let net = Testnet::from_configs([
-        PeerConfig::new(provider.clone()).with_eth72(),
-        PeerConfig::new(provider.clone()).with_eth72(),
-    ])
-    .await
-    .with_eth_pool()
-    .with_request_handlers()
-    .spawn();
-    net.connect_peers().await;
-    let [source, sink] = net.peers_array();
-    assert_eq!(eth_version(source, sink).await, EthVersion::Eth72);
-
-    let (tx, full) = funded_blob_tx(&provider, blobs);
-    let hash = *tx.hash();
-    source.pool().unwrap().add_external_transaction(tx).await.unwrap();
-
-    wait_for_blobs(sink, hash, &full).await;
-    assert_eq!(sink.network().num_connected_peers(), 1);
-}
-
 #[test_case(true; "eth71_source")]
 #[test_case(false; "eth71_sink")]
 #[tokio::test(flavor = "multi_thread")]
@@ -101,8 +75,10 @@ async fn blob_tx_travels_in_full_with_an_eth71_peer(eth71_source: bool) {
     assert_eq!(sink.network().num_connected_peers(), 1);
 }
 
+#[test_case(1; "one_blob")]
+#[test_case(6; "six_blobs")]
 #[tokio::test(flavor = "multi_thread")]
-async fn blob_tx_relays_over_two_eth72_sessions() {
+async fn blob_tx_relays_over_two_eth72_sessions(blobs: u8) {
     reth_tracing::init_test_tracing();
     let provider = osaka_provider();
     let net = Testnet::from_configs([0; 3].map(|_| PeerConfig::new(provider.clone()).with_eth72()))
@@ -119,7 +95,7 @@ async fn blob_tx_relays_over_two_eth72_sessions() {
     assert_eq!(eth_version(source, relay).await, EthVersion::Eth72);
     assert_eq!(eth_version(relay, sink).await, EthVersion::Eth72);
 
-    let (tx, full) = funded_blob_tx(&provider, 2);
+    let (tx, full) = funded_blob_tx(&provider, blobs);
     let hash = *tx.hash();
     source.pool().unwrap().add_external_transaction(tx).await.unwrap();
 
