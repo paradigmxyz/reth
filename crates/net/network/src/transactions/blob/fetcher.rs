@@ -69,8 +69,8 @@ const MAX_PENDING_TRANSACTIONS: usize = 4096;
 const MAX_PENDING_PER_PEER: usize = 64;
 
 /// Most bytes held for stored bodies, each charged with the cells it still needs. A transaction
-/// takes at most about 0.9 MiB (6 blobs × 64 columns × 2 KiB cells, plus a 128 KiB input and
-/// 36 KiB of proofs), so the 64 MiB total fits about 70 of them.
+/// takes about 0.9 MiB with the default 128 KiB input limit (6 blobs × 64 columns × 2 KiB cells,
+/// plus the input and 36 KiB of proofs), so the 64 MiB total fits about 70 of them.
 const MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Most bytes held for the bodies one peer sent, so it can't fill the buffer alone: filling it
