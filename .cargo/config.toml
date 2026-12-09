@@ -5,6 +5,19 @@ docs = "doc --workspace --all-features --no-deps"
 # Keeps the version build script from rerunning on every commit and build. Artifacts built for
 # users must set `VERGEN_IDEMPOTENT=0` to stamp the real build time.
 VERGEN_IDEMPOTENT = "1"
+# librocksdb-sys adds `-mavx2` when rustc reports `avx2`, but only passes `-mpclmul` when
+# `pclmulqdq` is in `CARGO_CFG_TARGET_FEATURE`. Setting `RUSTFLAGS=-C target-cpu=x86-64-v3` replaces
+# the target `rustflags` below, so enable PCLMUL for C/C++ deps (RocksDB crc32c) on x86-64 Linux.
+# Safe on CPUs Reth targets; override `CXXFLAGS_x86_64-unknown-linux-gnu` in the environment if
+# needed.
+CXXFLAGS_x86_64-unknown-linux-gnu = { value = "-mpclmul", force = false }
+
+# librocksdb-sys enables AVX2-related C++ paths when rustc reports `avx2`, but only passes
+# `-mpclmul` when `pclmulqdq` is in `CARGO_CFG_TARGET_FEATURE`. Rust's `x86-64-v3`/`v4` levels
+# include AVX2 but not `pclmulqdq`. Release Docker images pass `-C target-feature=+pclmulqdq`; enable
+# it for default `cargo build` invocations too.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+pclmulqdq"]
 
 [target.x86_64-pc-windows-msvc]
 rustflags = [
