@@ -261,6 +261,7 @@ where
     /// cursor. Children which are not retained are converted later, in [`Self::pop_branch`].
     fn commit_child(
         &mut self,
+        targets: &mut Option<TargetsCursor<'_>>,
         child_path: Nibbles,
         child: ProofTrieBranchChild<VE::DeferredEncoder>,
     ) -> Result<RlpNode, StateProofError> {
@@ -285,7 +286,12 @@ where
         self.rlp_encode_buf.clear();
         proof_node.node.encode(&mut self.rlp_encode_buf);
 
-        self.retained_proofs.extend(branch_node);
+        // An extension proves absence on its own when the target diverges within its key.
+        if let Some(branch_node) = branch_node &&
+            self.should_retain(targets, &branch_node.path, true)
+        {
+            self.retained_proofs.push(branch_node);
+        }
         self.retained_proofs.push(proof_node);
         Ok(RlpNode::from_rlp(&self.rlp_encode_buf))
     }
@@ -356,7 +362,7 @@ where
         // to pop_branch() to give DeferredEncoder time for async work.
         if self.should_retain(targets, &child_path, true) {
             let (hash_mask_bit, tree_mask_bit) = child.mask_bits();
-            let child_rlp_node = self.commit_child(child_path, child)?;
+            let child_rlp_node = self.commit_child(targets, child_path, child)?;
             trace!(target: TRACE_TARGET, ?child_rlp_node, "Pushing committed child RlpNode onto stack");
             self.child_stack.push(ProofTrieBranchChild::RlpNode {
                 node: child_rlp_node,
@@ -1349,7 +1355,11 @@ where
                 root_node.masks = None;
             }
 
-            self.retained_proofs.extend(branch_node);
+            if let Some(branch_node) = branch_node &&
+                self.should_retain(&mut targets, &branch_node.path, true)
+            {
+                self.retained_proofs.push(branch_node);
+            }
             self.retained_proofs.push(root_node);
             return Ok(())
         };
@@ -1377,7 +1387,11 @@ where
         self.rlp_encode_buf.clear();
         let (root_node, branch_node) =
             root_node.into_proof_trie_node(child_path, &mut self.rlp_encode_buf)?;
-        self.retained_proofs.extend(branch_node);
+        if let Some(branch_node) = branch_node &&
+            self.should_retain(&mut targets, &branch_node.path, true)
+        {
+            self.retained_proofs.push(branch_node);
+        }
         self.retained_proofs.push(root_node);
 
         Ok(())
@@ -1469,10 +1483,9 @@ where
 
     /// Generate a proof for the given targets.
     ///
-    /// Given a set of [`ProofV2Target`]s, returns nodes on the requested paths, including the child
-    /// branch of every retained extension so its persistence masks remain available even for an
-    /// absence target that diverges within the extension key. Nodes are sorted in depth-first
-    /// post-order (children before parents).
+    /// Given a set of [`ProofV2Target`]s, returns nodes on the requested paths. An extension's
+    /// child branch is retained only if its path also matches a target. Nodes are sorted in
+    /// depth-first post-order (children before parents).
     ///
     /// Targets may be supplied in any order. Calculation sorts the slice in place by known parent
     /// context, then by key within each group.
@@ -1515,22 +1528,10 @@ where
     /// Calculates the root node of the trie.
     ///
     /// This method does not accept targets or retain descendant proofs. Returns the standard root
-    /// node, which can be used to compute the root hash via [`Self::compute_root_hash`]. For a root
-    /// extension, use [`Self::root_nodes`] to also obtain its separate child branch.
+    /// node, even for an empty trie, which can be used to compute the root hash via
+    /// [`Self::compute_root_hash`].
     #[instrument(target = TRACE_TARGET, level = "trace", skip(self, value_encoder))]
     pub fn root_node(&mut self, value_encoder: &mut VE) -> Result<ProofTrieNode, StateProofError> {
-        self.root_nodes(value_encoder)?.pop().ok_or_else(|| {
-            StateProofError::TrieInconsistency("root calculation returned no root node".to_string())
-        })
-    }
-
-    /// Calculates the root and, for an extension root, its separate child branch.
-    ///
-    /// Nodes are returned children before parents; the root is always last, even for an empty trie.
-    pub fn root_nodes(
-        &mut self,
-        value_encoder: &mut VE,
-    ) -> Result<Vec<ProofTrieNode>, StateProofError> {
         self.trie_cursor.reset();
         self.hashed_cursor.reset();
 
@@ -1557,7 +1558,9 @@ where
             return Err(err);
         }
 
-        Ok(core::mem::take(&mut self.retained_proofs))
+        self.retained_proofs.pop().ok_or_else(|| {
+            StateProofError::TrieInconsistency("root calculation returned no root node".to_string())
+        })
     }
 }
 
@@ -1576,10 +1579,9 @@ where
 
     /// Generate a proof for a storage trie at the given hashed address.
     ///
-    /// Given a set of [`ProofV2Target`]s, returns nodes on the requested paths, including the child
-    /// branch of every retained extension so its persistence masks remain available even for an
-    /// absence target that diverges within the extension key. Nodes are sorted in depth-first
-    /// post-order (children before parents).
+    /// Given a set of [`ProofV2Target`]s, returns nodes on the requested paths. An extension's
+    /// child branch is retained only if its path also matches a target. Nodes are sorted in
+    /// depth-first post-order (children before parents).
     ///
     /// Targets may be supplied in any order. Calculation sorts the slice in place by known parent
     /// context, then by key within each group.
@@ -1616,31 +1618,17 @@ where
     /// Calculates the root node of a storage trie.
     ///
     /// This method does not accept targets or retain descendant proofs. Returns the standard root
-    /// node, which can be used to compute the root hash via [`Self::compute_root_hash`]. For a root
-    /// extension, use [`Self::storage_root_nodes`] to also obtain its separate child branch.
+    /// node, even for an empty trie, which can be used to compute the root hash via
+    /// [`Self::compute_root_hash`].
     #[instrument(target = TRACE_TARGET, level = "trace", skip(self))]
     pub fn storage_root_node(
         &mut self,
         hashed_address: B256,
     ) -> Result<ProofTrieNode, StateProofError> {
-        self.storage_root_nodes(hashed_address)?.pop().ok_or_else(|| {
-            StateProofError::TrieInconsistency(
-                "storage root calculation returned no root node".to_string(),
-            )
-        })
-    }
-
-    /// Calculates storage root nodes in children-before-parents order.
-    ///
-    /// Includes the separate child branch of an extension root, even without proof targets.
-    pub fn storage_root_nodes(
-        &mut self,
-        hashed_address: B256,
-    ) -> Result<Vec<ProofTrieNode>, StateProofError> {
         self.hashed_cursor.set_hashed_address(hashed_address);
 
         if self.hashed_cursor.is_storage_empty()? {
-            return Ok(vec![ProofTrieNode::empty()]);
+            return Ok(ProofTrieNode::empty());
         }
 
         // Don't call `set_hashed_address` on the trie cursor until after the previous shortcut has
@@ -1649,7 +1637,7 @@ where
 
         // Create a mutable storage value encoder
         let mut storage_value_encoder = StorageValueEncoder;
-        self.root_nodes(&mut storage_value_encoder)
+        self.root_node(&mut storage_value_encoder)
     }
 
     /// Calculates the storage root hash of the account at `hashed_address`.
@@ -1931,17 +1919,6 @@ mod tests {
                 legacy_nodes.iter().filter_map(move |node| project_legacy_proof_node(node, target))
             })
             .collect::<Vec<_>>();
-        // A retained extension also reveals its child branch and persistence masks, even when
-        // the target diverges within the extension key.
-        let branches = projected
-            .iter()
-            .filter_map(|node| {
-                let TrieNode::Extension(extension) = &node.node else { return None };
-                let branch_path = node.path.join(&extension.key);
-                legacy_nodes.iter().find(|node| node.path == branch_path).cloned()
-            })
-            .collect::<Vec<_>>();
-        projected.extend(branches);
         projected.sort_unstable_by(|a, b| depth_first::cmp(&a.path, &b.path));
         projected.dedup_by(|a, b| {
             if a.path != b.path {
@@ -3477,5 +3454,51 @@ mod tests {
             "Root hash should match trie without key_63; cached hash index is off when \
              an earlier hashed child has no leaves (absence proof target)"
         );
+    }
+
+    #[reth_concurrency::test]
+    fn test_extension_children_require_matching_targets() {
+        let slot_a = B256::right_padding_from(&[0x34, 0x30]);
+        let slot_b = B256::right_padding_from(&[0x34, 0x31]);
+        let before = B256::right_padding_from(&[0x34, 0x20]);
+        let after = B256::right_padding_from(&[0x34, 0x40]);
+        let missing_child = B256::right_padding_from(&[0x34, 0x32]);
+        let branch_path = Nibbles::from_nibbles([3, 4, 3]);
+
+        for has_sibling in [false, true] {
+            let mut storage = BTreeMap::from([(slot_a, U256::ONE), (slot_b, U256::from(2))]);
+            if has_sibling {
+                storage.insert(B256::right_padding_from(&[0x90]), U256::from(3));
+            }
+            let harness = ProofTestHarness::new(storage);
+            for parent in [
+                ProofV2TargetParent::NONE,
+                ProofV2TargetParent::new(0),
+                ProofV2TargetParent::new(1),
+            ] {
+                for (keys, retains_branch) in [
+                    (vec![before], false),
+                    (vec![after], false),
+                    (vec![before, after], false),
+                    (vec![slot_a], true),
+                    (vec![missing_child], true),
+                    (vec![after, slot_a, before], true),
+                ] {
+                    let mut targets = keys
+                        .into_iter()
+                        .map(|key| ProofV2Target::new(key).with_parent(parent))
+                        .collect::<Vec<_>>();
+                    let (proof, root) = harness.proof_v2(&mut targets);
+                    assert_eq!(
+                        proof.iter().any(|node| node.path == branch_path),
+                        retains_branch,
+                        "sibling={has_sibling}, parent={parent:?}, targets={targets:?}",
+                    );
+                    assert!(proof.iter().any(|node| matches!(node.node, TrieNode::Extension(_))));
+                    assert_eq!(root, (!parent.is_known()).then(|| harness.original_root()));
+                    harness.assert_proof(targets).expect("Proof generation failed");
+                }
+            }
+        }
     }
 }
