@@ -988,7 +988,7 @@ struct BlobFetcherMetrics {
     inflight_cell_requests: Gauge,
     /// `GetCells` requests sent.
     cell_requests: Counter,
-    /// `GetCells` requests that timed out, failed or got an invalid reply.
+    /// `GetCells` requests that timed out, failed or sent cells for another blob count.
     failed_cell_requests: Counter,
 }
 

@@ -3360,7 +3360,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "GetCells requests sent, and those that timed out, failed or got an invalid reply.",
+      "description": "GetCells requests sent, and those that timed out, failed or sent cells for another blob count. Cells failing their proofs count as invalid transactions.",
       "fieldConfig": {
         "defaults": {
           "color": {
