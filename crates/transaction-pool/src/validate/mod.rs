@@ -258,6 +258,13 @@ pub trait TransactionValidator: Debug + Send + Sync {
     ) -> Option<FrameValidationContext> {
         None
     }
+
+    /// Returns the largest transaction data, in bytes, this validator accepts. eth/72 uses it to
+    /// skip blob bodies whose input plus access list is larger, so wrapping validators must
+    /// forward it, or they fall back to the 128 KiB default.
+    fn max_tx_input_bytes(&self) -> usize {
+        DEFAULT_MAX_TX_INPUT_BYTES
+    }
 }
 
 impl<A, B> TransactionValidator for Either<A, B>
@@ -315,6 +322,13 @@ where
         match self {
             Self::Left(v) => v.frame_validation_context(new_tip_block),
             Self::Right(v) => v.frame_validation_context(new_tip_block),
+        }
+    }
+
+    fn max_tx_input_bytes(&self) -> usize {
+        match self {
+            Self::Left(v) => v.max_tx_input_bytes(),
+            Self::Right(v) => v.max_tx_input_bytes(),
         }
     }
 }

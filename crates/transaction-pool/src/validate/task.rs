@@ -324,6 +324,10 @@ where
     ) -> Option<FrameValidationContext> {
         self.validator.frame_validation_context(new_tip_block)
     }
+
+    fn max_tx_input_bytes(&self) -> usize {
+        self.validator.max_tx_input_bytes()
+    }
 }
 
 /// Decrements the pending-send count even if the send future is cancelled.

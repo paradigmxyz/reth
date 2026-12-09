@@ -858,6 +858,10 @@ where
     fn blob_store(&self) -> Box<dyn BlobStore> {
         Box::new(self.pool.blob_store().clone())
     }
+
+    fn max_tx_input_bytes(&self) -> usize {
+        self.validator().max_tx_input_bytes()
+    }
 }
 
 impl<V, T, S> TransactionPoolExt for Pool<V, T, S>
