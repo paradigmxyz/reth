@@ -272,7 +272,9 @@ fn assert_import(datadir: &Path, flags: &[&str], height: u64, counts: &str) -> S
     };
     assert_eq!(checkpoint("Finish"), Some(height));
     if !flags.contains(&"--no-state") {
-        assert_eq!(checkpoint("Execution"), Some(height));
+        for stage in ["Execution", "MerkleExecute", "IndexAccountHistory", "IndexStorageHistory"] {
+            assert_eq!(checkpoint(stage), Some(height), "{stage}");
+        }
     }
     for key in [PIPELINE_UNWIND, IMPORT_VALID_PREFIX] {
         assert_eq!(tx.get::<Metadata>(key.to_owned()).unwrap(), None);
@@ -293,11 +295,6 @@ fn import_retains_valid_prefix_on_execution_error() {
 
     // Recreate an interrupted unwind with the bad header still in storage.
     assert_import(dir.path(), &["--no-state"], 21, "2/2 blocks, 7/7 transactions");
-    record_interrupted_import(dir.path());
-    assert_import(dir.path(), &[], 19, "0/2 blocks, 0/7 transactions");
-}
-
-fn record_interrupted_import(datadir: &Path) {
     let unwind = PipelineUnwind {
         target: 19,
         stages: ["Headers", "Bodies", "SenderRecovery", "TransactionLookup", "Finish"]
@@ -305,14 +302,15 @@ fn record_interrupted_import(datadir: &Path) {
             .into(),
         bad_block: Some(20),
     };
-    put_import_metadata(datadir, PIPELINE_UNWIND, serde_json::to_vec(&unwind).unwrap());
+    put_import_metadata(dir.path(), PIPELINE_UNWIND, serde_json::to_vec(&unwind).unwrap());
+    assert_import(dir.path(), &[], 19, "0/2 blocks, 0/7 transactions");
 }
 
-fn prefix_record(block: &Block, no_state: bool) -> Vec<u8> {
+fn prefix_record(block: &Block) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({
         "parent": { "number": block.header.number - 1, "hash": block.header.parent_hash },
         "rejected": block.header.hash_slow(),
-        "no_state": no_state,
+        "no_state": false,
     }))
     .unwrap()
 }
@@ -351,7 +349,7 @@ fn import_resumes_with_execution_behind() {
                 block.header.state_root[0] ^= 1;
             }
             if block.header.number == 20 {
-                recovery = Some(prefix_record(block, false));
+                recovery = Some(prefix_record(block));
             }
         });
         assert_import(datadir, &["--no-state"], 21, "21/21 blocks, 71/71 transactions");
@@ -376,7 +374,7 @@ fn import_resumes_with_execution_behind() {
             fs::write(blocks, []).unwrap();
             assert_import(datadir, &[], 19, "0/0 blocks, 0/0 transactions");
         } else {
-            record_interrupted_import(datadir);
+            put_import_metadata(datadir, IMPORT_VALID_PREFIX, recovery.unwrap());
             // Recovery rejects block 19 before decoding the replacement chain or opening file two.
             fs::remove_file(blocks).unwrap();
             let replacement = Path::new(IMPORT_FIXTURE).join("chain.rlp");
@@ -424,7 +422,7 @@ fn import_unwind_resumes_on_node_startup() {
     write_import_blocks(datadir, 44, |block| {
         if block.header.number == 44 {
             block.header.state_root[0] ^= 1;
-            record = Some(prefix_record(block, false));
+            record = Some(prefix_record(block));
         }
     });
     assert_import(datadir, &["--no-state"], 44, "3/3 blocks, 11/11 transactions");
@@ -507,54 +505,6 @@ storage_history = { before = 3 }
 }
 
 #[test]
-fn import_repairs_legacy_recovery_mode() {
-    let dir = tempfile::tempdir().unwrap();
-    let datadir = dir.path();
-    let mut record = None;
-    write_import_blocks(datadir, 21, |block| {
-        if block.header.number == 20 {
-            record = Some(prefix_record(block, true));
-        }
-    });
-    assert_import(datadir, &[], 21, "21/21 blocks, 71/71 transactions");
-    let unwind = PipelineUnwind {
-        target: 19,
-        stages: [
-            "Headers",
-            "Bodies",
-            "SenderRecovery",
-            "Execution",
-            "MerkleUnwind",
-            "AccountHashing",
-            "StorageHashing",
-            "MerkleExecute",
-            "TransactionLookup",
-            "IndexStorageHistory",
-            "IndexAccountHistory",
-            "Prune",
-            "Finish",
-        ]
-        .map(String::from)
-        .into(),
-        bad_block: Some(20),
-    };
-    put_import_metadata(datadir, PIPELINE_UNWIND, serde_json::to_vec(&unwind).unwrap());
-    fs::write(datadir.join("blocks.rlp"), []).unwrap();
-    let stderr = failed_import(datadir, "--no-state");
-    assert_eq!(
-        stderr.lines().next(),
-        Some("Error: pending unwind requires Execution; retry import without --no-state")
-    );
-    let db = open_db(datadir.join("db"), DatabaseArguments::test()).unwrap();
-    assert_eq!(db.tx().unwrap().get::<Metadata>(IMPORT_VALID_PREFIX.to_owned()).unwrap(), None);
-    drop(db);
-
-    // An interrupted import could persist the incompatible mode before discovering the mismatch.
-    put_import_metadata(datadir, IMPORT_VALID_PREFIX, record.unwrap());
-    assert_import(datadir, &[], 19, "0/0 blocks, 0/0 transactions");
-}
-
-#[test]
 fn import_strict_reports_replay_error() {
     let dir = tempfile::tempdir().unwrap();
     let datadir = dir.path();
@@ -567,7 +517,7 @@ fn import_strict_reports_replay_error() {
             expected = format!("Error: stage encountered an error in block #19: validation error: mismatched block state root: got {root}, expected {}", block.header.state_root);
         }
         if block.header.number == 20 {
-            record = Some(prefix_record(block, false));
+            record = Some(prefix_record(block));
         }
     });
     assert_import(datadir, &["--no-state"], 20, "20/20 blocks, 68/68 transactions");

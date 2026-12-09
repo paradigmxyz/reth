@@ -205,20 +205,15 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 }
             }
             let earlier = self.finish_import_prefix(record).await?;
-            let bad = earlier.map(|(block, _)| block).or_else(|| {
-                record.rejected.map(|hash| {
-                    Box::new(BlockWithParent::new(
-                        record.parent.hash,
-                        BlockNumHash::new(record.parent.number + 1, hash),
-                    ))
-                })
+            let bad_block = earlier.map(|(block, _)| block).unwrap_or_else(|| {
+                Box::new(BlockWithParent::new(
+                    record.parent.hash,
+                    BlockNumHash::new(record.parent.number + 1, record.rejected),
+                ))
             });
-            return Ok(match bad {
-                Some(bad_block) => ControlFlow::Unwind {
-                    target: bad_block.block.number.saturating_sub(1),
-                    bad_block,
-                },
-                None => ControlFlow::Continue { block_number: record.parent.number },
+            return Ok(ControlFlow::Unwind {
+                target: bad_block.block.number.saturating_sub(1),
+                bad_block,
             })
         }
         self.run_loop().await
@@ -230,7 +225,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         Ok(provider.block_hash(record.parent.number)? == Some(record.parent.hash) &&
             provider
                 .block_hash(record.parent.number + 1)?
-                .is_none_or(|hash| Some(hash) == record.rejected))
+                .is_none_or(|hash| hash == record.rejected))
     }
 
     /// Run the pipeline in an infinite loop. Will terminate early if the user has specified
@@ -335,7 +330,15 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     ) -> Result<ControlFlow, PipelineError> {
         self.resume_unwind()?;
         self.move_to_static_files()?;
+        self.run_stages(last_stage, max_block, return_bad_block).await
+    }
 
+    async fn run_stages(
+        &mut self,
+        last_stage: Option<StageId>,
+        max_block: Option<BlockNumber>,
+        return_bad_block: bool,
+    ) -> Result<ControlFlow, PipelineError> {
         let mut previous_stage = None;
         for stage_index in 0..self.stages.len() {
             let stage = &self.stages[stage_index];
@@ -456,9 +459,9 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         let parent = record.parent.number;
         let mut earlier = None;
         if self.has_import_prefix(&record)? {
-            let mut base = parent;
+            let mut bad = parent + 1;
             if !record.no_state {
-                base = self
+                let base = self
                     .provider_factory
                     .get_stage_checkpoint(StageId::MerkleExecute)?
                     .unwrap_or_default()
@@ -474,25 +477,52 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 if execution > base.saturating_add(1).min(parent) {
                     self.unwind_import_stages(base, parent + 1, true)?;
                 }
-            }
-            for height in base..=parent {
-                match self.run_to_block(height).await {
-                    Err(PipelineError::Stage(StageError::Block { block, error })) => {
+
+                // Verify each intermediate root before indexing or pruning the retained prefix.
+                for height in base + 1..=parent {
+                    if let Some((block, error)) =
+                        self.replay_import_to(height, Some(StageId::MerkleExecute)).await?
+                    {
+                        bad = block.block.number;
                         earlier = Some((block, error));
                         break
                     }
-                    Ok(ControlFlow::Unwind { .. }) => return Err(PipelineError::UnexpectedUnwind),
-                    Ok(_) => {}
-                    Err(error) => return Err(error),
                 }
             }
-            let bad = earlier.as_ref().map_or(parent + 1, |(block, _)| block.block.number);
+
+            // Migrate v1 receipts once after replay. Finish the retained stages before the
+            // unwind can remove the candidate parent needed to resume an interrupted import.
+            self.move_to_static_files()?;
+            while let Some((block, error)) =
+                self.replay_import_to(bad.saturating_sub(1), None).await?
+            {
+                if block.block.number >= bad {
+                    return Err(StageError::Block { block, error }.into())
+                }
+                bad = block.block.number;
+                earlier = Some((block, error));
+            }
             self.unwind_import_stages(bad.saturating_sub(1), bad, false)?;
         }
         let provider = self.provider_factory.database_provider_rw()?;
         provider.delete_metadata(IMPORT_VALID_PREFIX)?;
         provider.commit()?;
         Ok(earlier)
+    }
+
+    async fn replay_import_to(
+        &mut self,
+        height: BlockNumber,
+        last_stage: Option<StageId>,
+    ) -> Result<Option<(Box<BlockWithParent>, BlockErrorKind)>, PipelineError> {
+        match self.run_stages(last_stage, Some(height), true).await {
+            Err(PipelineError::Stage(StageError::Block { block, error })) => {
+                Ok(Some((block, error)))
+            }
+            Ok(ControlFlow::Unwind { .. }) => Err(PipelineError::UnexpectedUnwind),
+            Ok(_) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     // Keep downloaded ancestors while replaying. Once verified, unwind every enabled stage.

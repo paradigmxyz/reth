@@ -173,7 +173,7 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
     let rejected = provider.sealed_header(2)?.unwrap();
     let record = ImportRecovery {
         parent: BlockNumHash::new(1, rejected.parent_hash),
-        rejected: Some(rejected.hash()),
+        rejected: rejected.hash(),
         no_state: false,
     };
     provider.tx_ref().put::<tables::HashedStorages>(

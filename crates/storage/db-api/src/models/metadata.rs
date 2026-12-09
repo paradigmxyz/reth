@@ -120,8 +120,8 @@ pub struct PipelineUnwind {
 pub struct ImportRecovery {
     /// Last candidate block before the rejection.
     pub parent: BlockNumHash,
-    /// Rejected header hash, if it was available when the unwind was recorded.
-    pub rejected: Option<B256>,
+    /// Hash of the header rejected during import.
+    pub rejected: B256,
     /// Whether the original import skipped state-dependent stages.
     pub no_state: bool,
 }

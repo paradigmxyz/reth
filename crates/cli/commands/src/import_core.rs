@@ -16,8 +16,8 @@ use reth_node_api::BlockTy;
 use reth_node_events::node::NodeEvent;
 use reth_provider::{
     metadata::ImportRecovery, providers::ProviderNodeTypes, BlockBodyIndicesProvider,
-    BlockHashReader, BlockNumReader, HeaderProvider, MetadataProvider, ProviderError,
-    ProviderFactory, StageCheckpointReader,
+    BlockNumReader, HeaderProvider, MetadataProvider, ProviderError, ProviderFactory,
+    StageCheckpointReader,
 };
 use reth_prune::PruneModes;
 use reth_stages::{
@@ -122,45 +122,7 @@ where
         )
     };
     let mut stopped_at = None;
-    let unwind = provider_factory.pipeline_unwind()?;
-    let mut recovery = provider_factory.import_recovery()?;
-    // Recognize an interrupted import from before prefix replay had its own record.
-    let legacy_unwind = unwind.as_ref().filter(|unwind| {
-        unwind.bad_block.and_then(|bad| bad.checked_sub(1)) == Some(unwind.target) &&
-            unwind.stages.iter().any(|id| id == StageId::Headers.as_str())
-    });
-    if recovery.is_none() &&
-        !import_config.fail_on_invalid_block &&
-        let Some(unwind) = legacy_unwind &&
-        provider_factory
-            .get_stage_checkpoint(StageId::Headers)?
-            .is_some_and(|cp| cp.block_number >= unwind.target) &&
-        provider_factory
-            .get_stage_checkpoint(StageId::Bodies)?
-            .is_some_and(|cp| cp.block_number >= unwind.target) &&
-        let Some(parent) = provider_factory.sealed_header(unwind.target)?
-    {
-        recovery = Some(ImportRecovery {
-            parent: parent.num_hash(),
-            rejected: provider_factory.block_hash(unwind.target + 1)?,
-            no_state: import_config.no_state,
-        });
-    }
-    if let Some(mut record) = recovery {
-        // Older imports could promote this unwind using the flags from a no-state retry.
-        if record.no_state &&
-            let Some(unwind) = legacy_unwind &&
-            unwind.target == record.parent.number &&
-            let Some(stage) = StageId::STATE_REQUIRED
-                .iter()
-                .find(|stage| unwind.stages.iter().any(|id| id == stage.as_str()))
-        {
-            eyre::ensure!(
-                !import_config.no_state,
-                "pending unwind requires {stage}; retry import without --no-state"
-            );
-            record.no_state = false;
-        }
+    if let Some(record) = provider_factory.import_recovery()? {
         let (mut pipeline, _) = build_pipeline(FileClient::from_blocks([]), record.no_state)?;
         if let Some((bad, error)) = pipeline.finish_import_prefix(record).await? {
             if import_config.fail_on_invalid_block {
@@ -168,7 +130,7 @@ where
             }
             stopped_at = Some((bad.block.number, bad.block.number.saturating_sub(1)));
         }
-    } else if unwind.is_some() {
+    } else if provider_factory.pipeline_unwind()?.is_some() {
         let (mut pipeline, _) =
             build_pipeline(FileClient::from_blocks([]), import_config.no_state)?;
         pipeline.resume_unwind()?;
@@ -335,7 +297,7 @@ async fn import_chunk<N: ProviderNodeTypes>(
     };
     let record = ImportRecovery {
         parent: BlockNumHash::new(block.block.number.saturating_sub(1), block.parent),
-        rejected: Some(block.block.hash),
+        rejected: block.block.hash,
         no_state,
     };
     let bad_block = pipeline.finish_import_prefix(record).await?.map_or(block, |(bad, _)| bad);
