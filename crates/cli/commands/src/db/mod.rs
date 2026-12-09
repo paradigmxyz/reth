@@ -4,10 +4,9 @@ use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_cli_runner::CliContext;
 use reth_db::version::{get_db_version, DatabaseVersionError, DB_VERSION};
-use reth_db_api::{TableViewer, Tables};
+use reth_db_api::{PackedAccountsTrie, PackedStoragesTrie, TableViewer, Tables};
 use reth_db_common::DbTool;
 use reth_storage_api::StorageSettingsCache;
-use reth_trie_db::TrieTableAdapter;
 use std::{
     io::{self, Write},
     sync::Arc,
@@ -273,13 +272,10 @@ fn view_mdbx_table<V: TableViewer<()>>(
     settings: &impl StorageSettingsCache,
     viewer: &V,
 ) -> Result<(), V::Error> {
+    let is_v2 = || settings.cached_storage_settings().is_v2();
     match table {
-        Tables::AccountsTrie => reth_trie_db::with_adapter!(settings, |A| {
-            viewer.view::<<A as TrieTableAdapter>::AccountTrieTable>()
-        }),
-        Tables::StoragesTrie => reth_trie_db::with_adapter!(settings, |A| {
-            viewer.view_dupsort::<<A as TrieTableAdapter>::StorageTrieTable>()
-        }),
+        Tables::AccountsTrie if is_v2() => viewer.view::<PackedAccountsTrie>(),
+        Tables::StoragesTrie if is_v2() => viewer.view_dupsort::<PackedStoragesTrie>(),
         _ => table.view(viewer),
     }
 }
