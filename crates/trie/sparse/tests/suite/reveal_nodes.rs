@@ -16,9 +16,8 @@ pub(super) fn test_reveal_nodes_empty_slice<T: SparseTrie>(new_trie: fn() -> T) 
         BTreeMap::from([(key_a, U256::ONE), (key_b, U256::from(2))]);
 
     let harness = SuiteTestHarness::new(storage);
-    let mut root_nodes = vec![harness.root_node()];
     let mut trie = (new_trie)();
-    trie.set_root(&mut root_nodes, true).expect("set_root should succeed");
+    trie.set_root(harness.root_node(), true).expect("set_root should succeed");
 
     let root_before = trie.root(epoch(0));
 
@@ -145,7 +144,7 @@ pub(super) fn test_reveal_nodes_skips_on_empty_root<T: SparseTrie>(new_trie: fn(
 
     // Create a trie with an empty root.
     let mut trie = (new_trie)();
-    trie.set_root(&mut [ProofTrieNode::empty()], true).expect("set_root EmptyRoot should succeed");
+    trie.set_root(ProofTrieNode::empty(), true).expect("set_root EmptyRoot should succeed");
 
     // Reveal non-empty proof nodes — should be a no-op on an empty root.
     trie.reveal_nodes(&mut proof_nodes).expect("reveal_nodes on empty root should succeed");
@@ -195,9 +194,8 @@ pub(super) fn test_reveal_nodes_filters_unreachable_boundary_leaves<T: SparseTri
     let harness = SuiteTestHarness::new(storage);
 
     // Initialize trie with root and reveal ONLY group A keys.
-    let mut root_nodes = vec![harness.root_node()];
     let mut trie = (new_trie)();
-    trie.set_root(&mut root_nodes, false).expect("set_root should succeed");
+    trie.set_root(harness.root_node(), false).expect("set_root should succeed");
 
     let mut targets_a: Vec<ProofV2Target> = keys_a.iter().map(|k| ProofV2Target::new(*k)).collect();
     let (mut proof_a, _) = harness.proof_v2(&mut targets_a);
@@ -412,7 +410,9 @@ pub(super) fn test_reveal_boundary_node_with_missing_upper_parent_branch<T: Spar
     };
     assert_eq!(extension.key, Nibbles::from_nibbles([1, 2]));
     let mut trie = (new_trie)();
-    trie.set_root(&mut root_nodes, false).expect("extension and boundary branch should reveal");
+    trie.set_root(root_nodes.iter().find(|node| node.path.is_empty()).unwrap().clone(), false)
+        .expect("extension root should reveal");
+    trie.reveal_nodes(&mut root_nodes).unwrap();
     assert!(matches!(
         trie.find_leaf(&Nibbles::unpack(key_a), None),
         Err(LeafLookupError::BlindedNode { .. })
