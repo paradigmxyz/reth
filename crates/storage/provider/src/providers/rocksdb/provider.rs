@@ -7,7 +7,7 @@ use alloy_primitives::{
 };
 use itertools::Itertools;
 use metrics::Label;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use reth_chain_state::ExecutedBlock;
 use reth_concurrency::sync::rayon::prelude::*;
 use reth_db_api::{
@@ -35,7 +35,10 @@ use std::{
     collections::BTreeMap,
     fmt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
 };
 use tracing::instrument;
 
@@ -390,8 +393,8 @@ impl RocksDBBuilder {
         self
     }
 
-    /// Builds the [`RocksDBProvider`].
-    pub fn build(self) -> ProviderResult<RocksDBProvider> {
+    /// Builds the `RocksDB` options and column family descriptors for this builder.
+    fn build_options_and_cfs(&self) -> ProviderResult<(Options, Vec<ColumnFamilyDescriptor>)> {
         let options =
             Self::default_options(self.log_level, &self.block_cache, self.enable_statistics);
 
@@ -450,39 +453,58 @@ impl RocksDBBuilder {
             }
         }
 
+        Ok((options, cf_descriptors))
+    }
+
+    /// Opens a fresh secondary `RocksDB` handle using a dedicated temporary log directory.
+    fn open_secondary_db(&self, secondary_dir: PathBuf) -> ProviderResult<SecondaryDb> {
+        let (mut options, cf_descriptors) = self.build_options_and_cfs()?;
+        // Secondary needs max_open_files = -1 to keep all FDs open.
+        options.set_max_open_files(KEEP_ALL_FILES_OPEN);
+        reth_fs_util::create_dir_all(&secondary_dir).map_err(ProviderError::other)?;
+
+        let db = DB::open_cf_descriptors_as_secondary(
+            &options,
+            &self.path,
+            &secondary_dir,
+            cf_descriptors,
+        )
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&secondary_dir);
+            ProviderError::Database(DatabaseError::Open(DatabaseErrorInfo {
+                message: e.to_string().into(),
+                code: -1,
+            }))
+        })?;
+        Ok(SecondaryDb { db, secondary_dir })
+    }
+
+    /// Builds the [`RocksDBProvider`].
+    pub fn build(self) -> ProviderResult<RocksDBProvider> {
         let metrics = self.enable_metrics.then(RocksDBMetrics::default);
 
         if self.read_only {
-            // Open as secondary instance for catch-up capability.
-            // Secondary needs max_open_files = -1 to keep all FDs open.
-            let mut options = options;
-            options.set_max_open_files(KEEP_ALL_FILES_OPEN);
-
-            let secondary_path = self
-                .path
-                .parent()
-                .unwrap_or(&self.path)
-                .join(format!("rocksdb-secondary-tmp-{}", std::process::id()));
-            reth_fs_util::create_dir_all(&secondary_path).map_err(ProviderError::other)?;
-
-            let db = DB::open_cf_descriptors_as_secondary(
-                &options,
-                &self.path,
-                &secondary_path,
-                cf_descriptors,
-            )
-            .map_err(|e| {
-                ProviderError::Database(DatabaseError::Open(DatabaseErrorInfo {
-                    message: e.to_string().into(),
-                    code: -1,
-                }))
-            })?;
+            static NEXT_SECONDARY_INSTANCE_ID: AtomicU64 = AtomicU64::new(0);
+            let instance_id = NEXT_SECONDARY_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+            let secondary_root = self.path.parent().unwrap_or(&self.path).join(format!(
+                "rocksdb-secondary-tmp-{}-{}",
+                std::process::id(),
+                instance_id
+            ));
+            // Capture the primary disk watermark *before* opening so any flush racing with
+            // `open_secondary_db` triggers a reopen on the next `try_catch_up_with_primary`.
+            let opened_watermark = primary_disk_watermark(&self.path);
+            let secondary_db = self.open_secondary_db(secondary_root.join("gen-0"))?;
             Ok(RocksDBProvider(Arc::new(RocksDBProviderInner::Secondary {
-                db,
+                db: RwLock::new(Arc::new(secondary_db)),
+                catch_up_state: Mutex::new(opened_watermark),
+                builder: self,
+                next_gen: AtomicU64::new(1),
+                secondary_root,
                 metrics,
-                secondary_path,
             })))
         } else {
+            let (options, cf_descriptors) = self.build_options_and_cfs()?;
             // Use OptimisticTransactionDB for MDBX-like transaction semantics (read-your-writes,
             // rollback) OptimisticTransactionDB uses optimistic concurrency control (conflict
             // detection at commit) and is backed by DBCommon, giving us access to
@@ -514,6 +536,60 @@ macro_rules! compress_to_buf_or_ref {
     };
 }
 
+/// Owns a secondary `RocksDB` instance and its dedicated temporary log directory.
+///
+/// Wrapped in an `Arc` so [`RocksDBProvider::try_catch_up_with_primary`] can atomically swap in a
+/// freshly opened secondary instance after a primary flush without invalidating in-flight
+/// snapshots or iterators still reading from the previous generation.
+struct SecondaryDb {
+    db: DB,
+    secondary_dir: PathBuf,
+}
+
+impl Drop for SecondaryDb {
+    fn drop(&mut self) {
+        self.db.cancel_all_background_work(true);
+        let _ = std::fs::remove_dir_all(&self.secondary_dir);
+    }
+}
+
+/// Highest WAL (`*.log`) and SST (`*.sst`) file numbers observed in the primary `RocksDB`
+/// directory.
+///
+/// Used by secondary providers to detect when the primary has flushed a memtable or rotated a WAL
+/// since the secondary was opened (working around upstream `facebook/rocksdb#14444`, where a
+/// secondary can keep serving a stale pre-flush memtable entry after `try_catch_up_with_primary`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct PrimaryDiskWatermark {
+    max_wal: u64,
+    max_sst: u64,
+}
+
+/// Scans `path` for the highest numeric `*.log` (WAL) and `*.sst` (SST) file numbers.
+fn primary_disk_watermark(path: &Path) -> PrimaryDiskWatermark {
+    let mut watermark = PrimaryDiskWatermark::default();
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return watermark;
+    };
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        let Some(ext) = entry_path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let Some(num) =
+            entry_path.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        match ext {
+            "log" if num > watermark.max_wal => watermark.max_wal = num,
+            "sst" if num > watermark.max_sst => watermark.max_sst = num,
+            _ => {}
+        }
+    }
+    watermark
+}
+
 /// `RocksDB` provider for auxiliary storage layer beside main database MDBX.
 #[derive(Debug)]
 pub struct RocksDBProvider(Arc<RocksDBProviderInner>);
@@ -531,12 +607,18 @@ enum RocksDBProviderInner {
     /// Supports catching up with the primary via `try_catch_up_with_primary`.
     /// Does not support snapshots; consistency is guaranteed externally.
     Secondary {
-        /// Secondary `RocksDB` database instance.
-        db: DB,
+        /// Current secondary `RocksDB` instance, swappable on primary flush/WAL rotation.
+        db: RwLock<Arc<SecondaryDb>>,
+        /// Serializes catch-up / reopen and records the primary disk watermark at open time.
+        catch_up_state: Mutex<PrimaryDiskWatermark>,
+        /// Builder configuration retained to reopen fresh secondary instances after flushes.
+        builder: RocksDBBuilder,
+        /// Monotonic generation counter for per-reopen temporary secondary directories.
+        next_gen: AtomicU64,
+        /// Parent temporary directory for this secondary provider's log generations.
+        secondary_root: PathBuf,
         /// Metrics latency & operations.
         metrics: Option<RocksDBMetrics>,
-        /// Temporary directory for secondary LOG files, removed on drop.
-        secondary_path: PathBuf,
     },
 }
 
@@ -558,25 +640,33 @@ impl RocksDBProviderInner {
         }
     }
 
-    /// Gets the column family handle for a table.
-    fn cf_handle<T: Table>(&self) -> Result<&rocksdb::ColumnFamily, DatabaseError> {
-        let cf = match self {
-            Self::ReadWrite { db, .. } => db.cf_handle(T::NAME),
-            Self::Secondary { db, .. } => db.cf_handle(T::NAME),
-        };
-        cf.ok_or_else(|| DatabaseError::Other(format!("Column family '{}' not found", T::NAME)))
+    /// Gets the column family handle for a table on the read-write database.
+    fn cf_handle_rw<T: Table>(&self) -> Result<&rocksdb::ColumnFamily, DatabaseError> {
+        self.db_rw()
+            .cf_handle(T::NAME)
+            .ok_or_else(|| DatabaseError::Other(format!("Column family '{}' not found", T::NAME)))
     }
 
-    /// Gets a value from a column family.
-    fn get_cf(
-        &self,
-        cf: &rocksdb::ColumnFamily,
-        key: impl AsRef<[u8]>,
-    ) -> Result<Option<Vec<u8>>, rocksdb::Error> {
-        match self {
-            Self::ReadWrite { db, .. } => db.get_cf(cf, key),
-            Self::Secondary { db, .. } => db.get_cf(cf, key),
-        }
+    /// Gets a value from a table's column family.
+    fn get_table<T: Table>(&self, key: &[u8]) -> Result<Option<Vec<u8>>, DatabaseError> {
+        let res = match self {
+            Self::ReadWrite { db, .. } => {
+                let cf = db.cf_handle(T::NAME).ok_or_else(|| {
+                    DatabaseError::Other(format!("Column family '{}' not found", T::NAME))
+                })?;
+                db.get_cf(cf, key)
+            }
+            Self::Secondary { db, .. } => {
+                let sec = Arc::clone(&db.read());
+                let cf = sec.db.cf_handle(T::NAME).ok_or_else(|| {
+                    DatabaseError::Other(format!("Column family '{}' not found", T::NAME))
+                })?;
+                sec.db.get_cf(cf, key)
+            }
+        };
+        res.map_err(|e| {
+            DatabaseError::Read(DatabaseErrorInfo { message: e.to_string().into(), code: -1 })
+        })
     }
 
     /// Puts a value into a column family.
@@ -608,40 +698,79 @@ impl RocksDBProviderInner {
         self.db_rw().delete_range_cf(cf, from, to)
     }
 
-    /// Returns an iterator over a column family.
-    fn iterator_cf(
+    /// Returns an iterator over a table's column family.
+    fn iterator_table<T: Table>(
         &self,
-        cf: &rocksdb::ColumnFamily,
         mode: IteratorMode<'_>,
-    ) -> RocksDBIterEnum<'_> {
+    ) -> Result<RocksDBIterEnum<'_>, DatabaseError> {
         match self {
-            Self::ReadWrite { db, .. } => RocksDBIterEnum::ReadWrite(db.iterator_cf(cf, mode)),
-            Self::Secondary { db, .. } => RocksDBIterEnum::ReadOnly(db.iterator_cf(cf, mode)),
+            Self::ReadWrite { db, .. } => {
+                let cf = db.cf_handle(T::NAME).ok_or_else(|| {
+                    DatabaseError::Other(format!("Column family '{}' not found", T::NAME))
+                })?;
+                Ok(RocksDBIterEnum::ReadWrite(db.iterator_cf(cf, mode)))
+            }
+            Self::Secondary { db, .. } => {
+                let sec = Arc::clone(&db.read());
+                let cf = sec.db.cf_handle(T::NAME).ok_or_else(|| {
+                    DatabaseError::Other(format!("Column family '{}' not found", T::NAME))
+                })?;
+                let cf_ptr: *const rocksdb::ColumnFamily = cf;
+                let db_ptr: *const DB = &raw const sec.db;
+                // SAFETY: `db_ptr` and `cf_ptr` point into the heap allocation kept alive by
+                // `sec: Arc<SecondaryDb>`. In `RocksDBIterEnum::ReadOnly`, `iter` is declared
+                // before `_db`, so `iter` is always dropped before `sec`.
+                let iter = unsafe { (&*db_ptr).iterator_cf(&*cf_ptr, mode) };
+                Ok(RocksDBIterEnum::ReadOnly { iter, _db: sec })
+            }
         }
     }
 
-    /// Returns a raw iterator over a column family.
+    /// Returns a raw iterator over a table's column family.
     ///
-    /// Unlike [`Self::iterator_cf`], raw iterators support `seek()` for efficient
+    /// Unlike [`Self::iterator_table`], raw iterators support `seek()` for efficient
     /// repositioning without creating a new iterator.
-    fn raw_iterator_cf(&self, cf: &rocksdb::ColumnFamily) -> RocksDBRawIterEnum<'_> {
+    fn raw_iterator_table<T: Table>(&self) -> Result<RocksDBRawIterEnum<'_>, DatabaseError> {
         match self {
-            Self::ReadWrite { db, .. } => RocksDBRawIterEnum::ReadWrite(db.raw_iterator_cf(cf)),
-            Self::Secondary { db, .. } => RocksDBRawIterEnum::ReadOnly(db.raw_iterator_cf(cf)),
+            Self::ReadWrite { db, .. } => {
+                let cf = db.cf_handle(T::NAME).ok_or_else(|| {
+                    DatabaseError::Other(format!("Column family '{}' not found", T::NAME))
+                })?;
+                Ok(RocksDBRawIterEnum::ReadWrite(db.raw_iterator_cf(cf)))
+            }
+            Self::Secondary { db, .. } => {
+                let sec = Arc::clone(&db.read());
+                Self::secondary_raw_iterator_for_table::<T>(sec)
+            }
         }
     }
 
-    /// Returns a forward iterator over a column family over the keys in `[from, last]`.
+    /// Creates a raw iterator over `T`'s column family from a pinned secondary `DB`.
+    fn secondary_raw_iterator_for_table<T: Table>(
+        sec: Arc<SecondaryDb>,
+    ) -> Result<RocksDBRawIterEnum<'static>, DatabaseError> {
+        let cf = sec.db.cf_handle(T::NAME).ok_or_else(|| {
+            DatabaseError::Other(format!("Column family '{}' not found", T::NAME))
+        })?;
+        let cf_ptr: *const rocksdb::ColumnFamily = cf;
+        let db_ptr: *const DB = &raw const sec.db;
+        // SAFETY: `db_ptr` and `cf_ptr` point into the heap allocation kept alive by
+        // `sec: Arc<SecondaryDb>`. In `RocksDBRawIterEnum::ReadOnly`, `iter` is declared
+        // before `_db`, so `iter` is always dropped before `sec`.
+        let iter = unsafe { (&*db_ptr).raw_iterator_cf(&*cf_ptr) };
+        Ok(RocksDBRawIterEnum::ReadOnly { iter, _db: sec })
+    }
+
+    /// Returns a forward iterator over a table's column family over the keys in `[from, last]`.
     ///
     /// The bound matters when the range is followed by many deleted keys: an unbounded iterator
     /// that runs out of live keys in the range skips every tombstone after it until it finds the
     /// next live key, whereas a bounded one stops at the bound.
-    fn iterator_cf_inclusive_range(
+    fn iterator_table_inclusive_range<T: Table>(
         &self,
-        cf: &rocksdb::ColumnFamily,
         from: &[u8],
         last: &[u8],
-    ) -> RocksDBIterEnum<'_> {
+    ) -> Result<RocksDBIterEnum<'_>, DatabaseError> {
         // The smallest key greater than `last` is `last` followed by a zero byte.
         let mut upper_bound = Vec::with_capacity(last.len() + 1);
         upper_bound.extend_from_slice(last);
@@ -652,10 +781,22 @@ impl RocksDBProviderInner {
         let mode = IteratorMode::From(from, rocksdb::Direction::Forward);
         match self {
             Self::ReadWrite { db, .. } => {
-                RocksDBIterEnum::ReadWrite(db.iterator_cf_opt(cf, opts, mode))
+                let cf = db.cf_handle(T::NAME).ok_or_else(|| {
+                    DatabaseError::Other(format!("Column family '{}' not found", T::NAME))
+                })?;
+                Ok(RocksDBIterEnum::ReadWrite(db.iterator_cf_opt(cf, opts, mode)))
             }
             Self::Secondary { db, .. } => {
-                RocksDBIterEnum::ReadOnly(db.iterator_cf_opt(cf, opts, mode))
+                let sec = Arc::clone(&db.read());
+                let cf = sec.db.cf_handle(T::NAME).ok_or_else(|| {
+                    DatabaseError::Other(format!("Column family '{}' not found", T::NAME))
+                })?;
+                let cf_ptr: *const rocksdb::ColumnFamily = cf;
+                let db_ptr: *const DB = &raw const sec.db;
+                // SAFETY: `db_ptr` and `cf_ptr` point into the heap allocation kept alive by
+                // `sec: Arc<SecondaryDb>`. `iter` is dropped before `_db`.
+                let iter = unsafe { (&*db_ptr).iterator_cf_opt(&*cf_ptr, opts, mode) };
+                Ok(RocksDBIterEnum::ReadOnly { iter, _db: sec })
             }
         }
     }
@@ -664,7 +805,7 @@ impl RocksDBProviderInner {
     fn snapshot(&self) -> RocksReadSnapshotInner<'_> {
         match self {
             Self::ReadWrite { db, .. } => RocksReadSnapshotInner::ReadWrite(db.snapshot()),
-            Self::Secondary { db, .. } => RocksReadSnapshotInner::Secondary(db),
+            Self::Secondary { db, .. } => RocksReadSnapshotInner::Secondary(Arc::clone(&db.read())),
         }
     }
 
@@ -672,7 +813,7 @@ impl RocksDBProviderInner {
     fn path(&self) -> &Path {
         match self {
             Self::ReadWrite { db, .. } => db.path(),
-            Self::Secondary { db, .. } => db.path(),
+            Self::Secondary { builder, .. } => &builder.path,
         }
     }
 
@@ -746,7 +887,10 @@ impl RocksDBProviderInner {
 
         match self {
             Self::ReadWrite { db, .. } => collect_stats!(db),
-            Self::Secondary { db, .. } => collect_stats!(db),
+            Self::Secondary { db, .. } => {
+                let sec = Arc::clone(&db.read());
+                collect_stats!(sec.db);
+            }
         }
 
         stats
@@ -793,9 +937,8 @@ impl Drop for RocksDBProviderInner {
                 }
                 db.cancel_all_background_work(true);
             }
-            Self::Secondary { db, secondary_path, .. } => {
-                db.cancel_all_background_work(true);
-                let _ = std::fs::remove_dir_all(secondary_path);
+            Self::Secondary { secondary_root, .. } => {
+                let _ = std::fs::remove_dir_all(secondary_root);
             }
         }
     }
@@ -878,17 +1021,80 @@ impl RocksDBProvider {
 
     /// Tries to catch up with the primary instance by reading new WAL and MANIFEST entries.
     ///
-    /// This is a no-op for read-write and read-only providers.
-    /// For secondary providers, this incrementally syncs with the primary's latest state.
+    /// This is a no-op for read-write providers.
+    /// For secondary providers, this incrementally syncs with the primary's latest state when no
+    /// primary flush or WAL rotation occurred since opening, and reopens a fresh secondary handle
+    /// when a flush or WAL rotation is detected (working around upstream `facebook/rocksdb#14444`,
+    /// where a secondary can keep serving a stale pre-flush memtable entry across a flush and
+    /// compaction).
     pub fn try_catch_up_with_primary(&self) -> ProviderResult<()> {
         match self.0.as_ref() {
-            RocksDBProviderInner::Secondary { db, .. } => {
-                db.try_catch_up_with_primary().map_err(|e| {
-                    ProviderError::Database(DatabaseError::Read(DatabaseErrorInfo {
-                        message: e.to_string().into(),
-                        code: -1,
-                    }))
-                })
+            RocksDBProviderInner::Secondary {
+                db,
+                catch_up_state,
+                builder,
+                next_gen,
+                secondary_root,
+                ..
+            } => {
+                let mut opened = catch_up_state.lock();
+                let current = primary_disk_watermark(&builder.path);
+                if current.max_sst > opened.max_sst || current.max_wal > opened.max_wal {
+                    tracing::debug!(
+                        target: "providers::rocksdb",
+                        opened_wal = opened.max_wal,
+                        current_wal = current.max_wal,
+                        opened_sst = opened.max_sst,
+                        current_sst = current.max_sst,
+                        "Primary flushed SST or rotated WAL; reopening secondary RocksDB instance"
+                    );
+                    let mut last_err = None;
+                    for attempt in 1..=2u8 {
+                        let generation = next_gen.fetch_add(1, Ordering::Relaxed);
+                        match builder
+                            .open_secondary_db(secondary_root.join(format!("gen-{generation}")))
+                        {
+                            Ok(new_sec) => {
+                                *db.write() = Arc::new(new_sec);
+                                *opened = current;
+                                return Ok(());
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    target: "providers::rocksdb",
+                                    ?err,
+                                    attempt,
+                                    generation,
+                                    "Secondary RocksDB reopen attempt failed after primary flush"
+                                );
+                                last_err = Some(err);
+                                if attempt == 1 {
+                                    std::thread::sleep(std::time::Duration::from_millis(10));
+                                }
+                            }
+                        }
+                    }
+                    Err(last_err.expect("at least one reopen attempt failed"))
+                } else {
+                    tracing::trace!(
+                        target: "providers::rocksdb",
+                        max_wal = current.max_wal,
+                        max_sst = current.max_sst,
+                        "No primary flush detected; running incremental WAL catch-up"
+                    );
+                    let sec = Arc::clone(&db.read());
+                    sec.db.try_catch_up_with_primary().map_err(|e| {
+                        tracing::warn!(
+                            target: "providers::rocksdb",
+                            ?e,
+                            "Incremental secondary RocksDB catch-up failed"
+                        );
+                        ProviderError::Database(DatabaseError::Read(DatabaseErrorInfo {
+                            message: e.to_string().into(),
+                            code: -1,
+                        }))
+                    })
+                }
             }
             _ => Ok(()),
         }
@@ -958,16 +1164,16 @@ impl RocksDBProvider {
         }
     }
 
-    /// Gets the column family handle for a table.
+    /// Gets the column family handle for a table on the read-write database.
     fn get_cf_handle<T: Table>(&self) -> Result<&rocksdb::ColumnFamily, DatabaseError> {
-        self.0.cf_handle::<T>()
+        self.0.cf_handle_rw::<T>()
     }
 
     /// Returns whether this provider opened the given table.
     pub(crate) fn has_table<T: Table>(&self) -> bool {
         match self.0.as_ref() {
             RocksDBProviderInner::ReadWrite { db, .. } => db.cf_handle(T::NAME).is_some(),
-            RocksDBProviderInner::Secondary { db, .. } => db.cf_handle(T::NAME).is_some(),
+            RocksDBProviderInner::Secondary { db, .. } => db.read().db.cf_handle(T::NAME).is_some(),
         }
     }
 
@@ -999,12 +1205,7 @@ impl RocksDBProvider {
         key: &<T::Key as Encode>::Encoded,
     ) -> ProviderResult<Option<T::Value>> {
         self.execute_with_operation_metric(RocksDBOperation::Get, T::NAME, |this| {
-            let result = this.0.get_cf(this.get_cf_handle::<T>()?, key.as_ref()).map_err(|e| {
-                ProviderError::Database(DatabaseError::Read(DatabaseErrorInfo {
-                    message: e.to_string().into(),
-                    code: -1,
-                }))
-            })?;
+            let result = this.0.get_table::<T>(key.as_ref())?;
 
             Ok(result.and_then(|value| T::Value::decompress(&value).ok()))
         })
@@ -1014,12 +1215,7 @@ impl RocksDBProvider {
     pub fn get_raw<T: Table>(&self, key: T::Key) -> ProviderResult<Option<Vec<u8>>> {
         let encoded = key.encode();
         self.execute_with_operation_metric(RocksDBOperation::Get, T::NAME, |this| {
-            this.0.get_cf(this.get_cf_handle::<T>()?, encoded.as_ref()).map_err(|e| {
-                ProviderError::Database(DatabaseError::Read(DatabaseErrorInfo {
-                    message: e.to_string().into(),
-                    code: -1,
-                }))
-            })
+            Ok(this.0.get_table::<T>(encoded.as_ref())?)
         })
     }
 
@@ -1098,8 +1294,7 @@ impl RocksDBProvider {
         mode: IteratorMode<'_>,
     ) -> ProviderResult<Option<(T::Key, T::Value)>> {
         self.execute_with_operation_metric(RocksDBOperation::Get, T::NAME, |this| {
-            let cf = this.get_cf_handle::<T>()?;
-            let mut iter = this.0.iterator_cf(cf, mode);
+            let mut iter = this.0.iterator_table::<T>(mode)?;
 
             match iter.next() {
                 Some(Ok((key_bytes, value_bytes))) => {
@@ -1136,8 +1331,7 @@ impl RocksDBProvider {
     ///
     /// Returns decoded `(Key, Value)` pairs in key order.
     pub fn iter<T: Table>(&self) -> ProviderResult<RocksDBIter<'_, T>> {
-        let cf = self.get_cf_handle::<T>()?;
-        let iter = self.0.iterator_cf(cf, IteratorMode::Start);
+        let iter = self.0.iterator_table::<T>(IteratorMode::Start)?;
         Ok(RocksDBIter { inner: iter, _marker: std::marker::PhantomData })
     }
 
@@ -1145,11 +1339,13 @@ impl RocksDBProvider {
     ///
     /// Returns decoded `(Key, Value)` pairs starting from the first key >= `key`.
     pub fn iter_from<T: Table>(&self, key: T::Key) -> ProviderResult<RocksDBIter<'_, T>> {
-        let cf = self.get_cf_handle::<T>()?;
         let encoded_key = key.encode();
         let iter = self
             .0
-            .iterator_cf(cf, IteratorMode::From(encoded_key.as_ref(), rocksdb::Direction::Forward));
+            .iterator_table::<T>(IteratorMode::From(
+                encoded_key.as_ref(),
+                rocksdb::Direction::Forward,
+            ))?;
         Ok(RocksDBIter { inner: iter, _marker: std::marker::PhantomData })
     }
 
@@ -1245,8 +1441,7 @@ impl RocksDBProvider {
     ///
     /// Returns raw `(key_bytes, value_bytes)` pairs without decoding.
     pub fn raw_iter<T: Table>(&self) -> ProviderResult<RocksDBRawIter<'_>> {
-        let cf = self.get_cf_handle::<T>()?;
-        let iter = self.0.iterator_cf(cf, IteratorMode::Start);
+        let iter = self.0.iterator_table::<T>(IteratorMode::Start)?;
         Ok(RocksDBRawIter { inner: iter })
     }
 
@@ -1255,9 +1450,8 @@ impl RocksDBProvider {
         &self,
         key: T::Key,
     ) -> ProviderResult<RocksDBRawKeyIter<'_>> {
-        let cf = self.get_cf_handle::<T>()?;
         let encoded_key = key.encode();
-        let mut iter = self.0.raw_iterator_cf(cf);
+        let mut iter = self.0.raw_iterator_table::<T>()?;
         iter.seek(encoded_key.as_ref());
         Ok(RocksDBRawKeyIter { inner: iter })
     }
@@ -1270,9 +1464,6 @@ impl RocksDBProvider {
         &self,
         address: Address,
     ) -> ProviderResult<Vec<(ShardedKey<Address>, BlockNumberList)>> {
-        // Get the column family handle for the AccountsHistory table.
-        let cf = self.get_cf_handle::<tables::AccountsHistory>()?;
-
         // Build a seek key starting at the first shard (highest_block_number = 0) for this address.
         // ShardedKey is (address, highest_block_number) so this positions us at the beginning.
         let start_key = ShardedKey::new(address, 0u64);
@@ -1282,8 +1473,10 @@ impl RocksDBProvider {
 
         // Create a forward iterator over this address's shards only, so an address without live
         // shards does not scan the tombstones of the addresses after it.
-        let iter =
-            self.0.iterator_cf_inclusive_range(cf, start_bytes.as_ref(), last_bytes.as_ref());
+        let iter = self.0.iterator_table_inclusive_range::<tables::AccountsHistory>(
+            start_bytes.as_ref(),
+            last_bytes.as_ref(),
+        )?;
 
         let mut result = Vec::new();
         for item in iter {
@@ -1325,15 +1518,15 @@ impl RocksDBProvider {
         address: Address,
         storage_key: B256,
     ) -> ProviderResult<Vec<(StorageShardedKey, BlockNumberList)>> {
-        let cf = self.get_cf_handle::<tables::StoragesHistory>()?;
-
         let start_key = StorageShardedKey::new(address, storage_key, 0u64);
         let start_bytes = start_key.encode();
         let last_bytes = StorageShardedKey::new(address, storage_key, u64::MAX).encode();
 
         // Bounded to this slot's shards, see `account_history_shards`.
-        let iter =
-            self.0.iterator_cf_inclusive_range(cf, start_bytes.as_ref(), last_bytes.as_ref());
+        let iter = self.0.iterator_table_inclusive_range::<tables::StoragesHistory>(
+            start_bytes.as_ref(),
+            last_bytes.as_ref(),
+        )?;
 
         let mut result = Vec::new();
         for item in iter {
@@ -1704,8 +1897,8 @@ pub struct RocksReadSnapshot<'db> {
 enum RocksReadSnapshotInner<'db> {
     /// Snapshot from read-write `OptimisticTransactionDB`.
     ReadWrite(SnapshotWithThreadMode<'db, OptimisticTransactionDB>),
-    /// Direct reads from a secondary `DB` instance (no snapshot).
-    Secondary(&'db DB),
+    /// Direct reads from a pinned secondary `DB` instance (no snapshot).
+    Secondary(Arc<SecondaryDb>),
 }
 
 impl fmt::Debug for RocksReadSnapshot<'_> {
@@ -1717,28 +1910,24 @@ impl fmt::Debug for RocksReadSnapshot<'_> {
 }
 
 impl<'db> RocksReadSnapshot<'db> {
-    /// Gets the column family handle for a table.
-    fn cf_handle<T: Table>(&self) -> Result<&'db rocksdb::ColumnFamily, DatabaseError> {
-        self.provider.cf_handle::<T>()
-    }
-
-    /// Creates a raw iterator over `cf` that observes this snapshot.
+    /// Creates a raw iterator over `T`'s column family that observes this snapshot.
     ///
     /// The iterator is created from the database handle rather than from the snapshot value, so
     /// its lifetime is tied to the database and it can be cached in `self`. The snapshot is
     /// attached through [`ReadOptions`], giving the same point-in-time view as reading through the
     /// snapshot directly.
-    fn new_raw_iterator_cf(&self, cf: &rocksdb::ColumnFamily) -> RocksDBRawIterEnum<'db> {
+    fn new_raw_iterator<T: Table>(&self) -> Result<RocksDBRawIterEnum<'db>, DatabaseError> {
         match &self.inner {
             RocksReadSnapshotInner::ReadWrite(snap) => {
+                let cf = self.provider.cf_handle_rw::<T>()?;
                 let mut readopts = ReadOptions::default();
                 readopts.set_snapshot(snap);
-                RocksDBRawIterEnum::ReadWrite(
+                Ok(RocksDBRawIterEnum::ReadWrite(
                     self.provider.db_rw().raw_iterator_cf_opt(cf, readopts),
-                )
+                ))
             }
-            RocksReadSnapshotInner::Secondary(db) => {
-                RocksDBRawIterEnum::ReadOnly((*db).raw_iterator_cf(cf))
+            RocksReadSnapshotInner::Secondary(sec) => {
+                RocksDBProviderInner::secondary_raw_iterator_for_table::<T>(Arc::clone(sec))
             }
         }
     }
@@ -1746,10 +1935,17 @@ impl<'db> RocksReadSnapshot<'db> {
     /// Gets a value from the specified table.
     pub fn get<T: Table>(&self, key: T::Key) -> ProviderResult<Option<T::Value>> {
         let encoded_key = key.encode();
-        let cf = self.cf_handle::<T>()?;
         let result = match &self.inner {
-            RocksReadSnapshotInner::ReadWrite(snap) => snap.get_cf(cf, encoded_key.as_ref()),
-            RocksReadSnapshotInner::Secondary(db) => db.get_cf(cf, encoded_key.as_ref()),
+            RocksReadSnapshotInner::ReadWrite(snap) => {
+                let cf = self.provider.cf_handle_rw::<T>()?;
+                snap.get_cf(cf, encoded_key.as_ref())
+            }
+            RocksReadSnapshotInner::Secondary(sec) => {
+                let cf = sec.db.cf_handle(T::NAME).ok_or_else(|| {
+                    DatabaseError::Other(format!("Column family '{}' not found", T::NAME))
+                })?;
+                sec.db.get_cf(cf, encoded_key.as_ref())
+            }
         }
         .map_err(|e| {
             ProviderError::Database(DatabaseError::Read(DatabaseErrorInfo {
@@ -1852,15 +2048,19 @@ impl<'db> RocksReadSnapshot<'db> {
             })
         };
 
-        let cf = self.cf_handle::<T>()?;
         // A lookup on another thread may be holding the cached iterator; a private iterator costs
         // what every lookup used to cost, whereas waiting would serialize the two lookups.
         let mut guard = iter_cache.try_lock();
         let mut private_iter;
         let iter = match guard.as_mut() {
-            Some(cached) => cached.get_or_insert_with(|| self.new_raw_iterator_cf(cf)),
+            Some(cached) => {
+                if cached.is_none() {
+                    **cached = Some(self.new_raw_iterator::<T>()?);
+                }
+                cached.as_mut().expect("cached iterator just initialized")
+            }
             None => {
-                private_iter = self.new_raw_iterator_cf(cf);
+                private_iter = self.new_raw_iterator::<T>()?;
                 &mut private_iter
             }
         };
@@ -2415,8 +2615,7 @@ impl<'a> RocksDBBatch<'a> {
         // The first 20 bytes are the "prefix" that identifies the address
         const PREFIX_LEN: usize = 20;
 
-        let cf = self.provider.get_cf_handle::<tables::AccountsHistory>()?;
-        let mut iter = self.provider.0.raw_iterator_cf(cf);
+        let mut iter = self.provider.0.raw_iterator_table::<tables::AccountsHistory>()?;
         let mut outcomes = PrunedIndices::default();
 
         for (address, to_block) in targets {
@@ -2569,8 +2768,7 @@ impl<'a> RocksDBBatch<'a> {
         // The first 52 bytes are the "prefix" that identifies (address, storage_key)
         const PREFIX_LEN: usize = 52;
 
-        let cf = self.provider.get_cf_handle::<tables::StoragesHistory>()?;
-        let mut iter = self.provider.0.raw_iterator_cf(cf);
+        let mut iter = self.provider.0.raw_iterator_table::<tables::StoragesHistory>()?;
         let mut outcomes = PrunedIndices::default();
 
         for ((address, storage_key), to_block) in targets {
@@ -2794,16 +2992,14 @@ impl<'a> RocksDBBatch<'a> {
         shard_key: impl Fn(BlockNumber) -> T::Key,
         keep_to: BlockNumber,
     ) -> ProviderResult<bool> {
-        let cf = self.provider.get_cf_handle::<T>()?;
         let last_bytes = shard_key(u64::MAX).encode();
         let boundary = self
             .provider
             .0
-            .iterator_cf_inclusive_range(
-                cf,
+            .iterator_table_inclusive_range::<T>(
                 shard_key(keep_to.saturating_add(1)).encode().as_ref(),
                 last_bytes.as_ref(),
-            )
+            )?
             .next()
             .transpose()
             .map_err(|e| {
@@ -2954,8 +3150,12 @@ impl<'db> RocksTx<'db> {
 enum RocksDBIterEnum<'db> {
     /// Iterator from read-write `OptimisticTransactionDB`.
     ReadWrite(rocksdb::DBIteratorWithThreadMode<'db, OptimisticTransactionDB>),
-    /// Iterator from read-only `DB`.
-    ReadOnly(rocksdb::DBIteratorWithThreadMode<'db, DB>),
+    /// Iterator from a pinned read-only secondary `DB`.
+    ReadOnly {
+        /// Declared before `_db` so the iterator drops before the `DB` it borrows from.
+        iter: rocksdb::DBIteratorWithThreadMode<'static, DB>,
+        _db: Arc<SecondaryDb>,
+    },
 }
 
 impl Iterator for RocksDBIterEnum<'_> {
@@ -2964,7 +3164,7 @@ impl Iterator for RocksDBIterEnum<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::ReadWrite(iter) => iter.next(),
-            Self::ReadOnly(iter) => iter.next(),
+            Self::ReadOnly { iter, .. } => iter.next(),
         }
     }
 }
@@ -2976,8 +3176,12 @@ impl Iterator for RocksDBIterEnum<'_> {
 enum RocksDBRawIterEnum<'db> {
     /// Raw iterator from read-write `OptimisticTransactionDB`.
     ReadWrite(DBRawIteratorWithThreadMode<'db, OptimisticTransactionDB>),
-    /// Raw iterator from read-only `DB`.
-    ReadOnly(DBRawIteratorWithThreadMode<'db, DB>),
+    /// Raw iterator from a pinned read-only secondary `DB`.
+    ReadOnly {
+        /// Declared before `_db` so the raw iterator drops before the `DB` it borrows from.
+        iter: DBRawIteratorWithThreadMode<'static, DB>,
+        _db: Arc<SecondaryDb>,
+    },
 }
 
 impl RocksDBRawIterEnum<'_> {
@@ -2985,7 +3189,7 @@ impl RocksDBRawIterEnum<'_> {
     fn seek(&mut self, key: impl AsRef<[u8]>) {
         match self {
             Self::ReadWrite(iter) => iter.seek(key),
-            Self::ReadOnly(iter) => iter.seek(key),
+            Self::ReadOnly { iter, .. } => iter.seek(key),
         }
     }
 
@@ -2993,7 +3197,7 @@ impl RocksDBRawIterEnum<'_> {
     fn valid(&self) -> bool {
         match self {
             Self::ReadWrite(iter) => iter.valid(),
-            Self::ReadOnly(iter) => iter.valid(),
+            Self::ReadOnly { iter, .. } => iter.valid(),
         }
     }
 
@@ -3001,7 +3205,7 @@ impl RocksDBRawIterEnum<'_> {
     fn key(&self) -> Option<&[u8]> {
         match self {
             Self::ReadWrite(iter) => iter.key(),
-            Self::ReadOnly(iter) => iter.key(),
+            Self::ReadOnly { iter, .. } => iter.key(),
         }
     }
 
@@ -3009,7 +3213,7 @@ impl RocksDBRawIterEnum<'_> {
     fn value(&self) -> Option<&[u8]> {
         match self {
             Self::ReadWrite(iter) => iter.value(),
-            Self::ReadOnly(iter) => iter.value(),
+            Self::ReadOnly { iter, .. } => iter.value(),
         }
     }
 
@@ -3017,7 +3221,7 @@ impl RocksDBRawIterEnum<'_> {
     fn next(&mut self) {
         match self {
             Self::ReadWrite(iter) => iter.next(),
-            Self::ReadOnly(iter) => iter.next(),
+            Self::ReadOnly { iter, .. } => iter.next(),
         }
     }
 
@@ -3025,7 +3229,7 @@ impl RocksDBRawIterEnum<'_> {
     fn prev(&mut self) {
         match self {
             Self::ReadWrite(iter) => iter.prev(),
-            Self::ReadOnly(iter) => iter.prev(),
+            Self::ReadOnly { iter, .. } => iter.prev(),
         }
     }
 
@@ -3033,7 +3237,7 @@ impl RocksDBRawIterEnum<'_> {
     fn status(&self) -> Result<(), rocksdb::Error> {
         match self {
             Self::ReadWrite(iter) => iter.status(),
-            Self::ReadOnly(iter) => iter.status(),
+            Self::ReadOnly { iter, .. } => iter.status(),
         }
     }
 }
@@ -3917,6 +4121,167 @@ mod tests {
         let result =
             ro_provider.snapshot().account_history_info(address2, 500, None, u64::MAX).unwrap();
         assert_eq!(result, HistoryInfo::InChangeset(500));
+    }
+
+    /// Regression test for #29019: a read-only (secondary) provider that follows the primary
+    /// across a flush and compaction of a history table must not keep answering from the stale
+    /// pre-flush WAL memtable shard.
+    #[test]
+    fn test_storage_history_info_read_only_stale_after_flush() {
+        let temp_dir = TempDir::new().unwrap();
+        let address = Address::repeat_byte(0x42);
+        let slot = B256::repeat_byte(0x01);
+        let shard_key = || StorageShardedKey::last(address, slot);
+
+        let rw_provider =
+            RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
+        let ro_provider = RocksDBBuilder::new(temp_dir.path())
+            .with_default_tables()
+            .with_read_only(true)
+            .build()
+            .unwrap();
+
+        // Seed an SST so the compaction below is a real merge rather than a trivial move.
+        for other in [0x00, 0x02] {
+            let key = StorageShardedKey::last(address, B256::repeat_byte(other));
+            rw_provider
+                .put::<tables::StoragesHistory>(key, &IntegerList::new([1]).unwrap())
+                .unwrap();
+        }
+        rw_provider.flush(&[tables::StoragesHistory::NAME]).unwrap();
+
+        // Block 10 writes the slot; the read-only provider catches up and sees it.
+        rw_provider
+            .put::<tables::StoragesHistory>(shard_key(), &IntegerList::new([10]).unwrap())
+            .unwrap();
+        ro_provider.try_catch_up_with_primary().unwrap();
+        let result =
+            ro_provider.snapshot().storage_history_info(address, slot, 11, None, 20).unwrap();
+        assert_eq!(result, HistoryInfo::InPlainState);
+
+        // Block 12 writes the slot again, flushes, and compacts L0 into the bottom level.
+        rw_provider
+            .put::<tables::StoragesHistory>(shard_key(), &IntegerList::new([10, 12]).unwrap())
+            .unwrap();
+        rw_provider.flush(&[tables::StoragesHistory::NAME]).unwrap();
+        rw_provider.flush_and_compact().unwrap();
+        let result =
+            rw_provider.snapshot().storage_history_info(address, slot, 11, None, 20).unwrap();
+        assert_eq!(result, HistoryInfo::InChangeset(12));
+
+        // Catch up the read-only provider and verify it matches the primary.
+        ro_provider.try_catch_up_with_primary().unwrap();
+        let result =
+            ro_provider.snapshot().storage_history_info(address, slot, 11, None, 20).unwrap();
+        assert_eq!(result, HistoryInfo::InChangeset(12));
+    }
+
+    /// Verifies that in-flight snapshots and iterators stay valid when `try_catch_up_with_primary`
+    /// reopens the secondary instance after a primary flush, and that new snapshots observe the
+    /// flushed + compacted state.
+    #[test]
+    fn test_read_only_snapshot_stays_valid_across_reopen() {
+        let temp_dir = TempDir::new().unwrap();
+        let address = Address::repeat_byte(0x42);
+        let slot = B256::repeat_byte(0x01);
+        let shard_key = || StorageShardedKey::last(address, slot);
+
+        let rw_provider =
+            RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
+        let ro_provider = RocksDBBuilder::new(temp_dir.path())
+            .with_default_tables()
+            .with_read_only(true)
+            .build()
+            .unwrap();
+
+        for other in [0x00, 0x02] {
+            let key = StorageShardedKey::last(address, B256::repeat_byte(other));
+            rw_provider
+                .put::<tables::StoragesHistory>(key, &IntegerList::new([1]).unwrap())
+                .unwrap();
+        }
+        rw_provider.flush(&[tables::StoragesHistory::NAME]).unwrap();
+
+        rw_provider
+            .put::<tables::StoragesHistory>(shard_key(), &IntegerList::new([10]).unwrap())
+            .unwrap();
+        ro_provider.try_catch_up_with_primary().unwrap();
+
+        // Hold an in-flight snapshot (and prime its cached raw iterator) plus an owned snapshot
+        // and a table iterator across the primary flush + secondary reopen.
+        let old_snap = ro_provider.snapshot();
+        assert_eq!(
+            old_snap.storage_history_info(address, slot, 11, None, 20).unwrap(),
+            HistoryInfo::InPlainState
+        );
+        let old_owned = ro_provider.owned_snapshot();
+        assert_eq!(
+            old_owned.as_snapshot().storage_history_info(address, slot, 11, None, 20).unwrap(),
+            HistoryInfo::InPlainState
+        );
+        let mut old_iter = ro_provider.iter::<tables::StoragesHistory>().unwrap();
+
+        // Flush + compact on primary, then reopen secondary while old handles are still live.
+        rw_provider
+            .put::<tables::StoragesHistory>(shard_key(), &IntegerList::new([10, 12]).unwrap())
+            .unwrap();
+        rw_provider.flush(&[tables::StoragesHistory::NAME]).unwrap();
+        rw_provider.flush_and_compact().unwrap();
+        ro_provider.try_catch_up_with_primary().unwrap();
+
+        // New snapshot sees the post-flush state.
+        let new_snap = ro_provider.snapshot();
+        assert_eq!(
+            new_snap.storage_history_info(address, slot, 11, None, 20).unwrap(),
+            HistoryInfo::InChangeset(12)
+        );
+
+        // Old handles remain memory-safe and readable until dropped.
+        assert_eq!(
+            old_snap.storage_history_info(address, slot, 11, None, 20).unwrap(),
+            HistoryInfo::InPlainState
+        );
+        assert_eq!(
+            old_owned.as_snapshot().storage_history_info(address, slot, 11, None, 20).unwrap(),
+            HistoryInfo::InPlainState
+        );
+        assert!(old_iter.next().is_some());
+        drop(old_iter);
+        drop(old_owned);
+        drop(old_snap);
+    }
+
+    /// Verifies that incremental WAL-only catch-up (no primary flush or WAL rotation) does not
+    /// trigger an unnecessary secondary reopen.
+    #[test]
+    fn test_read_only_incremental_catch_up_skips_reopen_without_flush() {
+        let temp_dir = TempDir::new().unwrap();
+        let address = Address::repeat_byte(0x55);
+        let shard_key = ShardedKey::new(address, u64::MAX);
+
+        let rw_provider =
+            RocksDBBuilder::new(temp_dir.path()).with_default_tables().build().unwrap();
+        let ro_provider = RocksDBBuilder::new(temp_dir.path())
+            .with_default_tables()
+            .with_read_only(true)
+            .build()
+            .unwrap();
+
+        rw_provider
+            .put::<tables::AccountsHistory>(shard_key, &IntegerList::new([10, 20]).unwrap())
+            .unwrap();
+        ro_provider.try_catch_up_with_primary().unwrap();
+        assert_eq!(
+            ro_provider.snapshot().account_history_info(address, 15, None, 30).unwrap(),
+            HistoryInfo::InChangeset(20)
+        );
+
+        // No flush happened, so generation counter must still be at its initial value (1).
+        if let RocksDBProviderInner::Secondary { next_gen, .. } = ro_provider.0.as_ref() {
+            assert_eq!(next_gen.load(Ordering::Relaxed), 1);
+        } else {
+            panic!("expected Secondary variant");
+        }
     }
 
     #[test]
