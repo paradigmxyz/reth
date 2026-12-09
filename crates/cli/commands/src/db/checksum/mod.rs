@@ -104,7 +104,7 @@ impl Command {
 
         match self.subcommand {
             Subcommand::Mdbx { table, start_key, end_key, limit } => {
-                table.view(&ChecksumViewer { tool, start_key, end_key, limit })?;
+                tool.view_table(table, &ChecksumViewer { tool, start_key, end_key, limit })?;
             }
             Subcommand::StaticFile { segment, start_block, end_block, limit } => {
                 let static_files = tool.provider_factory.static_file_provider();
@@ -533,11 +533,16 @@ mod tests {
     use reth_db::test_utils::create_test_rw_db;
     use reth_db_api::{
         models::{AccountBeforeTx, CompactU256, StoredBlockBodyIndices},
-        table::Compress,
+        table::{Compress, Encode},
+        tables::PackedAccountsTrie,
         transaction::DbTxMut,
     };
     use reth_node_api::NodeTypes;
-    use reth_provider::{test_utils::MockNodeTypes, StaticFileProviderBuilder, StaticFileWriter};
+    use reth_provider::{
+        test_utils::{create_test_provider_factory, MockNodeTypes},
+        StaticFileProviderBuilder, StaticFileWriter, StorageSettings, StorageSettingsCache,
+    };
+    use reth_trie::{BranchNodeCompact, PackedStoredNibbles};
 
     fn test_files(
         dir: &tempfile::TempDir,
@@ -791,5 +796,33 @@ mod tests {
             checksum_empty_block(&offsets).unwrap_err().to_string(),
             "Unexpected EOF while checksumming StorageChangeSets static file at range starting 0"
         );
+    }
+
+    #[test]
+    fn checksum_packed_trie_key_bounds() {
+        let factory = create_test_provider_factory();
+        factory.set_storage_settings_cache(StorageSettings::v2());
+        let key = |nibbles: &str| serde_json::from_str::<PackedStoredNibbles>(nibbles).unwrap();
+        let node = BranchNodeCompact::new(3, 0, 0, Vec::new(), None);
+        factory
+            .db_ref()
+            .update(|tx| {
+                for nibbles in [r#""0xa0""#, r#""0xb0""#, r#""0xc0""#] {
+                    tx.put::<PackedAccountsTrie>(key(nibbles), node.clone())?;
+                }
+                Ok::<_, DatabaseError>(())
+            })
+            .unwrap()
+            .unwrap();
+
+        // Bounds parse with the packed key type, so only the middle row is hashed.
+        let tool = DbTool::new(factory).unwrap();
+        let bound = Some(r#""0xb0""#.to_string());
+        let viewer =
+            ChecksumViewer { tool: &tool, start_key: bound.clone(), end_key: bound, limit: None };
+        let mut expected = checksum_hasher();
+        expected.write(key(r#""0xb0""#).encode().as_ref());
+        expected.write(&node.compress());
+        assert_eq!(tool.view_table(Tables::AccountsTrie, &viewer).unwrap().0, expected.finish());
     }
 }
