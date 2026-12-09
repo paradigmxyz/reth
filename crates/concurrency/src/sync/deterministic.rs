@@ -6,7 +6,7 @@
     reason = "Native TLS shares scheduler state across logical tasks; native locks only hand work and results across the runner boundary."
 )]
 
-use crate::sync::time::Instant;
+use crate::sync::{thread::ThreadCompletion, time::Instant};
 use shuttle::{
     scheduler::{RoundRobinScheduler, Schedule, Scheduler, Task, TaskId},
     sync::{self, Condvar},
@@ -91,7 +91,7 @@ impl Timer {
         let (timer, driver) = with_clock(|clock| {
             assert!(
                 !clock.stopped,
-                "simulated work used a timer after Runtime::run's workload returned; finish or join spawned work inside the workload"
+                "simulated work used a timer after Runtime::run finished draining its tasks"
             );
             let id = clock.next_timer;
             clock.next_timer += 1;
@@ -154,6 +154,7 @@ struct Clock {
     next_timer: u64,
     driver: Option<thread::Thread>,
     stopped: bool,
+    threads: Vec<Arc<ThreadCompletion>>,
     // Notifications may yield, so concurrent explicit advance batches must each hold a freeze.
     waking_timers: usize,
     #[cfg(feature = "async-test")]
@@ -279,18 +280,24 @@ where
     config.max_steps = MaxSteps::None;
     Runner::new(scheduler, config).run(move || {
         let driver = thread::spawn(drive_clock);
-        let work = work
-            .lock()
-            .expect("work holder is not poisoned")
-            .take()
-            .expect("one execution");
+        let work = work.lock().expect("work holder is not poisoned").take().expect("one execution");
         let value = work();
-        #[cfg(feature = "async")]
-        shuttle::future::block_on(shutdown_async_tasks());
+        loop {
+            #[cfg(feature = "async")]
+            shuttle::future::block_on(shutdown_async_tasks());
+            let threads = with_clock(|clock| std::mem::take(&mut clock.threads));
+            if threads.is_empty() {
+                break;
+            }
+            for thread in threads {
+                thread.wait();
+            }
+            // Thread and task-local destructors may spawn more work of either kind.
+        }
         with_clock(|clock| {
             assert!(
                 clock.timers.is_empty(),
-                "Runtime::run's workload returned with pending timers; finish or join spawned work inside the workload"
+                "Runtime::run finished draining its tasks with pending timers"
             );
             clock.stopped = true;
         });
@@ -470,4 +477,12 @@ async fn shutdown_async_tasks() {
         }
         // Future, result and task-local destructors may have registered new tasks.
     }
+}
+
+/// Retains actual termination independently of whether the caller keeps its join handle.
+pub(super) fn register_thread(thread: Arc<ThreadCompletion>) {
+    with_clock(|clock| {
+        clock.threads.retain(|thread| !thread.is_complete());
+        clock.threads.push(thread);
+    });
 }

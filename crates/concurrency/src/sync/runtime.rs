@@ -6,8 +6,8 @@ use super::deterministic;
 /// Runs a workload using the backend selected by the `fuzz` feature and `dst` cfg.
 ///
 /// Runtime construction exposes no scheduler configuration. Simulation runs one
-/// fixed round-robin execution. Async tasks are cancelled and drained on exit; synchronous
-/// threads still require explicit joins.
+/// fixed round-robin execution. On exit, async tasks are cancelled and synchronous threads
+/// are drained before stopping the virtual clock.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Runtime;
 
@@ -17,7 +17,7 @@ impl Runtime {
         Self
     }
 
-    /// Runs `work` and returns its result. Callers must join synchronous threads.
+    /// Runs `work` and returns its result after simulation teardown completes.
     ///
     /// Generate Arbitrary and property-test inputs before calling `run`, then move
     /// owned inputs into `work`. Derived Arbitrary implementations can use native
@@ -25,9 +25,10 @@ impl Runtime {
     ///
     /// Simulated primitives must be created inside `work`, not captured from a
     /// previous execution or returned from it. Runs may not be nested. Panics
-    /// propagate to the caller. Simulation cancels and drains selected async tasks before checking
-    /// for pending timers. Synchronous threads must finish or be joined inside `work`; pending
-    /// timers or timed operations after the workload returns still fail the execution.
+    /// propagate to the caller. Simulation cancels selected async tasks and waits for selected
+    /// synchronous threads, including thread-local cleanup, before checking for pending timers.
+    /// Dropping a thread handle still detaches it without blocking the caller. Detached threads
+    /// must terminate; blocked threads still deadlock rather than being discarded.
     ///
     /// Simulation has no step limit and Shuttle retains every scheduling step. Run workloads
     /// in a worker process with external time and memory limits. Virtual time advances
@@ -56,8 +57,8 @@ impl Runtime {
     ///
     /// Native workloads use a current-thread Tokio runtime. In DST, selected async
     /// tasks and timers share the synchronous workload's scheduler and virtual clock.
-    /// Unfinished selected async tasks are cancelled and drained on exit. Synchronous
-    /// threads must still be joined explicitly.
+    /// Unfinished selected async tasks are cancelled and selected synchronous threads are
+    /// drained on exit, including their thread-local cleanup.
     #[cfg(feature = "async")]
     pub fn run_async<F, T>(&self, work: impl FnOnce() -> F + Send + 'static) -> T
     where
@@ -74,7 +75,7 @@ impl Runtime {
     /// stays virtual even without `start_paused`. The latter controls the preconditions of
     /// explicit clock operations. Native I/O and native Tokio service tasks are unsupported;
     /// use selected tasks and timers. Unfinished selected async tasks are cancelled and
-    /// drained on exit; synchronous threads must still be joined explicitly.
+    /// drained on exit; selected synchronous threads are then drained before stopping time.
     ///
     /// Panics for a zero worker count, a worker count on the current-thread flavor, a paused
     /// multi-thread runtime, or `start_paused` without the `async-test` feature.
