@@ -340,12 +340,16 @@ impl Command {
         Ok(())
     }
 
-    // Clears the trie tables and writes v2 settings in one transaction, so readers never decode
-    // legacy trie keys with the packed v2 layout. `MerkleExecute` rebuilds the tries.
+    // Clears the trie tables, resets the Merkle checkpoints and writes v2 settings in one
+    // transaction, so readers never decode legacy trie keys and `MerkleExecute` rebuilds the tries.
     fn write_v2_settings<N: ProviderNodeTypes>(factory: &ProviderFactory<N>) -> eyre::Result<()> {
         let provider_rw = factory.database_provider_rw()?;
         provider_rw.tx_ref().clear::<tables::AccountsTrie>()?;
         provider_rw.tx_ref().clear::<tables::StoragesTrie>()?;
+        for stage in [StageId::MerkleExecute, StageId::MerkleUnwind] {
+            provider_rw.save_stage_checkpoint(stage, StageCheckpoint::new(0))?;
+        }
+        provider_rw.save_stage_checkpoint_progress(StageId::MerkleExecute, vec![])?;
         provider_rw.write_storage_settings(StorageSettings::v2())?;
         provider_rw.commit()?;
         Ok(())
@@ -387,11 +391,8 @@ impl Command {
         // Reset stage checkpoints so the pipeline rebuilds everything
         info!(target: "reth::cli", "Resetting stage checkpoints");
         let provider_rw = factory.database_provider_rw()?;
-        for stage in [StageId::SenderRecovery, StageId::MerkleExecute, StageId::MerkleUnwind] {
-            provider_rw.save_stage_checkpoint(stage, StageCheckpoint::new(0))?;
-            info!(target: "reth::cli", %stage, "Checkpoint reset to 0");
-        }
-        provider_rw.save_stage_checkpoint_progress(StageId::MerkleExecute, vec![])?;
+        provider_rw.save_stage_checkpoint(StageId::SenderRecovery, StageCheckpoint::new(0))?;
+        info!(target: "reth::cli", stage = %StageId::SenderRecovery, "Checkpoint reset to 0");
 
         if provider_rw.last_block_number()? > 0 {
             let first_indices_entry = provider_rw
@@ -610,6 +611,10 @@ mod tests {
             },
         )
         .unwrap();
+        for stage in [StageId::MerkleExecute, StageId::MerkleUnwind] {
+            provider_rw.save_stage_checkpoint(stage, StageCheckpoint::new(10)).unwrap();
+        }
+        provider_rw.save_stage_checkpoint_progress(StageId::MerkleExecute, vec![1]).unwrap();
         provider_rw.commit().unwrap();
 
         Command::write_v2_settings(&factory).unwrap();
@@ -618,5 +623,15 @@ mod tests {
         assert!(provider.storage_settings().unwrap().is_some_and(|s| s.is_v2()));
         assert_eq!(provider.tx_ref().entries::<tables::AccountsTrie>().unwrap(), 0);
         assert_eq!(provider.tx_ref().entries::<tables::StoragesTrie>().unwrap(), 0);
+        for stage in [StageId::MerkleExecute, StageId::MerkleUnwind] {
+            assert_eq!(
+                provider.get_stage_checkpoint(stage).unwrap(),
+                Some(StageCheckpoint::new(0))
+            );
+        }
+        assert_eq!(
+            provider.get_stage_checkpoint_progress(StageId::MerkleExecute).unwrap(),
+            Some(vec![])
+        );
     }
 }
