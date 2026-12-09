@@ -8,6 +8,7 @@ use crate::{eth_requests::SOFT_RESPONSE_LIMIT, message::BlockRequest, session::B
 use alloy_primitives::B256;
 use alloy_rlp::Encodable;
 use futures::StreamExt;
+use reth_concurrency::_async::time::Instant;
 use reth_eth_wire::{
     snap::SnapProtocolMessage, BlockAccessLists, Capabilities, EthNetworkPrimitives, EthVersion,
     GetBlockAccessLists, GetBlockBodies, GetBlockHeaders, GetReceipts, NetworkPrimitives,
@@ -32,9 +33,9 @@ use std::{
     },
     task::{Context, Poll},
 };
-use tokio::{
-    sync::{mpsc, mpsc::UnboundedSender, oneshot},
-    time::Instant,
+use tokio::sync::{
+    mpsc::{self, UnboundedSender},
+    oneshot,
 };
 use tokio_stream::wrappers::UnboundedReceiverStream;
 
@@ -921,6 +922,7 @@ mod tests {
     use alloy_consensus::Header;
     use alloy_primitives::{Bytes, B512, U256};
     use futures::task::noop_waker;
+    use reth_concurrency::_async::time::advance;
     use reth_eth_wire::Capability;
     use reth_eth_wire_types::snap::{
         AccountData, AccountRangeMessage, BlockAccessListsMessage, ByteCodesMessage,
@@ -933,9 +935,8 @@ mod tests {
         time::Duration,
     };
     use test_case::test_case;
-    use tokio::time::advance;
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn test_poll_fetcher() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
@@ -957,7 +958,7 @@ mod tests {
         .await;
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_peer_rotation() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
@@ -998,7 +999,7 @@ mod tests {
         assert_eq!(fetcher.next_best_peer(BestPeerRequirements::None), None);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_peer_prioritization() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
@@ -1049,7 +1050,7 @@ mod tests {
         assert_eq!(fetcher.next_best_peer(BestPeerRequirements::None), Some(peer2));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_on_block_headers_response() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
@@ -1080,7 +1081,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_header_response_outcome() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
@@ -1138,7 +1139,7 @@ mod tests {
         assert!(fetcher.peers[&peer_id].state.is_idle());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_partial_header_response_triggers_followup() {
         let (mut fetcher, peer_id) = fetcher_with_peer();
 
@@ -1592,7 +1593,7 @@ mod tests {
 
     // ---- Receipts: basic dispatch ----
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_poll_dispatches_receipts_to_peer() {
         let (mut fetcher, peer_id) = fetcher_with_peer();
 
@@ -1624,7 +1625,7 @@ mod tests {
 
     // ---- Receipts: response handling ----
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_receipts_complete_response_resolves_and_idles_peer() {
         let (mut fetcher, peer_id) = fetcher_with_peer();
 
@@ -1645,7 +1646,7 @@ mod tests {
         assert_eq!(result.1.receipts.len(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_receipts_empty_response_marks_peer_bad() {
         let (mut fetcher, peer_id) = fetcher_with_peer();
         let _rx = insert_inflight_receipts(&mut fetcher, peer_id);
@@ -1656,7 +1657,7 @@ mod tests {
         assert!(fetcher.peers[&peer_id].last_bad_response.is_some());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_receipts_error_forwards_and_marks_peer_bad() {
         let (mut fetcher, peer_id) = fetcher_with_peer();
         let rx = insert_inflight_receipts(&mut fetcher, peer_id);
@@ -1669,7 +1670,7 @@ mod tests {
         assert_eq!(result.unwrap_err(), RequestError::Timeout);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_session_closed_cancels_inflight_receipts() {
         let (mut fetcher, peer_id) = fetcher_with_peer();
         let rx = insert_inflight_receipts(&mut fetcher, peer_id);
@@ -1683,7 +1684,7 @@ mod tests {
         assert_eq!(result.unwrap_err(), RequestError::ConnectionDropped);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_receipts_response_triggers_followup() {
         let (mut fetcher, peer_id) = fetcher_with_peer();
 
@@ -1704,7 +1705,7 @@ mod tests {
         assert!(matches!(outcome, Some(BlockResponseOutcome::Request(pid, _)) if pid == peer_id));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_followup_skips_request_peer_cannot_serve() {
         let (mut fetcher, peer_id) = fetcher_with_peer();
 
@@ -1744,7 +1745,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_followup_uses_first_satisfiable_request() {
         let (mut fetcher, peer_id) = fetcher_with_peer();
 
@@ -1798,7 +1799,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_prepare_block_request_creates_inflight_receipts() {
         let (mut fetcher, peer_id) = fetcher_with_peer();
         let hashes = vec![B256::with_last_byte(1), B256::with_last_byte(2)];
@@ -1826,7 +1827,7 @@ mod tests {
         // Inflight request is tracked
         assert!(fetcher.inflight_receipts_requests.contains_key(&peer_id));
     }
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_next_best_peer_eth71_no_support() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
@@ -1854,7 +1855,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_next_best_peer_eth71_supported() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
@@ -1881,7 +1882,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_next_best_peer_eth71_filters_correctly() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
@@ -1924,7 +1925,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_wakes_when_eth71_peer_connects() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
@@ -1982,7 +1983,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_optional_bal_request_rejected_without_eth71_peer() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
@@ -2019,7 +2020,7 @@ mod tests {
         assert_eq!(rx.await.unwrap().unwrap_err(), RequestError::UnsupportedCapability);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_optional_bal_request_waits_for_busy_eth71_peer() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
@@ -2056,7 +2057,7 @@ mod tests {
         assert_eq!(fetcher.queued_requests.len(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_queued_optional_bal_request_rejected_after_eth71_disconnect() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
@@ -2111,7 +2112,7 @@ mod tests {
         assert_eq!(rx.await.unwrap().unwrap_err(), RequestError::UnsupportedCapability);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_next_best_peer_snap_no_support() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
@@ -2131,7 +2132,7 @@ mod tests {
         assert_eq!(fetcher.next_best_peer(BestPeerRequirements::SupportsSnap), None);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_next_best_peer_snap_filters_correctly() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
@@ -2166,7 +2167,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_snap_request_rejected_without_snap_peer() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
@@ -2220,7 +2221,7 @@ mod tests {
         request_id: 1,
         block_access_lists: BlockAccessLists(vec![Some(Bytes::from_static(&[alloy_rlp::EMPTY_LIST_CODE]))]),
     }); "present empty BAL")]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_snap_response_triggers_followup(resp: SnapResponse) {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
@@ -2268,7 +2269,7 @@ mod tests {
         assert!(rx.try_recv().is_ok());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_queued_snap_request_rejected_after_last_peer_disconnects() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =
@@ -2318,7 +2319,7 @@ mod tests {
         assert_eq!(rx.await.unwrap().unwrap_err(), RequestError::UnsupportedCapability);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unavailable_snap_responses_yield_to_another_peer() {
         let responses = [
             SnapResponse::BlockAccessLists(BlockAccessListsMessage {
@@ -2513,39 +2514,40 @@ mod tests {
         "proof of an empty suffix without ranges"
     )]
     #[test_case(byte_codes(2, 2, 100), false; "every bytecode")]
-    #[tokio::test]
-    async fn short_snap_responses_yield_to_another_peer(
+    fn short_snap_responses_yield_to_another_peer(
         (request, response): (SnapProtocolMessage, SnapResponse),
         yields: bool,
     ) {
-        let manager = PeersManager::new(PeersConfig::default());
-        let mut fetcher =
-            StateFetcher::<EthNetworkPrimitives>::new(manager.handle(), Default::default());
-        let fast = B512::random();
-        let other = B512::random();
-        for (peer_id, timeout) in [(fast, 10), (other, 50)] {
-            fetcher.new_active_peer(NewPeerInfo {
-                peer_id,
-                best_hash: B256::random(),
-                best_number: 100,
-                capabilities: Arc::new(Capabilities::new(vec![])),
-                timeout: Arc::new(AtomicU64::new(timeout)),
-                range_info: None,
-                supports_snap: true,
-            });
-        }
-        let (tx, rx) = oneshot::channel();
-        fetcher.inflight_snap_requests.insert(fast, Request { request, response: tx });
-        fetcher.peers.get_mut(&fast).unwrap().state = PeerState::GetSnap;
+        reth_concurrency::sync::Runtime::new().run_async(move || async move {
+            let manager = PeersManager::new(PeersConfig::default());
+            let mut fetcher =
+                StateFetcher::<EthNetworkPrimitives>::new(manager.handle(), Default::default());
+            let fast = B512::random();
+            let other = B512::random();
+            for (peer_id, timeout) in [(fast, 10), (other, 50)] {
+                fetcher.new_active_peer(NewPeerInfo {
+                    peer_id,
+                    best_hash: B256::random(),
+                    best_number: 100,
+                    capabilities: Arc::new(Capabilities::new(vec![])),
+                    timeout: Arc::new(AtomicU64::new(timeout)),
+                    range_info: None,
+                    supports_snap: true,
+                });
+            }
+            let (tx, rx) = oneshot::channel();
+            fetcher.inflight_snap_requests.insert(fast, Request { request, response: tx });
+            fetcher.peers.get_mut(&fast).unwrap().state = PeerState::GetSnap;
 
-        fetcher.on_snap_response(fast, Ok(response.clone()));
+            fetcher.on_snap_response(fast, Ok(response.clone()));
 
-        assert_eq!(rx.await.unwrap().unwrap().1, response);
-        let expected = if yields { other } else { fast };
-        assert_eq!(fetcher.next_best_peer(BestPeerRequirements::SupportsSnap), Some(expected));
+            assert_eq!(rx.await.unwrap().unwrap().1, response);
+            let expected = if yields { other } else { fast };
+            assert_eq!(fetcher.next_best_peer(BestPeerRequirements::SupportsSnap), Some(expected));
+        });
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn rotates_header_retries_until_a_peer_can_serve_the_target() {
         let manager = PeersManager::new(PeersConfig::default());
         let mut fetcher =

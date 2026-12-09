@@ -291,7 +291,7 @@ mod tests {
     // Implement stage test suite.
     stage_test_suite_ext!(TransactionLookupTestRunner, transaction_lookup);
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_single_transaction_lookup() {
         let (previous_stage, stage_progress) = (500, 100);
         let mut rng = generators::rng();
@@ -379,7 +379,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn execute_pruned_transaction_lookup() {
         let (previous_stage, prune_target, stage_progress) = (500, 400, 100);
         let mut rng = generators::rng();
@@ -425,7 +425,8 @@ mod tests {
         assert!(runner.validate_execution(input, result.ok()).is_ok(), "execution validation");
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn stage_checkpoint_counts_transactions_up_to_block() {
         let db = TestStageDB::default();
         let mut rng = generators::rng();
@@ -604,7 +605,7 @@ mod tests {
 
         /// Test that when `transaction_hash_numbers_in_rocksdb` is enabled, the stage
         /// writes transaction hash mappings to `RocksDB` instead of MDBX.
-        #[tokio::test]
+        #[reth_concurrency::test]
         async fn execute_writes_to_rocksdb_when_enabled() {
             let (previous_stage, stage_progress) = (110, 100);
             let mut rng = generators::rng();
@@ -677,7 +678,7 @@ mod tests {
 
         /// Test that when `transaction_hash_numbers_in_rocksdb` is enabled, the stage
         /// unwind deletes transaction hash mappings from `RocksDB` instead of MDBX.
-        #[tokio::test]
+        #[reth_concurrency::test]
         async fn unwind_deletes_from_rocksdb_when_enabled() {
             let (previous_stage, stage_progress) = (110, 100);
             let mut rng = generators::rng();

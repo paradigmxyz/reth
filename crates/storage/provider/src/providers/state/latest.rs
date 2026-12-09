@@ -338,7 +338,8 @@ mod tests {
         assert_state_provider::<LatestStateProvider<T>>();
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_latest_storage_hashed_state() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
@@ -381,7 +382,8 @@ mod tests {
         assert_eq!(provider_ref.storage(plain_address, plain_slot).unwrap(), None);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_latest_storage_hashed_state_returns_none_for_missing() {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
@@ -394,7 +396,8 @@ mod tests {
         assert_eq!(provider_ref.storage(address, slot).unwrap(), None);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_latest_storage_legacy() {
         let factory = create_test_provider_factory();
         assert!(!factory.provider().unwrap().cached_storage_settings().use_hashed_state());
@@ -419,7 +422,8 @@ mod tests {
         assert_eq!(provider_ref.storage(address, other_slot).unwrap(), None);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_latest_storage_legacy_does_not_read_hashed() {
         let factory = create_test_provider_factory();
         assert!(!factory.provider().unwrap().cached_storage_settings().use_hashed_state());

@@ -383,7 +383,7 @@ where
             .map_err(Eth::Error::from_eth_err)?;
 
         // Dropping the replay cancels it before its next transaction.
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             RAW_BLOCK_TRACE_TIMEOUT,
             self.trace_block(
                 Arc::new(block.into_recovered_with_signers(senders)),
@@ -1417,7 +1417,7 @@ where
                         break
                     }
                 };
-                let permit = tokio::select! {
+                let permit = reth_concurrency::_async::select! {
                     _ = sink.closed() => break,
                     permit = this.acquire_trace_permit() => match permit {
                         Ok(permit) => permit,
@@ -1965,7 +1965,7 @@ impl JsTraceInterrupt {
         async move {
             #[cfg(feature = "js-tracer")]
             if let Some((_interrupt_on_drop, timeout)) = js {
-                return tokio::time::timeout(timeout, trace)
+                return reth_concurrency::_async::time::timeout(timeout, trace)
                     .await
                     .map_err(|_| E::from_eth_err(EthApiError::ExecutionTimedOut(timeout)))?
             }
@@ -2309,7 +2309,7 @@ mod tests {
                 error: "invalid header".to_string(),
             }],
         );
-        tokio::time::timeout(Duration::from_secs(5), async {
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
             while debug_api.inner.bad_block_store.get(hash).is_none() {
                 tokio::task::yield_now().await;
             }
@@ -2387,7 +2387,7 @@ mod tests {
     }
 
     #[cfg(feature = "js-tracer")]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn js_trace_interrupt_times_out_and_interrupts_tracer() {
         let interrupt = JsTraceInterrupt::new(&js_tracer_opts(Some("10ms"))).unwrap();
         let err =
@@ -2409,7 +2409,7 @@ mod tests {
         assert!(tracer_interrupt.is_interrupted());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn witness_preserves_parent_storage_and_code_reads() {
         let address = Address::with_last_byte(1);
         let slots = [B256::with_last_byte(1), B256::with_last_byte(2)];
@@ -2460,7 +2460,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn hashed_post_state_zeroes_destroyed_account_parent_storage() {
         let factory = create_test_provider_factory();
         let address = Address::with_last_byte(1);

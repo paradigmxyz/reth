@@ -3,10 +3,11 @@ use alloy_eips::BlockNumberOrTag;
 use alloy_json_rpc::{Response, ResponsePayload};
 use futures::future::BoxFuture;
 use reqwest::Client;
+use reth_concurrency::_async::time::interval;
 use reth_node_api::ExecutionPayload;
 use serde::{de::DeserializeOwned, Serialize};
 use std::{sync::Arc, time::Duration};
-use tokio::{sync::mpsc, time::interval};
+use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 /// Block provider that fetches new blocks from Etherscan API.

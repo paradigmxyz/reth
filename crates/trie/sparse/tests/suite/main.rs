@@ -118,9 +118,8 @@ impl SuiteTestHarness {
         retain_updates: bool,
         new_trie: fn() -> T,
     ) -> T {
-        let mut root_nodes = self.root_nodes();
         let mut trie = (new_trie)();
-        trie.set_root(&mut root_nodes, retain_updates).expect("set_root should succeed");
+        trie.set_root(self.root_node(), retain_updates).expect("set_root should succeed");
 
         if !target_keys.is_empty() {
             let mut targets: Vec<ProofV2Target> =

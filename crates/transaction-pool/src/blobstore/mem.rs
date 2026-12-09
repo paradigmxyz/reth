@@ -8,7 +8,7 @@ use alloy_eips::{
     eip7594::{BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell},
 };
 use alloy_primitives::{map::B256Map, B256};
-use parking_lot::RwLock;
+use reth_concurrency::sync::parking_lot::RwLock;
 use std::sync::Arc;
 
 /// An in-memory blob store.
@@ -449,11 +449,7 @@ mod tests {
             BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, CELLS_PER_EXT_BLOB,
         },
     };
-    use std::{
-        sync::mpsc,
-        thread,
-        time::{Duration, Instant},
-    };
+    use std::{sync::mpsc, thread, time::Duration};
 
     fn eip7594_single_blob_sidecar() -> (BlobTransactionSidecarVariant, B256, BlobAndProofV2) {
         let blob = Blob::default();
@@ -483,7 +479,7 @@ mod tests {
         (BlobTransactionSidecarVariant::Eip4844(sidecar), versioned_hash)
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_has_blobs_returns_ordered_availability() {
         let store = InMemoryBlobStore::default();
 
@@ -496,7 +492,7 @@ mod tests {
         assert_eq!(store.has_versioned_hashes(&request).unwrap(), vec![true, false, true, true]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_get_blobs_v3_returns_partial_results() {
         let store = InMemoryBlobStore::default();
         let (sidecar, hash, expected) = eip7594_single_blob_sidecar();
@@ -516,7 +512,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_get_blobs_v4_returns_requested_cells() {
         let store = InMemoryBlobStore::default();
 
@@ -537,7 +533,7 @@ mod tests {
         assert_eq!(cells_and_proofs.proofs, vec![Some(Bytes48::default()); 2]);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_get_cells_returns_requested_cells() {
         let store = InMemoryBlobStore::default();
 
@@ -560,7 +556,7 @@ mod tests {
         assert_eq!(store.get_cells(tx_hash, cell_mask).unwrap(), Some(expected));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_deletes_drop_computed_cells() {
         let store = InMemoryBlobStore::default();
         let (sidecar, _, _) = eip7594_single_blob_sidecar();
@@ -579,7 +575,7 @@ mod tests {
         assert!(store.inner.computed.cache.lock().cells.is_empty());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_get_blobs_v3_rebuilds_a_shared_blob_once() {
         let store = InMemoryBlobStore::default();
         let (_, all) = fixture();
@@ -592,7 +588,7 @@ mod tests {
         assert_eq!(store.inner.rebuilt.cache.lock().sidecars.len(), 1);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_get_blobs_v1_preserves_order_and_duplicates() {
         let store = InMemoryBlobStore::default();
         let (sidecar, hash) = eip4844_single_blob_sidecar();
@@ -609,7 +605,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_empty_lookups_do_not_lock_the_store() {
         let store = InMemoryBlobStore::default();
         let store_guard = store.inner.store.write();
@@ -635,6 +631,8 @@ mod tests {
         completed.unwrap();
     }
 
+    // Relies on parking_lot's timed write lock, which the simulated lock does not provide.
+    #[cfg(not(all(feature = "fuzz", dst)))]
     #[test]
     fn mem_snapshot_keeps_promoted_cells() {
         let store = InMemoryBlobStore::default();
@@ -652,7 +650,7 @@ mod tests {
         let cells_guard = store.inner.cells.write();
         let reader = store.clone();
         let lookup = thread::spawn(move || reader.inner.snapshot());
-        let start = Instant::now();
+        let start = std::time::Instant::now();
         while Arc::strong_count(&sidecar) == references && start.elapsed() < Duration::from_secs(5)
         {
             thread::yield_now();
@@ -675,7 +673,7 @@ mod tests {
         assert_eq!(&*captured_cells, &half);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn mem_new_sample_replaces_earlier_cells() {
         let store = InMemoryBlobStore::default();
         let tx = B256::random();

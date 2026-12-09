@@ -54,7 +54,7 @@ impl Future for NodeExitFuture {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_node_exit_future() {
         let fut = async { Ok(()) };
 

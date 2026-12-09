@@ -201,7 +201,7 @@ pub trait SpawnBlocking: EthApiTypes + 'static {
         self.io_task_spawner().spawn_blocking_task(async move {
             let fut = f(this);
             tokio::pin!(fut);
-            let res = tokio::select! {
+            let res = reth_concurrency::_async::select! {
                 // Futures executed here may perform blocking work before their first yield.
                 biased;
                 _ = tx.closed() => None,

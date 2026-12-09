@@ -34,7 +34,7 @@ use tokio_stream::StreamExt;
 
 pub mod chain_cfg;
 
-#[tokio::main]
+#[reth_concurrency::main]
 async fn main() {
     // The ECDSA private key used to create our enode identifier.
     let secret_key = SecretKey::new(&mut rand::rng());
@@ -71,7 +71,7 @@ async fn main() {
     let mut events = net_handle.event_listener();
 
     // NetworkManager is a long-running task, let's spawn it
-    tokio::spawn(net_manager);
+    reth_concurrency::_async::spawn(net_manager);
     info!("Looking for Polygon peers...");
 
     while let Some(evt) = events.next().await {

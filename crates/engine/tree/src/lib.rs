@@ -92,6 +92,12 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(not(test), warn(unused_crate_dependencies))]
 
+#[cfg(not(all(feature = "fuzz", dst)))]
+pub(crate) use reth_primitives_traits::FastInstant;
+
+#[cfg(all(feature = "fuzz", dst))]
+pub(crate) use reth_concurrency::sync::time::Instant as FastInstant;
+
 /// Support for backfill sync mode.
 pub mod backfill;
 /// The type that drives the chain forward.

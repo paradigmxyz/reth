@@ -190,7 +190,8 @@ fn test_empty_account() {
     test_state_root_with_state(state);
 }
 
-#[test]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 // This ensures we return an empty root when there are no storage entries
 #[allow(clippy::needless_update)]
 fn test_empty_storage_root() {

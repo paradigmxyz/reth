@@ -88,7 +88,7 @@ fn selfdestruct_contract_init_code() -> Bytes {
 /// 1. Contract deploys with storage
 /// 2. SELFDESTRUCT in later tx does NOT delete code/storage
 /// 3. Output state shows account is NOT destroyed
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_selfdestruct_post_dencun() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -155,7 +155,7 @@ async fn test_selfdestruct_post_dencun() -> eyre::Result<()> {
 /// 2. Contract is deleted (same-tx exception applies)
 /// 3. No code or storage remains
 /// 4. Since account never existed in DB before, execution state has no entry for it
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_selfdestruct_same_tx_post_dencun() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -207,7 +207,7 @@ async fn test_selfdestruct_same_tx_post_dencun() -> eyre::Result<()> {
 /// 1. Contract deploys with storage
 /// 2. SELFDESTRUCT deletes code and storage
 /// 3. Output state shows account IS destroyed
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_selfdestruct_pre_dencun() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -284,7 +284,7 @@ async fn test_selfdestruct_pre_dencun() -> eyre::Result<()> {
 /// 3. Contract is deleted (same-tx exception applies - contract was created this tx)
 /// 4. Code and storage are cleared
 /// 5. Since account existed in DB before (had ETH), execution state marks it as Destroyed
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_selfdestruct_same_tx_preexisting_account_post_dencun() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
