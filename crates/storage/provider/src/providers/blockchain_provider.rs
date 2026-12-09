@@ -40,7 +40,7 @@ use reth_trie::{
     hashed_cursor::{HashedCursor, HashedCursorFactory},
     metrics::TrieRootMetrics,
     proof_v2::MultiProofCalculator,
-    MultiProofTargetsV2, ProofV2Target, StorageRoot, TrieType,
+    ProofV2Target, StorageRoot, TrieType,
 };
 use std::{
     ops::{RangeBounds, RangeInclusive},
@@ -339,12 +339,8 @@ impl<N: ProviderNodeTypes> StateRangeProvider for HistoricalStateRangeView<N> {
             Default::default(),
             Default::default(),
         )
-        .multiproof(MultiProofTargetsV2 {
-            account_targets: keys.iter().copied().map(ProofV2Target::new).collect(),
-            storage_targets: Default::default(),
-        })?;
+        .account_multiproof(keys.iter().copied().map(ProofV2Target::new).collect())?;
         Ok(multiproof
-            .account_proofs
             .into_iter()
             .sorted_unstable_by_key(|node| node.path)
             .map(|node| alloy_rlp::encode(node.node).into())
@@ -3570,10 +3566,22 @@ mod tests {
         assert!(!account_proof.is_empty());
         assert_eq!(keccak256(&account_proof[0]), state_root);
 
+        assert_eq!(state.account_range_proof(&[])?, vec![account_proof[0].clone()]);
+
         let storage_root = state.storage_root_by_hash(hashed_address)?;
         let storage_proof = state.storage_range_proof(hashed_address, &[hashed_slot])?;
         assert!(!storage_proof.is_empty());
         assert_eq!(keccak256(&storage_proof[0]), storage_root);
+        assert_eq!(state.storage_range_proof(hashed_address, &[])?, vec![storage_proof[0].clone()]);
+
+        let (empty_factory, _) = test_provider_factory_with_genesis()?;
+        let empty_provider = BlockchainProvider::new(empty_factory)?;
+        let empty_state = empty_provider.state_range_provider(EMPTY_ROOT_HASH)?.unwrap();
+        assert_eq!(empty_state.account_range_proof(&[])?, vec![Bytes::from_static(&[0x80])]);
+        assert_eq!(
+            empty_state.storage_range_proof(hashed_address, &[])?,
+            vec![Bytes::from_static(&[0x80])]
+        );
 
         Ok(())
     }

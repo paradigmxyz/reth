@@ -5,8 +5,8 @@ use crate::{
     hashed_cursor::{HashedCursorFactory, HashedStorageCursor},
     prefix_set::{PrefixSet, TriePrefixSets},
     trie_cursor::{TrieCursorFactory, TrieStorageCursor},
-    AccountProof, DecodedMultiProofV2, MultiProofTargetsV2, ProofV2Target, StorageMultiProof,
-    EMPTY_ROOT_HASH,
+    AccountProof, DecodedMultiProofV2, MultiProofTargetsV2, ProofTrieNode, ProofV2Target,
+    StorageMultiProof, EMPTY_ROOT_HASH,
 };
 use alloy_primitives::{keccak256, map::B256Map, Address, B256, U256};
 use alloy_rlp::Encodable;
@@ -69,7 +69,34 @@ impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> MultiProofCalcu
         &mut self,
         targets: MultiProofTargetsV2,
     ) -> Result<DecodedMultiProofV2, StateProofError> {
-        if targets.is_empty() {
+        self.multiproof_with_account_root(targets, false)
+    }
+
+    /// Generates account proofs, returning just the root node when `targets` is empty.
+    ///
+    /// Unlike [`Self::multiproof`], an empty request includes the root, including the RLP empty
+    /// node for an empty trie. Descendant nodes are returned before their parents.
+    pub fn account_multiproof(
+        &mut self,
+        targets: Vec<ProofV2Target>,
+    ) -> Result<Vec<ProofTrieNode>, StateProofError> {
+        Ok(self
+            .multiproof_with_account_root(
+                MultiProofTargetsV2 {
+                    account_targets: targets,
+                    storage_targets: Default::default(),
+                },
+                true,
+            )?
+            .account_proofs)
+    }
+
+    fn multiproof_with_account_root(
+        &mut self,
+        targets: MultiProofTargetsV2,
+        include_account_root: bool,
+    ) -> Result<DecodedMultiProofV2, StateProofError> {
+        if targets.is_empty() && !include_account_root {
             return Ok(DecodedMultiProofV2::default())
         }
         let MultiProofTargetsV2 { mut account_targets, storage_targets } = targets;
@@ -97,7 +124,7 @@ impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> MultiProofCalcu
         };
 
         // Calculate account proofs, reusing known storage roots or computing missing roots inline.
-        if !account_targets.is_empty() {
+        if include_account_root || !account_targets.is_empty() {
             let account_calculator = match &mut self.account_calculator {
                 Some(account_calculator) => account_calculator,
                 slot @ None => {
@@ -116,7 +143,11 @@ impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> MultiProofCalcu
                 storage_calculator: storage_calculator.clone(),
                 known_storage_roots: self.known_storage_roots.clone(),
             };
-            proof.account_proofs = account_calculator.proof(&mut encoder, &mut account_targets)?;
+            proof.account_proofs = if account_targets.is_empty() {
+                vec![account_calculator.root_node(&mut encoder)?]
+            } else {
+                account_calculator.proof(&mut encoder, &mut account_targets)?
+            };
         }
 
         // Calculate storage proofs, or root nodes for accounts without slot targets.
