@@ -246,7 +246,7 @@ mod tests {
         let gained = BlobCellMask::from_bits(0b11 << 80);
         let fetch = tokio::spawn(fetch_custody_gains::<_, EthNetworkPrimitives>(
             pool.clone(),
-            [(hash, gained)].into_iter().collect(),
+            B256Map::from_iter([(hash, gained)]),
             vec![(sender, vec![hash])],
         ));
         let response = next_request(&mut rx, &[hash], gained).await;
