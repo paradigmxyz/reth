@@ -240,7 +240,7 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         };
         let Some(hashes) = transaction.blob_versioned_hashes() else { return false };
         self.replies.iter().any(|reply| reply.peer == peer) &&
-            self.merged(metadata, Some(peer)).is_none_or(|sidecar| {
+            self.merged(metadata, Some(peer)).is_some_and(|sidecar| {
                 is_peer_fault(sidecar.validate(hashes, EnvKzgSettings::Default.get()))
             })
     }
