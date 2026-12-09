@@ -373,30 +373,18 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
 
             trace!(target: "sync::pipeline", stage = %stage_id, ?next, "Completed stage");
 
-            match next {
-                ControlFlow::NoProgress { block_number } => {
-                    if let Some(block_number) = block_number {
-                        self.progress.update(block_number);
-                    }
-                }
-                ControlFlow::Continue { block_number } => self.progress.update(block_number),
-                ControlFlow::Unwind { target, bad_block } => {
-                    self.unwind(target, Some(bad_block.block.number))?;
-                    return Ok(ControlFlow::Unwind { target, bad_block })
-                }
+            if let ControlFlow::Unwind { target, bad_block } = next {
+                self.unwind(target, Some(bad_block.block.number))?;
+                return Ok(ControlFlow::Unwind { target, bad_block })
+            }
+            previous_stage = next.block_number();
+            if let Some(block_number) = previous_stage {
+                self.progress.update(block_number);
             }
 
             if last_stage == Some(stage_id) {
                 break
             }
-
-            previous_stage = Some(
-                self.provider_factory
-                    .provider()?
-                    .get_stage_checkpoint(stage_id)?
-                    .unwrap_or_default()
-                    .block_number,
-            );
         }
 
         Ok(self.progress.next_ctrl())

@@ -7,7 +7,7 @@ use alloy_rpc_types_eth::TransactionRequest;
 use reth_db::{
     mdbx::DatabaseArguments,
     open_db,
-    tables::{Metadata, StageCheckpoints},
+    tables::{Metadata, Receipts, StageCheckpoints},
     transaction::{DbTx, DbTxMut},
     Database,
 };
@@ -266,13 +266,19 @@ fn assert_import(datadir: &Path, flags: &[&str], height: u64, counts: &str) -> S
     let stdout = reth_ok(&args);
     assert_eq!(stdout.trim_end().rsplit_once("Import complete. Total: ").unwrap().1, counts);
 
+    assert_import_checkpoints(datadir, height, flags.contains(&"--no-state"));
+    stdout
+}
+
+fn assert_import_checkpoints(datadir: &Path, height: u64, no_state: bool) {
     let db = open_db(datadir.join("db"), DatabaseArguments::test()).unwrap();
     let tx = db.tx().unwrap();
     let checkpoint = |stage: &str| {
         tx.get::<StageCheckpoints>(stage.into()).unwrap().map(|checkpoint| checkpoint.block_number)
     };
+    assert_eq!(checkpoint("Headers"), Some(height));
     assert_eq!(checkpoint("Finish"), Some(height));
-    if !flags.contains(&"--no-state") {
+    if !no_state {
         for stage in ["Execution", "MerkleExecute", "IndexAccountHistory", "IndexStorageHistory"] {
             assert_eq!(checkpoint(stage), Some(height), "{stage}");
         }
@@ -280,7 +286,6 @@ fn assert_import(datadir: &Path, flags: &[&str], height: u64, counts: &str) -> S
     for key in [PIPELINE_UNWIND, IMPORT_VALID_PREFIX] {
         assert_eq!(tx.get::<Metadata>(key.to_owned()).unwrap(), None);
     }
-    stdout
 }
 
 #[test]
@@ -507,17 +512,7 @@ fn import_unwind_resumes_on_node_startup() {
 
     reth_ok(&node);
 
-    let db = open_db(datadir.join("db"), DatabaseArguments::test()).unwrap();
-    db.view(|tx| {
-        for stage in ["Headers", "Execution", "MerkleExecute", "Finish"] {
-            assert_eq!(tx.get::<StageCheckpoints>(stage.into()).unwrap().unwrap().block_number, 43);
-        }
-        for key in [PIPELINE_UNWIND, IMPORT_VALID_PREFIX] {
-            assert_eq!(tx.get::<Metadata>(key.into()).unwrap(), None);
-        }
-    })
-    .unwrap();
-    drop(db);
+    assert_import_checkpoints(datadir, 43, false);
 
     write_import_blocks(datadir, 44, |_| {});
     assert_import(datadir, &[], 44, "1/1 blocks, 3/3 transactions");
@@ -541,6 +536,9 @@ fn import_pruned_v1_keeps_receipts_in_the_database() {
     assert_eq!(files.get_highest_static_files().receipts, Some(0));
     assert_eq!(files.get_highest_static_file_tx(StaticFileSegment::Receipts), None);
     drop(files);
+    let db = open_db(datadir.join("db"), DatabaseArguments::test()).unwrap();
+    assert_eq!(db.view(|tx| tx.entries::<Receipts>().unwrap()).unwrap(), 58);
+    drop(db);
     write_import_blocks(datadir, 20, |_| {});
     assert_import(datadir, &flags, 20, "3/3 blocks, 10/10 transactions");
 }
