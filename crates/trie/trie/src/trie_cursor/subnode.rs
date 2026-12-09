@@ -55,19 +55,22 @@ impl From<CursorSubNode> for StoredSubNode {
 
 impl CursorSubNode {
     /// Creates a new [`CursorSubNode`] from a key and an optional node.
+    #[inline]
     pub fn new(key: Nibbles, node: Option<BranchNodeCompact>) -> Self {
         // Find the first nibble that is set in the state mask of the node.
-        let position = node
-            .as_ref()
-            .filter(|n| n.root_hash.is_none())
-            .map_or(SubNodePosition::ParentBranch, |n| {
-                SubNodePosition::Child(n.state_mask.iter().next().unwrap())
-            });
+        let position = match &node {
+            Some(n) if n.root_hash.is_none() => {
+                debug_assert!(!n.state_mask.is_empty());
+                SubNodePosition::Child(n.state_mask.get().trailing_zeros() as u8)
+            }
+            _ => SubNodePosition::ParentBranch,
+        };
         Self::new_with_full_key(key, node, position)
     }
 
     /// Creates a new [`CursorSubNode`] and sets the full key according to the provided key and
     /// position.
+    #[inline]
     fn new_with_full_key(
         key: Nibbles,
         node: Option<BranchNodeCompact>,
@@ -78,6 +81,41 @@ impl CursorSubNode {
             full_key.push(nibble);
         }
         Self { key, node, position, full_key }
+    }
+
+    /// Advances directly to the next sibling nibble set in `state_mask` using bit operations.
+    #[inline]
+    pub(crate) fn advance_to_next_sibling(
+        &mut self,
+        allow_root_to_child_nibble: bool,
+    ) -> AdvanceSibling {
+        let next_nibble = match self.position {
+            SubNodePosition::ParentBranch => {
+                if !allow_root_to_child_nibble {
+                    return AdvanceSibling::Pop
+                }
+                0
+            }
+            SubNodePosition::Child(nibble) => {
+                if nibble >= 0xf {
+                    return AdvanceSibling::Pop
+                }
+                nibble + 1
+            }
+        };
+
+        let Some(node) = &self.node else {
+            self.set_nibble(next_nibble);
+            return AdvanceSibling::NeedsConsume
+        };
+
+        let remaining = node.state_mask.get() >> next_nibble;
+        if remaining == 0 {
+            return AdvanceSibling::Pop
+        }
+
+        self.set_nibble(next_nibble + remaining.trailing_zeros() as u8);
+        AdvanceSibling::Found
     }
 
     /// Returns the full key of the current node.
@@ -149,6 +187,7 @@ impl CursorSubNode {
     /// It means either of two:
     /// - Current node is a parent branch node, and it has a root hash.
     /// - Current node is a child node, and it has a hash mask bit set in the parent branch node.
+    #[inline]
     pub fn hash_flag(&self) -> bool {
         self.node.as_ref().is_some_and(|node| match self.position {
             // Check if the parent branch node has a root hash
@@ -164,6 +203,7 @@ impl CursorSubNode {
     /// - Root hash of the parent branch node.
     /// - Hash of the child node at the current nibble, if it has a hash mask bit set in the parent
     ///   branch node.
+    #[inline]
     pub fn hash(&self) -> Option<B256> {
         self.node.as_ref().and_then(|node| match self.position {
             // Get the root hash for the parent branch node
@@ -177,6 +217,7 @@ impl CursorSubNode {
     ///
     /// Differs from [`Self::hash`] in that it returns `None` if the subnode is positioned at the
     /// child without a hash mask bit set. [`Self::hash`] panics in that case.
+    #[inline]
     pub fn maybe_hash(&self) -> Option<B256> {
         self.node.as_ref().and_then(|node| match self.position {
             // Get the root hash for the parent branch node
@@ -209,6 +250,17 @@ impl CursorSubNode {
         self.position = SubNodePosition::Child(nibble);
         self.update_full_key(old_position);
     }
+}
+
+/// Result of advancing a [`CursorSubNode`] to its next sibling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdvanceSibling {
+    /// Advanced to the next sibling nibble present in `state_mask`.
+    Found,
+    /// Node is absent (`None`); nibble was incremented and the caller should consume a child node.
+    NeedsConsume,
+    /// No further siblings in this node; caller should pop the stack.
+    Pop,
 }
 
 /// Represents a subnode position.

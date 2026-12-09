@@ -165,12 +165,16 @@ where
     }
 
     /// Returns the storage overlay for `hashed_address`.
+    #[inline]
     fn get_storage_overlay(
         post_state: &'a HashedPostStateSorted,
         hashed_address: B256,
     ) -> ForwardInMemoryCursor<'a, B256, U256> {
-        let post_state_storage = post_state.storages.get(&hashed_address);
-        let storage_slots = post_state_storage.map(|u| u.storage_slots_ref()).unwrap_or(&[]);
+        let storage_slots = if post_state.storages.is_empty() {
+            &[]
+        } else {
+            post_state.storages.get(&hashed_address).map(|u| u.storage_slots_ref()).unwrap_or(&[])
+        };
 
         ForwardInMemoryCursor::new(storage_slots)
     }
@@ -224,39 +228,29 @@ where
     ///
     /// This may consume and move forward the current entries when the overlay indicates a removed
     /// node.
+    #[inline]
     fn choose_next_entry(&mut self) -> Result<Option<(B256, V::NonZero)>, DatabaseError> {
         loop {
-            let post_state_current =
-                self.post_state_cursor.current().cloned().map(|(k, v)| (k, v.into_option()));
             let db_entry = self.db_cursor_state.entry();
+            let Some((mem_key, mem_val)) = self.post_state_cursor.current() else {
+                return Ok(db_entry.cloned())
+            };
+            if let Some((db_key, _)) = db_entry &&
+                mem_key > db_key
+            {
+                return Ok(db_entry.cloned())
+            }
 
-            match (post_state_current, db_entry) {
-                (Some((mem_key, None)), _)
-                    if db_entry.is_none_or(|(db_key, _)| &mem_key < db_key) =>
-                {
-                    // If overlay has a removed value but DB cursor is exhausted or ahead of the
-                    // in-memory cursor then move ahead in-memory, as there might be further
-                    // non-removed overlay values.
+            let mem_key = *mem_key;
+            match mem_val.clone().into_option() {
+                Some(value) => return Ok(Some((mem_key, value))),
+                None => {
+                    let matches_db = db_entry.is_some_and(|(db_key, _)| &mem_key == db_key);
                     self.post_state_cursor.first_after(&mem_key);
+                    if matches_db {
+                        self.cursor_next()?;
+                    }
                 }
-                (Some((mem_key, None)), Some((db_key, _))) if &mem_key == db_key => {
-                    // If overlay has a removed value which is returned from DB then move both
-                    // cursors ahead to the next key.
-                    self.post_state_cursor.first_after(&mem_key);
-                    self.cursor_next()?;
-                }
-                (Some((mem_key, Some(value))), _)
-                    if db_entry.is_none_or(|(db_key, _)| &mem_key <= db_key) =>
-                {
-                    // If overlay returns a value prior to the DB's value, or the DB is exhausted,
-                    // then we return the overlay's value.
-                    return Ok(Some((mem_key, value)))
-                }
-                // All other cases:
-                // - mem_key > db_key
-                // - overlay is exhausted
-                // Return the db_entry. If DB is also exhausted then this returns None.
-                _ => return Ok(db_entry.cloned()),
             }
         }
     }
@@ -284,11 +278,9 @@ where
             self.reset();
         }
         self.position.set_lower_bound(Bound::Included(key));
-        let post_state_entry =
-            self.post_state_cursor.seek(&key).cloned().map(|(k, v)| (k, v.into_option()));
-
-        if let Some((mem_key, Some(value))) = post_state_entry &&
-            mem_key == key
+        if let Some((mem_key, mem_val)) = self.post_state_cursor.seek(&key) &&
+            *mem_key == key &&
+            let Some(value) = mem_val.clone().into_option()
         {
             // An exact overlay hit is the first logical entry at or after `key`, so the DB cursor
             // can stay lazy until a later operation needs it.
@@ -297,9 +289,8 @@ where
                 self.db_cursor_state = DbCursorState::NeedsPosition;
             }
 
-            let entry = Some((key, value));
-            self.position.set_key(entry.as_ref().map(|entry| entry.0));
-            return Ok(entry)
+            self.position.set_key(Some(key));
+            return Ok(Some((key, value)))
         }
 
         self.cursor_seek(key)?;
@@ -373,19 +364,32 @@ where
     ///
     /// This function should be called before attempting to call [`HashedCursor::seek`] or
     /// [`HashedCursor::next`].
+    #[inline]
     fn is_storage_empty(&mut self) -> Result<bool, DatabaseError> {
+        if self.post_state_cursor.is_empty() {
+            let is_empty = self.cursor.is_storage_empty()?;
+            if !matches!(self.position, CursorPosition::Unseeked) {
+                self.db_cursor_state = DbCursorState::NeedsPosition;
+                self.position = CursorPosition::Unseeked;
+            }
+            return Ok(is_empty);
+        }
+        if self.post_state_cursor.has_any(|(_, v)| !v.is_zero()) {
+            return Ok(false)
+        }
         let is_empty = self.seek(B256::ZERO)?.is_none();
         self.reset();
         Ok(is_empty)
     }
 
+    #[inline]
     fn set_hashed_address(&mut self, hashed_address: B256) {
-        self.reset();
+        self.cursor.reset();
         self.cursor.set_hashed_address(hashed_address);
-        let post_state_cursor =
+        self.post_state_cursor =
             HashedPostStateCursor::<C, U256>::get_storage_overlay(self.post_state, hashed_address);
-        self.post_state_cursor = post_state_cursor;
         self.db_cursor_state = DbCursorState::NeedsPosition;
+        self.position = CursorPosition::Unseeked;
     }
 }
 

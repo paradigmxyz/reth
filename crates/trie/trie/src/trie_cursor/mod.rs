@@ -1,4 +1,4 @@
-use crate::{BranchNodeCompact, Nibbles};
+use crate::{BranchNodeCompact, BranchNodeHeader, Nibbles};
 use alloy_primitives::B256;
 use reth_storage_errors::db::DatabaseError;
 
@@ -67,11 +67,58 @@ pub trait TrieCursor {
     fn seek(&mut self, key: Nibbles)
         -> Result<Option<(Nibbles, BranchNodeCompact)>, DatabaseError>;
 
+    /// Move the cursor to the next entry `>= key` when the caller knows no stored trie nodes
+    /// were skipped since the previous cursor read. Defaults to [`Self::seek`].
+    #[inline]
+    fn seek_contiguous(
+        &mut self,
+        key: Nibbles,
+    ) -> Result<Option<(Nibbles, BranchNodeCompact)>, DatabaseError> {
+        self.seek(key)
+    }
+
+    /// Move the cursor to the first key greater than or equal to `key`, writing its cached
+    /// hashes into `hashes_out` (cleared first) to avoid per-node `Arc<Vec<B256>>`
+    /// allocations.
+    ///
+    /// When `probe_next` is true, the caller expects `key` to be at or immediately after the
+    /// next entry in lexicographical order, so database cursors may probe `NEXT` before a full
+    /// B-tree seek.
+    fn seek_into(
+        &mut self,
+        key: Nibbles,
+        probe_next: bool,
+        hashes_out: &mut Vec<B256>,
+    ) -> Result<Option<(Nibbles, BranchNodeHeader)>, DatabaseError> {
+        let _ = probe_next;
+        hashes_out.clear();
+        Ok(self.seek(key)?.map(|(path, node)| {
+            hashes_out.extend_from_slice(&node.hashes);
+            (
+                path,
+                BranchNodeHeader {
+                    state_mask: node.state_mask,
+                    tree_mask: node.tree_mask,
+                    hash_mask: node.hash_mask,
+                    root_hash: node.root_hash,
+                },
+            )
+        }))
+    }
+
     /// Move the cursor to the next key.
     fn next(&mut self) -> Result<Option<(Nibbles, BranchNodeCompact)>, DatabaseError>;
 
     /// Get the current entry.
     fn current(&mut self) -> Result<Option<Nibbles>, DatabaseError>;
+
+    /// Returns `true` if every persisted [`BranchNodeCompact`] yielded by this cursor has an
+    /// authoritative `tree_mask` (i.e. an unset bit guarantees no persisted subtrie exists under
+    /// that child nibble).
+    #[inline]
+    fn has_authoritative_tree_mask(&self) -> bool {
+        false
+    }
 
     /// Reset the cursor to the beginning.
     ///

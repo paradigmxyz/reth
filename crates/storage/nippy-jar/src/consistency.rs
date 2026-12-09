@@ -1,4 +1,7 @@
-use crate::{writer::OFFSET_SIZE_BYTES, NippyJar, NippyJarError, NippyJarHeader};
+use crate::{
+    writer::{OFFSET_SIZE_BYTES, WRITER_BUF_CAPACITY},
+    NippyJar, NippyJarError, NippyJarHeader,
+};
 use std::{
     cmp::Ordering,
     fs::{File, OpenOptions},
@@ -158,7 +161,10 @@ impl<H: NippyJarHeader> NippyJarChecker<H> {
                 .exists()
                 .then_some(path)
                 .ok_or_else(|| NippyJarError::MissingFile(path.to_path_buf()))?;
-            Ok(BufWriter::new(OpenOptions::new().read(true).write(mode.should_heal()).open(path)?))
+            Ok(BufWriter::with_capacity(
+                WRITER_BUF_CAPACITY,
+                OpenOptions::new().read(true).write(mode.should_heal()).open(path)?,
+            ))
         };
         self.data_file = Some(load_file(self.jar.data_path())?);
         self.offsets_file = Some(load_file(&self.jar.offsets_path())?);

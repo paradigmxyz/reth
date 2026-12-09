@@ -1,10 +1,11 @@
 use crate::{
+    layered::LayeredTrieInput,
     manager::{OverlayCacheConfig, StateTrieOverlayError},
     OverlayManager, OverlayStateProvider, OwnedProvider,
 };
 use alloy_eips::BlockNumHash;
 use alloy_primitives::{
-    map::{AddressMap, AddressSet, B256Map, U256Map},
+    map::{AddressMap, B256Map, U256Map},
     Address, BlockHash, BlockNumber, B256, U256,
 };
 use evm2::{bytecode::Bytecode, evm::AccountInfo};
@@ -15,55 +16,97 @@ use reth_chain_state::{
 use reth_errors::{ProviderError, ProviderResult};
 use reth_ethereum_primitives::EthPrimitives;
 use reth_metrics::Metrics;
-use reth_primitives_traits::{AlloyBlockHeader, NodePrimitives};
+use reth_primitives_traits::{Account, AlloyBlockHeader, NodePrimitives};
 use reth_prune_types::PruneSegment;
 use reth_stages_types::StageId;
 use reth_storage_api::{
     BlockNumReader, ChangeSetReader, DBProvider, PruneCheckpointReader, StageCheckpointReader,
     StorageChangeSetReader, StorageSettingsCache,
 };
-use reth_trie::{updates::TrieUpdatesSorted, HashedPostStateSorted, TrieInputSorted};
-use reth_trie_common::bundle_state::BundleState;
+#[cfg(test)]
+use reth_trie::updates::TrieUpdatesSorted;
+use reth_trie::{HashedPostStateSorted, TrieInputSorted};
+use reth_trie_common::bundle_state::{BundleState, StorageWithOriginalValues};
 use reth_trie_db::DatabaseHashedPostState;
 use std::{
+    fmt,
     io::Error,
     ops::RangeInclusive,
-    sync::Arc,
+    ptr::NonNull,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 use tracing::{debug, debug_span, instrument};
 
-#[cfg(feature = "rayon")]
-use reth_concurrency::sync::rayon;
-
 /// Contains the trie and hashed-state data required to initialize an overlay state provider.
 #[derive(Debug, Clone)]
 pub struct StateTrieOverlay {
-    input: TrieInputSorted,
+    layered: Arc<LayeredTrieInput>,
     /// Whether construction was skipped because a reused sparse trie covers this range.
     skipped_for_reused_sparse_trie: bool,
+    /// The hashed state reverts of the persisted blocks this overlay reverts, when they were
+    /// retained without copying them.
+    state_reverts: Option<RangeStateReverts>,
 }
 
 impl StateTrieOverlay {
-    pub(crate) const fn new(input: TrieInputSorted) -> Self {
-        Self { input, skipped_for_reused_sparse_trie: false }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn new(input: TrieInputSorted) -> Self {
+        Self {
+            layered: Arc::new(LayeredTrieInput::from_flat(input)),
+            skipped_for_reused_sparse_trie: false,
+            state_reverts: None,
+        }
+    }
+
+    pub(crate) const fn from_layered(layered: Arc<LayeredTrieInput>) -> Self {
+        Self { layered, skipped_for_reused_sparse_trie: false, state_reverts: None }
     }
 
     fn empty() -> Self {
-        Self { input: TrieInputSorted::default(), skipped_for_reused_sparse_trie: true }
+        Self {
+            layered: Arc::new(LayeredTrieInput::default()),
+            skipped_for_reused_sparse_trie: true,
+            state_reverts: None,
+        }
     }
 
     /// Returns the trie input represented by this overlay.
-    pub const fn input(&self) -> &TrieInputSorted {
-        &self.input
+    pub fn input(&self) -> &TrieInputSorted {
+        self.layered.materialize()
+    }
+
+    pub(crate) const fn layered(&self) -> &Arc<LayeredTrieInput> {
+        &self.layered
     }
 
     pub(crate) const fn skipped_for_reused_sparse_trie(&self) -> bool {
         self.skipped_for_reused_sparse_trie
     }
+
+    /// Returns the hashed state reverts of the persisted blocks this overlay reverts, if retained.
+    pub(crate) const fn state_reverts(&self) -> Option<&RangeStateReverts> {
+        self.state_reverts.as_ref()
+    }
+}
+
+/// Hashed state reverts of a range of persisted blocks: for every account and storage slot changed
+/// in the range, its value before the range's first block.
+#[derive(Debug, Clone)]
+pub(crate) struct RangeStateReverts {
+    /// The first reverted block.
+    pub(crate) first_block: BlockNumber,
+    /// The last reverted block, the database tip the reverts apply to.
+    pub(crate) last_block: BlockNumHash,
+    /// The reverts, as returned by [`DatabaseHashedPostState::from_reverts`].
+    pub(crate) state: Arc<HashedPostStateSorted>,
 }
 
 /// Execution state required to initialize an overlay state provider.
+///
+/// Holds the bundle states of the in-memory blocks without merging them. A single block is read
+/// directly from its bundle state. Several blocks are read through an index of the accounts they
+/// change, which points at each block's storage of an account instead of copying it.
 ///
 /// Account entries preserve known non-existence, while storage and code entries contain only data
 /// explicitly observed during execution.
@@ -71,48 +114,102 @@ impl StateTrieOverlay {
 pub struct ExecutionOverlay {
     /// In-memory block hashes in ascending block-number order.
     block_hashes: Vec<BlockNumHash>,
-    /// Account state by address.
-    accounts: AddressMap<Option<AccountInfo>>,
-    /// Storage values by address and slot.
-    storage: AddressMap<U256Map<U256>>,
-    /// Accounts whose storage was wiped during execution.
+    /// Bundle states of the in-memory blocks in ascending block-number order.
+    states: Vec<Arc<dyn ExecutedBundleState>>,
+    /// Index of `states`, built once the overlay holds more than one block.
     ///
-    /// An absent slot for one of these accounts is known to be zero, rather than falling back to
-    /// the durable database state.
-    storage_wipes: AddressSet,
-    /// Bytecode by code hash.
-    code_hashes: B256Map<Bytecode>,
+    /// Its storage pointers point into the bundle states in `states`. That vector is only
+    /// appended to, and nothing mutates a bundle state behind its `Arc`, so the pointers stay
+    /// valid for as long as this overlay, or a clone of it, lives.
+    index: Option<ExecutionOverlayIndex>,
+    /// The merged maps returned by [`Self::accounts`], [`Self::storage`] and
+    /// [`Self::code_hashes`], built on first use.
+    merged: OnceLock<MergedExecutionState>,
 }
 
 impl ExecutionOverlay {
+    /// Builds an overlay from in-memory blocks in descending block-number order.
+    pub(crate) fn from_blocks<N: NodePrimitives>(blocks: Vec<ExecutedBlock<N>>) -> Self {
+        let block_hashes =
+            blocks.iter().rev().map(|block| block.recovered_block().num_hash()).collect();
+        let states = blocks
+            .into_iter()
+            .rev()
+            .map(|block| Arc::new(block) as Arc<dyn ExecutedBundleState>)
+            .collect();
+        Self::from_states(block_hashes, states)
+    }
+
+    /// Builds an overlay from bundle states in ascending block-number order.
+    fn from_states(
+        block_hashes: Vec<BlockNumHash>,
+        states: Vec<Arc<dyn ExecutedBundleState>>,
+    ) -> Self {
+        let index = (states.len() > 1).then(|| ExecutionOverlayIndex::new(&states));
+        Self { block_hashes, states, index, merged: OnceLock::new() }
+    }
+
     /// Returns the in-memory block hashes in ascending block-number order.
     pub const fn block_hashes(&self) -> &[BlockNumHash] {
         self.block_hashes.as_slice()
     }
 
     /// Returns the account state by address.
-    pub const fn accounts(&self) -> &AddressMap<Option<AccountInfo>> {
-        &self.accounts
+    ///
+    /// The first call merges the overlay's blocks into maps, which reads of single accounts
+    /// don't need.
+    pub fn accounts(&self) -> &AddressMap<Option<AccountInfo>> {
+        &self.merged().accounts
     }
 
     /// Returns the storage values by address and slot.
-    pub const fn storage(&self) -> &AddressMap<U256Map<U256>> {
-        &self.storage
+    ///
+    /// The first call merges the overlay's blocks into maps, which reads of single slots don't
+    /// need.
+    pub fn storage(&self) -> &AddressMap<U256Map<U256>> {
+        &self.merged().storage
+    }
+
+    /// Returns the bytecode by code hash.
+    ///
+    /// The first call merges the overlay's blocks into maps, which reads of single bytecodes
+    /// don't need.
+    pub fn code_hashes(&self) -> &B256Map<Bytecode> {
+        &self.merged().code_hashes
+    }
+
+    /// Returns the account from the newest block that changed it, or `None` if no block did.
+    #[inline]
+    pub(crate) fn account(&self, address: &Address) -> Option<Option<Account>> {
+        if let Some(index) = &self.index {
+            #[allow(clippy::clone_on_copy)]
+            return index.accounts.get(address)?.info.clone()
+        }
+        let account = self.states.first()?.bundle_state().state().get(address)?;
+        (account.info != account.original_info).then(|| account.info.as_ref().map(Account::from))
     }
 
     /// Returns an explicitly observed storage value, or zero when the account's storage was
     /// wiped.
+    #[inline]
     pub(crate) fn storage_value(&self, address: Address, slot: U256) -> Option<U256> {
-        self.storage
-            .get(&address)
-            .and_then(|storage| storage.get(&slot))
-            .copied()
-            .or_else(|| self.storage_wipes.contains(&address).then_some(U256::ZERO))
+        if let Some(index) = &self.index {
+            return index.storage_value(&address, &slot)
+        }
+        let account = self.states.first()?.bundle_state().state().get(&address)?;
+        if let Some(value) = account.storage.get(&slot) {
+            return Some(value.present_value)
+        }
+        account.was_destroyed().then_some(U256::ZERO)
     }
 
-    /// Returns the bytecode by code hash.
-    pub const fn code_hashes(&self) -> &B256Map<Bytecode> {
-        &self.code_hashes
+    /// Returns the bytecode with the given code hash, if a block deployed it.
+    #[inline]
+    pub(crate) fn bytecode(&self, code_hash: &B256) -> Option<&Bytecode> {
+        if let Some(index) = &self.index {
+            return index.code_hashes.get(code_hash)
+        }
+        self.states.first()?.bundle_state().contracts.get(code_hash)
     }
 
     #[cfg(test)]
@@ -120,64 +217,248 @@ impl ExecutionOverlay {
         &mut self.block_hashes
     }
 
-    #[cfg(test)]
-    pub(crate) const fn accounts_mut(&mut self) -> &mut AddressMap<Option<AccountInfo>> {
-        &mut self.accounts
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn storage_mut(&mut self) -> &mut AddressMap<U256Map<U256>> {
-        &mut self.storage
-    }
-
-    #[cfg(test)]
-    pub(crate) const fn code_hashes_mut(&mut self) -> &mut B256Map<Bytecode> {
-        &mut self.code_hashes
-    }
-
     /// Extends this overlay with the execution state of a later block.
-    pub(crate) fn extend_block<N: NodePrimitives>(&mut self, block: &ExecutedBlock<N>) {
+    pub(crate) fn extend_block<N: NodePrimitives>(&mut self, block: ExecutedBlock<N>) {
         self.block_hashes.push(block.recovered_block().num_hash());
-        self.extend_state(&block.execution_output.state);
+        self.extend_state(Arc::new(block));
     }
 
     /// Extends this overlay with a later bundle state.
-    fn extend_state(&mut self, state: &BundleState) {
-        let (accounts, storage, storage_wipes, code_hashes) =
-            (&mut self.accounts, &mut self.storage, &mut self.storage_wipes, &mut self.code_hashes);
+    pub(crate) fn extend_state(&mut self, state: Arc<dyn ExecutedBundleState>) {
+        self.merged = OnceLock::new();
+        if let Some(index) = &mut self.index {
+            index.push_newest(state.bundle_state());
+        }
+        self.states.push(state);
+        if self.index.is_none() && self.states.len() > 1 {
+            self.index = Some(ExecutionOverlayIndex::new(&self.states));
+        }
+    }
 
-        #[allow(unused_mut)]
-        let mut extend_accounts_and_storage = || {
+    fn merged(&self) -> &MergedExecutionState {
+        self.merged.get_or_init(|| {
+            let mut merged = MergedExecutionState::default();
+            for state in &self.states {
+                merged.extend(state.bundle_state());
+            }
+            merged
+        })
+    }
+}
+
+/// An executed block's bundle state.
+pub(crate) trait ExecutedBundleState: Send + Sync + fmt::Debug {
+    fn bundle_state(&self) -> &BundleState;
+}
+
+impl<N: NodePrimitives> ExecutedBundleState for ExecutedBlock<N> {
+    fn bundle_state(&self) -> &BundleState {
+        &self.execution_output.state
+    }
+}
+
+#[cfg(test)]
+impl ExecutedBundleState for BundleState {
+    fn bundle_state(&self) -> &BundleState {
+        self
+    }
+}
+
+/// Index of the accounts changed by several blocks of an [`ExecutionOverlay`].
+#[derive(Clone, Debug, Default)]
+struct ExecutionOverlayIndex {
+    /// Accounts whose info, storage or existence a block changed.
+    accounts: AddressMap<IndexedAccount>,
+    /// Storage maps, newest first, of accounts written in more than one block since their newest
+    /// wipe, indexed by [`IndexedStorage::Blocks`].
+    multi_block_storage: Vec<Vec<StorageMapRef>>,
+    /// Bytecode by code hash.
+    code_hashes: B256Map<Bytecode>,
+}
+
+impl ExecutionOverlayIndex {
+    /// Indexes bundle states in ascending block-number order.
+    fn new(states: &[Arc<dyn ExecutedBundleState>]) -> Self {
+        // The overlay changes at least as many accounts as its newest block.
+        let newest_accounts = states.last().map_or(0, |state| state.bundle_state().state().len());
+        let mut index = Self {
+            accounts: AddressMap::with_capacity_and_hasher(newest_accounts, Default::default()),
+            ..Default::default()
+        };
+        // Walk from the newest block, so that the first change seen of an account is its newest,
+        // and storage older than the account's newest wipe is never indexed.
+        for state in states.iter().rev() {
+            let state = state.bundle_state();
             for (address, account) in state.state() {
-                if account.info != account.original_info {
-                    accounts.insert(*address, account.info.clone());
-                }
-                if account.was_destroyed() {
-                    storage_wipes.insert(*address);
-                    storage.remove(address);
-                }
-                if account.storage.is_empty() {
+                let info_changed = account.info != account.original_info;
+                let wiped = account.was_destroyed();
+                if !info_changed && !wiped && account.storage.is_empty() {
                     continue
                 }
-                let account_storage = storage.entry(*address).or_default();
-                for (slot, value) in &account.storage {
-                    account_storage.insert(*slot, value.present_value);
+                let entry = index.accounts.entry(*address).or_default();
+                if info_changed && entry.info.is_none() {
+                    entry.info = Some(account.info.as_ref().map(Account::from));
                 }
+                if entry.storage_wiped {
+                    continue
+                }
+                // A destroyed account's storage in the same block was written after the wipe.
+                if !account.storage.is_empty() {
+                    let map = StorageMapRef::new(&account.storage);
+                    entry.storage = match entry.storage {
+                        IndexedStorage::None => IndexedStorage::Block(map),
+                        IndexedStorage::Block(newer) => {
+                            index.multi_block_storage.push(vec![newer, map]);
+                            IndexedStorage::Blocks(index.multi_block_storage.len() - 1)
+                        }
+                        IndexedStorage::Blocks(idx) => {
+                            index.multi_block_storage[idx].push(map);
+                            IndexedStorage::Blocks(idx)
+                        }
+                    };
+                }
+                entry.storage_wiped = wiped;
             }
-        };
-        #[allow(unused_mut)]
-        let mut extend_code_hashes = || {
-            code_hashes.extend(state.contracts.iter().map(|(hash, code)| (*hash, code.clone())));
-        };
-
-        #[cfg(feature = "rayon")]
-        rayon::join(extend_accounts_and_storage, extend_code_hashes);
-
-        #[cfg(not(feature = "rayon"))]
-        {
-            extend_accounts_and_storage();
-            extend_code_hashes();
+            for (code_hash, code) in &state.contracts {
+                index.code_hashes.entry(*code_hash).or_insert_with(|| code.clone());
+            }
         }
+        index
+    }
+
+    /// Adds a bundle state newer than all indexed ones.
+    fn push_newest(&mut self, state: &BundleState) {
+        for (address, account) in state.state() {
+            let info_changed = account.info != account.original_info;
+            let wiped = account.was_destroyed();
+            if !info_changed && !wiped && account.storage.is_empty() {
+                continue
+            }
+            let entry = self.accounts.entry(*address).or_default();
+            if info_changed {
+                entry.info = Some(account.info.as_ref().map(Account::from));
+            }
+            if wiped {
+                entry.storage_wiped = true;
+                if let IndexedStorage::Blocks(idx) = entry.storage {
+                    // Nothing refers to the wiped storage anymore.
+                    self.multi_block_storage[idx] = Vec::new();
+                }
+                entry.storage = IndexedStorage::None;
+            }
+            if !account.storage.is_empty() {
+                let map = StorageMapRef::new(&account.storage);
+                entry.storage = match entry.storage {
+                    IndexedStorage::None => IndexedStorage::Block(map),
+                    IndexedStorage::Block(older) => {
+                        self.multi_block_storage.push(vec![map, older]);
+                        IndexedStorage::Blocks(self.multi_block_storage.len() - 1)
+                    }
+                    IndexedStorage::Blocks(idx) => {
+                        self.multi_block_storage[idx].insert(0, map);
+                        IndexedStorage::Blocks(idx)
+                    }
+                };
+            }
+        }
+        self.code_hashes.extend(state.contracts.iter().map(|(hash, code)| (*hash, code.clone())));
+    }
+
+    fn storage_value(&self, address: &Address, slot: &U256) -> Option<U256> {
+        let account = self.accounts.get(address)?;
+        let maps = match &account.storage {
+            IndexedStorage::None => &[][..],
+            IndexedStorage::Block(map) => core::slice::from_ref(map),
+            IndexedStorage::Blocks(idx) => &self.multi_block_storage[*idx],
+        };
+        maps.iter()
+            // SAFETY: the map is in a bundle state of the overlay holding this index, which
+            // outlives the borrow of `self`.
+            .find_map(|map| unsafe { map.get() }.get(slot))
+            .map(|value| value.present_value)
+            .or_else(|| account.storage_wiped.then_some(U256::ZERO))
+    }
+}
+
+/// An account in an [`ExecutionOverlayIndex`].
+#[derive(Clone, Debug, Default)]
+struct IndexedAccount {
+    /// Account info from the newest block that changed it, or `None` if no block did.
+    info: Option<Option<Account>>,
+    /// Whether a block wiped the account's storage, so that slots no newer block wrote are zero.
+    storage_wiped: bool,
+    /// Storage written since the newest wipe.
+    storage: IndexedStorage,
+}
+
+/// Where the storage written to an account since its newest wipe is.
+#[derive(Clone, Copy, Debug, Default)]
+enum IndexedStorage {
+    /// No block wrote storage.
+    #[default]
+    None,
+    /// One block wrote storage.
+    Block(StorageMapRef),
+    /// Several blocks wrote storage, in [`ExecutionOverlayIndex::multi_block_storage`] at
+    /// this index.
+    Blocks(usize),
+}
+
+/// Pointer to an account's storage in a bundle state of an [`ExecutionOverlay`].
+///
+/// It saves looking the account up in each block's bundle state on every read.
+#[derive(Clone, Copy, Debug)]
+struct StorageMapRef(NonNull<StorageWithOriginalValues>);
+
+// SAFETY: the pointer is only dereferenced to a shared reference, and the map is `Sync`, so
+// sending the pointer to another thread is as safe as sending a shared reference to the map.
+unsafe impl Send for StorageMapRef {}
+// SAFETY: see the `Send` implementation.
+unsafe impl Sync for StorageMapRef {}
+
+impl StorageMapRef {
+    fn new(map: &StorageWithOriginalValues) -> Self {
+        Self(NonNull::from(map))
+    }
+
+    /// Returns the map.
+    ///
+    /// # Safety
+    ///
+    /// The bundle state holding the map must be alive and not mutated for `'a`.
+    const unsafe fn get<'a>(self) -> &'a StorageWithOriginalValues {
+        // SAFETY: the caller guarantees that the map is alive and not mutated for `'a`.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+/// The merged state of an [`ExecutionOverlay`]'s blocks.
+#[derive(Clone, Debug, Default)]
+struct MergedExecutionState {
+    accounts: AddressMap<Option<AccountInfo>>,
+    storage: AddressMap<U256Map<U256>>,
+    code_hashes: B256Map<Bytecode>,
+}
+
+impl MergedExecutionState {
+    /// Extends the merged state with a later bundle state.
+    fn extend(&mut self, state: &BundleState) {
+        for (address, account) in state.state() {
+            if account.info != account.original_info {
+                self.accounts.insert(*address, account.info.clone());
+            }
+            if account.was_destroyed() {
+                self.storage.remove(address);
+            }
+            if account.storage.is_empty() {
+                continue
+            }
+            let account_storage = self.storage.entry(*address).or_default();
+            for (slot, value) in &account.storage {
+                account_storage.insert(*slot, value.present_value);
+            }
+        }
+        self.code_hashes.extend(state.contracts.iter().map(|(hash, code)| (*hash, code.clone())));
     }
 }
 
@@ -505,8 +786,9 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
             self.anchor_at_parent_with_frontiers(provider, state_trie_tip_block, finish_tip_block)?;
 
         // Collect any reverts which are required to bring the DB view back to the anchor hash.
-        let (trie_updates, hashed_post_state, prefix_sets) = match &anchor_for_parent {
-            AnchorForParent::RevertsRequired { anchor, .. } => {
+        let mut state_reverts = None;
+        let layered = match &anchor_for_parent {
+            AnchorForParent::RevertsRequired { anchor, finish } => {
                 let revert_blocks =
                     self.revert_blocks(&anchor_for_parent)?.expect("reverts are required");
 
@@ -517,36 +799,32 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                     "Collecting trie reverts for overlay state provider"
                 );
 
-                // Trie updates applied directly over the on-disk trie. With trie changesets these
-                // are exact reverts down to the anchor's trie; without them they are the in-memory
-                // nodes up to Finish (or nothing when the trie is already at Finish), and the
-                // prefix sets cover every key that differs from the anchor.
-                let base_trie_updates = if trie_changesets {
+                let mut known_state_reverts = None;
+                let base_trie_layers = if trie_changesets {
                     let _guard = debug_span!(target: "storage::overlay", "retrieving_trie_reverts")
                         .entered();
                     let start = Instant::now();
-                    let accumulated_reverts =
-                        self.overlay_manager.changeset_cache().get_or_compute_range(
-                            provider,
-                            revert_blocks.clone(),
-                            state_trie_tip_block,
-                            finish_tip_block,
-                            self.write_reverts_to_cache,
-                            || {
-                                self.overlay_manager.overlay_builder_from(
-                                    self.blocks.clone(),
-                                    finish_tip_block.hash,
-                                )
-                            },
-                        )?;
+                    let (accumulated_reverts, s_reverts) = self
+                        .overlay_manager
+                        .changeset_cache()
+                        .get_or_compute_range_layers(
+                        provider,
+                        revert_blocks.clone(),
+                        state_trie_tip_block,
+                        finish_tip_block,
+                        self.write_reverts_to_cache,
+                        || {
+                            self.overlay_manager
+                                .overlay_builder_from(self.blocks.clone(), finish_tip_block.hash)
+                        },
+                    )?;
                     retrieve_trie_reverts_duration = start.elapsed();
+                    known_state_reverts = s_reverts;
                     accumulated_reverts
                 } else if state_trie_tip_block == finish_tip_block {
                     retrieve_trie_reverts_duration = Duration::ZERO;
-                    Arc::default()
+                    Vec::new()
                 } else {
-                    // Revert prefixes describe changes since the anchor, not stale hashes in
-                    // masked DB rows. Complete the trie at Finish before applying those prefixes.
                     let start = Instant::now();
                     let finish_state = self
                         .blocks
@@ -560,69 +838,94 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                                 anchor_hash: state_trie_tip_block.hash,
                             })
                         })?;
-                    let (nodes, _) = self
+                    let finish_layered = self
                         .overlay_manager
-                        .overlay_for_parent(
+                        .overlay_layers_for_parent(
                             &finish_state,
                             state_trie_tip_block.hash,
                             OverlayCacheConfig::default(),
                         )
                         .map_err(ProviderError::other)?;
                     retrieve_trie_reverts_duration = start.elapsed();
-                    nodes
+                    finish_layered.node_layers.clone()
                 };
 
-                let mut hashed_state_reverts = {
+                let hashed_state_revert_layers = {
                     let _guard =
                         debug_span!(target: "storage::overlay", "retrieving_hashed_state_reverts")
                             .entered();
                     let start = Instant::now();
-                    let res = HashedPostStateSorted::from_reverts(provider, revert_blocks)?;
+                    let res = match known_state_reverts {
+                        Some(state_layers) => state_layers,
+                        None => {
+                            let s = HashedPostStateSorted::from_reverts(provider, revert_blocks)?;
+                            if s.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![Arc::new(s)]
+                            }
+                        }
+                    };
                     retrieve_hashed_state_reverts_duration = start.elapsed();
                     res
                 };
 
-                // Resolve overlays and extend reverts with them. If reverts are empty, use overlays
-                // directly to avoid cloning.
-                let (overlay_trie, overlay_state) =
-                    self.resolve_state_trie_overlays(anchor.hash)?;
+                let overlay_layered = self.resolve_state_trie_overlay_layers(anchor.hash)?;
 
-                // Without trie changesets the base trie updates describe Finish, while the overlay
-                // trie nodes are relative to the anchor's trie. Mixing them can leave Finish-only
-                // nodes beneath anchor-relative branches, so only the prefix sets may describe the
-                // in-memory blocks.
-                let trie_updates = if !trie_changesets {
-                    base_trie_updates
-                } else if base_trie_updates.is_empty() {
-                    overlay_trie
-                } else if !overlay_trie.is_empty() {
-                    let mut base_trie_updates = (*base_trie_updates).clone();
-                    base_trie_updates.extend_ref_and_sort(&overlay_trie);
-                    Arc::new(base_trie_updates)
+                let node_layers = if !trie_changesets {
+                    base_trie_layers
+                } else if base_trie_layers.is_empty() {
+                    overlay_layered.node_layers.clone()
+                } else if overlay_layered.node_layers.is_empty() {
+                    base_trie_layers
                 } else {
-                    base_trie_updates
+                    let mut combined = Vec::with_capacity(
+                        overlay_layered.node_layers.len() + base_trie_layers.len(),
+                    );
+                    combined.extend(overlay_layered.node_layers.iter().cloned());
+                    combined.extend(base_trie_layers);
+                    combined
                 };
 
-                let hashed_state_updates = if hashed_state_reverts.is_empty() {
-                    overlay_state
-                } else if !overlay_state.is_empty() {
-                    hashed_state_reverts.extend_ref_and_sort(&overlay_state);
-                    Arc::new(hashed_state_reverts)
+                // Without in-memory blocks on top of the anchor the reverts are the overlay's
+                // state, so retaining them for historical reads costs no copy.
+                if overlay_layered.state_layers.is_empty() && hashed_state_revert_layers.len() == 1
+                {
+                    state_reverts = Some(RangeStateReverts {
+                        first_block: anchor.number + 1,
+                        last_block: *finish,
+                        state: Arc::clone(&hashed_state_revert_layers[0]),
+                    });
+                }
+
+                let state_layers = if hashed_state_revert_layers.is_empty() {
+                    overlay_layered.state_layers.clone()
+                } else if overlay_layered.state_layers.is_empty() {
+                    hashed_state_revert_layers
                 } else {
-                    Arc::new(hashed_state_reverts)
+                    let mut combined = Vec::with_capacity(
+                        overlay_layered.state_layers.len() + hashed_state_revert_layers.len(),
+                    );
+                    combined.extend(overlay_layered.state_layers.iter().cloned());
+                    combined.extend(hashed_state_revert_layers);
+                    combined
                 };
 
-                // Without trie changesets the trie nodes still describe Finish, so every key whose
-                // value differs from Finish must be invalidated: both the reverted keys and the
-                // keys changed by the in-memory blocks replayed on top of the anchor.
                 let prefix_sets = if trie_changesets {
                     Default::default()
                 } else {
-                    hashed_state_updates.construct_prefix_sets()
+                    match state_layers.len() {
+                        0 => Default::default(),
+                        1 => state_layers[0].construct_prefix_sets(),
+                        _ => HashedPostStateSorted::merge_slice(&state_layers)
+                            .construct_prefix_sets(),
+                    }
                 };
 
-                trie_updates_total_len = trie_updates.total_len();
-                hashed_state_updates_total_len = hashed_state_updates.total_len();
+                let layered =
+                    Arc::new(LayeredTrieInput::new(node_layers, state_layers, prefix_sets));
+                trie_updates_total_len = layered.total_nodes_len();
+                hashed_state_updates_total_len = layered.total_state_len();
 
                 debug!(
                     target: "storage::overlay",
@@ -632,12 +935,9 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                     "Reverted to anchor block",
                 );
 
-                (trie_updates, hashed_state_updates, prefix_sets)
+                layered
             }
             AnchorForParent::NoReverts { anchor } => {
-                // If no reverts are needed, use the manager overlay directly unless the reused
-                // sparse trie already covers both durable frontiers through the
-                // requested parent.
                 if self.should_skip_overlay_for_reused_sparse_trie(
                     state_trie_tip_block.hash,
                     finish_tip_block.hash,
@@ -647,13 +947,12 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                     return Ok(StateTrieOverlay::empty())
                 }
 
-                let (trie_updates, hashed_post_state) =
-                    self.resolve_state_trie_overlays(anchor.hash)?;
+                let layered = self.resolve_state_trie_overlay_layers(anchor.hash)?;
 
                 retrieve_trie_reverts_duration = Duration::ZERO;
                 retrieve_hashed_state_reverts_duration = Duration::ZERO;
-                trie_updates_total_len = trie_updates.total_len();
-                hashed_state_updates_total_len = hashed_post_state.total_len();
+                trie_updates_total_len = layered.total_nodes_len();
+                hashed_state_updates_total_len = layered.total_state_len();
 
                 debug!(
                     target: "storage::overlay",
@@ -663,7 +962,7 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
                     "Built overlay directly from durable frontier"
                 );
 
-                (trie_updates, hashed_post_state, Default::default())
+                layered
             }
         };
 
@@ -675,11 +974,9 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
         metrics.trie_updates_size.record(trie_updates_total_len as f64);
         metrics.hashed_state_size.record(hashed_state_updates_total_len as f64);
 
-        Ok(StateTrieOverlay::new(TrieInputSorted::new(
-            trie_updates,
-            hashed_post_state,
-            prefix_sets,
-        )))
+        let mut overlay = StateTrieOverlay::from_layered(layered);
+        overlay.state_reverts = state_reverts;
+        Ok(overlay)
     }
 
     /// Returns the in-memory execution overlay and the block for historical fallback reads.
@@ -732,7 +1029,27 @@ impl<N: NodePrimitives> OverlayBuilder<N> {
         Ok((self.resolve_execution_overlay(anchor_hash)?, fallback_block_number))
     }
 
+    /// Resolves the layered (unmerged) state trie overlay from anchor to parent.
+    fn resolve_state_trie_overlay_layers(
+        &self,
+        anchor_hash: BlockHash,
+    ) -> ProviderResult<Arc<LayeredTrieInput>> {
+        if anchor_hash == self.parent_hash {
+            Ok(Arc::new(LayeredTrieInput::default()))
+        } else {
+            let parent_state = self.parent_state.as_deref().ok_or_else(|| {
+                ProviderError::other(std::io::Error::other(
+                    "state trie overlay cannot be anchored without in-memory parent state",
+                ))
+            })?;
+            self.overlay_manager
+                .overlay_layers_for_parent(parent_state, anchor_hash, self.overlay_cache_config)
+                .map_err(ProviderError::other)
+        }
+    }
+
     /// Resolves the effective overlay (trie updates, hashed state).
+    #[cfg(test)]
     fn resolve_state_trie_overlays(
         &self,
         anchor_hash: BlockHash,
@@ -938,7 +1255,11 @@ impl<N: NodePrimitives> InMemoryBlockSource<N> {
 mod tests {
     use super::*;
     use crate::test_utils::{assert_same_overlay, overlay_manager_with_writer};
-    use alloy_primitives::{keccak256, map::HashMap, Address, U256};
+    use alloy_primitives::{
+        keccak256,
+        map::{AddressSet, HashMap},
+        Address, U256,
+    };
     use evm2::{bytecode::Bytecode, evm::AccountInfo};
     use reth_chain_state::{test_utils::TestBlockBuilder, ExecutedBlock, NewCanonicalChain};
     use reth_db::{
@@ -954,7 +1275,7 @@ mod tests {
     use reth_stages_types::{FinishCheckpoint, StageCheckpoint};
     use reth_storage_api::StageCheckpointWriter;
     use reth_trie::{BranchNodeCompact, HashedPostState, HashedStorage, Nibbles, SortedTrieData};
-    use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState};
+    use reth_trie_common::bundle_state::{AccountStatus, BundleAccount, BundleState, StorageSlot};
 
     fn with_unique_trie_data(
         block: &ExecutedBlock<EthPrimitives>,
@@ -1060,22 +1381,28 @@ mod tests {
             .contract(code_hash, code.clone())
             .build();
         let mut overlay = ExecutionOverlay::default();
-        overlay.extend_state(&state);
+        overlay.extend_state(Arc::new(state));
 
-        let stored_account = overlay.accounts[&address].as_ref().unwrap();
+        let stored_account = overlay.accounts()[&address].as_ref().unwrap();
         assert_eq!(stored_account, &account);
         assert_eq!(stored_account.code, Some(code.clone()));
-        assert_eq!(overlay.storage[&address][&slot], value);
-        assert!(!overlay.storage.contains_key(&no_storage));
+        assert_eq!(overlay.account(&address), Some(Some(Account::from(&account))));
+        assert_eq!(overlay.storage()[&address][&slot], value);
+        assert!(!overlay.storage().contains_key(&no_storage));
         assert_eq!(overlay.storage_value(no_storage, slot), None);
-        assert_eq!(overlay.code_hashes[&code_hash], code);
+        assert_eq!(overlay.code_hashes()[&code_hash], code);
+        assert_eq!(overlay.bytecode(&code_hash), Some(&code));
     }
 
     #[reth_concurrency::test]
     fn execution_overlay_zeroes_unobserved_storage_for_destroyed_accounts() {
         let address = Address::with_last_byte(1);
-        let mut state = BundleState::default();
-        state.state.insert(
+        let written = BundleState::builder(0..=0)
+            .state_present_account_info(address, AccountInfo::default())
+            .state_storage(address, HashMap::from_iter([(U256::ZERO, (U256::ZERO, U256::from(1)))]))
+            .build();
+        let mut destroyed = BundleState::default();
+        destroyed.state.insert(
             address,
             BundleAccount::new(
                 Some(AccountInfo::default()),
@@ -1085,11 +1412,16 @@ mod tests {
             ),
         );
 
+        // A single block is read without an index, several blocks through one.
         let mut overlay = ExecutionOverlay::default();
-        overlay.storage.entry(address).or_default().insert(U256::ZERO, U256::from(1));
-        overlay.extend_state(&state);
+        overlay.extend_state(Arc::new(destroyed.clone()));
+        assert_eq!(overlay.storage_value(address, U256::ZERO), Some(U256::ZERO));
 
-        assert!(!overlay.storage.contains_key(&address));
+        let mut overlay = ExecutionOverlay::default();
+        overlay.extend_state(Arc::new(written));
+        assert_eq!(overlay.storage_value(address, U256::ZERO), Some(U256::from(1)));
+        overlay.extend_state(Arc::new(destroyed));
+        assert!(!overlay.storage().contains_key(&address));
         assert_eq!(overlay.storage_value(address, U256::ZERO), Some(U256::ZERO));
     }
 
@@ -1103,13 +1435,332 @@ mod tests {
             .state_storage(address, HashMap::from_iter([(U256::ZERO, (U256::ZERO, U256::from(1)))]))
             .build();
         let mut overlay = ExecutionOverlay::default();
-        overlay.extend_state(&state);
-        assert!(!overlay.accounts.contains_key(&address));
+        overlay.extend_state(Arc::new(state.clone()));
+        assert!(!overlay.accounts().contains_key(&address));
+        assert_eq!(overlay.account(&address), None);
         assert_eq!(overlay.storage_value(address, U256::ZERO), Some(U256::from(1)));
 
-        overlay.accounts.insert(address, Some(info.clone()));
-        overlay.extend_state(&state);
-        assert_eq!(overlay.accounts[&address], Some(info));
+        let changed = BundleState::builder(0..=0)
+            .state_original_account_info(address, AccountInfo::default())
+            .state_present_account_info(address, info.clone())
+            .build();
+        let mut overlay = ExecutionOverlay::default();
+        overlay.extend_state(Arc::new(changed));
+        overlay.extend_state(Arc::new(state));
+        assert_eq!(overlay.accounts()[&address], Some(info.clone()));
+        assert_eq!(overlay.account(&address), Some(Some(Account::from(&info))));
+    }
+
+    /// The execution overlay as it was before it indexed blocks instead of merging them.
+    #[derive(Debug, Default)]
+    struct MergedExecutionOverlay {
+        accounts: AddressMap<Option<AccountInfo>>,
+        storage: AddressMap<U256Map<U256>>,
+        storage_wipes: AddressSet,
+        code_hashes: B256Map<Bytecode>,
+    }
+
+    impl MergedExecutionOverlay {
+        fn extend_state(&mut self, state: &BundleState) {
+            for (address, account) in state.state() {
+                if account.info != account.original_info {
+                    self.accounts.insert(*address, account.info.clone());
+                }
+                if account.was_destroyed() {
+                    self.storage_wipes.insert(*address);
+                    self.storage.remove(address);
+                }
+                if account.storage.is_empty() {
+                    continue
+                }
+                let account_storage = self.storage.entry(*address).or_default();
+                for (slot, value) in &account.storage {
+                    account_storage.insert(*slot, value.present_value);
+                }
+            }
+            self.code_hashes
+                .extend(state.contracts.iter().map(|(hash, code)| (*hash, code.clone())));
+        }
+
+        fn storage_value(&self, address: Address, slot: U256) -> Option<U256> {
+            if let Some(storage) = self.storage.get(&address) &&
+                let Some(&value) = storage.get(&slot)
+            {
+                return Some(value)
+            }
+            self.storage_wipes.contains(&address).then_some(U256::ZERO)
+        }
+    }
+
+    /// Deterministic xorshift generator for the randomized overlay tests.
+    struct TestRng(u64);
+
+    impl TestRng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    const TEST_ACCOUNTS: u8 = 24;
+    const TEST_SLOTS: u64 = 12;
+
+    fn random_info(rng: &mut TestRng) -> Option<AccountInfo> {
+        (rng.below(5) != 0).then(|| {
+            AccountInfo::default().with_balance(U256::from(rng.below(4))).with_nonce(rng.below(3))
+        })
+    }
+
+    /// A block changing random accounts. Account 0 writes storage in every block, so that its
+    /// storage spans every block of an overlay.
+    fn random_bundle_state(rng: &mut TestRng) -> BundleState {
+        let mut state = BundleState::default();
+        for id in 0..TEST_ACCOUNTS {
+            if id != 0 && rng.below(5) >= 2 {
+                continue
+            }
+            let original_info = random_info(rng);
+            // Unchanged info, so that only storage or a wipe puts the account in the block.
+            let info = if rng.below(3) == 0 { original_info.clone() } else { random_info(rng) };
+            let status = match rng.below(8) {
+                0 => AccountStatus::Destroyed,
+                1 => AccountStatus::DestroyedChanged,
+                2 => AccountStatus::DestroyedAgain,
+                _ => AccountStatus::Changed,
+            };
+            let writes = if id == 0 { 1 + rng.below(3) } else { rng.below(4) };
+            let storage = (0..writes)
+                .map(|_| {
+                    let slot = U256::from(rng.below(TEST_SLOTS));
+                    (slot, StorageSlot::new_changed(U256::from(7), U256::from(rng.below(3))))
+                })
+                .collect();
+            state.state.insert(
+                Address::with_last_byte(id),
+                BundleAccount::new(original_info, info, storage, status),
+            );
+        }
+        if rng.below(4) == 0 {
+            let code = Bytecode::new_raw(vec![0x60, rng.below(4) as u8].into());
+            state.contracts.insert(code.hash_slow(), code);
+        }
+        state
+    }
+
+    fn assert_same_reads(
+        overlay: &ExecutionOverlay,
+        expected: &MergedExecutionOverlay,
+        rng: &mut TestRng,
+    ) {
+        for _ in 0..2 {
+            for id in 0..=TEST_ACCOUNTS {
+                let address = Address::with_last_byte(id);
+                let expected_account =
+                    expected.accounts.get(&address).map(|info| info.as_ref().map(Account::from));
+                assert_eq!(overlay.account(&address), expected_account, "account {address}");
+                let start = rng.below(TEST_SLOTS + 1);
+                for slot in
+                    (0..=TEST_SLOTS).map(|slot| U256::from((slot + start) % (TEST_SLOTS + 1)))
+                {
+                    assert_eq!(
+                        overlay.storage_value(address, slot),
+                        expected.storage_value(address, slot),
+                        "storage of {address} at {slot}"
+                    );
+                }
+            }
+        }
+        for code_hash in expected.code_hashes.keys().chain([&B256::with_last_byte(1)]) {
+            assert_eq!(overlay.bytecode(code_hash), expected.code_hashes.get(code_hash));
+        }
+        assert_eq!(overlay.accounts(), &expected.accounts);
+        assert_eq!(overlay.storage(), &expected.storage);
+        assert_eq!(overlay.code_hashes(), &expected.code_hashes);
+    }
+
+    #[reth_concurrency::test]
+    fn indexed_execution_overlay_matches_merged_overlay() {
+        let mut rng = TestRng(0x9e37_79b9_7f4a_7c15);
+        // Overlays of more than 64 blocks hold storage of account 0 from more than 64 blocks.
+        for blocks in [1, 2, 3, 8, 64, 65, 70, 130] {
+            let states: Vec<BundleState> =
+                (0..blocks).map(|_| random_bundle_state(&mut rng)).collect();
+            let arcs = || {
+                states
+                    .iter()
+                    .map(|state| Arc::new(state.clone()) as Arc<dyn ExecutedBundleState>)
+                    .collect::<Vec<_>>()
+            };
+            let mut expected = MergedExecutionOverlay::default();
+            for state in &states {
+                expected.extend_state(state);
+            }
+
+            // All blocks at once, as when merging blocks into a new overlay.
+            let overlay = ExecutionOverlay::from_states(Vec::new(), arcs());
+            assert_same_reads(&overlay, &expected, &mut rng);
+
+            // One block at a time, as when extending a cached overlay by each new block.
+            let mut overlay = ExecutionOverlay::default();
+            for state in arcs() {
+                overlay.extend_state(state);
+            }
+            assert_same_reads(&overlay, &expected, &mut rng);
+
+            // Extending a clone of an overlay that was already read leaves the original as it
+            // was.
+            let split = blocks / 2;
+            let mut prefix = ExecutionOverlay::from_states(Vec::new(), arcs()[..split].to_vec());
+            let mut prefix_expected = MergedExecutionOverlay::default();
+            for state in &states[..split] {
+                prefix_expected.extend_state(state);
+            }
+            assert_same_reads(&prefix, &prefix_expected, &mut rng);
+            let mut extended = prefix.clone();
+            for state in arcs()[split..].iter().cloned() {
+                extended.extend_state(state);
+            }
+            assert_same_reads(&extended, &expected, &mut rng);
+            assert_same_reads(&prefix, &prefix_expected, &mut rng);
+
+            // Extending the original after reading it.
+            for state in arcs()[split..].iter().cloned() {
+                prefix.extend_state(state);
+            }
+            assert_same_reads(&prefix, &expected, &mut rng);
+        }
+    }
+
+    /// Returns `blocks` with their bundle states replaced by `states`, ordered from oldest to
+    /// newest.
+    fn blocks_with_states(states: Vec<BundleState>) -> Vec<ExecutedBlock<EthPrimitives>> {
+        TestBlockBuilder::eth()
+            .get_executed_blocks(0..states.len() as u64)
+            .zip(states)
+            .map(|(mut block, state)| {
+                let mut execution_output = (*block.execution_output).clone();
+                execution_output.state = state;
+                block.execution_output = Arc::new(execution_output);
+                block
+            })
+            .collect()
+    }
+
+    /// Builds the overlay of `blocks`, ordered from oldest to newest, both from newest to oldest
+    /// and by extending an empty overlay with each block in turn, and asserts that they match.
+    fn assert_from_blocks_matches_extend_block(blocks: &[ExecutedBlock<EthPrimitives>]) {
+        let mut expected = ExecutionOverlay::default();
+        for block in blocks {
+            expected.extend_block(block.clone());
+        }
+        let newest_first = blocks.iter().rev().cloned().collect::<Vec<_>>();
+        let overlay = ExecutionOverlay::from_blocks(newest_first);
+
+        assert_eq!(overlay.block_hashes, expected.block_hashes);
+        assert_eq!(overlay.accounts(), expected.accounts());
+        assert_eq!(overlay.storage(), expected.storage());
+        assert_eq!(overlay.code_hashes(), expected.code_hashes());
+    }
+
+    #[reth_concurrency::test]
+    fn execution_overlay_from_blocks_skips_storage_wiped_by_newer_block() {
+        let address = Address::with_last_byte(1);
+        let (old_slot, new_slot) = (U256::from(1), U256::from(2));
+        let account = |storage: &[(U256, u64)], status| {
+            BundleAccount::new(
+                None,
+                Some(AccountInfo::default().with_balance(U256::from(storage.len()))),
+                storage
+                    .iter()
+                    .map(|&(slot, value)| {
+                        (slot, StorageSlot::new_changed(U256::ZERO, U256::from(value)))
+                    })
+                    .collect(),
+                status,
+            )
+        };
+        let states = [
+            account(&[(old_slot, 1), (new_slot, 1)], AccountStatus::Changed),
+            account(&[(new_slot, 2)], AccountStatus::DestroyedChanged),
+        ]
+        .map(|account| BundleState {
+            state: AddressMap::from_iter([(address, account)]),
+            ..Default::default()
+        });
+        let blocks = blocks_with_states(states.into());
+
+        let overlay =
+            ExecutionOverlay::from_blocks(blocks.iter().rev().cloned().collect::<Vec<_>>());
+        assert_eq!(overlay.storage()[&address], U256Map::from_iter([(new_slot, U256::from(2))]));
+        assert_eq!(overlay.storage_value(address, old_slot), Some(U256::ZERO));
+        assert_from_blocks_matches_extend_block(&blocks);
+    }
+
+    #[reth_concurrency::test]
+    fn execution_overlay_from_blocks_matches_extend_block() {
+        const STATUSES: [AccountStatus; 5] = [
+            AccountStatus::Changed,
+            AccountStatus::InMemoryChange,
+            AccountStatus::Destroyed,
+            AccountStatus::DestroyedChanged,
+            AccountStatus::DestroyedAgain,
+        ];
+
+        // Small address, slot and code hash spaces make blocks overwrite, wipe and recreate each
+        // other's entries often.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for _ in 0..256 {
+            let block_count = 1 + next(8);
+            let states = (0..block_count)
+                .map(|block| {
+                    let mut state = BundleState::default();
+                    for _ in 0..next(6) {
+                        let address = Address::with_last_byte(next(8) as u8);
+                        let original_info =
+                            Some(AccountInfo::default().with_balance(U256::from(next(2))));
+                        let info = match next(3) {
+                            0 => None,
+                            1 => original_info.clone(),
+                            _ => Some(AccountInfo::default().with_nonce(block)),
+                        };
+                        let storage = (0..next(4))
+                            .map(|_| {
+                                (
+                                    U256::from(next(6)),
+                                    StorageSlot::new_changed(U256::ZERO, U256::from(next(4))),
+                                )
+                            })
+                            .collect();
+                        let status = STATUSES[next(STATUSES.len() as u64) as usize];
+                        state.state.insert(
+                            address,
+                            BundleAccount::new(original_info, info, storage, status),
+                        );
+                    }
+                    for _ in 0..next(3) {
+                        state.contracts.insert(
+                            B256::with_last_byte(next(4) as u8),
+                            Bytecode::new_raw(vec![block as u8].into()),
+                        );
+                    }
+                    state
+                })
+                .collect();
+
+            assert_from_blocks_matches_extend_block(&blocks_with_states(states));
+        }
     }
 
     #[reth_concurrency::test]
@@ -1402,9 +2053,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(fallback_block_number, Some(2));
-        assert!(overlay.accounts.is_empty());
-        assert!(overlay.storage.is_empty());
-        assert!(overlay.code_hashes.is_empty());
+        assert!(overlay.accounts().is_empty());
+        assert!(overlay.storage().is_empty());
+        assert!(overlay.code_hashes().is_empty());
     }
 
     #[reth_concurrency::test]
@@ -1426,9 +2077,9 @@ mod tests {
         for id in [3, 4] {
             let address = Address::with_last_byte(id);
             let slot = U256::from(id);
-            assert_eq!(overlay.accounts[&address].as_ref().unwrap().balance, U256::from(id));
-            assert_eq!(overlay.storage[&address][&slot], U256::from(id));
-            assert!(overlay.code_hashes.contains_key(&B256::with_last_byte(id + 64)));
+            assert_eq!(overlay.accounts()[&address].as_ref().unwrap().balance, U256::from(id));
+            assert_eq!(overlay.storage()[&address][&slot], U256::from(id));
+            assert!(overlay.code_hashes().contains_key(&B256::with_last_byte(id + 64)));
         }
         assert_eq!(
             overlay.block_hashes,
@@ -1495,8 +2146,8 @@ mod tests {
 
         assert_eq!(fallback_block_number, Some(2));
 
-        assert_eq!(overlay.accounts[&address].as_ref().unwrap().balance, U256::ONE);
-        assert_eq!(overlay.storage[&address][&slot], U256::ONE);
+        assert_eq!(overlay.accounts()[&address].as_ref().unwrap().balance, U256::ONE);
+        assert_eq!(overlay.storage()[&address][&slot], U256::ONE);
         assert_eq!(
             overlay.block_hashes,
             [side_block_two, side_block_three]

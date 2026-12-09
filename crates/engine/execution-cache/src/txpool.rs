@@ -27,11 +27,13 @@ impl TxPoolPrewarmCacheSnapshot {
     }
 
     /// Returns a cached account, preserving cached non-existence.
+    #[inline]
     pub fn account(&self, address: &Address) -> Option<Option<Account>> {
         self.reads.accounts.get(address).map(|account| account.info.as_ref().map(Account::from))
     }
 
     /// Returns a cached storage value, preserving cached zero values.
+    #[inline]
     pub fn storage(&self, address: Address, key: StorageKey) -> Option<StorageValue> {
         self.reads.accounts.get(&address)?.storage.get(&U256::from_be_bytes(key.0)).copied()
     }
@@ -40,6 +42,7 @@ impl TxPoolPrewarmCacheSnapshot {
     ///
     /// [`CachedReads`] stores empty bytecode for code it could not find, so an empty entry reads
     /// as a miss and the caller's fallback tier decides.
+    #[inline]
     pub fn bytecode(&self, code_hash: &B256) -> Option<Option<Bytecode>> {
         let code = self.reads.contracts.get(code_hash)?;
         (!code.is_empty()).then(|| Some(Bytecode(code.clone())))

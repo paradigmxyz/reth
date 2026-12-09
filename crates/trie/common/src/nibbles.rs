@@ -175,39 +175,55 @@ impl From<PackedStoredNibbles> for StoredNibbles {
     }
 }
 
+/// Encodes `nibbles` into the fixed 33-byte packed database representation:
+/// 32 big-endian packed bytes (right-padded with zeros) followed by the nibble length byte.
+#[inline]
+pub fn encode_packed_nibbles(mut nibbles: Nibbles) -> [u8; 33] {
+    let len = nibbles.len();
+    debug_assert!(len <= 64);
+    let packed = nibbles.as_mut_uint_unchecked().to_be_bytes::<32>();
+    let mut buf = [0u8; 33];
+    buf[..32].copy_from_slice(&packed);
+    buf[32] = len as u8;
+    buf
+}
+
+/// Decodes a 33-byte packed database key into [`Nibbles`].
+#[inline]
+pub fn decode_packed_nibbles(buf: &[u8]) -> Nibbles {
+    let nibble_count = buf[32] as usize;
+    let packed: &[u8; 32] = buf[..32].try_into().expect("packed nibbles must be at least 33 bytes");
+    let mut nibbles = Nibbles::unpack_array(packed);
+    nibbles.truncate(nibble_count);
+    nibbles
+}
+
 impl PackedStoredNibbles {
     /// Encodes the nibbles into a fixed-size `[u8; 33]` array.
     ///
     /// The first 32 bytes contain the packed nibbles (2 per byte, right-padded with zeros),
     /// and the 33rd byte stores the actual nibble count.
+    #[inline]
     pub fn to_compact_array(&self) -> [u8; 33] {
-        assert!(self.0.len() <= 64);
-        let mut buf = [0u8; 33];
-        self.0.pack_to(&mut buf[..32]);
-        buf[32] = self.0.len() as u8;
-        buf
+        encode_packed_nibbles(self.0)
     }
 }
 
 #[cfg(any(test, feature = "reth-codec"))]
 impl reth_codecs::Compact for PackedStoredNibbles {
+    #[inline]
     fn to_compact<B>(&self, buf: &mut B) -> usize
     where
         B: bytes::BufMut + AsMut<[u8]>,
     {
-        assert!(self.0.len() <= 64);
-
-        let mut packed = [0u8; 32];
-        self.0.pack_to(&mut packed);
-        buf.put_slice(&packed);
-        buf.put_u8(self.0.len() as u8);
+        let arr = encode_packed_nibbles(self.0);
+        buf.put_slice(&arr);
         33
     }
 
+    #[inline]
     fn from_compact(buf: &[u8], _len: usize) -> (Self, &[u8]) {
-        let nibble_count = buf[32] as usize;
-        let packed_len = nibble_count.div_ceil(2);
-        (Self(Nibbles::unpack(&buf[..packed_len]).slice(..nibble_count)), &buf[33..])
+        (Self(decode_packed_nibbles(buf)), &buf[33..])
     }
 }
 
@@ -264,34 +280,27 @@ impl PackedStoredNibblesSubKey {
     ///
     /// The first 32 bytes contain the packed nibbles (2 per byte, right-padded with zeros),
     /// and the 33rd byte stores the actual nibble count.
+    #[inline]
     pub fn to_compact_array(&self) -> [u8; 33] {
-        assert!(self.0.len() <= 64);
-        let mut buf = [0u8; 33];
-        self.0.pack_to(&mut buf[..32]);
-        buf[32] = self.0.len() as u8;
-        buf
+        encode_packed_nibbles(self.0)
     }
 }
 
 #[cfg(any(test, feature = "reth-codec"))]
 impl reth_codecs::Compact for PackedStoredNibblesSubKey {
+    #[inline]
     fn to_compact<B>(&self, buf: &mut B) -> usize
     where
         B: bytes::BufMut + AsMut<[u8]>,
     {
-        assert!(self.0.len() <= 64);
-
-        let mut packed = [0u8; 32];
-        self.0.pack_to(&mut packed);
-        buf.put_slice(&packed);
-        buf.put_u8(self.0.len() as u8);
+        let arr = encode_packed_nibbles(self.0);
+        buf.put_slice(&arr);
         33
     }
 
+    #[inline]
     fn from_compact(buf: &[u8], _len: usize) -> (Self, &[u8]) {
-        let nibble_count = buf[32] as usize;
-        let packed_len = nibble_count.div_ceil(2);
-        (Self(Nibbles::unpack(&buf[..packed_len]).slice(..nibble_count)), &buf[33..])
+        (Self(decode_packed_nibbles(buf)), &buf[33..])
     }
 }
 
@@ -353,6 +362,33 @@ mod tests {
         let (subkey, remaining) = StoredNibblesSubKey::from_compact(&buf, 65);
         assert_eq!(subkey.0.to_vec(), vec![0x02, 0x04]);
         assert_eq!(remaining, &[] as &[u8]);
+    }
+
+    #[test]
+    fn test_packed_from_compact_ignores_padding_bytes() {
+        // `from_compact` unpacks all 32 bytes and slices, so bytes past the packed nibbles (and
+        // the low nibble of an odd-length key) must not leak into the result.
+        let full = Nibbles::unpack([0xa5u8; 32]);
+        for len in 0..=64 {
+            let nibbles = full.slice(..len);
+            let mut buf = BytesMut::new();
+            PackedStoredNibbles(nibbles).to_compact(&mut buf);
+            // Dirty every byte after the packed prefix as well as the trailing nibble.
+            let packed_len = len.div_ceil(2);
+            for byte in &mut buf[packed_len..32] {
+                *byte = 0xff;
+            }
+            if len % 2 == 1 {
+                buf[packed_len - 1] |= 0x0f;
+            }
+            let expected = Nibbles::unpack(&buf[..packed_len]).slice(..len);
+            assert_eq!(expected, nibbles);
+            let (decoded, rest) = PackedStoredNibbles::from_compact(&buf, buf.len());
+            assert_eq!(decoded.0, nibbles);
+            assert!(rest.is_empty());
+            let (decoded, _) = PackedStoredNibblesSubKey::from_compact(&buf, buf.len());
+            assert_eq!(decoded.0, nibbles);
+        }
     }
 
     #[test]

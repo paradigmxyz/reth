@@ -320,7 +320,11 @@ where
     where
         F: FnOnce(*mut ffi::MDBX_txn) -> T,
     {
-        self.txn.txn_execute_fail_on_timeout(f)
+        if K::IS_READ_ONLY {
+            self.txn.txn_execute_fail_on_timeout(f)
+        } else {
+            Ok(self.txn.txn_execute_rw(f))
+        }
     }
 
     #[inline]
@@ -369,6 +373,12 @@ where
 }
 
 impl Transaction<RW> {
+    /// Acquires the inner transaction mutex guard for exclusive access across multiple operations.
+    #[inline]
+    pub(crate) fn lock_txn(&self) -> MutexGuard<'_, ()> {
+        self.inner.txn.lock()
+    }
+
     fn open_db_with_flags(&self, name: Option<&str>, flags: DatabaseFlags) -> Result<Database> {
         Database::new(self, name, flags.bits())
     }
@@ -537,26 +547,34 @@ impl Transaction<RW> {
     }
 }
 
+/// Shared lock and timeout state for an MDBX transaction pointer.
+#[derive(Debug)]
+struct TransactionState {
+    lock: Mutex<()>,
+    #[cfg(feature = "read-tx-timeouts")]
+    timed_out: AtomicBool,
+}
+
 /// A shareable pointer to an MDBX transaction.
 #[derive(Debug, Clone)]
 pub(crate) struct TransactionPtr {
     txn: *mut ffi::MDBX_txn,
-    #[cfg(feature = "read-tx-timeouts")]
-    timed_out: Arc<AtomicBool>,
-    lock: Arc<Mutex<()>>,
+    state: Arc<TransactionState>,
 }
 
 impl TransactionPtr {
     fn new(txn: *mut ffi::MDBX_txn) -> Self {
         Self {
             txn,
-            #[cfg(feature = "read-tx-timeouts")]
-            timed_out: Arc::new(AtomicBool::new(false)),
-            lock: Arc::new(Mutex::new(())),
+            state: Arc::new(TransactionState {
+                lock: Mutex::new(()),
+                #[cfg(feature = "read-tx-timeouts")]
+                timed_out: AtomicBool::new(false),
+            }),
         }
     }
 
-    /// Returns `true` if the transaction is timed out.
+    /// Returns `true` if the transaction is timed out. Must be called while holding `self.lock()`.
     ///
     /// When transaction is timed out via `TxnManager`, it's actually reset using
     /// `mdbx_txn_reset`. It makes the transaction unusable (MDBX fails on any usages of such
@@ -565,13 +583,16 @@ impl TransactionPtr {
     /// Importantly, we can't rely on `MDBX_TXN_FINISHED` flag to check if the transaction is timed
     /// out using `mdbx_txn_reset`, because MDBX uses it in other cases too.
     #[cfg(feature = "read-tx-timeouts")]
+    #[inline]
     fn is_timed_out(&self) -> bool {
-        self.timed_out.load(std::sync::atomic::Ordering::SeqCst)
+        self.state.timed_out.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Marks the transaction as timed out. Must be called while holding `self.lock()`.
     #[cfg(feature = "read-tx-timeouts")]
+    #[inline]
     pub(crate) fn set_timed_out(&self) {
-        self.timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.state.timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Returns `true` if both pointers refer to the same transaction handle.
@@ -580,22 +601,40 @@ impl TransactionPtr {
     /// reuses the same MDBX handle.
     #[cfg(feature = "read-tx-timeouts")]
     pub(crate) fn is_same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.lock, &other.lock)
+        Arc::ptr_eq(&self.state, &other.state)
     }
 
     /// Acquires the inner transaction lock to guarantee exclusive access to the transaction
     /// pointer.
-    fn lock(&self) -> MutexGuard<'_, ()> {
-        self.lock.try_lock().unwrap_or_else(|| {
-            tracing::trace!(
-                target: "libmdbx",
-                txn = %self.txn as usize,
-                backtrace = %std::backtrace::Backtrace::capture(),
-                "Transaction lock is already acquired, blocking...
-                To display the full backtrace, run with `RUST_BACKTRACE=full` env variable."
-            );
-            self.lock.lock()
-        })
+    #[inline]
+    pub(crate) fn lock(&self) -> MutexGuard<'_, ()> {
+        self.state.lock.try_lock().unwrap_or_else(|| self.lock_slow())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_slow(&self) -> MutexGuard<'_, ()> {
+        tracing::trace!(
+            target: "libmdbx",
+            txn = %self.txn as usize,
+            backtrace = %std::backtrace::Backtrace::capture(),
+            "Transaction lock is already acquired, blocking...
+            To display the full backtrace, run with `RUST_BACKTRACE=full` env variable."
+        );
+        self.state.lock.lock()
+    }
+
+    /// Executes the given closure on a read-write transaction once the lock is acquired.
+    ///
+    /// Read-write transactions are never registered for read-transaction timeouts, so skipping the
+    /// timeout flag check is sound.
+    #[inline]
+    pub(crate) fn txn_execute_rw<F, T>(&self, f: F) -> T
+    where
+        F: FnOnce(*mut ffi::MDBX_txn) -> T,
+    {
+        let _lck = self.lock();
+        (f)(self.txn)
     }
 
     /// Executes the given closure once the lock on the transaction is acquired.

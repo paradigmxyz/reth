@@ -1,4 +1,4 @@
-use crate::{DatabaseHashedCursorFactory, DatabaseTrieCursorFactory};
+use crate::{DatabaseHashedCursorFactory, DatabaseTrieCursorFactory, MonotonicHashedCursorFactory};
 use alloy_primitives::{keccak256, map::B256Map, Address, BlockNumber, B256};
 use reth_db_api::{
     models::{AccountBeforeTx, BlockNumberAddress},
@@ -156,7 +156,7 @@ impl<'a, TX: DbTx, A: crate::TrieTableAdapter> DatabaseStateRoot<'a, TX>
         let prefix_sets = post_state.construct_prefix_sets().freeze();
         StateRoot::new(
             DatabaseTrieCursorFactory::<_, A>::new(tx),
-            HashedPostStateCursorFactory::new(DatabaseHashedCursorFactory::new(tx), post_state),
+            HashedPostStateCursorFactory::new(MonotonicHashedCursorFactory::new(tx), post_state),
         )
         .with_prefix_sets(prefix_sets)
         .root()
@@ -169,7 +169,7 @@ impl<'a, TX: DbTx, A: crate::TrieTableAdapter> DatabaseStateRoot<'a, TX>
         let prefix_sets = post_state.construct_prefix_sets().freeze();
         StateRoot::new(
             DatabaseTrieCursorFactory::<_, A>::new(tx),
-            HashedPostStateCursorFactory::new(DatabaseHashedCursorFactory::new(tx), post_state),
+            HashedPostStateCursorFactory::new(MonotonicHashedCursorFactory::new(tx), post_state),
         )
         .with_prefix_sets(prefix_sets)
         .root_with_updates()
@@ -182,7 +182,7 @@ impl<'a, TX: DbTx, A: crate::TrieTableAdapter> DatabaseStateRoot<'a, TX>
                 input.nodes.as_ref(),
             ),
             HashedPostStateCursorFactory::new(
-                DatabaseHashedCursorFactory::new(tx),
+                MonotonicHashedCursorFactory::new(tx),
                 input.state.as_ref(),
             ),
         )
@@ -200,7 +200,7 @@ impl<'a, TX: DbTx, A: crate::TrieTableAdapter> DatabaseStateRoot<'a, TX>
                 input.nodes.as_ref(),
             ),
             HashedPostStateCursorFactory::new(
-                DatabaseHashedCursorFactory::new(tx),
+                MonotonicHashedCursorFactory::new(tx),
                 input.state.as_ref(),
             ),
         )

@@ -1,16 +1,19 @@
 use crate::{
     bundle_state::BundleAccount,
     prefix_set::{PrefixSetMut, TriePrefixSetsMut},
-    utils::{extend_sorted_vec, kway_merge_disjoint_sorted, kway_merge_sorted},
+    sort::sort_b256_entries,
+    utils::{
+        extend_sorted_vec, kway_merge_disjoint_sorted_slices, kway_merge_sorted,
+        kway_merge_sorted_slices, merge_sorted_maps, merge_two_sorted,
+    },
     KeyHasher, MultiProofTargets, Nibbles,
 };
 use alloc::{borrow::Cow, vec::Vec};
 use alloy_primitives::{
     keccak256,
-    map::{hash_map, B256Map, HashMap, HashSet},
+    map::{hash_map, B256Map, B256Set, HashMap, HashSet},
     Address, B256, U256,
 };
-use itertools::Itertools;
 use reth_primitives_traits::Account;
 
 #[cfg(feature = "rayon")]
@@ -116,7 +119,9 @@ impl HashedPostState {
         let mut storage_prefix_sets =
             HashMap::with_capacity_and_hasher(self.storages.len(), Default::default());
         for (hashed_address, hashed_storage) in &self.storages {
-            account_prefix_set.insert(Nibbles::unpack(hashed_address));
+            if !self.accounts.contains_key(hashed_address) {
+                account_prefix_set.insert(Nibbles::unpack(hashed_address));
+            }
             storage_prefix_sets.insert(*hashed_address, hashed_storage.construct_prefix_set());
         }
 
@@ -126,12 +131,14 @@ impl HashedPostState {
     /// Create multiproof targets for this state.
     pub fn multi_proof_targets(&self) -> MultiProofTargets {
         // Pre-allocate minimum capacity for the targets.
-        let mut targets = MultiProofTargets::with_capacity(self.accounts.len());
+        let mut targets =
+            MultiProofTargets::with_capacity(self.accounts.len().max(self.storages.len()));
         for hashed_address in self.accounts.keys() {
             targets.insert(*hashed_address, Default::default());
         }
         for (hashed_address, storage) in &self.storages {
-            targets.entry(*hashed_address).or_default().extend(storage.storage.keys().copied());
+            // Account targets have no slots, so the storage's slots can replace them directly.
+            targets.insert(*hashed_address, storage.storage.keys().copied().collect());
         }
         targets
     }
@@ -152,15 +159,26 @@ impl HashedPostState {
             }
         }
         for (hashed_address, storage) in &self.storages {
-            let maybe_excluded_storage = excluded.get(hashed_address);
-            let mut hashed_slots_targets = storage
-                .storage
-                .keys()
-                .filter(|slot| !maybe_excluded_storage.is_some_and(|f| f.contains(*slot)))
-                .peekable();
-            if hashed_slots_targets.peek().is_some() {
-                targets.entry(*hashed_address).or_default().extend(hashed_slots_targets);
-            }
+            let slots = match excluded.get(hashed_address) {
+                Some(excluded_slots) => {
+                    let mut slots =
+                        storage.storage.keys().filter(|slot| !excluded_slots.contains(*slot));
+                    let Some(first) = slots.next() else { continue };
+                    // Size the set for every remaining slot up front instead of growing it,
+                    // since the filtered iterator gives no lower bound.
+                    let mut targets_slots = B256Set::with_capacity_and_hasher(
+                        storage.storage.len(),
+                        Default::default(),
+                    );
+                    targets_slots.insert(*first);
+                    targets_slots.extend(slots);
+                    targets_slots
+                }
+                None if storage.storage.is_empty() => continue,
+                None => storage.storage.keys().copied().collect(),
+            };
+            // Account targets have no slots, so the storage's slots can replace them directly.
+            targets.insert(*hashed_address, slots);
         }
         targets
     }
@@ -261,7 +279,7 @@ impl HashedPostState {
     /// Converts hashed post state into [`HashedPostStateSorted`].
     pub fn into_sorted(self) -> HashedPostStateSorted {
         let mut accounts: Vec<_> = self.accounts.into_iter().collect();
-        accounts.sort_unstable_by_key(|(address, _)| *address);
+        sort_b256_entries(&mut accounts);
 
         let storages = self
             .storages
@@ -277,7 +295,7 @@ impl HashedPostState {
     #[allow(clippy::clone_on_copy)]
     pub fn clone_into_sorted(&self) -> HashedPostStateSorted {
         let mut accounts: Vec<_> = self.accounts.iter().map(|(&k, v)| (k, v.clone())).collect();
-        accounts.sort_unstable_by_key(|(address, _)| *address);
+        sort_b256_entries(&mut accounts);
 
         let storages = self
             .storages
@@ -409,7 +427,7 @@ impl HashedStorage {
     /// Converts hashed storage into [`HashedStorageSorted`].
     pub fn into_sorted(self) -> HashedStorageSorted {
         let mut storage_slots: Vec<_> = self.storage.into_iter().collect();
-        storage_slots.sort_unstable_by_key(|(key, _)| *key);
+        sort_b256_entries(&mut storage_slots);
 
         HashedStorageSorted { storage_slots }
     }
@@ -418,7 +436,7 @@ impl HashedStorage {
     /// More efficient than `.clone().into_sorted()` as it avoids cloning `HashMap` metadata.
     pub fn clone_into_sorted(&self) -> HashedStorageSorted {
         let mut storage_slots: Vec<_> = self.storage.iter().map(|(&k, &v)| (k, v)).collect();
-        storage_slots.sort_unstable_by_key(|(key, _)| *key);
+        sort_b256_entries(&mut storage_slots);
 
         HashedStorageSorted { storage_slots }
     }
@@ -468,32 +486,55 @@ impl HashedPostStateSorted {
     /// The prefix sets contain the hashed account and storage keys that have been changed in the
     /// post state.
     pub fn construct_prefix_sets(&self) -> TriePrefixSetsMut {
-        let mut account_prefix_set = PrefixSetMut::with_capacity(self.accounts.len());
+        // Ensure account trie covers storage overlays even if the account is not updated. Merge
+        // these addresses into the sorted accounts so the account keys stay sorted and unique,
+        // which lets `PrefixSetMut::freeze` skip sorting.
+        let mut storage_only_addresses: Vec<B256> = self
+            .storages
+            .keys()
+            .filter(|address| {
+                self.accounts
+                    .binary_search_by(|(hashed_address, _)| hashed_address.cmp(address))
+                    .is_err()
+            })
+            .copied()
+            .collect();
+        storage_only_addresses.sort_unstable();
+        let mut storage_only_addresses = storage_only_addresses.into_iter().peekable();
+
+        let mut account_keys =
+            Vec::with_capacity(self.accounts.len() + storage_only_addresses.len());
         let mut destroyed_accounts = HashSet::default();
         for (hashed_address, account) in &self.accounts {
-            account_prefix_set.insert(Nibbles::unpack(hashed_address));
+            while let Some(address) = storage_only_addresses.next_if(|a| a < hashed_address) {
+                account_keys.push(Nibbles::unpack(address));
+            }
+            account_keys.push(Nibbles::unpack(hashed_address));
             if account.is_none() {
                 destroyed_accounts.insert(*hashed_address);
             }
         }
+        account_keys.extend(storage_only_addresses.map(Nibbles::unpack));
 
-        let mut storage_prefix_sets =
-            B256Map::with_capacity_and_hasher(self.storages.len(), Default::default());
-        for (hashed_address, hashed_storage) in &self.storages {
-            // Ensure account trie covers storage overlays even if account map is empty.
-            account_prefix_set.insert(Nibbles::unpack(hashed_address));
-            let mut prefix_set = PrefixSetMut::with_capacity(hashed_storage.storage_slots.len());
-            prefix_set.extend_keys(
-                hashed_storage
-                    .storage_slots
-                    .iter()
-                    .map(|(hashed_slot, _)| Nibbles::unpack(hashed_slot)),
-            );
+        let storage_prefix_sets = self
+            .storages
+            .iter()
+            .map(|(hashed_address, hashed_storage)| {
+                let prefix_set = PrefixSetMut::from(
+                    hashed_storage
+                        .storage_slots
+                        .iter()
+                        .map(|(hashed_slot, _)| Nibbles::unpack(hashed_slot)),
+                );
+                (*hashed_address, prefix_set)
+            })
+            .collect();
 
-            storage_prefix_sets.insert(*hashed_address, prefix_set);
+        TriePrefixSetsMut {
+            account_prefix_set: PrefixSetMut::from(account_keys),
+            storage_prefix_sets,
+            destroyed_accounts,
         }
-
-        TriePrefixSetsMut { account_prefix_set, storage_prefix_sets, destroyed_accounts }
     }
 
     /// Extends this state with contents of another sorted state.
@@ -505,6 +546,10 @@ impl HashedPostStateSorted {
         extend_sorted_vec(&mut self.accounts, &other.accounts);
 
         // Extend storages
+        if self.storages.is_empty() {
+            self.storages.clone_from(&other.storages);
+            return;
+        }
         for (hashed_address, other_storage) in &other.storages {
             self.storages
                 .entry(*hashed_address)
@@ -532,51 +577,26 @@ impl HashedPostStateSorted {
     /// For small batches, uses `extend_ref_and_sort` loop.
     /// For large batches, uses k-way merge for O(n log k) complexity.
     pub fn merge_slice<T: AsRef<Self>>(items: &[T]) -> Self {
-        const THRESHOLD: usize = 30;
-
-        let k = items.len();
-
-        if k == 0 {
-            return Self::default();
-        }
-        if k == 1 {
-            return items[0].as_ref().clone();
+        match items.len() {
+            0 => return Self::default(),
+            1 => return items[0].as_ref().clone(),
+            _ => {}
         }
 
-        if k < THRESHOLD {
-            // Small k: extend loop, oldest-to-newest so newer overrides older.
-            let mut iter = items.iter().rev();
-            let mut acc = iter.next().expect("k > 0").as_ref().clone();
-            for next in iter {
-                acc.extend_ref_and_sort(next.as_ref());
-            }
-            return acc;
-        }
-
-        // Large k: k-way merge.
-        let accounts = kway_merge_sorted(items.iter().map(|i| i.as_ref().accounts.as_slice()));
-
-        struct StorageAcc<'a> {
-            slices: Vec<&'a [(B256, U256)]>,
-        }
-
-        let mut acc: B256Map<StorageAcc<'_>> = B256Map::default();
-
-        for item in items {
-            for (addr, storage) in &item.as_ref().storages {
-                let entry = acc.entry(*addr).or_insert_with(|| StorageAcc { slices: Vec::new() });
-                entry.slices.push(storage.storage_slots.as_slice());
-            }
-        }
-
-        let storages = acc
-            .into_iter()
-            .map(|(addr, entry)| {
-                let storage_slots = kway_merge_sorted(entry.slices);
-                (addr, HashedStorageSorted { storage_slots })
-            })
-            .collect();
-
+        let accounts = if items.len() == 2 {
+            merge_two_sorted(&items[0].as_ref().accounts, &items[1].as_ref().accounts)
+        } else {
+            let mut slices: Vec<_> = items.iter().map(|i| i.as_ref().accounts.as_slice()).collect();
+            kway_merge_sorted_slices(&mut slices)
+        };
+        let storages = merge_sorted_maps(
+            items,
+            &[],
+            true,
+            |s: &Self| &s.storages,
+            |s| s.storage_slots.as_slice(),
+            |storage_slots| HashedStorageSorted { storage_slots },
+        );
         Self { accounts, storages }
     }
 
@@ -588,70 +608,27 @@ impl HashedPostStateSorted {
     /// overlapping entry is retained if any mask value is equal to the merged batch value. The
     /// order of the mask does not matter. An empty mask merges the batch without filtering.
     pub fn disjointed_merge_batch<'a>(batch: &[&'a Self], mask: &[&'a Self]) -> Self {
-        let account_count = batch.iter().map(|item| item.accounts.len()).sum();
-        let mut accounts = Vec::with_capacity(account_count);
-        accounts.extend(kway_merge_disjoint_sorted(
-            batch.iter().rev().map(|item| item.accounts.as_slice()),
-            mask.iter().map(|item| item.accounts.as_slice()),
-        ));
-
-        struct StorageAcc<'a> {
-            slot_count: usize,
-            slices: Vec<&'a [(B256, U256)]>,
+        if batch.is_empty() {
+            return Self::default();
         }
 
-        #[derive(Default)]
-        struct StorageMaskAcc<'a> {
-            slices: Vec<&'a [(B256, U256)]>,
-        }
-
-        let mut storages = B256Map::with_capacity_and_hasher(
-            batch.iter().map(|item| item.storages.len()).sum(),
-            Default::default(),
+        let mut left_accounts: Vec<_> =
+            batch.iter().rev().map(|item| item.accounts.as_slice()).collect();
+        let accounts = if mask.is_empty() {
+            kway_merge_sorted_slices(&mut left_accounts)
+        } else {
+            let mut right_accounts: Vec<_> =
+                mask.iter().map(|item| item.accounts.as_slice()).collect();
+            kway_merge_disjoint_sorted_slices(&mut left_accounts, &mut right_accounts)
+        };
+        let storages = merge_sorted_maps(
+            batch,
+            mask,
+            false,
+            |s: &Self| &s.storages,
+            |s| s.storage_slots.as_slice(),
+            |storage_slots| HashedStorageSorted { storage_slots },
         );
-
-        for item in batch.iter().rev() {
-            for (hashed_address, storage) in &item.storages {
-                let entry = storages
-                    .entry(*hashed_address)
-                    .or_insert_with(|| StorageAcc { slot_count: 0, slices: Vec::new() });
-                entry.slices.push(storage.storage_slots.as_slice());
-                entry.slot_count += storage.storage_slots.len();
-            }
-        }
-
-        let mut storage_masks: B256Map<StorageMaskAcc<'a>> = B256Map::with_capacity_and_hasher(
-            mask.iter().map(|item| item.storages.len()).sum(),
-            Default::default(),
-        );
-        for item in mask {
-            for (hashed_address, storage) in &item.storages {
-                let entry = storage_masks.entry(*hashed_address).or_default();
-                entry.slices.push(storage.storage_slots.as_slice());
-            }
-        }
-
-        let storages = storages
-            .into_iter()
-            .filter_map(|(hashed_address, entry)| {
-                let slot_count = entry.slot_count;
-                let storage_slots = match storage_masks.get(&hashed_address) {
-                    Some(mask_entry) => {
-                        let mut storage_slots = Vec::with_capacity(slot_count);
-                        storage_slots.extend(kway_merge_disjoint_sorted(
-                            entry.slices,
-                            mask_entry.slices.iter().copied(),
-                        ));
-                        storage_slots
-                    }
-                    None => kway_merge_sorted(entry.slices),
-                };
-
-                (!storage_slots.is_empty() || mask.is_empty())
-                    .then_some((hashed_address, HashedStorageSorted { storage_slots }))
-            })
-            .collect();
-
         Self { accounts, storages }
     }
 
@@ -744,55 +721,41 @@ impl From<HashedPostStateSorted> for HashedPostState {
 /// targets.
 ///
 /// Storage updates for each account are yielded before its account update.
+///
+/// Items are ordered by hashed address, with the storage slots of an account (ordered by slot)
+/// before the account itself. A storage that fits in the current chunk is moved into it as a
+/// whole; only a storage that crosses a chunk boundary has its slots sorted and split.
 #[derive(Debug)]
 pub struct ChunkedHashedPostState {
-    flattened: alloc::vec::IntoIter<(B256, FlattenedHashedPostStateItem)>,
+    /// Account updates, sorted by hashed address.
+    accounts: alloc::vec::IntoIter<(B256, Option<Account>)>,
+    /// Non-empty storage updates, sorted by hashed address.
+    storages: alloc::vec::IntoIter<(B256, HashedStorage)>,
+    /// Remaining slots, sorted by slot, of a storage that did not fit in the previous chunk.
+    pending_storage: Option<(B256, alloc::vec::IntoIter<(B256, U256)>)>,
     size: usize,
-}
-
-/// Order discriminant for sorting flattened state items.
-/// Ordering: `StorageUpdate` (by slot) < `Account`
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum FlattenedStateOrder {
-    StorageUpdate(B256),
-    Account,
-}
-
-#[derive(Debug)]
-enum FlattenedHashedPostStateItem {
-    Account(Option<Account>),
-    StorageUpdate { slot: B256, value: U256 },
-}
-
-impl FlattenedHashedPostStateItem {
-    const fn order(&self) -> FlattenedStateOrder {
-        match self {
-            Self::StorageUpdate { slot, .. } => FlattenedStateOrder::StorageUpdate(*slot),
-            Self::Account(_) => FlattenedStateOrder::Account,
-        }
-    }
 }
 
 impl ChunkedHashedPostState {
     fn new(hashed_post_state: HashedPostState, size: usize) -> Self {
         assert!(size > 0, "chunk size must be non-zero");
-        let flattened = hashed_post_state
-            .storages
-            .into_iter()
-            .flat_map(|(address, storage)| {
-                storage.storage.into_iter().map(move |(slot, value)| {
-                    (address, FlattenedHashedPostStateItem::StorageUpdate { slot, value })
-                })
-            })
-            .chain(hashed_post_state.accounts.into_iter().map(|(address, account)| {
-                (address, FlattenedHashedPostStateItem::Account(account))
-            }))
-            // Sort by address, then by item order to ensure correct application sequence:
-            // 1. Storage updates (sorted by slot for determinism)
-            // 2. Account updates (can be applied last)
-            .sorted_unstable_by_key(|(address, item)| (*address, item.order()));
 
-        Self { flattened, size }
+        let mut accounts = Vec::from_iter(hashed_post_state.accounts);
+        accounts.sort_unstable_by_key(|(key, _)| *key);
+
+        // Storages without slots contribute no items.
+        let mut storages = Vec::with_capacity(hashed_post_state.storages.len());
+        storages.extend(
+            hashed_post_state.storages.into_iter().filter(|(_, storage)| !storage.is_empty()),
+        );
+        storages.sort_unstable_by_key(|(key, _)| *key);
+
+        Self {
+            accounts: accounts.into_iter(),
+            storages: storages.into_iter(),
+            pending_storage: None,
+            size,
+        }
     }
 }
 
@@ -801,21 +764,59 @@ impl Iterator for ChunkedHashedPostState {
 
     fn next(&mut self) -> Option<Self::Item> {
         let mut chunk = HashedPostState::default();
+        let mut remaining = self.size;
 
-        let mut current_size = 0;
-        while current_size < self.size {
-            let Some((address, item)) = self.flattened.next() else { break };
-
-            match item {
-                FlattenedHashedPostStateItem::Account(account) => {
-                    chunk.accounts.insert(address, account);
-                }
-                FlattenedHashedPostStateItem::StorageUpdate { slot, value } => {
-                    chunk.storages.entry(address).or_default().storage.insert(slot, value);
-                }
+        // Continue the storage that was split at the end of the previous chunk.
+        if let Some((address, mut slots)) = self.pending_storage.take() {
+            let storage: B256Map<U256> = slots.by_ref().take(remaining).collect();
+            remaining -= storage.len();
+            chunk.storages.insert(address, HashedStorage { storage });
+            if slots.len() > 0 {
+                self.pending_storage = Some((address, slots));
             }
+        }
 
-            current_size += 1;
+        // Count the accounts and storages that fit in this chunk, walking both in address order
+        // with the storage updates of an address before its account update. Only the last
+        // storage counted can be split.
+        let (accounts, storages) = (self.accounts.as_slice(), self.storages.as_slice());
+        let (mut account_count, mut storage_count) = (0, 0);
+        let mut left = remaining;
+        while left > 0 {
+            let next_is_storage = match (storages.get(storage_count), accounts.get(account_count)) {
+                (Some((storage_address, _)), Some((account_address, _))) => {
+                    storage_address <= account_address
+                }
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            if next_is_storage {
+                left -= storages[storage_count].1.storage.len().min(left);
+                storage_count += 1;
+            } else {
+                left -= 1;
+                account_count += 1;
+            }
+        }
+
+        chunk.accounts.extend(self.accounts.by_ref().take(account_count));
+        remaining -= account_count;
+
+        chunk.storages.reserve(storage_count);
+        for (address, storage) in self.storages.by_ref().take(storage_count) {
+            if storage.storage.len() <= remaining {
+                // The whole storage fits, so move it without touching its slots.
+                remaining -= storage.storage.len();
+                chunk.storages.insert(address, storage);
+            } else {
+                let mut slots = Vec::from_iter(storage.storage);
+                slots.sort_unstable_by_key(|(key, _)| *key);
+                let mut slots = slots.into_iter();
+                let storage = slots.by_ref().take(remaining).collect();
+                chunk.storages.insert(address, HashedStorage { storage });
+                self.pending_storage = Some((address, slots));
+            }
         }
 
         if chunk.is_empty() {
@@ -1598,6 +1599,93 @@ mod tests {
 
         // Verify the original storage is not consumed
         assert_eq!(storage.storage.len(), 3);
+    }
+
+    /// Builds the prefix sets of a sorted state the straightforward way: every account and storage
+    /// address and every slot inserted in iteration order, sorted and deduplicated on freeze.
+    fn reference_prefix_sets(state: &HashedPostStateSorted) -> crate::prefix_set::TriePrefixSets {
+        let mut account_prefix_set = PrefixSetMut::default();
+        let mut destroyed_accounts = HashSet::default();
+        for (hashed_address, account) in &state.accounts {
+            account_prefix_set.insert(Nibbles::unpack(hashed_address));
+            if account.is_none() {
+                destroyed_accounts.insert(*hashed_address);
+            }
+        }
+        let mut storage_prefix_sets = B256Map::default();
+        for (hashed_address, storage) in &state.storages {
+            account_prefix_set.insert(Nibbles::unpack(hashed_address));
+            let mut prefix_set = PrefixSetMut::default();
+            for (hashed_slot, _) in &storage.storage_slots {
+                prefix_set.insert(Nibbles::unpack(hashed_slot));
+            }
+            storage_prefix_sets.insert(*hashed_address, prefix_set);
+        }
+        TriePrefixSetsMut { account_prefix_set, storage_prefix_sets, destroyed_accounts }.freeze()
+    }
+
+    fn assert_prefix_sets_eq(
+        actual: crate::prefix_set::TriePrefixSets,
+        expected: crate::prefix_set::TriePrefixSets,
+    ) {
+        assert_eq!(actual.account_prefix_set.slice(), expected.account_prefix_set.slice());
+        assert_eq!(actual.destroyed_accounts, expected.destroyed_accounts);
+        assert_eq!(actual.storage_prefix_sets.len(), expected.storage_prefix_sets.len());
+        for (hashed_address, prefix_set) in &expected.storage_prefix_sets {
+            assert_eq!(actual.storage_prefix_sets[hashed_address].slice(), prefix_set.slice());
+        }
+    }
+
+    #[test]
+    #[allow(clippy::clone_on_copy)]
+    fn test_sorted_construct_prefix_sets_matches_reference() {
+        let key = |byte: u8| B256::with_last_byte(byte);
+        let account = Some(Account { nonce: 1, ..Default::default() });
+        let storage = |slots: &[u8]| HashedStorageSorted {
+            storage_slots: slots.iter().map(|slot| (key(*slot), U256::from(*slot))).collect(),
+        };
+
+        let cases = [
+            // Storage addresses before, between, equal to and after the accounts.
+            HashedPostStateSorted::new(
+                vec![(key(3), account.clone()), (key(5), None), (key(7), account.clone())],
+                B256Map::from_iter([
+                    (key(1), storage(&[1, 2])),
+                    (key(4), storage(&[9])),
+                    (key(5), storage(&[])),
+                    (key(7), storage(&[3, 4, 5])),
+                    (key(9), storage(&[0])),
+                ]),
+            ),
+            // Storage only.
+            HashedPostStateSorted::new(
+                Vec::new(),
+                B256Map::from_iter([(key(2), storage(&[1])), (key(1), storage(&[2]))]),
+            ),
+            // Accounts only.
+            HashedPostStateSorted::new(
+                vec![(key(1), None), (key(2), account.clone())],
+                B256Map::default(),
+            ),
+            // Accounts and slots out of order are still sorted and deduplicated on freeze.
+            HashedPostStateSorted::new(
+                vec![(key(7), account.clone()), (key(3), None), (key(7), account)],
+                B256Map::from_iter([(key(3), storage(&[4, 1, 4])), (key(8), storage(&[2]))]),
+            ),
+            HashedPostStateSorted::default(),
+        ];
+
+        for (index, state) in cases.iter().enumerate() {
+            let prefix_sets = state.construct_prefix_sets();
+            // Sorted states need no sorting on freeze.
+            let sorted = index != 3;
+            assert_eq!(prefix_sets.account_prefix_set.is_sorted_unique(), sorted);
+            assert!(prefix_sets
+                .storage_prefix_sets
+                .values()
+                .all(|prefix_set| prefix_set.is_sorted_unique() || !sorted));
+            assert_prefix_sets_eq(prefix_sets.freeze(), reference_prefix_sets(state));
+        }
     }
 }
 
