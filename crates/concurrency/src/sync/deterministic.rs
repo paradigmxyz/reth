@@ -76,7 +76,11 @@ impl Waiter {
 }
 
 #[derive(Debug)]
-pub(crate) struct Timer(u64);
+pub(crate) struct Timer {
+    id: u64,
+    // An elapsed timer can outlive its execution, whose numeric IDs start over on the next run.
+    clock: Arc<()>,
+}
 
 impl Timer {
     pub(super) fn new(deadline: Instant, waiter: Waiter) -> Self {
@@ -84,7 +88,7 @@ impl Timer {
     }
 
     fn register(deadline: Instant, notification: TimerNotification) -> Self {
-        let (id, driver) = with_clock(|clock| {
+        let (timer, driver) = with_clock(|clock| {
             assert!(
                 !clock.stopped,
                 "simulated work used a timer after Runtime::run's workload returned; finish or join spawned work inside the workload"
@@ -92,12 +96,12 @@ impl Timer {
             let id = clock.next_timer;
             clock.next_timer += 1;
             clock.timers.push(TimerEntry { id, deadline, notification });
-            (id, clock.driver.clone())
+            (Self { id, clock: clock.identity.clone() }, clock.driver.clone())
         });
         if let Some(driver) = driver {
             driver.unpark();
         }
-        Self(id)
+        timer
     }
 
     #[cfg(feature = "async")]
@@ -109,22 +113,33 @@ impl Timer {
     pub(crate) fn set_waker(&self, waker: Waker) {
         // Drop the previous waker outside the clock borrow: RawWaker callbacks may reenter it.
         let mut notification = TimerNotification::Async(waker);
-        with_clock(|clock| {
-            if let Some(timer) = clock.timers.iter_mut().find(|timer| timer.id == self.0) {
+        self.with_clock(|clock| {
+            if let Some(timer) = clock.timers.iter_mut().find(|timer| timer.id == self.id) {
                 std::mem::swap(&mut timer.notification, &mut notification);
             }
         });
         drop(notification);
     }
+
+    fn with_clock<T>(&self, f: impl FnOnce(&mut Clock) -> T) -> Option<T> {
+        // Elapsed timers may be dropped after their execution or the host thread's TLS is gone.
+        CLOCK
+            .try_with(|slot| {
+                let clock = slot.borrow().as_ref()?.clone();
+                let mut clock = clock.borrow_mut();
+                Arc::ptr_eq(&self.clock, &clock.identity).then(|| f(&mut clock))
+            })
+            .unwrap_or_default()
+    }
 }
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        let removed = with_clock(|clock| {
+        let removed = self.with_clock(|clock| {
             clock
                 .timers
                 .iter()
-                .position(|timer| timer.id == self.0)
+                .position(|timer| timer.id == self.id)
                 .map(|index| clock.timers.remove(index))
         });
         drop(removed);
@@ -133,6 +148,7 @@ impl Drop for Timer {
 
 #[derive(Default)]
 struct Clock {
+    identity: Arc<()>,
     now: i128,
     timers: Vec<TimerEntry>,
     next_timer: u64,
