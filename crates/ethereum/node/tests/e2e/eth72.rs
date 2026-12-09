@@ -6,9 +6,10 @@
 //! - A peer imports consecutive blob transactions from each sender after a batch announcement.
 
 use alloy_eips::Encodable2718;
+use alloy_primitives::B256;
 use reth_chainspec::EthereumHardfork;
 use reth_e2e_test_utils::{
-    transaction::TransactionTestContext, E2ETestSetupBuilder, E2ETestSetupExt,
+    transaction::TransactionTestContext, wait::poll_until, E2ETestSetupBuilder, E2ETestSetupExt,
 };
 use reth_eth_wire_types::EthVersion;
 use reth_network_api::Peers;
@@ -36,9 +37,7 @@ async fn blob_tx_reaches_a_peer_as_cells() -> eyre::Result<()> {
     let hash = source.rpc.inject_tx(tx.encoded_2718().into()).await?;
 
     sink.wait_for_pooled([hash]).await?;
-    let expected = source.inner.pool.get_blob(hash)?.expect("source should hold the sidecar");
-    assert_eq!(sink.inner.pool.get_blob(hash)?, Some(expected));
-    Ok(())
+    assert_sidecar_matches(hash, &source.inner.pool, &sink.inner.pool).await
 }
 
 #[tokio::test]
@@ -63,8 +62,7 @@ async fn peer_connecting_later_fetches_every_pooled_blob_tx() -> eyre::Result<()
     sink.connect(source).await;
     sink.wait_for_pooled(hashes.clone()).await?;
     for hash in hashes {
-        let expected = source.inner.pool.get_blob(hash)?.expect("source should hold the sidecar");
-        assert_eq!(sink.inner.pool.get_blob(hash)?, Some(expected), "sidecar for {hash}");
+        assert_sidecar_matches(hash, &source.inner.pool, &sink.inner.pool).await?;
     }
     Ok(())
 }
@@ -92,5 +90,19 @@ async fn peer_pools_consecutive_blob_transactions_from_each_sender() -> eyre::Re
     // order.
     sink.connect(source).await;
     sink.wait_for_pooled(hashes).await?;
+    Ok(())
+}
+
+async fn assert_sidecar_matches(
+    hash: B256,
+    source: &impl TransactionPool,
+    sink: &impl TransactionPool,
+) -> eyre::Result<()> {
+    let expected = source.get_blob(hash)?.expect("source should hold the submitted sidecar");
+    // The transaction can be visible in the pool before its sidecar is stored.
+    let actual =
+        poll_until(format!("sink sidecar for {hash}"), || async { Ok(sink.get_blob(hash)?) })
+            .await?;
+    assert_eq!(actual, expected, "sidecar for {hash}");
     Ok(())
 }
