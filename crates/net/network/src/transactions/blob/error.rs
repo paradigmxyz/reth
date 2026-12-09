@@ -13,7 +13,7 @@ pub(super) enum StoreError {
     /// The local transaction type can't carry a sidecar, so it can't be fetched over eth/72.
     #[error("transaction type can't carry a blob sidecar")]
     Unsupported,
-    /// The body's input is larger than the pool accepts by default.
+    /// The body's input is larger than the pool accepts.
     #[error("body larger than the pool accepts")]
     TooLarge,
     /// The body doesn't fit in the room left for its sender in the fetcher's buffer, holding the
