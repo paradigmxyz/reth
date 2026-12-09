@@ -860,6 +860,10 @@ where
         Box::new(self.pool.blob_store().clone())
     }
 
+    fn max_tx_input_bytes(&self) -> usize {
+        self.validator().max_tx_input_bytes()
+    }
+
     fn add_sample_cells(&self, hash: TxHash, cells: BlobTransactionCellSidecar) -> bool {
         self.pool.add_sample_cells(hash, cells)
     }
