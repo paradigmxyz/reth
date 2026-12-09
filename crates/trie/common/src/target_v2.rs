@@ -329,7 +329,6 @@ mod tests {
             selfdestructed,
             touched: false,
             code: None,
-            code_adopted: false,
             storage,
         }
     }

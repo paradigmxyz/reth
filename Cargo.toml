@@ -449,9 +449,9 @@ reth-trie-sparse = { path = "crates/trie/sparse", default-features = false }
 reth-zstd-compressors = { version = "0.9.0", default-features = false }
 
 # evm2
-evm2 = { git = "https://github.com/Rimeeeeee/evm2", rev = "0715d9c2f64b8fa5b5fc24a2002dd09ad85b2d35", default-features = false }
-evm2-inspectors = { git = "https://github.com/Rimeeeeee/evm2", rev = "0715d9c2f64b8fa5b5fc24a2002dd09ad85b2d35", default-features = false }
-evm2-jit = { git = "https://github.com/Rimeeeeee/evm2", rev = "0715d9c2f64b8fa5b5fc24a2002dd09ad85b2d35", default-features = false }
+evm2 = { git = "https://github.com/Rimeeeeee/evm2", rev = "3bff188b0172e59d23c3dae9dde9ea22f7b77ae5", default-features = false }
+evm2-inspectors = { git = "https://github.com/Rimeeeeee/evm2", rev = "3bff188b0172e59d23c3dae9dde9ea22f7b77ae5", default-features = false }
+evm2-jit = { git = "https://github.com/Rimeeeeee/evm2", rev = "3bff188b0172e59d23c3dae9dde9ea22f7b77ae5", default-features = false }
 
 # eth
 alloy-dyn-abi = "1.6.1"
@@ -698,11 +698,11 @@ ipnet = "2.11"
 
 [patch.crates-io]
 # reth-core
-reth-codecs = { git = "https://github.com/Rimeeeeee/reth-core", rev = "d6999ccd87315cab6c5f4efab878fdde9a2354ab" }
-reth-codecs-derive = { git = "https://github.com/Rimeeeeee/reth-core", rev = "d6999ccd87315cab6c5f4efab878fdde9a2354ab" }
-reth-primitives-traits = { git = "https://github.com/Rimeeeeee/reth-core", rev = "d6999ccd87315cab6c5f4efab878fdde9a2354ab" }
-reth-rpc-traits = { git = "https://github.com/Rimeeeeee/reth-core", rev = "d6999ccd87315cab6c5f4efab878fdde9a2354ab" }
-reth-zstd-compressors = { git = "https://github.com/Rimeeeeee/reth-core", rev = "d6999ccd87315cab6c5f4efab878fdde9a2354ab" }
+reth-codecs = { git = "https://github.com/Rimeeeeee/reth-core", rev = "908dc12ca16acb13416f5862a92c0aefd5006e26" }
+reth-codecs-derive = { git = "https://github.com/Rimeeeeee/reth-core", rev = "908dc12ca16acb13416f5862a92c0aefd5006e26" }
+reth-primitives-traits = { git = "https://github.com/Rimeeeeee/reth-core", rev = "908dc12ca16acb13416f5862a92c0aefd5006e26" }
+reth-rpc-traits = { git = "https://github.com/Rimeeeeee/reth-core", rev = "908dc12ca16acb13416f5862a92c0aefd5006e26" }
+reth-zstd-compressors = { git = "https://github.com/Rimeeeeee/reth-core", rev = "908dc12ca16acb13416f5862a92c0aefd5006e26" }
 
 alloy-consensus = { git = "https://github.com/Rimeeeeee/alloy", rev = "7954e4b2514868a171e5eb1d718d6d464c81ebd5" }
 alloy-consensus-any = { git = "https://github.com/Rimeeeeee/alloy", rev = "7954e4b2514868a171e5eb1d718d6d464c81ebd5" }
