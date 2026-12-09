@@ -172,23 +172,19 @@ pub trait EstimateCall: Call {
             ethres => ethres?,
         };
 
-        let gas_refund = if res.status {
-            res.final_refunded()
-        } else if res.stop == InstrStop::Revert {
-            // if price or limit was included in the request then we can execute the request
-            // again with the block's gas limit to check if revert is gas related or not
-            return if tx_request_gas_limit.is_some() || tx_request_gas_price.is_some() {
-                let retry = execute(max_gas_limit)?;
-                map_out_of_gas_result::<_, EvmTypesFor<Self::Evm>>(retry, highest_gas_limit)
+        if !res.status {
+            return if res.stop == InstrStop::Revert {
+                // Retry with the block's gas limit to check if the revert is gas-related.
+                if tx_request_gas_limit.is_some() || tx_request_gas_price.is_some() {
+                    let retry = execute(max_gas_limit)?;
+                    map_out_of_gas_result::<_, EvmTypesFor<Self::Evm>>(retry, highest_gas_limit)
+                } else {
+                    Err(Self::Error::from_revert(res.output))
+                }
             } else {
-                // the transaction did revert
-                Err(Self::Error::from_revert(res.output))
+                Err(Self::Error::from_evm_halt(res.stop, highest_gas_limit))
             }
-        } else {
-            // here we don't check for invalid opcode because already executed with highest gas
-            // limit
-            return Err(Self::Error::from_evm_halt(res.stop, highest_gas_limit))
-        };
+        }
 
         // At this point we know the call succeeded but want to find the _best_ (lowest) gas the
         // transaction succeeds with. We find this by doing a binary search over the possible range.
@@ -199,13 +195,11 @@ pub trait EstimateCall: Call {
         // the lowest value is capped by the gas used by the unconstrained transaction
         let mut lowest_gas_limit = gas_used.saturating_sub(1);
 
-        // As stated in Geth, there is a good chance that the transaction will pass if we set the
-        // gas limit to the execution gas used plus the gas refund, so we check this first
-        // <https://github.com/ethereum/go-ethereum/blob/a5a4fa7032bb248f5a7c40f4e8df2b131c4186a4/eth/gasestimator/gasestimator.go#L135
-        //
-        // Calculate the optimistic gas limit by adding gas used and gas refund,
-        // then applying a 64/63 multiplier to account for gas forwarding rules.
-        let optimistic_gas_limit = (gas_used + gas_refund + CALL_STIPEND_GAS) * 64 / 63;
+        // When the calldata floor absorbs the refund, receipt gas used plus the effective
+        // refund does not recover pre-refund gas spent. Use the higher of spent gas and the
+        // floor, then apply the 64/63 multiplier for gas forwarding.
+        let optimistic_gas_limit =
+            (res.total_gas_spent.max(res.floor_gas) + CALL_STIPEND_GAS) * 64 / 63;
         if optimistic_gas_limit < highest_gas_limit {
             match execute(optimistic_gas_limit) {
                 Ok(res) => {
@@ -217,6 +211,7 @@ pub trait EstimateCall: Call {
                         &mut lowest_gas_limit,
                     )?;
                 }
+                // Returned state gas can still make gas spent lower than upfront gas.
                 Err(err) if err.is_gas_too_low() => lowest_gas_limit = optimistic_gas_limit,
                 Err(err) => return Err(err),
             }
