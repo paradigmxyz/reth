@@ -551,7 +551,8 @@ fn unpack_static_file<R: Read>(
     if is_regular_file(entry) {
         return write_regular_file(entry, &dest, &root)
     }
-    entry.unpack(dest)?;
+    // Only directories are left. The archive's mode is not applied, see `unpack_entry`.
+    fs::create_dir_all(dest)?;
     Ok(())
 }
 
@@ -652,6 +653,13 @@ fn unpack_entry<R: Read>(
             let Some(dest) = entry_destination_path(entry, target_dir, static_files_dir)?
         {
             write_regular_file(entry, &dest, target_dir)?;
+            Ok(true)
+        } else if (entry.header().entry_type().is_dir() || is_legacy_tar_directory(entry)) &&
+            let Some(dest) = entry_destination_path(entry, target_dir, static_files_dir)?
+        {
+            // `tar` would apply the archive's mode even to an existing directory, so an archive
+            // could make the database directory writable by anyone or unreadable.
+            fs::create_dir_all(dest)?;
             Ok(true)
         } else {
             Ok(entry.unpack_in(target_dir)?)
@@ -1464,6 +1472,50 @@ mod tests {
         .unwrap());
         assert!(target.path().join("db").is_dir());
         assert_eq!(fs::read(target.path().join("db/data")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn directory_entries_keep_existing_permissions() {
+        let mut archive = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_size(0);
+        header.set_mode(0o777);
+        header.set_cksum();
+        archive.append_data(&mut header, "db/", std::io::empty()).unwrap();
+        archive.append_data(&mut header, "static_files/headers/", std::io::empty()).unwrap();
+        let mut legacy = tar::Header::new_old();
+        legacy.set_path("rocksdb/").unwrap();
+        legacy.set_entry_type(tar::EntryType::Regular);
+        legacy.set_size(0);
+        legacy.set_mode(0o777);
+        legacy.set_cksum();
+        archive.append(&legacy, std::io::empty()).unwrap();
+        let tar = zstd::encode_all(archive.into_inner().unwrap().as_slice(), 0).unwrap();
+
+        let target = tempfile::tempdir().unwrap();
+        let static_files = tempfile::tempdir().unwrap();
+        let dirs = [
+            target.path().join("db"),
+            target.path().join("rocksdb"),
+            static_files.path().join("headers"),
+        ];
+        for dir in &dirs {
+            fs::create_dir_all(dir).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        extract_archive_raw(
+            tar.as_slice(),
+            CompressionFormat::Zstd,
+            target.path(),
+            Some(static_files.path()),
+            None,
+        )
+        .unwrap();
+        for dir in &dirs {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", dir.display());
+        }
     }
 
     #[test]
