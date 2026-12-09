@@ -414,6 +414,99 @@ fn import_recovers_across_cancun() {
 }
 
 #[test]
+fn import_unwind_resumes_on_node_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path();
+    write_import_blocks(datadir, 41, |_| {});
+    assert_import(datadir, &[], 41, "41/41 blocks, 143/143 transactions");
+
+    let mut record = None;
+    write_import_blocks(datadir, 44, |block| {
+        if block.header.number == 44 {
+            block.header.state_root[0] ^= 1;
+            record = Some(prefix_record(block, false));
+        }
+    });
+    assert_import(datadir, &["--no-state"], 44, "3/3 blocks, 11/11 transactions");
+    let genesis = Path::new(IMPORT_FIXTURE).join("genesis.json");
+    let chain = genesis.to_str().unwrap();
+    reth_ok(&[
+        "stage",
+        "run",
+        "execution",
+        "--chain",
+        chain,
+        "--datadir",
+        datadir.to_str().unwrap(),
+        "--from=41",
+        "--to=44",
+        "--skip-unwind",
+        "--commit",
+        "--checkpoints",
+    ]);
+
+    // Only Execution advanced beyond the verified state at 41. Reopen after the unwind intent
+    // was committed, before Execution had a chance to rewind.
+    put_import_metadata(datadir, IMPORT_VALID_PREFIX, record.unwrap());
+    let unwind =
+        PipelineUnwind { target: 41, stages: vec!["Execution".into()], bad_block: Some(44) };
+    put_import_metadata(datadir, PIPELINE_UNWIND, serde_json::to_vec(&unwind).unwrap());
+    reth_ok(&[
+        "node",
+        "--chain",
+        chain,
+        "--datadir",
+        datadir.to_str().unwrap(),
+        "--disable-discovery",
+        "--ipcdisable",
+        "--with-unused-ports",
+        "--debug.terminate",
+    ]);
+
+    let db = open_db(datadir.join("db"), DatabaseArguments::test()).unwrap();
+    db.view(|tx| {
+        for stage in ["Headers", "Execution", "MerkleExecute", "Finish"] {
+            assert_eq!(tx.get::<StageCheckpoints>(stage.into()).unwrap().unwrap().block_number, 43);
+        }
+        for key in [PIPELINE_UNWIND, IMPORT_VALID_PREFIX] {
+            assert_eq!(tx.get::<Metadata>(key.into()).unwrap(), None);
+        }
+    })
+    .unwrap();
+    drop(db);
+
+    write_import_blocks(datadir, 44, |_| {});
+    assert_import(datadir, &[], 44, "1/1 blocks, 3/3 transactions");
+}
+
+#[test]
+fn import_retains_pruned_history_for_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path();
+    let config = datadir.join("prune.toml");
+    fs::write(
+        &config,
+        "[stages.execution]
+max_blocks = 1
+[prune.segments]
+account_history = { before = 3 }
+storage_history = { before = 3 }
+",
+    )
+    .unwrap();
+    let flags = ["--config", config.to_str().unwrap()];
+    write_import_blocks(datadir, 3, |block| {
+        if block.header.number == 3 {
+            block.header.gas_used += 1;
+        }
+    });
+    assert_import(datadir, &flags, 2, "2/3 blocks, 8/11 transactions");
+
+    write_import_blocks(datadir, 3, |_| {});
+    assert_import(datadir, &flags, 3, "1/1 blocks, 3/3 transactions");
+}
+
+#[test]
 fn import_repairs_legacy_recovery_mode() {
     let dir = tempfile::tempdir().unwrap();
     let datadir = dir.path();

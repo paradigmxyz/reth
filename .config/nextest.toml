@@ -452,9 +452,11 @@ not (
     test(=import_recovers_across_cancun) or
     test(=import_repairs_legacy_recovery_mode) or
     test(=import_resumes_with_execution_behind) or
+    test(=import_retains_pruned_history_for_replay) or
     test(=import_retains_valid_prefix_on_bad_roots) or
     test(=import_retains_valid_prefix_on_execution_error) or
     test(=import_strict_reports_replay_error) or
+    test(=import_unwind_resumes_on_node_startup) or
     test(=init_applies_static_file_sizes) or
     test(=migrate_v2_and_reopen_at_nonzero_genesis)
   ))

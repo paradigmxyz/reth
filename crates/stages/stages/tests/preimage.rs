@@ -4,7 +4,7 @@ use alloy_consensus::{
     constants::{EMPTY_WITHDRAWALS, ETH_TO_WEI},
     Header, TxEip1559, TxReceipt,
 };
-use alloy_eips::eip1559::INITIAL_BASE_FEE;
+use alloy_eips::{eip1559::INITIAL_BASE_FEE, BlockNumHash};
 use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_primitives::{bytes, keccak256, Address, Bytes, TxKind, B256, U256};
 use reth_chainspec::{
@@ -35,14 +35,14 @@ use reth_primitives_traits::{
     RecoveredBlock, SealedBlock, StorageEntry,
 };
 use reth_provider::{
-    test_utils::create_test_provider_factory_with_chain_spec, BlockNumReader, DBProvider,
-    DatabaseProviderFactory, HashedPostStateProvider, HeaderProvider, OriginalValuesKnown,
-    StateWriter, StoragePath,
+    metadata::ImportRecovery, test_utils::create_test_provider_factory_with_chain_spec,
+    BlockNumReader, DBProvider, DatabaseProviderFactory, HashedPostStateProvider, HeaderProvider,
+    OriginalValuesKnown, StateWriter, StoragePath,
 };
 use reth_prune_types::PruneModes;
 use reth_stages::{
     sets::{ExecutionStages, HashingStages, OnlineStages},
-    stages::{slot_preimages::SlotPreimages, ExecutionStage, FinishStage},
+    stages::{slot_preimages::SlotPreimages, FinishStage},
 };
 use reth_stages_api::{Pipeline, StageSet};
 use reth_static_file::StaticFileProducer;
@@ -167,27 +167,26 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
     drop(provider);
     // Import recovery must restore even the slots that are absent at the Cancun tip but made
     // live again by reverting the selfdestruct.
-    pipeline.replace_stage(
-        ExecutionStage::new_with_executor(
-            EthEvmConfig::new(pipeline_provider_factory.chain_spec()),
-            Arc::new(NoopConsensus::default()),
-        )
-        .with_slot_preimage_recovery(),
-    )?;
     // A snapshot may contain a live slot without any retained plain key.
     let unknown = B256::repeat_byte(0xff);
     let provider = pipeline_provider_factory.database_provider_rw()?;
+    let rejected = provider.sealed_header(2)?.unwrap();
+    let record = ImportRecovery {
+        parent: BlockNumHash::new(1, rejected.parent_hash),
+        rejected: Some(rejected.hash()),
+        no_state: false,
+    };
     provider.tx_ref().put::<tables::HashedStorages>(
         unknown,
         StorageEntry { key: unknown, value: U256::from(1) },
     )?;
     provider.commit()?;
-    let error = pipeline.unwind_state_stages(1, Some(3)).unwrap_err();
+    let error = pipeline.finish_import_prefix(record).await.unwrap_err();
     assert_eq!(error.to_string(), format!("missing pre-Cancun slot preimage for {unknown} after restoring retained storage history"));
     let provider = pipeline_provider_factory.database_provider_rw()?;
     provider.tx_ref().delete::<tables::HashedStorages>(unknown, None)?;
     provider.commit()?;
-    pipeline.unwind_state_stages(1, Some(3))?;
+    pipeline.finish_import_prefix(record).await?;
     assert_preimage_rows(&preimage_path, &expected_slots)?;
     assert_hashed_storage_entries(
         &pipeline_provider_factory.provider()?,

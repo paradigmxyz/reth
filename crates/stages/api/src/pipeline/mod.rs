@@ -2,15 +2,18 @@ mod ctrl;
 mod event;
 pub use crate::pipeline::ctrl::ControlFlow;
 use crate::{PipelineTarget, StageCheckpoint, StageId};
+use alloy_eips::{eip1898::BlockWithParent, BlockNumHash};
 use alloy_primitives::{BlockNumber, B256};
 pub use event::*;
 use futures_util::Future;
 use reth_primitives_traits::constants::BEACON_CONSENSUS_REORG_UNWIND_DEPTH;
 use reth_provider::{
-    providers::ProviderNodeTypes, BlockHashReader, BlockNumReader, ChainStateBlockReader,
-    ChainStateBlockWriter, DBProvider, DatabaseProviderFactory, MetadataProvider, MetadataWriter,
-    PipelineUnwind, ProviderError, ProviderFactory, PruneCheckpointReader, StageCheckpointReader,
-    StageCheckpointWriter, StaticFileProviderFactory, StorageSettingsCache,
+    metadata::{keys::IMPORT_VALID_PREFIX, ImportRecovery},
+    providers::ProviderNodeTypes,
+    BlockHashReader, BlockNumReader, ChainStateBlockReader, ChainStateBlockWriter, DBProvider,
+    DatabaseProviderFactory, MetadataProvider, MetadataWriter, PipelineUnwind, ProviderError,
+    ProviderFactory, PruneCheckpointReader, StageCheckpointReader, StageCheckpointWriter,
+    StaticFileProviderFactory, StorageSettingsCache,
 };
 use reth_prune::PrunerBuilder;
 use reth_static_file::StaticFileProducer;
@@ -133,22 +136,6 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     ) -> &mut dyn Stage<<ProviderFactory<N> as DatabaseProviderFactory>::ProviderRW> {
         &mut self.stages[idx]
     }
-
-    /// Replaces an enabled stage between pipeline passes, keeping its position and persisted
-    /// checkpoint. Returns a missing-stage error if the pipeline does not contain its ID.
-    pub fn replace_stage(
-        &mut self,
-        stage: impl Stage<<ProviderFactory<N> as DatabaseProviderFactory>::ProviderRW> + 'static,
-    ) -> Result<(), PipelineError> {
-        let id = stage.id();
-        let previous = self
-            .stages
-            .iter_mut()
-            .find(|stage| stage.id() == id)
-            .ok_or(PipelineError::MissingStage(id))?;
-        *previous = Box::new(stage);
-        Ok(())
-    }
 }
 
 impl<N: ProviderNodeTypes> Pipeline<N> {
@@ -193,10 +180,57 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 }
             }
 
-            let result = self.run_loop().await;
+            let result = self.run_backfill().await;
             trace!(target: "sync::pipeline", ?target, ?result, "Pipeline finished");
             (self, result)
         })
+    }
+
+    async fn run_backfill(&mut self) -> Result<ControlFlow, PipelineError> {
+        // A node's startup target can still include the header rejected by an interrupted import.
+        if let Some(record) = self.provider_factory.import_recovery()? &&
+            !record.no_state
+        {
+            // The interrupted final unwind may have removed the original candidate parent.
+            self.resume_unwind()?;
+            if !self.has_import_prefix(&record)? {
+                return self.run_loop().await
+            }
+            // A partial pipeline cannot take ownership of checkpoints from a full-state import.
+            for id in StageId::ALL {
+                if !matches!(id, StageId::Era | StageId::PruneSenderRecovery) &&
+                    !self.stages.iter().any(|stage| stage.id() == id)
+                {
+                    return Err(PipelineError::MissingStage(id))
+                }
+            }
+            let earlier = self.finish_import_prefix(record).await?;
+            let bad = earlier.map(|(block, _)| block).or_else(|| {
+                record.rejected.map(|hash| {
+                    Box::new(BlockWithParent::new(
+                        record.parent.hash,
+                        BlockNumHash::new(record.parent.number + 1, hash),
+                    ))
+                })
+            });
+            return Ok(match bad {
+                Some(bad_block) => ControlFlow::Unwind {
+                    target: bad_block.block.number.saturating_sub(1),
+                    bad_block,
+                },
+                None => ControlFlow::Continue { block_number: record.parent.number },
+            })
+        }
+        self.run_loop().await
+    }
+
+    // A different chain may have replaced the rejected block since the import stopped.
+    fn has_import_prefix(&self, record: &ImportRecovery) -> Result<bool, PipelineError> {
+        let provider = self.provider_factory.provider()?;
+        Ok(provider.block_hash(record.parent.number)? == Some(record.parent.hash) &&
+            provider
+                .block_hash(record.parent.number + 1)?
+                .is_none_or(|hash| Some(hash) == record.rejected))
     }
 
     /// Run the pipeline in an infinite loop. Will terminate early if the user has specified
@@ -283,6 +317,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
 
     /// Runs one pass with `target` as its block limit. Returns a rejected block as
     /// [`StageError::Block`] before unwinding so the caller can choose the unwind target.
+    /// Execution retains the changesets written by this pass so the caller can rewind it.
     /// Other unwind requests are handled as in [`Self::run_loop`].
     pub async fn run_to_block(
         &mut self,
@@ -395,44 +430,117 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         bad_block: Option<BlockNumber>,
     ) -> Result<(), PipelineError> {
         self.resume_unwind()?;
-        self.unwind_stages(PipelineUnwind {
-            target: to,
-            stages: self.stages.iter().map(|stage| stage.id().to_string()).collect(),
-            bad_block,
-        })
+        self.unwind_stages(
+            PipelineUnwind {
+                target: to,
+                stages: self.stages.iter().map(|stage| stage.id().to_string()).collect(),
+                bad_block,
+            },
+            false,
+        )
     }
 
-    /// Unwinds the enabled state-dependent stages to `to`, keeping downloaded blocks available
-    /// for replay. As in [`Self::unwind`], `bad_block` identifies the rejected block, if any.
-    pub fn unwind_state_stages(
+    /// Records and verifies the candidate prefix, then unwinds the rejected suffix. Returns
+    /// the first earlier block rejected by replay and its error, if any. The pipeline must have
+    /// the stages selected by the recorded import. If a different chain replaced the prefix,
+    /// clears the record without replaying it.
+    pub async fn finish_import_prefix(
+        &mut self,
+        record: ImportRecovery,
+    ) -> Result<Option<(Box<BlockWithParent>, BlockErrorKind)>, PipelineError> {
+        let provider = self.provider_factory.database_provider_rw()?;
+        provider.write_import_recovery(&record)?;
+        provider.commit()?;
+        self.resume_unwind()?;
+
+        let parent = record.parent.number;
+        let mut earlier = None;
+        if self.has_import_prefix(&record)? {
+            let mut base = parent;
+            if !record.no_state {
+                base = self
+                    .provider_factory
+                    .get_stage_checkpoint(StageId::MerkleExecute)?
+                    .unwrap_or_default()
+                    .block_number
+                    .min(parent);
+                let execution = self
+                    .provider_factory
+                    .get_stage_checkpoint(StageId::Execution)?
+                    .unwrap_or_default()
+                    .block_number;
+                // A retried single-block pass can finish hashing its executed block in place.
+                // Rewind a batch ahead of it without losing ancestors from earlier files.
+                if execution > base.saturating_add(1).min(parent) {
+                    self.unwind_import_stages(base, parent + 1, true)?;
+                }
+            }
+            for height in base..=parent {
+                match self.run_to_block(height).await {
+                    Err(PipelineError::Stage(StageError::Block { block, error })) => {
+                        earlier = Some((block, error));
+                        break
+                    }
+                    Ok(ControlFlow::Unwind { .. }) => return Err(PipelineError::UnexpectedUnwind),
+                    Ok(_) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let bad = earlier.as_ref().map_or(parent + 1, |(block, _)| block.block.number);
+            self.unwind_import_stages(bad.saturating_sub(1), bad, false)?;
+        }
+        let provider = self.provider_factory.database_provider_rw()?;
+        provider.delete_metadata(IMPORT_VALID_PREFIX)?;
+        provider.commit()?;
+        Ok(earlier)
+    }
+
+    // Keep downloaded ancestors while replaying. Once verified, unwind every enabled stage.
+    fn unwind_import_stages(
         &mut self,
         to: BlockNumber,
-        bad_block: Option<BlockNumber>,
+        bad: BlockNumber,
+        state_only: bool,
     ) -> Result<(), PipelineError> {
-        self.resume_unwind()?;
-        self.unwind_stages(PipelineUnwind {
-            target: to,
-            stages: self
-                .stages
-                .iter()
-                .map(|stage| stage.id())
-                .filter(|id| StageId::STATE_REQUIRED.contains(id))
-                .map(|id| id.to_string())
-                .collect(),
-            bad_block,
-        })
+        self.unwind_stages(
+            PipelineUnwind {
+                target: to,
+                stages: self
+                    .stages
+                    .iter()
+                    .map(|stage| stage.id())
+                    .filter(|id| !state_only || StageId::STATE_REQUIRED.contains(id))
+                    .map(|id| id.to_string())
+                    .collect(),
+                bad_block: Some(bad),
+            },
+            true,
+        )
     }
 
     /// Completes a recorded unwind without unwinding stages outside its original scope.
     pub fn resume_unwind(&mut self) -> Result<(), PipelineError> {
         let unwind = self.provider_factory.provider()?.pipeline_unwind()?;
         if let Some(unwind) = unwind {
-            self.unwind_stages(unwind)?;
+            // This intent was validated before it was recorded. Only resume import-specific
+            // work when its owning prefix record is still present.
+            let import = if let Some(bad) = unwind.bad_block {
+                self.provider_factory.import_recovery()?.is_some_and(|record| {
+                    !record.no_state &&
+                        bad.checked_sub(1).is_some_and(|parent| {
+                            (parent == record.parent.number && unwind.target <= parent) ||
+                                (parent < record.parent.number && unwind.target == parent)
+                        })
+                })
+            } else {
+                false
+            };
+            self.unwind_stages(unwind, import)?;
         }
         Ok(())
     }
 
-    fn unwind_stages(&mut self, unwind: PipelineUnwind) -> Result<(), PipelineError> {
+    fn unwind_stages(&mut self, unwind: PipelineUnwind, import: bool) -> Result<(), PipelineError> {
         // Validate the entire scope before committing anything. A different pipeline must not
         // silently clear work belonging to a disabled or custom stage.
         for id in &unwind.stages {
@@ -450,8 +558,10 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         let bad_block = unwind.bad_block;
         let (history_tip, prune_modes, checkpoints) = {
             let provider = self.provider_factory.provider()?;
-            // Downloaded headers can be ahead of the changesets an execution unwind needs.
-            let tip = if unwind.stages.iter().any(|id| id == StageId::Execution.as_str()) &&
+            // Prefix validation retains its reverts. Ordinary execution can prune using the
+            // forward target even when its committed checkpoint is behind the headers.
+            let tip = if import &&
+                unwind.stages.iter().any(|id| id == StageId::Execution.as_str()) &&
                 let Some(checkpoint) = provider.get_stage_checkpoint(StageId::Execution)?
             {
                 checkpoint.block_number
@@ -473,14 +583,17 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             let stage_id = stage.id();
             if unwind.stages.iter().any(|id| id == stage_id.as_str()) {
                 let checkpoint = provider_rw.get_stage_checkpoint(stage_id)?.unwrap_or_default();
-                if checkpoint.block_number > to &&
-                    let Err(err) = stage.validate_unwind(
-                        &provider_rw,
-                        UnwindInput { checkpoint, unwind_to: to, bad_block },
-                    )
-                {
-                    self.event_sender.notify(PipelineEvent::Error { stage_id });
-                    return Err(PipelineError::Stage(StageError::Fatal(Box::new(err))))
+                if checkpoint.block_number > to {
+                    let input = UnwindInput { checkpoint, unwind_to: to, bad_block };
+                    let result = if import {
+                        stage.validate_import_unwind(&provider_rw, input)
+                    } else {
+                        stage.validate_unwind(&provider_rw, input)
+                    };
+                    if let Err(err) = result {
+                        self.event_sender.notify(PipelineEvent::Error { stage_id });
+                        return Err(PipelineError::Stage(StageError::Fatal(Box::new(err))))
+                    }
                 }
             }
         }
@@ -660,7 +773,11 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             }
 
             let stage_started_at = Instant::now();
-            let provider_rw = self.provider_factory.database_provider_rw()?;
+            let mut provider_rw = self.provider_factory.database_provider_rw()?;
+            if return_bad_block && stage_id == StageId::Execution {
+                // A later stage can reject this batch after Execution has committed it.
+                provider_rw.retain_state_history();
+            }
 
             self.event_sender.notify(PipelineEvent::Run {
                 pipeline_stages_progress: PipelineStagesProgress {
@@ -1687,7 +1804,17 @@ mod tests {
                 factory.clone(),
                 StaticFileProducer::new(factory.clone(), PruneModes::default()),
             );
-        pipeline.unwind_state_stages(1, Some(3)).unwrap();
+        assert_matches!(
+            pipeline.unwind(1, Some(3)),
+            Err(PipelineError::UnwindTargetPruned(
+                UnwindTargetPrunedError::TargetBeyondHistoryLimit {
+                    latest_block: 4,
+                    target_block: 1,
+                    ..
+                }
+            ))
+        );
+        pipeline.unwind_import_stages(1, 3, true).unwrap();
 
         let provider = factory.database_provider_rw().unwrap();
         assert_eq!(
@@ -1699,7 +1826,7 @@ mod tests {
             .unwrap();
         provider.commit().unwrap();
         assert_matches!(
-            pipeline.unwind_state_stages(0, Some(2)),
+            pipeline.unwind_import_stages(0, 2, true),
             Err(PipelineError::UnwindTargetPruned(
                 UnwindTargetPrunedError::TargetBelowPrunedHistory {
                     target_block: 0,

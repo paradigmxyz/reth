@@ -1,6 +1,6 @@
 //! Core import functionality without CLI dependencies.
 
-use alloy_eips::{eip1898::BlockWithParent, BlockNumHash};
+use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
 use futures::{FutureExt, StreamExt};
 use reth_config::Config;
@@ -15,17 +15,15 @@ use reth_evm::ConfigureEvm;
 use reth_node_api::BlockTy;
 use reth_node_events::node::NodeEvent;
 use reth_provider::{
-    metadata::keys::IMPORT_VALID_PREFIX, providers::ProviderNodeTypes, BlockBodyIndicesProvider,
-    BlockHashReader, BlockNumReader, DBProvider, DatabaseProviderFactory, HeaderProvider,
-    MetadataProvider, MetadataWriter, ProviderError, ProviderFactory, StageCheckpointReader,
+    metadata::ImportRecovery, providers::ProviderNodeTypes, BlockBodyIndicesProvider,
+    BlockHashReader, BlockNumReader, HeaderProvider, MetadataProvider, ProviderError,
+    ProviderFactory, StageCheckpointReader,
 };
 use reth_prune::PruneModes;
 use reth_stages::{
-    prelude::*, stages::ExecutionStage, BlockErrorKind, ControlFlow, Pipeline, PipelineError,
-    StageError, StageId, StageSet,
+    prelude::*, ControlFlow, Pipeline, PipelineError, StageError, StageId, StageSet,
 };
 use reth_static_file::StaticFileProducer;
-use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Arc};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
@@ -123,23 +121,9 @@ where
             runtime.clone(),
         )
     };
-    let prepare_replay = |pipeline: &mut Pipeline<N>| {
-        pipeline.replace_stage(
-            ExecutionStage::from_config(
-                executor.clone(),
-                consensus.clone(),
-                config.stages.execution,
-                config.stages.execution_external_clean_threshold(),
-            )
-            .with_slot_preimage_recovery(),
-        )
-    };
     let mut stopped_at = None;
     let unwind = provider_factory.pipeline_unwind()?;
-    let mut recovery = provider_factory
-        .get_metadata(IMPORT_VALID_PREFIX)?
-        .map(|bytes| serde_json::from_slice::<ImportRecovery>(&bytes))
-        .transpose()?;
+    let mut recovery = provider_factory.import_recovery()?;
     // Recognize an interrupted import from before prefix replay had its own record.
     let legacy_unwind = unwind.as_ref().filter(|unwind| {
         unwind.bad_block.and_then(|bad| bad.checked_sub(1)) == Some(unwind.target) &&
@@ -178,9 +162,7 @@ where
             record.no_state = false;
         }
         let (mut pipeline, _) = build_pipeline(FileClient::from_blocks([]), record.no_state)?;
-        if let Some((bad, error)) =
-            record.finish(&provider_factory, &mut pipeline, prepare_replay).await?
-        {
+        if let Some((bad, error)) = pipeline.finish_import_prefix(record).await? {
             if import_config.fail_on_invalid_block {
                 return Err(StageError::Block { block: bad, error }.into())
             }
@@ -257,7 +239,7 @@ where
             }
         } else {
             let result = tokio::select! {
-                res = import_chunk(&provider_factory, &mut pipeline, tip.number, import_config.no_state, prepare_replay) => res?,
+                res = import_chunk(&mut pipeline, tip.number, import_config.no_state) => res?,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
@@ -343,11 +325,9 @@ where
 
 /// Runs a chunk and completes the valid prefix if a stage rejects a block.
 async fn import_chunk<N: ProviderNodeTypes>(
-    factory: &ProviderFactory<N>,
     pipeline: &mut Pipeline<N>,
     target: u64,
     no_state: bool,
-    prepare_replay: impl FnOnce(&mut Pipeline<N>) -> Result<(), PipelineError>,
 ) -> eyre::Result<ControlFlow> {
     let block = match pipeline.run_to_block(target).await {
         Err(PipelineError::Stage(StageError::Block { block, .. })) => block,
@@ -358,78 +338,8 @@ async fn import_chunk<N: ProviderNodeTypes>(
         rejected: Some(block.block.hash),
         no_state,
     };
-    let bad_block =
-        record.finish(factory, pipeline, prepare_replay).await?.map_or(block, |(bad, _)| bad);
+    let bad_block = pipeline.finish_import_prefix(record).await?.map_or(block, |(bad, _)| bad);
     Ok(ControlFlow::Unwind { target: bad_block.block.number.saturating_sub(1), bad_block })
-}
-
-/// The candidate prefix and stage selection survive both the rewind and the forward replay.
-#[derive(Serialize, Deserialize)]
-struct ImportRecovery {
-    parent: BlockNumHash,
-    rejected: Option<B256>,
-    no_state: bool,
-}
-
-impl ImportRecovery {
-    async fn finish<N: ProviderNodeTypes>(
-        &self,
-        factory: &ProviderFactory<N>,
-        pipeline: &mut Pipeline<N>,
-        prepare_replay: impl FnOnce(&mut Pipeline<N>) -> Result<(), PipelineError>,
-    ) -> eyre::Result<Option<(Box<BlockWithParent>, BlockErrorKind)>> {
-        let provider = factory.database_provider_rw()?;
-        provider.write_metadata(IMPORT_VALID_PREFIX, serde_json::to_vec(self)?)?;
-        provider.commit()?;
-        if !self.no_state {
-            prepare_replay(pipeline)?;
-        }
-        pipeline.resume_unwind()?;
-
-        let parent = self.parent.number;
-        let mut earlier = None;
-        // A different chain may have replaced the rejected block since the import stopped.
-        if factory.block_hash(parent)? == Some(self.parent.hash) &&
-            factory.block_hash(parent + 1)?.is_none_or(|hash| Some(hash) == self.rejected)
-        {
-            let mut base = parent;
-            if !self.no_state {
-                base = factory
-                    .get_stage_checkpoint(StageId::MerkleExecute)?
-                    .unwrap_or_default()
-                    .block_number
-                    .min(parent);
-                let execution = factory
-                    .get_stage_checkpoint(StageId::Execution)?
-                    .unwrap_or_default()
-                    .block_number;
-                // A retried single-block pass can finish hashing its executed block in place.
-                // Rewind a batch ahead of it without losing ancestors from earlier files.
-                if execution > base.saturating_add(1).min(parent) {
-                    pipeline.unwind_state_stages(base, parent.checked_add(1))?;
-                }
-            }
-            for height in base..=parent {
-                match pipeline.run_to_block(height).await {
-                    Err(PipelineError::Stage(StageError::Block { block, error })) => {
-                        earlier = Some((block, error));
-                        break
-                    }
-                    Ok(ControlFlow::Unwind { .. }) => {
-                        return Err(PipelineError::UnexpectedUnwind.into())
-                    }
-                    Ok(_) => {}
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            let bad = earlier.as_ref().map_or(parent + 1, |(block, _)| block.block.number);
-            pipeline.unwind(bad.saturating_sub(1), Some(bad))?;
-        }
-        let provider = factory.database_provider_rw()?;
-        provider.delete_metadata(IMPORT_VALID_PREFIX)?;
-        provider.commit()?;
-        Ok(earlier)
-    }
 }
 
 /// Builds import pipeline.

@@ -1,7 +1,7 @@
 //! Metadata provider trait for reading and writing node metadata.
 
 use alloc::vec::Vec;
-pub use reth_db_api::models::PipelineUnwind;
+pub use reth_db_api::models::{ImportRecovery, PipelineUnwind};
 use reth_db_api::models::{SnapAttempt, StorageSettings, SNAP_ATTEMPT_VERSION};
 use reth_storage_errors::provider::{ProviderError, ProviderResult};
 
@@ -34,6 +34,13 @@ pub trait MetadataProvider: Send {
     /// stage checkpoints may describe different versions of the state.
     fn pipeline_unwind(&self) -> ProviderResult<Option<PipelineUnwind>> {
         self.get_metadata(keys::PIPELINE_UNWIND)?
+            .map(|bytes| serde_json::from_slice(&bytes).map_err(ProviderError::other))
+            .transpose()
+    }
+
+    /// Returns the pending import, or an error if its durable record is unreadable.
+    fn import_recovery(&self) -> ProviderResult<Option<ImportRecovery>> {
+        self.get_metadata(keys::IMPORT_VALID_PREFIX)?
             .map(|bytes| serde_json::from_slice(&bytes).map_err(ProviderError::other))
             .transpose()
     }
@@ -91,6 +98,14 @@ pub trait MetadataWriter: Send {
             ),
             None => self.delete_metadata(keys::PIPELINE_UNWIND),
         }
+    }
+
+    /// Records the candidate prefix before starting its rewind or replay.
+    fn write_import_recovery(&self, record: &ImportRecovery) -> ProviderResult<()> {
+        self.write_metadata(
+            keys::IMPORT_VALID_PREFIX,
+            serde_json::to_vec(record).map_err(ProviderError::other)?,
+        )
     }
 
     /// Write storage settings for this node
