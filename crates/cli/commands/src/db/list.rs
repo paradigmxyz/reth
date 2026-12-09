@@ -56,7 +56,7 @@ impl Command {
         self,
         tool: &DbTool<NodeTypesWithDBAdapter<N, DatabaseEnv>>,
     ) -> eyre::Result<()> {
-        self.table.view(&ListTableViewer { tool, args: &self })
+        tool.view_table(self.table, &ListTableViewer { tool, args: &self })
     }
 
     /// Generate [`ListFilter`] from command.

@@ -1975,6 +1975,7 @@ where
         );
 
         this.transaction_fetcher.update_metrics();
+        this.blob_fetcher.update_metrics();
 
         // Revisit the fetcher if imports freed capacity after response polling was paused.
         let resume_fetcher =
