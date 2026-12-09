@@ -150,6 +150,8 @@ pub type RethFullAdapter<DB, Types> =
 /// configured by the builder itself during launch. This might change in the future.
 ///
 /// [builder]: https://doc.rust-lang.org/1.0.0/style/ownership/builders.html
+///
+/// [`NodeHandle`]: crate::NodeHandle
 pub struct NodeBuilder<DB, ChainSpec> {
     /// All settings for how the node should be configured.
     config: NodeConfig<ChainSpec>,

@@ -46,6 +46,9 @@ use tracing::trace;
 /// downloading headers and bodies.
 ///
 /// `include_mmd!("docs/mermaid/swarm.mmd`")
+///
+/// [`TcpStream`]: tokio::net::TcpStream
+/// [`StateFetcher`]: crate::fetch::StateFetcher
 #[derive(Debug)]
 #[must_use = "Swarm does nothing unless polled"]
 pub(crate) struct Swarm<N: NetworkPrimitives = EthNetworkPrimitives> {

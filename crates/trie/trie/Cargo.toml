@@ -74,6 +74,7 @@ fuzz = [
 metrics = ["reth-metrics", "dep:metrics"]
 serde = [
     "alloy-primitives/serde",
+    "similar-asserts/serde",
     "alloy-consensus/serde",
     "alloy-trie/serde",
     "alloy-eips/serde",

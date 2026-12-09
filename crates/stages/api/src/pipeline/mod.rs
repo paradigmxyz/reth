@@ -51,7 +51,7 @@ pub type PipelineWithResult<N> = (Pipeline<N>, Result<ControlFlow, PipelineError
 /// tip.
 ///
 /// After the entire pipeline has been run, it will run again unless asked to stop (see
-/// [`Pipeline::set_max_block`]).
+/// [`PipelineBuilder::with_max_block`](crate::PipelineBuilder::with_max_block)).
 ///
 /// `include_mmd!("docs/mermaid/pipeline.mmd`")
 ///
@@ -63,7 +63,7 @@ pub type PipelineWithResult<N> = (Pipeline<N>, Result<ControlFlow, PipelineError
 ///
 /// # Defaults
 ///
-/// The [`DefaultStages`](crate::sets::DefaultStages) are used to fully sync reth.
+/// The `DefaultStages` in `reth-stages` are used to fully sync reth.
 pub struct Pipeline<N: ProviderNodeTypes> {
     /// Provider factory.
     provider_factory: ProviderFactory<N>,

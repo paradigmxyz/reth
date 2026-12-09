@@ -34,6 +34,5 @@ tokio = { workspace = true, features = ["time"] }
 serde_json.workspace = true
 tracing.workspace = true
 
-
 [features]
 fuzz = ["reth-concurrency/fuzz"]
