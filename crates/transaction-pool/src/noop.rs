@@ -18,7 +18,7 @@ use crate::{
 use alloy_eips::{
     eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M,
     eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
-    eip7594::{BlobCellMask, BlobTransactionCellSidecar, BlobTransactionSidecarVariant},
+    eip7594::{BlobCellMask, BlobTransactionSidecarVariant},
 };
 use alloy_primitives::{map::AddressSet, Address, TxHash, B256, U256};
 use reth_eth_wire_types::HandleMempoolData;
@@ -412,10 +412,6 @@ impl<T: EthPoolTransaction> TransactionPool for NoopTransactionPool<T> {
 
     fn blob_store(&self) -> Box<dyn BlobStore> {
         Box::new(NoopBlobStore)
-    }
-
-    fn add_sample_cells(&self, _hash: TxHash, _cells: BlobTransactionCellSidecar) -> bool {
-        false
     }
 }
 
