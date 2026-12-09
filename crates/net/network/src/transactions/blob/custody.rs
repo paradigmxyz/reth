@@ -43,13 +43,12 @@ where
             };
             let pool = pool.clone();
             let stored = tokio::task::spawn_blocking(move || store_cells(&pool, reply));
-            for SampleCells { hash, columns, added } in stored.await.unwrap_or_default() {
+            for SampleCells { hash, columns, added, pooled } in stored.await.unwrap_or_default() {
                 if added {
                     gained.insert(hash);
                 }
-                // A short reply has the next peer asked, unless the pool took nothing because
-                // the sample left it.
-                if !added || delta.is_subset_of(columns) {
+                // A short reply has the next peer asked, unless the sample left the pool.
+                if !pooled || delta.is_subset_of(columns) {
                     samples.remove(&hash);
                 }
             }
@@ -67,8 +66,10 @@ struct SampleCells {
     hash: B256,
     // The columns its cells passed the check for.
     columns: BlobCellMask,
-    // Whether the pool took them, which it doesn't once the sample left.
+    // Whether the pool took them, which it doesn't once the sample left or if it had them.
     added: bool,
+    // Whether the sample is still pooled.
+    pooled: bool,
 }
 
 // Checks the cells of `reply` against the stored samples' proofs and adds them to the samples.
@@ -92,7 +93,8 @@ fn store_cells<P: TransactionPool>(pool: &P, reply: Cells) -> Vec<SampleCells> {
             )?;
             let versioned_hashes = stored.versioned_hashes().collect::<Vec<_>>();
             cells.validate(&versioned_hashes, settings).ok()?;
-            Some(SampleCells { hash, columns: mask, added: pool.add_sample_cells(hash, cells) })
+            let added = pool.add_sample_cells(hash, cells);
+            Some(SampleCells { hash, columns: mask, added, pooled: pool.contains(&hash) })
         })
         .collect()
 }
@@ -189,7 +191,11 @@ mod tests {
     async fn pooled_samples_store_the_delta_columns() {
         let pool = sample_pool();
         let kept = BlobCellMask::from_bits(0b1111 << 70);
-        let (first, first_cells) = add_sample(&pool, 0, kept, true).await;
+        // The gained columns lie on both sides of the kept ones, so the cells merge in order.
+        let gained = BlobCellMask::from_bits(1 << 69 | 1 << 80);
+        let low = gained.first(1);
+        // The first sample already holds a gained column, as after the custody contracted.
+        let (first, first_cells) = add_sample(&pool, 0, kept.union(low), true).await;
         let (second, second_cells) = add_sample(&pool, 1, kept, true).await;
         let (closed, _) = peer();
         let (invalid, mut invalid_rx) = peer();
@@ -197,8 +203,6 @@ mod tests {
         let (short, mut short_rx) = peer();
         let (rest, mut rest_rx) = peer();
         let (unused, mut unused_rx) = peer();
-        // The gained columns lie on both sides of the kept ones, so the cells merge in order.
-        let gained = BlobCellMask::from_bits(1 << 69 | 1 << 80);
         let both = [first, second];
         let providers = [closed, invalid, silent, short, rest, unused]
             .map(|peer| (peer, both.to_vec()))
@@ -211,12 +215,12 @@ mod tests {
         ));
 
         // Both samples share each request. A closed peer, cells failing the check and a peer that
-        // doesn't answer have the next peer asked, and so does a short reply.
+        // doesn't answer have the next peer asked, and so does a short reply, even one bringing
+        // only a column the sample has.
         let samples = [(first, &first_cells), (second, &second_cells)];
         let response = next_request(&mut invalid_rx, &both, gained).await;
         response.send(reply(&samples, gained, BlobCellMask::from_bits(0b11))).unwrap();
         let _unanswered = next_request(&mut silent_rx, &both, gained).await;
-        let low = gained.first(1);
         let response = next_request(&mut short_rx, &both, gained).await;
         response.send(reply(&samples, low, low)).unwrap();
         let response = next_request(&mut rest_rx, &both, gained).await;
