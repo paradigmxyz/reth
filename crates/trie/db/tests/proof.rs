@@ -8,17 +8,11 @@ use reth_primitives_traits::Account;
 use reth_provider::test_utils::{create_test_provider_factory, insert_genesis};
 use reth_storage_api::StorageSettingsCache;
 use reth_trie::{proof_v2::MultiProofCalculator, AccountProof, Nibbles, StorageProof};
-use reth_trie_db::{DatabaseHashedCursorFactory, DatabaseProof, DatabaseTrieCursorFactory};
+use reth_trie_db::{DatabaseHashedCursorFactory, DatabaseTrieCursorFactory};
 use std::{
     str::FromStr,
     sync::{Arc, LazyLock},
 };
-
-type DbProof<'a, TX, A> = MultiProofCalculator<
-    'a,
-    DatabaseTrieCursorFactory<&'a TX, A>,
-    DatabaseHashedCursorFactory<&'a TX>,
->;
 
 /*
     World State (sampled from <https://ethereum.stackexchange.com/questions/268/ethereum-block-architecture/6413#6413>)
@@ -94,7 +88,12 @@ fn testspec_proofs() {
     reth_trie_db::with_adapter!(provider, |A| {
         for (target, expected_proof) in data {
             let target = Address::from_str(target).unwrap();
-            let mut proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
+            let mut proof = MultiProofCalculator::new(
+                DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+                DatabaseHashedCursorFactory::new(provider.tx_ref()),
+                Default::default(),
+                Default::default(),
+            );
             let account_proof = proof.account_proof(target, &[]).unwrap();
             similar_asserts::assert_eq!(
                 account_proof.proof,
@@ -117,7 +116,12 @@ fn testspec_empty_storage_proof() {
 
     let provider = factory.provider().unwrap();
     reth_trie_db::with_adapter!(provider, |A| {
-        let mut proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
+        let mut proof = MultiProofCalculator::new(
+            DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+            DatabaseHashedCursorFactory::new(provider.tx_ref()),
+            Default::default(),
+            Default::default(),
+        );
         let account_proof = proof.account_proof(target, &slots).unwrap();
         assert_eq!(account_proof.storage_root, EMPTY_ROOT_HASH, "expected empty storage root");
 
@@ -150,7 +154,12 @@ fn empty_state_trie_account_proof() {
 
     let provider = factory.provider().unwrap();
     reth_trie_db::with_adapter!(provider, |A| {
-        let mut proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
+        let mut proof = MultiProofCalculator::new(
+            DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+            DatabaseHashedCursorFactory::new(provider.tx_ref()),
+            Default::default(),
+            Default::default(),
+        );
         let account_proof = proof.account_proof(target, &[]).unwrap();
         assert_eq!(account_proof.info, None, "absent account should have no info");
         assert_eq!(account_proof.storage_root, EMPTY_ROOT_HASH);
@@ -185,7 +194,12 @@ fn mainnet_genesis_account_proof() {
 
     let provider = factory.provider().unwrap();
     reth_trie_db::with_adapter!(provider, |A| {
-        let mut proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
+        let mut proof = MultiProofCalculator::new(
+            DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+            DatabaseHashedCursorFactory::new(provider.tx_ref()),
+            Default::default(),
+            Default::default(),
+        );
         let account_proof = proof.account_proof(target, &[]).unwrap();
         similar_asserts::assert_eq!(account_proof.proof, expected_account_proof);
         assert_eq!(account_proof.verify(root), Ok(()));
@@ -211,7 +225,12 @@ fn mainnet_genesis_account_proof_nonexistent() {
 
     let provider = factory.provider().unwrap();
     reth_trie_db::with_adapter!(provider, |A| {
-        let mut proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
+        let mut proof = MultiProofCalculator::new(
+            DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+            DatabaseHashedCursorFactory::new(provider.tx_ref()),
+            Default::default(),
+            Default::default(),
+        );
         let account_proof = proof.account_proof(target, &[]).unwrap();
         similar_asserts::assert_eq!(account_proof.proof, expected_account_proof);
         assert_eq!(account_proof.verify(root), Ok(()));
@@ -300,7 +319,12 @@ fn holesky_deposit_contract_proof() {
 
     let provider = factory.provider().unwrap();
     reth_trie_db::with_adapter!(provider, |A| {
-        let mut proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
+        let mut proof = MultiProofCalculator::new(
+            DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+            DatabaseHashedCursorFactory::new(provider.tx_ref()),
+            Default::default(),
+            Default::default(),
+        );
         let account_proof = proof.account_proof(target, &slots).unwrap();
         similar_asserts::assert_eq!(account_proof, expected);
         assert_eq!(account_proof.verify(root), Ok(()));
@@ -323,9 +347,14 @@ fn extension_only_genesis_account_proof() {
 
     let provider = factory.provider().unwrap();
     reth_trie_db::with_adapter!(provider, |A| {
-        let proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref())
-            .account_proof(target, &[])
-            .unwrap();
+        let proof = MultiProofCalculator::new(
+            DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+            DatabaseHashedCursorFactory::new(provider.tx_ref()),
+            Default::default(),
+            Default::default(),
+        )
+        .account_proof(target, &[])
+        .unwrap();
         let account = proof.info.as_ref().unwrap();
         assert_eq!(account.extension, extension);
         assert!(!account.is_empty());
@@ -342,9 +371,14 @@ fn extension_only_genesis_account_proof() {
         assert!(AccountProof::from_eip1186_proof(tampered).verify(root).is_err());
 
         let absent = Address::with_last_byte(2);
-        let proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref())
-            .account_proof(absent, &[])
-            .unwrap();
+        let proof = MultiProofCalculator::new(
+            DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+            DatabaseHashedCursorFactory::new(provider.tx_ref()),
+            Default::default(),
+            Default::default(),
+        )
+        .account_proof(absent, &[])
+        .unwrap();
         let restored = AccountProof::from_eip1186_proof(proof.into_eip1186_response(Vec::new()));
         assert!(restored.info.is_none());
         assert_eq!(restored.verify(root), Ok(()));

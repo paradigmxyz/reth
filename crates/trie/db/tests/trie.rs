@@ -31,17 +31,13 @@ use reth_trie::{
     triehash::KeccakHasher,
     updates::StorageTrieUpdates,
     BranchNodeCompact, HashBuilder, IntermediateStateRootState, Nibbles, StateRoot,
-    StateRootProgress, StorageRoot, TrieMask,
+    StateRootProgress, TrieMask,
 };
-use reth_trie_db::{
-    DatabaseHashedCursorFactory, DatabaseStateRoot, DatabaseStorageRoot, DatabaseTrieCursorFactory,
-};
+use reth_trie_db::{DatabaseHashedCursorFactory, DatabaseStateRoot, DatabaseTrieCursorFactory};
 use std::{collections::BTreeMap, ops::Mul, str::FromStr, sync::Arc};
 
 type DbStateRoot<'a, TX, A> =
     StateRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
-type DbStorageRoot<'a, TX, A> =
-    StorageRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
 
 fn insert_account(
     tx: &impl DbTxMut,
@@ -80,9 +76,7 @@ fn incremental_vs_full_root(inputs: &[&str], modified: &str) {
     reth_trie_db::with_adapter!(tx, |A| {
         // Generate the intermediate nodes on the receiving end of the channel
         let (_, _, trie_updates) =
-            DbStorageRoot::<_, A>::from_tx_hashed(tx.tx_ref(), hashed_address)
-                .root_with_updates()
-                .unwrap();
+            common::storage_root::<_, A>(tx.tx_ref(), hashed_address).root_with_updates().unwrap();
 
         // 1. Some state transition happens, update the hashed storage to the new value
         let modified_key = B256::from_str(modified).unwrap();
@@ -96,7 +90,7 @@ fn incremental_vs_full_root(inputs: &[&str], modified: &str) {
             .unwrap();
 
         // 2. Calculate full merkle root
-        let loader = DbStorageRoot::<_, A>::from_tx_hashed(tx.tx_ref(), hashed_address);
+        let loader = common::storage_root::<_, A>(tx.tx_ref(), hashed_address);
         let modified_root = loader.root().unwrap();
 
         // Update the intermediate roots table so that we can run the incremental verification
@@ -109,7 +103,7 @@ fn incremental_vs_full_root(inputs: &[&str], modified: &str) {
         // 3. Calculate the incremental root
         let mut storage_changes = PrefixSetMut::default();
         storage_changes.insert(Nibbles::unpack(modified_key));
-        let loader = DbStorageRoot::<_, A>::from_tx_hashed(tx.tx_ref(), hashed_address)
+        let loader = common::storage_root::<_, A>(tx.tx_ref(), hashed_address)
             .with_prefix_set(storage_changes.freeze());
         let incremental_root = loader.root().unwrap();
 
@@ -151,7 +145,7 @@ fn arbitrary_storage_root() {
 
         let tx =  factory.provider_rw().unwrap();
         reth_trie_db::with_adapter!(tx, |A| {
-            let got = DbStorageRoot::<_, A>::from_tx(tx.tx_ref(), address).root().unwrap();
+            let got = common::storage_root::<_, A>(tx.tx_ref(), keccak256(address)).root().unwrap();
             let expected = storage_root(storage.into_iter());
             assert_eq!(expected, got);
         });
@@ -210,8 +204,9 @@ fn test_empty_storage_root() {
 
     let tx = factory.provider_rw().unwrap();
     reth_trie_db::with_adapter!(tx, |A| {
-        let (got, walked, updates) =
-            DbStorageRoot::<_, A>::from_tx(tx.tx_ref(), address).root_with_updates().unwrap();
+        let (got, walked, updates) = common::storage_root::<_, A>(tx.tx_ref(), keccak256(address))
+            .root_with_updates()
+            .unwrap();
         assert_eq!(got, EMPTY_ROOT_HASH);
         assert_eq!(walked, 0);
         assert_eq!(updates, StorageTrieUpdates::default());
@@ -243,9 +238,7 @@ fn cleared_storage_emits_node_removals() {
     }
 
     let (_, _, initial_updates) = reth_trie_db::with_adapter!(tx, |A| {
-        DbStorageRoot::<_, A>::from_tx_hashed(tx.tx_ref(), hashed_address)
-            .root_with_updates()
-            .unwrap()
+        common::storage_root::<_, A>(tx.tx_ref(), hashed_address).root_with_updates().unwrap()
     });
     assert!(!initial_updates.storage_nodes_ref().is_empty());
     tx.write_storage_trie_updates_sorted(core::iter::once((
@@ -267,7 +260,7 @@ fn cleared_storage_emits_node_removals() {
     drop(hashed_storage_cursor);
 
     reth_trie_db::with_adapter!(tx, |A| {
-        let (root, _, updates) = DbStorageRoot::<_, A>::from_tx_hashed(tx.tx_ref(), hashed_address)
+        let (root, _, updates) = common::storage_root::<_, A>(tx.tx_ref(), hashed_address)
             .with_prefix_set(prefix_set.freeze())
             .root_with_updates()
             .unwrap();
@@ -304,10 +297,7 @@ fn destroyed_account_storage_emits_node_removals() {
     tx.write_trie_updates(initial_updates).unwrap();
 
     let initial_storage_updates = reth_trie_db::with_adapter!(tx, |A| {
-        DbStorageRoot::<_, A>::from_tx_hashed(tx.tx_ref(), hashed_address)
-            .root_with_updates()
-            .unwrap()
-            .2
+        common::storage_root::<_, A>(tx.tx_ref(), hashed_address).root_with_updates().unwrap().2
     });
     let mut expected_removed_nodes: Vec<_> =
         initial_storage_updates.storage_nodes_ref().keys().copied().collect();
@@ -383,7 +373,7 @@ fn test_storage_root() {
 
     let tx = factory.provider_rw().unwrap();
     reth_trie_db::with_adapter!(tx, |A| {
-        let got = DbStorageRoot::<_, A>::from_tx(tx.tx_ref(), address).root().unwrap();
+        let got = common::storage_root::<_, A>(tx.tx_ref(), keccak256(address)).root().unwrap();
         assert_eq!(storage_root(storage.into_iter()), got);
     });
 }
@@ -499,7 +489,7 @@ fn storage_root_regression() {
 
     reth_trie_db::with_adapter!(tx, |A| {
         let account3_storage_root =
-            DbStorageRoot::<_, A>::from_tx(tx.tx_ref(), address3).root().unwrap();
+            common::storage_root::<_, A>(tx.tx_ref(), keccak256(address3)).root().unwrap();
         let expected_root = storage_root_prehashed(storage);
         assert_eq!(expected_root, account3_storage_root);
     });
@@ -565,7 +555,7 @@ fn account_and_storage_trie() {
         hashed_storage_cursor.upsert(key3, &StorageEntry { key: hashed_slot, value }).unwrap();
     }
     let account3_storage_root = reth_trie_db::with_adapter!(tx, |A| {
-        DbStorageRoot::<_, A>::from_tx(tx.tx_ref(), address3).root().unwrap()
+        common::storage_root::<_, A>(tx.tx_ref(), keccak256(address3)).root().unwrap()
     });
     hash_builder
         .add_leaf(Nibbles::unpack(key3), &encode_account(&account3, Some(account3_storage_root)));
@@ -879,9 +869,8 @@ fn storage_trie_around_extension_node() {
     let (expected_root, expected_updates) = extension_node_storage_trie(&tx, hashed_address);
 
     reth_trie_db::with_adapter!(tx, |A| {
-        let (got, _, updates) = DbStorageRoot::<_, A>::from_tx_hashed(tx.tx_ref(), hashed_address)
-            .root_with_updates()
-            .unwrap();
+        let (got, _, updates) =
+            common::storage_root::<_, A>(tx.tx_ref(), hashed_address).root_with_updates().unwrap();
         assert_eq!(expected_root, got);
         assert_eq!(expected_updates, updates);
         assert_trie_updates(updates.storage_nodes_ref());
@@ -958,3 +947,5 @@ fn assert_trie_updates(account_updates: &HashMap<Nibbles, BranchNodeCompact>) {
     assert_eq!(node.root_hash, None);
     assert_eq!(node.hashes.len(), 1);
 }
+
+mod common;

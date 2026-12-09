@@ -10,23 +10,12 @@ use reth_provider::{test_utils::create_test_provider_factory, HashingWriter};
 use reth_storage_api::StorageSettingsCache;
 use reth_trie::{
     proof_v2::MultiProofCalculator, witness::TrieWitness, ExecutionWitnessMode, HashedPostState,
-    HashedStorage, LeafNode, MultiProofTargetsV2, Nibbles, ProofV2Target, StateRoot, StorageRoot,
-    TrieNode,
+    HashedStorage, LeafNode, MultiProofTargetsV2, Nibbles, ProofV2Target, StateRoot, TrieNode,
 };
-use reth_trie_db::{
-    DatabaseHashedCursorFactory, DatabaseProof, DatabaseStateRoot, DatabaseStorageRoot,
-    DatabaseTrieCursorFactory,
-};
+use reth_trie_db::{DatabaseHashedCursorFactory, DatabaseStateRoot, DatabaseTrieCursorFactory};
 
 type DbStateRoot<'a, TX, A> =
     StateRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
-type DbStorageRoot<'a, TX, A> =
-    StorageRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
-type DbProof<'a, TX, A> = MultiProofCalculator<
-    'a,
-    DatabaseTrieCursorFactory<&'a TX, A>,
-    DatabaseHashedCursorFactory<&'a TX>,
->;
 #[test]
 fn includes_empty_node_preimage() {
     let factory = create_test_provider_factory();
@@ -68,7 +57,12 @@ fn includes_empty_node_preimage() {
         provider.insert_account_for_hashing([(address, Some(Account::default()))]).unwrap();
 
         let state_root = DbStateRoot::<_, A>::from_tx(provider.tx_ref()).root().unwrap();
-        let mut proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
+        let mut proof = MultiProofCalculator::new(
+            DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+            DatabaseHashedCursorFactory::new(provider.tx_ref()),
+            Default::default(),
+            Default::default(),
+        );
         let multiproof = proof
             .multiproof(MultiProofTargetsV2 {
                 account_targets: vec![ProofV2Target::new(hashed_address)],
@@ -141,7 +135,12 @@ fn includes_nodes_for_destroyed_storage_nodes() {
 
     reth_trie_db::with_adapter!(provider, |A| {
         let state_root = DbStateRoot::<_, A>::from_tx(provider.tx_ref()).root().unwrap();
-        let mut proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
+        let mut proof = MultiProofCalculator::new(
+            DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+            DatabaseHashedCursorFactory::new(provider.tx_ref()),
+            Default::default(),
+            Default::default(),
+        );
         let multiproof = proof
             .multiproof(MultiProofTargetsV2 {
                 account_targets: vec![ProofV2Target::new(hashed_address)],
@@ -204,7 +203,12 @@ fn correctly_decodes_branch_node_values() {
 
     reth_trie_db::with_adapter!(provider, |A| {
         let state_root = DbStateRoot::<_, A>::from_tx(provider.tx_ref()).root().unwrap();
-        let mut proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
+        let mut proof = MultiProofCalculator::new(
+            DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+            DatabaseHashedCursorFactory::new(provider.tx_ref()),
+            Default::default(),
+            Default::default(),
+        );
         let multiproof = proof
             .multiproof(MultiProofTargetsV2 {
                 account_targets: vec![ProofV2Target::new(hashed_address)],
@@ -268,8 +272,13 @@ fn skips_storage_root_node_for_account_only_changes_in_canonical_mode() {
     reth_trie_db::with_adapter!(provider, |A| {
         let state_root = DbStateRoot::<_, A>::from_tx(provider.tx_ref()).root().unwrap();
         let storage_root =
-            DbStorageRoot::<_, A>::from_tx(provider.tx_ref(), address).root().unwrap();
-        let mut proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
+            common::storage_root::<_, A>(provider.tx_ref(), keccak256(address)).root().unwrap();
+        let mut proof = MultiProofCalculator::new(
+            DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+            DatabaseHashedCursorFactory::new(provider.tx_ref()),
+            Default::default(),
+            Default::default(),
+        );
         let multiproof = proof
             .multiproof(MultiProofTargetsV2 {
                 account_targets: vec![ProofV2Target::new(hashed_address)],
@@ -361,7 +370,12 @@ fn canonical_mode_handles_mixed_storage_inserts_and_removals() {
 
     reth_trie_db::with_adapter!(provider, |A| {
         let state_root = DbStateRoot::<_, A>::from_tx(provider.tx_ref()).root().unwrap();
-        let mut proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
+        let mut proof = MultiProofCalculator::new(
+            DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+            DatabaseHashedCursorFactory::new(provider.tx_ref()),
+            Default::default(),
+            Default::default(),
+        );
         let initial_multiproof = proof
             .multiproof(MultiProofTargetsV2 {
                 account_targets: vec![ProofV2Target::new(hashed_address)],
@@ -416,3 +430,5 @@ fn canonical_mode_handles_mixed_storage_inserts_and_removals() {
         assert!(canonical_witness.iter().all(|(_, node)| node.as_ref() != [EMPTY_STRING_CODE]));
     });
 }
+
+mod common;

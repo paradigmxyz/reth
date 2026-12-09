@@ -22,7 +22,7 @@ use reth_trie::{
 ///
 /// The provider streams the changesets of the range. Addresses and storage slots are deduplicated
 /// across blocks before they are hashed.
-pub fn load_prefix_sets_with_provider<Provider>(
+pub(crate) fn load_prefix_sets_with_provider<Provider>(
     provider: &Provider,
     range: RangeInclusive<BlockNumber>,
 ) -> Result<TriePrefixSets, ProviderError>
