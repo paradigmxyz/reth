@@ -1869,8 +1869,12 @@ where
                     // Peers sending invalid cells must be disconnected, see
                     // <https://github.com/ethereum/devp2p/blob/master/caps/eth.md#cells-0x15>, but
                     // only a body's sender failing its own proofs is certainly at fault.
-                    Err(peer_id) => {
+                    Err((peer_id, true)) => {
                         this.disconnect_for_breach(peer_id, ReputationChangeKind::BadTransactions)
+                    }
+                    // A session opened since didn't send them, so it stays.
+                    Err((peer_id, false)) => {
+                        this.report_peer(peer_id, ReputationChangeKind::BadTransactions)
                     }
                 }
             }
@@ -2958,6 +2962,8 @@ mod tests {
             network.try_recv_handle_message(),
             Ok(NetworkHandleMessage::DisconnectSession(_, DisconnectReason::ProtocolBreach))
         ));
+        // The other providers sent no cells, so they stay.
+        assert!(ids[1..].iter().all(|id| manager.peers.contains_key(id)));
         response.send(Ok(PooledTransactions(vec![body]))).unwrap();
         poll_once(&mut manager).await;
         // The cells come from a provider that wasn't excluded, and the transaction is imported.
