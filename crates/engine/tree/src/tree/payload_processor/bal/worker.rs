@@ -1,4 +1,5 @@
 use super::BalExecutionError;
+use alloy_consensus::Transaction;
 use alloy_eip7928::BlockAccessIndex;
 use alloy_primitives::{Address, B256, U256};
 use evm2::{bytecode::Bytecode, evm::AccountInfo, AnyError};
@@ -10,11 +11,10 @@ use reth_evm::{
     BlockExecutionError, BlockExecutor, BlockExecutorFactory, BlockExecutorFor,
     BlockValidationError, ConfigureEvm, Database, EvmEnvFor, ExecutableTxFor, ExecutionCtxFor,
 };
-use reth_primitives_traits::TxTy;
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum BalWorkerError<Tx> {
+pub(super) enum BalWorkerError {
     /// Worker state or provider setup failed.
     #[error("BAL worker setup failed: {0}")]
     Setup(#[source] BalExecutionError),
@@ -32,16 +32,16 @@ pub(super) enum BalWorkerError<Tx> {
     Execution {
         /// Index of the transaction that failed.
         tx_index: usize,
-        /// Transaction whose gas reservations must be checked in block order.
-        transaction: Tx,
+        /// Gas limit of the transaction that failed.
+        tx_gas_limit: u64,
         /// The underlying execution error.
         #[source]
         source: BlockExecutionError,
     },
 }
 
-impl<Tx> From<BalWorkerError<Tx>> for BalExecutionError {
-    fn from(err: BalWorkerError<Tx>) -> Self {
+impl From<BalWorkerError> for BalExecutionError {
+    fn from(err: BalWorkerError) -> Self {
         match err {
             BalWorkerError::Setup(err) => err,
             BalWorkerError::Transaction { source, .. } => {
@@ -52,22 +52,18 @@ impl<Tx> From<BalWorkerError<Tx>> for BalExecutionError {
     }
 }
 
-pub(super) struct BalWorkerOutput<R, Tx> {
+pub(super) struct BalWorkerOutput<R> {
     pub(super) index: usize,
     pub(super) signer: Address,
-    pub(super) transaction: Tx,
+    pub(super) tx_gas_limit: u64,
     pub(super) result: R,
 }
 
 type WorkerExecutorResult<'a, Cfg> =
     <BlockExecutorFor<'a, Cfg> as BlockExecutor>::TransactionResultWithState;
 
-type WorkerResultSender<'a, Cfg> = Sender<
-    Result<
-        BalWorkerOutput<WorkerExecutorResult<'a, Cfg>, TxTy<<Cfg as ConfigureEvm>::Primitives>>,
-        BalWorkerError<TxTy<<Cfg as ConfigureEvm>::Primitives>>,
-    >,
->;
+type WorkerResultSender<'a, Cfg> =
+    Sender<Result<BalWorkerOutput<WorkerExecutorResult<'a, Cfg>>, BalWorkerError>>;
 
 #[expect(clippy::too_many_arguments)]
 pub(super) fn spawn_worker<'scope, Evm, Tx, Err, DB, MakeDb>(
@@ -88,7 +84,7 @@ pub(super) fn spawn_worker<'scope, Evm, Tx, Err, DB, MakeDb>(
     MakeDb: Fn(bool) -> Result<DB, BalExecutionError> + Sync + 'scope,
 {
     scope.spawn(move |_| {
-        let worker_result = (|| -> Result<(), BalWorkerError<TxTy<Evm::Primitives>>> {
+        let worker_result = (|| -> Result<(), BalWorkerError> {
             // Keep the cache-filling database across executor resets so a speculative failure
             // cannot introduce an unindexed provider setup error ahead of its ordered verdict.
             let database = Rc::new(RefCell::new(make_db(true).map_err(BalWorkerError::Setup)?));
@@ -121,16 +117,16 @@ pub(super) fn spawn_worker<'scope, Evm, Tx, Err, DB, MakeDb>(
                         }
                     };
                     let signer = *tx.signer();
-                    let transaction = tx.tx().clone();
+                    let tx_gas_limit = tx.tx().gas_limit();
 
                     executor
                         .set_block_access_index(BlockAccessIndex::from_tx_index(tx_index as u64));
                     let message = match executor.execute_transaction_without_commit(tx) {
                         Ok(result) => {
-                            Ok(BalWorkerOutput { index: tx_index, signer, transaction, result })
+                            Ok(BalWorkerOutput { index: tx_index, signer, tx_gas_limit, result })
                         }
                         Err(source) => {
-                            Err(BalWorkerError::Execution { tx_index, transaction, source })
+                            Err(BalWorkerError::Execution { tx_index, tx_gas_limit, source })
                         }
                     };
                     let failed = message.is_err();
