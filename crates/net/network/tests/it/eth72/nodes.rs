@@ -172,7 +172,10 @@ async fn late_eth71_peer_gets_blob_sidecar_rebuilt_by_eth72_relay() {
     let (tx, full) = funded_blob_tx(&provider, 2);
     let hash = *tx.hash();
     source.pool().unwrap().add_external_transaction(tx).await.unwrap();
-    wait_for_blobs(relay, hash, &full).await;
+    // Reading the relay's blobs would rebuild and cache them before the sink asks, and eth/72
+    // imports blob transactions only once their cells arrived.
+    let relay_pool = relay.pool().unwrap();
+    poll_until("the relayed blob tx", async || relay_pool.contains(&hash).then_some(())).await;
 
     source.network().remove_peer(*relay.peer_id(), PeerKind::Static);
     let (disconnected, _) = timeout(event_timeout, relay_events.next_session_closed())
