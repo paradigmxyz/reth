@@ -34,7 +34,8 @@ const RLP_ENCODE_BUF_SIZE: usize = 1024;
 /// recalculated.
 ///
 /// The calculator:
-/// - Accepts proof targets in any order and sorts them in place by parent context, then key.
+/// - Accepts proof targets in any order and sorts them in place by parent context, then depth-first
+///   post-order.
 /// - Returns proof nodes in depth-first post-order (children before parents).
 /// - Automatically resets after each calculation
 /// - Re-uses cursors from one calculation to the next
@@ -1854,7 +1855,10 @@ mod tests {
         witness::TrieWitness,
         ExecutionWitnessMode,
     };
-    use alloy_primitives::map::{B256Map, B256Set};
+    use alloy_primitives::{
+        map::{B256Map, B256Set},
+        Bytes,
+    };
     use alloy_rlp::Decodable;
     use alloy_trie::proof::AddedRemovedKeys;
     use itertools::Itertools;
@@ -3635,14 +3639,36 @@ mod tests {
                 3,
             ),
         ] {
+            let earlier = B256::right_padding_from(&[0x10]);
             let harness = ProofTestHarness::new(BTreeMap::from([
+                (earlier, U256::MAX),
                 (slot_a, U256::MAX),
                 (slot_b, U256::MAX - U256::ONE),
             ]));
             let path = Nibbles::unpack(slot_a).slice(..depth);
             for keys in [vec![], vec![slot_a], vec![slot_b], vec![slot_a, slot_b]] {
-                let mut targets = vec![ProofV2Target::from_path(path)];
+                let mut targets = vec![ProofV2Target::new(earlier), ProofV2Target::from_path(path)];
                 targets.extend(keys.into_iter().map(ProofV2Target::new));
+                let (nodes, _) = harness.proof_v2(&mut targets);
+                for key in targets.iter().filter(|target| target.key_nibbles.len() == 64) {
+                    let mut proof = nodes
+                        .iter()
+                        .filter(|node| key.key_nibbles.starts_with(&node.path))
+                        .collect::<Vec<_>>();
+                    proof.sort_unstable_by_key(|node| node.path.len());
+                    let proof = proof
+                        .into_iter()
+                        .map(|node| alloy_rlp::encode(&node.node).into())
+                        .collect::<Vec<Bytes>>();
+                    let value = if key.key() == slot_b { U256::MAX - U256::ONE } else { U256::MAX };
+                    alloy_trie::proof::verify_proof(
+                        harness.original_root(),
+                        key.key_nibbles,
+                        Some(alloy_rlp::encode(value)),
+                        &proof,
+                    )
+                    .unwrap();
+                }
                 harness.assert_proof(targets).unwrap();
             }
         }
