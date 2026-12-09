@@ -4,8 +4,8 @@
 //! announcement cell mask in both directions as well as a blob-elided `PooledTransactions`
 //! response per [EIP-8070](https://eips.ethereum.org/EIPS/eip-8070).
 
-use crate::utils::funded_transaction;
-use alloy_consensus::{constants::EIP4844_TX_TYPE_ID, Header};
+use crate::utils::{funded_transaction, osaka_provider};
+use alloy_consensus::constants::EIP4844_TX_TYPE_ID;
 use alloy_eips::{eip2718::Encodable2718, eip7594::BlobTransactionSidecarVariant};
 use alloy_primitives::{B128, B256, U256};
 use futures::{SinkExt, StreamExt};
@@ -17,7 +17,6 @@ use reth_eth_wire::{
 };
 use reth_eth_wire_types::{message::RequestPair, CellMasks, Cells, GetCells, PooledTransactions};
 use reth_ethereum_forks::EthereumHardfork;
-use reth_ethereum_primitives::Block;
 use reth_network::{
     config::rng_secret_key,
     test_utils::{PeerConfig, Testnet},
@@ -57,21 +56,8 @@ async fn next_message(stream: &mut RawEthStream) -> EthMessage<EthNetworkPrimiti
 async fn test_eth72_blob_announcements_and_elided_pooled_response(eth_version: EthVersion) {
     reth_tracing::init_test_tracing();
 
-    let provider = MockEthProvider::default().with_genesis_block();
-
-    // A tip after Osaka so the pool accepts EIP-7594 sidecars; the network status itself stays at
-    // the genesis head.
-    let tip = Header {
-        number: 1,
-        parent_hash: MAINNET.genesis_hash(),
-        timestamp: 1_780_000_000,
-        gas_limit: 30_000_000,
-        base_fee_per_gas: Some(7),
-        excess_blob_gas: Some(0),
-        blob_gas_used: Some(0),
-        ..Default::default()
-    };
-    provider.add_block(tip.hash_slow(), Block { header: tip, body: Default::default() });
+    // The network status stays at the genesis head.
+    let provider = osaka_provider();
 
     // Announce hashes to every peer instead of broadcasting transactions in full, so the raw
     // peer receives `NewPooledTransactionHashes` for non-blob transactions as well.
