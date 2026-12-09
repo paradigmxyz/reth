@@ -1,4 +1,5 @@
 use futures_util::StreamExt;
+use reth_concurrency::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use reth_e2e_test_utils::{
     test_chain_spec,
     testsuite::{
@@ -16,10 +17,7 @@ use reth_ethereum::{
     },
     EthPrimitives,
 };
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc,
-};
+use std::sync::Arc;
 
 mod wal_test;
 

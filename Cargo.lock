@@ -9295,7 +9295,6 @@ dependencies = [
  "futures",
  "itertools 0.14.0",
  "metrics",
- "parking_lot",
  "rand 0.9.5",
  "reth-chain-state",
  "reth-chainspec",
@@ -9724,7 +9723,6 @@ dependencies = [
  "fdlimit",
  "futures",
  "jsonrpsee",
- "parking_lot",
  "reqwest",
  "reth-basic-payload-builder",
  "reth-chain-state",
@@ -10090,6 +10088,7 @@ version = "2.12.1"
 dependencies = [
  "alloy-consensus",
  "alloy-primitives",
+ "reth-concurrency",
  "reth-transaction-pool",
 ]
 
@@ -10800,7 +10799,6 @@ version = "2.12.1"
 dependencies = [
  "alloy-primitives",
  "assert_matches",
- "parking_lot",
  "reth-codecs",
  "reth-concurrency",
  "reth-db-api",
@@ -10846,6 +10844,7 @@ dependencies = [
  "auto_impl",
  "reth-chain-state",
  "reth-chainspec",
+ "reth-concurrency",
  "reth-db-api",
  "reth-db-models",
  "reth-ethereum-primitives",
@@ -11037,7 +11036,6 @@ dependencies = [
  "futures-util",
  "imbl",
  "metrics",
- "parking_lot",
  "paste",
  "pin-project",
  "proptest",

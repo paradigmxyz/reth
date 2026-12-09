@@ -199,7 +199,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_header_truncation() {
         let (static_dir, _) = create_test_static_files_dir();
 
@@ -462,7 +462,7 @@ mod tests {
         );
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_tx_based_truncation() {
         let segments = [StaticFileSegment::Transactions, StaticFileSegment::Receipts];
         let blocks_per_file = 10; // Number of blocks per file
@@ -641,7 +641,7 @@ mod tests {
         Ok(count)
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_dynamic_size() -> eyre::Result<()> {
         let (static_dir, _) = create_test_static_files_dir();
 
@@ -724,7 +724,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_changeset_static_files() {
         let (static_dir, _) = create_test_static_files_dir();
 
@@ -795,7 +795,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_get_account_before_block() {
         let (static_dir, _) = create_test_static_files_dir();
 
@@ -892,7 +892,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_account_changeset_truncation() {
         let (static_dir, _) = create_test_static_files_dir();
 
@@ -1015,7 +1015,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_changeset_binary_search() {
         let (static_dir, _) = create_test_static_files_dir();
 
@@ -1089,7 +1089,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_storage_changeset_static_files() {
         let (static_dir, _) = create_test_static_files_dir();
 
@@ -1143,7 +1143,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_get_storage_before_block() {
         let (static_dir, _) = create_test_static_files_dir();
 
@@ -1229,7 +1229,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_storage_changeset_truncation() {
         let (static_dir, _) = create_test_static_files_dir();
 
@@ -1339,7 +1339,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_storage_changeset_binary_search() {
         let (static_dir, _) = create_test_static_files_dir();
 
@@ -1398,7 +1398,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_last_block_flushed_on_commit() {
         let (static_dir, _) = create_test_static_files_dir();
 
@@ -1436,7 +1436,7 @@ mod tests {
         assert_eq!(entry.value, U256::from(42));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_read_headers_while_appending() {
         let (static_dir, _) = create_test_static_files_dir();
         let sf_rw: StaticFileProvider<EthPrimitives> =
@@ -1466,7 +1466,7 @@ mod tests {
         assert_eq!(sf_rw.block_hash(3).unwrap(), None);
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_header_read_errors_are_not_missing_blocks() {
         for corrupt_offsets in [true, false] {
             let (static_dir, _) = create_test_static_files_dir();

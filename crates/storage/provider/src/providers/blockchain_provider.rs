@@ -19,6 +19,7 @@ use reth_chain_state::{
     PersistedBlockNotifications, PersistedBlockSubscriptions,
 };
 use reth_chainspec::ChainInfo;
+use reth_concurrency::sync::time::Instant;
 use reth_db_api::models::{AccountBeforeTx, BlockNumberAddress, StoredBlockBodyIndices};
 use reth_execution_types::{ExecutionOutcome, RecoveredBlockAndExecutionOutput};
 use reth_node_types::{BlockTy, HeaderTy, NodeTypes, NodeTypesWithDB, ReceiptTy, TxTy};
@@ -44,7 +45,6 @@ use reth_trie::{
 use std::{
     ops::{RangeBounds, RangeInclusive},
     sync::Arc,
-    time::Instant,
 };
 use tracing::trace;
 

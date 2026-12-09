@@ -17,10 +17,14 @@ use alloy_consensus::{
 use alloy_eips::BlockHashOrNumber;
 use alloy_primitives::{b256, Address, BlockHash, BlockNumber, TxHash, TxNumber, B256};
 
-use parking_lot::RwLock;
 use reth_chain_state::ExecutedBlock;
 use reth_chainspec::{ChainInfo, ChainSpecProvider, EthChainSpec, NamedChain};
-use reth_concurrency::sync::{channel::mpsc, rayon};
+use reth_concurrency::sync::{
+    atomic::{AtomicU64, Ordering},
+    channel::mpsc,
+    parking_lot::RwLock,
+    rayon,
+};
 use reth_db::{
     lockfile::StorageLock,
     static_file::{
@@ -60,10 +64,7 @@ use std::{
     fmt::Debug,
     ops::{Deref, Range, RangeBounds, RangeInclusive},
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
+    sync::Arc,
 };
 use tracing::{debug, info, info_span, instrument, trace, warn};
 
@@ -312,7 +313,10 @@ pub struct StaticFileProviderInner<N> {
     map: DashMap<(BlockNumber, StaticFileSegment), LoadedJar>,
     /// Incremented before clearing the jar cache so in-flight loads cannot repopulate it with a
     /// snapshot from before the invalidation.
-    cache_generation: AtomicU64,
+    ///
+    /// Kept native like `map`: it is read inside the map's shard-lock closure, where a simulated
+    /// atomic would yield while the native shard lock is held.
+    cache_generation: std::sync::atomic::AtomicU64,
     /// Indexes per segment.
     indexes: RwLock<StaticFileMap<StaticFileSegmentIndex>>,
     /// This is an additional index that tracks the expired height, this will track the highest
@@ -3342,7 +3346,11 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
+    #[cfg_attr(
+        all(feature = "fuzz", dst),
+        ignore = "the jar cache is a native DashMap whose shard locks block simulated threads"
+    )]
     fn stale_cache_fill_does_not_survive_index_reinitialization() -> eyre::Result<()> {
         let (static_dir, _) = create_test_static_files_dir();
         let static_files: StaticFileProvider<EthPrimitives> =
@@ -3409,7 +3417,11 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
+    #[cfg_attr(
+        all(feature = "fuzz", dst),
+        ignore = "the jar cache is a native DashMap whose shard locks block simulated threads"
+    )]
     fn cache_fill_validation_is_serialized_with_index_reinitialization() -> eyre::Result<()> {
         let (static_dir, _) = create_test_static_files_dir();
         let static_files: StaticFileProvider<EthPrimitives> =
@@ -3464,7 +3476,7 @@ mod tests {
     /// The first changeset file of a chain whose genesis is not at a file boundary starts at the
     /// genesis block (`SegmentHeader::set_expected_block_start`) but keeps its fixed-range name.
     /// An index rebuilt from disk must find it under that name.
-    #[test]
+    #[reth_concurrency::test]
     fn index_finds_file_whose_header_starts_after_its_name() -> eyre::Result<()> {
         let (static_dir, _) = create_test_static_files_dir();
         let segment = StaticFileSegment::AccountChangeSets;
@@ -3501,7 +3513,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_find_fixed_range_with_block_index() -> eyre::Result<()> {
         let (static_dir, _) = create_test_static_files_dir();
         let sf_rw: StaticFileProvider<EthPrimitives> =

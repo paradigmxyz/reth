@@ -9,7 +9,10 @@ use alloy_primitives::{BlockNumber, B256};
 use alloy_rpc_types_engine::ForkchoiceState;
 use futures::Stream;
 use reth_cli_util::parsers::format_duration;
-use reth_concurrency::_async::{time, time::Interval};
+use reth_concurrency::{
+    _async::{time, time::Interval},
+    sync::time::{Instant, SystemTime, UNIX_EPOCH},
+};
 use reth_engine_primitives::{ConsensusEngineEvent, ForkchoiceStatus, SlowBlockInfo};
 use reth_network_api::PeersInfo;
 use reth_primitives_traits::{format_gas, format_gas_throughput, BlockBody, NodePrimitives};
@@ -21,7 +24,7 @@ use std::{
     future::Future,
     pin::Pin,
     task::{Context, Poll},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tracing::{debug, info, warn};
 
@@ -546,8 +549,10 @@ where
                 let now =
                     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
 
-                // Only log status if we haven't logged recently
-                if now.saturating_sub(this.state.last_status_log_time.unwrap_or(0)) > 60 {
+                // Only log status if we haven't logged recently. The first status is always
+                // logged, since the dst clock starts at the epoch.
+                if this.state.last_status_log_time.is_none_or(|last| now.saturating_sub(last) > 60)
+                {
                     if let Some(latest_block) = this.state.latest_block {
                         info!(
                             target: "reth::cli",
@@ -680,7 +685,7 @@ impl Display for Eta {
 mod tests {
     use super::*;
 
-    #[test]
+    #[reth_concurrency::test]
     fn eta_display_no_milliseconds() {
         let eta = Eta {
             last_checkpoint_time: Some(Instant::now()),

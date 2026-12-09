@@ -1,12 +1,14 @@
 use alloy_primitives::{Address, BlockNumber, TxNumber};
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
 use reth_concurrency::sync::{channel::mpsc, rayon};
 use reth_config::config::SenderRecoveryConfig;
 use reth_consensus::ConsensusError;
 use reth_db::static_file::TransactionMask;
 use reth_db_api::{cursor::DbCursorRW, table::Value, tables, transaction::DbTxMut, RawValue};
-use reth_primitives_traits::{
-    FastInstant as Instant, GotExpected, NodePrimitives, SignedTransaction,
-};
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_primitives_traits::FastInstant as Instant;
+use reth_primitives_traits::{GotExpected, NodePrimitives, SignedTransaction};
 use reth_provider::{
     BlockReader, DBProvider, EitherWriter, HeaderProvider, ProviderError, PruneCheckpointReader,
     PruneCheckpointWriter, StaticFileProviderFactory, StatsReader, StorageSettingsCache,

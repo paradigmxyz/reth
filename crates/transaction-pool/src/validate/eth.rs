@@ -26,6 +26,11 @@ use alloy_eips::{
 use alloy_primitives::U256;
 use alloy_rlp::Encodable;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec, EthereumHardforks};
+use reth_concurrency::sync::{
+    atomic::{AtomicBool, AtomicU64, AtomicUsize},
+    parking_lot::{RwLock, RwLockReadGuard},
+    time::Instant,
+};
 use reth_evm::{ConfigureEvm, EvmEnv, EvmTransactionValidationGasRules};
 use reth_primitives_traits::{
     transaction::error::InvalidTransactionError, Account, BlockTy, GotExpected, HeaderTy,
@@ -36,15 +41,7 @@ use reth_storage_api::{
     StateProviderFactory,
 };
 use reth_tasks::Runtime;
-use std::{
-    fmt,
-    marker::PhantomData,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize},
-        Arc,
-    },
-    time::{Instant, SystemTime},
-};
+use std::{fmt, marker::PhantomData, sync::Arc, time::SystemTime};
 
 /// Additional stateless validation function signature.
 ///
@@ -1525,14 +1522,14 @@ where
 
 /// Publishes a coherent gas schedule when the head crosses a fork boundary.
 #[derive(Debug)]
-struct AtomicTransactionValidationGasRules(parking_lot::RwLock<EvmTransactionValidationGasRules>);
+struct AtomicTransactionValidationGasRules(RwLock<EvmTransactionValidationGasRules>);
 
 impl AtomicTransactionValidationGasRules {
     const fn new(rules: EvmTransactionValidationGasRules) -> Self {
-        Self(parking_lot::RwLock::new(rules))
+        Self(RwLock::new(rules))
     }
 
-    fn load(&self) -> parking_lot::RwLockReadGuard<'_, EvmTransactionValidationGasRules> {
+    fn load(&self) -> RwLockReadGuard<'_, EvmTransactionValidationGasRules> {
         self.0.read()
     }
 

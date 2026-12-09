@@ -15,13 +15,14 @@ use alloy_consensus::{BlockHeader, Sealable};
 use alloy_primitives::{BlockNumber, B256, U256};
 use alloy_rlp::Encodable;
 use eyre::{eyre, Result};
+use reth_concurrency::sync::time::Instant;
 use reth_era::era1::types::execution::MAX_BLOCKS_PER_ERA1;
 use reth_fs_util as fs;
 use reth_primitives_traits::{Block, Receipt};
 use reth_storage_api::{BlockNumReader, BlockReader, HeaderProvider, ReceiptProvider};
 use std::{
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tracing::{info, warn};
 

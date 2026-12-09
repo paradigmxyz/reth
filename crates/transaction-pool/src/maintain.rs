@@ -289,7 +289,7 @@ pub async fn maintain_transaction_pool<N, Client, P, St>(
                 let queued = pool
                     .queued_transactions();
                 let mut stale_blobs = Vec::new();
-                let now = std::time::Instant::now();
+                let now = reth_concurrency::sync::time::Instant::now();
                 let stale_txs: Vec<_> = queued
                     .into_iter()
                     .filter(|tx| {

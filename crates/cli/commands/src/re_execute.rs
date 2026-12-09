@@ -12,7 +12,14 @@ use eyre::WrapErr;
 use reth_chainspec::{EthChainSpec, EthereumHardforks, Hardforks};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_cli_util::cancellation::CancellationToken;
-use reth_concurrency::{_async::task::JoinSet, sync::thread};
+use reth_concurrency::{
+    _async::task::JoinSet,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        thread,
+        time::Instant,
+    },
+};
 use reth_consensus::FullConsensus;
 use reth_evm::{database::StateProviderDatabase, execute::Executor, ConfigureEvm};
 use reth_node_core::args::JitArgs;
@@ -24,14 +31,7 @@ use reth_provider::{
 use reth_stages::stages::calculate_gas_used_from_headers;
 use reth_storage_api::{ChangeSetReader, DBProvider, StateProvider, StorageChangeSetReader};
 use reth_trie::bundle_state::{AccountInfoRevert, BundleState, RevertToSlot};
-use std::{
-    collections::HashMap,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tracing::*;
 

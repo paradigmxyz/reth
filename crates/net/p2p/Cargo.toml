@@ -35,7 +35,7 @@ tokio = { workspace = true, features = ["sync"] }
 auto_impl.workspace = true
 tracing.workspace = true
 derive_more.workspace = true
-parking_lot = { workspace = true, optional = true }
+reth-concurrency = { workspace = true, default-features = false }
 
 [dev-dependencies]
 reth-concurrency = { workspace = true, features = ["async-test"] }
@@ -52,7 +52,7 @@ fuzz = [
 default = ["std"]
 test-utils = [
     "reth-consensus/test-utils",
-    "parking_lot",
+    "reth-concurrency/std",
     "reth-network-types/test-utils",
     "reth-ethereum-primitives/test-utils",
     "reth-primitives-traits/test-utils",

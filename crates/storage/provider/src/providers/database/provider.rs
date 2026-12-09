@@ -36,10 +36,11 @@ use alloy_primitives::{
     Address, BlockHash, BlockNumber, StorageKey, StorageValue, TxHash, TxNumber, B256,
 };
 use itertools::Itertools;
-use parking_lot::RwLock;
 use reth_chain_state::ExecutedBlock;
 use reth_chainspec::{ChainInfo, ChainSpecProvider, EthChainSpec};
-use reth_concurrency::sync::rayon::prelude::ParallelSliceMut;
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
+use reth_concurrency::sync::{parking_lot::RwLock, rayon::prelude::ParallelSliceMut, OnceLock};
 use reth_db_api::{
     cursor::{DbCursorRO, DbCursorRW, DbDupCursorRO, DbDupCursorRW},
     database::{Database, ReaderTxnTracker},
@@ -57,9 +58,10 @@ use reth_execution_types::{
     BlockExecutionOutput, BlockExecutionResult, ExecutionOutcome, RecoveredBlockAndExecutionOutput,
 };
 use reth_node_types::{BlockTy, BodyTy, HeaderTy, NodeTypes, ReceiptTy, TxTy};
+#[cfg(not(all(feature = "fuzz", dst)))]
+use reth_primitives_traits::FastInstant as Instant;
 use reth_primitives_traits::{
-    Account, Block as _, BlockBody as _, Bytecode, FastInstant as Instant, RecoveredBlock,
-    SealedHeader, StorageEntry,
+    Account, Block as _, BlockBody as _, Bytecode, RecoveredBlock, SealedHeader, StorageEntry,
 };
 use reth_prune_types::{
     PruneCheckpoint, PruneMode, PruneModes, PruneSegment, MINIMUM_UNWIND_SAFE_DISTANCE,
@@ -86,7 +88,7 @@ use std::{
     fmt::Debug,
     ops::{Deref, DerefMut, Range, RangeBounds, RangeInclusive},
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 use tracing::{debug, instrument, trace};
 
@@ -4446,6 +4448,10 @@ mod tests {
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    #[cfg_attr(
+        all(feature = "fuzz", dst),
+        ignore = "MDBX blocks the commit on a native lock that simulated threads cannot release"
+    )]
     fn unwind_commit_waits_for_pre_commit_readers() {
         let factory = create_test_provider_factory();
 

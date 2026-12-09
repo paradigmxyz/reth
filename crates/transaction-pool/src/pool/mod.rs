@@ -101,17 +101,14 @@ use alloy_eips::{
     eip7594::{BlobSidecarEncoding, BlobTransactionSidecarVariant},
     Typed2718,
 };
-use reth_concurrency::sync::parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use reth_primitives_traits::Recovered;
-use rustc_hash::FxHashMap;
-use std::{
-    fmt,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+use reth_concurrency::sync::{
+    atomic::{AtomicBool, Ordering},
+    parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
     time::Instant,
 };
+use reth_primitives_traits::Recovered;
+use rustc_hash::FxHashMap;
+use std::{fmt, sync::Arc};
 use tokio::sync::mpsc;
 use tracing::{debug, trace, warn};
 mod events;
@@ -2298,7 +2295,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn late_full_sidecar_write_is_kept() {
         let sidecar = BlobTransactionSidecarVariant::Eip4844(BlobTransactionSidecar::new(
             vec![Blob::repeat_byte(1)],

@@ -16,9 +16,13 @@ use alloy_eips::BlockHashOrNumber;
 use alloy_primitives::{Address, BlockHash, BlockNumber, TxHash, TxNumber, B256};
 use core::fmt;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
-use parking_lot::RwLock;
 use reth_chain_state::{ChainInfoHeaders, InMemoryState};
 use reth_chainspec::ChainInfo;
+use reth_concurrency::sync::{
+    atomic::{AtomicU64, Ordering},
+    parking_lot::RwLock,
+    Mutex,
+};
 use reth_db::{init_db, mdbx::DatabaseArguments, DatabaseEnv};
 use reth_db_api::{database::Database, models::StoredBlockBodyIndices};
 use reth_errors::{RethError, RethResult};
@@ -39,10 +43,7 @@ use reth_storage_overlay::OverlayManager;
 use std::{
     ops::{RangeBounds, RangeInclusive},
     path::Path,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    sync::Arc,
 };
 use tracing::{info, instrument, trace, warn};
 

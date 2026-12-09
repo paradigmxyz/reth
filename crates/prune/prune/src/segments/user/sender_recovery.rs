@@ -148,6 +148,7 @@ mod tests {
         FoldWhile::{Continue, Done},
         Itertools,
     };
+    use reth_concurrency::sync::thread::sleep;
     use reth_db_api::tables;
     use reth_primitives_traits::SignerRecoverable;
     use reth_provider::{DBProvider, DatabaseProviderFactory, PruneCheckpointReader};
@@ -157,7 +158,7 @@ mod tests {
     };
     use reth_stages::test_utils::{StorageKind, TestStageDB};
     use reth_testing_utils::generators::{self, random_block_range, BlockRangeParams};
-    use std::{ops::Sub, thread::sleep, time::Duration};
+    use std::{ops::Sub, time::Duration};
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
     #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
