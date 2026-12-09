@@ -183,6 +183,8 @@ pub mod types {
 }
 
 use aquamarine as _;
+use rand::seq::SliceRandom;
+use reth_network_peers::PeerId;
 
 use smallvec as _;
 
@@ -195,4 +197,16 @@ pub(crate) fn rng() -> rand::rngs::StdRng {
     <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(shuttle::rand::RngCore::next_u64(
         &mut shuttle::rand::thread_rng(),
     ))
+}
+
+// Keep native propagation order intact; replay normalizes randomized map iteration first.
+#[cfg(not(all(feature = "fuzz", dst)))]
+pub(crate) fn shuffle_peers<T>(peers: &mut [(&PeerId, T)]) {
+    peers.shuffle(&mut rng());
+}
+
+#[cfg(all(feature = "fuzz", dst))]
+pub(crate) fn shuffle_peers<T>(peers: &mut [(&PeerId, T)]) {
+    peers.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    peers.shuffle(&mut rng());
 }

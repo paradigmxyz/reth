@@ -14,7 +14,6 @@ use alloy_primitives::{
     map::{FbBuildHasher, HashMap},
     B256,
 };
-use rand::seq::SliceRandom;
 use reth_eth_wire::{
     BlockHashNumber, Capabilities, DisconnectReason, EthNetworkPrimitives, EthVersion,
     GetReceipts70, NetworkPrimitives, NewBlockHashes, NewBlockPayload, UnifiedStatus,
@@ -214,7 +213,7 @@ impl<N: NetworkPrimitives> NetworkState<N> {
 
         // Shuffle to propagate to a random sample of peers on every block announcement
         let mut peers: Vec<_> = self.active_peers.iter_mut().collect();
-        peers.shuffle(&mut rand::rng());
+        crate::shuffle_peers(&mut peers);
 
         for (peer_id, peer) in peers {
             if peer.blocks.contains(&msg.hash) {
