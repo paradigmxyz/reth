@@ -213,17 +213,19 @@ where
     deterministic::now();
     let (sender, result) = oneshot::channel();
     let task = shuttle_tokio::task::spawn(async move {
-        let mut future = std::pin::pin!(future);
-        // Abort can yield before cancellation takes effect. Guard every poll, including
-        // already-started tasks and work spawned by another task's destructor.
-        let output = poll_fn(|cx| {
-            if deterministic::async_shutting_down() {
-                Poll::Pending
-            } else {
-                future.as_mut().poll(cx)
-            }
-        })
-        .await;
+        let output = {
+            let mut future = std::pin::pin!(future);
+            // Abort can yield before cancellation takes effect. Guard every poll, including
+            // already-started tasks and work spawned by another task's destructor.
+            poll_fn(|cx| {
+                if deterministic::async_shutting_down() {
+                    Poll::Pending
+                } else {
+                    future.as_mut().poll(cx)
+                }
+            })
+            .await
+        };
         // Drop detached output as soon as this task finishes, even if no other task is spawned.
         if let Err(output) = sender.send(output) {
             drop(output);
