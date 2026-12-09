@@ -169,7 +169,6 @@ impl<Provider: DBProvider + StorageSettingsCache> StorageRootProvider
                     .remove(&alloy_primitives::keccak256(address))
                     .unwrap_or_default()
                     .freeze(),
-                reth_trie::metrics::TrieRootMetrics::new(reth_trie::TrieType::Storage),
             )
             .root()
             .map_err(|err| ProviderError::Database(err.into()))

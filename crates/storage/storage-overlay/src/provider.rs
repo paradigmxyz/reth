@@ -736,8 +736,6 @@ where
                     .remove(&alloy_primitives::keccak256(address))
                     .unwrap_or_default()
                     .freeze(),
-                #[cfg(feature = "metrics")]
-                reth_trie::metrics::TrieRootMetrics::new(reth_trie::TrieType::Storage),
             )
             .root()
             .map_err(|err| ProviderError::Database(err.into()))
