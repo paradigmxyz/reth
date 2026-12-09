@@ -1044,10 +1044,11 @@ impl StateRangeRequest {
             // zero-origin range that exhausted the trie and serves a repeat of its account
             // without scanning it again. A lookup would only charge for the slots it returns.
             if let Some(&index) = served.get(&hashed_address) {
-                let repeated = slots[index].clone();
-                let Some(rest) = remaining_bytes.checked_sub(repeated.len() * 64) else { break };
+                let Some(rest) = remaining_bytes.checked_sub(slots[index].len() * 64) else {
+                    break
+                };
                 remaining_bytes = rest;
-                slots.push(repeated);
+                slots.push(slots[index].clone());
                 continue
             }
             let (origin, limit) = if i == 0 {
