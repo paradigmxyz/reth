@@ -18,6 +18,7 @@
 mod implementation;
 pub mod lockfile;
 #[cfg(feature = "mdbx")]
+#[cfg_attr(feature = "redb", allow(dead_code))]
 mod metrics;
 pub mod static_file;
 #[cfg(feature = "mdbx")]

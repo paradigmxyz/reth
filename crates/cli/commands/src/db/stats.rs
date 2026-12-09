@@ -1,16 +1,20 @@
 use crate::{common::CliNodeTypes, db::checksum::ChecksumViewer};
 use clap::Parser;
 use comfy_table::{Cell, Row, Table as ComfyTable};
+#[cfg(not(feature = "redb"))]
 use eyre::WrapErr;
 use human_bytes::human_bytes;
 use itertools::Itertools;
 use reth_chainspec::EthereumHardforks;
+#[cfg(not(feature = "redb"))]
+use reth_db::mdbx;
 use reth_db::{
-    mdbx,
     static_file::{iter_static_files, StaticFileEntry},
     DatabaseEnv,
 };
-use reth_db_api::{database::Database, Tables};
+#[cfg(not(feature = "redb"))]
+use reth_db_api::database::Database;
+use reth_db_api::Tables;
 use reth_db_common::DbTool;
 use reth_fs_util as fs;
 use reth_node_builder::{NodePrimitives, NodeTypesWithDB, NodeTypesWithDBAdapter};
@@ -91,6 +95,10 @@ impl Command {
             "Total Size",
         ]);
 
+        #[cfg(feature = "redb")]
+        let _ = (tool, &mut table);
+        #[cfg(not(feature = "redb"))]
+        {
         tool.provider_factory.db_ref().view(|tx| {
             let mut db_tables = Tables::ALL.iter().map(|table| table.name()).collect::<Vec<_>>();
             db_tables.sort_unstable();
@@ -156,6 +164,7 @@ impl Command {
 
             Ok::<(), eyre::Report>(())
         })??;
+        }
 
         Ok(table)
     }
