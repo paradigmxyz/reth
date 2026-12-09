@@ -1526,8 +1526,6 @@ where
                 .increment(already_known_txns_count as u64);
         }
 
-        let txs_len = transactions.len();
-
         let recover = |tx| {
             let recovered = Pool::Transaction::try_recover_with_cache_opt(
                 tx,
@@ -1544,8 +1542,10 @@ where
             })
         };
 
-        let mut new_txs = Vec::with_capacity(txs_len);
-        for recovered in transactions.into_par_iter().map(recover).collect::<Vec<_>>() {
+        let results = transactions.into_par_iter().map(recover).collect::<Vec<_>>();
+        // The queued import holds this allocation but is charged only for recovered transactions.
+        let mut new_txs = Vec::with_capacity(results.iter().filter(|res| res.is_ok()).count());
+        for recovered in results {
             match recovered {
                 Ok(tx) => new_txs.push(tx),
                 Err(hash) => {
