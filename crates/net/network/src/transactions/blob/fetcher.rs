@@ -1767,6 +1767,16 @@ mod tests {
                 .unwrap();
         fetcher.on_announcement(PeerId::random(), &mut announcement);
         assert!(announcement.is_empty());
+        // A legacy body carries its sidecar, so it's still fetched.
+        let legacy = NewPooledTransactionHashes68 {
+            types: vec![EIP4844_TX_TYPE_ID],
+            sizes: vec![1_000],
+            hashes: vec![hash],
+        };
+        let mut announcement =
+            TransactionAnnouncement::from_message(&legacy.into(), &mut Default::default()).unwrap();
+        fetcher.on_announcement(PeerId::random(), &mut announcement);
+        assert_eq!(announcement.len(), 1);
 
         // A check takes the body out, and an announcement during it doesn't fetch it again.
         let mut cx = Context::from_waker(noop_waker_ref());
