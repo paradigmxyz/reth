@@ -11,10 +11,6 @@ use reth_downloaders::{
     headers::reverse_headers::ReverseHeadersDownloaderBuilder,
 };
 use reth_evm::ConfigureEvm;
-use reth_network_p2p::{
-    bodies::downloader::BodyDownloader,
-    headers::downloader::{HeaderDownloader, SyncTarget},
-};
 use reth_node_api::BlockTy;
 use reth_node_events::node::NodeEvent;
 use reth_provider::{
@@ -106,6 +102,44 @@ where
     // open file
     let mut reader = ChunkedFileReader::new(path, import_config.chunk_len).await?;
 
+    let static_file_producer =
+        StaticFileProducer::new(provider_factory.clone(), PruneModes::default());
+
+    let build_pipeline = |file_client| {
+        build_import_pipeline_impl(
+            config,
+            provider_factory.clone(),
+            &consensus,
+            Arc::new(file_client),
+            static_file_producer.clone(),
+            import_config.no_state,
+            executor.clone(),
+            runtime.clone(),
+        )
+    };
+    // Drop the read provider before the unwind commits changes to static files.
+    let pending_unwind = provider_factory.provider()?.pipeline_unwind()?;
+    if let Some(unwind) = pending_unwind {
+        // Resume before taking the decoder's head and the initial import counts.
+        let (mut pipeline, _) = build_pipeline(FileClient::from_blocks([]))?;
+        pipeline.resume_unwind()?;
+        // An invalid-block import may have stopped with execution behind the retained bodies.
+        // Finish that prefix even if the input file has no blocks extending it.
+        let reached_target = |stage| {
+            provider_factory.get_stage_checkpoint(stage).map(|checkpoint| {
+                checkpoint.is_some_and(|checkpoint| checkpoint.block_number >= unwind.target)
+            })
+        };
+        if !import_config.fail_on_invalid_block &&
+            unwind.bad_block.is_some_and(|bad| bad.checked_sub(1) == Some(unwind.target)) &&
+            unwind.stages.iter().any(|stage| stage == StageId::Headers.as_str()) &&
+            reached_target(StageId::Headers)? &&
+            reached_target(StageId::Bodies)?
+        {
+            pipeline.run_until_invalid_block(unwind.target).await?;
+        }
+    }
+
     let provider = provider_factory.provider()?;
     let init_blocks = provider.tx_ref().entries::<tables::HeaderNumbers>()?;
     // Read from the last stored body, because the header tip can be ahead of the bodies.
@@ -114,23 +148,13 @@ where
         .cursor_read::<tables::BlockBodyIndices>()?
         .last()?
         .map_or(0, |(_, indices)| indices.next_tx_num());
-    // The pipeline resumes a pending unwind before executing. Validate file headers
-    // against the head it will keep, even if the headers stage has yet to unwind.
-    let mut head = provider.last_block_number()?;
-    if let Some(unwind) = provider.pipeline_unwind()? &&
-        unwind.stages.iter().any(|stage| stage == StageId::Headers.as_str())
-    {
-        head = head.min(unwind.target);
-    }
+    let head = provider.last_block_number()?;
     let mut sealed_header =
         provider.sealed_header(head)?.ok_or(ProviderError::HeaderNotFound(head.into()))?;
     drop(provider);
 
     let mut total_decoded_blocks = 0;
     let mut total_decoded_txns = 0;
-
-    let static_file_producer =
-        StaticFileProducer::new(provider_factory.clone(), PruneModes::default());
 
     // Track if we stopped due to an invalid block
     let mut stopped_on_invalid_block = false;
@@ -156,25 +180,16 @@ where
             continue;
         }
 
-        let tip = file_client.tip().ok_or(eyre::eyre!("file client has no tip"))?;
+        let tip = file_client.tip_header().ok_or(eyre::eyre!("file client has no tip"))?.num_hash();
         info!(target: "reth::import", "Chain file chunk read");
 
         total_decoded_blocks += file_client.headers_len();
         total_decoded_txns += file_client.total_transactions();
 
-        let (mut pipeline, events) = build_import_pipeline_impl(
-            config,
-            provider_factory.clone(),
-            &consensus,
-            Arc::new(file_client),
-            static_file_producer.clone(),
-            import_config.no_state,
-            executor.clone(),
-            runtime.clone(),
-        )?;
+        let (mut pipeline, events) = build_pipeline(file_client)?;
 
         // override the tip
-        pipeline.set_tip(tip);
+        pipeline.set_tip(tip.hash);
         debug!(target: "reth::import", ?tip, "Tip manually set");
 
         let latest_block_number =
@@ -196,7 +211,7 @@ where
             }
         } else {
             let result = tokio::select! {
-                res = pipeline.run_until_invalid_block() => res,
+                res = pipeline.run_until_invalid_block(tip.number) => res,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
@@ -309,28 +324,13 @@ where
         eyre::bail!("unable to import non canonical blocks");
     }
 
-    // Retrieve latest header found in the database.
-    let last_block_number = provider_factory.last_block_number()?;
-    let local_head = provider_factory
-        .sealed_header(last_block_number)?
-        .ok_or_else(|| ProviderError::HeaderNotFound(last_block_number.into()))?;
-
-    let mut header_downloader = ReverseHeadersDownloaderBuilder::new(config.stages.headers)
+    // The stages set their download ranges from the committed checkpoints when they run.
+    let header_downloader = ReverseHeadersDownloaderBuilder::new(config.stages.headers)
         .build(file_client.clone(), consensus.clone())
         .into_task_with(&runtime);
-    // TODO: The pipeline should correctly configure the downloader on its own.
-    // Find the possibility to remove unnecessary pre-configuration.
-    header_downloader.update_local_head(local_head);
-    header_downloader.update_sync_target(SyncTarget::Tip(file_client.tip().unwrap()));
-
-    let mut body_downloader = BodiesDownloaderBuilder::new(config.stages.bodies)
+    let body_downloader = BodiesDownloaderBuilder::new(config.stages.bodies)
         .build(file_client.clone(), consensus.clone(), provider_factory.clone())
         .into_task_with(&runtime);
-    // TODO: The pipeline should correctly configure the downloader on its own.
-    // Find the possibility to remove unnecessary pre-configuration.
-    body_downloader
-        .set_download_range(file_client.min_block().unwrap()..=file_client.max_block().unwrap())
-        .expect("failed to set download range");
 
     let (tip_tx, tip_rx) = watch::channel(B256::ZERO);
 

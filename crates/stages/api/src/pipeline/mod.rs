@@ -265,11 +265,15 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         self.run_loop_until(Some(last_stage), false).await
     }
 
-    /// Runs a file import, finishing all stages at the parent of a rejected block.
+    /// Runs a file import through `target`, finishing at the parent if a block is rejected.
     ///
     /// Returns the rejected block and the completed prefix as an unwind. Other unwind
     /// requests keep their usual targets, and storage or pipeline failures propagate.
-    pub async fn run_until_invalid_block(mut self) -> Result<ControlFlow, PipelineError> {
+    pub async fn run_until_invalid_block(
+        mut self,
+        target: BlockNumber,
+    ) -> Result<ControlFlow, PipelineError> {
+        self.max_block = Some(target);
         let mut stopped = None;
         loop {
             match self.run_loop_until(None, true).await {

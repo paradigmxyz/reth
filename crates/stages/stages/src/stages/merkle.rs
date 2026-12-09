@@ -432,6 +432,18 @@ where
             Self::Execution { .. } => unreachable!(),
         };
 
+        // The forward pass of MerkleUnwind only advances a checkpoint. If the trie is
+        // still behind the rejected block's parent, MerkleExecute will build and verify
+        // that prefix after the execution and hashing stages have unwound.
+        if matches!(self, Self::Unwind { walk_all_changed_branch_children: false }) &&
+            input.bad_block.is_some_and(|bad| bad.checked_sub(1) == Some(input.unwind_to)) &&
+            provider
+                .get_stage_checkpoint(StageId::MerkleExecute)?
+                .is_some_and(|checkpoint| checkpoint.block_number < input.unwind_to)
+        {
+            return Ok(UnwindOutput { checkpoint: StageCheckpoint::new(input.unwind_to) })
+        }
+
         let mut entities_checkpoint =
             input.checkpoint.entities_stage_checkpoint().unwrap_or(EntitiesCheckpoint {
                 processed: 0,
