@@ -23,7 +23,7 @@ use evm2_inspectors::{
 use futures::{FutureExt, StreamExt};
 use jsonrpsee::core::RpcResult;
 use reth_chainspec::ChainSpecProvider;
-use reth_evm::ConfigureEvm;
+use reth_evm::{ConfigureEvm, EvmEnv};
 use reth_primitives_traits::{BlockBody, BlockHeader};
 use reth_rpc_api::{TraceAddressIndex, TraceApiServer};
 use reth_rpc_convert::RpcTxReq;
@@ -131,7 +131,8 @@ where
             .recover_raw_pooled_transaction(&tx)?
             .map(<Eth::Pool as TransactionPool>::Transaction::pooled_into_consensus);
 
-        let (evm_env, at) = self.eth_api().evm_env_at(block_id.unwrap_or_default()).await?;
+        let (mut evm_env, at) = self.eth_api().evm_env_at(block_id.unwrap_or_default()).await?;
+        evm_env.version_mut().memory_limit = self.eth_api().evm_memory_limit();
         let config = TracingInspectorConfig::from_parity_config(&trace_types);
 
         let tx_env = self.eth_api().evm_config().tx_env(tx);

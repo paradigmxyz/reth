@@ -153,6 +153,8 @@ pub trait EthCall: EstimateCall + LoadBlock + FullEthApiTypes {
                     // Always disable EIP-3607
                     evm_env.version_mut().features.remove(evm2::EvmFeatures::EIP3607);
 
+                    evm_env.version_mut().memory_limit = this.evm_memory_limit();
+
                     // EIP-7825 caps the transaction gas limit from Osaka. Before Amsterdam, it is
                     // lifted so the default gas limit, the remaining block gas, is valid. From
                     // Amsterdam, EIP-8037 limits it to execution gas, and validation keeps it.
