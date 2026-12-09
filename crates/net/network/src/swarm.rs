@@ -23,7 +23,6 @@ use std::{
 };
 use tracing::trace;
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
 /// Contains the connectivity related state of the network.
 ///
 /// A swarm emits [`SwarmEvent`]s when polled.

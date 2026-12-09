@@ -56,7 +56,7 @@ strum = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 url.workspace = true
 # io
-dirs-next.workspace = true
+dirs.workspace = true
 
 # obs
 log.workspace = true

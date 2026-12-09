@@ -43,7 +43,6 @@ pub type PipelineFut<N> = Pin<Box<dyn Future<Output = PipelineWithResult<N>> + S
 /// The pipeline type itself with the result of [`Pipeline::run_as_fut`]
 pub type PipelineWithResult<N> = (Pipeline<N>, Result<ControlFlow, PipelineError>);
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
 /// A staged sync pipeline.
 ///
 /// The pipeline executes queued [stages][Stage] serially. An external component determines the tip

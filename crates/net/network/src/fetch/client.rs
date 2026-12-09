@@ -31,7 +31,6 @@ use std::{
 };
 use tokio::sync::{mpsc::UnboundedSender, oneshot};
 
-#[cfg_attr(doc, aquamarine::aquamarine)]
 /// Front-end API for fetching data from the network.
 ///
 /// Following diagram illustrates how a request, See [`HeadersClient::get_headers`] and
