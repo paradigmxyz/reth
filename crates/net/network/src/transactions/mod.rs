@@ -1792,26 +1792,29 @@ where
         &self,
         custody: BlobCellMask,
     ) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
-        let samples = self
+        let missing = self
             .pool
             .all_transactions()
             .iter()
             .filter_map(|tx| {
                 let missing = custody.difference(tx.transaction.blob_cell_availability()?.get());
-                if missing.count() == 0 {
-                    return None
-                }
-                let hash = *tx.hash();
-                let peers = self.peers.values().filter(|peer| {
-                    peer.version >= EthVersion::Eth72 && peer.seen_transactions.contains(&hash)
-                });
-                Some((hash, missing, peers.map(|peer| peer.request_tx.clone()).collect()))
+                (missing.count() > 0).then(|| (*tx.hash(), missing))
             })
-            .collect::<Vec<_>>();
-        (!samples.is_empty()).then(|| {
-            Box::pin(fetch_custody_gains(self.pool.clone(), samples))
-                as Pin<Box<dyn Future<Output = ()> + Send>>
-        })
+            .collect::<B256Map<_>>();
+        if missing.is_empty() {
+            return None
+        }
+        let providers = self
+            .peers
+            .values()
+            .filter(|peer| peer.version >= EthVersion::Eth72)
+            .filter_map(|peer| {
+                let seen = missing.keys().filter(|hash| peer.seen_transactions.contains(hash));
+                let seen = seen.copied().collect::<Vec<_>>();
+                (!seen.is_empty()).then(|| (peer.request_tx.clone(), seen))
+            })
+            .collect();
+        Some(Box::pin(fetch_custody_gains(self.pool.clone(), missing, providers)))
     }
 }
 
@@ -2748,12 +2751,12 @@ mod tests {
     use reth_storage_api::noop::NoopProvider;
     use reth_tasks::Runtime;
     use reth_transaction_pool::{
-        blobstore::{BlobStore, BlobTransactionCellSidecar, InMemoryBlobStore},
+        blobstore::{BlobStore, BlobTransactionCellSidecar, InMemoryBlobStore, PooledBlobSidecar},
         error::{Eip4844PoolTransactionError, InvalidPoolTransactionError, PoolError},
         identifier::SenderIdentifiers,
         test_utils::{
-            blob_tx_without_blobs, testing_pool, MockTransaction, MockTransactionFactory,
-            OkValidator, TestPool, TransactionGenerator,
+            blob_tx_without_blobs, blob_tx_without_blobs_at, testing_pool, MockTransaction,
+            MockTransactionFactory, OkValidator, TestPool, TransactionGenerator,
         },
         CoinbaseTipOrdering, EthBlobTransactionSidecar, EthPoolTransaction, EthPooledTransaction,
         Pool, TransactionOrigin, ValidPoolTransaction,
@@ -2938,9 +2941,10 @@ mod tests {
             hashes: vec![hash],
             cell_mask: Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
         });
-        let reply = |mask: BlobCellMask| Cells {
-            hashes: vec![hash],
-            cells: vec![cells.matching_cells(mask).unwrap()],
+        // Both samples below have the same blobs, so their cells are the same.
+        let reply = |hashes: &[B256], mask: BlobCellMask| Cells {
+            hashes: hashes.to_vec(),
+            cells: hashes.iter().map(|_| cells.matching_cells(mask).unwrap()).collect(),
             cell_mask: mask.to_b128().into(),
         };
         let mut cx = Context::from_waker(noop_waker_ref());
@@ -2973,7 +2977,7 @@ mod tests {
 
         // Once pooled, the sample asks the peers that saw it for the columns the custody gains,
         // and stores them.
-        response.send(Ok(reply(requested))).unwrap();
+        response.send(Ok(reply(&[hash], requested))).unwrap();
         poll_until(&mut manager, |manager| manager.pool.contains(&hash).then_some(())).await;
         manager.peers.get_mut(&first).unwrap().seen_transactions.insert(hash);
         // `OkValidator` keeps no sidecar, so the sample is stored as the pool would.
@@ -2984,7 +2988,15 @@ mod tests {
             custody,
         )
         .unwrap();
-        manager.pool.blob_store().insert_cells(hash, sample).unwrap();
+        manager.pool.blob_store().insert_cells(hash, sample.clone()).unwrap();
+        // A sample the fetcher never saw, as one reinserted after a reorg, is asked for as well.
+        let (mut reinserted, _) = blob_tx_without_blobs_at(1, 1);
+        let reinserted_hash = *reinserted.hash();
+        assert!(reinserted.set_blob_sidecar(PooledBlobSidecar::from_cells(sample.clone())));
+        manager.pool.add_external_transaction(reinserted).await.unwrap();
+        manager.pool.blob_store().insert_cells(reinserted_hash, sample).unwrap();
+        manager.peers.get_mut(&first).unwrap().seen_transactions.insert(reinserted_hash);
+        let both = B256Set::from_iter([hash, reinserted_hash]);
         let gained = BlobCellMask::from_bits(0b11 << 80);
         NetworkInfo::cell_custody(&manager.network).set(custody.union(gained));
         let PeerRequest::GetCells { request, response } =
@@ -2992,31 +3004,35 @@ mod tests {
         else {
             panic!("expected a GetCells request")
         };
-        assert_eq!(request.hashes, [hash]);
+        // Both samples share one request.
+        assert_eq!(B256Set::from_iter(request.hashes.clone()), both);
         assert_eq!(request.cell_mask(0).unwrap(), gained);
         // A gain while that fetch runs waits for it, so the two merges can't overwrite each other.
         let later = BlobCellMask::from_bits(0b11 << 90);
         NetworkInfo::cell_custody(&manager.network).set(custody.union(gained).union(later));
         let _ = manager.poll_unpin(&mut cx);
         assert!(matches!(first_rx.try_recv(), Err(TryRecvError::Empty)));
-        response.send(Ok(reply(gained))).unwrap();
+        response.send(Ok(reply(&request.hashes, gained))).unwrap();
         let PeerRequest::GetCells { request, response } =
             poll_until(&mut manager, |_| first_rx.try_recv().ok()).await
         else {
             panic!("expected a GetCells request")
         };
+        assert_eq!(B256Set::from_iter(request.hashes.clone()), both);
         assert_eq!(request.cell_mask(0).unwrap(), later);
-        response.send(Ok(reply(later))).unwrap();
+        response.send(Ok(reply(&request.hashes, later))).unwrap();
         let columns = custody.union(gained).union(later);
-        let stored = poll_until(&mut manager, |manager| {
-            let stored = manager.pool.blob_store().get_cell_sidecar(hash).unwrap()?;
-            (stored.mask() == columns).then_some(stored)
-        })
-        .await;
-        assert_eq!(stored.cells(), cells.matching_cells(columns).unwrap());
+        for &hash in &both {
+            let stored = poll_until(&mut manager, |manager| {
+                let stored = manager.pool.blob_store().get_cell_sidecar(hash).unwrap()?;
+                (stored.mask() == columns).then_some(stored)
+            })
+            .await;
+            assert_eq!(stored.cells(), cells.matching_cells(columns).unwrap());
+        }
 
-        // A sample that left the pool asks for nothing.
-        manager.pool.remove_transactions(vec![hash]);
+        // Samples that left the pool ask for nothing.
+        manager.pool.remove_transactions(both.into_iter().collect());
         NetworkInfo::cell_custody(&manager.network).set(columns.union(BlobCellMask::ALL.first(1)));
         let _ = manager.poll_unpin(&mut cx);
         assert!(matches!(first_rx.try_recv(), Err(TryRecvError::Empty)));
