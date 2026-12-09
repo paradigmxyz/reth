@@ -117,7 +117,7 @@ async fn assert_mined_from_pool(
     node.wait_for_pool_removal(expected.iter().copied()).await
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn self_verify_frame_is_admitted_and_mined() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let signer = Wallet::default().signer(0);
@@ -128,7 +128,7 @@ async fn self_verify_frame_is_admitted_and_mined() -> eyre::Result<()> {
     assert_mined_from_pool(&mut node, &[hash]).await
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn expiry_prefix_frame_is_admitted_and_mined() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let signer = Wallet::default().signer(0);
@@ -147,7 +147,7 @@ async fn expiry_prefix_frame_is_admitted_and_mined() -> eyre::Result<()> {
     assert_mined_from_pool(&mut node, &[hash]).await
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn atomic_frame_body_is_admitted_and_mined() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let signer = Wallet::default().signer(0);
@@ -163,7 +163,7 @@ async fn atomic_frame_body_is_admitted_and_mined() -> eyre::Result<()> {
     assert_mined_from_pool(&mut node, &[hash]).await
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn frame_block_import_preserves_separate_gas_reservations() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let signer = Wallet::default().signer(0);
@@ -181,7 +181,7 @@ async fn frame_block_import_preserves_separate_gas_reservations() -> eyre::Resul
     assert_mined_from_pool(&mut node, &[hash]).await
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn sequential_frames_wait_for_the_current_sequence() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let signer = Wallet::default().signer(0);

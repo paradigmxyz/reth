@@ -30,6 +30,7 @@ use reth_chainspec::{
     sepolia::{SEPOLIA_AMSTERDAM_TIMESTAMP, SEPOLIA_BPO2_TIMESTAMP},
     EthChainSpec, EthereumHardfork, SEPOLIA,
 };
+use reth_concurrency::_async::runtime;
 use reth_db::{init_db, mdbx::DatabaseArguments, DatabaseEnv};
 use reth_db_common::init::init_genesis_with_settings;
 use reth_e2e_test_utils::{
@@ -757,7 +758,7 @@ async fn test_flashbots_validate_v4() -> eyre::Result<()> {
 
 #[reth_concurrency::test]
 fn test_flashbots_validate_v5() -> eyre::Result<()> {
-    flashbots_test_runtime()?.block_on(test_flashbots_validate_v5_inner())
+    flashbots_test_runtime()?.handle().block_on(test_flashbots_validate_v5_inner())
 }
 
 async fn test_flashbots_validate_v5_inner() -> eyre::Result<()> {
@@ -825,7 +826,7 @@ async fn test_flashbots_validate_v5_inner() -> eyre::Result<()> {
 
 #[reth_concurrency::test]
 fn test_flashbots_validate_v6() -> eyre::Result<()> {
-    flashbots_test_runtime()?.block_on(test_flashbots_validate_v6_inner())
+    flashbots_test_runtime()?.handle().block_on(test_flashbots_validate_v6_inner())
 }
 
 async fn test_flashbots_validate_v6_inner() -> eyre::Result<()> {
@@ -936,12 +937,11 @@ async fn test_flashbots_validate_v6_inner() -> eyre::Result<()> {
 }
 
 // Blob JSON decoding needs more stack than Tokio's default worker stack.
-fn flashbots_test_runtime() -> eyre::Result<tokio::runtime::Runtime> {
-    Ok(tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_stack_size(8 * 1024 * 1024)
-        .enable_all()
-        .build()?)
+fn flashbots_test_runtime() -> eyre::Result<runtime::Runtime> {
+    let mut builder = runtime::Builder::new_multi_thread();
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    builder.worker_threads(2).thread_stack_size(8 * 1024 * 1024).enable_all();
+    Ok(builder.build()?)
 }
 
 #[reth_concurrency::test]
