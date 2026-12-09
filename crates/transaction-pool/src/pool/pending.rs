@@ -219,6 +219,10 @@ impl<T: TransactionOrdering> PendingPool<T> {
             priced_out.push(id);
         }
 
+        // Sort by transaction ID so lower nonces are removed first and downstream pools receive
+        // them in nonce order.
+        priced_out.sort_unstable();
+
         let mut removed = Vec::new();
         for id in priced_out {
             if !self.by_id.contains_key(&id) {
@@ -1808,6 +1812,38 @@ mod tests {
         let removed_nonces: Vec<_> = removed.iter().map(|tx| (tx.sender(), tx.nonce())).collect();
         assert!(removed_nonces.contains(&(sender_a, 1)));
         assert!(removed_nonces.contains(&(sender_a, 2)));
+        pool.assert_invariants();
+    }
+
+    #[test]
+    fn test_update_blob_fee_returns_same_sender_txs_in_nonce_order() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = PendingPool::new(MockOrdering::default());
+        let sender = Address::with_last_byte(0x01);
+
+        let tx0 = f.validated_arc(
+            MockTransaction::eip4844()
+                .set_sender(sender)
+                .set_nonce(0)
+                .set_max_fee(100)
+                .clone()
+                .with_blob_fee(100),
+        );
+        let tx1 = f.validated_arc(
+            MockTransaction::eip4844()
+                .set_sender(sender)
+                .set_nonce(1)
+                .set_max_fee(100)
+                .clone()
+                .with_blob_fee(99),
+        );
+        pool.add_transaction(tx0.clone(), 0);
+        pool.add_transaction(tx1.clone(), 0);
+
+        let removed = pool.update_blob_fee(101);
+        let removed_ids: Vec<_> = removed.iter().map(|tx| *tx.id()).collect();
+        assert_eq!(removed_ids, vec![*tx0.id(), *tx1.id()]);
+        assert!(pool.is_empty());
         pool.assert_invariants();
     }
 }
