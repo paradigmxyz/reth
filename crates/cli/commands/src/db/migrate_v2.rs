@@ -36,7 +36,7 @@ impl Command {
     /// Execute the full v1 → v2 migration:
     ///
     /// 1. Migrate changesets + receipts to static files
-    /// 2. Flip `StorageSettings` to v2
+    /// 2. Clear the trie tables and flip `StorageSettings` to v2
     /// 3. Clear recomputable MDBX tables + reset stage checkpoints
     /// 4. Compact MDBX
     pub async fn execute<N: CliNodeTypes>(
@@ -90,13 +90,9 @@ impl Command {
         Self::migrate_to_rocksdb::<_, tables::AccountsHistory>(&provider_factory)?;
         Self::migrate_to_rocksdb::<_, tables::StoragesHistory>(&provider_factory)?;
 
-        // === Phase 4: Flip metadata to v2 ===
+        // === Phase 4: Clear trie tables and flip metadata to v2 ===
         info!(target: "reth::cli", "Writing StorageSettings v2 metadata");
-        {
-            let provider_rw = provider_factory.database_provider_rw()?;
-            provider_rw.write_storage_settings(StorageSettings::v2())?;
-            provider_rw.commit()?;
-        }
+        Self::write_v2_settings(&provider_factory)?;
         info!(target: "reth::cli", "Storage settings updated to v2");
 
         // === Phase 5: Clear migrated and recomputable MDBX tables ===
@@ -344,6 +340,17 @@ impl Command {
         Ok(())
     }
 
+    // Clears the trie tables and writes v2 settings in one transaction, so readers never decode
+    // legacy trie keys with the packed v2 layout. `MerkleExecute` rebuilds the tries.
+    fn write_v2_settings<N: ProviderNodeTypes>(factory: &ProviderFactory<N>) -> eyre::Result<()> {
+        let provider_rw = factory.database_provider_rw()?;
+        provider_rw.tx_ref().clear::<tables::AccountsTrie>()?;
+        provider_rw.tx_ref().clear::<tables::StoragesTrie>()?;
+        provider_rw.write_storage_settings(StorageSettings::v2())?;
+        provider_rw.commit()?;
+        Ok(())
+    }
+
     /// Clears MDBX tables that were migrated to v2 backends or can be recomputed by the pipeline,
     /// and resets only the recomputed stage checkpoints.
     fn clear_migrated_and_recomputable_tables<N: ProviderNodeTypes>(
@@ -376,10 +383,6 @@ impl Command {
         // Plain state — superseded by hashed state in v2
         clear_table!(tables::PlainAccountState);
         clear_table!(tables::PlainStorageState);
-
-        // Trie — rebuilt by MerkleExecute
-        clear_table!(tables::AccountsTrie);
-        clear_table!(tables::StoragesTrie);
 
         // Reset stage checkpoints so the pipeline rebuilds everything
         info!(target: "reth::cli", "Resetting stage checkpoints");
@@ -508,6 +511,9 @@ mod tests {
     };
     use reth_prune_types::PruneCheckpoint;
     use reth_storage_api::PruneCheckpointWriter;
+    use reth_trie::{
+        BranchNodeCompact, Nibbles, StorageTrieEntry, StoredNibbles, StoredNibblesSubKey,
+    };
 
     /// A genesis at a block that is not the start of a static file range, as on chains that
     /// start from carried-over state.
@@ -583,5 +589,34 @@ mod tests {
             provider.storage_changeset(tip).unwrap(),
             static_files.storage_changeset(tip).unwrap()
         );
+    }
+
+    #[test]
+    fn clears_legacy_tries_with_v2_settings() {
+        let factory = create_test_provider_factory_with_genesis_block_number(0);
+        factory.set_storage_settings_cache(StorageSettings::v1());
+        let provider_rw = factory.database_provider_rw().unwrap();
+        let tx = provider_rw.tx_ref();
+        tx.put::<tables::AccountsTrie>(
+            StoredNibbles(Nibbles::from_nibbles([1, 2])),
+            BranchNodeCompact::default(),
+        )
+        .unwrap();
+        tx.put::<tables::StoragesTrie>(
+            B256::with_last_byte(1),
+            StorageTrieEntry {
+                nibbles: StoredNibblesSubKey(Nibbles::from_nibbles([3])),
+                node: BranchNodeCompact::default(),
+            },
+        )
+        .unwrap();
+        provider_rw.commit().unwrap();
+
+        Command::write_v2_settings(&factory).unwrap();
+
+        let provider = factory.provider().unwrap();
+        assert!(provider.storage_settings().unwrap().is_some_and(|s| s.is_v2()));
+        assert_eq!(provider.tx_ref().entries::<tables::AccountsTrie>().unwrap(), 0);
+        assert_eq!(provider.tx_ref().entries::<tables::StoragesTrie>().unwrap(), 0);
     }
 }
