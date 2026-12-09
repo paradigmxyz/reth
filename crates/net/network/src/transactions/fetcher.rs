@@ -28,7 +28,8 @@
 //! Undelivered hashes after the last delivered hash keep the peer as a candidate only if it
 //! delivered at least half of the request, treating that tail as potentially truncated. This is
 //! a retry heuristic: transaction counts do not establish whether the response reached a byte
-//! limit. Requiring half the request limits repeated low-progress retries. A dropped peer's later
+//! limit. Requiring half the request limits repeated low-progress retries. A response at the
+//! [`MAX_SIDECAR_BLOBS_SERVE`] blob cap is treated as truncated too. A dropped peer's later
 //! announcements of the hash are ignored while it is tracked, so it cannot take retries from
 //! candidates that were not asked yet.
 //!
@@ -63,6 +64,7 @@ use super::{
 };
 use crate::metrics::TransactionFetcherMetrics;
 use alloy_consensus::transaction::PooledTransaction;
+use alloy_eips::eip7594::MAX_BLOBS_PER_TX_FUSAKA;
 use alloy_primitives::{
     map::{B256Map, B256Set, Entry, FbBuildHasher, HashMap},
     TxHash,
@@ -74,6 +76,7 @@ use reth_network_api::PeerRequest;
 use reth_network_p2p::error::{RequestError, RequestResult};
 use reth_network_peers::PeerId;
 use reth_primitives_traits::SignedTransaction;
+use reth_transaction_pool::pool::MAX_SIDECAR_BLOBS_SERVE;
 use smallvec::SmallVec;
 use std::{
     collections::{BinaryHeap, VecDeque},
@@ -826,7 +829,9 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         });
 
         let timed_out = matches!(&outcome, Err(RequestError::Timeout));
-        self.on_delivery(key, request_id, &requested, &delivered, timed_out);
+        let blob_capped =
+            matches!(&outcome, Ok((_, check)) if check.blobs >= MAX_SIDECAR_BLOBS_SERVE);
+        self.on_delivery(key, request_id, &requested, &delivered, timed_out, blob_capped);
         self.scratch_delivered = delivered;
 
         if matches!(&outcome, Ok((_, check)) if check.mismatched) {
@@ -921,13 +926,15 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         requested: &[TxHash],
         delivered: &B256Set,
         timed_out: bool,
+        blob_capped: bool,
     ) {
         // Position right after the last delivered hash. Drop the responder as a candidate for
         // missing hashes before it. Keep it for the undelivered tail only if at least half of
         // the requested hashes were delivered, treating that tail as potentially truncated.
         // This is a retry heuristic: transaction counts do not establish whether the response
         // reached a byte limit. Requiring half the request limits repeated low-progress retries.
-        let cutoff = if 2 * delivered.len() >= requested.len() {
+        // A response at the blob cap is truncated whatever share it delivered.
+        let cutoff = if blob_capped || 2 * delivered.len() >= requested.len() {
             requested
                 .iter()
                 .rposition(|hash| delivered.contains(hash))
@@ -1559,6 +1566,8 @@ struct ResponseCheck {
     unsolicited: usize,
     // Whether a requested transaction differs from what its peer announced.
     mismatched: bool,
+    // Number of blobs in the delivered transactions.
+    blobs: usize,
 }
 
 /// Filters a response down to the transactions that were requested, dropping duplicates.
@@ -1570,7 +1579,7 @@ fn verify_response<T: SignedTransaction>(
     requested: &B256Map<Candidate>,
     delivered: &mut B256Set,
 ) -> ResponseCheck {
-    let mut check = ResponseCheck { unsolicited: 0, mismatched: false };
+    let mut check = ResponseCheck { unsolicited: 0, mismatched: false, blobs: 0 };
     transactions.0.retain(|tx| {
         let hash = *tx.tx_hash();
         let Some(candidate) = requested.get(&hash) else {
@@ -1579,7 +1588,12 @@ fn verify_response<T: SignedTransaction>(
         };
         // Checked before duplicates are dropped, so every copy must match the announcement.
         check.mismatched |= !candidate.matches(tx);
-        delivered.insert(hash)
+        if !delivered.insert(hash) {
+            return false
+        }
+        // A malformed transaction can't claim more blobs than a valid one carries.
+        check.blobs += tx.blob_count().unwrap_or_default().min(MAX_BLOBS_PER_TX_FUSAKA) as usize;
+        true
     });
     check
 }
@@ -1606,6 +1620,7 @@ mod tests {
     use reth_transaction_pool::{
         test_utils::MockTransactionFactory, EthPooledTransaction, PoolTransaction,
     };
+    use test_case::test_case;
     use tokio::sync::mpsc;
 
     type Fetcher = TransactionFetcher<EthNetworkPrimitives>;
@@ -2109,6 +2124,49 @@ mod tests {
             assert_eq!(rig.fetcher.candidate_peers(hash), vec![peer_b]);
         }
         assert!(rig.fetcher.queued_hashes(&peer_a).is_empty());
+    }
+
+    #[test_case(MAX_BLOBS_PER_TX_FUSAKA, false; "capped")]
+    #[test_case(MAX_BLOBS_PER_TX_FUSAKA, true; "padded with a duplicate")]
+    #[test_case(MAX_SIDECAR_BLOBS_SERVE as u64, false; "one oversized transaction")]
+    fn blob_capped_response_keeps_peer_for_tail(blobs: u64, padded: bool) {
+        let mut rig = Rig::new();
+        let peer_a = peer(1);
+        rig.add_peer(peer_a);
+        let blobs = blobs as usize;
+        let served = MAX_SIDECAR_BLOBS_SERVE.div_ceil(blobs);
+        let mut txs = (0..2 * served as u64)
+            .map(|nonce| {
+                let tx = TxEip4844 {
+                    nonce,
+                    blob_versioned_hashes: vec![B256::ZERO; blobs],
+                    ..Default::default()
+                };
+                let sidecar = BlobTransactionSidecarEip7594::new(vec![], vec![], vec![]).into();
+                let tx = TxEip4844WithSidecar { tx, sidecar };
+                PooledTransactionVariant::Eip4844(tx.into_signed(Signature::test_signature()))
+            })
+            .collect::<Vec<_>>();
+        txs.extend(pooled_txs(2));
+        let hashes = hashes_of(&txs);
+
+        rig.announce(peer_a, &hashes);
+        rig.dispatch();
+
+        // Fewer than half are served, with a skipped sidecar, but the blob cap keeps the tail.
+        // A duplicate isn't counted, nor are blobs past the per-transaction maximum, so falling
+        // short of the cap drops it instead.
+        let mut response = txs[1..=served].to_vec();
+        if padded {
+            response[served - 1] = txs[1].clone();
+        }
+        rig.respond(peer_a, response);
+        assert!(rig.fetcher.candidate_peers(&hashes[0]).is_empty());
+        if padded || blobs > MAX_BLOBS_PER_TX_FUSAKA as usize {
+            assert!(rig.fetcher.queued_hashes(&peer_a).is_empty());
+        } else {
+            assert_eq!(rig.fetcher.queued_hashes(&peer_a), hashes[served + 1..]);
+        }
     }
 
     #[test]
