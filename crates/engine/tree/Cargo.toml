@@ -20,7 +20,7 @@ reth-engine-primitives = { workspace = true, features = ["std"] }
 reth-execution-cache.workspace = true
 reth-errors.workspace = true
 reth-execution-types.workspace = true
-reth-evm = { workspace = true, features = ["metrics"] }
+reth-evm = { workspace = true, features = ["metrics", "witness"] }
 reth-network-p2p.workspace = true
 reth-payload-builder.workspace = true
 reth-payload-primitives.workspace = true
@@ -45,6 +45,7 @@ alloy-eips.workspace = true
 alloy-primitives.workspace = true
 alloy-rlp.workspace = true
 alloy-rpc-types-engine.workspace = true
+alloy-rpc-types-debug.workspace = true
 
 # common
 futures.workspace = true
@@ -159,6 +160,16 @@ test-utils = [
 trie-debug = [
     "reth-trie-parallel/trie-debug",
     "reth-engine-primitives/trie-debug",
+]
+account-ext = [
+    "evm2/account-ext",
+    "reth-evm/account-ext",
+    "reth-execution-types/account-ext",
+    "reth-node-ethereum/account-ext",
+    "reth-primitives-traits/account-ext",
+    "reth-provider/account-ext",
+    "reth-trie/account-ext",
+    "reth-trie-common/account-ext",
 ]
 
 [[test]]

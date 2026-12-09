@@ -430,6 +430,16 @@ impl<S> P2PStream<S> {
         }
     }
 
+    /// Rejects `eth` frames larger than `max_message_size` before they are decompressed, instead of
+    /// after, when the `eth` codec checks the same limit.
+    pub fn set_eth_max_message_size(&mut self, max_message_size: usize) {
+        // Frames always hold the id byte, so a zero limit still rejects every non-empty payload.
+        if let Ok(eth) = self.shared_capabilities.eth().cloned() {
+            let limits = ProtocolIngressLimits::new(max_message_size.max(1));
+            self.set_protocol_ingress_limits(&eth, limits);
+        }
+    }
+
     fn inbound_protocol_limit(&self, message_id: u8) -> Option<&InboundProtocolLimit> {
         self.inbound_protocol_limits.iter().find(|limit| limit.contains(message_id))
     }
@@ -661,6 +671,17 @@ where
                 continue
             }
 
+            // Hello and the unassigned reserved ids are rejected whatever their payload, so reject
+            // them before allocating and decompressing a payload of the peer-advertised size.
+            if id == P2PMessageID::Hello as u8 {
+                return Poll::Ready(Some(Err(P2PStreamError::HandshakeError(
+                    P2PHandshakeError::HelloNotInHandshake,
+                ))))
+            }
+            if id > MAX_P2P_MESSAGE_ID && id <= MAX_RESERVED_MESSAGE_ID {
+                return Poll::Ready(Some(Err(P2PStreamError::UnknownReservedMessageId(id))))
+            }
+
             if id > MAX_RESERVED_MESSAGE_ID && this.shared_capabilities.find_by_offset(id).is_none()
             {
                 return Poll::Ready(Some(Err(P2PStreamError::UnknownSubprotocolMessageId(id))))
@@ -714,13 +735,6 @@ where
             })?;
 
             match id {
-                _ if id == P2PMessageID::Hello as u8 => {
-                    // we have received a hello message outside of the handshake, so we will return
-                    // an error
-                    return Poll::Ready(Some(Err(P2PStreamError::HandshakeError(
-                        P2PHandshakeError::HelloNotInHandshake,
-                    ))))
-                }
                 _ if id == P2PMessageID::Disconnect as u8 => {
                     // At this point, the `decompress_buf` contains the snappy decompressed
                     // disconnect message.
@@ -733,10 +747,6 @@ where
                         );
                     })?;
                     return Poll::Ready(Some(Err(P2PStreamError::Disconnected(reason))))
-                }
-                _ if id > MAX_P2P_MESSAGE_ID && id <= MAX_RESERVED_MESSAGE_ID => {
-                    // we have received an unknown reserved message
-                    return Poll::Ready(Some(Err(P2PStreamError::UnknownReservedMessageId(id))))
                 }
                 _ => {
                     // we have received a message that is outside the `p2p` reserved message space,
@@ -1257,6 +1267,25 @@ mod tests {
                 message_size: MAX_PAYLOAD_SIZE,
                 max_size: MAX_DISCONNECT_PAYLOAD_SIZE,
             }
+        ));
+    }
+
+    #[tokio::test]
+    async fn rejects_hello_and_reserved_ids_before_decompression() {
+        // Truncated snappy headers, so rejection can't depend on the payload. 0x00 is the raw
+        // Hello id; an RLP-encoded Hello (0x80) is rejected earlier as an unknown subprotocol.
+        let mut stream =
+            stream_with_incoming(BytesMut::from([P2PMessageID::Hello as u8, 0x80].as_slice()));
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap_err(),
+            P2PStreamError::HandshakeError(P2PHandshakeError::HelloNotInHandshake)
+        ));
+
+        let mut stream =
+            stream_with_incoming(BytesMut::from([MAX_RESERVED_MESSAGE_ID, 0x80].as_slice()));
+        assert!(matches!(
+            stream.next().await.unwrap().unwrap_err(),
+            P2PStreamError::UnknownReservedMessageId(MAX_RESERVED_MESSAGE_ID)
         ));
     }
 

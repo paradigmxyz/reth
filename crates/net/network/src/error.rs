@@ -404,6 +404,14 @@ mod tests {
         assert!(!oversized.is_fatal_protocol_error());
         assert_eq!(oversized.should_backoff(), Some(BackoffKind::Medium));
 
+        let oversized_eth =
+            EthStreamError::P2PStreamError(P2PStreamError::SubprotocolMessageTooBig {
+                capability: reth_eth_wire::Capability::eth_68(),
+                message_size: 5,
+                max_size: 4,
+            });
+        assert!(oversized_eth.is_protocol_breach());
+
         let full = EthStreamError::P2PStreamError(P2PStreamError::SubprotocolInboundBufferFull {
             capability,
         });

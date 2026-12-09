@@ -31,23 +31,25 @@ use reth_chain_state::{
 };
 use reth_chainspec::{ChainSpec, HOLESKY, MAINNET};
 use reth_concurrency::sync::thread;
+use reth_consensus::ConsensusError;
 use reth_engine_primitives::{
     BeaconForkChoiceUpdateError, ConsensusEngineHandle, EngineApiValidator, ForkchoiceStatus,
     NoopInvalidBlockHook, DEFAULT_BACKFILL_RUN_THRESHOLD,
 };
+use reth_errors::ProviderError;
 use reth_ethereum_consensus::EthBeaconConsensus;
-use reth_ethereum_engine_primitives::{EthEngineTypes, EthPayloadAttributes};
+use reth_ethereum_engine_primitives::{EthEngineTypes, EthPayloadAttributes, EthPayloadTypes};
 use reth_ethereum_primitives::{Block, EthPrimitives};
 use reth_evm_ethereum::MockEvmConfig;
 use reth_network_p2p::full_block::{SealedBlockWithAccessList, StartNumberMismatch};
 use reth_payload_builder::PayloadServiceCommand;
-use reth_payload_primitives::NewPayloadError;
+use reth_payload_primitives::{NewPayloadError, PayloadTypes};
 use reth_primitives_traits::{Block as _, RecoveredBlock, SealedBlock, SealedHeader};
 use reth_provider::{
     test_utils::MockEthProvider, BalStoreHandle, BlockExecutionOutput, HeaderProvider,
     InMemoryBalStore, RawBal,
 };
-use reth_stages_api::ControlFlow;
+use reth_stages_api::{ControlFlow, StageCheckpoint, StageId};
 use reth_tasks::spawn_thread;
 use reth_trie_common::SortedTrieData;
 use std::{str::FromStr, sync::Arc, time::Duration};
@@ -2331,6 +2333,312 @@ fn test_on_new_payload_backfill_buffering() {
     assert_eq!(*buffered_block, sealed, "Buffered block should match submitted payload");
 }
 
+/// A known block is answered `VALID` during backfill instead of being validated and buffered again,
+/// without making it canonical while the pipeline owns the database.
+#[reth_concurrency::test]
+fn test_on_new_payload_known_block_during_backfill() {
+    reth_tracing::init_test_tracing();
+
+    let blocks: Vec<_> = TestBlockBuilder::eth().get_executed_blocks(1..4).collect();
+    let known = blocks[1].recovered_block().clone_sealed_block();
+    let mut test_harness = TestHarness::new(MAINNET.clone())
+        .with_blocks(blocks)
+        .with_backfill_state(BackfillSyncState::Active);
+    test_harness.tree.state.forkchoice_state_tracker.set_latest(
+        ForkchoiceState {
+            head_block_hash: known.hash(),
+            safe_block_hash: known.hash(),
+            finalized_block_hash: known.hash(),
+        },
+        ForkchoiceStatus::Syncing,
+    );
+
+    let outcome = test_harness
+        .tree
+        .on_new_payload(EthPayloadTypes::block_to_payload(known.clone(), None))
+        .unwrap();
+
+    assert_eq!(outcome.outcome, PayloadStatus::new(PayloadStatusEnum::Valid, Some(known.hash())));
+    assert!(outcome.already_seen);
+    assert!(outcome.event.is_none());
+    assert!(test_harness.tree.state.buffer.block(&known.hash()).is_none());
+}
+
+/// During backfill a block counts as known only at or below the last persisted block, and only
+/// once `Execution` and `MerkleExecute` reached it.
+#[reth_concurrency::test]
+fn test_on_new_payload_persisted_block_during_backfill() {
+    reth_tracing::init_test_tracing();
+
+    let blocks: Vec<_> = TestBlockBuilder::eth()
+        .get_executed_blocks(1..4)
+        .map(|block| block.recovered_block().clone())
+        .collect();
+    for lagging in [StageId::Execution, StageId::MerkleExecute] {
+        let mut test_harness =
+            TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+        test_harness.persist_blocks(blocks.clone());
+        test_harness.tree.persistence_state.last_persisted_block = blocks[1].num_hash();
+        test_harness.provider.enable_database_provider();
+        for stage in [StageId::Execution, StageId::MerkleExecute] {
+            let block = if stage == lagging { &blocks[0] } else { &blocks[1] };
+            test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(block.number));
+        }
+
+        let persisted = test_harness
+            .tree
+            .on_new_payload(EthPayloadTypes::block_to_payload(
+                blocks[0].sealed_block().clone(),
+                None,
+            ))
+            .unwrap();
+        assert_eq!(
+            persisted.outcome,
+            PayloadStatus::new(PayloadStatusEnum::Valid, Some(blocks[0].hash()))
+        );
+        for block in &blocks[1..] {
+            let outcome = test_harness
+                .tree
+                .on_new_payload(EthPayloadTypes::block_to_payload(
+                    block.sealed_block().clone(),
+                    None,
+                ))
+                .unwrap();
+            assert!(outcome.outcome.is_syncing(), "{lagging}, block {}", block.number);
+            assert!(test_harness.tree.state.buffer.block(&block.hash()).is_some());
+        }
+    }
+
+    // Both stages reached the block, but it is above the last persisted block.
+    let mut test_harness =
+        TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+    test_harness.persist_blocks(blocks.clone());
+    test_harness.tree.persistence_state.last_persisted_block = blocks[1].num_hash();
+    test_harness.provider.enable_database_provider();
+    for stage in [StageId::Execution, StageId::MerkleExecute] {
+        test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(blocks[2].number));
+    }
+    let outcome = test_harness
+        .tree
+        .on_new_payload(EthPayloadTypes::block_to_payload(blocks[2].sealed_block().clone(), None))
+        .unwrap();
+    assert!(outcome.outcome.is_syncing());
+    assert!(test_harness.tree.state.buffer.block(&blocks[2].hash()).is_some());
+
+    // A block at a persisted height that is not on disk is not known.
+    let fork =
+        test_harness.block_builder.generate_random_block(blocks[0].number, blocks[0].parent_hash());
+    let outcome = test_harness
+        .tree
+        .on_new_payload(EthPayloadTypes::block_to_payload(fork.clone(), None))
+        .unwrap();
+    assert!(outcome.outcome.is_syncing());
+    assert!(test_harness.tree.state.buffer.block(&fork.hash()).is_some());
+}
+
+/// After an unwind that leaves every stage at the target, the target becomes the canonical and
+/// persisted head without another backfill run.
+#[reth_concurrency::test]
+fn test_on_backfill_sync_finished_full_unwind() {
+    reth_tracing::init_test_tracing();
+
+    let blocks: Vec<_> = TestBlockBuilder::eth()
+        .get_executed_blocks(1..5)
+        .map(|block| block.recovered_block().clone())
+        .collect();
+    let mut test_harness =
+        TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+    test_harness.persist_blocks(blocks.clone());
+    test_harness.tree.persistence_state.last_persisted_block = blocks[3].num_hash();
+    test_harness.provider.enable_database_provider();
+    for stage in [StageId::Finish, StageId::Execution, StageId::MerkleExecute] {
+        test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(2));
+    }
+
+    test_harness
+        .tree
+        .on_backfill_sync_finished(ControlFlow::Unwind {
+            target: 2,
+            bad_block: Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash())),
+        })
+        .unwrap();
+
+    assert_eq!(test_harness.tree.persistence_state.last_persisted_block, blocks[1].num_hash());
+    assert_eq!(test_harness.tree.state.tree_state.canonical_head(), &blocks[1].num_hash());
+    assert!(test_harness.tree.backfill_sync_state.is_idle());
+    while let Ok(event) = test_harness.from_tree_rx.try_recv() {
+        assert!(!matches!(event, EngineApiEvent::BackfillAction(_)), "{event:?}");
+    }
+}
+
+/// After an unwind that leaves `Finish`, `Execution` or `MerkleExecute` below the target, the
+/// tree resumes from the lowest of them and reruns backfill to the target.
+#[reth_concurrency::test]
+fn test_on_backfill_sync_finished_partial_unwind() {
+    reth_tracing::init_test_tracing();
+
+    let blocks: Vec<_> = TestBlockBuilder::eth()
+        .get_executed_blocks(1..5)
+        .map(|block| block.recovered_block().clone())
+        .collect();
+    for lagging in [StageId::Finish, StageId::Execution, StageId::MerkleExecute] {
+        let mut test_harness =
+            TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+        test_harness.persist_blocks(blocks.clone());
+        test_harness.tree.persistence_state.last_persisted_block = blocks[3].num_hash();
+        test_harness.provider.enable_database_provider();
+        for stage in [StageId::Finish, StageId::Execution, StageId::MerkleExecute] {
+            let block = if stage == lagging { &blocks[0] } else { &blocks[1] };
+            test_harness.provider.add_stage_checkpoint(stage, StageCheckpoint::new(block.number));
+        }
+        // With a sync target, anything past the repair run would request its head.
+        let unknown = B256::repeat_byte(0x11);
+        test_harness.tree.state.forkchoice_state_tracker.set_latest(
+            ForkchoiceState {
+                head_block_hash: unknown,
+                safe_block_hash: unknown,
+                finalized_block_hash: unknown,
+            },
+            ForkchoiceStatus::Syncing,
+        );
+
+        test_harness
+            .tree
+            .on_backfill_sync_finished(ControlFlow::Unwind {
+                target: 2,
+                bad_block: Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash())),
+            })
+            .unwrap();
+
+        assert_eq!(
+            test_harness.tree.persistence_state.last_persisted_block,
+            blocks[0].num_hash(),
+            "{lagging}"
+        );
+        assert_eq!(test_harness.tree.state.tree_state.canonical_head(), &blocks[0].num_hash());
+        assert!(test_harness.tree.backfill_sync_state.is_pending());
+        assert_matches!(
+            test_harness.from_tree_rx.try_recv().unwrap(),
+            EngineApiEvent::BackfillAction(BackfillAction::UpdateFinalized(hash)) if hash == unknown
+        );
+        assert_matches!(
+            test_harness.from_tree_rx.try_recv().unwrap(),
+            EngineApiEvent::BackfillAction(BackfillAction::Start(target))
+                if target.sync_target() == Some(blocks[1].hash())
+        );
+        assert!(test_harness.from_tree_rx.try_recv().is_err());
+
+        // A forkchoice update to an unknown head does not move the repair run off the disk.
+        let head = B256::repeat_byte(0x42);
+        let state = ForkchoiceState { head_block_hash: head, ..Default::default() };
+        assert!(test_harness.tree.validate_forkchoice_state(state).unwrap().is_some());
+        assert_matches!(
+            test_harness.from_tree_rx.try_recv().unwrap(),
+            EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { head: target, backfill_target })
+                if target == head && backfill_target.is_zero()
+        );
+
+        let outcome = test_harness
+            .tree
+            .on_new_payload(EthPayloadTypes::block_to_payload(
+                blocks[1].sealed_block().clone(),
+                None,
+            ))
+            .unwrap();
+        assert!(outcome.outcome.is_syncing());
+
+        // Once the repair run ends, a running backfill follows forkchoice targets again.
+        test_harness
+            .tree
+            .on_backfill_sync_finished(ControlFlow::Continue { block_number: blocks[1].number })
+            .unwrap();
+        while test_harness.from_tree_rx.try_recv().is_ok() {}
+        test_harness.tree.backfill_sync_state = BackfillSyncState::Active;
+        assert!(test_harness.tree.validate_forkchoice_state(state).unwrap().is_some());
+        assert_matches!(
+            test_harness.from_tree_rx.try_recv().unwrap(),
+            EngineApiEvent::BackfillAction(BackfillAction::UpdateTargets { backfill_target, .. })
+                if backfill_target == head
+        );
+    }
+
+    // A missing unwind target header fails before the tree state changes or a backfill starts.
+    let mut test_harness =
+        TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+    test_harness.persist_blocks(blocks.clone());
+    test_harness.tree.persistence_state.last_persisted_block = blocks[3].num_hash();
+    test_harness.provider.enable_database_provider();
+    test_harness.provider.add_stage_checkpoint(StageId::Finish, StageCheckpoint::new(1));
+    let err = test_harness
+        .tree
+        .on_backfill_sync_finished(ControlFlow::Unwind {
+            target: 10,
+            bad_block: Box::new(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash())),
+        })
+        .unwrap_err();
+    assert_matches!(
+        err,
+        InsertBlockFatalError::Provider(ProviderError::HeaderNotFound(block)) if block == 10.into()
+    );
+    assert_eq!(test_harness.tree.persistence_state.last_persisted_block, blocks[3].num_hash());
+    assert!(test_harness.tree.backfill_sync_state.is_idle());
+    assert!(test_harness.from_tree_rx.try_recv().is_err());
+}
+
+/// When the pass after an unwind finishes, a distant target on top of the rejected block,
+/// rejected itself, or above a buffered rejected block gets no other pass.
+#[reth_concurrency::test]
+fn test_on_backfill_sync_finished_skips_rejected_target() {
+    reth_tracing::init_test_tracing();
+
+    let blocks: Vec<_> = TestBlockBuilder::eth()
+        .get_executed_blocks(1..4)
+        .map(|block| block.recovered_block().clone())
+        .collect();
+    let mut test_harness =
+        TestHarness::new(MAINNET.clone()).with_backfill_state(BackfillSyncState::Active);
+    test_harness.persist_blocks(blocks.clone());
+    test_harness.tree.persistence_state.last_persisted_block = blocks[0].num_hash();
+    test_harness.provider.enable_database_provider();
+    test_harness
+        .tree
+        .state
+        .invalid_headers
+        .insert(BlockWithParent::new(blocks[1].hash(), blocks[2].num_hash()));
+
+    let number = blocks[1].number + DEFAULT_BACKFILL_RUN_THRESHOLD + 1;
+    let on_rejected = test_harness.block_builder.generate_random_block(number, blocks[2].hash());
+    let rejected = test_harness.block_builder.generate_random_block(number, blocks[1].hash());
+    test_harness.tree.state.invalid_headers.insert(rejected.block_with_parent());
+    let buffered_rejected =
+        test_harness.block_builder.generate_random_block(blocks[1].number + 1, B256::random());
+    test_harness.tree.state.invalid_headers.insert(buffered_rejected.block_with_parent());
+    let middle =
+        test_harness.block_builder.generate_random_block(number - 1, buffered_rejected.hash());
+    let above_rejected = test_harness.block_builder.generate_random_block(number, middle.hash());
+    test_harness.tree.state.buffer.insert_block(buffered_rejected.into());
+    test_harness.tree.state.buffer.insert_block(middle.into());
+    for target in [on_rejected, rejected, above_rejected] {
+        test_harness.tree.state.buffer.insert_block(target.clone().into());
+        test_harness.tree.state.forkchoice_state_tracker.set_latest(
+            ForkchoiceState {
+                head_block_hash: target.hash(),
+                safe_block_hash: target.hash(),
+                finalized_block_hash: target.hash(),
+            },
+            ForkchoiceStatus::Syncing,
+        );
+        test_harness
+            .tree
+            .on_backfill_sync_finished(ControlFlow::Continue { block_number: blocks[1].number })
+            .unwrap();
+        assert!(test_harness.tree.backfill_sync_state.is_idle());
+        while let Ok(event) = test_harness.from_tree_rx.try_recv() {
+            assert!(!matches!(event, EngineApiEvent::BackfillAction(_)), "{event:?}");
+        }
+    }
+}
+
 /// Test that captures the Engine-API rule where malformed payloads report latestValidHash = None
 #[reth_concurrency::test]
 fn test_on_new_payload_malformed_payload() {
@@ -2732,7 +3040,7 @@ mod payload_execution_tests {
         // Test buffering during backfill sync
         let result = test_harness.tree.try_buffer_payload(malformed_payload);
         assert!(result.is_ok(), "Should handle malformed payload gracefully");
-        let status = result.unwrap();
+        let status = result.unwrap().status;
         assert!(
             status.is_invalid() || status.is_syncing(),
             "Should return invalid or syncing status for malformed payload"
@@ -2758,7 +3066,7 @@ mod payload_execution_tests {
         // Test buffering during backfill sync
         let result = test_harness.tree.try_buffer_payload(payload);
         assert!(result.is_ok(), "Should handle valid payload gracefully");
-        let status = result.unwrap();
+        let status = result.unwrap().status;
         // The payload may be invalid due to missing withdrawals root, so accept either status
         assert!(
             status.is_syncing() || status.is_invalid(),
@@ -3967,4 +4275,100 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for EngineSpanParents {
             self.0.lock().unwrap().push(ctx.span(id).unwrap().parent().map(|parent| parent.id()));
         }
     }
+}
+
+#[reth_concurrency::test]
+fn test_backfill_downloads_only_missing_parent_gap() {
+    let mut harness = TestHarness::new(MAINNET.clone());
+    let blocks: Vec<_> = harness.block_builder.get_executed_blocks(0..6).collect();
+    harness = harness.with_blocks(vec![blocks[0].clone()]);
+    let backfill_tip = blocks[2].sealed_block();
+    harness.provider.enable_database_provider();
+    harness.provider.add_block(backfill_tip.hash(), backfill_tip.clone().into_block());
+    for block in &blocks[4..] {
+        harness.tree.state.buffer.insert_block(block.sealed_block().clone().into());
+    }
+    harness.tree.state.forkchoice_state_tracker.set_latest(
+        ForkchoiceState {
+            head_block_hash: blocks[5].sealed_block().hash(),
+            safe_block_hash: blocks[4].sealed_block().hash(),
+            finalized_block_hash: backfill_tip.hash(),
+        },
+        ForkchoiceStatus::Syncing,
+    );
+
+    harness.tree.on_backfill_sync_finished(ControlFlow::Continue { block_number: 2 }).unwrap();
+
+    assert_matches!(
+        harness.from_tree_rx.try_recv().unwrap(),
+        EngineApiEvent::Download(DownloadRequest::BlockRange { start, count: 1, .. })
+            if start == blocks[3].sealed_block().num_hash()
+    );
+}
+
+#[reth_concurrency::test]
+fn test_backfill_downloads_fork_parent_at_tip_height() {
+    for engine_kind in [EngineApiKind::Ethereum, EngineApiKind::OpStack] {
+        let mut harness = TestHarness::new(MAINNET.clone());
+        harness.tree.engine_kind = engine_kind;
+        let blocks: Vec<_> = harness.block_builder.get_executed_blocks(0..3).collect();
+        harness = harness.with_blocks(vec![blocks[0].clone()]);
+        let backfill_tip = blocks[2].sealed_block();
+        harness.provider.enable_database_provider();
+        harness.provider.add_block(backfill_tip.hash(), backfill_tip.clone().into_block());
+
+        let mut fork_parent = backfill_tip.clone().into_block();
+        fork_parent.header.extra_data = Bytes::from_static(b"fork");
+        let fork_parent = fork_parent.seal_slow();
+        assert_ne!(fork_parent.hash(), backfill_tip.hash());
+        let buffered_head = harness.block_builder.generate_random_block(3, fork_parent.hash());
+        harness.tree.state.buffer.insert_block(buffered_head.clone().into());
+        harness.tree.state.forkchoice_state_tracker.set_latest(
+            ForkchoiceState {
+                head_block_hash: buffered_head.hash(),
+                safe_block_hash: B256::ZERO,
+                finalized_block_hash: if engine_kind.is_opstack() {
+                    B256::ZERO
+                } else {
+                    blocks[1].sealed_block().hash()
+                },
+            },
+            ForkchoiceStatus::Syncing,
+        );
+
+        harness.tree.on_backfill_sync_finished(ControlFlow::Continue { block_number: 2 }).unwrap();
+
+        assert_matches!(
+            harness.from_tree_rx.try_recv().unwrap(),
+            EngineApiEvent::Download(DownloadRequest::BlockSet { hashes, .. })
+                if hashes == B256Set::from_iter([fork_parent.hash()])
+        );
+    }
+}
+
+#[reth_concurrency::test]
+fn test_future_timestamp_error_does_not_cache_invalid_header() {
+    let mut harness = TestHarness::new(MAINNET.clone());
+    let parent_hash = harness.tree.state.tree_state.canonical_block_hash();
+    let block = harness.block_builder.generate_random_block(1, parent_hash);
+    let block_hash = block.hash();
+    let block_with_parent = block.block_with_parent();
+    let error = ConsensusError::TimestampIsInFuture { timestamp: u64::MAX, present_timestamp: 0 };
+
+    let status = harness
+        .tree
+        .on_insert_block_error(InsertBlockError::consensus_error(error, block.clone()))
+        .unwrap();
+    assert!(status.is_invalid());
+    assert!(harness.tree.state.invalid_headers.get(&block_hash).is_none());
+
+    // A permanent failure on the same block must still be cached.
+    harness
+        .tree
+        .on_insert_block_error(InsertBlockError::consensus_error(
+            ConsensusError::BaseFeeMissing,
+            block,
+        ))
+        .unwrap();
+    assert_eq!(harness.tree.state.invalid_headers.get(&block_hash), Some(block_with_parent));
 }
