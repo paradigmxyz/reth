@@ -145,7 +145,7 @@ mod tests {
         test_utils::{ExtendedAccount, MockEthProvider},
         ChainSpecProvider,
     };
-    use reth_rpc_eth_api::{helpers::SpawnBlocking, node::RpcNodeCoreAdapter};
+    use reth_rpc_eth_api::{helpers::SpawnBlocking, node::RpcNodeCoreAdapter, RpcTxReq};
     use reth_transaction_pool::{
         test_utils::{testing_pool, TestPool, TransactionGenerator},
         PoolPooledTx, TransactionOrigin, TransactionPool,
@@ -837,6 +837,14 @@ mod tests {
 
     #[reth_concurrency::test]
     async fn sign_transaction_binds_to_node_chain_id() {
+        // Signing must remain available to callers bounded only by EthTransactions.
+        async fn sign<T: EthTransactions>(
+            api: &T,
+            request: RpcTxReq<T::NetworkTypes>,
+        ) -> Result<Bytes, T::Error> {
+            api.sign_transaction(request).await
+        }
+
         let chain_id = DEV.chain().id();
         let eth_api = EthApi::builder(
             MockEthProvider::default().with_chain_spec(DEV.as_ref().clone()),
@@ -856,12 +864,12 @@ mod tests {
         {
             for requested in [None, Some(chain_id)] {
                 request.chain_id = requested;
-                let raw = eth_api.sign_transaction(request.clone()).await.unwrap();
+                let raw = sign(&eth_api, request.clone()).await.unwrap();
                 let tx = TransactionSigned::decode_2718(&mut raw.as_ref()).unwrap();
                 assert_eq!(tx.chain_id(), Some(chain_id));
             }
             request.chain_id = Some(1);
-            let err = eth_api.sign_transaction(request).await.unwrap_err();
+            let err = sign(&eth_api, request).await.unwrap_err();
             assert!(matches!(err, EthApiError::InvalidParams(message)
                 if message == format!("chainId does not match node's (have=1, want={chain_id})")));
         }

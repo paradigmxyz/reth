@@ -20,6 +20,7 @@ use alloy_rpc_types_eth::{state::EvmOverrides, TransactionInfo, TransactionReque
 use evm2::evm::Bal as EvmBal;
 use futures::{Future, StreamExt};
 use reth_chain_state::CanonStateSubscriptions;
+use reth_network_api::NetworkInfo;
 use reth_primitives_traits::{
     BlockBody, Recovered, RecoveredBlock, SignedTransaction, TxTy, WithEncoded,
 };
@@ -697,10 +698,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
     fn sign_transaction(
         &self,
         mut request: RpcTxReq<Self::NetworkTypes>,
-    ) -> impl Future<Output = Result<Bytes, Self::Error>> + Send
-    where
-        Self: EthApiSpec,
-    {
+    ) -> impl Future<Output = Result<Bytes, Self::Error>> + Send {
         async move {
             ensure_no_conflicting_fee_fields(request.as_ref())?;
 
@@ -709,7 +707,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 None => return Err(SignError::NoAccount.into_eth_err()),
             };
 
-            set_transaction_chain_id(request.as_mut(), self.chain_id().to())?;
+            set_transaction_chain_id(request.as_mut(), self.network().chain_id())?;
             Ok(self.sign_request(&from, request).await?.encoded_2718().into())
         }
     }
