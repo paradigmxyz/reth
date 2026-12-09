@@ -16,13 +16,10 @@ use super::{
     role::{fetch_role, Role},
     unverified::UnverifiedBlobTx,
 };
-use crate::{
-    cache::LruMap,
-    transactions::{
-        announcement::{AnnouncedTransaction, TransactionAnnouncement},
-        constants::tx_manager::MIN_BLOB_FETCH_PROBABILITY,
-        PeerMetadata,
-    },
+use crate::transactions::{
+    announcement::{AnnouncedTransaction, TransactionAnnouncement},
+    constants::tx_manager::MIN_BLOB_FETCH_PROBABILITY,
+    PeerMetadata,
 };
 use alloy_consensus::constants::EIP4844_TX_TYPE_ID;
 use alloy_eips::eip7594::BlobCellMask;
@@ -146,10 +143,6 @@ pub(crate) struct BlobFetcher<T> {
     fetch_probability: u8,
     // Wakes the transaction manager at the earliest outstanding body refetch deadline.
     refetch_timer: Option<Pin<Box<Sleep>>>,
-    // Columns kept by recently imported samples, with the peers that announced every column.
-    imported_samples: LruMap<B256, (BlobCellMask, Vec<PeerId>)>,
-    // Whether the custody may have gained columns that imported samples lack.
-    custody_grew: bool,
     metrics: BlobFetcherMetrics,
 }
 
@@ -175,8 +168,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
             custody,
             fetch_probability: fetch_probability.max(MIN_BLOB_FETCH_PROBABILITY),
             refetch_timer: None,
-            imported_samples: LruMap::new(MAX_PENDING_TRANSACTIONS as u32),
-            custody_grew: false,
             metrics: Default::default(),
         }
     }
@@ -414,16 +405,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         while let Poll::Ready(Some((hash, result))) = self.verifications.poll_next_unpin(cx) {
             match result {
                 Ok(tx) => {
-                    if let Some(pending) = self.pending.get(&hash) &&
-                        let Role::Sampler { custody, .. } = pending.role
-                    {
-                        let peers =
-                            pending.providers.iter().filter(|(_, mask)| *mask == BlobCellMask::ALL);
-                        self.imported_samples
-                            .insert(hash, (custody, peers.map(|(id, _)| *id).collect()));
-                        // The custody may have grown while the sample was checked.
-                        self.custody_grew |= !self.last_custody.is_subset_of(custody);
-                    }
                     self.remove(&hash);
                     self.metrics.verified.increment(1);
                     checked.push(Ok(tx));
@@ -483,25 +464,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         } else {
             Poll::Ready(checked)
         }
-    }
-
-    /// Returns the imported samples lacking columns the custody gained, with those columns and the
-    /// peers that announced every column. Each is returned once per gain, even if its fetch fails.
-    pub(crate) fn custody_gains(&mut self) -> Vec<(B256, BlobCellMask, Vec<PeerId>)> {
-        self.add_custody_columns();
-        if !std::mem::take(&mut self.custody_grew) {
-            return Vec::new()
-        }
-        let mut gains = Vec::new();
-        self.imported_samples.retain(|hash, (kept, peers)| {
-            let missing = self.last_custody.difference(*kept);
-            if missing.count() > 0 {
-                *kept = kept.union(missing);
-                gains.push((*hash, missing, peers.clone()));
-            }
-            true
-        });
-        gains
     }
 
     /// Updates the gauges. Called on every manager poll, since `poll` is skipped while pool
@@ -680,7 +642,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         if custody == self.last_custody {
             return
         }
-        self.custody_grew |= !custody.is_subset_of(self.last_custody);
         self.last_custody = custody;
         let mut rng = rand::rng();
         for pending in self.pending.values_mut() {
@@ -1236,23 +1197,10 @@ mod tests {
         let (request, response) = next_request(&mut first_rx);
         assert_eq!(request.cell_mask(0).unwrap(), extra);
         response.send(Ok(reply(hash, &cells, extra))).unwrap();
-        // The custody gains columns while the sample is checked, which only counts once imported.
-        assert!(fetcher.poll(&mut cx, &peers).is_pending());
-        let gained = BlobCellMask::from_bits(0b11 << 80);
-        fetcher.custody.set(custody.union(gained));
-        assert!(fetcher.custody_gains().is_empty());
         let [(_, tx)] = next_transactions(&mut fetcher, &peers).await.try_into().unwrap();
         // The extra column was checked, but only the custody columns are kept and announced.
         assert_eq!(tx.blob_cell_availability().unwrap().get(), custody);
         assert!(fetcher.pending.is_empty());
-
-        // Once imported, the columns the custody gains are asked from its peers with every column,
-        // once per gain.
-        assert_eq!(fetcher.custody_gains(), [(hash, gained, vec![first, second])]);
-        assert!(fetcher.custody_gains().is_empty());
-        let later = BlobCellMask::from_bits(0b11 << 90);
-        fetcher.custody.set(custody.union(gained).union(later));
-        assert_eq!(fetcher.custody_gains(), [(hash, later, vec![first, second])]);
     }
 
     // Announces `hash` from `peer` with every column until the fetcher draws it as a sample, which

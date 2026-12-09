@@ -372,7 +372,10 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     transaction_fetcher: TransactionFetcher<N>,
     /// Fetches the cells of blob transactions whose bodies eth/72 peers send without blobs.
     blob_fetcher: BlobFetcher<Pool::Transaction>,
-    /// Fetches of the columns the custody gained for samples already in the pool.
+    /// Custody whose columns the pooled samples were last asked to fetch.
+    pooled_custody: BlobCellMask,
+    /// Fetches the columns the custody gained for samples already in the pool, one at a time so
+    /// two merges into a stored sample can't overwrite each other.
     custody_gain_fetches: FuturesUnordered<Pin<Box<dyn Future<Output = ()> + Send>>>,
     /// All currently pending transactions grouped by peers.
     ///
@@ -495,10 +498,10 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
 
         // Called by path: importing `NetworkInfo` would make `is_syncing` ambiguous with
         // `SyncStateProvider`'s.
-        let blob_fetcher = BlobFetcher::new(
-            reth_network_api::NetworkInfo::cell_custody(&network).clone(),
-            transactions_manager_config.blob_fetch_probability,
-        );
+        let custody = reth_network_api::NetworkInfo::cell_custody(&network).clone();
+        let pooled_custody = custody.get();
+        let blob_fetcher =
+            BlobFetcher::new(custody, transactions_manager_config.blob_fetch_probability);
 
         Self {
             pool,
@@ -507,6 +510,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             network_events,
             transaction_fetcher,
             blob_fetcher,
+            pooled_custody,
             custody_gain_fetches: Default::default(),
             transactions_by_peers: Default::default(),
             announcement_hashes: B256Set::default(),
@@ -1781,6 +1785,34 @@ where
             DisconnectReason::ProtocolBreach,
         ));
     }
+
+    // Returns a fetch of the `custody` columns that pooled samples lack, from the eth/72 peers
+    // that saw each, or `None` if no sample lacks any.
+    fn fetch_custody_gains(
+        &self,
+        custody: BlobCellMask,
+    ) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
+        let samples = self
+            .pool
+            .all_transactions()
+            .iter()
+            .filter_map(|tx| {
+                let missing = custody.difference(tx.transaction.blob_cell_availability()?.get());
+                if missing.count() == 0 {
+                    return None
+                }
+                let hash = *tx.hash();
+                let peers = self.peers.values().filter(|peer| {
+                    peer.version >= EthVersion::Eth72 && peer.seen_transactions.contains(&hash)
+                });
+                Some((hash, missing, peers.map(|peer| peer.request_tx.clone()).collect()))
+            })
+            .collect::<Vec<_>>();
+        (!samples.is_empty()).then(|| {
+            Box::pin(fetch_custody_gains(self.pool.clone(), samples))
+                as Pin<Box<dyn Future<Output = ()> + Send>>
+        })
+    }
 }
 
 /// An endless future. Preemption ensure that future is non-blocking, nonetheless. See
@@ -1887,26 +1919,18 @@ where
         for (peer_id, tx) in this.blob_fetcher.poll_refetches(cx) {
             this.transaction_fetcher.on_announcement(peer_id, [tx]);
         }
-        // Pooled samples fetch the columns the custody gained, as EIP-8070 requires. One batch
-        // runs at a time so two merges into a stored sample can't overwrite each other.
-        while this.custody_gain_fetches.poll_next_unpin(cx) == Poll::Ready(Some(())) {}
-        if this.custody_gain_fetches.is_empty() {
-            let samples = this
-                .blob_fetcher
-                .custody_gains()
-                .into_iter()
-                .filter(|(hash, ..)| this.pool.contains(hash))
-                .map(|(hash, missing, peers)| {
-                    let peers = peers.iter().filter_map(|id| this.peers.get(id));
-                    (hash, missing, peers.map(|peer| peer.request_tx.clone()).collect())
-                })
-                .collect::<Vec<_>>();
-            if !samples.is_empty() {
-                this.custody_gain_fetches
-                    .push(Box::pin(fetch_custody_gains(this.pool.clone(), samples)));
-                let _ = this.custody_gain_fetches.poll_next_unpin(cx);
+        // Pooled samples fetch the columns the custody gained, as EIP-8070 requires. A change
+        // while a fetch runs is handled once it ends.
+        let custody = reth_network_api::NetworkInfo::cell_custody(&this.network).get();
+        if this.custody_gain_fetches.is_empty() && custody != this.pooled_custody {
+            if !custody.is_subset_of(this.pooled_custody) &&
+                let Some(fetch) = this.fetch_custody_gains(custody)
+            {
+                this.custody_gain_fetches.push(fetch);
             }
+            this.pooled_custody = custody;
         }
+        while let Poll::Ready(Some(())) = this.custody_gain_fetches.poll_next_unpin(cx) {}
 
         // Remember whether response polling stopped at capacity so imports completing below
         // can trigger another poll even if the waiting response has not registered a waker yet.
@@ -2947,10 +2971,11 @@ mod tests {
         assert_eq!(requested.count(), custody.count() + 1);
         assert!(custody.is_subset_of(requested));
 
-        // Once pooled, the sample asks its peers with every column for the columns the custody
-        // gains, and stores them.
+        // Once pooled, the sample asks the peers that saw it for the columns the custody gains,
+        // and stores them.
         response.send(Ok(reply(requested))).unwrap();
         poll_until(&mut manager, |manager| manager.pool.contains(&hash).then_some(())).await;
+        manager.peers.get_mut(&first).unwrap().seen_transactions.insert(hash);
         // `OkValidator` keeps no sidecar, so the sample is stored as the pool would.
         let sample = BlobTransactionCellSidecar::new(
             cells.commitments().to_vec(),
