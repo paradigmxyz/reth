@@ -3360,7 +3360,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "GetCells requests sent, and those that timed out or got no reply.",
+      "description": "GetCells requests sent, and those that timed out, failed or got an invalid reply.",
       "fieldConfig": {
         "defaults": {
           "color": {

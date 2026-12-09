@@ -443,9 +443,6 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         let mut queued = self.queue_verifications();
         let (sent, sample_deadline) = self.send_requests(peers);
         queued |= sent;
-        self.metrics.pending_transactions.set(self.pending.len() as f64);
-        self.metrics.body_bytes.set(self.bytes as f64);
-        self.metrics.inflight_cell_requests.set(self.requests.len() as f64);
         // New futures need a first poll to register their wakers.
         if queued {
             cx.waker().wake_by_ref();
@@ -465,6 +462,14 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         } else {
             Poll::Ready(checked)
         }
+    }
+
+    /// Updates the gauges. Called on every manager poll, since `poll` is skipped while pool
+    /// imports are at capacity.
+    pub(crate) fn update_metrics(&self) {
+        self.metrics.pending_transactions.set(self.pending.len() as f64);
+        self.metrics.body_bytes.set(self.bytes as f64);
+        self.metrics.inflight_cell_requests.set(self.requests.len() as f64);
     }
 
     // Records that `peer` announced the blob transaction `hash` with the cells in `mask`. Returns
@@ -981,7 +986,7 @@ struct BlobFetcherMetrics {
     inflight_cell_requests: Gauge,
     /// `GetCells` requests sent.
     cell_requests: Counter,
-    /// `GetCells` requests that timed out or got no reply.
+    /// `GetCells` requests that timed out, failed or got an invalid reply.
     failed_cell_requests: Counter,
 }
 
