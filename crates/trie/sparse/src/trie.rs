@@ -5,7 +5,7 @@ use crate::{
 use alloc::boxed::Box;
 use alloy_primitives::{map::B256Map, B256};
 use reth_execution_errors::{SparseTrieErrorKind, SparseTrieResult};
-use reth_trie_common::{ProofTrieNode, ProofV2Target, ProofV2TargetParent};
+use reth_trie_common::{ProofTrieNode, ProofV2TargetParent};
 
 /// A sparse trie that is either in a "blind" state (no nodes are revealed, root node hash is
 /// unknown) or in a "revealed" state (root node has been revealed and the trie can be updated).
@@ -211,7 +211,7 @@ impl<T: SparseTrieTrait> RevealableSparseTrie<T> {
     }
 }
 
-impl<T: SparseTrieTrait> RevealableSparseTrie<T> {
+impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
     /// Applies batch leaf updates to the sparse trie.
     ///
     /// For blind tries, all updates are kept in the map and proof targets are emitted
@@ -238,25 +238,6 @@ impl<T: SparseTrieTrait> RevealableSparseTrie<T> {
                 Ok(())
             }
             Self::Revealed(trie) => trie.update_leaves(updates, proof_required_fn),
-        }
-    }
-
-    /// Applies leaf updates with exact-path proof requests, including branch-only hydration.
-    ///
-    /// Blind tries request full-key proofs. Revealed tries preserve the inner implementation's
-    /// target paths. Blocked updates remain in the map for retry after revealing the proofs.
-    pub fn update_leaves_with_proof_targets(
-        &mut self,
-        updates: &mut B256Map<LeafUpdate>,
-        mut proof_required_fn: impl FnMut(ProofV2Target),
-    ) -> SparseTrieResult<()> {
-        match self {
-            Self::Blind(_) => self.update_leaves(updates, |key, parent| {
-                proof_required_fn(ProofV2Target::new(key).with_parent(parent));
-            }),
-            Self::Revealed(trie) => {
-                trie.update_leaves_with_proof_targets(updates, proof_required_fn)
-            }
         }
     }
 }

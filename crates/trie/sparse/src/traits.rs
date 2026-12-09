@@ -9,7 +9,7 @@ use alloy_primitives::{
 };
 use alloy_trie::BranchNodeCompact;
 use reth_execution_errors::SparseTrieResult;
-use reth_trie_common::{Nibbles, ProofTrieNode, ProofV2Target, ProofV2TargetParent};
+use reth_trie_common::{Nibbles, ProofTrieNode, ProofV2TargetParent};
 
 /// Modification epoch assigned to cached sparse trie nodes.
 ///
@@ -239,22 +239,6 @@ pub trait SparseTrie: Sized + Debug + Send + Sync {
         updates: &mut B256Map<LeafUpdate>,
         proof_required_fn: impl FnMut(B256, ProofV2TargetParent),
     ) -> SparseTrieResult<()>;
-
-    /// Applies leaf updates, preserving exact branch paths in proof requests.
-    ///
-    /// Unlike [`Self::update_leaves`], extension-split requests stop at the backing branch
-    /// rather than following a zero-padded key into an unrelated descendant. Implementations
-    /// without exact-path requests fall back to full-key targets. Updates and retries have
-    /// the same semantics as [`Self::update_leaves`].
-    fn update_leaves_with_proof_targets(
-        &mut self,
-        updates: &mut B256Map<LeafUpdate>,
-        mut proof_required_fn: impl FnMut(ProofV2Target),
-    ) -> SparseTrieResult<()> {
-        self.update_leaves(updates, |key, parent| {
-            proof_required_fn(ProofV2Target::new(key).with_parent(parent));
-        })
-    }
 }
 
 /// Tracks modifications to the sparse trie structure.

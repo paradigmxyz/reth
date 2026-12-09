@@ -1,4 +1,5 @@
-use reth_trie_common::{depth_first_cmp, Nibbles, ProofV2Target};
+use crate::trie_cursor::depth_first;
+use reth_trie_common::{Nibbles, ProofV2Target};
 
 // Returns the path of the already-revealed parent branch for a target. `None` means the target
 // needs the actual trie root, while `Some(Nibbles::new())` means the root branch is already
@@ -29,7 +30,8 @@ pub(crate) struct SubTrieTargets<'a> {
     /// The path of the already-revealed parent branch. `None` means the actual trie root is
     /// requested, while `Some(Nibbles::new())` means the root branch is already revealed.
     pub(crate) parent_prefix: Option<Nibbles>,
-    /// The targets belonging to this sub-trie, sorted in depth-first post-order.
+    /// The targets belonging to this sub-trie. These will be sorted by their `key` field,
+    /// lexicographically.
     pub(crate) targets: &'a [ProofV2Target],
 }
 
@@ -40,13 +42,12 @@ pub(crate) struct SubTrieTargets<'a> {
 pub(crate) fn iter_sub_trie_targets(
     targets: &mut [ProofV2Target],
 ) -> impl Iterator<Item = SubTrieTargets<'_>> {
-    // Sort by parent context first so equal parents are contiguous, then in traversal order so
-    // descendants precede exact-path ancestors. Targets below the same direct child remain
-    // contiguous. `None` and a known root parent remain distinct.
+    // Sort by parent context first so equal parents are contiguous, then by target key so targets
+    // below the same direct child are contiguous. `None` and a known root parent remain distinct.
     targets.sort_unstable_by(|a, b| {
         known_parent_prefix(a)
             .cmp(&known_parent_prefix(b))
-            .then_with(|| depth_first_cmp(&a.key_nibbles, &b.key_nibbles))
+            .then_with(|| a.key_nibbles.cmp(&b.key_nibbles))
     });
 
     // A revealed sibling can contain updates that are not present in the database view.
@@ -83,7 +84,7 @@ impl<'a> TargetsCursor<'a> {
             if self
                 .targets
                 .get(self.index + 1)
-                .is_none_or(|next| depth_first_cmp(path, &next.key_nibbles).is_lt())
+                .is_none_or(|next| depth_first::cmp(path, &next.key_nibbles).is_lt())
             {
                 return false
             }
