@@ -686,7 +686,7 @@ mod tests {
             vec![stored_slot],
             None,
         );
-        provider.commit_storage_chunk(write, B256::ZERO, chunk).unwrap();
+        provider.commit_storage_chunks(write, B256::ZERO, vec![chunk]).unwrap();
         let write = provider.advance_snap_pivot(write, generation(2, state_root(&moved))).unwrap();
         let (block, parent) = block(2);
         let changes = vec![AccountChanges::new(CHANGED).with_storage_change(SlotChanges::new(
@@ -732,10 +732,16 @@ mod tests {
         let write = provider.start_snap_attempt(generation(1, state_root(&accounts))).unwrap();
         provider.start_account_coverage(write).unwrap();
         provider
-            .commit_storage_chunk(
+            .commit_storage_chunks(
                 write,
                 B256::ZERO,
-                StorageChunk::new(changed, contract.storage_root, B256::ZERO, vec![stale], None),
+                vec![StorageChunk::new(
+                    changed,
+                    contract.storage_root,
+                    B256::ZERO,
+                    vec![stale],
+                    None,
+                )],
             )
             .unwrap();
 
@@ -743,10 +749,16 @@ mod tests {
         let write = provider.start_snap_attempt(generation(2, state_root(&accounts))).unwrap();
         provider.start_account_coverage(write).unwrap();
         provider
-            .commit_storage_chunk(
+            .commit_storage_chunks(
                 write,
                 B256::ZERO,
-                StorageChunk::new(later, contract.storage_root, B256::ZERO, vec![stale], None),
+                vec![StorageChunk::new(
+                    later,
+                    contract.storage_root,
+                    B256::ZERO,
+                    vec![stale],
+                    None,
+                )],
             )
             .unwrap();
 
