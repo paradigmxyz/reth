@@ -53,6 +53,7 @@ use crate::{
 use alloy_eips::{
     eip2718::{Encodable2718, Typed2718},
     eip7594::BlobCellMask,
+    merge::SLOT_DURATION,
 };
 use alloy_primitives::{
     bytes::BufMut,
@@ -102,7 +103,10 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot, oneshot::error::RecvError};
+use tokio::{
+    sync::{mpsc, oneshot, oneshot::error::RecvError},
+    time::{self, Sleep},
+};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, trace};
 
@@ -377,6 +381,9 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     /// Fetches the columns the custody gained for samples already in the pool, one at a time so
     /// two merges into a stored sample can't overwrite each other.
     custody_gain_fetches: FuturesUnordered<Pin<Box<dyn Future<Output = B256Set> + Send>>>,
+    /// Scans the pool again a slot after a custody change or a fetch ends, for samples it
+    /// couldn't complete or that were pooled after its scan. Stops once a scan finds none.
+    custody_gain_retry: Option<Pin<Box<Sleep>>>,
     /// All currently pending transactions grouped by peers.
     ///
     /// This way we can track incoming transactions and prevent multiple pool imports for the same
@@ -512,6 +519,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             blob_fetcher,
             pooled_custody,
             custody_gain_fetches: Default::default(),
+            custody_gain_retry: None,
             transactions_by_peers: Default::default(),
             announcement_hashes: B256Set::default(),
             pool_imports: Default::default(),
@@ -1786,6 +1794,46 @@ where
         ));
     }
 
+    // Scans the pool for samples lacking custody columns when the custody changed or a rescan is
+    // due, and announces the samples each finished fetch filled. One fetch runs at a time.
+    fn poll_custody_gains(&mut self, cx: &mut Context<'_>) {
+        loop {
+            let custody = reth_network_api::NetworkInfo::cell_custody(&self.network).get();
+            let rescan = self.poll_custody_rescan(cx);
+            if self.custody_gain_fetches.is_empty() && (rescan || custody != self.pooled_custody) {
+                self.scan_custody_gains(custody, rescan);
+            }
+            // Polled after starting a fetch or a timer, so either wakes the manager.
+            let Poll::Ready(Some(gained)) = self.custody_gain_fetches.poll_next_unpin(cx) else {
+                return
+            };
+            self.announce_custody_gains(gained);
+            self.schedule_custody_rescan();
+        }
+    }
+
+    // Returns whether the rescan timer fired.
+    fn poll_custody_rescan(&mut self, cx: &mut Context<'_>) -> bool {
+        self.custody_gain_retry.as_mut().is_some_and(|timer| timer.as_mut().poll(cx).is_ready())
+    }
+
+    // Scans the pool again a slot from now.
+    fn schedule_custody_rescan(&mut self) {
+        self.custody_gain_retry = Some(Box::pin(time::sleep(SLOT_DURATION)));
+    }
+
+    // Starts a fetch of the `custody` columns pooled samples lack. A scan after a custody change
+    // that finds none still rescans once, for samples pooled meanwhile.
+    fn scan_custody_gains(&mut self, custody: BlobCellMask, rescan: bool) {
+        self.pooled_custody = custody;
+        self.custody_gain_retry = None;
+        match self.fetch_custody_gains(custody) {
+            Some(fetch) => self.custody_gain_fetches.push(fetch),
+            None if !rescan => self.schedule_custody_rescan(),
+            None => {}
+        }
+    }
+
     // Returns a fetch of the `custody` columns that pooled samples lack, from the eth/72 peers
     // that saw each, or `None` if no sample lacks any.
     fn fetch_custody_gains(
@@ -1946,16 +1994,8 @@ where
         for (peer_id, tx) in this.blob_fetcher.poll_refetches(cx) {
             this.transaction_fetcher.on_announcement(peer_id, [tx]);
         }
-        // Pooled samples fetch the columns the custody gained, as EIP-8070 requires. A change
-        // while a fetch runs is handled once it ends.
-        let custody = reth_network_api::NetworkInfo::cell_custody(&this.network).get();
-        if this.custody_gain_fetches.is_empty() && custody != this.pooled_custody {
-            this.custody_gain_fetches.extend(this.fetch_custody_gains(custody));
-            this.pooled_custody = custody;
-        }
-        while let Poll::Ready(Some(gained)) = this.custody_gain_fetches.poll_next_unpin(cx) {
-            this.announce_custody_gains(gained);
-        }
+        // Pooled samples fetch the columns the custody gains, as EIP-8070 requires.
+        this.poll_custody_gains(cx);
 
         // Remember whether response polling stopped at capacity so imports completing below
         // can trigger another poll even if the waiting response has not registered a waker yet.
@@ -3003,6 +3043,8 @@ mod tests {
         response.send(Ok(reply(&[hash], requested))).unwrap();
         poll_until(&mut manager, |manager| manager.pool.contains(&hash).then_some(())).await;
         manager.peers.get_mut(&first).unwrap().seen_transactions.insert(hash);
+        // The second peer never answers, and announcing to it would make it a provider.
+        manager.peers.remove(&second);
         // `OkValidator` keeps no sidecar, so the sample is stored as the pool would.
         let sample = BlobTransactionCellSidecar::new(
             cells.commitments().to_vec(),
@@ -3054,25 +3096,64 @@ mod tests {
             assert_eq!(stored.cells(), cells.matching_cells(columns).unwrap());
         }
         // Peers are told of the columns the samples gained.
-        let announced =
+        let announced = poll_until(&mut manager, |_| {
             std::iter::from_fn(|| network.try_recv_handle_message().ok()).find_map(|message| {
                 match message {
                     NetworkHandleMessage::SendPooledTransactionHashes {
                         peer_id,
                         msg: NewPooledTransactionHashes::Eth72(announced),
-                    } if peer_id == second && announced.cell_mask == Some(columns.to_b128()) => {
+                    } if peer_id == first && announced.cell_mask == Some(columns.to_b128()) => {
                         Some(announced)
                     }
                     _ => None,
                 }
-            });
-        assert_eq!(B256Set::from_iter(announced.unwrap().hashes), both);
+            })
+        })
+        .await;
+        assert_eq!(B256Set::from_iter(announced.hashes), both);
 
         // Samples that left the pool ask for nothing.
         manager.pool.remove_transactions(both.into_iter().collect());
-        NetworkInfo::cell_custody(&manager.network).set(columns.union(BlobCellMask::ALL.first(1)));
+        let custody = columns.union(BlobCellMask::ALL.first(1));
+        NetworkInfo::cell_custody(&manager.network).set(custody);
         let _ = manager.poll_unpin(&mut cx);
         assert!(matches!(first_rx.try_recv(), Err(TryRecvError::Empty)));
+
+        // A sample no peer saw when the custody grew is asked for a slot later, once one has.
+        tokio::time::pause();
+        let (mut unseen, _) = blob_tx_without_blobs_at(1, 2);
+        let unseen_hash = *unseen.hash();
+        let sample = BlobTransactionCellSidecar::new(
+            cells.commitments().to_vec(),
+            cells.proofs().to_vec(),
+            cells.matching_cells(custody).unwrap(),
+            custody,
+        )
+        .unwrap();
+        assert!(unseen.set_blob_sidecar(PooledBlobSidecar::from_cells(sample.clone())));
+        manager.pool.add_external_transaction(unseen).await.unwrap();
+        manager.pool.blob_store().insert_cells(unseen_hash, sample).unwrap();
+        let gained = BlobCellMask::from_bits(0b11 << 110);
+        NetworkInfo::cell_custody(&manager.network).set(custody.union(gained));
+        let _ = manager.poll_unpin(&mut cx);
+        assert!(matches!(first_rx.try_recv(), Err(TryRecvError::Empty)));
+        manager.peers.get_mut(&first).unwrap().seen_transactions.insert(unseen_hash);
+        // Timers round up to the next millisecond, and resuming keeps the timeouts below working.
+        tokio::time::advance(SLOT_DURATION + Duration::from_millis(1)).await;
+        tokio::time::resume();
+        let PeerRequest::GetCells { request, response } =
+            poll_until(&mut manager, |_| first_rx.try_recv().ok()).await
+        else {
+            panic!("expected a GetCells request")
+        };
+        assert_eq!(request.hashes, [unseen_hash]);
+        assert_eq!(request.cell_mask(0).unwrap(), gained);
+        response.send(Ok(reply(&request.hashes, gained))).unwrap();
+        poll_until(&mut manager, |manager| {
+            let stored = manager.pool.blob_store().get_cell_sidecar(unseen_hash).unwrap()?;
+            (stored.mask() == custody.union(gained)).then_some(())
+        })
+        .await;
     }
 
     #[tokio::test]
