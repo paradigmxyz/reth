@@ -76,7 +76,6 @@ reth-concurrency = { workspace = true, features = ["async-test"] }
 alloy-node-bindings.workspace = true
 alloy-provider = { workspace = true, features = ["reqwest"] }
 alloy-rpc-types-eth.workspace = true
-backon.workspace = true
 blake3.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }

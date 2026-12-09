@@ -1761,17 +1761,22 @@ where
                 trace!(target: "net::tx", ?peer_id, "peer returned empty response");
             }
             FetchEvent::AnnouncementMismatch { peer_id } => {
-                let Some(peer) = self.peers.get(&peer_id) else { return };
-                let requests = peer.request_tx().clone();
-                // Remove the session from transaction tracking before the transport disconnects.
-                self.on_peer_session_closed(&peer_id);
-                self.report_peer(peer_id, ReputationChangeKind::BadAnnouncement);
-                self.network.send_message(NetworkHandleMessage::DisconnectSession(
-                    requests,
-                    DisconnectReason::ProtocolBreach,
-                ));
+                self.disconnect_for_breach(peer_id, ReputationChangeKind::BadAnnouncement);
             }
         }
+    }
+
+    // Reports `peer_id` with `kind` and disconnects it for a protocol breach.
+    fn disconnect_for_breach(&mut self, peer_id: PeerId, kind: ReputationChangeKind) {
+        let Some(peer) = self.peers.get(&peer_id) else { return };
+        let requests = peer.request_tx().clone();
+        // Remove the session from transaction tracking before the transport disconnects.
+        self.on_peer_session_closed(&peer_id);
+        self.report_peer(peer_id, kind);
+        self.network.send_message(NetworkHandleMessage::DisconnectSession(
+            requests,
+            DisconnectReason::ProtocolBreach,
+        ));
     }
 }
 
@@ -1855,8 +1860,24 @@ where
 
         // Import blob transactions whose cells passed their check.
         if this.has_capacity_for_pending_pool_imports() &&
-            let Poll::Ready(verified) = this.blob_fetcher.poll(cx, &this.peers)
+            let Poll::Ready(checked) = this.blob_fetcher.poll(cx, &this.peers)
         {
+            let mut verified = Vec::with_capacity(checked.len());
+            for result in checked {
+                match result {
+                    Ok(tx) => verified.push(tx),
+                    // Peers sending invalid cells must be disconnected, see
+                    // <https://github.com/ethereum/devp2p/blob/master/caps/eth.md#cells-0x15>, but
+                    // only a body's sender failing its own proofs is certainly at fault.
+                    Err((peer_id, true)) => {
+                        this.disconnect_for_breach(peer_id, ReputationChangeKind::BadTransactions)
+                    }
+                    // A session opened since didn't send them, so it stays.
+                    Err((peer_id, false)) => {
+                        this.report_peer(peer_id, ReputationChangeKind::BadTransactions)
+                    }
+                }
+            }
             this.import_verified_blob_transactions(verified);
         }
         // Bodies that had no room in the cell fetcher are fetched again once they have.
@@ -2876,8 +2897,8 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    async fn failed_cell_check_recovers_after_an_excluded_peers_body() {
-        let (mut manager, _network) = new_eth_tx_manager(OkValidator::default()).await;
+    async fn failed_cell_check_disconnects_the_cell_sender() {
+        let (mut manager, mut network) = new_eth_tx_manager(OkValidator::default()).await;
         let ids = [1, 2, 3].map(PeerId::repeat_byte);
         let mut rxs = ids.map(|id| {
             let (peer, rx) = new_mock_session(id, EthVersion::Eth72);
@@ -2912,15 +2933,19 @@ mod tests {
         };
         let mask = request.cell_mask(0).unwrap();
 
-        // The first peer announces it again, and the check of its corrupted cells fails while its
-        // body request is in flight.
+        // Announcing it again doesn't fetch the held body again. The check of the first peer's
+        // corrupted cells then fails, so it's disconnected and the retry asks the second peer for
+        // the body.
         manager.on_new_pooled_transaction_hashes(ids[0], announcement.into());
         poll_once(&mut manager).await;
-        let Ok(PeerRequest::GetPooledTransactions { response: body_response, .. }) =
-            rxs[0].try_recv()
-        else {
-            panic!("expected a body request")
-        };
+        assert!(rxs[0].is_empty());
+        assert!(matches!(
+            network.try_recv_handle_message(),
+            Ok(NetworkHandleMessage::ReputationChange(
+                _,
+                ReputationChangeKind::AlreadySeenTransaction
+            ))
+        ));
         let mut corrupted = Cells {
             hashes: vec![hash],
             cells: vec![cells.matching_cells(mask).unwrap()],
@@ -2928,25 +2953,29 @@ mod tests {
         };
         corrupted.cells[0][0][31] ^= 1;
         response.send(Ok(corrupted)).unwrap();
-        // The retry then waits behind it for another provider.
-        reth_concurrency::_async::time::timeout(Duration::from_secs(10), async {
-            while manager.transaction_fetcher.candidate_peers(&hash).len() < 2 {
+        let response = reth_concurrency::_async::time::timeout(Duration::from_secs(10), async {
+            loop {
                 poll_once(&mut manager).await;
+                if let Ok(PeerRequest::GetPooledTransactions { response, .. }) = rxs[1].try_recv() {
+                    break response
+                }
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
-        assert_eq!(manager.transaction_fetcher.candidate_peers(&hash), [ids[0], ids[1]]);
-
-        // Its body is discarded and drops the queued request, so the retry asks the second peer
-        // again at once.
-        body_response.send(Ok(PooledTransactions(vec![body.clone()]))).unwrap();
-        poll_once(&mut manager).await;
-        assert!(rxs[0].is_empty() && rxs[2].is_empty());
-        let Ok(PeerRequest::GetPooledTransactions { response, .. }) = rxs[1].try_recv() else {
-            panic!("expected a body request")
-        };
+        assert!(!manager.peers.contains_key(&ids[0]));
+        assert!(matches!(
+            network.try_recv_handle_message(),
+            Ok(NetworkHandleMessage::ReputationChange(peer, ReputationChangeKind::BadTransactions))
+                if peer == ids[0]
+        ));
+        assert!(matches!(
+            network.try_recv_handle_message(),
+            Ok(NetworkHandleMessage::DisconnectSession(_, DisconnectReason::ProtocolBreach))
+        ));
+        // The other providers sent no cells, so they stay.
+        assert!(ids[1..].iter().all(|id| manager.peers.contains_key(id)));
         response.send(Ok(PooledTransactions(vec![body]))).unwrap();
         poll_once(&mut manager).await;
         // The cells come from a provider that wasn't excluded, and the transaction is imported.

@@ -265,7 +265,7 @@ not (
     test(=transactions::tests::blob_tx_with_a_nonce_too_low_is_not_kept_for_a_retry) or
     test(=transactions::tests::blob_txs_checked_together_are_imported_in_nonce_order) or
     test(=transactions::tests::broadcast_announces_blob_transactions_from_the_pool) or
-    test(=transactions::tests::failed_cell_check_recovers_after_an_excluded_peers_body) or
+    test(=transactions::tests::failed_cell_check_disconnects_the_cell_sender) or
     test(=transactions::tests::test_bad_blob_sidecar_not_cached_as_bad_import) or
     test(=transactions::tests::test_failed_request_retries_on_alternate_peer) or
     test(=transactions::tests::test_handle_incoming_transactions) or
@@ -668,6 +668,7 @@ not (
     test(=db::db_get_mdbx_packed_trie_keys) or
     test(=db::db_get_mdbx_raw_table_range) or
     test(=db::db_get_mdbx_subkey_points_and_ranges) or
+    test(=db::db_list_trie_rows_across_storage_layouts) or
     test(=dev_node_eth_syncing) or
     test(=dev_node_send_tx_and_mine) or
     test(=download::custom_static_files_selection_reuse_and_repair) or
