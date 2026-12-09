@@ -471,7 +471,10 @@ impl DecodedMultiProofV2 {
     ) -> Result<AccountProof, alloy_rlp::Error> {
         let hashed_address = keccak256(address);
         let nibbles = Nibbles::unpack(hashed_address);
-        let (proof, leaf) = encode_proof_path(&self.account_proofs, &nibbles);
+        let mut proof = Vec::new();
+        let leaf = fill_proof_paths(&self.account_proofs, core::iter::once((nibbles, &mut proof)))
+            .pop()
+            .flatten();
         self.account_proof_from_path(address, hashed_address, slots, proof, leaf)
     }
 
@@ -657,30 +660,6 @@ impl DecodedMultiProofV2 {
     }
 }
 
-/// Encodes the path in root-to-leaf order and returns the matching leaf value, if present.
-fn encode_proof_path<'a>(
-    nodes: &'a [ProofTrieNode],
-    path: &Nibbles,
-) -> (Vec<Bytes>, Option<&'a [u8]>) {
-    let mut proof = Vec::new();
-    let mut terminal = None;
-    for (index, node) in nodes.iter().enumerate().rev() {
-        if !path.starts_with(&node.path) {
-            continue
-        }
-        terminal = Some(node);
-        proof.extend(encode_v2_proof_node(node));
-        // A child branch off the requested path still proves absence below this extension.
-        if let Some(branch) = index.checked_sub(1).map(|i| &nodes[i]) &&
-            is_extension_child(branch, node) &&
-            !path.starts_with(&branch.path)
-        {
-            proof.extend(encode_v2_proof_node(branch));
-        }
-    }
-    (proof, terminal.and_then(|node| matching_leaf_value(node, path)))
-}
-
 /// Inline children are already encoded in their parent and must not be emitted separately.
 fn encode_v2_proof_node(node: &ProofTrieNode) -> Option<Bytes> {
     let mut encoded = Vec::new();
@@ -692,16 +671,6 @@ fn encode_v2_proof_node(node: &ProofTrieNode) -> Option<Bytes> {
 fn is_extension_child(child: &ProofTrieNode, parent: &ProofTrieNode) -> bool {
     let TrieNode::Extension(extension) = &parent.node else { return false };
     child.path.starts_with(&parent.path) && child.path.slice(parent.path.len()..) == extension.key
-}
-
-fn matching_leaf_value<'a>(node: &'a ProofTrieNode, path: &Nibbles) -> Option<&'a [u8]> {
-    if let TrieNode::Leaf(leaf) = &node.node &&
-        path.ends_with(&leaf.key)
-    {
-        Some(&leaf.value)
-    } else {
-        None
-    }
 }
 
 /// Fills the encoded paths and returns their leaf values in input order for decoding.
@@ -736,7 +705,10 @@ fn fill_proof_paths<'a, 'b>(
                 proof.push(bytes.clone());
             }
             if path.starts_with(&node.path) {
-                **leaf = matching_leaf_value(node, path);
+                **leaf = match &node.node {
+                    TrieNode::Leaf(leaf) if path.ends_with(&leaf.key) => Some(&leaf.value[..]),
+                    _ => None,
+                };
             }
         }
     }
@@ -1562,7 +1534,8 @@ mod tests {
         let nodes = &proof.storage_proofs[&B256::ZERO];
         for (path, value) in [(leaf_0_path, 1), (leaf_1_path, 2)] {
             let key = path.join(&leaf_key);
-            let (encoded, _) = encode_proof_path(nodes, &key);
+            let mut encoded = Vec::new();
+            fill_proof_paths(nodes, core::iter::once((key, &mut encoded)));
             assert_eq!(encoded, vec![witness[&storage_root].clone()]);
             verify_proof(storage_root, key, Some(alloy_rlp::encode(U256::from(value))), &encoded)
                 .unwrap();
@@ -2189,19 +2162,16 @@ mod tests {
         for path in paths {
             builder.add_leaf(path, &[1]);
         }
-        builder.root();
+        let storage = StorageMultiProof {
+            root: builder.root(),
+            subtree: builder.take_proof_nodes(),
+            branch_node_masks: Default::default(),
+        };
+        let expected = slots.map(|slot| storage.storage_proof(slot).unwrap());
         let nodes = decoded_proof_nodes_to_v2(
-            builder.take_proof_nodes().try_into().unwrap(),
-            &Default::default(),
+            storage.subtree.try_into().unwrap(),
+            &storage.branch_node_masks,
         );
-        let expected = slots.map(|slot| {
-            let proof = StorageProof::new(slot);
-            StorageProof {
-                value: U256::ONE,
-                proof: encode_proof_path(&nodes, &proof.nibbles).0,
-                ..proof
-            }
-        });
         let proof = DecodedMultiProofV2 {
             storage_proofs: B256Map::from_iter([(keccak256(Address::ZERO), nodes)]),
             ..Default::default()
