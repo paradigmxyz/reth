@@ -101,6 +101,7 @@ tempfile.workspace = true
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-era-downloader/fuzz",
     "reth-era-utils/fuzz",
     "reth-exex/fuzz",

@@ -7,7 +7,6 @@ use crate::{
     Cursor, Error, Stat, TableObject,
 };
 use ffi::{MDBX_txn_flags_t, MDBX_TXN_RDONLY, MDBX_TXN_READWRITE};
-use parking_lot::{Mutex, MutexGuard};
 use std::{
     ffi::{c_uint, c_void},
     fmt::{self, Debug},
@@ -19,6 +18,12 @@ use std::{
 
 #[cfg(feature = "read-tx-timeouts")]
 use ffi::mdbx_txn_renew;
+
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::parking_lot::{Mutex, MutexGuard};
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use parking_lot::{Mutex, MutexGuard};
 
 mod private {
     use super::*;
@@ -180,7 +185,7 @@ where
                 mdbx_result(unsafe { ffi::mdbx_txn_commit_ex(txn, latency.mdbx_commit_latency()) })
                     .map(|v| (v, latency))
             } else {
-                let (sender, rx) = sync_channel(0);
+                let (sender, rx) = sync_channel(usize::from(cfg!(all(feature = "fuzz", dst))));
                 self.env()
                     .txn_manager()
                     .send_message(TxnManagerMessage::Commit { tx: TxnPtr(txn), sender });
@@ -355,7 +360,7 @@ where
                     // mdbx_txn_abort if the reset fails or the pool is full.
                     self.env.ro_txn_pool().push(txn);
                 } else {
-                    let (sender, rx) = sync_channel(0);
+                    let (sender, rx) = sync_channel(usize::from(cfg!(all(feature = "fuzz", dst))));
                     self.env
                         .txn_manager()
                         .send_message(TxnManagerMessage::Abort { tx: TxnPtr(txn), sender });
@@ -525,7 +530,7 @@ impl Transaction<RW> {
             return Err(Error::NestedTransactionsUnsupportedWithWriteMap)
         }
         self.txn_execute(|txn| {
-            let (tx, rx) = sync_channel(0);
+            let (tx, rx) = sync_channel(usize::from(cfg!(all(feature = "fuzz", dst))));
             self.env().txn_manager().send_message(TxnManagerMessage::Begin {
                 parent: TxnPtr(txn),
                 flags: RW::OPEN_FLAGS,

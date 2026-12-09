@@ -3,10 +3,10 @@ use crate::{
     error::{mdbx_result, Result},
     CommitLatency,
 };
-use std::{
-    fmt, ptr,
-    sync::mpsc::{sync_channel, Receiver, SyncSender},
-};
+use std::{fmt, ptr, sync::mpsc::SyncSender};
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use std::sync::mpsc::{sync_channel, Receiver};
 
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct TxnPtr(pub(crate) *mut ffi::MDBX_txn);
@@ -35,9 +35,17 @@ impl fmt::Debug for TxnManagerMessage {
 /// - Opening, aborting, and committing transactions using [`TxnManager::send_message`] with the
 ///   corresponding [`TxnManagerMessage`]
 /// - Aborting long-lived read transactions (if the `read-tx-timeouts` feature is enabled and
-///   `TxnManager::with_max_read_transaction_duration` is called)
+///   `TxnManager::new_with_max_read_transaction_duration` is called)
+///
+/// Under `fuzz` plus `--cfg dst`, write transactions run inline on the simulation's single OS
+/// thread to preserve MDBX's write-transaction thread affinity.
 #[derive(Debug)]
 pub(crate) struct TxnManager {
+    #[cfg(all(feature = "fuzz", dst))]
+    env: EnvPtr,
+    #[cfg(all(feature = "fuzz", dst))]
+    owner: std::thread::ThreadId,
+    #[cfg(not(all(feature = "fuzz", dst)))]
     sender: SyncSender<TxnManagerMessage>,
     #[cfg(feature = "read-tx-timeouts")]
     read_transactions: Option<read_transactions::ReadTransactionMonitor>,
@@ -45,16 +53,29 @@ pub(crate) struct TxnManager {
 
 impl TxnManager {
     pub(crate) fn new(env: EnvPtr) -> Self {
-        let (tx, rx) = sync_channel(0);
-        let txn_manager = Self {
-            sender: tx,
-            #[cfg(feature = "read-tx-timeouts")]
-            read_transactions: None,
-        };
+        #[cfg(all(feature = "fuzz", dst))]
+        {
+            // Native MDBX write transactions must begin and finish on the same OS thread.
+            Self {
+                env,
+                owner: std::thread::current().id(),
+                #[cfg(feature = "read-tx-timeouts")]
+                read_transactions: None,
+            }
+        }
+        #[cfg(not(all(feature = "fuzz", dst)))]
+        {
+            let (tx, rx) = sync_channel(0);
+            let txn_manager = Self {
+                sender: tx,
+                #[cfg(feature = "read-tx-timeouts")]
+                read_transactions: None,
+            };
 
-        txn_manager.start_message_listener(env, rx);
+            txn_manager.start_message_listener(env, rx);
 
-        txn_manager
+            txn_manager
+        }
     }
 
     /// Spawns a new [`std::thread`] that listens to incoming [`TxnManagerMessage`] messages,
@@ -63,6 +84,7 @@ impl TxnManager {
     /// - [`TxnManagerMessage::Begin`] opens a new transaction with [`ffi::mdbx_txn_begin_ex`]
     /// - [`TxnManagerMessage::Abort`] aborts a transaction with [`ffi::mdbx_txn_abort`]
     /// - [`TxnManagerMessage::Commit`] commits a transaction with [`ffi::mdbx_txn_commit_ex`]
+    #[cfg(not(all(feature = "fuzz", dst)))]
     fn start_message_listener(&self, env: EnvPtr, rx: Receiver<TxnManagerMessage>) {
         let task = move || {
             let env = env;
@@ -114,8 +136,40 @@ impl TxnManager {
         std::thread::Builder::new().name("mdbx-rs-txn-mgr".to_string()).spawn(task).unwrap();
     }
 
+    #[cfg(not(all(feature = "fuzz", dst)))]
     pub(crate) fn send_message(&self, message: TxnManagerMessage) {
         self.sender.send(message).unwrap()
+    }
+
+    #[cfg(all(feature = "fuzz", dst))]
+    pub(crate) fn send_message(&self, message: TxnManagerMessage) {
+        // MDBX requires write begin and finish on the same OS thread even with NOSTICKYTHREADS.
+        assert_eq!(
+            self.owner,
+            std::thread::current().id(),
+            "native MDBX simulation must stay on one OS thread"
+        );
+        match message {
+            TxnManagerMessage::Begin { parent, flags, sender } => {
+                let mut txn = ptr::null_mut();
+                let res = mdbx_result(unsafe {
+                    ffi::mdbx_txn_begin_ex(self.env.0, parent.0, flags, &mut txn, ptr::null_mut())
+                })
+                .map(|_| TxnPtr(txn));
+                sender.send(res).unwrap();
+            }
+            TxnManagerMessage::Abort { tx, sender } => {
+                sender.send(mdbx_result(unsafe { ffi::mdbx_txn_abort(tx.0) })).unwrap();
+            }
+            TxnManagerMessage::Commit { tx, sender } => {
+                let mut latency = CommitLatency::new();
+                let res = mdbx_result(unsafe {
+                    ffi::mdbx_txn_commit_ex(tx.0, latency.mdbx_commit_latency())
+                })
+                .map(|value| (value, latency));
+                sender.send(res).unwrap();
+            }
+        }
     }
 }
 
@@ -126,17 +180,24 @@ mod read_transactions {
         txn_manager::TxnManager,
     };
     use dashmap::{DashMap, DashSet};
-    use std::{
-        backtrace::Backtrace,
-        ops::Deref,
-        sync::{
-            mpsc::{channel, sync_channel, RecvTimeoutError, Sender},
-            Arc,
-        },
-        thread::JoinHandle,
-        time::{Duration, Instant},
-    };
+    use std::{backtrace::Backtrace, ops::Deref, sync::Arc, time::Duration};
     use tracing::{error, trace, warn};
+
+    #[cfg(all(feature = "fuzz", dst))]
+    use reth_concurrency::sync::{
+        mpsc::{sync_channel, RecvTimeoutError, Sender, TrySendError},
+        thread::{self, JoinHandle},
+        time::Instant,
+    };
+    #[cfg(all(feature = "fuzz", dst))]
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[cfg(not(all(feature = "fuzz", dst)))]
+    use std::{
+        sync::mpsc::{channel, RecvTimeoutError, Sender},
+        thread::{self, JoinHandle},
+        time::Instant,
+    };
 
     const READ_TRANSACTIONS_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -150,12 +211,8 @@ mod read_transactions {
             let read_transactions = Arc::new(ReadTransactions::new(duration));
             let read_transactions = read_transactions.start_monitor();
 
-            let (tx, rx) = sync_channel(0);
-
-            let txn_manager = Self { sender: tx, read_transactions: Some(read_transactions) };
-
-            txn_manager.start_message_listener(env, rx);
-
+            let mut txn_manager = Self::new(env);
+            txn_manager.read_transactions = Some(read_transactions);
             txn_manager
         }
 
@@ -198,6 +255,22 @@ mod read_transactions {
         handle: Option<JoinHandle<()>>,
     }
 
+    #[cfg(all(feature = "fuzz", dst))]
+    impl ReadTransactionMonitor {
+        /// Registers the reader and wakes the monitor to recompute its next deadline.
+        pub(super) fn add_active(&self, ptr: *mut ffi::MDBX_txn, tx: TransactionPtr) {
+            self.transactions.add_active(ptr, tx);
+            if let Some(wake) = &self.shutdown {
+                match wake.try_send(()) {
+                    Ok(()) | Err(TrySendError::Full(())) => {}
+                    Err(TrySendError::Disconnected(())) => {
+                        error!(target: "libmdbx", "Read transaction monitor stopped before reader registration");
+                    }
+                }
+            }
+        }
+    }
+
     impl Deref for ReadTransactionMonitor {
         type Target = ReadTransactions;
 
@@ -230,10 +303,21 @@ mod read_transactions {
         ///
         /// The backtrace of the transaction opening is recorded only when debug assertions are
         /// enabled outside DST.
-        active: DashMap<usize, (TransactionPtr, Instant, Option<Arc<Backtrace>>)>,
+        active: DashMap<usize, ActiveReadTransaction>,
         /// List of timed out transactions that were not aborted by the user yet, hence have a
         /// dangling read transaction pointer.
         timed_out_not_aborted: DashSet<usize>,
+        #[cfg(all(feature = "fuzz", dst))]
+        next_registration_order: AtomicU64,
+    }
+
+    #[derive(Debug, Clone)]
+    struct ActiveReadTransaction {
+        tx: TransactionPtr,
+        start: Instant,
+        backtrace: Option<Arc<Backtrace>>,
+        #[cfg(all(feature = "fuzz", dst))]
+        registration_order: u64,
     }
 
     impl ReadTransactions {
@@ -243,14 +327,25 @@ mod read_transactions {
 
         /// Adds a new transaction to the list of active read transactions.
         pub(super) fn add_active(&self, ptr: *mut ffi::MDBX_txn, tx: TransactionPtr) {
+            #[cfg(all(feature = "fuzz", dst))]
+            let registration_order = self.next_registration_order.fetch_add(1, Ordering::Relaxed);
+            #[cfg(all(feature = "fuzz", dst))]
+            assert_ne!(
+                registration_order,
+                u64::MAX,
+                "read transaction registration order exhausted"
+            );
+
             let _ = self.active.insert(
                 ptr as usize,
-                (
+                ActiveReadTransaction {
                     tx,
-                    Instant::now(),
-                    cfg!(all(debug_assertions, not(feature = "fuzz")))
+                    start: Instant::now(),
+                    backtrace: cfg!(all(debug_assertions, not(feature = "fuzz")))
                         .then(|| Arc::new(Backtrace::force_capture())),
-                ),
+                    #[cfg(all(feature = "fuzz", dst))]
+                    registration_order,
+                },
             );
         }
 
@@ -265,7 +360,7 @@ mod read_transactions {
         /// Pointers can be reused by new read transactions, so the transaction identity is
         /// compared as well.
         fn is_active(&self, ptr: usize, tx: &TransactionPtr) -> bool {
-            self.active.get(&ptr).is_some_and(|entry| entry.value().0.is_same(tx))
+            self.active.get(&ptr).is_some_and(|entry| entry.value().tx.is_same(tx))
         }
 
         /// Returns the number of timed out transactions that were not aborted by the user yet.
@@ -273,10 +368,15 @@ mod read_transactions {
             self.timed_out_not_aborted.len()
         }
 
-        /// Spawns a new [`std::thread`] that monitors the list of active read transactions and
+        /// Spawns a thread that monitors the list of active read transactions and
         /// timeouts those that are open for longer than `ReadTransactions.max_duration`.
+        /// Uses the simulated thread and clock under `fuzz` plus `--cfg dst`.
         pub(super) fn start_monitor(self: Arc<Self>) -> ReadTransactionMonitor {
             let transactions = self.clone();
+            // Coalesce reader wakeups; disconnection still signals shutdown.
+            #[cfg(all(feature = "fuzz", dst))]
+            let (shutdown, receiver) = sync_channel(1);
+            #[cfg(not(all(feature = "fuzz", dst)))]
             let (shutdown, receiver) = channel();
             let task = move || {
                 let mut expired = Vec::new();
@@ -292,11 +392,11 @@ mod read_transactions {
                     // hold the transaction lock and then remove the entry from `active`, which
                     // needs the write lock of the shard that the iterator is holding.
                     for entry in &self.active {
-                        let (tx, start, backtrace) = entry.value();
-                        let duration = now - *start;
+                        let transaction = entry.value();
+                        let duration = now - transaction.start;
 
                         if duration > self.max_duration {
-                            expired.push((*entry.key(), tx.clone(), duration, backtrace.clone()));
+                            expired.push((*entry.key(), transaction.clone(), duration));
                         } else {
                             max_active_transaction_duration = Some(
                                 duration.max(max_active_transaction_duration.unwrap_or_default()),
@@ -304,9 +404,17 @@ mod read_transactions {
                         }
                     }
 
+                    // Simulated transaction locks yield, so their order must not depend on
+                    // randomized map iteration or native allocation addresses.
+                    #[cfg(all(feature = "fuzz", dst))]
+                    expired
+                        .sort_unstable_by_key(|(_, transaction, _)| transaction.registration_order);
+
                     // Time out the collected transactions.
-                    for (ptr, tx, open_duration, backtrace) in &expired {
+                    for (ptr, transaction, open_duration) in &expired {
                         let ptr = *ptr;
+                        let tx = &transaction.tx;
+                        let backtrace = &transaction.backtrace;
                         let result = tx.txn_execute_fail_on_timeout(|txn_ptr| {
                             // The transaction could have been committed or dropped after it was
                             // collected, and its pointer could even have been reused by a new
@@ -366,27 +474,65 @@ mod read_transactions {
                         trace!(
                             target: "libmdbx",
                             elapsed = ?now.elapsed(),
-                            active = ?self.active.iter().map(|entry| {
-                                let (tx, start, _) = entry.value();
-                                (tx.clone(), start.elapsed())
-                            }).collect::<Vec<_>>(),
+                            active = ?{
+                                // Debug formatting the simulated transaction lock also yields.
+                                #[cfg(all(feature = "fuzz", dst))]
+                                let active = {
+                                    let mut active = self.active.iter()
+                                        .map(|entry| entry.value().clone())
+                                        .collect::<Vec<_>>();
+                                    active.sort_unstable_by_key(|transaction| transaction.registration_order);
+                                    active.into_iter()
+                                        .map(|transaction| (transaction.tx, transaction.start.elapsed()))
+                                        .collect::<Vec<_>>()
+                                };
+                                #[cfg(not(all(feature = "fuzz", dst)))]
+                                let active = self.active.iter().map(|entry| {
+                                    let transaction = entry.value();
+                                    (transaction.tx.clone(), transaction.start.elapsed())
+                                }).collect::<Vec<_>>();
+                                active
+                            },
                             "Read transactions"
                         );
                     }
 
-                    // Sleep not more than `READ_TRANSACTIONS_CHECK_INTERVAL`, but at least until
-                    // the closest deadline of an active read transaction
+                    #[cfg(all(feature = "fuzz", dst))]
+                    if self.active.is_empty() {
+                        // Idle monitors must not keep the simulator alive with periodic timers.
+                        match receiver.recv() {
+                            Ok(()) => continue,
+                            Err(_) => break,
+                        }
+                    }
+
+                    #[cfg(not(all(feature = "fuzz", dst)))]
                     let sleep_duration = READ_TRANSACTIONS_CHECK_INTERVAL.min(
                         self.max_duration - max_active_transaction_duration.unwrap_or_default(),
                     );
+                    // Wake for the closest collected deadline, or retry if only expired readers
+                    // remain.
+                    #[cfg(all(feature = "fuzz", dst))]
+                    let sleep_duration = max_active_transaction_duration
+                        .map(|duration| self.max_duration - duration)
+                        .unwrap_or(READ_TRANSACTIONS_CHECK_INTERVAL)
+                        .min(READ_TRANSACTIONS_CHECK_INTERVAL);
+                    // Expiration is strictly after the deadline. A zero timeout would keep the
+                    // simulator runnable forever without advancing its virtual clock.
+                    #[cfg(all(feature = "fuzz", dst))]
+                    let sleep_duration = sleep_duration.max(Duration::from_nanos(1));
                     trace!(target: "libmdbx", ?sleep_duration, elapsed = ?now.elapsed(), "Putting transaction monitor to sleep");
                     match receiver.recv_timeout(sleep_duration) {
                         Err(RecvTimeoutError::Timeout) => {}
-                        Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                        #[cfg(all(feature = "fuzz", dst))]
+                        Ok(()) => {}
+                        #[cfg(not(all(feature = "fuzz", dst)))]
+                        Ok(()) => break,
+                        Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
             };
-            let handle = std::thread::Builder::new()
+            let handle = thread::Builder::new()
                 .name("mdbx-rs-read-tx-timeouts".to_string())
                 .spawn(task)
                 .unwrap();
@@ -399,14 +545,23 @@ mod read_transactions {
     mod tests {
         use super::*;
         use crate::{Environment, Error, MaxReadTransactionDuration};
+        use tempfile::tempdir;
+
+        #[cfg(feature = "fuzz")]
+        use reth_concurrency::sync::{
+            mpsc,
+            thread::{self, sleep},
+            time::{Duration, Instant},
+        };
+
+        #[cfg(not(feature = "fuzz"))]
         use std::{
             sync::mpsc,
             thread::{self, sleep},
             time::{Duration, Instant},
         };
-        use tempfile::tempdir;
 
-        #[test]
+        #[reth_concurrency::test]
         fn txn_manager_read_transactions_duration_set() {
             const MAX_DURATION: Duration = Duration::from_secs(1);
 
@@ -424,11 +579,11 @@ mod read_transactions {
                 let tx_ptr = tx.txn() as usize;
                 assert!(read_transactions.active.contains_key(&tx_ptr));
                 assert_eq!(
-                    read_transactions.active.get(&tx_ptr).unwrap().2.is_some(),
+                    read_transactions.active.get(&tx_ptr).unwrap().backtrace.is_some(),
                     cfg!(all(debug_assertions, not(feature = "fuzz"))),
                 );
 
-                let snapshot = read_transactions.active.get(&tx_ptr).unwrap().0.clone();
+                let snapshot = read_transactions.active.get(&tx_ptr).unwrap().tx.clone();
                 assert!(read_transactions.is_active(tx_ptr, &snapshot));
                 tx.open_db(None).unwrap();
                 drop(tx);
@@ -499,7 +654,7 @@ mod read_transactions {
         /// Commits and drops read transactions around their timeout while the monitor is timing
         /// them out. The monitor must not hold a lock on the active transactions while waiting
         /// for a transaction lock, otherwise it deadlocks with commit and drop.
-        #[test]
+        #[reth_concurrency::test]
         fn txn_manager_read_transactions_timeout_commit_drop_race() {
             const MAX_DURATION: Duration = Duration::from_millis(10);
             const THREADS: usize = 16;
@@ -552,7 +707,7 @@ mod read_transactions {
             assert!(read_transactions.timed_out_not_aborted.is_empty());
         }
 
-        #[test]
+        #[reth_concurrency::test]
         fn txn_manager_read_transactions_duration_unbounded() {
             let dir = tempdir().unwrap();
             let env = Environment::builder()
@@ -566,7 +721,7 @@ mod read_transactions {
             assert!(tx.commit().is_ok())
         }
 
-        #[test]
+        #[reth_concurrency::test]
         fn read_transaction_monitor_stops_on_last_environment_drop() {
             let dir = tempdir().unwrap();
             let env = Environment::builder()
@@ -585,7 +740,7 @@ mod read_transactions {
             assert!(transactions.upgrade().is_none(), "monitor retained transaction state");
         }
 
-        #[test]
+        #[reth_concurrency::test]
         fn read_transaction_monitor_shutdown_wakes_waiter() {
             let transactions = Arc::new(ReadTransactions::new(Duration::from_secs(60)));
             let monitor = transactions.start_monitor();

@@ -106,6 +106,7 @@ jsonrpsee = { workspace = true, features = ["server"] }
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-concurrency/fuzz",
     "reth-chain-state/fuzz",
     "reth-evm/fuzz",

@@ -13,6 +13,7 @@ workspace = true
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-chain-state/fuzz",
     "reth-db/fuzz",
     "reth-engine-tree/fuzz",

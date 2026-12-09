@@ -230,7 +230,7 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(32))]
 
-        #[test]
+        #[reth_concurrency::test]
         fn matches_fixture_v1(
             account_blocks in account_blocks_strategy(),
             storage_blocks in storage_blocks_strategy(),
@@ -244,7 +244,7 @@ mod tests {
             check_against_fixture(&account_blocks, &storage_blocks, &existing, false);
         }
 
-        #[test]
+        #[reth_concurrency::test]
         fn matches_fixture_v2(
             account_blocks in account_blocks_strategy(),
             storage_blocks in storage_blocks_strategy(),

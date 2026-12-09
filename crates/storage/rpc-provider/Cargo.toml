@@ -48,6 +48,7 @@ dashmap = { workspace = true, features = ["inline"] }
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-chain-state/fuzz",
     "reth-provider/fuzz",
     "reth-trie/fuzz",

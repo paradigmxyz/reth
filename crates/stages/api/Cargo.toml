@@ -57,6 +57,7 @@ reth-testing-utils.workspace = true
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-provider/fuzz",
     "reth-static-file/fuzz",
     "reth-tokio-util/fuzz",

@@ -55,6 +55,7 @@ alloy-consensus.workspace = true
 
 [features]
 fuzz = [
+    "reth-db-api/fuzz",
     "reth-trie/fuzz",
     "reth-chain-state/fuzz",
     "dep:reth-concurrency",
