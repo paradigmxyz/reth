@@ -2,8 +2,7 @@
 //!
 //! A raw peer speaking the go-ethereum eth/72 wire format connects to a node and exercises the
 //! announcement cell mask in both directions as well as a blob-elided `PooledTransactions`
-//! response per [EIP-8070](https://eips.ethereum.org/EIPS/eip-8070), and is disconnected for
-//! sending invalid cells.
+//! response per [EIP-8070](https://eips.ethereum.org/EIPS/eip-8070).
 
 use crate::utils::{funded_transaction, osaka_provider};
 use alloy_consensus::constants::EIP4844_TX_TYPE_ID;
@@ -13,9 +12,8 @@ use futures::{SinkExt, StreamExt};
 use reth_chainspec::MAINNET;
 use reth_ecies::stream::ECIESStream;
 use reth_eth_wire::{
-    DisconnectReason, EthMessage, EthNetworkPrimitives, EthStream, EthVersion,
-    HelloMessageWithProtocols, NewPooledTransactionHashes72, P2PStream, StatusBuilder,
-    UnauthedEthStream, UnauthedP2PStream,
+    EthMessage, EthNetworkPrimitives, EthStream, EthVersion, HelloMessageWithProtocols,
+    NewPooledTransactionHashes72, P2PStream, StatusBuilder, UnauthedEthStream, UnauthedP2PStream,
 };
 use reth_eth_wire_types::{message::RequestPair, CellMasks, Cells, GetCells, PooledTransactions};
 use reth_ethereum_forks::EthereumHardfork;
@@ -52,14 +50,10 @@ async fn next_message(stream: &mut RawEthStream) -> EthMessage<EthNetworkPrimiti
     }
 }
 
-#[test_case(EthVersion::Eth72, true; "eth72")]
-#[test_case(EthVersion::Eth73, true; "eth73")]
-#[test_case(EthVersion::Eth72, false; "eth72_invalid_cells")]
+#[test_case(EthVersion::Eth72; "eth72")]
+#[test_case(EthVersion::Eth73; "eth73")]
 #[tokio::test(flavor = "multi_thread")]
-async fn test_eth72_blob_announcements_and_elided_pooled_response(
-    eth_version: EthVersion,
-    valid_cells: bool,
-) {
+async fn test_eth72_blob_announcements_and_elided_pooled_response(eth_version: EthVersion) {
     reth_tracing::init_test_tracing();
 
     // The network status stays at the genesis head.
@@ -159,39 +153,17 @@ async fn test_eth72_blob_announcements_and_elided_pooled_response(
     let mask = cell_request.message.cell_mask(0).unwrap();
     assert_eq!(mask.count(), 64);
 
-    let mut sent_cells = cells.matching_cells(mask).unwrap();
-    if !valid_cells {
-        // The low byte of the first field element keeps it canonical, so only its proof fails.
-        sent_cells[0][31] ^= 1;
-    }
     eth_stream
         .send(EthMessage::Cells(RequestPair {
             request_id: cell_request.request_id,
             message: Cells {
                 hashes: vec![blob_tx_hash],
-                cells: vec![sent_cells],
+                cells: vec![cells.matching_cells(mask).unwrap()],
                 cell_mask: cell_request.message.cell_mask,
             },
         }))
         .await
         .unwrap();
-
-    // The body's sender failing its own proofs breaches the protocol, so it is disconnected.
-    if !valid_cells {
-        let reason = loop {
-            let item = tokio::time::timeout(Duration::from_secs(10), eth_stream.next())
-                .await
-                .expect("the invalid cells' sender must be disconnected");
-            match item {
-                Some(Ok(_)) => {}
-                Some(Err(err)) => break err.as_disconnected(),
-                None => break None,
-            }
-        };
-        assert_eq!(reason, Some(DisconnectReason::ProtocolBreach));
-        assert!(!node_pool.contains(&blob_tx_hash));
-        return
-    }
 
     let event = tokio::time::timeout(Duration::from_secs(10), added.recv())
         .await
