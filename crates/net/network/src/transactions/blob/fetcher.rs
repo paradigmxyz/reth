@@ -429,12 +429,14 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
         {
             decrement(&mut self.requests_by_peer, peer, 1);
             if response.is_none() {
-                self.metrics.failed_cell_requests.increment(1);
-            }
+            let no_reply = response.is_none();
             // The reply just came from the session that sent it.
-            if self.on_response(hash, peer, id, response) {
-                self.metrics.failed_cell_requests.increment(1);
+            let invalid = self.on_response(hash, peer, id, response);
+            if invalid {
                 checked.push(Err((peer, true)));
+            }
+            if no_reply || invalid {
+                self.metrics.failed_cell_requests.increment(1);
             }
         }
 
