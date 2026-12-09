@@ -142,6 +142,11 @@ pub trait EstimateCall: Call {
         };
 
         let request_gas_price = request_gas_price(request.as_ref(), evm_env.block_base_fee());
+        let proof_padding_gas = frame_proof_padding_gas(
+            request.as_ref().frames.as_deref().unwrap_or_default(),
+            evm_env.version(),
+        )
+        .map_err(Self::Error::from_eth_err)?;
         let mut tx_env = self.create_txn_env(&evm_env, request, &mut db)?;
 
         // Check funds of the sender (only useful to check if transaction gas price is more than 0).
@@ -157,7 +162,11 @@ pub trait EstimateCall: Call {
             let gas = FrameGas::calculate(frame, evm_env.version())
                 .map_err(reth_evm::execute::map_handler_error)
                 .map_err(Self::Error::from_evm_err)?;
-            if self.call_gas_limit() != 0 && gas.maximum > self.call_gas_limit() {
+            let estimated_gas = gas
+                .maximum
+                .checked_add(proof_padding_gas)
+                .ok_or_else(|| EthApiError::InvalidParams("proof data gas overflows".into()))?;
+            if self.call_gas_limit() != 0 && estimated_gas > self.call_gas_limit() {
                 return Err(EthApiError::InvalidParams(
                     "frame transaction exceeds the RPC gas cap".into(),
                 )
@@ -171,7 +180,7 @@ pub trait EstimateCall: Call {
                 )
                 .into());
             }
-            return Ok(U256::from(gas.maximum));
+            return Ok(U256::from(estimated_gas));
         }
 
         trace!(target: "rpc::eth::estimate", ?tx_env, gas_limit = highest_gas_limit, is_basic_transfer, "Starting gas estimation");

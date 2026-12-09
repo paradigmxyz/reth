@@ -211,7 +211,8 @@ mod tests {
     #[test]
     fn configured_public_validation_gas_cannot_exceed_the_devnet_cap() {
         let mut transaction = tx(vec![frame(FrameMode::Verify, 3, sender())]);
-        transaction.frames[0].limits.execution = MAX_VERIFY_GAS;
+        transaction.frames[0].limits.execution = 100_000;
+        assert!(FrameValidationPolicy::new(&transaction).is_ok());
         assert!(FrameValidationPolicy::with_max_verify_gas(&transaction, MAX_VERIFY_GAS).is_ok());
         assert!(
             FrameValidationPolicy::with_max_verify_gas(&transaction, MAX_VERIFY_GAS + 1).is_ok()
@@ -222,19 +223,11 @@ mod tests {
         );
         transaction.frames[0].limits.execution += 1;
         assert_eq!(
-            FrameValidationPolicy::with_max_verify_gas(&transaction, u64::MAX),
+            FrameValidationPolicy::new(&transaction),
             Err("verification gas budget exceeded")
         );
-    }
-
-    #[test]
-    fn validation_respects_the_devnet_verify_gas_cap() {
-        let mut transaction = tx(vec![frame(FrameMode::Verify, 3, sender())]);
-        transaction.frames[0].limits.execution = 100_000;
-        assert!(FrameValidationPolicy::new(&transaction).is_ok());
-        transaction.frames[0].limits.execution = 100_001;
         assert_eq!(
-            FrameValidationPolicy::new(&transaction),
+            FrameValidationPolicy::with_max_verify_gas(&transaction, u64::MAX),
             Err("verification gas budget exceeded")
         );
     }

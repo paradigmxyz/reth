@@ -837,7 +837,6 @@ mod tests {
             )
             .await
             .unwrap();
-            assert!(estimated > U256::ZERO);
             EthCall::call(&api, request.clone(), Some(BlockId::latest()), EvmOverrides::default())
                 .await
                 .unwrap();
@@ -846,6 +845,25 @@ mod tests {
             assert!(transaction.frames[1].limits.execution > 0);
             assert_eq!(transaction.frames[1].limits.state, 0);
             assert!(transaction.frames[1].limits.execution < 100_000);
+            let mut completed = transaction.clone();
+            completed.frames[0] = proof_frame(address, &[0; 65]);
+            assert!(estimated >= U256::from(completed.gas_limit()));
+
+            let capped_api = mock_eth_api_builder(
+                AddressMap::from_iter([(address, ExtendedAccount::new(0, U256::MAX))]),
+                ChainSpecBuilder::mainnet().bogota_activated().build(),
+            )
+            .gas_cap(GasCap(transaction.gas_limit()))
+            .build();
+            let error = EthCall::estimate_gas_at(
+                &capped_api,
+                transaction.clone().into(),
+                BlockId::latest(),
+                EvmOverrides::default(),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.to_string(), "frame transaction exceeds the RPC gas cap");
         }
     }
 

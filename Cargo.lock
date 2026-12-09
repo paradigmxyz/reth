@@ -3694,7 +3694,7 @@ dependencies = [
 [[package]]
 name = "evm2"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=fb682a76824837d05f2b5af230f045dae5401eeb#fb682a76824837d05f2b5af230f045dae5401eeb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=8c50cfb6a60971d0aa385d5798f3a625aaaba2fd#8c50cfb6a60971d0aa385d5798f3a625aaaba2fd"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -3737,7 +3737,7 @@ dependencies = [
 [[package]]
 name = "evm2-inspectors"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=fb682a76824837d05f2b5af230f045dae5401eeb#fb682a76824837d05f2b5af230f045dae5401eeb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=8c50cfb6a60971d0aa385d5798f3a625aaaba2fd#8c50cfb6a60971d0aa385d5798f3a625aaaba2fd"
 dependencies = [
  "alloy-consensus",
  "alloy-eip2930",
@@ -3761,7 +3761,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=fb682a76824837d05f2b5af230f045dae5401eeb#fb682a76824837d05f2b5af230f045dae5401eeb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=8c50cfb6a60971d0aa385d5798f3a625aaaba2fd#8c50cfb6a60971d0aa385d5798f3a625aaaba2fd"
 dependencies = [
  "evm2",
  "evm2-jit-backend",
@@ -3776,7 +3776,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-backend"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=fb682a76824837d05f2b5af230f045dae5401eeb#fb682a76824837d05f2b5af230f045dae5401eeb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=8c50cfb6a60971d0aa385d5798f3a625aaaba2fd#8c50cfb6a60971d0aa385d5798f3a625aaaba2fd"
 dependencies = [
  "eyre",
  "ruint",
@@ -3785,12 +3785,12 @@ dependencies = [
 [[package]]
 name = "evm2-jit-build"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=fb682a76824837d05f2b5af230f045dae5401eeb#fb682a76824837d05f2b5af230f045dae5401eeb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=8c50cfb6a60971d0aa385d5798f3a625aaaba2fd#8c50cfb6a60971d0aa385d5798f3a625aaaba2fd"
 
 [[package]]
 name = "evm2-jit-builtins"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=fb682a76824837d05f2b5af230f045dae5401eeb#fb682a76824837d05f2b5af230f045dae5401eeb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=8c50cfb6a60971d0aa385d5798f3a625aaaba2fd#8c50cfb6a60971d0aa385d5798f3a625aaaba2fd"
 dependencies = [
  "alloy-primitives",
  "evm2",
@@ -3803,7 +3803,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-codegen"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=fb682a76824837d05f2b5af230f045dae5401eeb#fb682a76824837d05f2b5af230f045dae5401eeb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=8c50cfb6a60971d0aa385d5798f3a625aaaba2fd#8c50cfb6a60971d0aa385d5798f3a625aaaba2fd"
 dependencies = [
  "alloy-primitives",
  "bitflags 2.13.2",
@@ -3826,7 +3826,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-context"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=fb682a76824837d05f2b5af230f045dae5401eeb#fb682a76824837d05f2b5af230f045dae5401eeb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=8c50cfb6a60971d0aa385d5798f3a625aaaba2fd#8c50cfb6a60971d0aa385d5798f3a625aaaba2fd"
 dependencies = [
  "alloy-primitives",
  "evm2",
@@ -3836,7 +3836,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-llvm"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=fb682a76824837d05f2b5af230f045dae5401eeb#fb682a76824837d05f2b5af230f045dae5401eeb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=8c50cfb6a60971d0aa385d5798f3a625aaaba2fd#8c50cfb6a60971d0aa385d5798f3a625aaaba2fd"
 dependencies = [
  "alloy-primitives",
  "cc",
@@ -3849,7 +3849,7 @@ dependencies = [
 [[package]]
 name = "evm2-jit-runtime"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=fb682a76824837d05f2b5af230f045dae5401eeb#fb682a76824837d05f2b5af230f045dae5401eeb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=8c50cfb6a60971d0aa385d5798f3a625aaaba2fd#8c50cfb6a60971d0aa385d5798f3a625aaaba2fd"
 dependencies = [
  "alloy-primitives",
  "crossbeam-channel",
@@ -3876,7 +3876,7 @@ dependencies = [
 [[package]]
 name = "evm2-macros"
 version = "1.0.0"
-source = "git+https://github.com/Rimeeeeee/evm2?rev=fb682a76824837d05f2b5af230f045dae5401eeb#fb682a76824837d05f2b5af230f045dae5401eeb"
+source = "git+https://github.com/Rimeeeeee/evm2?rev=8c50cfb6a60971d0aa385d5798f3a625aaaba2fd#8c50cfb6a60971d0aa385d5798f3a625aaaba2fd"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8163,7 +8163,7 @@ dependencies = [
 [[package]]
 name = "reth-codecs"
 version = "0.9.0"
-source = "git+https://github.com/Rimeeeeee/reth-core?rev=a6e29d71fc5f87a7b1a3a64f2faed5cc00cb5dfb#a6e29d71fc5f87a7b1a3a64f2faed5cc00cb5dfb"
+source = "git+https://github.com/Rimeeeeee/reth-core?rev=87234c10178ea3b4e0e1e259a19128d25199e300#87234c10178ea3b4e0e1e259a19128d25199e300"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -8183,7 +8183,7 @@ dependencies = [
 [[package]]
 name = "reth-codecs-derive"
 version = "0.9.0"
-source = "git+https://github.com/Rimeeeeee/reth-core?rev=a6e29d71fc5f87a7b1a3a64f2faed5cc00cb5dfb#a6e29d71fc5f87a7b1a3a64f2faed5cc00cb5dfb"
+source = "git+https://github.com/Rimeeeeee/reth-core?rev=87234c10178ea3b4e0e1e259a19128d25199e300#87234c10178ea3b4e0e1e259a19128d25199e300"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -9986,7 +9986,7 @@ dependencies = [
 [[package]]
 name = "reth-primitives-traits"
 version = "0.9.0"
-source = "git+https://github.com/Rimeeeeee/reth-core?rev=a6e29d71fc5f87a7b1a3a64f2faed5cc00cb5dfb#a6e29d71fc5f87a7b1a3a64f2faed5cc00cb5dfb"
+source = "git+https://github.com/Rimeeeeee/reth-core?rev=87234c10178ea3b4e0e1e259a19128d25199e300#87234c10178ea3b4e0e1e259a19128d25199e300"
 dependencies = [
  "alloy-consensus",
  "alloy-eip7928",
@@ -10503,7 +10503,7 @@ dependencies = [
 [[package]]
 name = "reth-rpc-traits"
 version = "0.9.0"
-source = "git+https://github.com/Rimeeeeee/reth-core?rev=a6e29d71fc5f87a7b1a3a64f2faed5cc00cb5dfb#a6e29d71fc5f87a7b1a3a64f2faed5cc00cb5dfb"
+source = "git+https://github.com/Rimeeeeee/reth-core?rev=87234c10178ea3b4e0e1e259a19128d25199e300#87234c10178ea3b4e0e1e259a19128d25199e300"
 dependencies = [
  "alloy-consensus",
  "alloy-network",
@@ -11091,7 +11091,7 @@ dependencies = [
 [[package]]
 name = "reth-zstd-compressors"
 version = "0.9.0"
-source = "git+https://github.com/Rimeeeeee/reth-core?rev=a6e29d71fc5f87a7b1a3a64f2faed5cc00cb5dfb#a6e29d71fc5f87a7b1a3a64f2faed5cc00cb5dfb"
+source = "git+https://github.com/Rimeeeeee/reth-core?rev=87234c10178ea3b4e0e1e259a19128d25199e300#87234c10178ea3b4e0e1e259a19128d25199e300"
 dependencies = [
  "zstd",
 ]

@@ -164,23 +164,21 @@ where
         let output = match output {
             Ok(output) => output,
             Err(OrderedWorkerOutputError::Worker(worker::BalWorkerError::Execution {
-                tx_index,
-                tx_gas_limit,
+                transaction,
                 source,
+                ..
             })) => {
                 // Block-gas admission is adjudicated in transaction order and takes
                 // precedence over the failure at this slot.
-                canonical_executor.validate_transaction_gas_limit(tx_gas_limit)?;
+                canonical_executor.validate_transaction_gas(&transaction)?;
 
                 // The transaction is admitted, so its execution failure is the block's
                 // verdict: a BAL miss proves the received BAL diverges from this execution.
-                return Err(
-                    worker::BalWorkerError::Execution { tx_index, tx_gas_limit, source }.into()
-                );
+                return Err(source.into());
             }
             Err(error) => return Err(error.into()),
         };
-        canonical_executor.validate_transaction_gas_limit(output.tx_gas_limit)?;
+        canonical_executor.validate_transaction_gas(&output.transaction)?;
         canonical_executor.commit_transaction(output.result)?;
         senders.push(output.signer);
 
@@ -233,7 +231,7 @@ impl AbortGuard {
 mod tests {
 
     use super::*;
-    use alloy_consensus::{BlockHeader, Header, TxLegacy};
+    use alloy_consensus::{BlockHeader, Header, TxEip8141, TxLegacy};
     use alloy_eip7928::{
         bal::Bal as AlloyBal, AccountChanges, BlockAccessIndex, BlockAccessList, CodeChange,
     };
@@ -242,10 +240,12 @@ mod tests {
         eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE},
         eip7002::{WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS, WITHDRAWAL_REQUEST_PREDEPLOY_CODE},
         eip7251::{CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS, CONSOLIDATION_REQUEST_PREDEPLOY_CODE},
+        eip8141::{Frame, FrameLimits, FrameMode},
     };
-    use alloy_primitives::{Bytes, B256, U256};
+    use alloy_primitives::{Bytes, Sealable, B256, U256};
     use evm2::evm::{
         CacheDB, EmptyDB, BUILDER_DEPOSIT_REQUEST_ADDRESS, BUILDER_EXIT_REQUEST_ADDRESS,
+        BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS, VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS,
     };
     use reth_chainspec::{ChainSpecBuilder, MAINNET};
     use reth_concurrency::sync::atomic::{AtomicUsize, Ordering};
@@ -1222,5 +1222,63 @@ mod tests {
                 assert_eq!(parallel_error.to_string(), serial_error.to_string());
             }
         }
+    }
+
+    #[reth_concurrency::test]
+    fn frame_gas_dimensions_match_serial_bal_execution() {
+        let evm_config =
+            EthEvmConfig::new(Arc::new(ChainSpecBuilder::mainnet().bogota_activated().build()));
+        let mut database = system_contracts_db();
+        for address in
+            [VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS, BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS]
+        {
+            database.insert_account_info(
+                &address,
+                AccountInfo::default().with_code(Bytecode::new_legacy(Bytes::from_static(&[0x00]))),
+            );
+        }
+        let sender = Address::repeat_byte(0x44);
+        database.insert_account_info(
+            &sender,
+            AccountInfo::default()
+                .with_balance(U256::from(1_000_000_000))
+                .with_code(Bytecode::new_legacy(Bytes::from_static(&[0x60, 3, 0x5f, 0x5f, 0xaa]))),
+        );
+        let payload = TxEip8141 {
+            sender,
+            chain_id: 1,
+            frames: vec![Frame {
+                mode: FrameMode::Verify,
+                flags: 3,
+                limits: FrameLimits { execution: 200_000, state: 900_000 },
+                ..Default::default()
+            }],
+            fees: alloy_eips::eip8141::TransactionFees {
+                max_fee: U256::from(10_000_000),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(payload.gas_limit() > 1_000_000);
+        let transaction =
+            Recovered::new_unchecked(TransactionSigned::Eip8141(payload.seal_slow()), sender);
+        let block = empty_amsterdam_block_with_gas_limit(B256::ZERO, 1_000_000);
+        let (serial, bal) = run_serial_path(
+            &evm_config,
+            database.clone(),
+            &block,
+            std::slice::from_ref(&transaction),
+        );
+        let (parallel, rebuilt) = run_execute_block_full(
+            &Runtime::test(),
+            evm_config,
+            db_factory(database),
+            to_arc_decoded(bal.clone()),
+            &block,
+            vec![transaction],
+        )
+        .unwrap();
+        assert_eq!(parallel, serial);
+        assert_eq!(rebuilt, bal);
     }
 }
