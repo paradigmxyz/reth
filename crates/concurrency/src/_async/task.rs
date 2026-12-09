@@ -84,17 +84,16 @@ impl<T: 'static> JoinSet<T> {
         F: Future<Output = T> + Send + 'static,
         T: Send,
     {
-        // Construct before spawning so cancellation before the first poll also publishes a result.
-        let mut result = SetResult { sender: Some(self.sender.clone()) };
-        let task = spawn(async move {
-            let output = future.await;
-            if let Some(sender) = result.sender.take() &&
-                let Err(output) = sender.send(Ok(output))
-            {
+        let task = spawn(future);
+        let abort = task.abort_handle();
+        let sender = self.sender.clone();
+        // Publish only after the task's future and task-local destructors finish.
+        // This waiter runs independently of join_next, preserving queued completion order.
+        spawn(async move {
+            if let Err(output) = sender.send(task.await) {
                 drop(output);
             }
         });
-        let abort = task.abort_handle();
         self.tasks.retain(|task| !task.is_finished());
         self.tasks.push(abort.clone());
         self.len += 1;
@@ -133,24 +132,6 @@ impl<T> Default for JoinSet<T> {
 impl<T> Drop for JoinSet<T> {
     fn drop(&mut self) {
         self.abort_all();
-    }
-}
-
-// Publishing from each task preserves completion order even before join_next is polled.
-#[cfg(all(feature = "fuzz", dst))]
-struct SetResult<T> {
-    sender: Option<mpsc::UnboundedSender<Result<T, JoinError>>>,
-}
-
-#[cfg(all(feature = "fuzz", dst))]
-impl<T> Drop for SetResult<T> {
-    fn drop(&mut self) {
-        if let Some(sender) = self.sender.take() &&
-            let Err(result) =
-                sender.send(Err(JoinError::from(shuttle::future::JoinError::Cancelled)))
-        {
-            drop(result);
-        }
     }
 }
 
