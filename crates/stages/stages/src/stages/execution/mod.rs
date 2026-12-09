@@ -260,54 +260,6 @@ where
 
         Ok(())
     }
-
-    fn validate_execution_unwind<P>(
-        &mut self,
-        provider: &P,
-        input: UnwindInput,
-        recover_slot_preimages: bool,
-    ) -> Result<(), StageError>
-    where
-        P: DBProvider
-            + HeaderProvider
-            + StaticFileProviderFactory
-            + StoragePath
-            + StorageSettingsCache
-            + ChainSpecProvider<ChainSpec: EthereumHardforks>,
-    {
-        self.prepared_unwind = None;
-        let checkpoint_block = input.checkpoint.block_number;
-        let unwind_to = input.unwind_to;
-        let checkpoint_header = provider
-            .header_by_number(checkpoint_block)?
-            .ok_or_else(|| ProviderError::HeaderNotFound(checkpoint_block.into()))?;
-        let unwind_to_header = provider
-            .header_by_number(unwind_to)?
-            .ok_or_else(|| ProviderError::HeaderNotFound(unwind_to.into()))?;
-        let checkpoint_is_cancun =
-            provider.chain_spec().is_cancun_active_at_timestamp(checkpoint_header.timestamp());
-        let unwind_to_is_cancun =
-            provider.chain_spec().is_cancun_active_at_timestamp(unwind_to_header.timestamp());
-        if checkpoint_is_cancun && !unwind_to_is_cancun {
-            if recover_slot_preimages && input.bad_block.is_some() {
-                if provider.cached_storage_settings().use_hashed_state() {
-                    slot_preimages::restore_for_unwind(provider, unwind_to, checkpoint_block)?;
-                }
-                self.prepared_unwind = Some(unwind_to..=checkpoint_block);
-                return Ok(())
-            }
-            let error = std::io::Error::other(format!(
-                "execution unwind across Cancun activation boundary is not allowed: checkpoint \
-                 block #{checkpoint_block} (ts={}) is Cancun-active but unwind target \
-                 #{unwind_to} (ts={}) is pre-Cancun",
-                checkpoint_header.timestamp(),
-                unwind_to_header.timestamp()
-            ));
-            return Err(StageError::Fatal(error.into()))
-        }
-
-        Ok(())
-    }
 }
 
 impl<E, Provider> Stage<Provider> for ExecutionStage<E>
@@ -700,7 +652,9 @@ where
         provider: &Provider,
         input: UnwindInput,
     ) -> Result<(), StageError> {
-        self.validate_execution_unwind(provider, input, false)
+        self.prepared_unwind = None;
+        prepare_cancun_unwind(provider, input, false)?;
+        Ok(())
     }
 
     fn validate_import_unwind(
@@ -708,8 +662,58 @@ where
         provider: &Provider,
         input: UnwindInput,
     ) -> Result<(), StageError> {
-        self.validate_execution_unwind(provider, input, true)
+        self.prepared_unwind = None;
+        self.prepared_unwind = prepare_cancun_unwind(provider, input, input.bad_block.is_some())?;
+        Ok(())
     }
+}
+
+/// Returns the range prepared for an import unwind across Cancun.
+fn prepare_cancun_unwind<Provider>(
+    provider: &Provider,
+    input: UnwindInput,
+    recover_slot_preimages: bool,
+) -> Result<Option<RangeInclusive<BlockNumber>>, StageError>
+where
+    Provider: DBProvider
+        + HeaderProvider
+        + StaticFileProviderFactory
+        + StoragePath
+        + StorageSettingsCache
+        + ChainSpecProvider<ChainSpec: EthereumHardforks>,
+{
+    let checkpoint_block = input.checkpoint.block_number;
+    let unwind_to = input.unwind_to;
+    let checkpoint_header = provider
+        .header_by_number(checkpoint_block)?
+        .ok_or_else(|| ProviderError::HeaderNotFound(checkpoint_block.into()))?;
+    let unwind_to_header = provider
+        .header_by_number(unwind_to)?
+        .ok_or_else(|| ProviderError::HeaderNotFound(unwind_to.into()))?;
+    let checkpoint_is_cancun =
+        provider.chain_spec().is_cancun_active_at_timestamp(checkpoint_header.timestamp());
+    let unwind_to_is_cancun =
+        provider.chain_spec().is_cancun_active_at_timestamp(unwind_to_header.timestamp());
+    if checkpoint_is_cancun && !unwind_to_is_cancun {
+        if recover_slot_preimages {
+            if provider.cached_storage_settings().use_hashed_state() {
+                slot_preimages::restore_for_unwind(provider, unwind_to, checkpoint_block)?;
+            }
+            return Ok(Some(unwind_to..=checkpoint_block))
+        }
+        return Err(StageError::Fatal(
+            std::io::Error::other(format!(
+                "execution unwind across Cancun activation boundary is not allowed: checkpoint \
+                 block #{checkpoint_block} (ts={}) is Cancun-active but unwind target \
+                 #{unwind_to} (ts={}) is pre-Cancun",
+                checkpoint_header.timestamp(),
+                unwind_to_header.timestamp()
+            ))
+            .into(),
+        ))
+    }
+
+    Ok(None)
 }
 
 fn execution_checkpoint<N>(
