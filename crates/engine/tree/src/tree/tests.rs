@@ -2052,6 +2052,61 @@ async fn test_fcu_with_canonical_ancestor_updates_latest_block() {
 
 #[tokio::test]
 #[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
+async fn test_fcu_rewind_canonical_ancestor_without_finalized_updates_latest() {
+    // #27244: ethereum FCU to a canonical ancestor with finalized=0x0 must move latest
+    reth_tracing::init_test_tracing();
+    let chain_spec = MAINNET.clone();
+    let mut test_harness = TestHarness::new(chain_spec.clone());
+    let mut test_block_builder = TestBlockBuilder::eth().with_chain_spec((*chain_spec).clone());
+
+    let blocks: Vec<_> = test_block_builder.get_executed_blocks(1..5).collect();
+    test_harness = test_harness.with_blocks(blocks.clone());
+
+    let current_head = blocks[3].recovered_block().clone();
+    let current_head_sealed = current_head.clone_sealed_header();
+    test_harness.tree.state.tree_state.set_canonical_head(current_head.num_hash());
+    test_harness.tree.canonical_in_memory_state_writer.set_canonical_head(current_head_sealed);
+
+    let ancestor_block = blocks[1].recovered_block().clone();
+    let (tx, rx) = oneshot::channel();
+    let _ = test_harness
+        .tree
+        .on_engine_message(FromEngine::Request(
+            BeaconEngineMessage::ForkchoiceUpdated {
+                cause: tracing::Span::none(),
+                state: ForkchoiceState {
+                    head_block_hash: ancestor_block.hash(),
+                    safe_block_hash: B256::ZERO,
+                    finalized_block_hash: B256::ZERO,
+                },
+                payload_attrs: None,
+                tx,
+            }
+            .into(),
+        ))
+        .unwrap();
+
+    let response = rx.await.unwrap().unwrap().await.unwrap();
+    assert!(response.payload_status.is_valid());
+    assert_eq!(
+        test_harness.tree.state.tree_state.canonical_block_number(),
+        ancestor_block.number(),
+        "ethereum: latest number must rewind to the FCU head when finalized is unknown"
+    );
+    assert_eq!(
+        test_harness.tree.state.tree_state.canonical_block_hash(),
+        ancestor_block.hash(),
+        "ethereum: latest hash must rewind to the FCU head when finalized is unknown"
+    );
+    assert_eq!(
+        test_harness.tree.canonical_in_memory_state().get_canonical_head().hash(),
+        ancestor_block.hash(),
+        "ethereum: in-memory head must match the FCU rewind"
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
 async fn test_fcu_with_canonical_ancestor_below_finalized_is_rejected() {
     reth_tracing::init_test_tracing();
     let chain_spec = MAINNET.clone();
@@ -2146,7 +2201,6 @@ async fn test_fcu_with_canonical_ancestor_above_finalized_starts_payload_build()
     let blocks: Vec<_> = test_block_builder.get_executed_blocks(1..5).collect();
     test_harness = test_harness.with_blocks(blocks.clone());
 
-    let current_head = blocks[3].recovered_block();
     let finalized = blocks[0].recovered_block();
     let ancestor = blocks[2].recovered_block();
     test_harness
@@ -2184,12 +2238,92 @@ async fn test_fcu_with_canonical_ancestor_above_finalized_starts_payload_build()
     };
     assert_eq!(input.parent_hash, ancestor.hash());
 
-    // the canonical chain remains untouched, only the built block reorgs it eventually
-    assert_eq!(test_harness.tree.state.tree_state.canonical_block_hash(), current_head.hash());
+    // the head is above the known finalized block, so the skip clause does not apply and the tip
+    // moves back to the FCU head before the payload job runs
+    assert_eq!(test_harness.tree.state.tree_state.canonical_block_hash(), ancestor.hash());
     assert_eq!(
         test_harness.tree.canonical_in_memory_state().get_canonical_head().hash(),
-        current_head.hash()
+        ancestor.hash()
     );
+}
+
+#[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
+async fn test_fcu_rewind_without_known_finalized_updates_head() {
+    reth_tracing::init_test_tracing();
+    let chain_spec = MAINNET.clone();
+    let mut test_harness = TestHarness::new(chain_spec.clone());
+    test_harness.tree.engine_kind = EngineApiKind::Ethereum;
+    let mut test_block_builder = TestBlockBuilder::eth().with_chain_spec((*chain_spec).clone());
+    let blocks: Vec<_> = test_block_builder.get_executed_blocks(1..9).collect();
+    test_harness = test_harness.with_blocks(blocks.clone());
+
+    let tip = blocks[7].recovered_block();
+    let rewind_target = blocks[4].recovered_block();
+    test_harness.tree.state.tree_state.set_canonical_head(tip.num_hash());
+    test_harness
+        .tree
+        .canonical_in_memory_state_writer
+        .set_canonical_head(tip.clone_sealed_header());
+    assert!(test_harness.tree.canonical_in_memory_state().get_finalized_num_hash().is_none());
+
+    let outcome = test_harness
+        .tree
+        .on_forkchoice_updated(
+            ForkchoiceState {
+                head_block_hash: rewind_target.hash(),
+                safe_block_hash: rewind_target.hash(),
+                finalized_block_hash: B256::ZERO,
+            },
+            None,
+        )
+        .unwrap();
+
+    assert_eq!(outcome.outcome.forkchoice_status(), ForkchoiceStatus::Valid);
+    assert_eq!(test_harness.tree.state.tree_state.canonical_block_hash(), rewind_target.hash());
+    assert_eq!(
+        test_harness.tree.canonical_in_memory_state().get_canonical_head().hash(),
+        rewind_target.hash()
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(all(feature = "fuzz", dst), ignore = "native Tokio harness")]
+async fn test_fcu_canonical_ancestor_skip_when_head_is_finalized_ancestor() {
+    reth_tracing::init_test_tracing();
+    let chain_spec = MAINNET.clone();
+    let mut test_harness = TestHarness::new(chain_spec.clone());
+    let mut test_block_builder = TestBlockBuilder::eth().with_chain_spec((*chain_spec).clone());
+    let blocks: Vec<_> = test_block_builder.get_executed_blocks(1..9).collect();
+    test_harness = test_harness.with_blocks(blocks.clone());
+
+    let tip = blocks[7].recovered_block();
+    let finalized = blocks[4].recovered_block();
+    let fcu_head = blocks[4].recovered_block();
+    test_harness.tree.state.tree_state.set_canonical_head(tip.num_hash());
+    test_harness
+        .tree
+        .canonical_in_memory_state_writer
+        .set_canonical_head(tip.clone_sealed_header());
+    test_harness
+        .tree
+        .canonical_in_memory_state_writer
+        .set_finalized(finalized.clone_sealed_header());
+
+    let outcome = test_harness
+        .tree
+        .on_forkchoice_updated(
+            ForkchoiceState {
+                head_block_hash: fcu_head.hash(),
+                safe_block_hash: fcu_head.hash(),
+                finalized_block_hash: B256::ZERO,
+            },
+            None,
+        )
+        .unwrap();
+
+    assert_eq!(outcome.outcome.forkchoice_status(), ForkchoiceStatus::Valid);
+    assert_eq!(test_harness.tree.state.tree_state.canonical_block_hash(), tip.hash());
 }
 
 /// Test that verifies the happy path where a new payload extends the canonical chain
