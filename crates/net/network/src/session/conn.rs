@@ -196,8 +196,13 @@ impl<N: NetworkPrimitives> Stream for EthRlpxConnection<N> {
                 if let Poll::Ready(Some(msg)) = snap.poll_next_message(cx) {
                     return Poll::Ready(Some(msg))
                 }
+                if let Some(end) = snap.end.take() {
+                    return Poll::Ready(end.map(Err))
+                }
                 match r.poll_next_unpin(cx) {
-                    Poll::Ready(item) => lift_eth(Poll::Ready(item)),
+                    Poll::Ready(Some(Ok(msg))) => Poll::Ready(Some(Ok(EthSnapMessage::Eth(msg)))),
+                    Poll::Ready(Some(Err(err))) => snap.poll_end(cx, Some(err)),
+                    Poll::Ready(None) => snap.poll_end(cx, None),
                     Poll::Pending => snap.poll_next_message(cx),
                 }
             }
@@ -241,12 +246,15 @@ pub struct SatelliteSnap {
     eth_to_snap_offset: u8,
     /// Transport-free `snap/2` codec.
     codec: SnapStreamInner,
+    /// End of the connection (`None`) or its error, held back until the `snap/2` frames queued
+    /// before it are delivered.
+    end: Option<Option<EthStreamError>>,
 }
 
 impl SatelliteSnap {
     /// Creates the `snap/2` side from its installed protocol connection.
     pub(crate) fn new(inbound: ProtocolConnection, eth_to_snap_offset: u8) -> Self {
-        Self { inbound, eth_to_snap_offset, codec: SnapStreamInner::default() }
+        Self { inbound, eth_to_snap_offset, codec: SnapStreamInner::default(), end: None }
     }
 
     /// Polls and decodes the next buffered inbound `snap/2` frame.
@@ -257,6 +265,20 @@ impl SatelliteSnap {
         self.inbound.poll_next_unpin(cx).map(|frame| {
             frame.map(|frame| self.codec.decode_message(&frame).map(EthSnapMessage::Snap))
         })
+    }
+
+    /// Ends the connection with `end`, after the `snap/2` frames that the poll which reached the
+    /// end queued before it, as the dedicated stream would deliver them first.
+    fn poll_end<N: NetworkPrimitives>(
+        &mut self,
+        cx: &mut Context<'_>,
+        end: Option<EthStreamError>,
+    ) -> Poll<Option<Result<EthSnapMessage<N>, EthStreamError>>> {
+        if let Poll::Ready(Some(msg)) = self.poll_next_message(cx) {
+            self.end = Some(end);
+            return Poll::Ready(Some(msg))
+        }
+        Poll::Ready(end.map(Err))
     }
 }
 

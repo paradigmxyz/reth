@@ -17,9 +17,13 @@ use reth_eth_wire::{
     handshake::EthHandshake,
     multiplex::ProtocolConnection,
     protocol::{Protocol, ProtocolIngressLimits},
-    Capability, EthNetworkPrimitives, StatusBuilder, UnauthedEthStream, MAX_PAYLOAD_SIZE,
+    Capability, EthNetworkPrimitives, EthSnapMessage, StatusBuilder, UnauthedEthStream,
+    MAX_PAYLOAD_SIZE,
 };
-use reth_eth_wire_types::message::MAX_MESSAGE_SIZE;
+use reth_eth_wire_types::{
+    message::MAX_MESSAGE_SIZE,
+    snap::{AccountRangeMessage, GetAccountRangeMessage, SnapProtocolMessage},
+};
 use reth_ethereum_forks::EthereumHardfork;
 use reth_network_peers::pk2id;
 use std::{sync::Mutex, task::Waker};
@@ -671,4 +675,91 @@ async fn silent_rejected_inbound_releases_disconnect_slot() {
     assert_eq!(Arc::strong_count(&sessions.disconnections_counter.0), 2);
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(Arc::strong_count(&sessions.disconnections_counter.0), 1);
+}
+
+/// A `snap/2` reply that arrives right before the remote closes the connection still reaches the
+/// session on a connection that also carries an extra protocol.
+#[tokio::test(flavor = "multi_thread")]
+async fn snap_reply_before_close_is_delivered_with_extra_protocol() {
+    let (local_key, local_id) = new_peer();
+    let (remote_key, remote_id) = new_peer();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = listener.local_addr().unwrap();
+    let spy = ProtocolSpy::default();
+    let handlers = spy_handlers(&spy);
+
+    let (events_tx, mut events_rx) = mpsc::channel(1);
+    let (_disconnect_tx, disconnect_rx) = oneshot::channel();
+
+    tokio::spawn(async move {
+        let (incoming, remote_addr) = listener.accept().await.unwrap();
+        start_pending_incoming_session::<EthNetworkPrimitives>(
+            Arc::new(EthHandshake::default()),
+            MAX_MESSAGE_SIZE,
+            MAX_PAYLOAD_SIZE,
+            disconnect_rx,
+            SessionId(0),
+            incoming,
+            events_tx,
+            remote_addr,
+            local_key,
+            HelloMessageWithProtocols::builder(local_id).build().with_snap(true),
+            status(),
+            fork_filter(),
+            handlers,
+        )
+        .await
+    });
+
+    let reply = SnapProtocolMessage::AccountRange(AccountRangeMessage {
+        request_id: 7,
+        accounts: vec![],
+        proof: vec![],
+    });
+    let remote_reply = reply.clone();
+    let remote = tokio::spawn(async move {
+        let outgoing = TcpStream::connect(local_addr).await.unwrap();
+        let ecies = ECIESStream::connect(outgoing, remote_key, local_id).await.unwrap();
+        let (p2p_stream, _) = UnauthedP2PStream::new(ecies)
+            .handshake(remote_hello(remote_id).with_snap(true))
+            .await
+            .unwrap();
+        let snap_offset = p2p_stream
+            .shared_capabilities()
+            .find(&Capability::snap_2())
+            .unwrap()
+            .relative_message_id_offset();
+
+        let mut status = status();
+        status.set_eth_version(p2p_stream.shared_capabilities().eth_version().unwrap());
+        let (mut eth_stream, _) = UnauthedEthStream::new(p2p_stream)
+            .handshake::<EthNetworkPrimitives>(status, fork_filter())
+            .await
+            .unwrap();
+        // Wait for the request, answer it, and close the connection right away.
+        eth_stream.inner_mut().next().await.unwrap().unwrap();
+        let mut frame = BytesMut::from(remote_reply.encode().as_ref());
+        frame[0] += snap_offset;
+        eth_stream.inner_mut().send(frame.freeze()).await.unwrap();
+    });
+
+    let mut conn = match events_rx.recv().await.unwrap() {
+        PendingSessionEvent::Established { conn, .. } => conn,
+        event => panic!("unexpected event {event:?}"),
+    };
+    conn.start_send_snap(SnapProtocolMessage::GetAccountRange(GetAccountRangeMessage {
+        request_id: 7,
+        root_hash: B256::ZERO,
+        starting_hash: B256::ZERO,
+        limit_hash: B256::ZERO,
+        response_bytes: 1024,
+    }))
+    .unwrap();
+    conn.flush().await.unwrap();
+    // The reply and the end of the stream are both buffered before the session polls again.
+    remote.await.unwrap();
+
+    let received = tokio::time::timeout(Duration::from_secs(5), conn.next()).await.unwrap();
+    assert!(matches!(received, Some(Ok(EthSnapMessage::Snap(msg))) if msg == reply));
 }
