@@ -1196,6 +1196,9 @@ mod tests {
         archive.append_data(&mut header, "reth.toml", data.as_slice()).unwrap();
         let tar = zstd::encode_all(archive.into_inner().unwrap().as_slice(), 0).unwrap();
         let target = tempfile::tempdir().unwrap();
+        // Another archive already installed and verified `db/extra`.
+        fs::create_dir_all(target.path().join("db")).unwrap();
+        fs::write(target.path().join("db/extra"), b"verified").unwrap();
 
         let hashes = extract_archive_hashed(
             tar.as_slice(),
@@ -1207,8 +1210,8 @@ mod tests {
             || {},
         )
         .unwrap();
-        // Entries the manifest does not declare are not installed.
-        assert!(!target.path().join("db/extra").exists());
+        // Entries the manifest does not declare are not installed, nor do they overwrite files.
+        assert_eq!(fs::read(target.path().join("db/extra")).unwrap(), b"verified");
         assert!(!target.path().join("reth.toml").exists());
 
         // A file the archive did not write has no extraction hash, so it is read back.
