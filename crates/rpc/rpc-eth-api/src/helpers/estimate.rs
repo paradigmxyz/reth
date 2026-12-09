@@ -217,15 +217,14 @@ pub trait EstimateCall: Call {
                         &mut lowest_gas_limit,
                     )?;
                 }
-                Err(err) => {
-                    record_low_gas_probe(err, optimistic_gas_limit, &mut lowest_gas_limit)?;
-                }
+                Err(err) if err.is_gas_too_low() => lowest_gas_limit = optimistic_gas_limit,
+                Err(err) => return Err(err),
             }
         };
 
-        // Bias the first midpoint towards the gas used, but do not retry a ruled-out limit.
+        // Pick a point that's close to the estimated gas
         let mut mid_gas_limit = std::cmp::min(
-            gas_used.saturating_mul(3).max(lowest_gas_limit.saturating_add(1)),
+            gas_used * 3,
             ((highest_gas_limit as u128 + lowest_gas_limit as u128) / 2) as u64,
         );
 
@@ -251,11 +250,15 @@ pub trait EstimateCall: Call {
                     // Decrease the highest gas limit if gas is too high
                     highest_gas_limit = mid_gas_limit;
                 }
-                Err(err) => record_low_gas_probe(err, mid_gas_limit, &mut lowest_gas_limit)?,
-                Ok(res) => {
+                Err(err) if err.is_gas_too_low() => {
+                    // Increase the lowest gas limit if gas is too low
+                    lowest_gas_limit = mid_gas_limit;
+                }
+                // Handle other cases, including successful transactions.
+                ethres => {
                     // Update the estimated gas range based on the execution result.
                     update_estimated_gas_range::<EvmTypesFor<Self::Evm>>(
-                        res,
+                        ethres?,
                         mid_gas_limit,
                         &mut highest_gas_limit,
                         &mut lowest_gas_limit,
@@ -307,20 +310,6 @@ pub trait EstimateCall: Call {
     }
 }
 
-/// A low-gas probe rules out its limit without invalidating the last successful limit.
-fn record_low_gas_probe<Error: AsEthApiError>(
-    err: Error,
-    gas_limit: u64,
-    lowest_gas_limit: &mut u64,
-) -> Result<(), Error> {
-    if !err.is_gas_too_low() {
-        return Err(err)
-    }
-
-    *lowest_gas_limit = gas_limit;
-    Ok(())
-}
-
 fn map_out_of_gas_result<Error, EvmTypes>(
     result: TxResult<EvmTypes>,
     requested_gas_limit: u64,
@@ -369,25 +358,4 @@ pub fn update_estimated_gas_range<EvmTypes: evm2::EvmTypes>(
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn low_gas_probe_raises_lower_bound() {
-        let mut lower_bound = 21_000;
-        let err = EthApiError::from(RpcInvalidTransactionError::GasTooLow);
-        record_low_gas_probe(err, 30_000, &mut lower_bound).unwrap();
-        assert_eq!(lower_bound, 30_000);
-    }
-
-    #[test]
-    fn unexpected_probe_error_is_propagated() {
-        let mut lower_bound = 21_000;
-        let result = record_low_gas_probe(EthApiError::InternalEthError, 30_000, &mut lower_bound);
-        assert!(matches!(result, Err(EthApiError::InternalEthError)));
-        assert_eq!(lower_bound, 21_000);
-    }
 }
