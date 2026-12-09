@@ -9,17 +9,20 @@ use crate::sync::deterministic;
 #[cfg(all(feature = "fuzz", dst))]
 use futures_util::{
     future::{BoxFuture, Shared},
-    FutureExt,
+    stream::FuturesUnordered,
+    task::noop_waker_ref,
+    FutureExt, Stream, StreamExt,
 };
 #[cfg(all(feature = "fuzz", dst))]
 use std::{
+    collections::VecDeque,
     fmt,
     future::{poll_fn, Future},
     pin::Pin,
     task::{ready, Context, Poll},
 };
 #[cfg(all(feature = "fuzz", dst))]
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 #[cfg(all(feature = "fuzz", dst))]
 pub use shuttle_tokio::task::{AbortHandle, JoinError};
@@ -55,17 +58,15 @@ pub fn block_in_place<F: FnOnce() -> R, R>(work: F) -> R {
 #[derive(Debug)]
 pub struct JoinSet<T> {
     tasks: Vec<AbortHandle>,
-    sender: mpsc::UnboundedSender<Result<T, JoinError>>,
-    results: mpsc::UnboundedReceiver<Result<T, JoinError>>,
-    len: usize,
+    joins: FuturesUnordered<JoinHandle<T>>,
+    ready: VecDeque<Result<T, JoinError>>,
 }
 
 #[cfg(all(feature = "fuzz", dst))]
 impl<T> JoinSet<T> {
     /// Creates an empty task set.
     pub fn new() -> Self {
-        let (sender, results) = mpsc::unbounded_channel();
-        Self { tasks: Vec::new(), sender, results, len: 0 }
+        Self { tasks: Vec::new(), joins: FuturesUnordered::new(), ready: VecDeque::new() }
     }
 
     /// Requests cancellation of all tasks, retaining their results for collection.
@@ -84,19 +85,28 @@ impl<T: 'static> JoinSet<T> {
         F: Future<Output = T> + Send + 'static,
         T: Send,
     {
-        let task = spawn(future);
-        let abort = task.abort_handle();
-        let sender = self.sender.clone();
-        // Publish only after the task's future and task-local destructors finish.
-        // This waiter runs independently of join_next, preserving queued completion order.
-        spawn(async move {
-            if let Err(output) = sender.send(task.await) {
-                drop(output);
+        let (start, started) = oneshot::channel();
+        let task = spawn(async move {
+            if started.await.is_ok() {
+                future.await
+            } else {
+                std::future::pending().await
             }
         });
+        let abort = task.abort_handle();
+        self.joins.push(task);
+        // Register each completion waker before its worker can finish. Priming also
+        // retains older completions in order, even when join_next has not been polled.
+        let mut cx = Context::from_waker(noop_waker_ref());
+        while let Poll::Ready(Some(result)) = Pin::new(&mut self.joins).poll_next(&mut cx) {
+            self.ready.push_back(result);
+        }
         self.tasks.retain(|task| !task.is_finished());
         self.tasks.push(abort.clone());
-        self.len += 1;
+        if start.send(()).is_err() {
+            // Teardown may cancel the gated worker before its first poll.
+            debug_assert!(deterministic::async_shutting_down());
+        }
         abort
     }
 
@@ -111,13 +121,10 @@ impl<T: 'static> JoinSet<T> {
 
     /// Waits for one result, or returns `None` when the set is empty.
     pub async fn join_next(&mut self) -> Option<Result<T, JoinError>> {
-        if self.len == 0 {
-            return None
+        if let Some(result) = self.ready.pop_front() {
+            return Some(result)
         }
-        let result = self.results.recv().await;
-        self.len -= 1;
-        self.tasks.retain(|task| !task.is_finished());
-        result
+        self.joins.next().await
     }
 }
 
