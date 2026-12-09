@@ -1820,7 +1820,7 @@ where
     // Announces the `gained` samples again to eth/72 peers, with the larger columns they now hold,
     // as EIP-8070 recommends.
     fn announce_custody_gains(&mut self, gained: B256Set) {
-        if gained.is_empty() || self.network.tx_gossip_disabled() {
+        if self.network.tx_gossip_disabled() {
             return
         }
         let policy = self.policies.propagation_policy();
@@ -1948,11 +1948,7 @@ where
         // while a fetch runs is handled once it ends.
         let custody = reth_network_api::NetworkInfo::cell_custody(&this.network).get();
         if this.custody_gain_fetches.is_empty() && custody != this.pooled_custody {
-            if !custody.is_subset_of(this.pooled_custody) &&
-                let Some(fetch) = this.fetch_custody_gains(custody)
-            {
-                this.custody_gain_fetches.push(fetch);
-            }
+            this.custody_gain_fetches.extend(this.fetch_custody_gains(custody));
             this.pooled_custody = custody;
         }
         while let Poll::Ready(Some(gained)) = this.custody_gain_fetches.poll_next_unpin(cx) {

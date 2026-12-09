@@ -8,7 +8,7 @@
 use super::fetcher::REQUEST_TIMEOUT;
 use alloy_eips::{eip4844::env_settings::EnvKzgSettings, eip7594::BlobCellMask};
 use alloy_primitives::{
-    map::{B256Map, B256Set, HashMap},
+    map::{B256Map, B256Set},
     B256,
 };
 use reth_eth_wire::{cells::MAX_INDEXED_CELL_HASHES, Cells, GetCells, NetworkPrimitives};
@@ -16,17 +16,15 @@ use reth_network_api::{PeerRequest, PeerRequestSender};
 use reth_transaction_pool::{blobstore::BlobTransactionCellSidecar, TransactionPool};
 use tokio::sync::oneshot;
 
-// A peer, with the pooled samples it saw.
-type Provider<N> = (PeerRequestSender<PeerRequest<N>>, Vec<B256>);
-
 /// Fetches the `missing` columns of each pooled sample from the `providers` that saw it, in turn,
-/// and adds them to the stored samples once they pass the check.
+/// and adds them to the stored samples once they pass the check. Each provider comes with the
+/// samples it saw.
 ///
 /// Returns the samples that gained columns, so they can be announced again.
 pub(crate) async fn fetch_custody_gains<P, N>(
     pool: P,
     mut missing: B256Map<BlobCellMask>,
-    providers: Vec<Provider<N>>,
+    providers: Vec<(PeerRequestSender<PeerRequest<N>>, Vec<B256>)>,
 ) -> B256Set
 where
     P: TransactionPool + 'static,
@@ -34,34 +32,30 @@ where
 {
     let mut gained = B256Set::default();
     'providers: for (peer, seen) in providers {
-        // Samples lacking the same columns share requests, usually all of them after one gain.
-        let mut batches = HashMap::<BlobCellMask, Vec<B256>>::default();
-        for hash in seen {
-            if let Some(&mask) = missing.get(&hash) {
-                batches.entry(mask).or_default().push(hash);
+        let seen = seen.into_iter().filter(|hash| missing.contains_key(hash)).collect::<Vec<_>>();
+        for hashes in seen.chunks(MAX_INDEXED_CELL_HASHES) {
+            // One gain leaves the samples missing the same columns, so asking for all of them
+            // rarely fetches a column a sample has.
+            let mask = hashes.iter().fold(BlobCellMask::default(), |mask, hash| {
+                missing.get(hash).map_or(mask, |missing| mask.union(*missing))
+            });
+            let (tx, rx) = oneshot::channel();
+            let request = GetCells { hashes: hashes.to_vec(), cell_mask: mask.to_b128().into() };
+            if peer.try_send(PeerRequest::GetCells { request, response: tx }).is_err() {
+                continue 'providers
             }
-        }
-        for (mask, hashes) in batches {
-            for hashes in hashes.chunks(MAX_INDEXED_CELL_HASHES) {
-                let (tx, rx) = oneshot::channel();
-                let request =
-                    GetCells { hashes: hashes.to_vec(), cell_mask: mask.to_b128().into() };
-                if peer.try_send(PeerRequest::GetCells { request, response: tx }).is_err() {
-                    continue 'providers
-                }
-                let Ok(Ok(Ok(reply))) = tokio::time::timeout(REQUEST_TIMEOUT, rx).await else {
-                    continue 'providers
-                };
-                let pool = pool.clone();
-                let stored = tokio::task::spawn_blocking(move || store_cells(&pool, reply));
-                // Columns a short reply left out are asked from the next peer.
-                for (hash, columns) in stored.await.unwrap_or_default() {
-                    gained.insert(hash);
-                    if let Some(left) = missing.get_mut(&hash) {
-                        *left = left.difference(columns);
-                        if left.count() == 0 {
-                            missing.remove(&hash);
-                        }
+            let Ok(Ok(Ok(reply))) = tokio::time::timeout(REQUEST_TIMEOUT, rx).await else {
+                continue 'providers
+            };
+            let pool = pool.clone();
+            let stored = tokio::task::spawn_blocking(move || store_cells(&pool, reply));
+            // Columns a short reply left out are asked from the next peer.
+            for (hash, columns) in stored.await.unwrap_or_default() {
+                gained.insert(hash);
+                if let Some(left) = missing.get_mut(&hash) {
+                    *left = left.difference(columns);
+                    if left.count() == 0 {
+                        missing.remove(&hash);
                     }
                 }
             }
