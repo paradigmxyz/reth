@@ -90,9 +90,8 @@ impl<T: PoolTransaction> UnverifiedBlobTx<T> {
         room: usize,
         max_input_bytes: usize,
     ) -> Result<usize, StoreError> {
-        let Some(sidecar) = tx.blob_sidecar().and_then(|sidecar| sidecar.as_eip7594()) else {
-            return Err(StoreError::Invalid)
-        };
+        let Some(sidecar) = tx.blob_sidecar() else { return Err(StoreError::Unsupported) };
+        let Some(sidecar) = sidecar.as_eip7594() else { return Err(StoreError::Invalid) };
         let Some(hashes) = tx.blob_versioned_hashes() else { return Err(StoreError::Invalid) };
         // The commitments are bound to the transaction hash through the versioned hashes, while
         // the proofs are only checked against the cells.
