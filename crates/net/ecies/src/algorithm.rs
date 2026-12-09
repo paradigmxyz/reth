@@ -1,20 +1,22 @@
 #![allow(missing_docs)]
 
 use crate::{
+    codec::MAX_FRAME_SIZE,
     error::ECIESErrorImpl,
     mac::MAC,
     util::{hmac_sha256, sha256},
     ECIESError,
 };
-use aes::{cipher::StreamCipher, Aes128, Aes256};
+use aes::{
+    cipher::{KeyIvInit, StreamCipher},
+    Aes128, Aes256,
+};
 use alloy_primitives::{
-    bytes::{BufMut, Bytes, BytesMut},
+    bytes::{Buf, BufMut, Bytes, BytesMut},
     Keccak256, B128, B256, B512 as PeerId,
 };
 use alloy_rlp::{Encodable, Rlp, RlpEncodable, RlpMaxEncodedLen};
-use byteorder::{BigEndian, ByteOrder, ReadBytesExt};
 use ctr::Ctr64BE;
-use digest::crypto_common::KeyIvInit;
 use rand::{rng, Rng};
 use reth_network_peers::{id2pk, pk2id};
 use secp256k1::{
@@ -627,11 +629,15 @@ impl ECIES {
         out
     }
 
+    /// Writes an encrypted frame header for a body of `size` bytes.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the handshake is incomplete or `size` exceeds the 24-bit frame size limit.
     pub fn write_header(&mut self, out: &mut BytesMut, size: usize) {
-        let mut buf = [0u8; 8];
-        BigEndian::write_uint(&mut buf, size as u64, 3);
+        assert!(size <= MAX_FRAME_SIZE, "frame size exceeds the 24-bit header field");
         let mut header = [0u8; 16];
-        header[..3].copy_from_slice(&buf[..3]);
+        header.as_mut_slice().put_uint(size as u64, 3);
         header[3..6].copy_from_slice(&[194, 128, 128]);
 
         self.egress_aes.as_mut().unwrap().apply_keystream(&mut header);
@@ -664,11 +670,7 @@ impl ECIES {
         }
 
         self.ingress_aes.as_mut().unwrap().apply_keystream(header);
-        if header.len() < 3 {
-            return Err(ECIESErrorImpl::InvalidHeader.into())
-        }
-
-        let body_size = usize::try_from((&header[..]).read_uint::<BigEndian>(3)?)?;
+        let body_size = usize::try_from(header.as_slice().get_uint(3))?;
 
         self.body_size = Some(body_size);
 
@@ -824,6 +826,10 @@ mod tests {
         let mut b = client_ecies.create_body(&client_to_server_data);
         let ret = server_ecies.read_body(&mut b).unwrap();
         assert_eq!(ret, client_to_server_data);
+
+        let mut header = server_ecies.create_header(0x01_0203);
+        assert_eq!(client_ecies.read_header(&mut header).unwrap(), 0x01_0203);
+        assert_eq!(&header[..3], &[1, 2, 3]);
     }
 
     fn eip8_test_server_key() -> SecretKey {
@@ -968,5 +974,15 @@ mod tests {
                 &mut dest,
             );
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "frame size exceeds the 24-bit header field")]
+    fn write_header_rejects_oversized_frames() {
+        let mut client = eip8_test_client();
+        let mut server = eip8_test_server();
+        server.read_auth(&mut client.create_auth()).unwrap();
+        client.read_ack(&mut server.create_ack()).unwrap();
+        client.create_header(MAX_FRAME_SIZE + 1);
     }
 }
