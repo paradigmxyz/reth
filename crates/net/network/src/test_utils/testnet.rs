@@ -4,7 +4,7 @@ use crate::{
     builder::ETH_REQUEST_CHANNEL_CAPACITY,
     config::rng_secret_key,
     error::NetworkError,
-    eth_requests::EthRequestHandler,
+    eth_requests::{EthRequestHandler, PoolCells},
     protocol::IntoRlpxSubProtocol,
     transactions::{
         config::{StrictEthAnnouncementFilter, TransactionPropagationKind},
@@ -18,6 +18,7 @@ use alloy_eips::eip1559::ETHEREUM_BLOCK_GAS_LIMIT_30M;
 use futures::{FutureExt, StreamExt};
 use pin_project::pin_project;
 use reth_chainspec::{ChainSpecProvider, EthereumHardforks, Hardforks};
+use reth_concurrency::_async::task::JoinHandle;
 use reth_eth_wire::{
     protocol::Protocol, DisconnectReason, EthNetworkPrimitives, HelloMessageWithProtocols,
 };
@@ -49,10 +50,7 @@ use std::{
     pin::Pin,
     task::{Context, Poll},
 };
-use tokio::{
-    sync::{mpsc::channel, oneshot},
-    task::JoinHandle,
-};
+use tokio::sync::{mpsc::channel, oneshot};
 
 /// A test network consisting of multiple peers.
 pub struct Testnet<C, Pool: TransactionPool> {
@@ -142,10 +140,12 @@ where
         self.peers.iter_mut().for_each(f)
     }
 
-    /// Installs an eth request handler on each peer.
+    /// Installs an eth request handler on each peer. Call it after installing the pools, so the
+    /// handlers serve cells from them.
     pub fn with_request_handlers(mut self) -> Self
     where
         C: BalProvider,
+        Pool: 'static,
     {
         self.for_each_mut(Peer::install_request_handler);
         self
@@ -209,8 +209,8 @@ where
         let (terminate, rx) = oneshot::channel::<oneshot::Sender<Self>>();
         let peers = self.peers.iter().map(Peer::peer_handle).collect();
         let mut net = self;
-        let handle = tokio::task::spawn(async move {
-            let tx = tokio::select! {
+        let handle = reth_concurrency::_async::task::spawn(async move {
+            let tx = reth_concurrency::_async::select! {
                 _ = &mut net => None,
                 tx = rx => tx.ok(),
             };
@@ -375,14 +375,23 @@ where
         self.pool.as_ref()
     }
 
-    /// Set a new request handler that's connected to the peer's network
+    /// Set a new request handler that's connected to the peer's network, serving cells from the
+    /// peer's pool if it has one with a transactions manager.
     pub fn install_request_handler(&mut self)
     where
         C: BalProvider,
+        Pool: 'static,
     {
         let (tx, rx) = channel(ETH_REQUEST_CHANNEL_CAPACITY);
         self.network.set_eth_request_handler(tx);
-        let request_handler = EthRequestHandler::new(self.client.clone(), rx);
+        let mut request_handler = EthRequestHandler::new(self.client.clone(), rx);
+        if let Some(pool) = &self.pool &&
+            let Some(transactions) = &self.transactions_manager
+        {
+            let peers = transactions.propagating_peers();
+            request_handler =
+                request_handler.with_cell_source(Box::new(PoolCells::new(pool.clone(), peers)));
+        }
         self.request_handler = Some(request_handler);
     }
 
@@ -453,6 +462,7 @@ pub struct PeerConfig<C = NoopProvider> {
     secret_key: SecretKey,
     protocols: Option<Vec<Protocol>>,
     peers_config: PeersConfig,
+    eth72: bool,
 }
 
 /// A handle to a peer in the [`Testnet`].
@@ -542,6 +552,7 @@ impl<C> PeerConfig<C> {
             secret_key: rng_secret_key(),
             protocols: None,
             peers_config: PeersConfig::test(),
+            eth72: false,
         }
     }
 
@@ -557,6 +568,12 @@ impl<C> PeerConfig<C> {
         self
     }
 
+    /// Advertises eth/72 next to the other eth versions, as `--eth.v72` does.
+    pub const fn with_eth72(mut self) -> Self {
+        self.eth72 = true;
+        self
+    }
+
     /// Sets the [`PeersConfig`], which defaults to [`PeersConfig::test`].
     pub fn with_peers_config(mut self, peers_config: PeersConfig) -> Self {
         self.peers_config = peers_config;
@@ -568,13 +585,14 @@ impl<C> PeerConfig<C> {
     where
         C: BlockNumReader + ChainSpecProvider<ChainSpec: Hardforks> + Clone + 'static,
     {
-        let Self { client, secret_key, protocols, peers_config } = self;
+        let Self { client, secret_key, protocols, peers_config, eth72 } = self;
         let mut builder = NetworkConfigBuilder::new(secret_key, Runtime::test())
             .listener_addr(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
             .discovery_addr(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)))
             .disable_dns_discovery()
             .disable_discv4_discovery()
-            .peer_config(peers_config);
+            .peer_config(peers_config)
+            .with_eth72(eth72);
         if let Some(protocols) = protocols {
             // `NetworkConfigBuilder::build` re-derives snap advertisement from `snap_enabled`,
             // which would otherwise silently strip a manually included `snap` capability.

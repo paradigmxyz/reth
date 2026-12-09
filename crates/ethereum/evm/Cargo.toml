@@ -97,7 +97,6 @@ std = [
     "alloy-sol-types/std",
 ]
 test-utils = [
-    "reth-concurrency?/test-utils",
     "std",
     "reth-chainspec/test-utils",
     "reth-ethereum-primitives/test-utils",

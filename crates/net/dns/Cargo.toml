@@ -12,6 +12,7 @@ description = "Support for EIP-1459 Node Discovery via DNS"
 workspace = true
 
 [dependencies]
+reth-concurrency = { workspace = true, features = ["async"] }
 # reth
 reth-ethereum-forks.workspace = true
 reth-network-peers = { workspace = true, features = ["secp256k1"] }
@@ -24,7 +25,7 @@ secp256k1 = { workspace = true, features = ["global-context", "std", "recovery",
 enr.workspace = true
 
 # async/futures
-tokio = { workspace = true, features = ["io-util", "net", "time"] }
+tokio = { workspace = true, features = ["sync"] }
 tokio-stream.workspace = true
 
 # trust-dns
@@ -33,29 +34,34 @@ hickory-resolver = { workspace = true, features = ["tokio"] }
 # misc
 dashmap = { workspace = true, features = ["inline"] }
 data-encoding.workspace = true
-linked_hash_set.workspace = true
+hashlink.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 serde = { workspace = true, optional = true }
 serde_with = { workspace = true, optional = true }
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 reth-chainspec.workspace = true
 alloy-rlp.workspace = true
 alloy-chains.workspace = true
 secp256k1 = { workspace = true, features = ["rand"] }
-tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["net", "rt", "rt-multi-thread"] }
 reth-tracing.workspace = true
 rand.workspace = true
 
 [features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-tokio-util/fuzz",
+]
 serde = [
     "dep:serde",
     "dep:serde_with",
     "alloy-chains/serde",
     "alloy-primitives/serde",
     "enr/serde",
-    "linked_hash_set/serde",
+    "hashlink/serde",
     "rand/serde",
     "secp256k1/serde",
     "hickory-resolver/serde",

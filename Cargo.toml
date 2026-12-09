@@ -514,10 +514,10 @@ fdlimit = "0.3.0"
 fixed-map = { version = "0.9", default-features = false }
 flate2 = "1.0"
 hashbrown = { version = "0.17", default-features = false }
+hashlink = { version = "0.12", default-features = false }
 imbl = "7"
 itertools = { version = "0.14", default-features = false }
 jiff = { version = "0.2.37", default-features = false, features = ["std"] }
-linked_hash_set = "0.1"
 libc = "0.2"
 lz4 = "1.28.1"
 modular-bitfield = "0.13.1"
@@ -532,6 +532,7 @@ rpds = "1.2"
 shuttle = { git = "https://github.com/awslabs/shuttle", rev = "dd6df3cf67a79f2d0a278ef6f121cce5d508251c" }
 shuttle-sync = { git = "https://github.com/awslabs/shuttle", rev = "dd6df3cf67a79f2d0a278ef6f121cce5d508251c", default-features = false }
 shuttle-parking_lot = { git = "https://github.com/awslabs/shuttle", rev = "dd6df3cf67a79f2d0a278ef6f121cce5d508251c", default-features = false }
+shuttle-tokio = { git = "https://github.com/awslabs/shuttle", rev = "dd6df3cf67a79f2d0a278ef6f121cce5d508251c", default-features = false }
 thread-priority = "3.0.0"
 rustc-hash = { version = "2.0", default-features = false }
 serde = { version = "1.0", default-features = false }
@@ -649,20 +650,18 @@ tikv-jemallocator = "0.6"
 tracy-client = { version = "0.18.0", features = ["demangle"] }
 snmalloc-rs = { version = "0.3.7", features = ["build_cc"] }
 
-aes = "0.8.1"
+aes = { version = "0.9", default-features = false }
 anyhow = "1.0"
 bindgen = { version = "0.72", default-features = false }
 cc = "1.2.62"
-cipher = "0.4.3"
 comfy-table = "7.0"
 concat-kdf = "0.1.0"
 crossbeam-channel = "0.5.13"
 crossbeam-queue = "0.3"
 crossbeam-utils = "0.8"
 crossterm = "0.29.0"
-ctr = "0.9.2"
+ctr = { version = "0.10", default-features = false }
 data-encoding = "2"
-digest = "0.10.5"
 hash-db = "=0.15.2"
 hickory-resolver = "0.26.1"
 hmac = "0.12.1"

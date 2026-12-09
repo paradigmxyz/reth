@@ -82,7 +82,7 @@ where
         let mut payload_stream = {
             let (tx, rx) = mpsc::channel::<P::ExecutionData>(64);
             let block_provider = self.block_provider.clone();
-            tokio::spawn(
+            reth_concurrency::_async::spawn(
                 async move {
                     block_provider.subscribe_payloads(tx).await;
                 }

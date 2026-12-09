@@ -601,7 +601,8 @@ mod tests {
         }
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_rpc_module_unknown_rejected() {
         use reth_cli_runner::CliRunner;
 
@@ -677,7 +678,8 @@ mod tests {
         };
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_extensible_subcommands() {
         use reth_cli_runner::CliRunner;
         use reth_rpc_server_types::DefaultRpcModuleValidator;

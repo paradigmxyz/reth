@@ -173,7 +173,7 @@ where
 
         let latest_block_number =
             provider_factory.get_stage_checkpoint(StageId::Finish)?.map(|ch| ch.block_number);
-        tokio::spawn(
+        reth_concurrency::_async::spawn(
             reth_node_events::node::handle_events(None, latest_block_number, events).boxed(),
         );
 
@@ -181,7 +181,7 @@ where
         info!(target: "reth::import", "Starting sync pipeline");
         if import_config.fail_on_invalid_block {
             // Original behavior: fail on unwind
-            tokio::select! {
+            reth_concurrency::_async::select! {
                 res = pipeline.run() => res?,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");
@@ -189,7 +189,7 @@ where
                 },
             }
         } else {
-            let result = tokio::select! {
+            let result = reth_concurrency::_async::select! {
                 res = import_chunk(&mut pipeline, sealed_header.num_hash().number) => res,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");

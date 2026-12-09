@@ -66,23 +66,19 @@ impl LeafUpdate {
 /// This trait provides a unified interface for the core trie operations needed by
 /// `RevealableSparseTrie`.
 pub trait SparseTrie: Sized + Debug + Send + Sync {
-    /// Reveals the root from a batch produced by the V2 proof calculator.
+    /// Reveals a single root node produced by the V2 proof calculator.
     ///
-    /// `nodes` must contain a node at the empty path.
-    /// Root nodes may be consumed; remaining nodes can be passed to [`Self::reveal_nodes`].
+    /// `root` must be at the empty path. Descendants, including an extension's branch child,
+    /// are revealed separately with [`Self::reveal_nodes`].
     /// `retain_updates` controls whether trie updates should be tracked.
     ///
     /// Returns an error if the root cannot be revealed.
     ///
     /// # Panics
     ///
-    /// May panic if the trie is not new/cleared, and has already revealed nodes, or if the batch
-    /// does not contain a root at the empty path.
-    fn set_root(
-        &mut self,
-        nodes: &mut [ProofTrieNode],
-        retain_updates: bool,
-    ) -> SparseTrieResult<()>;
+    /// May panic if the trie is not new/cleared, and has already revealed nodes, or if `root`
+    /// is not at the empty path.
+    fn set_root(&mut self, root: ProofTrieNode, retain_updates: bool) -> SparseTrieResult<()>;
 
     /// Configures the trie to retain information about updates.
     ///

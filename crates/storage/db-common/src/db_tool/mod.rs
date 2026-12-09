@@ -7,11 +7,15 @@ use reth_db_api::{
     database::Database,
     table::{Decode, Decompress, DupSort, Table, TableRow},
     transaction::{DbTx, DbTxMut},
-    RawTable,
+    RawTable, TableViewer, Tables,
 };
 use reth_fs_util as fs;
 use reth_node_types::NodeTypesWithDB;
-use reth_provider::{providers::ProviderNodeTypes, ChainSpecProvider, DBProvider, ProviderFactory};
+use reth_provider::{
+    providers::ProviderNodeTypes, ChainSpecProvider, DBProvider, ProviderFactory,
+    StorageSettingsCache,
+};
+use reth_trie_db::TrieTableAdapter;
 use std::{path::Path, sync::Arc};
 use tracing::info;
 
@@ -35,6 +39,23 @@ impl<N: NodeTypesWithDB> DbTool<N> {
     /// filter down the desired results. (eg. List only rows which include `0xd3adbeef`)
     pub fn list<T: Table>(&self, filter: &ListFilter) -> Result<(Vec<TableRow<T>>, usize)> {
         self.provider_factory.db_ref().view(|tx| filter.collect_page::<T>(tx, filter.skip, 0))?
+    }
+
+    /// Visits an MDBX table, decoding trie tables with the database's storage layout.
+    pub fn view_table<R, V: TableViewer<R>>(
+        &self,
+        table: Tables,
+        viewer: &V,
+    ) -> Result<R, V::Error> {
+        match table {
+            Tables::AccountsTrie => reth_trie_db::with_adapter!(self.provider_factory, |A| {
+                viewer.view::<<A as TrieTableAdapter>::AccountTrieTable>()
+            }),
+            Tables::StoragesTrie => reth_trie_db::with_adapter!(self.provider_factory, |A| {
+                viewer.view_dupsort::<<A as TrieTableAdapter>::StorageTrieTable>()
+            }),
+            _ => table.view(viewer),
+        }
     }
 }
 
@@ -190,7 +211,8 @@ mod tests {
     use reth_db_api::tables::CanonicalHeaders;
     use reth_provider::test_utils::create_test_provider_factory;
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn pages_skip_matching_rows_in_walk_order() {
         let tool = DbTool::new(create_test_provider_factory()).unwrap();
         let tx = tool.provider_factory.db_ref().tx_mut().unwrap();

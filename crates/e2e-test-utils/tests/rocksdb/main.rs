@@ -23,7 +23,7 @@ async fn poll_tx_in_rocksdb<P: RocksDBProviderFactory>(provider: &P, tx_hash: B2
 }
 
 /// Smoke test: node boots with `RocksDB` routing enabled.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_rocksdb_node_startup() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -45,7 +45,7 @@ async fn test_rocksdb_node_startup() -> Result<()> {
 }
 
 /// Block mining works with `RocksDB` storage.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_rocksdb_block_mining() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -87,7 +87,7 @@ async fn test_rocksdb_block_mining() -> Result<()> {
 }
 
 /// Tx hash lookup exercises `TransactionHashNumbers` table.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_rocksdb_transaction_queries() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -142,7 +142,7 @@ async fn test_rocksdb_transaction_queries() -> Result<()> {
 }
 
 /// Multiple transactions in the same block are correctly persisted to `RocksDB`.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_rocksdb_multi_tx_same_block() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -197,7 +197,7 @@ async fn test_rocksdb_multi_tx_same_block() -> Result<()> {
 }
 
 /// Transactions across multiple blocks have globally continuous `tx_numbers`.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_rocksdb_txs_across_blocks() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -258,7 +258,7 @@ async fn test_rocksdb_txs_across_blocks() -> Result<()> {
 }
 
 /// Pending transactions should NOT appear in `RocksDB` until mined.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_rocksdb_pending_tx_not_in_storage() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -313,7 +313,7 @@ async fn test_rocksdb_pending_tx_not_in_storage() -> Result<()> {
 /// `UnsortedInput` errors because it read changesets directly from MDBX tables
 /// instead of using storage-aware methods that check `is_v2()`. It reorgs out the persisted
 /// blocks 2 and 3, and checks that the unwind removed their transactions from `RocksDB`.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_rocksdb_reorg_unwind() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -422,7 +422,7 @@ async fn test_rocksdb_reorg_unwind() -> Result<()> {
 /// far enough that the engine tree's persistence + in-memory eviction cycle guarantees
 /// blocks 1-3 are no longer in the in-memory overlay. Historical queries for those blocks
 /// must then be served from `RocksDB` changesets.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_rocksdb_historical_account_queries() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -496,7 +496,7 @@ async fn test_rocksdb_historical_account_queries() -> Result<()> {
         node.advance_block().await?;
     }
     // Allow the engine loop to process the persistence completions
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    reth_concurrency::_async::time::sleep(Duration::from_millis(500)).await;
 
     // Historical queries — blocks 1-3 should now be served from the database.
     let hist_balance_0: U256 = client.request("eth_getBalance", (sender, "0x0")).await?;
@@ -549,7 +549,7 @@ async fn test_rocksdb_historical_account_queries() -> Result<()> {
 /// directly from `RocksDB`. Without the fix the shard is empty — all entries were
 /// overwritten by the pruner's stale batches. With the fix, entries for the most recent
 /// blocks survive.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_rocksdb_account_history_pruning() -> Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -635,7 +635,7 @@ async fn test_rocksdb_account_history_pruning() -> Result<()> {
 /// then verifies that `StoragesHistory` contains entries for the full retention
 /// window. Without the fix the shard would be truncated — new entries silently
 /// lost every cycle.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_rocksdb_storage_history_pruning() -> Result<()> {
     reth_tracing::init_test_tracing();
 

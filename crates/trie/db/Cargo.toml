@@ -52,6 +52,13 @@ serde_json.workspace = true
 similar-asserts.workspace = true
 
 [features]
+fuzz = [
+    "reth-concurrency/fuzz",
+    "reth-db/fuzz",
+    "reth-provider/fuzz",
+    "reth-trie/fuzz",
+    "reth-trie-common/fuzz",
+]
 metrics = ["reth-trie/metrics"]
 serde = [
     "similar-asserts/serde",
@@ -65,7 +72,6 @@ serde = [
     "evm2/serde",
 ]
 test-utils = [
-    "reth-concurrency/test-utils",
     "reth-trie-common/test-utils",
     "reth-primitives-traits/test-utils",
     "reth-chainspec/test-utils",

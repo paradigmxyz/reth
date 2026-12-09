@@ -57,7 +57,10 @@ use crate::{
         state::SubPool, BestTransactionFilter, NewTransactionEvent, TransactionEvents,
         TransactionListenerKind,
     },
-    validate::{TransactionValidationOutcome, TransactionValidator, ValidPoolTransaction},
+    validate::{
+        TransactionValidationOutcome, TransactionValidator, ValidPoolTransaction,
+        DEFAULT_MAX_TX_INPUT_BYTES,
+    },
     AddedTransactionOutcome, AllTransactionsEvents, PriceBumpConfig,
 };
 use alloy_consensus::{error::ValueError, transaction::TxHashRef, BlockHeader, Signed, Typed2718};
@@ -788,6 +791,12 @@ pub trait TransactionPool: Clone + Debug + Send + Sync {
 
     /// Returns the blob store used by the pool.
     fn blob_store(&self) -> Box<dyn BlobStore>;
+
+    /// Returns the largest transaction data, in bytes, the pool accepts, see
+    /// [`TransactionValidator::max_tx_input_bytes`].
+    fn max_tx_input_bytes(&self) -> usize {
+        DEFAULT_MAX_TX_INPUT_BYTES
+    }
 }
 
 /// Extension for [`TransactionPool`] trait that allows to set the current block info.
@@ -2317,7 +2326,7 @@ mod tests {
         assert_eq!(pooled_tx.cost, U256::from(100) + U256::from(10 * 1000));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn test_eth_pooled_transaction_new_eip4844() {
         // Create an EIP-4844 transaction with specific parameters
         let tx = EthereumTxEnvelope::Eip4844(
@@ -2395,7 +2404,7 @@ mod tests {
         assert!(size_limit_2mb.exceeds(3 * 1024 * 1024));
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn eth72_announced_transactions_are_served() {
         let blob_tx = |sidecar: BlobTransactionSidecarVariant| {
             PooledTransactionVariant::Eip4844(
@@ -2444,7 +2453,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn blob_transaction_fetched_as_cells_keeps_the_size_with_blobs() {
         let full = BlobTransactionSidecarEip7594::try_from_blobs(vec![Blob::default(); 2]).unwrap();
         let cells =

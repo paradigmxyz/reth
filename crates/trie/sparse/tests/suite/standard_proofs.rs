@@ -36,16 +36,14 @@ fn extension_branch_pair_preserves_updates<T: SparseTrie>(
     let harness = SuiteTestHarness::new(storage);
     let key = B256::right_padding_from(&[0x12, 0x40]);
     let mut partial = (new_trie)();
-    let mut nodes = if nonroot {
-        partial.set_root(&mut harness.root_nodes(), true).unwrap();
-        let (mut proof, _) = harness.proof_v2(&mut [ProofV2Target::new(key)]);
-        proof.retain(|node| !node.path.is_empty());
-        proof
-    } else {
-        harness.root_nodes()
-    };
+    let (mut nodes, _) =
+        harness.proof_v2(&mut [ProofV2Target::new(B256::right_padding_from(&[0x12, 0x30]))]);
+    if nonroot {
+        partial.set_root(harness.root_node(), true).unwrap();
+        nodes.retain(|node| !node.path.is_empty());
+    }
 
-    // An absence target diverging inside the extension still retains its separate branch.
+    // An absence target beneath the extension retains its separate branch.
     assert_eq!(nodes.len(), 2);
     let branch = nodes.iter().find(|node| matches!(node.node, TrieNode::Branch(_))).unwrap();
     assert_eq!(branch.path, Nibbles::from_nibbles([1, 2, 3]));
@@ -67,9 +65,11 @@ fn extension_branch_pair_preserves_updates<T: SparseTrie>(
         nodes.extend(overlapping);
     }
     if !nonroot {
-        partial.set_root(&mut nodes, true).unwrap();
+        partial
+            .set_root(nodes.iter().find(|node| node.path.is_empty()).unwrap().clone(), true)
+            .unwrap();
     }
-    // Root initialization consumes its pair; reusing the batch must remain harmless.
+    // Revealing the full batch after single-node initialization must remain harmless.
     partial.reveal_nodes(&mut nodes).unwrap();
     assert_eq!(partial.root(epoch(0)), harness.original_root());
     let mut revealed = harness.init_trie_fully_revealed(true, new_trie);
@@ -129,7 +129,11 @@ pub(super) fn test_standalone_extensions<T: SparseTrie>(new_trie: fn() -> T) {
                 .filter(|node| !node.path.starts_with(&prefix))
                 .cloned()
                 .collect::<Vec<_>>();
-            trie.set_root(&mut partial, retain_updates).unwrap();
+            trie.set_root(
+                partial.iter().find(|node| node.path.is_empty()).unwrap().clone(),
+                retain_updates,
+            )
+            .unwrap();
             trie.reveal_nodes(&mut partial).unwrap();
             assert_eq!(trie.root(epoch(0)), harness.original_root());
             assert_eq!(trie.root(epoch(0)), harness.original_root());
@@ -275,7 +279,8 @@ pub(super) fn test_standalone_extension_split_and_collapse<T: SparseTrie>(new_tr
             let (mut nodes, _) =
                 harness.proof_v2(&mut [ProofV2Target::new(first), ProofV2Target::new(sibling)]);
             nodes.retain(|node| node.path.len() < 3);
-            trie.set_root(&mut nodes, true).unwrap();
+            trie.set_root(nodes.iter().find(|node| node.path.is_empty()).unwrap().clone(), true)
+                .unwrap();
             trie.reveal_nodes(&mut nodes).unwrap();
             assert_eq!(trie.root(epoch(0)), harness.original_root());
             // Prune a separate initialized trie while its extension is still opaque.
@@ -305,7 +310,8 @@ pub(super) fn test_standalone_extension_split_and_collapse<T: SparseTrie>(new_tr
             let (mut nodes, _) =
                 harness.proof_v2(&mut [ProofV2Target::new(first), ProofV2Target::new(sibling)]);
             nodes.retain(|node| node.path.len() < 3);
-            trie.set_root(&mut nodes, true).unwrap();
+            trie.set_root(nodes.iter().find(|node| node.path.is_empty()).unwrap().clone(), true)
+                .unwrap();
             trie.reveal_nodes(&mut nodes).unwrap();
             let changes = BTreeMap::from([(sibling, U256::ZERO)]);
             let mut updates = SuiteTestHarness::leaf_updates(&changes);
@@ -333,7 +339,7 @@ pub(super) fn test_standalone_extension_embedded_branch<T: SparseTrie>(new_trie:
         assert!(!extension.child.is_hash());
         let child_path = extension.key;
         let hash = keccak256(extension.child.as_slice());
-        trie.set_root(&mut [root], true).unwrap();
+        trie.set_root(root, true).unwrap();
         assert_eq!(
             trie.find_leaf(&Nibbles::unpack(first), None),
             Err(LeafLookupError::BlindedNode { path: child_path, hash })
@@ -372,7 +378,8 @@ pub(super) fn test_standalone_extension_prune_and_reveal<T: SparseTrie>(new_trie
         let (mut proof, _) =
             harness.proof_v2(&mut [ProofV2Target::new(first), ProofV2Target::new(sibling)]);
         proof.retain(|node| node.path.len() < 3);
-        trie.set_root(&mut proof, true).unwrap();
+        trie.set_root(proof.iter().find(|node| node.path.is_empty()).unwrap().clone(), true)
+            .unwrap();
         trie.reveal_nodes(&mut proof).unwrap();
         let changes = if leave_sibling_unmodified {
             BTreeMap::new()
@@ -413,7 +420,8 @@ pub(super) fn test_standalone_extension_collapse_across_arenas<T: SparseTrie>(ne
         );
         proof.retain(|node| node.path.len() < prefix.len());
         let mut trie = (new_trie)();
-        trie.set_root(&mut proof, true).unwrap();
+        trie.set_root(proof.iter().find(|node| node.path.is_empty()).unwrap().clone(), true)
+            .unwrap();
         trie.reveal_nodes(&mut proof).unwrap();
         assert_eq!(trie.root(epoch(0)), harness.original_root());
         let changes = BTreeMap::from([(sibling, U256::ZERO)]);
@@ -457,7 +465,8 @@ pub(super) fn test_standalone_extension_boundary_hydration<T: SparseTrie>(new_tr
         let mut partial =
             full.iter().filter(|node| node.path.len() < 2).cloned().collect::<Vec<_>>();
         let mut trie = (new_trie)();
-        trie.set_root(&mut partial, true).unwrap();
+        trie.set_root(partial.iter().find(|node| node.path.is_empty()).unwrap().clone(), true)
+            .unwrap();
         trie.reveal_nodes(&mut partial).unwrap();
         assert_eq!(trie.root(epoch(0)), harness.original_root());
         let mut branch = full
@@ -495,7 +504,8 @@ pub(super) fn test_standalone_extension_pending_update_collapse<T: SparseTrie>(
         );
         proof.retain(|node| node.path.len() < 3);
         let mut trie = (new_trie)();
-        trie.set_root(&mut proof, true).unwrap();
+        trie.set_root(proof.iter().find(|node| node.path.is_empty()).unwrap().clone(), true)
+            .unwrap();
         trie.reveal_nodes(&mut proof).unwrap();
         assert_eq!(trie.root(epoch(0)), harness.original_root());
         let changes = BTreeMap::from([(first, U256::from(4)), (sibling, U256::ZERO)]);
@@ -563,7 +573,11 @@ pub(super) fn test_standalone_extension_parallel_collapse_requires_proof<T: Spar
                 );
                 proof.retain(|node| node.path.len() < 5);
                 let mut trie = (new_trie)();
-                trie.set_root(&mut proof, retain_updates).unwrap();
+                trie.set_root(
+                    proof.iter().find(|node| node.path.is_empty()).unwrap().clone(),
+                    retain_updates,
+                )
+                .unwrap();
                 trie.reveal_nodes(&mut proof).unwrap();
                 assert_eq!(trie.root(epoch(0)), harness.original_root());
                 let prior_changes = BTreeMap::from([(sibling, U256::from(7))]);

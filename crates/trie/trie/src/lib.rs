@@ -13,6 +13,12 @@
 )]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+#[cfg(not(all(feature = "fuzz", dst)))]
+pub(crate) use reth_primitives_traits::FastInstant;
+
+#[cfg(all(feature = "fuzz", dst))]
+pub(crate) use reth_concurrency::sync::time::Instant as FastInstant;
+
 /// The implementation of forward-only in-memory cursor.
 pub mod forward_cursor;
 

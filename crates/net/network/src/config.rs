@@ -17,7 +17,7 @@ use reth_eth_wire::{
     EthNetworkPrimitives, HelloMessage, HelloMessageWithProtocols, NetworkPrimitives,
     UnifiedStatus, MAX_PAYLOAD_SIZE,
 };
-use reth_eth_wire_types::{message::MAX_MESSAGE_SIZE, SnapVersion};
+use reth_eth_wire_types::{message::MAX_MESSAGE_SIZE, EthVersion, SnapVersion};
 use reth_ethereum_forks::{ForkFilter, Head};
 use reth_network_peers::{mainnet_nodes, pk2id, sepolia_nodes, PeerId, TrustedPeer};
 use reth_network_types::{PeersConfig, SessionsConfig};
@@ -182,8 +182,8 @@ where
             .request_handler::<C>(client)
             .split_with_handle();
 
-        tokio::task::spawn(network.boxed());
-        tokio::task::spawn(eth.boxed());
+        reth_concurrency::_async::task::spawn(network.boxed());
+        reth_concurrency::_async::task::spawn(eth.boxed());
         Ok(handle)
     }
 }
@@ -241,6 +241,8 @@ pub struct NetworkConfigBuilder<N: NetworkPrimitives = EthNetworkPrimitives> {
     network_id: Option<u64>,
     /// Whether to advertise the `snap/2` satellite protocol (EIP-8189) in the handshake.
     snap_enabled: bool,
+    /// Whether to advertise `eth/72` (EIP-8070) in the handshake.
+    eth72_enabled: bool,
 }
 
 impl NetworkConfigBuilder<EthNetworkPrimitives> {
@@ -286,6 +288,7 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
             required_block_hashes: Vec::new(),
             network_id: None,
             snap_enabled: false,
+            eth72_enabled: false,
         }
     }
 
@@ -572,6 +575,14 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
         self
     }
 
+    /// Toggles advertisement of `eth/72` (EIP-8070), which exchanges blob transactions as cells.
+    ///
+    /// Default off: peers negotiate at most `eth/71` unless explicitly enabled.
+    pub const fn with_eth72(mut self, eth72_enabled: bool) -> Self {
+        self.eth72_enabled = eth72_enabled;
+        self
+    }
+
     /// Sets whether tx gossip is disabled.
     pub const fn disable_tx_gossip(mut self, disable_tx_gossip: bool) -> Self {
         self.tx_gossip_disabled = disable_tx_gossip;
@@ -690,6 +701,7 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
             required_block_hashes,
             network_id,
             snap_enabled,
+            eth72_enabled,
         } = self;
 
         let head = head.unwrap_or_else(|| Head {
@@ -737,6 +749,9 @@ impl<N: NetworkPrimitives> NetworkConfigBuilder<N> {
             hello_message.unwrap_or_else(|| HelloMessage::builder(peer_id).build());
         hello_message.port = listener_addr.port();
         hello_message = hello_message.with_snap(snap_enabled);
+        if eth72_enabled {
+            let _ = hello_message.try_add_protocol(EthVersion::Eth72.into());
+        }
 
         // set the status
         let mut status = UnifiedStatus::spec_builder(&chain_spec, &head);
@@ -833,14 +848,16 @@ mod tests {
         NetworkConfigBuilder::new(secret_key, Runtime::test())
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_snap_advertisement_default_off() {
         // snap/2 must not be advertised unless explicitly enabled.
         let config = builder().build(NoopProvider::default());
         assert!(config.hello_message.protocols.iter().all(|p| p.cap.name != "snap"));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_snap_advertisement_when_enabled() {
         let config = builder().with_snap(true).build(NoopProvider::default());
         let snap_caps =
@@ -861,7 +878,8 @@ mod tests {
         assert!(config.hello_message.protocols.iter().any(|p| p.cap.name == "eth"));
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_snap_enr_entry_lists_served_versions() {
         let config = builder()
             .with_snap(true)
@@ -884,7 +902,8 @@ mod tests {
         );
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_snap_enr_entry_absent_by_default() {
         let config = builder()
             .discovery_v5(reth_discv5::Config::builder((Ipv4Addr::LOCALHOST, 30303).into()))
@@ -900,7 +919,8 @@ mod tests {
         assert!(local_enr.get_raw_rlp("snap").is_none());
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_network_dns_defaults() {
         let config = builder().build(NoopProvider::default());
 
@@ -912,7 +932,8 @@ mod tests {
         assert_eq!(bootstrap_nodes.len(), 1);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_network_fork_filter_default() {
         let mut chain_spec = Arc::clone(&MAINNET);
 
@@ -939,7 +960,8 @@ mod tests {
         assert_eq!(fork_filter.current().hash, genesis_fork_hash);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_discv5_fork_id_default() {
         const GENESIS_TIME: u64 = 151_515;
 
@@ -997,7 +1019,8 @@ mod tests {
         assert_eq!(advertised_fork_id, fork_id);
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_discv5_fork_id_custom_chain_id_fallback() {
         const GENESIS_TIME: u64 = 151_515;
 

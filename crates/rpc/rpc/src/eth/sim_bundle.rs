@@ -509,12 +509,12 @@ where
             .map(|d| d.min(MAX_SIM_TIMEOUT))
             .unwrap_or(DEFAULT_SIM_TIMEOUT);
 
-        let bundle_res =
-            tokio::time::timeout(timeout, Self::sim_bundle_inner(self, request, overrides, true))
-                .await
-                .map_err(|_| {
-                    EthApiError::InvalidParams(EthSimBundleError::BundleTimeout.to_string())
-                })?;
+        let bundle_res = reth_concurrency::_async::time::timeout(
+            timeout,
+            Self::sim_bundle_inner(self, request, overrides, true),
+        )
+        .await
+        .map_err(|_| EthApiError::InvalidParams(EthSimBundleError::BundleTimeout.to_string()))?;
 
         bundle_res.map_err(Into::into)
     }
@@ -598,7 +598,7 @@ mod tests {
     };
     use reth_transaction_pool::test_utils::testing_pool;
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn sim_bundle_uses_next_block_env_and_overrides() {
         let contract = Address::repeat_byte(0xaa);
         let coinbase = Address::repeat_byte(0x11);
@@ -904,7 +904,7 @@ mod tests {
 
     /// The bundle's gas budget is capped at the RPC call gas limit, and a limit of 0 disables the
     /// cap.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn sim_bundle_caps_gas_at_call_gas_limit() {
         let mut rng = generators::rng();
         let key = generate_key(&mut rng);
@@ -972,7 +972,7 @@ mod tests {
     }
 
     /// Refunds charge one payout per refund config, or a single payout to the signer without one.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn sim_bundle_charges_payout_per_refund_config() {
         let coinbase = Address::repeat_byte(0x11);
         let mut rng = generators::rng();

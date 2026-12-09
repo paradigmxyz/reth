@@ -9,10 +9,11 @@
 //!
 //! For more information, refer to the [Ethereum MAC specification](https://github.com/ethereum/devp2p/blob/master/rlpx.md#mac).
 
-use aes::{Aes256Enc, Block};
+use aes::{
+    cipher::{BlockCipherEncrypt, KeyInit},
+    Aes256Enc,
+};
 use alloy_primitives::{Keccak256, B128, B256};
-use cipher::BlockEncrypt;
-use digest::KeyInit;
 
 /// [`Ethereum MAC`](https://github.com/ethereum/devp2p/blob/master/rlpx.md#mac) state.
 ///
@@ -34,11 +35,7 @@ pub struct MAC {
 impl MAC {
     /// Initialize the MAC with the given secret
     pub fn new(secret: B256) -> Self {
-        Self {
-            aes: Aes256Enc::new_from_slice(secret.as_ref())
-                .expect("32 bytes is a valid AES-256 key"),
-            hasher: Keccak256::new(),
-        }
+        Self { aes: Aes256Enc::new((&secret.0).into()), hasher: Keccak256::new() }
     }
 
     /// Update the internal keccak256 hasher with the given data
@@ -50,7 +47,7 @@ impl MAC {
     pub fn update_header(&mut self, data: &[u8; 16]) {
         let mut encrypted = self.digest();
 
-        self.aes.encrypt_block(Block::from_mut_slice(encrypted.as_mut_slice()));
+        self.aes.encrypt_block((&mut encrypted.0).into());
         self.hasher.update(encrypted ^ B128::from(data));
     }
 
@@ -60,7 +57,7 @@ impl MAC {
         let prev = self.digest();
         let mut encrypted = prev;
 
-        self.aes.encrypt_block(Block::from_mut_slice(encrypted.as_mut_slice()));
+        self.aes.encrypt_block((&mut encrypted.0).into());
         self.hasher.update(encrypted ^ prev);
     }
 
