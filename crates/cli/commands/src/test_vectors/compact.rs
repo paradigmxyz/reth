@@ -268,8 +268,6 @@ where
         }
         let len_or_identifier = identifier.unwrap_or(compact_bytes.len());
 
-        // Main-generated devnet-2 frame records predate the incompatible proof-frame format.
-        // Keep checking standard Ethereum records and versioned devnet-3 records normally.
         if (type_name == "Transaction" &&
             compact_bytes.starts_with(&[FRAME_TX_TYPE, FRAME_TX_TYPE])) ||
             (type_name == "TransactionSigned" &&

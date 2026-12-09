@@ -11,6 +11,10 @@ use alloy_eips::{
 use alloy_primitives::{Address, Bytes, U256};
 use alloy_signer::SignerSync;
 use alloy_signer_local::PrivateKeySigner;
+use evm2::{
+    evm::{BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS, VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS},
+    interpreter::opcode::op,
+};
 use reth_chainspec::{ChainSpecBuilder, MAINNET};
 use reth_e2e_test_utils::{test_genesis, wallet::Wallet, E2ETestSetupExt};
 use reth_node_ethereum::EthereumNode;
@@ -29,14 +33,20 @@ const fn recipient() -> Address {
 fn chain_spec() -> Arc<reth_chainspec::ChainSpec> {
     let mut genesis = test_genesis();
     genesis.gas_limit = 1_000_000;
-    genesis.alloc.insert(
-        EXPIRY_VERIFIER,
-        alloy_genesis::GenesisAccount {
-            nonce: Some(1),
-            code: Some(Bytes::copy_from_slice(&EXPIRY_VERIFIER_RUNTIME)),
-            ..Default::default()
-        },
-    );
+    for (address, code) in [
+        (EXPIRY_VERIFIER, EXPIRY_VERIFIER_RUNTIME.as_slice()),
+        (VALIDATOR_PQ_REGISTRATION_REQUEST_ADDRESS, &[op::STOP]),
+        (BUILDER_PQ_REGISTRATION_REQUEST_ADDRESS, &[op::STOP]),
+    ] {
+        genesis.alloc.insert(
+            address,
+            alloy_genesis::GenesisAccount {
+                nonce: Some(1),
+                code: Some(Bytes::copy_from_slice(code)),
+                ..Default::default()
+            },
+        );
+    }
     Arc::new(
         ChainSpecBuilder::default()
             .chain(MAINNET.chain)
