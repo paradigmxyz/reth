@@ -130,12 +130,12 @@ mod tests {
     use crate::eth::helpers::{signer::DevSigner, types::EthRpcConverter};
     use alloy_consensus::{BlobTransactionSidecar, Block, Header, Transaction};
     use alloy_eips::{
-        eip2718::Encodable2718,
+        eip2718::{Decodable2718, Encodable2718},
         eip4844::{Blob, Bytes48},
     };
     use alloy_primitives::{bytes, map::AddressMap, Address, Bytes, Signature, U256};
     use alloy_rpc_types_eth::request::TransactionRequest;
-    use reth_chainspec::{ChainSpec, ChainSpecBuilder};
+    use reth_chainspec::{ChainSpec, ChainSpecBuilder, DEV};
     use reth_ethereum_primitives::TransactionSigned;
     use reth_evm::SenderRecoveryCache;
     use reth_evm_ethereum::EthEvmConfig;
@@ -833,5 +833,37 @@ mod tests {
             filled.tx.max_fee_per_blob_gas().is_none(),
             "max_fee_per_blob_gas should not be set for non-blob tx"
         );
+    }
+
+    #[reth_concurrency::test]
+    async fn sign_transaction_binds_to_node_chain_id() {
+        let chain_id = DEV.chain().id();
+        let eth_api = EthApi::builder(
+            MockEthProvider::default().with_chain_spec(DEV.as_ref().clone()),
+            testing_pool(),
+            NoopNetwork::default().with_chain_id(chain_id),
+            EthEvmConfig::new(DEV.clone()),
+        )
+        .build();
+        let signers = DevSigner::random_signers(1);
+        let address = signers[0].accounts()[0];
+        eth_api.signers().write().extend(signers);
+
+        let request =
+            TransactionRequest::default().from(address).to(address).nonce(0).gas_limit(21_000);
+        for mut request in
+            [request.clone().gas_price(1), request.max_fee_per_gas(2).max_priority_fee_per_gas(1)]
+        {
+            for requested in [None, Some(chain_id)] {
+                request.chain_id = requested;
+                let raw = eth_api.sign_transaction(request.clone()).await.unwrap();
+                let tx = TransactionSigned::decode_2718(&mut raw.as_ref()).unwrap();
+                assert_eq!(tx.chain_id(), Some(chain_id));
+            }
+            request.chain_id = Some(1);
+            let err = eth_api.sign_transaction(request).await.unwrap_err();
+            assert!(matches!(err, EthApiError::InvalidParams(message)
+                if message == format!("chainId does not match node's (have=1, want={chain_id})")));
+        }
     }
 }

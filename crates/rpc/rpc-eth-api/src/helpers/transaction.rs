@@ -536,20 +536,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 request.as_mut().set_nonce(nonce);
             }
 
-            let chain_id = self.chain_id();
-            // A caller that pins `chainId` is asserting which chain it means to sign for.
-            // Silently rewriting it would sign and submit on a different chain than asked
-            // for, so reject the mismatch instead. Matches geth's `setDefaults`.
-            if let Some(request_chain_id) = request.as_ref().chain_id() &&
-                request_chain_id != chain_id.to::<u64>()
-            {
-                return Err(EthApiError::InvalidParams(format!(
-                    "chainId does not match node's (have={request_chain_id}, want={})",
-                    chain_id.to::<u64>()
-                ))
-                .into())
-            }
-            request.as_mut().set_chain_id(chain_id.to());
+            set_transaction_chain_id(request.as_mut(), self.chain_id().to())?;
 
             // set fee defaults if not already set before, same as `fill_transaction`
             if request.as_ref().gas_price().is_none() {
@@ -618,20 +605,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 request.as_mut().set_nonce(nonce);
             }
 
-            let chain_id = self.chain_id();
-            // A caller that pins `chainId` is asserting which chain it means to sign for.
-            // Silently rewriting it would sign and submit on a different chain than asked
-            // for, so reject the mismatch instead. Matches geth's `setDefaults`.
-            if let Some(request_chain_id) = request.as_ref().chain_id() &&
-                request_chain_id != chain_id.to::<u64>()
-            {
-                return Err(EthApiError::InvalidParams(format!(
-                    "chainId does not match node's (have={request_chain_id}, want={})",
-                    chain_id.to::<u64>()
-                ))
-                .into())
-            }
-            request.as_mut().set_chain_id(chain_id.to());
+            set_transaction_chain_id(request.as_mut(), self.chain_id().to())?;
 
             if request.as_ref().has_eip4844_fields() &&
                 request.as_ref().max_fee_per_blob_gas().is_none()
@@ -716,14 +690,17 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
         }
     }
 
-    /// Signs a transaction request using the given account in request
+    /// Signs a transaction request for the node's chain using the given account.
     /// Returns the EIP-2718 encoded signed transaction.
     ///
-    /// Rejects requests that mix legacy and EIP-1559 fee fields.
+    /// Rejects requests that specify a different chain ID or mix legacy and EIP-1559 fee fields.
     fn sign_transaction(
         &self,
-        request: RpcTxReq<Self::NetworkTypes>,
-    ) -> impl Future<Output = Result<Bytes, Self::Error>> + Send {
+        mut request: RpcTxReq<Self::NetworkTypes>,
+    ) -> impl Future<Output = Result<Bytes, Self::Error>> + Send
+    where
+        Self: EthApiSpec,
+    {
         async move {
             ensure_no_conflicting_fee_fields(request.as_ref())?;
 
@@ -732,6 +709,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 None => return Err(SignError::NoAccount.into_eth_err()),
             };
 
+            set_transaction_chain_id(request.as_mut(), self.chain_id().to())?;
             Ok(self.sign_request(&from, request).await?.encoded_2718().into())
         }
     }
@@ -990,5 +968,18 @@ const fn ensure_no_conflicting_fee_fields(request: &TransactionRequest) -> EthRe
     if request.gas_price.is_some() && request.has_eip1559_fields() {
         return Err(EthApiError::ConflictingFeeFieldsInRequest)
     }
+    Ok(())
+}
+
+/// Applies the node's chain ID, rejecting an explicit mismatch as in geth's `setDefaults`.
+fn set_transaction_chain_id(request: &mut TransactionRequest, chain_id: u64) -> EthResult<()> {
+    if let Some(request_chain_id) = request.chain_id &&
+        request_chain_id != chain_id
+    {
+        return Err(EthApiError::InvalidParams(format!(
+            "chainId does not match node's (have={request_chain_id}, want={chain_id})"
+        )))
+    }
+    request.chain_id = Some(chain_id);
     Ok(())
 }
