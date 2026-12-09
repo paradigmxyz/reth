@@ -6,7 +6,10 @@ use crate::{
 };
 use alloy_consensus::{constants::KECCAK_EMPTY, BlockHeader, ReceiptWithBloom};
 use alloy_eips::BlockHashOrNumber;
-use alloy_primitives::{map::B256Set, Bytes, B256};
+use alloy_primitives::{
+    map::{B256Map, B256Set},
+    Bytes, B256,
+};
 use alloy_rlp::{length_of_length, Encodable};
 use futures::StreamExt;
 use reth_eth_wire::{
@@ -998,8 +1001,8 @@ impl StateRangeRequest {
     /// `starting_hash`/`limit_hash` apply only to the first account. An account unavailable at
     /// this root makes the whole response empty, rather than skipping it and shifting later
     /// accounts' positions. A proof stops the response at the first account that isn't a
-    /// complete, zero-origin range, and the response also ends before an account already served
-    /// in it.
+    /// complete, zero-origin range. A repeated account reuses its earlier range instead of being
+    /// looked up again.
     fn serve_storage_ranges(
         client: &impl StateRangeProviderFactory,
         req: GetStorageRangesMessage,
@@ -1013,20 +1016,26 @@ impl StateRangeRequest {
         let mut slots: Vec<Vec<StorageData>> = Vec::new();
         let mut proof = Vec::new();
         let mut remaining_bytes = (req.response_bytes as usize).min(SOFT_RESPONSE_LIMIT);
-        let mut served = B256Set::default();
+        // Position of each account's range in `slots`.
+        let mut served = B256Map::<usize>::default();
 
         for (i, &hashed_address) in
             req.account_hashes.iter().take(MAX_STORAGE_RANGE_ACCOUNTS_SERVE).enumerate()
         {
-            // A repeated account would redo its whole lookup, which costs bytes only for the slots
-            // it returns, so the response ends before it.
-            if !served.insert(hashed_address) {
-                break
-            }
             // Keeps traversing storage-empty accounts under a zero budget so a real slot still
             // gets served; worst case is a lookup per account, bounded by the take() above.
             if remaining_bytes == 0 && slots.iter().any(|range| !range.is_empty()) {
                 break
+            }
+            // A range that needs a proof ends the response, so every earlier range is a
+            // zero-origin range that exhausted the trie and serves a repeat of its account
+            // without scanning it again. A lookup would only charge for the slots it returns.
+            if let Some(&index) = served.get(&hashed_address) {
+                let repeated = slots[index].clone();
+                let Some(rest) = remaining_bytes.checked_sub(repeated.len() * 64) else { break };
+                remaining_bytes = rest;
+                slots.push(repeated);
+                continue
             }
             let (origin, limit) = if i == 0 {
                 (
@@ -1045,6 +1054,7 @@ impl StateRangeRequest {
             remaining_bytes = remaining_bytes.saturating_sub(account_slots.len() * 64);
             let last = account_slots.last().map(|(hash, _)| *hash);
             let needs_proof = !origin.is_zero() || end != RangeEnd::Exhausted;
+            served.insert(hashed_address, slots.len());
             slots.push(
                 account_slots
                     .into_iter()
@@ -2222,30 +2232,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn snap_storage_ranges_end_at_repeated_account() {
+    async fn snap_storage_ranges_reuse_repeated_accounts() {
         let provider = MockEthProvider::default();
-        for _ in 0..3 {
-            provider.push_snap_storage_range(Vec::new(), RangeEnd::Exhausted);
-        }
-        let first_account = B256::repeat_byte(0x01);
-        let second_account = B256::repeat_byte(0x02);
+        let empty_account = B256::repeat_byte(0x01);
+        let slot_account = B256::repeat_byte(0x02);
+        let slot = (B256::repeat_byte(0x03), U256::ONE);
+        let served_slot = StorageData::from_value(slot.0, slot.1);
         let limit = B256::repeat_byte(0xff);
-        let mut handler = snap_handler(provider.clone());
 
-        for (peer, account_hashes, ranges) in [
-            (PeerId::repeat_byte(0x01), vec![first_account; MAX_STORAGE_RANGE_ACCOUNTS_SERVE], 1),
-            (PeerId::repeat_byte(0x02), vec![first_account, second_account], 2),
+        // A repeat reuses the earlier range, a later account is still served, and a repeat that
+        // no longer fits the byte budget ends the response.
+        for (account_hashes, response_bytes, lookups, expected) in [
+            (
+                vec![empty_account; MAX_STORAGE_RANGE_ACCOUNTS_SERVE],
+                SOFT_RESPONSE_LIMIT,
+                vec![(Vec::new(), empty_account)],
+                vec![Vec::new(); MAX_STORAGE_RANGE_ACCOUNTS_SERVE],
+            ),
+            (
+                vec![empty_account, empty_account, slot_account],
+                SOFT_RESPONSE_LIMIT,
+                vec![(Vec::new(), empty_account), (vec![slot], slot_account)],
+                vec![Vec::new(), Vec::new(), vec![served_slot.clone()]],
+            ),
+            (vec![slot_account; 3], 100, vec![(vec![slot], slot_account)], vec![vec![served_slot]]),
         ] {
+            let before = provider.snap_storage_range_requests().len();
+            for (slots, _) in &lookups {
+                provider.push_snap_storage_range(slots.clone(), RangeEnd::Exhausted);
+            }
+            let mut handler = snap_handler(provider.clone());
             let (response, rx) = oneshot::channel();
             handler.on_snap_request(
-                peer,
+                PeerId::default(),
                 SnapProtocolMessage::GetStorageRanges(GetStorageRangesMessage {
                     request_id: 5,
                     root_hash: B256::ZERO,
                     account_hashes,
                     starting_hash: B256::ZERO.into(),
                     limit_hash: limit.into(),
-                    response_bytes: SOFT_RESPONSE_LIMIT as u64,
+                    response_bytes: response_bytes as u64,
                 }),
                 response,
             );
@@ -2253,20 +2279,18 @@ mod tests {
                 rx.await.unwrap(),
                 Ok(SnapResponse::StorageRanges(StorageRangesMessage {
                     request_id: 5,
-                    slots: vec![Vec::new(); ranges],
+                    slots: expected,
                     proof: Vec::new(),
                 }))
             );
+            assert_eq!(
+                provider.snap_storage_range_requests()[before..],
+                lookups
+                    .iter()
+                    .map(|&(_, account)| (account, B256::ZERO, limit, response_bytes))
+                    .collect::<Vec<_>>()
+            );
         }
-
-        assert_eq!(
-            provider.snap_storage_range_requests(),
-            vec![
-                (first_account, B256::ZERO, limit, SOFT_RESPONSE_LIMIT),
-                (first_account, B256::ZERO, limit, SOFT_RESPONSE_LIMIT),
-                (second_account, B256::ZERO, limit, SOFT_RESPONSE_LIMIT),
-            ]
-        );
     }
 
     #[tokio::test]
