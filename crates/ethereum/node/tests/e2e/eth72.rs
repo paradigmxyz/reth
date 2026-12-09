@@ -210,7 +210,9 @@ async fn blob_fetch_probability_controls_what_peers_can_serve() -> eyre::Result<
     let requests = first.inner.network.transactions_handle().await.unwrap();
     let first_store = first.inner.pool.blob_store();
     let sampler_id = sampler.network.record().id;
-    let outside_custody = BlobCellMask::ALL.difference(CUSTODY).first(1);
+    // A parity column, which the full fetcher computes from the blobs it rebuilt.
+    let outside_custody =
+        BlobCellMask::ALL.difference(CUSTODY).difference(BlobCellMask::DATA_COLUMNS).first(1);
     let full_fetcher_id = full_fetcher.network.record().id;
     for (peer, mask) in [(sampler_id, CUSTODY), (full_fetcher_id, outside_custody)] {
         let response = requests.get_cells_from(peer, vec![hash], mask.to_b128()).await?.unwrap();
