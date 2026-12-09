@@ -30,6 +30,21 @@ fn eth72_setup() -> E2ETestSetupBuilder<EthereumNode> {
     })
 }
 
+// Waits for `sink` to store the sidecar of `hash` and asserts it equals `source`'s.
+async fn assert_sidecar_matches(
+    hash: B256,
+    source: &impl TransactionPool,
+    sink: &impl TransactionPool,
+) -> eyre::Result<()> {
+    let expected = source.get_blob(hash)?.expect("source should hold the submitted sidecar");
+    // The transaction can be visible in the pool before its sidecar is stored.
+    let actual =
+        poll_until(format!("sink sidecar for {hash}"), || async { Ok(sink.get_blob(hash)?) })
+            .await?;
+    assert_eq!(actual, expected, "sidecar for {hash}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn blob_tx_reaches_a_peer_as_cells() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -197,19 +212,5 @@ async fn blob_fetch_probability_controls_what_peers_can_serve() -> eyre::Result<
         requests.get_cells_from(sampler_id, vec![hash], outside_custody.to_b128()).await?.unwrap();
     assert!(response.hashes.is_empty());
     assert!(response.cells.is_empty());
-    Ok(())
-}
-
-async fn assert_sidecar_matches(
-    hash: B256,
-    source: &impl TransactionPool,
-    sink: &impl TransactionPool,
-) -> eyre::Result<()> {
-    let expected = source.get_blob(hash)?.expect("source should hold the submitted sidecar");
-    // The transaction can be visible in the pool before its sidecar is stored.
-    let actual =
-        poll_until(format!("sink sidecar for {hash}"), || async { Ok(sink.get_blob(hash)?) })
-            .await?;
-    assert_eq!(actual, expected, "sidecar for {hash}");
     Ok(())
 }
