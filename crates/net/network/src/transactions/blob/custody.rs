@@ -30,17 +30,35 @@ where
     N: NetworkPrimitives,
 {
     let mut gained = B256Set::default();
-    'providers: for (peer, seen) in providers {
-        let seen = seen.into_iter().filter(|hash| samples.contains(hash)).collect::<Vec<_>>();
-        for hashes in seen.chunks(MAX_INDEXED_CELL_HASHES) {
+    'providers: for (peer, mut seen) in providers {
+        loop {
+            seen.retain(|hash| samples.contains(hash));
+            if seen.is_empty() {
+                break
+            }
+            let hashes = seen[..seen.len().min(MAX_INDEXED_CELL_HASHES)].to_vec();
             let (tx, rx) = oneshot::channel();
-            let request = GetCells { hashes: hashes.to_vec(), cell_mask: delta.to_b128().into() };
+            let request = GetCells { hashes: hashes.clone(), cell_mask: delta.to_b128().into() };
             if peer.try_send(PeerRequest::GetCells { request, response: tx }).is_err() {
                 continue 'providers
             }
             let Ok(Ok(Ok(reply))) = tokio::time::timeout(REQUEST_TIMEOUT, rx).await else {
                 continue 'providers
             };
+            // A reply cut at the peer's limits leaves hashes out, which it's asked for again.
+            // Each round drops what it returned, or all it was asked if none, so this ends.
+            let returned = hashes
+                .iter()
+                .filter(|hash| reply.hashes.contains(hash))
+                .copied()
+                .collect::<B256Set>();
+            seen.retain(|hash| {
+                if returned.is_empty() {
+                    !hashes.contains(hash)
+                } else {
+                    !returned.contains(hash)
+                }
+            });
             let pool = pool.clone();
             let stored = tokio::task::spawn_blocking(move || SampleCells::store(&pool, reply));
             for SampleCells { hash, columns, added, pooled } in stored.await.unwrap_or_default() {
@@ -225,8 +243,11 @@ mod tests {
         let _unanswered = next_request(&mut silent_rx, &both, gained).await;
         let response = next_request(&mut short_rx, &both, gained).await;
         response.send(reply(&samples, low, low)).unwrap();
+        // A reply cut at the peer's limits has the same peer asked for the rest.
         let response = next_request(&mut rest_rx, &both, gained).await;
-        response.send(reply(&samples, gained, gained)).unwrap();
+        response.send(reply(&samples[..1], gained, gained)).unwrap();
+        let response = next_request(&mut rest_rx, &[second], gained).await;
+        response.send(reply(&samples[1..], gained, gained)).unwrap();
         assert_eq!(fetch.await.unwrap(), B256Set::from_iter(both));
 
         // Once every gained column is stored, no other peer is asked.
