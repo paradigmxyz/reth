@@ -352,8 +352,9 @@ impl BlobStore for DiskFileBlobStore {
         tx: B256,
     ) -> Result<Option<BlobTransactionSidecarEip7594>, BlobStoreError> {
         // The blob cache can outlive a deleted sidecar, so cells stored since are read from disk.
-        if let Some(sidecar) = self.inner.read_cells_without_blobs(tx)? {
-            return Ok(Some(sidecar))
+        // Checked before the file lock, which other sidecars don't wait on.
+        if self.inner.cell_sidecars.read().contains_key(&tx) {
+            return self.inner.read_cells_without_blobs(tx)
         }
         // Cloned out, so the proofs aren't copied under the lock.
         let cached = self.inner.blob_cache.lock().get(&tx).cloned();
@@ -884,10 +885,6 @@ impl DiskFileBlobStoreInner {
         &self,
         tx: B256,
     ) -> Result<Option<BlobTransactionSidecarEip7594>, BlobStoreError> {
-        // Other sidecars don't wait on the file lock.
-        if !self.cell_sidecars.read().contains_key(&tx) {
-            return Ok(None)
-        }
         let path = self.blob_disk_file(tx);
         let data = {
             // Taken before the index, which changes with the file under the write lock.
@@ -1838,6 +1835,12 @@ mod tests {
     fn disk_get_without_blobs_skips_cells() {
         let (store, _dir) = tmp_store();
         let tx = TxHash::random();
+        // A deleted full sidecar stays cached after cleanup.
+        let (sidecar, _, _) = eip7594_single_blob_sidecar();
+        store.insert(tx, sidecar.into()).unwrap();
+        store.delete(tx).unwrap();
+        store.cleanup();
+        assert!(store.is_cached(&tx));
         // The top columns, so the mask is encoded in full.
         let cells = subset(BlobCellMask::from_bits(0b11 << 126));
         store.insert_cells(tx, cells.clone()).unwrap();
@@ -1865,7 +1868,7 @@ mod tests {
             Err(BlobStoreError::DecodeError(alloy_rlp::Error::UnexpectedString))
         ));
 
-        // A missing file is no sidecar, as for whole-file reads.
+        // A missing file is no sidecar, as for whole-file reads, even with a stale cache entry.
         fs::remove_file(&path).unwrap();
         assert!(store.inner.cell_sidecars.read().contains_key(&tx));
         assert_eq!(store.get_without_blobs(tx).unwrap(), None);
