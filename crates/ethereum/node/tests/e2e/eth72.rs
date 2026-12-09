@@ -163,8 +163,11 @@ async fn blob_fetch_probability_controls_what_peers_can_serve() -> eyre::Result<
     for signer in 0..16 {
         let tx = TransactionTestContext::eip7594_blob_tx(1, wallet.signer(signer), 0, 2).await?;
         let raw = Bytes::from(tx.encoded_2718());
-        let hash = first.rpc.inject_tx(raw.clone()).await?;
-        assert_eq!(second.rpc.inject_tx(raw).await?, hash);
+        // Submitted together, so gossip through a connected receiver can't reach the second source
+        // first and make its submission fail as already known.
+        let (hash, second_hash) =
+            tokio::try_join!(first.rpc.inject_tx(raw.clone()), second.rpc.inject_tx(raw))?;
+        assert_eq!(second_hash, hash);
         hashes.push(hash);
     }
 
