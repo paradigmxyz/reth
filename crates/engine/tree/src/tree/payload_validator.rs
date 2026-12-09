@@ -118,7 +118,7 @@ use alloy_eip7928::{
     bal::{Bal, DecodedBal},
     BlockAccessList,
 };
-use alloy_eips::{eip1898::BlockWithParent, eip2718::Typed2718, eip4895::Withdrawal, NumHash};
+use alloy_eips::{eip1898::BlockWithParent, eip4895::Withdrawal, NumHash};
 use alloy_primitives::{map::B256Set, B256};
 use alloy_rpc_types_debug::ExecutionWitness;
 use reth_concurrency::sync::{
@@ -619,20 +619,8 @@ where
 
         let witness_request = self.witness_requests.as_ref().and_then(|r| r.pending(&input.hash()));
         let mut witness = None;
-        let has_frame_transactions = match &input {
-            BlockOrPayload::Payload(payload) => payload.has_eip8141_transactions(),
-            BlockOrPayload::Block(block) => {
-                block.body().transactions().iter().any(Typed2718::is_eip8141)
-            }
-        };
-        // The BAL commit loop receives only aggregate gas limits, so it cannot replay a
-        // frame transaction's separate execution and state reservations.
-        let sequential_reason = if has_frame_transactions {
-            Some("frame-transactions")
-        } else {
-            ensure_ok!(self.bal_path_eligible(env.decoded_bal.as_deref()))
-                .or_else(|| witness_request.is_some().then_some("witness"))
-        };
+        let sequential_reason = ensure_ok!(self.bal_path_eligible(env.decoded_bal.as_deref()))
+            .or_else(|| witness_request.is_some().then_some("witness"));
         let parallel_bal_execution = sequential_reason.is_none();
 
         // Prepare the state-root job before execution so it can provide streaming hooks.
