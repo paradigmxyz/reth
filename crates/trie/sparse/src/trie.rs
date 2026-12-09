@@ -88,17 +88,24 @@ impl<T: SparseTrieTrait + Default> RevealableSparseTrie<T> {
     ///
     /// If `nodes` contains a node at the empty path it is used to reveal the root (transitioning
     /// the trie from blind to revealed). Otherwise the trie must already be revealed.
+    /// A failed initial revelation leaves the trie blind and reusable for another root.
     pub fn reveal_v2_proof_nodes(
         &mut self,
         nodes: &mut [ProofTrieNode],
         retain_updates: bool,
     ) -> SparseTrieResult<()> {
-        let trie = if self.is_blind() && nodes.iter().any(|node| node.path.is_empty()) {
+        let initializing = self.is_blind();
+        let trie = if initializing && nodes.iter().any(|node| node.path.is_empty()) {
             self.reveal_root(nodes, retain_updates)?
         } else {
             self.as_revealed_mut().ok_or(SparseTrieErrorKind::Blind)?
         };
-        trie.reveal_nodes(nodes)?;
+        if let Err(error) = trie.reveal_nodes(nodes) {
+            if initializing {
+                self.clear();
+            }
+            return Err(error);
+        }
 
         Ok(())
     }

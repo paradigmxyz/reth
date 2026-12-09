@@ -73,10 +73,33 @@ pub(super) fn test_set_root_with_extension_node<T: SparseTrie + Default>(new_tri
         SuiteTestHarness::new(BTreeMap::from([(B256::ZERO, U256::ONE)])).root_node();
     invalid_leaf.path = extension.key;
     for child in [invalid_child.clone(), invalid_leaf] {
-        let mut wrapped = RevealableSparseTrie::Blind(Some(Box::new(new_trie())));
-        let wrapped_error =
-            wrapped.reveal_v2_proof_nodes(&mut [root.clone(), child], true).unwrap_err();
-        assert_eq!(wrapped_error.to_string(), error.to_string());
+        for reused in [false, true] {
+            let mut wrapped = if reused {
+                RevealableSparseTrie::Blind(Some(Box::new(new_trie())))
+            } else {
+                RevealableSparseTrie::<T>::blind()
+            };
+            let wrapped_error = wrapped
+                .reveal_v2_proof_nodes(&mut [root.clone(), child.clone()], true)
+                .unwrap_err();
+            assert_eq!(wrapped_error.to_string(), error.to_string());
+            assert!(wrapped.is_blind());
+            let replacement = SuiteTestHarness::new(BTreeMap::from([(B256::ZERO, U256::from(7))]));
+            wrapped.reveal_v2_proof_nodes(&mut [replacement.root_node()], false).unwrap();
+            assert_eq!(
+                wrapped.as_revealed_mut().unwrap().root(epoch(0)),
+                replacement.original_root()
+            );
+            let subsequent_error = wrapped
+                .reveal_v2_proof_nodes(&mut [root.clone(), child.clone()], true)
+                .unwrap_err();
+            assert_eq!(subsequent_error.to_string(), error.to_string());
+            assert!(!wrapped.is_blind());
+            assert_eq!(
+                wrapped.as_revealed_mut().unwrap().root(epoch(1)),
+                replacement.original_root()
+            );
+        }
     }
 
     // Rejecting a malformed child must preserve the root's retention policy.
