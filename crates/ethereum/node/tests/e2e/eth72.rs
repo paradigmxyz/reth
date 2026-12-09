@@ -186,7 +186,12 @@ async fn blob_fetch_probability_controls_what_peers_can_serve() -> eyre::Result<
     })
     .await?;
     assert_eq!(sampler.inner.pool.get_blob(hash)?, None);
-    // The sampler still builds blocks, leaving out the transactions it holds only cells of.
+    // The sampler still builds blocks, leaving out the transactions it holds only cells of. The
+    // first one it fetched in full always fits, so a payload without it would skip every blob.
+    let mut held_in_full = 0;
+    for &hash in &hashes {
+        held_in_full += usize::from(sampler.inner.pool.get_blob(hash)?.is_some());
+    }
     let payload = sampler.new_payload().await?;
     for tx in payload.block().body().transactions() {
         assert!(
@@ -194,6 +199,9 @@ async fn blob_fetch_probability_controls_what_peers_can_serve() -> eyre::Result<
             "sampled {} included",
             tx.hash()
         );
+    }
+    if held_in_full > 0 {
+        assert!(payload.block().body().transactions().next().is_some(), "no blob tx included");
     }
 
     let requests = first.inner.network.transactions_handle().await.unwrap();
