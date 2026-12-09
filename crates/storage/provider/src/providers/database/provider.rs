@@ -255,12 +255,6 @@ impl<TX, N: NodeTypes> DatabaseProvider<TX, N> {
         &self.prune_modes
     }
 
-    /// Keeps account and storage changesets written by this transaction available for unwind.
-    pub const fn retain_state_history(&mut self) {
-        self.prune_modes.account_history = None;
-        self.prune_modes.storage_history = None;
-    }
-
     /// Sets the minimum pruning distance.
     pub const fn with_minimum_pruning_distance(mut self, distance: u64) -> Self {
         self.minimum_pruning_distance = distance;

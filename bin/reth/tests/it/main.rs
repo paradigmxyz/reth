@@ -8,15 +8,12 @@ use reth_db::{
     mdbx::DatabaseArguments,
     open_db,
     tables::{Metadata, StageCheckpoints},
-    transaction::{DbTx, DbTxMut},
+    transaction::DbTx,
     Database,
 };
 use reth_ethereum_cli::chainspec::chain_value_parser;
 use reth_ethereum_primitives::Block;
-use reth_provider::{
-    metadata::keys::{IMPORT_VALID_PREFIX, PIPELINE_UNWIND},
-    PipelineUnwind,
-};
+use reth_provider::metadata::keys::PIPELINE_UNWIND;
 use std::{fs, path::Path, process::Command};
 
 mod db;
@@ -274,9 +271,7 @@ fn assert_import(datadir: &Path, flags: &[&str], height: u64, counts: &str) -> S
     if !flags.contains(&"--no-state") {
         assert_eq!(checkpoint("Execution"), Some(height));
     }
-    for key in [PIPELINE_UNWIND, IMPORT_VALID_PREFIX] {
-        assert_eq!(tx.get::<Metadata>(key.to_owned()).unwrap(), None);
-    }
+    assert_eq!(tx.get::<Metadata>(PIPELINE_UNWIND.to_owned()).unwrap(), None);
     stdout
 }
 
@@ -290,308 +285,21 @@ fn import_retains_valid_prefix_on_execution_error() {
     });
 
     assert_import(dir.path(), &[], 19, "19/21 blocks, 64/71 transactions");
-
-    // Recreate an interrupted unwind with the bad header still in storage.
-    assert_import(dir.path(), &["--no-state"], 21, "2/2 blocks, 7/7 transactions");
-    record_interrupted_import(dir.path());
-    assert_import(dir.path(), &[], 19, "0/2 blocks, 0/7 transactions");
-}
-
-fn record_interrupted_import(datadir: &Path) {
-    let unwind = PipelineUnwind {
-        target: 19,
-        stages: ["Headers", "Bodies", "SenderRecovery", "TransactionLookup", "Finish"]
-            .map(String::from)
-            .into(),
-        bad_block: Some(20),
-    };
-    put_import_metadata(datadir, PIPELINE_UNWIND, serde_json::to_vec(&unwind).unwrap());
-}
-
-fn prefix_record(block: &Block, no_state: bool) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "parent": { "number": block.header.number - 1, "hash": block.header.parent_hash },
-        "rejected": block.header.hash_slow(),
-        "no_state": no_state,
-    }))
-    .unwrap()
-}
-
-fn put_import_metadata(datadir: &Path, key: &str, bytes: Vec<u8>) {
-    open_db(datadir.join("db"), DatabaseArguments::test())
-        .unwrap()
-        .update(|tx| tx.put::<Metadata>(key.to_owned(), bytes))
-        .unwrap()
-        .unwrap();
 }
 
 #[test]
 fn import_retains_valid_prefix_on_bad_roots() {
     for (first_bad, counts) in
-        [(18, "17/20 blocks, 58/68 transactions"), (19, "18/20 blocks, 61/68 transactions")]
+        [(19, "18/20 blocks, 61/68 transactions"), (20, "19/20 blocks, 64/68 transactions")]
     {
         let dir = tempfile::tempdir().unwrap();
         write_import_blocks(dir.path(), 20, |block| {
-            if block.header.number == first_bad || block.header.number == 20 {
+            if block.header.number >= first_bad {
                 block.header.state_root[0] ^= 1;
             }
         });
         assert_import(dir.path(), &[], first_bad - 1, counts);
     }
-}
-
-#[test]
-fn import_resumes_with_execution_behind() {
-    for bad in [20, 19] {
-        let dir = tempfile::tempdir().unwrap();
-        let datadir = dir.path();
-        let mut recovery = None;
-        write_import_blocks(datadir, 21, |block| {
-            if block.header.number >= bad {
-                block.header.state_root[0] ^= 1;
-            }
-            if block.header.number == 20 {
-                recovery = Some(prefix_record(block, false));
-            }
-        });
-        assert_import(datadir, &["--no-state"], 21, "21/21 blocks, 71/71 transactions");
-
-        let blocks = datadir.join("blocks.rlp");
-        if bad == 20 {
-            // State rewound to genesis, generic unwind record cleared, replay not yet started.
-            let bytes = recovery.unwrap();
-            open_db(datadir.join("db"), DatabaseArguments::test())
-                .unwrap()
-                .update(|tx| {
-                    for (stage, height) in [("Headers", 21), ("Bodies", 21), ("Execution", 0)] {
-                        assert_eq!(
-                            tx.get::<StageCheckpoints>(stage.into())?.map(|cp| cp.block_number),
-                            Some(height)
-                        );
-                    }
-                    tx.put::<Metadata>(IMPORT_VALID_PREFIX.to_owned(), bytes)
-                })
-                .unwrap()
-                .unwrap();
-            fs::write(blocks, []).unwrap();
-            assert_import(datadir, &[], 19, "0/0 blocks, 0/0 transactions");
-        } else {
-            record_interrupted_import(datadir);
-            // Recovery rejects block 19 before decoding the replacement chain or opening file two.
-            fs::remove_file(blocks).unwrap();
-            let replacement = Path::new(IMPORT_FIXTURE).join("chain.rlp");
-            let stdout = assert_import(
-                datadir,
-                &[replacement.to_str().unwrap()],
-                18,
-                "0/0 blocks, 0/0 transactions",
-            );
-            let (_, stop) = stdout.split_once("Stopped at last valid block ").unwrap();
-            assert_eq!(
-                stop.split_once(" while importing ").unwrap().0,
-                "18 due to invalid block 19"
-            );
-        }
-    }
-}
-
-#[test]
-fn import_recovers_across_cancun() {
-    let dir = tempfile::tempdir().unwrap();
-    let datadir = dir.path();
-    write_import_blocks(datadir, 41, |_| {});
-    assert_import(datadir, &[], 41, "41/41 blocks, 143/143 transactions");
-
-    // Block 42 activates Cancun. A bad root there must still be detected when 44 also fails.
-    write_import_blocks(datadir, 44, |block| {
-        if matches!(block.header.number, 42 | 44) {
-            block.header.state_root[0] ^= 1;
-        }
-    });
-    assert_import(datadir, &[], 41, "0/3 blocks, 0/11 transactions");
-    write_import_blocks(datadir, 44, |_| {});
-    assert_import(datadir, &[], 44, "3/3 blocks, 11/11 transactions");
-}
-
-#[test]
-fn import_unwind_resumes_on_node_startup() {
-    let dir = tempfile::tempdir().unwrap();
-    let datadir = dir.path();
-    write_import_blocks(datadir, 41, |_| {});
-    assert_import(datadir, &[], 41, "41/41 blocks, 143/143 transactions");
-
-    let mut record = None;
-    write_import_blocks(datadir, 44, |block| {
-        if block.header.number == 44 {
-            block.header.state_root[0] ^= 1;
-            record = Some(prefix_record(block, false));
-        }
-    });
-    assert_import(datadir, &["--no-state"], 44, "3/3 blocks, 11/11 transactions");
-    let genesis = Path::new(IMPORT_FIXTURE).join("genesis.json");
-    let chain = genesis.to_str().unwrap();
-    reth_ok(&[
-        "stage",
-        "run",
-        "execution",
-        "--chain",
-        chain,
-        "--datadir",
-        datadir.to_str().unwrap(),
-        "--from=41",
-        "--to=44",
-        "--skip-unwind",
-        "--commit",
-        "--checkpoints",
-    ]);
-
-    // Only Execution advanced beyond the verified state at 41. Reopen after the unwind intent
-    // was committed, before Execution had a chance to rewind.
-    put_import_metadata(datadir, IMPORT_VALID_PREFIX, record.unwrap());
-    let unwind =
-        PipelineUnwind { target: 41, stages: vec!["Execution".into()], bad_block: Some(44) };
-    put_import_metadata(datadir, PIPELINE_UNWIND, serde_json::to_vec(&unwind).unwrap());
-    reth_ok(&[
-        "node",
-        "--chain",
-        chain,
-        "--datadir",
-        datadir.to_str().unwrap(),
-        "--disable-discovery",
-        "--ipcdisable",
-        "--with-unused-ports",
-        "--debug.terminate",
-    ]);
-
-    let db = open_db(datadir.join("db"), DatabaseArguments::test()).unwrap();
-    db.view(|tx| {
-        for stage in ["Headers", "Execution", "MerkleExecute", "Finish"] {
-            assert_eq!(tx.get::<StageCheckpoints>(stage.into()).unwrap().unwrap().block_number, 43);
-        }
-        for key in [PIPELINE_UNWIND, IMPORT_VALID_PREFIX] {
-            assert_eq!(tx.get::<Metadata>(key.into()).unwrap(), None);
-        }
-    })
-    .unwrap();
-    drop(db);
-
-    write_import_blocks(datadir, 44, |_| {});
-    assert_import(datadir, &[], 44, "1/1 blocks, 3/3 transactions");
-}
-
-#[test]
-fn import_retains_pruned_history_for_replay() {
-    let dir = tempfile::tempdir().unwrap();
-    let datadir = dir.path();
-    let config = datadir.join("prune.toml");
-    fs::write(
-        &config,
-        "[stages.execution]
-max_blocks = 1
-[prune.segments]
-account_history = { before = 3 }
-storage_history = { before = 3 }
-",
-    )
-    .unwrap();
-    let flags = ["--config", config.to_str().unwrap()];
-    write_import_blocks(datadir, 3, |block| {
-        if block.header.number == 3 {
-            block.header.gas_used += 1;
-        }
-    });
-    assert_import(datadir, &flags, 2, "2/3 blocks, 8/11 transactions");
-
-    write_import_blocks(datadir, 3, |_| {});
-    assert_import(datadir, &flags, 3, "1/1 blocks, 3/3 transactions");
-}
-
-#[test]
-fn import_repairs_legacy_recovery_mode() {
-    let dir = tempfile::tempdir().unwrap();
-    let datadir = dir.path();
-    let mut record = None;
-    write_import_blocks(datadir, 21, |block| {
-        if block.header.number == 20 {
-            record = Some(prefix_record(block, true));
-        }
-    });
-    assert_import(datadir, &[], 21, "21/21 blocks, 71/71 transactions");
-    let unwind = PipelineUnwind {
-        target: 19,
-        stages: [
-            "Headers",
-            "Bodies",
-            "SenderRecovery",
-            "Execution",
-            "MerkleUnwind",
-            "AccountHashing",
-            "StorageHashing",
-            "MerkleExecute",
-            "TransactionLookup",
-            "IndexStorageHistory",
-            "IndexAccountHistory",
-            "Prune",
-            "Finish",
-        ]
-        .map(String::from)
-        .into(),
-        bad_block: Some(20),
-    };
-    put_import_metadata(datadir, PIPELINE_UNWIND, serde_json::to_vec(&unwind).unwrap());
-    fs::write(datadir.join("blocks.rlp"), []).unwrap();
-    let stderr = failed_import(datadir, "--no-state");
-    assert_eq!(
-        stderr.lines().next(),
-        Some("Error: pending unwind requires Execution; retry import without --no-state")
-    );
-    let db = open_db(datadir.join("db"), DatabaseArguments::test()).unwrap();
-    assert_eq!(db.tx().unwrap().get::<Metadata>(IMPORT_VALID_PREFIX.to_owned()).unwrap(), None);
-    drop(db);
-
-    // An interrupted import could persist the incompatible mode before discovering the mismatch.
-    put_import_metadata(datadir, IMPORT_VALID_PREFIX, record.unwrap());
-    assert_import(datadir, &[], 19, "0/0 blocks, 0/0 transactions");
-}
-
-#[test]
-fn import_strict_reports_replay_error() {
-    let dir = tempfile::tempdir().unwrap();
-    let datadir = dir.path();
-    let mut record = None;
-    let mut expected = String::new();
-    write_import_blocks(datadir, 20, |block| {
-        if block.header.number == 19 {
-            let root = block.header.state_root;
-            block.header.state_root[0] ^= 1;
-            expected = format!("Error: stage encountered an error in block #19: validation error: mismatched block state root: got {root}, expected {}", block.header.state_root);
-        }
-        if block.header.number == 20 {
-            record = Some(prefix_record(block, false));
-        }
-    });
-    assert_import(datadir, &["--no-state"], 20, "20/20 blocks, 68/68 transactions");
-    put_import_metadata(datadir, IMPORT_VALID_PREFIX, record.unwrap());
-    fs::write(datadir.join("blocks.rlp"), []).unwrap();
-    assert_eq!(
-        failed_import(datadir, "--fail-on-invalid-block").lines().next(),
-        Some(expected.as_str())
-    );
-    assert_import(datadir, &["--fail-on-invalid-block"], 18, "0/0 blocks, 0/0 transactions");
-}
-
-fn failed_import(datadir: &Path, flag: &str) -> String {
-    let output = Command::new(RETH)
-        .args(["import", "--color=never", "--chain"])
-        .arg(Path::new(IMPORT_FIXTURE).join("genesis.json"))
-        .arg("--datadir")
-        .arg(datadir)
-        .arg(flag)
-        .arg(datadir.join("blocks.rlp"))
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    String::from_utf8(output.stderr).unwrap()
 }
 
 #[test]

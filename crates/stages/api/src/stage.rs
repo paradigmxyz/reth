@@ -318,16 +318,6 @@ pub trait Stage<Provider>: Send {
     ) -> Result<(), StageError> {
         Ok(())
     }
-
-    /// Validates a rejected file import's unwind, including when another pipeline resumes it.
-    /// Stages with import-specific recovery work perform it before any stage commits.
-    fn validate_import_unwind(
-        &mut self,
-        provider: &Provider,
-        input: UnwindInput,
-    ) -> Result<(), StageError> {
-        self.validate_unwind(provider, input)
-    }
 }
 
 /// [Stage] trait extension.

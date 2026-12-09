@@ -96,8 +96,6 @@ where
     post_unwind_commit_input: Option<Chain<E::Primitives>>,
     /// Handle to communicate with `ExEx` manager.
     exex_manager_handle: ExExManagerHandle<E::Primitives>,
-    /// Range whose slot keys were prepared before the first stage committed its unwind.
-    prepared_unwind: Option<RangeInclusive<BlockNumber>>,
     /// Executor metrics.
     metrics: ExecutorMetrics,
 }
@@ -123,7 +121,6 @@ where
             post_unwind_commit_input: None,
             exex_manager_handle,
             metrics: ExecutorMetrics::default(),
-            prepared_unwind: None,
         }
     }
 
@@ -260,54 +257,6 @@ where
 
         Ok(())
     }
-
-    fn validate_execution_unwind<P>(
-        &mut self,
-        provider: &P,
-        input: UnwindInput,
-        recover_slot_preimages: bool,
-    ) -> Result<(), StageError>
-    where
-        P: DBProvider
-            + HeaderProvider
-            + StaticFileProviderFactory
-            + StoragePath
-            + StorageSettingsCache
-            + ChainSpecProvider<ChainSpec: EthereumHardforks>,
-    {
-        self.prepared_unwind = None;
-        let checkpoint_block = input.checkpoint.block_number;
-        let unwind_to = input.unwind_to;
-        let checkpoint_header = provider
-            .header_by_number(checkpoint_block)?
-            .ok_or_else(|| ProviderError::HeaderNotFound(checkpoint_block.into()))?;
-        let unwind_to_header = provider
-            .header_by_number(unwind_to)?
-            .ok_or_else(|| ProviderError::HeaderNotFound(unwind_to.into()))?;
-        let checkpoint_is_cancun =
-            provider.chain_spec().is_cancun_active_at_timestamp(checkpoint_header.timestamp());
-        let unwind_to_is_cancun =
-            provider.chain_spec().is_cancun_active_at_timestamp(unwind_to_header.timestamp());
-        if checkpoint_is_cancun && !unwind_to_is_cancun {
-            if recover_slot_preimages && input.bad_block.is_some() {
-                if provider.cached_storage_settings().use_hashed_state() {
-                    slot_preimages::restore_for_unwind(provider, unwind_to, checkpoint_block)?;
-                }
-                self.prepared_unwind = Some(unwind_to..=checkpoint_block);
-                return Ok(())
-            }
-            let error = std::io::Error::other(format!(
-                "execution unwind across Cancun activation boundary is not allowed: checkpoint \
-                 block #{checkpoint_block} (ts={}) is Cancun-active but unwind target \
-                 #{unwind_to} (ts={}) is pre-Cancun",
-                checkpoint_header.timestamp(),
-                unwind_to_header.timestamp()
-            ));
-            return Err(StageError::Fatal(error.into()))
-        }
-
-        Ok(())
-    }
 }
 
 impl<E, Provider> Stage<Provider> for ExecutionStage<E>
@@ -342,7 +291,6 @@ where
 
     /// Execute the stage
     fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
-        self.prepared_unwind = None;
         if input.target_reached() {
             return Ok(ExecOutput::done(input.checkpoint()))
         }
@@ -620,13 +568,7 @@ where
             })
         }
 
-        if input.bad_block.is_none() ||
-            !self.prepared_unwind.as_ref().is_some_and(|range| {
-                *range.start() == input.unwind_to && range.contains(&input.checkpoint.block_number)
-            })
-        {
-            self.validate_unwind(provider, input)?;
-        }
+        reject_cancun_boundary_unwind(provider, input.checkpoint.block_number, input.unwind_to)?;
 
         self.ensure_consistency(provider, input.checkpoint.block_number, Some(unwind_to))?;
 
@@ -671,9 +613,6 @@ where
             StageCheckpoint::new(unwind_to)
         };
 
-        if unwind_to == input.unwind_to {
-            self.prepared_unwind = None;
-        }
         Ok(UnwindOutput { checkpoint })
     }
 
@@ -695,16 +634,42 @@ where
         provider: &Provider,
         input: UnwindInput,
     ) -> Result<(), StageError> {
-        self.validate_execution_unwind(provider, input, false)
+        reject_cancun_boundary_unwind(provider, input.checkpoint.block_number, input.unwind_to)
+    }
+}
+
+fn reject_cancun_boundary_unwind<Provider>(
+    provider: &Provider,
+    checkpoint_block: u64,
+    unwind_to: u64,
+) -> Result<(), StageError>
+where
+    Provider: HeaderProvider + ChainSpecProvider<ChainSpec: EthereumHardforks>,
+{
+    let checkpoint_header = provider
+        .header_by_number(checkpoint_block)?
+        .ok_or_else(|| ProviderError::HeaderNotFound(checkpoint_block.into()))?;
+    let unwind_to_header = provider
+        .header_by_number(unwind_to)?
+        .ok_or_else(|| ProviderError::HeaderNotFound(unwind_to.into()))?;
+    let checkpoint_is_cancun =
+        provider.chain_spec().is_cancun_active_at_timestamp(checkpoint_header.timestamp());
+    let unwind_to_is_cancun =
+        provider.chain_spec().is_cancun_active_at_timestamp(unwind_to_header.timestamp());
+    if checkpoint_is_cancun && !unwind_to_is_cancun {
+        return Err(StageError::Fatal(
+            std::io::Error::other(format!(
+                "execution unwind across Cancun activation boundary is not allowed: checkpoint \
+                 block #{checkpoint_block} (ts={}) is Cancun-active but unwind target \
+                 #{unwind_to} (ts={}) is pre-Cancun",
+                checkpoint_header.timestamp(),
+                unwind_to_header.timestamp()
+            ))
+            .into(),
+        ))
     }
 
-    fn validate_import_unwind(
-        &mut self,
-        provider: &Provider,
-        input: UnwindInput,
-    ) -> Result<(), StageError> {
-        self.validate_execution_unwind(provider, input, true)
-    }
+    Ok(())
 }
 
 fn execution_checkpoint<N>(
@@ -1327,11 +1292,11 @@ mod tests {
         execution_stage.thresholds.max_blocks = Some(1);
         // From block 4, the first batch stays Cancun-active. Reject the final pre-Cancun
         // target on the very first call, before consistency checks or state writes.
-        for (checkpoint, bad_block) in [(2, None), (4, None), (4, Some(4))] {
+        for checkpoint in [2, 4] {
             let input = UnwindInput {
                 checkpoint: StageCheckpoint::new(checkpoint),
                 unwind_to: 1,
-                bad_block,
+                bad_block: None,
             };
             if checkpoint == 4 {
                 assert!(input.unwind_block_range_with_threshold(1).1 >= 2);

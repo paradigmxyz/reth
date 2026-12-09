@@ -1,8 +1,6 @@
 //! Storage metadata models.
 
 use alloc::{string::String, vec::Vec};
-use alloy_eips::BlockNumHash;
-use alloy_primitives::B256;
 use reth_codecs::{add_arbitrary_tests, Compact};
 use serde::{Deserialize, Serialize};
 
@@ -113,15 +111,4 @@ pub struct PipelineUnwind {
     pub stages: Vec<String>,
     /// Invalid block that caused the unwind, if any.
     pub bad_block: Option<u64>,
-}
-
-/// A rejected file import whose downloaded ancestors still need verification.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct ImportRecovery {
-    /// Last candidate block before the rejection.
-    pub parent: BlockNumHash,
-    /// Rejected header hash, if it was available when the unwind was recorded.
-    pub rejected: Option<B256>,
-    /// Whether the original import skipped state-dependent stages.
-    pub no_state: bool,
 }
