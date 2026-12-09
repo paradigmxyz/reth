@@ -2,6 +2,7 @@
 //! fetched, while peers on older versions still exchange them in full.
 
 use crate::utils::{osaka_provider, poll_until};
+use alloy_consensus::constants::ETH_TO_WEI;
 use alloy_eips::{
     eip4844::env_settings::EnvKzgSettings,
     eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant},
@@ -29,7 +30,7 @@ fn funded_blob_tx(
 ) -> (EthPooledTransaction, BlobTransactionSidecarEip7594) {
     let (tx, cells) = blob_tx_without_blobs(blobs);
     let full = cells.recover(EnvKzgSettings::Default.get()).unwrap();
-    provider.add_account(tx.sender(), ExtendedAccount::new(0, U256::from(10u128.pow(19))));
+    provider.add_account(tx.sender(), ExtendedAccount::new(0, U256::from(10 * ETH_TO_WEI)));
     let sidecar = Arc::new(BlobTransactionSidecarVariant::Eip7594(full.clone()));
     let pooled = tx.try_into_pooled_eip4844(sidecar).unwrap();
     (EthPooledTransaction::from_pooled(pooled), full)
