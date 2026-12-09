@@ -28,7 +28,7 @@ impl RemoteExEx for ExExService {
         let (tx, rx) = mpsc::channel(1);
 
         let mut notifications = self.notifications.subscribe();
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             while let Ok(notification) = notifications.recv().await {
                 let proto_notification = proto::ExExNotification {
                     data: bincode::serialize(&notification).expect("failed to serialize"),
@@ -74,7 +74,7 @@ fn main() -> eyre::Result<()> {
 
         let handle = builder
             .node(EthereumNode::default())
-            .install_exex("remote-exex", async move |ctx| { Ok(remote_exex(ctx, notifications)) })
+            .install_exex("remote-exex", async move |ctx| Ok(remote_exex(ctx, notifications)))
             .launch_with_debug_capabilities()
             .await?;
 

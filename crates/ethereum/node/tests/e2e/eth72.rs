@@ -42,7 +42,7 @@ async fn assert_sidecar_matches(
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn blob_tx_reaches_a_peer_as_cells() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -67,7 +67,7 @@ async fn blob_tx_reaches_a_peer_as_cells() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn peer_connecting_later_fetches_every_pooled_blob_tx() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -96,7 +96,7 @@ async fn peer_connecting_later_fetches_every_pooled_blob_tx() -> eyre::Result<()
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn blob_fetch_probability_controls_what_peers_can_serve() -> eyre::Result<()> {
     // Include both data and parity columns in the custody set.
     const CUSTODY: BlobCellMask = BlobCellMask::from_bits(

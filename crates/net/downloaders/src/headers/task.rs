@@ -163,7 +163,7 @@ mod tests {
     use reth_network_p2p::test_utils::TestHeadersClient;
     use std::sync::Arc;
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn download_one_by_one_on_task() {
         reth_tracing::init_test_tracing();
 

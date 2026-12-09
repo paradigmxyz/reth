@@ -38,7 +38,7 @@ reth-storage-api.workspace = true
 reth-storage-errors.workspace = true
 reth-stages-api.workspace = true
 reth-static-file-types.workspace = true
-reth-concurrency = { workspace = true, features = ["std"] }
+reth-concurrency = { workspace = true, features = ["async"] }
 reth-tasks.workspace = true
 reth-trie = { workspace = true, features = ["metrics"] }
 reth-trie-db = { workspace = true, features = ["metrics"] }
@@ -69,6 +69,7 @@ reqwest.workspace = true
 eyre.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 # reth
 reth-chainspec.workspace = true
 reth-db = { workspace = true, features = ["test-utils", "mdbx"] }
@@ -100,6 +101,10 @@ tempfile.workspace = true
 
 [features]
 fuzz = [
+    "reth-era-downloader/fuzz",
+    "reth-era-utils/fuzz",
+    "reth-exex/fuzz",
+    "reth-stages-api/fuzz",
     "reth-storage-overlay/fuzz",
     "reth-trie/fuzz",
     "reth-tasks/fuzz",
@@ -113,8 +118,12 @@ fuzz = [
     "reth-libmdbx/fuzz",
     "reth-static-file/fuzz",
     "reth-prune/fuzz",
+    "reth-db-common/fuzz",
+    "reth-network-p2p/fuzz",
+    "reth-trie-db/fuzz",
 ]
 test-utils = [
+    "reth-concurrency/async",
     "reth-network-p2p/test-utils",
     "reth-db/test-utils",
     "reth-provider/test-utils",
@@ -136,5 +145,4 @@ test-utils = [
     "reth-ethereum-primitives?/test-utils",
     "reth-evm-ethereum/test-utils",
     "reth-tasks/test-utils",
-    "reth-concurrency/test-utils",
 ]

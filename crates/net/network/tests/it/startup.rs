@@ -28,7 +28,7 @@ fn is_addr_in_use_kind(err: &NetworkError, kind: ServiceKind) -> bool {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_is_default_syncing() {
     let secret_key = rng_secret_key();
     let config = NetworkConfigBuilder::eth(secret_key, Runtime::test())
@@ -39,7 +39,7 @@ async fn test_is_default_syncing() {
     assert!(!network.handle().is_syncing());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_listener_addr_in_use() {
     let secret_key = rng_secret_key();
     let config = NetworkConfigBuilder::eth(secret_key, Runtime::test())
@@ -58,7 +58,7 @@ async fn test_listener_addr_in_use() {
     assert!(is_addr_in_use_kind(&err, ServiceKind::Listener(addr)), "{err:?}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_discovery_addr_in_use() {
     let secret_key = rng_secret_key();
     let disc_config = Discv4Config::default();
@@ -70,7 +70,7 @@ async fn test_discovery_addr_in_use() {
     assert!(is_addr_in_use_kind(&result.err().unwrap(), ServiceKind::Discovery(addr)));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_discv5_and_discv4_same_socket_ok() {
     // Pick a free port for the shared UDP discovery socket and TCP RLPx listener.
     let test_port = unused_tcp_and_udp_port();
@@ -93,7 +93,7 @@ async fn test_discv5_and_discv4_same_socket_ok() {
     let _network = NetworkManager::new(config).await.expect("shared port discovery should start");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_discv5_and_rlpx_same_socket_ok_without_discv4() {
     let test_port = unused_tcp_and_udp_port();
 
@@ -116,7 +116,7 @@ async fn test_discv5_and_rlpx_same_socket_ok_without_discv4() {
 }
 
 // <https://github.com/paradigmxyz/reth/issues/8851>
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_tcp_port_node_record_no_discovery() {
     let secret_key = rng_secret_key();
     let config = NetworkConfigBuilder::eth(secret_key, Runtime::test())
@@ -134,7 +134,7 @@ async fn test_tcp_port_node_record_no_discovery() {
 }
 
 // <https://github.com/paradigmxyz/reth/issues/8851>
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_tcp_port_node_record_discovery() {
     let secret_key = rng_secret_key();
     let config = NetworkConfigBuilder::eth(secret_key, Runtime::test())
@@ -153,7 +153,7 @@ async fn test_tcp_port_node_record_discovery() {
     assert_ne!(record.udp_port, 0);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_node_record_address_with_nat() {
     let secret_key = rng_secret_key();
     let config = NetworkConfigBuilder::eth(secret_key, Runtime::test())
@@ -169,7 +169,7 @@ async fn test_node_record_address_with_nat() {
     assert_eq!(record.address, IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1)));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_node_record_address_with_nat_disable_discovery() {
     let secret_key = rng_secret_key();
     let config = NetworkConfigBuilder::eth(secret_key, Runtime::test())
@@ -185,7 +185,8 @@ async fn test_node_record_address_with_nat_disable_discovery() {
     assert_eq!(record.address, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test(flavor = "multi_thread"))]
+#[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(flavor = "multi_thread"))]
 async fn test_unsupported_protocol_version() {
     let builder = NetworkConfigBuilder::eth(rng_secret_key(), Runtime::test())
         .disable_discovery()

@@ -279,7 +279,7 @@ impl Stream for PingPongProtoConnection {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_connect_to_non_multiplex_peer() {
     reth_tracing::init_test_tracing();
 
@@ -298,7 +298,7 @@ async fn test_connect_to_non_multiplex_peer() {
     assert_eq!(event_stream.peer_removed().await, Some(*peer0.peer_id()));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_proto_multiplex() {
     reth_tracing::init_test_tracing();
     let provider = MockEthProvider::default();
@@ -342,7 +342,7 @@ async fn test_proto_multiplex() {
     assert_eq!(response, "hello from peer1!");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_proto_multiplex_closes_session_on_rejected_eth_message() {
     reth_tracing::init_test_tracing();
 
@@ -361,11 +361,13 @@ async fn test_proto_multiplex_closes_session_on_rejected_eth_message() {
     let tx = TransactionSigned::new_unhashed(tx.into(), Signature::test_signature());
     peer0.network().send_transactions(*peer1.peer_id(), vec![Arc::new(tx)]);
 
-    let (peer_id, reason) =
-        tokio::time::timeout(Duration::from_secs(10), events.next_session_closed())
-            .await
-            .expect("session stayed open after the wire rejected a message")
-            .expect("network event stream ended before the session closed");
+    let (peer_id, reason) = reth_concurrency::_async::time::timeout(
+        Duration::from_secs(10),
+        events.next_session_closed(),
+    )
+    .await
+    .expect("session stayed open after the wire rejected a message")
+    .expect("network event stream ended before the session closed");
     assert_eq!(peer_id, *peer1.peer_id());
     assert_eq!(reason, None);
 }

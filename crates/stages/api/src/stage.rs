@@ -351,7 +351,8 @@ mod tests {
 
     use crate::ExecInput;
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn test_exec_input_next_block_range_with_transaction_threshold() {
         let mut rng = generators::rng();
         let provider_factory = ProviderFactory::<MockNodeTypesWithDB>::new(

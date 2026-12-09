@@ -54,7 +54,8 @@ async fn wait_for_blobs<P: TransactionPool>(
 
 #[test_case(true; "eth71_source")]
 #[test_case(false; "eth71_sink")]
-#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(flavor = "multi_thread"))]
 async fn blob_tx_travels_in_full_with_an_eth71_peer(eth71_source: bool) {
     reth_tracing::init_test_tracing();
     let provider = osaka_provider();
@@ -76,7 +77,8 @@ async fn blob_tx_travels_in_full_with_an_eth71_peer(eth71_source: bool) {
 
 #[test_case(1; "one_blob")]
 #[test_case(6; "six_blobs")]
-#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(flavor = "multi_thread"))]
 async fn blob_tx_relays_over_two_eth72_sessions(blobs: u8) {
     reth_tracing::init_test_tracing();
     let provider = osaka_provider();
@@ -103,7 +105,8 @@ async fn blob_tx_relays_over_two_eth72_sessions(blobs: u8) {
     wait_for_blobs(sink, hash, &full).await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), tokio::test(flavor = "multi_thread"))]
 async fn late_eth71_peer_gets_blob_sidecar_rebuilt_by_eth72_relay() {
     reth_tracing::init_test_tracing();
     let provider = osaka_provider();

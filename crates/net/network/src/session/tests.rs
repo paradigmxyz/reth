@@ -147,7 +147,7 @@ fn assert_identity_mismatch(
 
 /// An ECIES-authenticated peer that announces a different node id in its `Hello` must not be
 /// able to make the session, or any extra protocol installed on it, act on that identity.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn incoming_hello_with_spoofed_identity_is_rejected() {
     let (local_key, local_id) = new_peer();
     let (attacker_key, attacker_id) = new_peer();
@@ -161,7 +161,7 @@ async fn incoming_hello_with_spoofed_identity_is_rejected() {
     let (events_tx, mut events_rx) = mpsc::channel(1);
     let (_disconnect_tx, disconnect_rx) = oneshot::channel();
 
-    tokio::spawn(async move {
+    reth_concurrency::_async::spawn(async move {
         let (incoming, remote_addr) = listener.accept().await.unwrap();
         start_pending_incoming_session::<EthNetworkPrimitives>(
             Arc::new(EthHandshake::default()),
@@ -181,7 +181,7 @@ async fn incoming_hello_with_spoofed_identity_is_rejected() {
         .await
     });
 
-    let attacker = tokio::spawn(async move {
+    let attacker = reth_concurrency::_async::spawn(async move {
         let outgoing = TcpStream::connect(local_addr).await.unwrap();
         let ecies = ECIESStream::connect(outgoing, attacker_key, local_id).await.unwrap();
         let (mut p2p_stream, _) =
@@ -198,7 +198,7 @@ async fn incoming_hello_with_spoofed_identity_is_rejected() {
 
 /// The same binding applies when we dial out: the remote proved possession of the key we
 /// dialed, so its `Hello` cannot rename the session to a different peer.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn outgoing_hello_with_spoofed_identity_is_rejected() {
     let (local_key, local_id) = new_peer();
     let (remote_key, remote_id) = new_peer();
@@ -212,7 +212,7 @@ async fn outgoing_hello_with_spoofed_identity_is_rejected() {
     let (events_tx, mut events_rx) = mpsc::channel(1);
     let (_disconnect_tx, disconnect_rx) = oneshot::channel();
 
-    let remote = tokio::spawn(async move {
+    let remote = reth_concurrency::_async::spawn(async move {
         let (incoming, _) = listener.accept().await.unwrap();
         let ecies = ECIESStream::incoming(incoming, remote_key).await.unwrap();
         let (mut p2p_stream, _) =
@@ -220,7 +220,7 @@ async fn outgoing_hello_with_spoofed_identity_is_rejected() {
         p2p_stream.next().await.unwrap().unwrap_err().as_disconnected()
     });
 
-    tokio::spawn(async move {
+    reth_concurrency::_async::spawn(async move {
         start_pending_outbound_session::<EthNetworkPrimitives>(
             Arc::new(EthHandshake::default()),
             MAX_MESSAGE_SIZE,
@@ -248,7 +248,7 @@ async fn outgoing_hello_with_spoofed_identity_is_rejected() {
 
 /// A remote whose `Hello` agrees with its ECIES identity gets a session, and the extra
 /// protocol is handed that same identity.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn matching_identity_establishes_session() {
     let (local_key, local_id) = new_peer();
     let (remote_key, remote_id) = new_peer();
@@ -261,7 +261,7 @@ async fn matching_identity_establishes_session() {
     let (events_tx, mut events_rx) = mpsc::channel(1);
     let (_disconnect_tx, disconnect_rx) = oneshot::channel();
 
-    tokio::spawn(async move {
+    reth_concurrency::_async::spawn(async move {
         let (incoming, remote_addr) = listener.accept().await.unwrap();
         start_pending_incoming_session::<EthNetworkPrimitives>(
             Arc::new(EthHandshake::default()),
@@ -282,7 +282,7 @@ async fn matching_identity_establishes_session() {
     });
 
     let (keep_alive_tx, keep_alive_rx) = oneshot::channel();
-    let remote = tokio::spawn(async move {
+    let remote = reth_concurrency::_async::spawn(async move {
         let outgoing = TcpStream::connect(local_addr).await.unwrap();
         let ecies = ECIESStream::connect(outgoing, remote_key, local_id).await.unwrap();
         let (mut p2p_stream, _) =
@@ -314,9 +314,14 @@ async fn matching_identity_establishes_session() {
 
     // From here on a real session owns and polls the connection. Without that the status we queued
     // for the remote never reaches the socket and its handshake times out.
-    let session = tokio::spawn(async move { conn.next().await });
+    let session = reth_concurrency::_async::spawn(async move { conn.next().await });
 
-    tokio::time::timeout(Duration::from_secs(5), spy.message_received.notified()).await.unwrap();
+    reth_concurrency::_async::time::timeout(
+        Duration::from_secs(5),
+        spy.message_received.notified(),
+    )
+    .await
+    .unwrap();
     assert_eq!(spy.connected(), vec![remote_id]);
     assert_eq!(spy.seen.lock().unwrap().messages, vec![BytesMut::from(&[0, 0x80][..])]);
     assert!(matches!(
@@ -332,7 +337,7 @@ async fn matching_identity_establishes_session() {
 
 /// A remote that completes `Hello` but never sends `Status` must not reach an extra protocol,
 /// even if it already sends messages of that protocol.
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn extra_protocol_waits_for_status_handshake() {
     for (max_frame_bytes, frame_bytes, frame_count) in
         [(2, 2, 1), (1, 2, 1), (102_400, 102_400, 3), (2, 2, 65)]
@@ -351,7 +356,7 @@ async fn extra_protocol_waits_for_status_handshake() {
         let (events_tx, mut events_rx) = mpsc::channel(1);
         let (_disconnect_tx, disconnect_rx) = oneshot::channel();
 
-        tokio::spawn(async move {
+        reth_concurrency::_async::spawn(async move {
             let (incoming, remote_addr) = listener.accept().await.unwrap();
             start_pending_incoming_session::<EthNetworkPrimitives>(
                 Arc::new(EthHandshake::default()),
@@ -372,7 +377,7 @@ async fn extra_protocol_waits_for_status_handshake() {
         });
 
         let (keep_alive_tx, keep_alive_rx) = oneshot::channel();
-        let remote = tokio::spawn(async move {
+        let remote = reth_concurrency::_async::spawn(async move {
             let outgoing = TcpStream::connect(local_addr).await.unwrap();
             let ecies = ECIESStream::connect(outgoing, remote_key, local_id).await.unwrap();
             let (mut p2p_stream, _) =
@@ -448,7 +453,7 @@ fn session_manager() -> SessionManager<EthNetworkPrimitives> {
     )
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn canceled_dial_events_do_not_reach_replacement_sessions() {
     let mut sessions = session_manager();
     let (_, peer_id) = new_peer();
@@ -517,7 +522,7 @@ async fn canceled_dial_events_do_not_reach_replacement_sessions() {
     assert!(sessions.pending_sessions.is_empty());
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn cancellation_interrupts_stalled_ecies() {
     let (key, id) = new_peer();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -544,7 +549,7 @@ async fn cancellation_interrupts_stalled_ecies() {
     ));
     assert!(futures::poll!(auth.as_mut()).is_pending());
     disconnect_tx.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(1), auth).await.unwrap();
+    reth_concurrency::_async::time::timeout(Duration::from_secs(1), auth).await.unwrap();
     assert!(matches!(
         rx.recv().await.unwrap(),
         PendingSessionEvent::Disconnected { error: None, .. }
@@ -558,26 +563,35 @@ async fn pending_connection_pair(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     outgoing.dial_outbound(listener.local_addr().unwrap(), incoming.hello_message.id);
     let (stream, addr) =
-        tokio::time::timeout(Duration::from_secs(5), listener.accept()).await.unwrap().unwrap();
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
     incoming.on_incoming(stream, addr).unwrap();
     (incoming, outgoing)
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn canceled_completed_dial_sends_disconnect() {
     let (mut incoming, mut outgoing) = pending_connection_pair().await;
-    let event = tokio::time::timeout(Duration::from_secs(5), outgoing.pending_session_rx.next())
-        .await
-        .unwrap()
-        .unwrap();
+    let event = reth_concurrency::_async::time::timeout(
+        Duration::from_secs(5),
+        outgoing.pending_session_rx.next(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let PendingSessionEvent::Established { peer_id, .. } = &event else {
         panic!("expected established")
     };
     let peer_id = *peer_id;
-    let remote = tokio::time::timeout(Duration::from_secs(5), incoming.pending_session_rx.next())
-        .await
-        .unwrap()
-        .unwrap();
+    let remote = reth_concurrency::_async::time::timeout(
+        Duration::from_secs(5),
+        incoming.pending_session_rx.next(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let PendingSessionEvent::Established { conn, .. } = remote else {
         panic!("expected established")
     };
@@ -594,7 +608,7 @@ async fn canceled_completed_dial_sends_disconnect() {
     assert!(outgoing.poll(&mut Context::from_waker(Waker::noop()), |_| None).is_pending());
     assert!(outgoing.pending_sessions.contains_key(&replacement));
     assert!(outgoing.active_sessions.is_empty());
-    let error = tokio::time::timeout(Duration::from_secs(5), conn.next())
+    let error = reth_concurrency::_async::time::timeout(Duration::from_secs(5), conn.next())
         .await
         .unwrap()
         .unwrap()
@@ -602,7 +616,7 @@ async fn canceled_completed_dial_sends_disconnect() {
     assert!(matches!(error, P2PStreamError::Disconnected(DisconnectReason::AlreadyConnected)));
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn inbound_capacity_rejection_preserves_outbound_attempt() {
     for allow in [false, true] {
         let (mut incoming, mut outgoing) = pending_connection_pair().await;
@@ -617,7 +631,7 @@ async fn inbound_capacity_rejection_preserves_outbound_attempt() {
             },
         );
         incoming.counter.inc_pending_outbound();
-        let event = tokio::time::timeout(
+        let event = reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
             futures::future::poll_fn(|cx| {
                 incoming.poll(cx, |id| {
@@ -641,34 +655,37 @@ async fn inbound_capacity_rejection_preserves_outbound_attempt() {
             assert!(matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
             assert!(incoming.pending_sessions.contains_key(&outbound_id));
             assert!(incoming.active_sessions.is_empty());
-            let remote =
-                tokio::time::timeout(Duration::from_secs(5), outgoing.pending_session_rx.next())
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let remote = reth_concurrency::_async::time::timeout(
+                Duration::from_secs(5),
+                outgoing.pending_session_rx.next(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
             let PendingSessionEvent::Established { conn, .. } = remote else {
                 panic!("expected established")
             };
             let mut conn = conn.into_inner();
-            let error = tokio::time::timeout(Duration::from_secs(5), conn.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap_err();
+            let error =
+                reth_concurrency::_async::time::timeout(Duration::from_secs(5), conn.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap_err();
             assert!(matches!(error, P2PStreamError::Disconnected(DisconnectReason::TooManyPeers)));
         }
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[reth_concurrency::test(start_paused = true)]
 async fn silent_rejected_inbound_releases_disconnect_slot() {
     let sessions = session_manager();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let _remote = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (stream, _) = listener.accept().await.unwrap();
     sessions.try_disconnect_incoming_connection(stream, DisconnectReason::TooManyPeers);
-    tokio::time::sleep(HANDSHAKE_TIMEOUT - Duration::from_secs(1)).await;
+    reth_concurrency::_async::time::sleep(HANDSHAKE_TIMEOUT - Duration::from_secs(1)).await;
     assert_eq!(Arc::strong_count(&sessions.disconnections_counter.0), 2);
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    reth_concurrency::_async::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(Arc::strong_count(&sessions.disconnections_counter.0), 1);
 }

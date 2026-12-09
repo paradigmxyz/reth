@@ -383,7 +383,7 @@ mod tests {
         let (status, fork_filter) = eth_handshake();
         let server_fork_filter = fork_filter.clone();
 
-        let server = tokio::spawn(async move {
+        let server = reth_concurrency::_async::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = crate::PassthroughCodec::default().framed(incoming);
             let (conn, _) =
@@ -514,7 +514,7 @@ mod tests {
 
     /// End-to-end: two peers negotiate `eth` + `snap/2`, then a `GetBlockAccessLists` request and
     /// its `BlockAccessLists` response round-trip over live [`EthSnapStream`]s.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn snap_request_response_round_trips_over_the_wire() {
         reth_tracing::init_test_tracing();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -524,7 +524,7 @@ mod tests {
         let server_fork_filter = fork_filter.clone();
 
         // Server: accept, negotiate, and answer one GetBlockAccessLists echoing the request id.
-        let server = tokio::spawn(async move {
+        let server = reth_concurrency::_async::spawn(async move {
             let (incoming, _) = listener.accept().await.unwrap();
             let stream = crate::PassthroughCodec::default().framed(incoming);
             let server_hello = eth_snap_hello();
@@ -588,7 +588,7 @@ mod tests {
 
     /// End-to-end: message ids removed by snap/2 are rejected after capability negotiation rather
     /// than being decoded as trie-node requests or responses.
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn snap_two_rejects_removed_trie_node_messages_over_the_wire() {
         reth_tracing::init_test_tracing();
 
@@ -599,7 +599,7 @@ mod tests {
             let server_status = status;
             let server_fork_filter = fork_filter.clone();
 
-            let server = tokio::spawn(async move {
+            let server = reth_concurrency::_async::spawn(async move {
                 let (incoming, _) = listener.accept().await.unwrap();
                 let stream = crate::PassthroughCodec::default().framed(incoming);
                 let (conn, _) =
@@ -645,7 +645,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn unsolicited_snap_response_is_rejected() {
         let (mut client, mut server) = eth_snap_pair().await;
 
@@ -659,7 +659,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn snap_message_over_max_message_size_is_rejected() {
         const LIMIT: usize = 1024;
         let (mut client, mut server) = eth_snap_pair_with_max_message_size(LIMIT).await;
@@ -672,7 +672,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn snap_response_to_sent_request_is_decoded_once() {
         let (mut client, mut server) = eth_snap_pair().await;
         server.send(EthSnapMessage::Snap(get_byte_codes(7, 2))).await.unwrap();
@@ -697,7 +697,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn snap_response_of_other_type_is_rejected() {
         let (mut client, mut server) = eth_snap_pair().await;
         server.send(EthSnapMessage::Snap(get_byte_codes(7, 1))).await.unwrap();
@@ -717,7 +717,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn snap_response_with_more_entries_than_requested_is_rejected() {
         let (mut client, mut server) = eth_snap_pair().await;
         server.send(EthSnapMessage::Snap(get_byte_codes(7, 2))).await.unwrap();
@@ -734,7 +734,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn snap_range_proof_is_bounded() {
         let (mut client, mut server) = eth_snap_pair().await;
         let request = |request_id| {
@@ -777,7 +777,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[reth_concurrency::test(flavor = "multi_thread")]
     async fn snap_storage_ranges_hold_one_slot_list_per_account() {
         let (mut client, mut server) = eth_snap_pair().await;
         server

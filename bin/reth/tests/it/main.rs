@@ -100,12 +100,12 @@ fn unknown_flag() {
     assert!(stderr.contains("--no-such-flag"), "stderr: {stderr}");
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn dev_node_eth_syncing() {
     let (reth, _datadir) = spawn_dev();
     let provider = ProviderBuilder::new().connect_http(reth.endpoint().parse().unwrap());
 
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(1)).await;
 
     let _syncing = provider.syncing().await.expect("eth_syncing failed");
 }
@@ -426,12 +426,12 @@ fn dump_genesis_keeps_custom_chain_fields() {
 // receipt retrieval.  Uses the pre-funded dev account so no genesis customization
 // is required.
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn dev_node_send_tx_and_mine() {
     let (reth, _datadir) = spawn_dev();
     let provider = ProviderBuilder::new().connect_http(reth.endpoint().parse().unwrap());
 
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(1)).await;
 
     // Dev mode pre-funds the first dev account.
     let accounts = provider.get_accounts().await.expect("eth_accounts failed");

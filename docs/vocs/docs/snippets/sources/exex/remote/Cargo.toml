@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+reth-concurrency = { git = "https://github.com/paradigmxyz/reth.git", features = ["async"] }
 # reth
 reth = { git = "https://github.com/paradigmxyz/reth.git" }
 reth-exex = { git = "https://github.com/paradigmxyz/reth.git", features = ["serde"] }
@@ -50,3 +51,6 @@ path = "src/exex.rs"
 [[bin]]
 name = "consumer"
 path = "src/consumer.rs"
+
+[features]
+fuzz = ["reth-exex/fuzz", "reth-node-ethereum/fuzz", "reth-concurrency/fuzz"]
