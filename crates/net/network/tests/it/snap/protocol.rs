@@ -190,3 +190,40 @@ async fn embedder_snap_handler_takes_precedence_only_without_built_in_snap() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn built_in_snap_yields_to_extra_snap_handler_of_other_version() {
+    reth_tracing::init_test_tracing();
+
+    // An extra handler for another `snap` version is negotiated over the built-in `snap/2`. The
+    // session must leave that capability to the handler instead of sending `snap/2` on it.
+    let snap_258 = Protocol::new(Capability::new_static("snap", 258), 3);
+    let tst_protocol = Protocol::new(Capability::new_static("tst", 1), 1);
+    let protocols = vec![EthVersion::Eth71.into(), Protocol::snap_2()];
+
+    let provider = Arc::new(MockEthProvider::default());
+    let peer = || PeerConfig::new(provider.clone()).with_protocols(protocols.clone());
+    let mut net = Testnet::from_configs([peer(), peer()]).await.with_request_handlers();
+    net.for_each_mut(|peer| {
+        peer.add_rlpx_sub_protocol(InertProtocolHandler::new(snap_258.clone()));
+        peer.add_rlpx_sub_protocol(InertProtocolHandler::new(tst_protocol.clone()));
+    });
+    let net = net.spawn();
+    net.connect_peers().await;
+    let fetch = net.peers()[0].network().fetch_client().await.unwrap();
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        fetch.get_account_range(GetAccountRangeMessage {
+            request_id: 53,
+            root_hash: B256::ZERO,
+            starting_hash: B256::ZERO,
+            limit_hash: B256::repeat_byte(0xff),
+            response_bytes: SOFT_RESPONSE_LIMIT as u64,
+        }),
+    )
+    .await
+    .expect("request should not hang");
+
+    assert_eq!(result.unwrap_err(), RequestError::UnsupportedCapability);
+}

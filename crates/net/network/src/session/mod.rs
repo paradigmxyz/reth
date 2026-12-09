@@ -1381,6 +1381,11 @@ async fn authenticate_stream<N: NetworkPrimitives>(
     } else {
         let mut multiplex_stream = RlpxProtocolMultiplexer::new(p2p_stream);
         let (protocol_start, protocol_ready) = watch::channel(false);
+        // An extra handler for another `snap` version can be negotiated instead of `snap/2`, and
+        // shared versions are only compared as `u8`, so the built-in receiver leaves any shared
+        // `snap` capability to it.
+        let built_in_snap = built_in_snap &&
+            !extra_handlers.iter().any(|handler| handler.protocol().cap.name == "snap");
 
         // Register bounded inbound queues and frame limits before reading early satellite frames.
         // The application callbacks stay dormant until the eth Status handshake succeeds.
