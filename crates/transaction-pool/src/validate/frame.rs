@@ -124,10 +124,7 @@ where
     dependencies.accounts.push(result.payer);
     dependencies.code.push(result.payer);
     let payer = state.basic_account(&result.payer)?.unwrap_or_default();
-    let payer_balance = payer
-        .balance
-        .checked_sub(inspector.canonical_paymaster_withdrawal().unwrap_or_default())
-        .ok_or_else(|| policy("pending paymaster withdrawal exceeds balance"))?;
+    let payer_balance = payer.balance;
     let payer_code_hash = payer.bytecode_hash;
     let sender = if result.payer == frame.sender {
         payer
@@ -147,7 +144,6 @@ where
         return Err(policy("payer cannot cover maximum transaction cost"))
     }
     let exclusive_payer = frame.frames[prefix.prefix_end - 1].flags == 1 &&
-        inspector.canonical_paymaster_withdrawal().is_none() &&
         payer_code_hash.is_some_and(|hash| hash != alloy_consensus::constants::KECCAK_EMPTY);
     debug!(
         target: "reth::eip8141::pool",

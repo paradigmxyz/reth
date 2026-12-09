@@ -6,15 +6,12 @@ use super::{
 };
 use alloy_consensus::TxEip8141;
 use alloy_eips::eip8141::{
-    canonical_paymaster_helper, is_canonical_paymaster_pay, Frame, FrameReceipt, FrameStatus,
-    CANONICAL_PAYMASTER_OWNER_SLOT, CANONICAL_PAYMASTER_WITHDRAWAL_AMOUNT_SLOT,
-    CANONICAL_PAYMASTER_WITHDRAWAL_READY_AT_SLOT, EXPIRY_VERIFIER, EXPIRY_VERIFIER_RUNTIME,
+    Frame, FrameReceipt, FrameStatus, EXPIRY_VERIFIER, EXPIRY_VERIFIER_RUNTIME,
 };
 use alloy_primitives::{Address, Bytes, B256, KECCAK256_EMPTY, U256};
 use evm2::{
     evm::AccountInfo,
     interpreter::{op, GasTracker, InstrStop, Interpreter, Message, MessageResult},
-    precompiles::secp256k1::is_ecrecover_code_permitted,
     DatabaseError, Evm, EvmTypes, Inspector,
 };
 use reth_evm::FrameValidationResult;
@@ -39,7 +36,6 @@ pub struct FrameValidationInspector {
     signature_hash: B256,
     paymaster: Option<Address>,
     signers: BTreeSet<FrameSignerDependency>,
-    canonical_paymaster_withdrawal: Option<U256>,
 }
 
 impl FrameValidationInspector {
@@ -59,7 +55,6 @@ impl FrameValidationInspector {
             signature_hash: B256::ZERO,
             paymaster: None,
             signers: BTreeSet::new(),
-            canonical_paymaster_withdrawal: None,
         }
     }
 
@@ -86,11 +81,6 @@ impl FrameValidationInspector {
             storage: self.storage.iter().copied().collect(),
             signers: self.signers.iter().copied().collect(),
         }
-    }
-
-    /// Returns the reserved withdrawal amount when the pay frame matches both canonical runtimes.
-    pub const fn canonical_paymaster_withdrawal(&self) -> Option<U256> {
-        self.canonical_paymaster_withdrawal
     }
 
     /// Checks the executed prefix against approval, gas-budget, and expiry policy.
@@ -186,42 +176,6 @@ impl FrameValidationInspector {
             MessageResult::<T> { stop: InstrStop::OutOfGas, gas, ..Default::default() }
         })
     }
-
-    fn inspect_paymaster<T: EvmTypes>(
-        &mut self,
-        host: &mut Evm<'_, T>,
-        address: Address,
-    ) -> Result<Option<U256>, DatabaseError> {
-        let code = host.state_mut().code_untracked(&address)?;
-        let Some(helper) = canonical_paymaster_helper(code.original_byte_slice()) else {
-            return Ok(None);
-        };
-        let code = host.state_mut().code_untracked(&helper)?;
-        if !is_canonical_paymaster_pay(code.original_byte_slice(), helper) {
-            return Ok(None);
-        }
-        self.code.insert(helper);
-        let mut values = [U256::ZERO; 3];
-        for (value, slot) in values.iter_mut().zip([
-            CANONICAL_PAYMASTER_OWNER_SLOT,
-            CANONICAL_PAYMASTER_WITHDRAWAL_AMOUNT_SLOT,
-            CANONICAL_PAYMASTER_WITHDRAWAL_READY_AT_SLOT,
-        ]) {
-            *value = host.state_mut().storage_slot_untracked(&address, &slot)?;
-            self.storage.insert((address, slot));
-        }
-        let owner = Address::from_word(B256::from(values[0]));
-        if owner != self.sender {
-            let code = host.state_mut().code_untracked(&owner)?;
-            self.signers.insert(FrameSignerDependency {
-                address: owner,
-                canonical: true,
-                paymaster: Some(address),
-                permitted: is_ecrecover_code_permitted(code.original_byte_slice()),
-            });
-        }
-        Ok(Some(if values[2].is_zero() { U256::ZERO } else { values[1] }))
-    }
 }
 
 impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
@@ -259,14 +213,6 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
         if index >= self.policy.prefix_end {
             self.reject("execution escaped validation prefix");
         }
-        if self.paymaster.is_some() {
-            match self.inspect_paymaster(host, target) {
-                Ok(withdrawal) => self.canonical_paymaster_withdrawal = withdrawal,
-                Err(error) => {
-                    self.database_error.get_or_insert(error);
-                }
-            }
-        }
     }
 
     fn frame_end(
@@ -294,9 +240,6 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
     }
 
     fn step(&mut self, interp: &mut Interpreter<'_, '_, T>) {
-        if self.paymaster.is_some() && self.canonical_paymaster_withdrawal.is_some() {
-            return;
-        }
         let opcode = interp.opcode();
         let deploying = self.deploying();
         let address = interp.message().destination;
@@ -420,10 +363,7 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
 mod tests {
     use super::*;
     use alloy_consensus::{transaction::Recovered, TxEip8141};
-    use alloy_eips::eip8141::{
-        canonical_paymaster_pay_runtime, canonical_paymaster_runtime, FrameAddress, FrameLimits,
-        FrameMode, SECP256K1_VERIFIER,
-    };
+    use alloy_eips::eip8141::{FrameAddress, FrameLimits, FrameMode};
     use evm2::{
         bytecode::Bytecode,
         env::BlockEnvExt,
@@ -433,7 +373,6 @@ mod tests {
         registry::{FrameTransactionError, HandlerError},
         BaseEvmTypes, Precompiles, SpecId,
     };
-    use reth_primitives_traits::crypto::secp256k1::sign_message;
 
     #[derive(Debug)]
     struct FailingAccountDatabase;
@@ -901,28 +840,13 @@ mod tests {
     }
 
     #[test]
-    fn canonical_paymaster_requires_its_helper_and_tracks_withdrawals_and_signer() {
+    fn paymaster_validation_uses_generic_trace_rules() {
         let sender = Address::repeat_byte(1);
         let paymaster = Address::repeat_byte(2);
-        let helper = Address::repeat_byte(3);
-        let secret = B256::repeat_byte(0x11);
-        let owner = sign_message(secret, B256::ZERO)
-            .unwrap()
-            .recover_address_from_prehash(&B256::ZERO)
-            .unwrap();
-        let mut proof = owner.into_word().to_vec();
-        proof.resize(129, 0);
         let mut payload = TxEip8141 {
             chain_id: 1,
             sender,
             frames: vec![
-                Frame {
-                    mode: FrameMode::Proof,
-                    target: SECP256K1_VERIFIER.into(),
-                    limits: FrameLimits { execution: 4_000, state: 0 },
-                    data: proof.into(),
-                    ..Default::default()
-                },
                 Frame {
                     mode: FrameMode::Verify,
                     flags: 2,
@@ -940,16 +864,20 @@ mod tests {
             ..Default::default()
         };
         payload.fees.max_fee = U256::from(3);
-        let signature = sign_message(secret, payload.signature_hash()).unwrap();
-        let mut proof = payload.frames[0].data.to_vec();
-        proof[64] = u8::from(signature.v());
-        proof[65..97].copy_from_slice(&signature.r().to_be_bytes::<32>());
-        proof[97..129].copy_from_slice(&signature.s().to_be_bytes::<32>());
-        payload.frames[0].data = proof.into();
         let policy = FrameValidationPolicy::new(&payload).unwrap();
         let transaction = Recovered::new_unchecked(TxEnvelope::Eip8141(payload), sender);
 
-        for (valid_helper, ready_at) in [(true, 0), (true, 1), (false, 1)] {
+        for (code, expected_error) in [
+            (&[0x60, 1, 0x5f, 0x5f, 0xaa][..], None),
+            (
+                &[0x5f, 0x54, 0x50, 0x60, 1, 0x5f, 0x5f, 0xaa][..],
+                Some("validation accessed storage outside sender"),
+            ),
+            (
+                &[0x42, 0x50, 0x60, 1, 0x5f, 0x5f, 0xaa][..],
+                Some("TIMESTAMP outside canonical expiry verifier"),
+            ),
+        ] {
             let mut db = InMemoryDB::default();
             db.insert_account_info(
                 &sender,
@@ -960,22 +888,8 @@ mod tests {
                 &paymaster,
                 AccountInfo::default()
                     .with_balance(U256::from(10))
-                    .with_code(Bytecode::new_raw(canonical_paymaster_runtime(helper))),
+                    .with_code(Bytecode::new_raw(Bytes::copy_from_slice(code))),
             );
-            if valid_helper {
-                db.insert_account_info(
-                    &helper,
-                    AccountInfo::default()
-                        .with_code(Bytecode::new_raw(canonical_paymaster_pay_runtime(helper))),
-                );
-            }
-            for (slot, value) in [
-                (CANONICAL_PAYMASTER_OWNER_SLOT, owner.into_word().into()),
-                (CANONICAL_PAYMASTER_WITHDRAWAL_AMOUNT_SLOT, U256::from(4)),
-                (CANONICAL_PAYMASTER_WITHDRAWAL_READY_AT_SLOT, U256::from(ready_at)),
-            ] {
-                db.insert_account_storage(&paymaster, &slot, &value);
-            }
             let mut evm = Evm::<BaseEvmTypes>::new(
                 SpecId::BOGOTA,
                 BlockEnvExt::default(),
@@ -986,34 +900,19 @@ mod tests {
             evm.set_inspector(FrameValidationInspector::new(sender, policy.clone()));
             let result = evm.validate_frame_prefix(&transaction, policy.prefix_end);
             let inspector = evm.clear_inspector_as::<FrameValidationInspector>().unwrap();
-            if valid_helper {
+            if expected_error.is_none() {
                 let result = result.unwrap();
                 assert_eq!(result.payer, paymaster);
                 assert_eq!(inspector.validate_result(&result, 0), Ok(()));
-                assert_eq!(
-                    inspector.canonical_paymaster_withdrawal(),
-                    Some(U256::from(if ready_at == 0 { 0 } else { 4 }))
-                );
-                let dependencies = inspector.dependencies();
-                assert_eq!(dependencies.code, vec![sender, paymaster, helper]);
-                assert_eq!(dependencies.storage.len(), 3);
-                assert_eq!(
-                    dependencies.signers,
-                    vec![FrameSignerDependency {
-                        address: owner,
-                        canonical: true,
-                        paymaster: Some(paymaster),
-                        permitted: true,
-                    }]
-                );
             } else {
                 assert_eq!(
                     result.unwrap_err(),
                     HandlerError::InvalidFrameTransaction(FrameTransactionError::VerifyFrameFailed)
                 );
-                assert_eq!(inspector.error(), Some("validation accessed storage outside sender"));
-                assert_eq!(inspector.canonical_paymaster_withdrawal(), None);
             }
+            assert_eq!(inspector.error(), expected_error);
+            assert_eq!(inspector.dependencies().code, vec![sender, paymaster]);
+            assert!(inspector.dependencies().storage.is_empty());
         }
     }
 }
