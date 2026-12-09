@@ -50,8 +50,12 @@ where
             let pool = pool.clone();
             let stored = tokio::task::spawn_blocking(move || store_cells(&pool, reply));
             // Columns a short reply left out are asked from the next peer.
-            for (hash, columns) in stored.await.unwrap_or_default() {
-                gained.insert(hash);
+            // A sample that took no cells left the pool or failed to store, so it isn't asked
+            // again here, nor announced.
+            for SampleCells { hash, columns, added } in stored.await.unwrap_or_default() {
+                if added {
+                    gained.insert(hash);
+                }
                 if let Some(left) = missing.get_mut(&hash) {
                     *left = left.difference(columns);
                     if left.count() == 0 {
@@ -67,9 +71,19 @@ where
     gained
 }
 
+// Columns a reply brought for one sample.
+struct SampleCells {
+    // The sample's transaction.
+    hash: B256,
+    // The columns its cells passed the check for.
+    columns: BlobCellMask,
+    // Whether the pool took them, which it doesn't once the sample left.
+    added: bool,
+}
+
 // Checks the cells of `reply` against the stored samples' proofs and adds them to the samples.
-// Returns the columns each sample got, skipping those gone or failing the check.
-fn store_cells<P: TransactionPool>(pool: &P, reply: Cells) -> Vec<(B256, BlobCellMask)> {
+// Skips samples whose cells fail the check.
+fn store_cells<P: TransactionPool>(pool: &P, reply: Cells) -> Vec<SampleCells> {
     let Cells { hashes, cells, cell_mask } = reply;
     let store = pool.blob_store();
     let settings = EnvKzgSettings::Default.get();
@@ -88,8 +102,7 @@ fn store_cells<P: TransactionPool>(pool: &P, reply: Cells) -> Vec<(B256, BlobCel
             )?;
             let versioned_hashes = stored.versioned_hashes().collect::<Vec<_>>();
             cells.validate(&versioned_hashes, settings).ok()?;
-            pool.add_sample_cells(hash, cells);
-            Some((hash, mask))
+            Some(SampleCells { hash, columns: mask, added: pool.add_sample_cells(hash, cells) })
         })
         .collect()
 }
@@ -245,7 +258,8 @@ mod tests {
         ));
         let response = next_request(&mut rx, &[hash], gained).await;
         response.send(reply(&[(hash, &cells)], gained, gained)).unwrap();
-        fetch.await.unwrap();
+        // Nothing was stored, so nothing is announced.
+        assert!(fetch.await.unwrap().is_empty());
         assert_eq!(pool.blob_store().get_cell_sidecar(hash).unwrap().unwrap().mask(), kept);
     }
 }
