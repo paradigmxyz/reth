@@ -54,6 +54,9 @@ where
     /// state, or it can be used to simulate a past block. The sender is responsible for signing the
     /// transactions and using the correct nonce and ensuring validity
     ///
+    /// Contracts observe the simulated block's gas limit unless the request overrides it.
+    /// The RPC gas cap also bounds the gas available to the bundle.
+    ///
     /// The simulation is bounded by the request's `timeout` in milliseconds, capped at 30
     /// seconds, or by 5 seconds if it is missing or zero. No transaction starts after it expires,
     /// the request then fails with [`EthApiError::ExecutionTimedOut`].
@@ -170,9 +173,10 @@ where
             }
         }
 
-        // Apply gas limit: default to call gas limit unless user requests a smaller limit
-        let block_gas_limit = gas_limit.unwrap_or(call_gas_limit);
-        evm_env.block_env_mut().gas_limit = U256::from(block_gas_limit);
+        if let Some(gas_limit) = gas_limit {
+            evm_env.block_env_mut().gas_limit = U256::from(gas_limit);
+        }
+        let bundle_gas_limit = call_gas_limit.min(evm_env.block_env().gas_limit.saturating_to());
 
         // The bundle is simulated on top of the state block, so default to the next block's base
         // fee. <https://github.com/flashbots/mev-geth/blob/fddf97beec5877483f879a77b7dea2e58a58d653/internal/ethapi/api.go#L2130>
@@ -208,7 +212,7 @@ where
                     .map_err(Eth::Error::from_eth_err)?
                     .map(|acc| acc.balance)
                     .unwrap_or_default();
-                let mut block_gas = BundleBlockGas::new(block_gas_limit, evm_env.version());
+                let mut block_gas = BundleBlockGas::new(bundle_gas_limit, evm_env.version());
                 let mut evm = eth_api.evm_config().evm_with_env(&mut db, evm_env);
                 let mut coinbase_balance_before_tx = initial_coinbase;
                 let mut coinbase_balance_after_tx = initial_coinbase;
@@ -229,7 +233,7 @@ where
 
                     if !block_gas.admits(tx.gas_limit()) {
                         return Err(EthApiError::InvalidParams(
-                            EthBundleError::BundleGasLimitExceeded(block_gas_limit).to_string(),
+                            EthBundleError::BundleGasLimitExceeded(bundle_gas_limit).to_string(),
                         )
                         .into())
                     }
