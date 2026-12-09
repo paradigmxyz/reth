@@ -26,18 +26,14 @@ pin-project.workspace = true
 
 tracing = { workspace = true, features = ["attributes"] }
 
-byteorder.workspace = true
-
 # crypto
 ctr.workspace = true
-digest.workspace = true
 secp256k1 = { workspace = true, features = ["global-context", "std", "recovery", "rand"] }
 rand.workspace = true
 concat-kdf.workspace = true
 sha2.workspace = true
 aes.workspace = true
 hmac.workspace = true
-cipher.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "rt", "macros"] }

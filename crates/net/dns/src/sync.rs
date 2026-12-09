@@ -1,9 +1,9 @@
 use crate::tree::{LinkEntry, TreeRootEntry};
 use enr::EnrKeyUnambiguous;
-use linked_hash_set::LinkedHashSet;
+use hashlink::LinkedHashSet;
 use reth_concurrency::sync::time::Instant;
 use secp256k1::SecretKey;
-use std::time::Duration;
+use std::{hash::RandomState, time::Duration};
 
 /// A sync-able tree
 pub(crate) struct SyncTree<K: EnrKeyUnambiguous = SecretKey> {
@@ -16,9 +16,9 @@ pub(crate) struct SyncTree<K: EnrKeyUnambiguous = SecretKey> {
     /// The state of the tree sync progress.
     sync_state: SyncState,
     /// Unresolved links of the tree
-    unresolved_links: LinkedHashSet<String>,
+    unresolved_links: LinkedHashSet<String, RandomState>,
     /// Unresolved nodes of the tree
-    unresolved_nodes: LinkedHashSet<String>,
+    unresolved_nodes: LinkedHashSet<String, RandomState>,
 }
 
 // === impl SyncTree ===
@@ -182,6 +182,7 @@ mod tests {
     use super::*;
     use enr::EnrKey;
     use secp256k1::rand::rng;
+    use std::assert_matches;
 
     fn base_root() -> TreeRootEntry {
         // taken from existing tests to ensure valid formatting
@@ -342,5 +343,24 @@ mod tests {
             Some(SyncAction::Enr(hash)) => assert_eq!(hash, new_root.enr_root),
             other => panic!("expected second Enr action, got {:?}", other),
         }
+    }
+
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+    fn duplicate_children_move_to_the_back() {
+        let mut tree = make_tree();
+        advance_to_active(&mut tree);
+        tree.extend_children(ResolveKind::Link, ["a", "b", "a"].map(String::from));
+        tree.extend_children(ResolveKind::Enr, ["c", "d", "c"].map(String::from));
+
+        let now = Instant::now();
+        let timeout = Duration::from_secs(60);
+        for expected in ["b", "a"] {
+            assert_matches!(tree.poll(now, timeout), Some(SyncAction::Link(hash)) if hash == expected);
+        }
+        for expected in ["d", "c"] {
+            assert_matches!(tree.poll(now, timeout), Some(SyncAction::Enr(hash)) if hash == expected);
+        }
+        assert!(tree.poll(now, timeout).is_none());
     }
 }
