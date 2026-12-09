@@ -214,7 +214,7 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
     /// Stores the body of a blob transaction that `peer` sent without blobs, if its cells are
     /// being fetched.
     ///
-    /// Returns `false` if the body is malformed. A body whose input is over the configured limit
+    /// Returns `false` if the body is malformed. A body whose input is over the pool's limit
     /// stops the fetch. A full buffer evicts bodies of the peers holding the most to make room if
     /// that frees enough, and a body still without room is fetched again later, see
     /// [`Self::poll_refetches`].

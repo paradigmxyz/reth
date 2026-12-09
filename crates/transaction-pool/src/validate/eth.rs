@@ -1058,6 +1058,10 @@ where
     fn on_new_head_block(&self, new_tip_block: &SealedBlock<Self::Block>) {
         Self::on_new_head_block(self, new_tip_block.header())
     }
+
+    fn max_tx_input_bytes(&self) -> usize {
+        Self::max_tx_input_bytes(self)
+    }
 }
 
 /// A builder for [`EthTransactionValidator`] and [`TransactionValidationTaskExecutor`]

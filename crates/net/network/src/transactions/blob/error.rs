@@ -10,7 +10,7 @@ pub(super) enum StoreError {
     /// They can't belong to an eth/72 blob transaction or to the stored body.
     #[error("body or cells don't match an eth/72 blob transaction")]
     Invalid,
-    /// The body's input is larger than the pool accepts by default.
+    /// The body's input is larger than the pool accepts.
     #[error("body larger than the pool accepts")]
     TooLarge,
     /// The body doesn't fit in the room left for its sender in the fetcher's buffer, holding the

@@ -497,7 +497,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             reth_network_api::NetworkInfo::cell_custody(&network).clone(),
             transactions_manager_config.blob_fetch_probability,
         )
-        .with_max_input_bytes(transactions_manager_config.max_tx_input_bytes);
+        .with_max_input_bytes(pool.max_tx_input_bytes());
 
         Self {
             pool,
@@ -2899,7 +2899,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn blob_fetcher_keeps_bodies_within_the_configured_input_limit() {
+    async fn blob_fetcher_keeps_bodies_within_the_pool_input_limit() {
         let (_, cells) = blob_tx_without_blobs(1);
         let tx = TxEip4844 {
             blob_versioned_hashes: cells.versioned_hashes().collect(),
@@ -2918,30 +2918,11 @@ mod tests {
             cell_mask: Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
         });
         let peer_id = PeerId::repeat_byte(1);
-        let raised = TransactionsManagerConfig {
-            max_tx_input_bytes: 2 * DEFAULT_MAX_TX_INPUT_BYTES,
-            ..Default::default()
-        };
+        let raised = OkValidator::default().set_max_tx_input_bytes(2 * DEFAULT_MAX_TX_INPUT_BYTES);
 
-        // The body's input is one byte over the default limit, so only the raised one keeps it.
-        for (config, kept) in [(TransactionsManagerConfig::default(), false), (raised, true)] {
-            let network_config =
-                NetworkConfigBuilder::new(SecretKey::new(&mut rand::rng()), Runtime::test())
-                    .listener_port(0)
-                    .disable_discovery()
-                    .build(NoopProvider::default());
-            let pool = Pool::new(
-                OkValidator::default(),
-                CoinbaseTipOrdering::default(),
-                InMemoryBlobStore::default(),
-                Default::default(),
-            );
-            let (_handle, _network, mut manager, _) = NetworkManager::new(network_config)
-                .await
-                .unwrap()
-                .into_builder()
-                .transactions(pool, config)
-                .split_with_handle();
+        // The body's input is one byte over the default limit, so only the raised pool keeps it.
+        for (validator, kept) in [(OkValidator::default(), false), (raised, true)] {
+            let (mut manager, _network) = new_eth_tx_manager(validator).await;
             let (peer, mut rx) = new_mock_session(peer_id, EthVersion::Eth72);
             manager.peers.insert(peer_id, peer);
             let mut announcement =

@@ -1,8 +1,9 @@
 use std::marker::PhantomData;
 
 use crate::{
-    validate::ValidTransaction, EthPooledTransaction, PoolTransaction, TransactionOrigin,
-    TransactionValidationOutcome, TransactionValidator,
+    validate::{ValidTransaction, DEFAULT_MAX_TX_INPUT_BYTES},
+    EthPooledTransaction, PoolTransaction, TransactionOrigin, TransactionValidationOutcome,
+    TransactionValidator,
 };
 use reth_ethereum_primitives::Block;
 
@@ -13,6 +14,8 @@ pub struct OkValidator<T = EthPooledTransaction> {
     _phantom: PhantomData<T>,
     /// Whether to mark transactions as propagatable.
     propagate: bool,
+    /// The input limit reported by [`TransactionValidator::max_tx_input_bytes`].
+    max_tx_input_bytes: usize,
 }
 
 impl<T> OkValidator<T> {
@@ -21,11 +24,21 @@ impl<T> OkValidator<T> {
         self.propagate = propagate;
         self
     }
+
+    /// Sets the input limit reported to callers, without enforcing it.
+    pub const fn set_max_tx_input_bytes(mut self, max_tx_input_bytes: usize) -> Self {
+        self.max_tx_input_bytes = max_tx_input_bytes;
+        self
+    }
 }
 
 impl<T> Default for OkValidator<T> {
     fn default() -> Self {
-        Self { _phantom: Default::default(), propagate: false }
+        Self {
+            _phantom: Default::default(),
+            propagate: false,
+            max_tx_input_bytes: DEFAULT_MAX_TX_INPUT_BYTES,
+        }
     }
 }
 
@@ -53,5 +66,9 @@ where
             propagate: self.propagate,
             authorities,
         }
+    }
+
+    fn max_tx_input_bytes(&self) -> usize {
+        self.max_tx_input_bytes
     }
 }
