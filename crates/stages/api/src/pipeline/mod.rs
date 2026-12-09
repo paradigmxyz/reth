@@ -267,31 +267,61 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         self.run_loop_until(Some(last_stage)).await
     }
 
-    /// Runs a file import through `target`, finishing at the parent if a block is rejected.
-    ///
-    /// Returns the rejected block and the completed prefix as an unwind. Other unwind
-    /// requests keep their usual targets, and storage or pipeline failures propagate.
-    pub async fn run_until_invalid_block(
-        mut self,
+    /// Runs one file import pass through `target`, returning validation errors to the importer
+    /// before unwinding. Other unwind requests keep their usual targets.
+    pub async fn run_import_pass(
+        &mut self,
         target: BlockNumber,
     ) -> Result<ControlFlow, PipelineError> {
         self.stop_on_invalid_block = true;
         self.max_block = Some(target);
-        let mut stopped = None;
-        loop {
-            match self.run_loop().await {
-                Err(PipelineError::Stage(StageError::Block { block, .. })) => {
-                    let target = block.block.number.saturating_sub(1);
-                    // A checkpoint unwind can discard ancestors from earlier files that the
-                    // current file client cannot replay. Keep them for the lagging stages.
-                    self.unwind(target, Some(block.block.number))?;
-                    self.max_block = Some(target);
-                    stopped = Some(ControlFlow::Unwind { target, bad_block: block });
-                }
-                Ok(flow) if flow.should_continue() => return Ok(stopped.unwrap_or(flow)),
-                result => return result,
+        self.run_loop().await
+    }
+
+    /// Checks the stored prefix through the rejected block's parent, one state root at a time.
+    /// Downloaded blocks stay available until the importer truncates at the first failure.
+    pub async fn validate_import_prefix(
+        &mut self,
+        target: BlockNumber,
+    ) -> Result<ControlFlow, PipelineError> {
+        self.resume_unwind()?;
+        let mut base = target;
+        if self.stages.iter().any(|stage| stage.id() == StageId::MerkleExecute) {
+            base = self
+                .provider_factory
+                .get_stage_checkpoint(StageId::MerkleExecute)?
+                .unwrap_or_default()
+                .block_number
+                .min(target);
+            // A retried single-block pass may already have executed its next block. Finish its
+            // hashing stages in place. Only a batch ahead of that block needs rewinding.
+            let execution = self
+                .provider_factory
+                .get_stage_checkpoint(StageId::Execution)?
+                .unwrap_or_default()
+                .block_number;
+            if execution > base.saturating_add(1).min(target) {
+                // Downloaded ancestors from previous files must remain available for replay.
+                self.unwind_stages(PipelineUnwind {
+                    target: base,
+                    stages: self
+                        .stages
+                        .iter()
+                        .map(|stage| stage.id())
+                        .filter(|id| StageId::STATE_REQUIRED.contains(id))
+                        .map(|id| id.to_string())
+                        .collect(),
+                    bad_block: target.checked_add(1),
+                })?;
             }
         }
+        for height in base..target {
+            let flow = self.run_import_pass(height).await?;
+            if flow.is_unwind() {
+                return Ok(flow)
+            }
+        }
+        self.run_import_pass(target).await
     }
 
     // Shared stage loop. `last_stage` stops the pass once that stage has been executed.

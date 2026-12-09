@@ -17,6 +17,9 @@ pub mod keys {
     /// A pipeline unwind that has not completed.
     pub const PIPELINE_UNWIND: &str = "pipeline_unwind";
 
+    /// Pending validation of the retained prefix of a rejected file import.
+    pub const IMPORT_VALID_PREFIX: &str = "import_valid_prefix";
+
     /// The snap synchronization attempt that owns downloaded state.
     pub const SNAP_ATTEMPT: &str = "snap_attempt";
 }

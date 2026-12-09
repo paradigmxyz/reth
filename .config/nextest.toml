@@ -450,7 +450,7 @@ not (
     test(=download::manifest_selection_reuse_and_repair) or
     test(=import_multiple_files_after_lookup_checkpoint_rewind) or
     test(=import_resumes_with_execution_behind) or
-    test(=import_retains_valid_prefix_on_consecutive_bad_roots) or
+    test(=import_retains_valid_prefix_on_bad_roots) or
     test(=import_retains_valid_prefix_on_execution_error) or
     test(=init_applies_static_file_sizes) or
     test(=migrate_v2_and_reopen_at_nonzero_genesis)

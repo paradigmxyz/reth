@@ -1,5 +1,6 @@
 //! Core import functionality without CLI dependencies.
 
+use alloy_eips::{eip1898::BlockWithParent, BlockNumHash};
 use alloy_primitives::B256;
 use futures::{FutureExt, StreamExt};
 use reth_config::Config;
@@ -14,12 +15,16 @@ use reth_evm::ConfigureEvm;
 use reth_node_api::BlockTy;
 use reth_node_events::node::NodeEvent;
 use reth_provider::{
-    providers::ProviderNodeTypes, BlockBodyIndicesProvider, BlockNumReader, HeaderProvider,
-    MetadataProvider, ProviderError, ProviderFactory, StageCheckpointReader,
+    metadata::keys::IMPORT_VALID_PREFIX, providers::ProviderNodeTypes, BlockBodyIndicesProvider,
+    BlockHashReader, BlockNumReader, DBProvider, DatabaseProviderFactory, HeaderProvider,
+    MetadataProvider, MetadataWriter, ProviderError, ProviderFactory, StageCheckpointReader,
 };
 use reth_prune::PruneModes;
-use reth_stages::{prelude::*, ControlFlow, Pipeline, StageId, StageSet};
+use reth_stages::{
+    prelude::*, ControlFlow, Pipeline, PipelineError, StageError, StageId, StageSet,
+};
 use reth_static_file::StaticFileProducer;
+use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Arc};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
@@ -105,40 +110,54 @@ where
     let static_file_producer =
         StaticFileProducer::new(provider_factory.clone(), PruneModes::default());
 
-    let build_pipeline = |file_client| {
+    let build_pipeline = |file_client, no_state| {
         build_import_pipeline_impl(
             config,
             provider_factory.clone(),
             &consensus,
             Arc::new(file_client),
             static_file_producer.clone(),
-            import_config.no_state,
+            no_state,
             executor.clone(),
             runtime.clone(),
         )
     };
     let mut stopped_at = None;
-    if let Some(unwind) = provider_factory.pipeline_unwind()? {
-        // Resume before taking the decoder's head and the initial import counts.
-        let (mut pipeline, _) = build_pipeline(FileClient::from_blocks([]))?;
-        pipeline.resume_unwind()?;
-        // An invalid-block import may have stopped with execution behind the retained bodies.
-        // Finish that prefix even if the input file has no blocks extending it.
-        let reached_target = |stage| {
-            provider_factory.get_stage_checkpoint(stage).map(|checkpoint| {
-                checkpoint.is_some_and(|checkpoint| checkpoint.block_number >= unwind.target)
-            })
-        };
-        if !import_config.fail_on_invalid_block &&
-            unwind.bad_block.is_some_and(|bad| bad.checked_sub(1) == Some(unwind.target)) &&
-            unwind.stages.iter().any(|stage| stage == StageId::Headers.as_str()) &&
-            reached_target(StageId::Headers)? &&
-            reached_target(StageId::Bodies)? &&
-            let ControlFlow::Unwind { target, bad_block } =
-                pipeline.run_until_invalid_block(unwind.target).await?
-        {
-            stopped_at = Some((bad_block.block.number, target));
+    let unwind = provider_factory.pipeline_unwind()?;
+    let mut recovery = provider_factory
+        .get_metadata(IMPORT_VALID_PREFIX)?
+        .map(|bytes| serde_json::from_slice::<ImportRecovery>(&bytes))
+        .transpose()?;
+    // Recognize an interrupted import from before prefix replay had its own record.
+    if recovery.is_none() &&
+        !import_config.fail_on_invalid_block &&
+        let Some(unwind) = &unwind &&
+        let Some(bad) = unwind.bad_block &&
+        bad.checked_sub(1) == Some(unwind.target) &&
+        unwind.stages.iter().any(|stage| stage == StageId::Headers.as_str()) &&
+        provider_factory
+            .get_stage_checkpoint(StageId::Headers)?
+            .is_some_and(|cp| cp.block_number >= unwind.target) &&
+        provider_factory
+            .get_stage_checkpoint(StageId::Bodies)?
+            .is_some_and(|cp| cp.block_number >= unwind.target) &&
+        let Some(parent) = provider_factory.sealed_header(unwind.target)?
+    {
+        recovery = Some(ImportRecovery {
+            parent: parent.num_hash(),
+            rejected: provider_factory.block_hash(bad)?,
+            no_state: import_config.no_state,
+        });
+    }
+    if let Some(record) = recovery {
+        let (mut pipeline, _) = build_pipeline(FileClient::from_blocks([]), record.no_state)?;
+        if let Some(bad) = record.finish(&provider_factory, &mut pipeline).await? {
+            stopped_at = Some((bad.block.number, bad.block.number.saturating_sub(1)));
         }
+    } else if unwind.is_some() {
+        let (mut pipeline, _) =
+            build_pipeline(FileClient::from_blocks([]), import_config.no_state)?;
+        pipeline.resume_unwind()?;
     }
 
     let provider = provider_factory.provider()?;
@@ -181,7 +200,7 @@ where
         total_decoded_blocks += file_client.headers_len();
         total_decoded_txns += file_client.total_transactions();
 
-        let (mut pipeline, events) = build_pipeline(file_client)?;
+        let (mut pipeline, events) = build_pipeline(file_client, import_config.no_state)?;
 
         // override the tip
         pipeline.set_tip(tip.hash);
@@ -206,7 +225,7 @@ where
             }
         } else {
             let result = tokio::select! {
-                res = pipeline.run_until_invalid_block(tip.number) => res?,
+                res = import_chunk(&provider_factory, &mut pipeline, tip.number, import_config.no_state) => res?,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
@@ -288,6 +307,69 @@ where
     }
 
     Ok(result)
+}
+
+/// Runs a chunk and completes the valid prefix if a stage rejects a block.
+async fn import_chunk<N: ProviderNodeTypes>(
+    factory: &ProviderFactory<N>,
+    pipeline: &mut Pipeline<N>,
+    target: u64,
+    no_state: bool,
+) -> eyre::Result<ControlFlow> {
+    let block = match pipeline.run_import_pass(target).await {
+        Err(PipelineError::Stage(StageError::Block { block, .. })) => block,
+        result => return Ok(result?),
+    };
+    let record = ImportRecovery {
+        parent: BlockNumHash::new(block.block.number.saturating_sub(1), block.parent),
+        rejected: Some(block.block.hash),
+        no_state,
+    };
+    let bad_block = record.finish(factory, pipeline).await?.unwrap_or(block);
+    Ok(ControlFlow::Unwind { target: bad_block.block.number.saturating_sub(1), bad_block })
+}
+
+/// The candidate prefix and stage selection survive both the rewind and the forward replay.
+#[derive(Serialize, Deserialize)]
+struct ImportRecovery {
+    parent: BlockNumHash,
+    rejected: Option<B256>,
+    no_state: bool,
+}
+
+impl ImportRecovery {
+    async fn finish<N: ProviderNodeTypes>(
+        &self,
+        factory: &ProviderFactory<N>,
+        pipeline: &mut Pipeline<N>,
+    ) -> eyre::Result<Option<Box<BlockWithParent>>> {
+        let provider = factory.database_provider_rw()?;
+        provider.write_metadata(IMPORT_VALID_PREFIX, serde_json::to_vec(self)?)?;
+        provider.commit()?;
+        pipeline.resume_unwind()?;
+
+        let parent = self.parent.number;
+        let mut earlier = None;
+        // A different chain may have replaced the rejected block since the import stopped.
+        if factory.block_hash(parent)? == Some(self.parent.hash) &&
+            factory.block_hash(parent + 1)?.is_none_or(|hash| Some(hash) == self.rejected)
+        {
+            match pipeline.validate_import_prefix(parent).await {
+                Err(PipelineError::Stage(StageError::Block { block, .. })) => earlier = Some(block),
+                Ok(ControlFlow::Unwind { .. }) => {
+                    return Err(PipelineError::UnexpectedUnwind.into())
+                }
+                Ok(_) => {}
+                Err(error) => return Err(error.into()),
+            }
+            let bad = earlier.as_ref().map_or(parent + 1, |block| block.block.number);
+            pipeline.unwind(bad.saturating_sub(1), Some(bad))?;
+        }
+        let provider = factory.database_provider_rw()?;
+        provider.delete_metadata(IMPORT_VALID_PREFIX)?;
+        provider.commit()?;
+        Ok(earlier)
+    }
 }
 
 /// Builds import pipeline.

@@ -13,7 +13,10 @@ use reth_db::{
 };
 use reth_ethereum_cli::chainspec::chain_value_parser;
 use reth_ethereum_primitives::Block;
-use reth_provider::{metadata::keys::PIPELINE_UNWIND, PipelineUnwind};
+use reth_provider::{
+    metadata::keys::{IMPORT_VALID_PREFIX, PIPELINE_UNWIND},
+    PipelineUnwind,
+};
 use std::{fs, path::Path, process::Command};
 
 mod db;
@@ -228,7 +231,7 @@ fn import_multiple_files_after_lookup_checkpoint_rewind() {
     assert_eq!(counts, "22/22 blocks, 75/75 transactions");
 }
 
-fn write_import_blocks(datadir: &Path, count: usize, edit: impl Fn(&mut Block)) {
+fn write_import_blocks(datadir: &Path, count: usize, mut edit: impl FnMut(&mut Block)) {
     let blocks = fs::read(Path::new(IMPORT_FIXTURE).join("chain.rlp")).unwrap();
     let mut remaining = blocks.as_slice();
     let mut encoded = Vec::new();
@@ -271,7 +274,9 @@ fn assert_import(datadir: &Path, flags: &[&str], height: u64, counts: &str) -> S
     if !flags.contains(&"--no-state") {
         assert_eq!(checkpoint("Execution"), Some(height));
     }
-    assert_eq!(tx.get::<Metadata>(PIPELINE_UNWIND.to_owned()).unwrap(), None);
+    for key in [PIPELINE_UNWIND, IMPORT_VALID_PREFIX] {
+        assert_eq!(tx.get::<Metadata>(key.to_owned()).unwrap(), None);
+    }
     stdout
 }
 
@@ -310,14 +315,18 @@ fn record_interrupted_import(datadir: &Path) {
 }
 
 #[test]
-fn import_retains_valid_prefix_on_consecutive_bad_roots() {
-    let dir = tempfile::tempdir().unwrap();
-    write_import_blocks(dir.path(), 20, |block| {
-        if block.header.number >= 19 {
-            block.header.state_root[0] ^= 1;
-        }
-    });
-    assert_import(dir.path(), &[], 18, "18/20 blocks, 61/68 transactions");
+fn import_retains_valid_prefix_on_bad_roots() {
+    for (first_bad, counts) in
+        [(18, "17/20 blocks, 58/68 transactions"), (19, "18/20 blocks, 61/68 transactions")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        write_import_blocks(dir.path(), 20, |block| {
+            if block.header.number == first_bad || block.header.number == 20 {
+                block.header.state_root[0] ^= 1;
+            }
+        });
+        assert_import(dir.path(), &[], first_bad - 1, counts);
+    }
 }
 
 #[test]
@@ -325,20 +334,34 @@ fn import_resumes_with_execution_behind() {
     for bad in [20, 19] {
         let dir = tempfile::tempdir().unwrap();
         let datadir = dir.path();
+        let mut recovery = None;
         write_import_blocks(datadir, 21, |block| {
             if block.header.number >= bad {
                 block.header.state_root[0] ^= 1;
             }
+            if block.header.number == 20 {
+                recovery = Some(serde_json::json!({
+                    "parent": { "number": 19, "hash": block.header.parent_hash },
+                    "rejected": block.header.hash_slow(),
+                    "no_state": false,
+                }));
+            }
         });
         assert_import(datadir, &["--no-state"], 21, "21/21 blocks, 71/71 transactions");
-        record_interrupted_import(datadir);
 
         let blocks = datadir.join("blocks.rlp");
         if bad == 20 {
-            // No chunk will run the lagging stages after the pending unwind completes.
+            // State rewound to genesis, generic unwind record cleared, replay not yet started.
+            let bytes = serde_json::to_vec(&recovery.unwrap()).unwrap();
+            open_db(datadir.join("db"), DatabaseArguments::test())
+                .unwrap()
+                .update(|tx| tx.put::<Metadata>(IMPORT_VALID_PREFIX.to_owned(), bytes))
+                .unwrap()
+                .unwrap();
             fs::write(blocks, []).unwrap();
             assert_import(datadir, &[], 19, "0/0 blocks, 0/0 transactions");
         } else {
+            record_interrupted_import(datadir);
             // Recovery rejects block 19 before decoding the replacement chain or opening file two.
             fs::remove_file(blocks).unwrap();
             let replacement = Path::new(IMPORT_FIXTURE).join("chain.rlp");
