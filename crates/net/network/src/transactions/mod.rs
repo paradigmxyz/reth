@@ -2962,6 +2962,8 @@ mod tests {
             network.try_recv_handle_message(),
             Ok(NetworkHandleMessage::DisconnectSession(_, DisconnectReason::ProtocolBreach))
         ));
+        // The other providers sent no cells, so they stay.
+        assert!(ids[1..].iter().all(|id| manager.peers.contains_key(id)));
         response.send(Ok(PooledTransactions(vec![body]))).unwrap();
         poll_once(&mut manager).await;
         // The cells come from a provider that wasn't excluded, and the transaction is imported.
