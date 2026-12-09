@@ -13,7 +13,7 @@ use reth_provider::providers::ProviderNodeTypes;
 use reth_stages_api::{ControlFlow, Pipeline, PipelineError, PipelineTarget, PipelineWithResult};
 use reth_tasks::Runtime;
 use std::task::{ready, Context, Poll};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tracing::trace;
 
 /// Represents the state of the backfill synchronization process.
@@ -67,9 +67,17 @@ pub trait BackfillSync: Send {
 pub enum BackfillAction {
     /// Start backfilling with the given target.
     Start(PipelineTarget),
-    /// Moves the target of a running backfill to the new forkchoice head, without starting another
-    /// run. It may arrive when no run is active, in which case it should be ignored.
-    UpdateTarget(B256),
+    /// Moves the targets of a running backfill after a new forkchoice update, without starting
+    /// another run. It may arrive when no run is active, in which case it should be ignored.
+    UpdateTargets {
+        /// The new forkchoice head.
+        head: B256,
+        /// The target the engine would start the next run with: the head on the op stack, the
+        /// finalized block otherwise, or the head while the forkchoice has no finalized block.
+        /// Zero if the node already has that block, as no run starts for it, or while a run
+        /// catches lagging stages up to an unwind target, as that run keeps its target.
+        backfill_target: B256,
+    },
     /// Reports the new finalized block, which a backfill may anchor irreversible work to.
     /// Backfills that use finality retain it while idle so the next run can use it.
     UpdateFinalized(B256),
@@ -99,6 +107,9 @@ pub struct PipelineSync<N: ProviderNodeTypes> {
     pipeline_state: PipelineState<N>,
     /// Pending target block for the pipeline to sync
     pending_pipeline_target: Option<PipelineTarget>,
+    /// Moves the tip of a running pipeline, so the headers stage can move a stalled download to
+    /// the latest target.
+    tip_tx: Option<watch::Sender<B256>>,
 }
 
 impl<N: ProviderNodeTypes> PipelineSync<N> {
@@ -106,8 +117,19 @@ impl<N: ProviderNodeTypes> PipelineSync<N> {
     pub fn new(pipeline: Pipeline<N>, pipeline_task_spawner: Runtime) -> Self {
         Self {
             pipeline_task_spawner,
+            tip_tx: pipeline.tip_sender(),
             pipeline_state: PipelineState::Idle(Some(Box::new(pipeline))),
             pending_pipeline_target: None,
+        }
+    }
+
+    /// Moves the tip of a running pipeline to `target`.
+    fn update_running_target(&self, target: B256) {
+        if self.is_pipeline_active() &&
+            !target.is_zero() &&
+            let Some(tip_tx) = &self.tip_tx
+        {
+            tip_tx.send_replace(target);
         }
     }
 
@@ -151,10 +173,19 @@ impl<N: ProviderNodeTypes> PipelineSync<N> {
                 let (tx, rx) = oneshot::channel();
 
                 let pipeline = pipeline.take().expect("exists");
+                // Set the tip before the run counts as active, so the task cannot overwrite a
+                // target update that arrives before it starts.
+                let run_target = match target {
+                    PipelineTarget::Sync(tip) => {
+                        pipeline.set_tip(tip);
+                        None
+                    }
+                    PipelineTarget::Unwind(_) => Some(target),
+                };
                 self.pipeline_task_spawner.spawn_critical_blocking_task(
                     "pipeline task",
                     async move {
-                        let result = pipeline.run_as_fut(Some(target)).await;
+                        let result = pipeline.run_as_fut(run_target).await;
                         let _ = tx.send(result);
                     },
                 );
@@ -194,8 +225,12 @@ impl<N: ProviderNodeTypes> BackfillSync for PipelineSync<N> {
     fn on_action(&mut self, event: BackfillAction) {
         match event {
             BackfillAction::Start(target) => self.set_pipeline_sync_target(target),
-            // Ordinary backfill finishes its current range before the engine re-evaluates FCU.
-            BackfillAction::UpdateTarget(_) | BackfillAction::UpdateFinalized(_) => {}
+            // A run finishes its current range before the engine re-evaluates FCU, unless its
+            // header download stalls: then the headers stage moves to the latest target.
+            BackfillAction::UpdateTargets { backfill_target, .. } => {
+                self.update_running_target(backfill_target)
+            }
+            BackfillAction::UpdateFinalized(_) => {}
         }
     }
 
@@ -260,9 +295,13 @@ mod tests {
     use reth_ethereum_primitives::EthPrimitives;
     use reth_network_p2p::test_utils::TestFullBlockClient;
     use reth_primitives_traits::{NodePrimitives, SealedHeader};
-    use reth_provider::test_utils::MockNodeTypesWithDB;
-    use reth_stages::ExecOutput;
+    use reth_provider::test_utils::{
+        create_test_provider_factory_with_chain_spec, MockNodeTypesWithDB,
+    };
+    use reth_prune_types::PruneModes;
+    use reth_stages::{test_utils::TestStages, ExecOutput};
     use reth_stages_api::StageCheckpoint;
+    use reth_static_file::StaticFileProducer;
     use reth_tasks::Runtime;
     use std::{collections::VecDeque, future::poll_fn, sync::Arc, task::Waker};
 
@@ -376,17 +415,77 @@ mod tests {
     async fn target_updates_do_not_start_the_pipeline() {
         let TestHarness { mut pipeline_sync, tip } = TestHarness::new(10, 5);
 
-        pipeline_sync.on_action(BackfillAction::UpdateTarget(tip));
+        pipeline_sync.on_action(BackfillAction::UpdateTargets { head: tip, backfill_target: tip });
 
         assert_matches!(poll!(poll_fn(|cx| pipeline_sync.poll(cx))), Poll::Pending);
         assert!(pipeline_sync.is_pipeline_idle());
+    }
+
+    /// Starts a pipeline run towards `B256::repeat_byte(1)`.
+    async fn start_run(pipeline_sync: &mut PipelineSync<MockNodeTypesWithDB>) {
+        let start = B256::repeat_byte(1);
+        pipeline_sync.on_action(BackfillAction::Start(PipelineTarget::Sync(start)));
+        assert_matches!(
+            poll!(poll_fn(|cx| pipeline_sync.poll(cx))),
+            Poll::Ready(BackfillEvent::Started(_))
+        );
+    }
+
+    fn pipeline_with_tip() -> (Pipeline<MockNodeTypesWithDB>, watch::Receiver<B256>) {
+        let (tip_tx, tip_rx) = watch::channel(B256::ZERO);
+        let provider_factory = create_test_provider_factory_with_chain_spec(MAINNET.clone());
+        let pipeline = Pipeline::<MockNodeTypesWithDB>::builder()
+            .add_stages(TestStages::new(
+                VecDeque::from([Ok(ExecOutput::done(StageCheckpoint::new(1)))]),
+                Default::default(),
+            ))
+            .with_tip_sender(tip_tx)
+            .build(
+                provider_factory.clone(),
+                StaticFileProducer::new(provider_factory, PruneModes::default()),
+            );
+        (pipeline, tip_rx)
+    }
+
+    /// A running pipeline follows the backfill target the engine sends, so a header download that
+    /// stalls can move to it. The head and finalized block are for other backfills.
+    #[tokio::test]
+    async fn running_pipeline_follows_the_backfill_target() {
+        let (pipeline, tip_rx) = pipeline_with_tip();
+        let mut pipeline_sync = PipelineSync::new(pipeline, Runtime::test());
+        start_run(&mut pipeline_sync).await;
+
+        // Sent before the pipeline task starts, which must not set the initial tip over it.
+        let target = B256::repeat_byte(4);
+        let head = B256::repeat_byte(2);
+        pipeline_sync.on_action(BackfillAction::UpdateTargets { head, backfill_target: target });
+        pipeline_sync.on_action(BackfillAction::UpdateFinalized(B256::repeat_byte(3)));
+        // Without a backfill target the pipeline keeps its current one.
+        pipeline_sync
+            .on_action(BackfillAction::UpdateTargets { head, backfill_target: B256::ZERO });
+        assert_matches!(poll_fn(|cx| pipeline_sync.poll(cx)).await, BackfillEvent::Finished(Ok(_)));
+
+        assert_eq!(*tip_rx.borrow(), target);
+    }
+
+    /// Target updates leave the tip of an idle pipeline alone: the next run sets its own.
+    #[tokio::test]
+    async fn idle_pipeline_ignores_target_updates() {
+        let (pipeline, tip_rx) = pipeline_with_tip();
+        let mut pipeline_sync = PipelineSync::new(pipeline, Runtime::test());
+
+        let target = B256::repeat_byte(2);
+        pipeline_sync
+            .on_action(BackfillAction::UpdateTargets { head: target, backfill_target: target });
+
+        assert_eq!(*tip_rx.borrow(), B256::ZERO);
     }
 
     #[reth_concurrency::test]
     fn only_a_new_backfill_run_clears_downloads() {
         let head = B256::repeat_byte(1);
         let actions = VecDeque::from([
-            BackfillAction::UpdateTarget(head),
+            BackfillAction::UpdateTargets { head, backfill_target: head },
             BackfillAction::Start(PipelineTarget::Sync(head)),
         ]);
         let downloader = CountedClears::default();
@@ -397,7 +496,7 @@ mod tests {
 
         assert!(matches!(
             ChainHandler::poll(&mut handler, &mut cx),
-            Poll::Ready(HandlerEvent::BackfillAction(BackfillAction::UpdateTarget(_)))
+            Poll::Ready(HandlerEvent::BackfillAction(BackfillAction::UpdateTargets { .. }))
         ));
         assert_eq!(clears.load(Ordering::Relaxed), 0);
 

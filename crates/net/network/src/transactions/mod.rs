@@ -62,6 +62,7 @@ use alloy_primitives::{
 use alloy_rlp::Encodable;
 use constants::SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE;
 use futures::{stream::FuturesUnordered, Future, StreamExt};
+use parking_lot::RwLock;
 use reth_eth_wire::{
     BroadcastPoolTransactions, Cells, DisconnectReason, EthNetworkPrimitives, EthVersion, GetCells,
     GetPooledTransactions, LazyEncoded, LazyEncodedTransaction, NetworkPrimitives,
@@ -104,6 +105,9 @@ use std::{
 use tokio::sync::{mpsc, oneshot, oneshot::error::RecvError};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, trace};
+
+/// Peers the propagation policy allows, shared with the eth request handler to serve cells.
+pub(crate) type PropagatingPeers = Arc<RwLock<HashSet<PeerId>>>;
 
 /// The future for importing transactions into the pool.
 ///
@@ -423,6 +427,8 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     config: TransactionsManagerConfig,
     /// Network Policies
     policies: NetworkPolicies<N>,
+    /// Connected peers the propagation policy allows, as of their session start.
+    propagating_peers: PropagatingPeers,
     /// `TransactionsManager` metrics
     metrics: TransactionsManagerMetrics,
     /// `AnnouncedTxTypes` metrics
@@ -485,13 +491,20 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             .capacity_pending_pool_imports_bytes
             .increment(pending_pool_imports_info.max_pending_pool_imports_bytes as u64);
 
+        // Called by path: importing `NetworkInfo` would make `is_syncing` ambiguous with
+        // `SyncStateProvider`'s.
+        let blob_fetcher = BlobFetcher::new(
+            reth_network_api::NetworkInfo::cell_custody(&network).clone(),
+            transactions_manager_config.blob_fetch_probability,
+        );
+
         Self {
             pool,
             sender_recovery_cache: None,
             network,
             network_events,
             transaction_fetcher,
-            blob_fetcher: BlobFetcher::new(),
+            blob_fetcher,
             transactions_by_peers: Default::default(),
             announcement_hashes: B256Set::default(),
             pool_imports: Default::default(),
@@ -506,6 +519,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             transaction_events: from_network,
             config: transactions_manager_config,
             policies,
+            propagating_peers: Default::default(),
             metrics,
             announced_tx_types_metrics: AnnouncedTxTypesMetrics::default(),
         }
@@ -520,6 +534,11 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
     pub fn with_sender_recovery_cache(mut self, cache: SenderRecoveryCache) -> Self {
         self.sender_recovery_cache = Some(cache);
         self
+    }
+
+    /// Returns the peers the propagation policy allows, updated as sessions start and close.
+    pub(crate) fn propagating_peers(&self) -> PropagatingPeers {
+        Arc::clone(&self.propagating_peers)
     }
 
     /// Returns whether pending pool imports are below the soft limit.
@@ -590,6 +609,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
 
     /// Handles a closed peer session, removing the peer from transaction-local tracking state.
     fn on_peer_session_closed(&mut self, peer_id: &PeerId) {
+        self.propagating_peers.write().remove(peer_id);
         if let Some(mut peer) = self.peers.remove(peer_id) {
             self.policies.propagation_policy_mut().on_session_closed(&mut peer);
         }
@@ -636,17 +656,14 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         let peers = self.transactions_by_peers.remove(&err.hash);
 
         if err.is_bad_blob_sidecar() {
-            // Blob sidecar errors: penalize but do NOT cache the hash as bad.
-            // The transaction may be valid — only the sidecar from this peer was wrong.
-            // Using regular penalties means repeated offenders still get disconnected.
+            // Only the first peer's copy was imported, so only it is penalized, and repeated
+            // offenders get banned. The hash isn't cached as bad, since another copy may be valid.
             //
             // Eth/72 peers cannot reach this path with an elided sidecar: their blob
             // transactions wait in the blob fetcher until their cells pass a check, so any
             // sidecar failure here means actual blob data failed validation.
-            if let Some(peers) = peers {
-                for peer_id in peers {
-                    self.report_peer_bad_transactions(peer_id);
-                }
+            if let Some(&peer_id) = peers.as_ref().and_then(|peers| peers.first()) {
+                self.report_peer_bad_transactions(peer_id);
             }
             return
         }
@@ -853,7 +870,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
         }
 
         // eth/72 peers announce the cells they keep of each blob transaction.
-        self.blob_fetcher.on_announcement(peer_id, &announcement);
+        self.blob_fetcher.on_announcement(peer_id, &mut announcement);
 
         trace!(target: "net::tx::propagation",
             peer_id=format!("{peer_id:#}"),
@@ -1295,6 +1312,12 @@ where
         };
 
         self.policies.propagation_policy_mut().on_session_established(peer);
+        // A new session replaces the peer's grant, also one a missed close left behind.
+        if self.policies.propagation_policy().can_propagate(peer) {
+            self.propagating_peers.write().insert(peer_id);
+        } else {
+            self.propagating_peers.write().remove(&peer_id);
+        }
 
         // Send a `NewPooledTransactionHashes` to the peer with up to
         // `SOFT_LIMIT_COUNT_HASHES_IN_NEW_POOLED_TRANSACTIONS_BROADCAST_MESSAGE`
@@ -1332,7 +1355,7 @@ where
     }
 
     /// Handles a received event related to common network events.
-    fn on_network_event(&mut self, event_result: NetworkEvent<PeerRequest<N>>) {
+    pub(crate) fn on_network_event(&mut self, event_result: NetworkEvent<PeerRequest<N>>) {
         match event_result {
             NetworkEvent::Peer(PeerEvent::SessionClosed { peer_id, .. }) => {
                 self.on_peer_session_closed(&peer_id);
@@ -1738,17 +1761,22 @@ where
                 trace!(target: "net::tx", ?peer_id, "peer returned empty response");
             }
             FetchEvent::AnnouncementMismatch { peer_id } => {
-                let Some(peer) = self.peers.get(&peer_id) else { return };
-                let requests = peer.request_tx().clone();
-                // Remove the session from transaction tracking before the transport disconnects.
-                self.on_peer_session_closed(&peer_id);
-                self.report_peer(peer_id, ReputationChangeKind::BadAnnouncement);
-                self.network.send_message(NetworkHandleMessage::DisconnectSession(
-                    requests,
-                    DisconnectReason::ProtocolBreach,
-                ));
+                self.disconnect_for_breach(peer_id, ReputationChangeKind::BadAnnouncement);
             }
         }
+    }
+
+    // Reports `peer_id` with `kind` and disconnects it for a protocol breach.
+    fn disconnect_for_breach(&mut self, peer_id: PeerId, kind: ReputationChangeKind) {
+        let Some(peer) = self.peers.get(&peer_id) else { return };
+        let requests = peer.request_tx().clone();
+        // Remove the session from transaction tracking before the transport disconnects.
+        self.on_peer_session_closed(&peer_id);
+        self.report_peer(peer_id, kind);
+        self.network.send_message(NetworkHandleMessage::DisconnectSession(
+            requests,
+            DisconnectReason::ProtocolBreach,
+        ));
     }
 }
 
@@ -1832,9 +1860,29 @@ where
 
         // Import blob transactions whose cells passed their check.
         if this.has_capacity_for_pending_pool_imports() &&
-            let Poll::Ready(verified) = this.blob_fetcher.poll(cx, &this.peers)
+            let Poll::Ready(checked) = this.blob_fetcher.poll(cx, &this.peers)
         {
+            let mut verified = Vec::with_capacity(checked.len());
+            for result in checked {
+                match result {
+                    Ok(tx) => verified.push(tx),
+                    // Peers sending invalid cells must be disconnected, see
+                    // <https://github.com/ethereum/devp2p/blob/master/caps/eth.md#cells-0x15>, but
+                    // only a body's sender failing its own proofs is certainly at fault.
+                    Err((peer_id, true)) => {
+                        this.disconnect_for_breach(peer_id, ReputationChangeKind::BadTransactions)
+                    }
+                    // A session opened since didn't send them, so it stays.
+                    Err((peer_id, false)) => {
+                        this.report_peer(peer_id, ReputationChangeKind::BadTransactions)
+                    }
+                }
+            }
             this.import_verified_blob_transactions(verified);
+        }
+        // Bodies that had no room in the cell fetcher are fetched again once they have.
+        for (peer_id, tx) in this.blob_fetcher.poll_refetches(cx) {
+            this.transaction_fetcher.on_announcement(peer_id, [tx]);
         }
 
         // Remember whether response polling stopped at capacity so imports completing below
@@ -1923,6 +1971,7 @@ where
         );
 
         this.transaction_fetcher.update_metrics();
+        this.blob_fetcher.update_metrics();
 
         // Revisit the fetcher if imports freed capacity after response polling was paused.
         let resume_fetcher =
@@ -2640,7 +2689,7 @@ mod tests {
     };
     use alloy_primitives::{address, hex, Address, Signature, TxKind, B256, U256};
     use alloy_rlp::Decodable;
-    use futures::FutureExt;
+    use futures::{task::noop_waker_ref, FutureExt};
     use reth_chainspec::MIN_TRANSACTION_GAS;
     use reth_ethereum_primitives::{PooledTransactionVariant, Transaction, TransactionSigned};
     use reth_network_api::{NetworkInfo, PeerKind};
@@ -2656,10 +2705,11 @@ mod tests {
         error::{Eip4844PoolTransactionError, InvalidPoolTransactionError, PoolError},
         identifier::SenderIdentifiers,
         test_utils::{
-            testing_pool, MockTransaction, MockTransactionFactory, OkValidator, TestPool,
-            TransactionGenerator,
+            blob_tx_without_blobs, testing_pool, MockTransaction, MockTransactionFactory,
+            OkValidator, TestPool, TransactionGenerator,
         },
-        CoinbaseTipOrdering, EthPooledTransaction, Pool, TransactionOrigin, ValidPoolTransaction,
+        CoinbaseTipOrdering, EthBlobTransactionSidecar, EthPoolTransaction, EthPooledTransaction,
+        Pool, TransactionOrigin, ValidPoolTransaction,
     };
     use secp256k1::SecretKey;
     use std::{
@@ -2790,6 +2840,167 @@ mod tests {
             .split_with_handle();
 
         (transactions, network)
+    }
+
+    // Polls the manager once.
+    async fn poll_once(manager: &mut TransactionsManager<EthTestPool, EthNetworkPrimitives>) {
+        poll_fn(|cx| {
+            let _ = manager.poll_unpin(cx);
+            Poll::Ready(())
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn blob_fetcher_samples_the_custody_set_on_the_network_handle() {
+        let (mut manager, _network) = new_eth_tx_manager(OkValidator::default()).await;
+        let custody = BlobCellMask::from_bits(0b1111 << 70);
+        NetworkInfo::cell_custody(&manager.network).set(custody);
+        let (first, second) = (PeerId::repeat_byte(1), PeerId::repeat_byte(2));
+        let (first_peer, mut first_rx) = new_mock_session(first, EthVersion::Eth72);
+        let (second_peer, _second_rx) = new_mock_session(second, EthVersion::Eth72);
+        manager.peers.insert(first, first_peer);
+        manager.peers.insert(second, second_peer);
+        let (tx, _) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let msg = NewPooledTransactionHashes::Eth72(NewPooledTransactionHashes72 {
+            types: vec![EIP4844_TX_TYPE_ID],
+            sizes: vec![tx.encoded_length()],
+            hashes: vec![hash],
+            cell_mask: Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
+        });
+        let mut cx = Context::from_waker(noop_waker_ref());
+
+        // A transaction is fetched in full 15% of the time, which repeating the announcement
+        // draws again, so 64 draws all fetching in full has a probability of about 1e-53.
+        for _ in 0..64 {
+            for peer in [first, second] {
+                let mut announcement =
+                    TransactionAnnouncement::from_message(&msg, &mut B256Set::default()).unwrap();
+                manager.blob_fetcher.on_announcement(peer, &mut announcement);
+            }
+            assert!(manager.blob_fetcher.body(first, tx.clone()));
+            assert!(manager.blob_fetcher.poll(&mut cx, &manager.peers).is_pending());
+            let Ok(PeerRequest::GetCells { request, .. }) = first_rx.try_recv() else {
+                panic!("expected a GetCells request")
+            };
+            let requested = request.cell_mask(0).unwrap();
+            if requested != BlobCellMask::DATA_COLUMNS {
+                // The custody columns and the sample's extra column.
+                assert_eq!(requested.count(), custody.count() + 1);
+                assert!(custody.is_subset_of(requested));
+                return
+            }
+            manager.blob_fetcher.remove(&hash);
+        }
+        panic!("never sampled")
+    }
+
+    #[tokio::test]
+    async fn failed_cell_check_disconnects_the_cell_sender() {
+        let (mut manager, mut network) = new_eth_tx_manager(OkValidator::default()).await;
+        let ids = [1, 2, 3].map(PeerId::repeat_byte);
+        let mut rxs = ids.map(|id| {
+            let (peer, rx) = new_mock_session(id, EthVersion::Eth72);
+            manager.peers.insert(id, peer);
+            rx
+        });
+        let (tx, cells) = blob_tx_without_blobs(1);
+        let hash = *tx.hash();
+        let mut body = tx.clone();
+        let EthBlobTransactionSidecar::Present(sidecar) = body.take_blob() else {
+            panic!("expected a sidecar")
+        };
+        let body =
+            body.try_into_pooled_eip4844(Arc::new(sidecar.sidecar().clone())).unwrap().into_inner();
+        let announcement = NewPooledTransactionHashes72 {
+            types: vec![EIP4844_TX_TYPE_ID],
+            sizes: vec![body.encode_2718_len()],
+            hashes: vec![hash],
+            cell_mask: Some(NewPooledTransactionHashes72::ALL_CELLS_MASK),
+        };
+        for id in ids {
+            manager.on_new_pooled_transaction_hashes(id, announcement.clone().into());
+        }
+        poll_once(&mut manager).await;
+        let Ok(PeerRequest::GetPooledTransactions { response, .. }) = rxs[0].try_recv() else {
+            panic!("expected a body request")
+        };
+        response.send(Ok(PooledTransactions(vec![body.clone()]))).unwrap();
+        poll_once(&mut manager).await;
+        let Ok(PeerRequest::GetCells { request, response }) = rxs[0].try_recv() else {
+            panic!("expected a cell request")
+        };
+        let mask = request.cell_mask(0).unwrap();
+
+        // Announcing it again doesn't fetch the held body again. The check of the first peer's
+        // corrupted cells then fails, so it's disconnected and the retry asks the second peer for
+        // the body.
+        manager.on_new_pooled_transaction_hashes(ids[0], announcement.into());
+        poll_once(&mut manager).await;
+        assert!(rxs[0].is_empty());
+        assert!(matches!(
+            network.try_recv_handle_message(),
+            Ok(NetworkHandleMessage::ReputationChange(
+                _,
+                ReputationChangeKind::AlreadySeenTransaction
+            ))
+        ));
+        let mut corrupted = Cells {
+            hashes: vec![hash],
+            cells: vec![cells.matching_cells(mask).unwrap()],
+            cell_mask: mask.to_b128().into(),
+        };
+        corrupted.cells[0][0][31] ^= 1;
+        response.send(Ok(corrupted)).unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                poll_once(&mut manager).await;
+                if let Ok(PeerRequest::GetPooledTransactions { response, .. }) = rxs[1].try_recv() {
+                    break response
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!manager.peers.contains_key(&ids[0]));
+        assert!(matches!(
+            network.try_recv_handle_message(),
+            Ok(NetworkHandleMessage::ReputationChange(peer, ReputationChangeKind::BadTransactions))
+                if peer == ids[0]
+        ));
+        assert!(matches!(
+            network.try_recv_handle_message(),
+            Ok(NetworkHandleMessage::DisconnectSession(_, DisconnectReason::ProtocolBreach))
+        ));
+        // The other providers sent no cells, so they stay.
+        assert!(ids[1..].iter().all(|id| manager.peers.contains_key(id)));
+        response.send(Ok(PooledTransactions(vec![body]))).unwrap();
+        poll_once(&mut manager).await;
+        // The cells come from a provider that wasn't excluded, and the transaction is imported.
+        assert!(rxs[0].is_empty());
+        let Some(PeerRequest::GetCells { request, response }) =
+            rxs.iter_mut().find_map(|rx| rx.try_recv().ok())
+        else {
+            panic!("expected a cell request")
+        };
+        let mask = request.cell_mask(0).unwrap();
+        response
+            .send(Ok(Cells {
+                hashes: vec![hash],
+                cells: vec![cells.matching_cells(mask).unwrap()],
+                cell_mask: mask.to_b128().into(),
+            }))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !manager.pool.contains(&hash) {
+                poll_once(&mut manager).await;
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     fn valid_eth_pool_transaction(
@@ -3283,12 +3494,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_bad_blob_sidecar_not_cached_as_bad_import() {
-        let (mut tx_manager, _network) = new_tx_manager().await;
-        let peer_id = PeerId::repeat_byte(1);
+        let (mut tx_manager, mut network) = new_tx_manager().await;
+        let (sender, duplicate) = (PeerId::repeat_byte(1), PeerId::repeat_byte(2));
         let hash = B256::from_slice(&[1; 32]);
-
-        tx_manager.network.update_sync_state(SyncState::Idle);
-        tx_manager.transactions_by_peers.insert(hash, smallvec::smallvec![peer_id]);
+        tx_manager.transactions_by_peers.insert(hash, smallvec::smallvec![sender, duplicate]);
 
         let err = PoolError::new(
             hash,
@@ -3296,10 +3505,15 @@ mod tests {
                 BlobTransactionValidationError::InvalidProof,
             )),
         );
-
         tx_manager.on_bad_import(err);
 
         assert!(!tx_manager.bad_imports.contains(&hash));
+        assert!(matches!(
+            network.try_recv_handle_message(),
+            Ok(NetworkHandleMessage::ReputationChange(peer, ReputationChangeKind::BadTransactions))
+                if peer == sender
+        ));
+        assert!(matches!(network.try_recv_handle_message(), Err(mpsc::error::TryRecvError::Empty)));
     }
 
     #[tokio::test(flavor = "multi_thread")]

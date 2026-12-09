@@ -1,5 +1,5 @@
 use alloy_consensus::transaction::TxHashRef;
-use alloy_primitives::{TxHash, TxNumber};
+use alloy_primitives::{BlockNumber, TxHash, TxNumber};
 use num_traits::Zero;
 use reth_config::config::{EtlConfig, TransactionLookupConfig};
 use reth_db_api::{
@@ -11,9 +11,9 @@ use reth_db_api::{
 use reth_etl::Collector;
 use reth_primitives_traits::{NodePrimitives, SignedTransaction};
 use reth_provider::{
-    DBProvider, EitherWriter, PruneCheckpointReader, PruneCheckpointWriter, RocksDBProviderFactory,
-    StaticFileProviderFactory, StatsReader, StorageSettingsCache, TransactionsProvider,
-    TransactionsProviderExt,
+    BlockBodyIndicesProvider, DBProvider, EitherWriter, PruneCheckpointReader,
+    PruneCheckpointWriter, RocksDBProviderFactory, StaticFileProviderFactory, StatsReader,
+    StorageSettingsCache, TransactionsProvider, TransactionsProviderExt,
 };
 use reth_prune_types::{PruneCheckpoint, PruneMode, PrunePurpose, PruneSegment};
 use reth_stages_api::{
@@ -130,10 +130,10 @@ where
             let Some(range_output) =
                 input.next_block_range_with_transaction_threshold(provider, self.chunk_size)?
             else {
-                input.checkpoint = Some(
-                    StageCheckpoint::new(input.target())
-                        .with_entities_stage_checkpoint(stage_checkpoint(provider)?),
-                );
+                input.checkpoint =
+                    Some(StageCheckpoint::new(input.target()).with_entities_stage_checkpoint(
+                        stage_checkpoint(provider, input.target())?,
+                    ));
                 break;
             };
 
@@ -147,7 +147,7 @@ where
 
             input.checkpoint = Some(
                 StageCheckpoint::new(end_block)
-                    .with_entities_stage_checkpoint(stage_checkpoint(provider)?),
+                    .with_entities_stage_checkpoint(stage_checkpoint(provider, end_block)?),
             );
 
             if range_output.is_final_range {
@@ -204,7 +204,7 @@ where
 
         Ok(ExecOutput::done(
             StageCheckpoint::new(input.target())
-                .with_entities_stage_checkpoint(stage_checkpoint(provider)?),
+                .with_entities_stage_checkpoint(stage_checkpoint(provider, input.target())?),
         ))
     }
 
@@ -244,27 +244,23 @@ where
 
         Ok(UnwindOutput {
             checkpoint: StageCheckpoint::new(unwind_to)
-                .with_entities_stage_checkpoint(stage_checkpoint(provider)?),
+                .with_entities_stage_checkpoint(stage_checkpoint(provider, unwind_to)?),
         })
     }
 }
 
-fn stage_checkpoint<Provider>(provider: &Provider) -> Result<EntitiesCheckpoint, StageError>
+fn stage_checkpoint<Provider>(
+    provider: &Provider,
+    block: BlockNumber,
+) -> Result<EntitiesCheckpoint, StageError>
 where
-    Provider: PruneCheckpointReader + StaticFileProviderFactory + StatsReader,
+    Provider: BlockBodyIndicesProvider + StaticFileProviderFactory,
 {
-    let pruned_entries = provider
-        .get_prune_checkpoint(PruneSegment::TransactionLookup)?
-        .and_then(|checkpoint| checkpoint.tx_number)
-        // `+1` is needed because `TxNumber` is 0-indexed
-        .map(|tx_number| tx_number + 1)
-        .unwrap_or_default();
     Ok(EntitiesCheckpoint {
-        // If `TransactionHashNumbers` table was pruned, we will have a number of entries in it not
-        // matching the actual number of processed transactions. To fix that, we add the
-        // number of pruned `TransactionHashNumbers` entries.
-        processed: provider.count_entries::<tables::TransactionHashNumbers>()? as u64 +
-            pruned_entries,
+        // Every transaction up to the checkpoint block is either indexed or pruned. Count them from
+        // the block body indices, because on storage v2 `TransactionHashNumbers` lives in
+        // `RocksDB` and its MDBX table stays empty.
+        processed: provider.next_tx_num_after_block(block)?,
         // Count only static files entries. If we count the database entries too, we may have
         // duplicates. We're sure that the static files have all entries that database has,
         // because we run the `StaticFileProducer` before starting the pipeline.
@@ -291,7 +287,6 @@ mod tests {
     use reth_testing_utils::generators::{
         self, random_block, random_block_range, BlockParams, BlockRangeParams,
     };
-    use std::ops::Sub;
 
     // Implement stage test suite.
     stage_test_suite_ext!(TransactionLookupTestRunner, transaction_lookup);
@@ -348,6 +343,42 @@ mod tests {
         assert!(runner.validate_execution(input, result.ok()).is_ok(), "execution validation");
     }
 
+    #[reth_concurrency::test]
+    fn execute_chunk_holding_last_transaction() {
+        let mut rng = generators::rng();
+        let runner = TransactionLookupTestRunner { chunk_size: 1, ..Default::default() };
+        let input = ExecInput { target: Some(5), checkpoint: None };
+
+        // Block 1 fills a non-final chunk, then block 3's chunk ends with the last transaction.
+        let blocks = (0..=input.target())
+            .map(|number| {
+                let tx_count = Some(if number == 1 || number == 3 { 2 } else { 0 });
+                random_block(&mut rng, number, BlockParams { tx_count, ..Default::default() })
+            })
+            .collect::<Vec<_>>();
+        runner
+            .db
+            .insert_blocks(blocks.iter(), StorageKind::Static)
+            .expect("failed to insert blocks");
+
+        let provider_rw = runner.db.factory.provider_rw().unwrap();
+        let result = runner.stage().execute(&*provider_rw, input);
+        provider_rw.commit().unwrap();
+        assert_matches!(
+            result,
+            Ok(ExecOutput { checkpoint, done: true }) if checkpoint.block_number == input.target()
+        );
+
+        let provider = runner.db.factory.provider().unwrap();
+        let transactions = blocks.iter().flat_map(|block| &block.body().transactions);
+        for (tx_id, transaction) in transactions.enumerate() {
+            assert_eq!(
+                provider.transaction_id(*transaction.tx_hash()).unwrap(),
+                Some(tx_id as u64)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn execute_pruned_transaction_lookup() {
         let (previous_stage, prune_target, stage_progress) = (500, 400, 100);
@@ -395,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_checkpoint_pruned() {
+    fn stage_checkpoint_counts_transactions_up_to_block() {
         let db = TestStageDB::default();
         let mut rng = generators::rng();
 
@@ -406,43 +437,11 @@ mod tests {
         );
         db.insert_blocks(blocks.iter(), StorageKind::Static).expect("insert blocks");
 
-        let max_pruned_block = 30;
         let max_processed_block = 70;
-
-        let mut tx_hash_numbers = Vec::new();
-        let mut tx_hash_number = 0;
-        for block in &blocks[..=max_processed_block] {
-            for transaction in &block.body().transactions {
-                if block.number > max_pruned_block {
-                    tx_hash_numbers.push((*transaction.tx_hash(), tx_hash_number));
-                }
-                tx_hash_number += 1;
-            }
-        }
-        db.insert_tx_hash_numbers(tx_hash_numbers).expect("insert tx hash numbers");
-
-        let provider = db.factory.provider_rw().unwrap();
-        provider
-            .save_prune_checkpoint(
-                PruneSegment::TransactionLookup,
-                PruneCheckpoint {
-                    block_number: Some(max_pruned_block),
-                    tx_number: Some(
-                        blocks[..=max_pruned_block as usize]
-                            .iter()
-                            .map(|block| block.transaction_count() as u64)
-                            .sum::<u64>()
-                            .sub(1), // `TxNumber` is 0-indexed
-                    ),
-                    prune_mode: PruneMode::Full,
-                },
-            )
-            .expect("save stage checkpoint");
-        provider.commit().expect("commit");
 
         let provider = db.factory.database_provider_rw().unwrap();
         assert_eq!(
-            stage_checkpoint(&provider).expect("stage checkpoint"),
+            stage_checkpoint(&provider, max_processed_block as u64).expect("stage checkpoint"),
             EntitiesCheckpoint {
                 processed: blocks[..=max_processed_block]
                     .iter()
@@ -529,9 +528,10 @@ mod tests {
             let end = input.target();
             let mut rng = generators::rng();
 
+            // Seed the checkpoint block too: the stage reads its body indices for progress.
             let blocks = random_block_range(
                 &mut rng,
-                stage_progress + 1..=end,
+                stage_progress..=end,
                 BlockRangeParams { parent: Some(B256::ZERO), tx_count: 0..2, ..Default::default() },
             );
             self.db.insert_blocks(blocks.iter(), StorageKind::Static)?;
@@ -644,6 +644,13 @@ mod tests {
             let result = rx.await.unwrap();
             assert!(result.is_ok(), "stage execution failed: {:?}", result);
 
+            // Progress must count the hashes written to RocksDB.
+            let tx_count = expected_tx_count as u64;
+            assert_eq!(
+                result.unwrap().checkpoint.entities(),
+                Some(EntitiesCheckpoint { processed: tx_count, total: tx_count })
+            );
+
             // Verify MDBX table is empty (data should be in RocksDB)
             let mdbx_count = runner.db.count_entries::<tables::TransactionHashNumbers>().unwrap();
             assert_eq!(
@@ -691,9 +698,19 @@ mod tests {
                     ..Default::default()
                 },
             );
+            // Unwinding to `stage_progress` reads its body indices, so seed it without
+            // transactions.
+            let checkpoint_block = random_block(
+                &mut rng,
+                stage_progress,
+                BlockParams { tx_count: Some(0), ..Default::default() },
+            );
             runner
                 .db
-                .insert_blocks(blocks.iter(), StorageKind::Static)
+                .insert_blocks(
+                    std::iter::once(&checkpoint_block).chain(&blocks),
+                    StorageKind::Static,
+                )
                 .expect("failed to insert blocks");
 
             // Count expected transactions

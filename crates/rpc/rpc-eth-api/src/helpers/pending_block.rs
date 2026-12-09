@@ -113,6 +113,23 @@ pub trait LoadPendingBlock:
         Ok(self.pending_env_builder().pending_env_attributes(parent, None)?)
     }
 
+    /// Returns the EVM environment of the block after `parent`.
+    ///
+    /// `block_overrides` that select its rules, such as the timestamp, are applied before the
+    /// environment is built; callers apply the others to the returned environment.
+    fn next_evm_env_with_overrides(
+        &self,
+        parent: &SealedHeader<ProviderHeader<Self::Provider>>,
+        block_overrides: Option<&BlockOverrides>,
+    ) -> Result<EvmEnvFor<Self::Evm>, Self::Error> {
+        let attributes =
+            self.pending_env_builder().pending_env_attributes(parent, block_overrides)?;
+        self.evm_config()
+            .next_evm_env(parent, &attributes)
+            .map_err(RethError::other)
+            .map_err(Self::Error::from_eth_err)
+    }
+
     /// Returns a [`StateProviderBox`] on a mem-pool built pending block overlaying latest.
     ///
     /// This is used by `state_at_block_id` and, by default, by

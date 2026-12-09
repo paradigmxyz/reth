@@ -4,8 +4,8 @@ pub use alloy_eips::eip7594::BlobTransactionCellSidecar;
 use alloy_eips::{
     eip4844::{env_settings::EnvKzgSettings, BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
     eip7594::{
-        BlobCellMask, BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant, Cell,
-        BYTES_PER_CELL, CELLS_PER_EXT_BLOB,
+        blob_data_cells, BlobCellMask, BlobTransactionSidecarEip7594,
+        BlobTransactionSidecarVariant, Cell,
     },
 };
 use alloy_primitives::{map::FbBuildHasher, TxHash, B256};
@@ -46,9 +46,6 @@ const MAX_COMPUTED_CELL_BLOBS: u32 = 32;
 /// Refill of one blob to compute, ~15 ms of work a second at ~1.9 ms per blob.
 const COMPUTED_CELL_BLOB_REFILL: Duration = Duration::from_millis(125);
 
-/// The first half of the columns, whose cells are the blob itself.
-pub const DATA_COLUMNS: BlobCellMask = BlobCellMask::ALL.first(CELLS_PER_EXT_BLOB / 2);
-
 /// Blob cell availability stored for a transaction.
 ///
 /// Bit `i` corresponds to cell index `i`. The two words are stored least-significant first: index
@@ -73,8 +70,8 @@ impl BlobCellAvailability {
 
     /// Returns a snapshot of the available cells.
     ///
-    /// The two words are loaded independently. Future writers must only add availability bits so
-    /// that a concurrent snapshot can understate availability but never overstate it.
+    /// The two words are loaded independently. After publication, writers only add bits so a
+    /// concurrent snapshot can understate availability but never overstate it.
     pub fn get(&self) -> BlobCellMask {
         let low = self.0[Self::LOW_WORD].load(Ordering::Relaxed) as u128;
         let high = self.0[Self::HIGH_WORD].load(Ordering::Relaxed) as u128;
@@ -88,8 +85,14 @@ impl BlobCellAvailability {
 
     /// Marks every cell as available, once the missing cells were rebuilt.
     pub fn set_full(&self) {
-        self.0[Self::LOW_WORD].store(u64::MAX, Ordering::Relaxed);
-        self.0[Self::HIGH_WORD].store(u64::MAX, Ordering::Relaxed);
+        self.set(BlobCellMask::ALL);
+    }
+
+    // Sets availability before pool publication or after storing cells.
+    pub(crate) fn set(&self, mask: BlobCellMask) {
+        let bits = mask.bits();
+        self.0[Self::LOW_WORD].store(bits as u64, Ordering::Relaxed);
+        self.0[Self::HIGH_WORD].store((bits >> 64) as u64, Ordering::Relaxed);
     }
 }
 
@@ -104,7 +107,7 @@ impl Eq for BlobCellAvailability {}
 /// A blob sidecar paired with its shared cell availability.
 ///
 /// A sidecar fetched as cells keeps them in [`Self::cells`] until validation turns them into a
-/// full sidecar.
+/// full sidecar, or keeps them as they are for a sampler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PooledBlobSidecar {
     sidecar: BlobTransactionSidecarVariant,
@@ -121,8 +124,8 @@ impl PooledBlobSidecar {
         Self { sidecar, availability, cells: None }
     }
 
-    /// Creates a sidecar from fetched cells. Validation rejects it unless they can rebuild the
-    /// blobs, and keeps the full sidecar they rebuild.
+    /// Creates a sidecar from fetched cells. Validation keeps the full sidecar they rebuild, or
+    /// keeps a sampler's cells as they are.
     pub fn from_cells(cells: BlobTransactionCellSidecar) -> Self {
         Self {
             sidecar: cells.without_blobs().into(),
@@ -154,6 +157,11 @@ impl PooledBlobSidecar {
     /// Returns the fetched cells, if this sidecar was created with [`Self::from_cells`].
     pub fn cells(&self) -> Option<&BlobTransactionCellSidecar> {
         self.cells.as_deref()
+    }
+
+    // Takes the fetched cells out, leaving none.
+    pub(crate) const fn take_cells(&mut self) -> Option<Arc<BlobTransactionCellSidecar>> {
+        self.cells.take()
     }
 
     // Replaces the fetched cells with the full sidecar they rebuild, which still needs validation.
@@ -191,9 +199,12 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
     /// Inserts multiple blob sidecars into the store
     fn insert_all(&self, txs: Vec<(B256, PooledBlobSidecar)>) -> Result<(), BlobStoreError>;
 
-    /// Inserts a validated sidecar that keeps only some cells, unless `tx` has a sidecar already.
+    /// Inserts a validated sidecar that keeps only some cells, preserving any full sidecar and
+    /// replacing an earlier sample for the same transaction.
     ///
     /// The default rebuilds the blobs and inserts the full sidecar, so it fails with too few cells.
+    /// A store meant to hold samples must override it, because a sample the store rejects stays
+    /// pooled but is never announced or included.
     fn insert_cells(
         &self,
         tx: B256,
@@ -233,6 +244,16 @@ pub trait BlobStore: fmt::Debug + Send + Sync + 'static {
         tx: B256,
     ) -> Result<Option<BlobTransactionSidecarEip7594>, BlobStoreError> {
         Ok(self.get(tx)?.and_then(|sidecar| sidecar.as_eip7594().map(without_blobs)))
+    }
+
+    /// Returns the stored sample for `tx` with its cells and their column mask.
+    ///
+    /// Returns `None` if no sample is stored. Stores without support for samples use this default.
+    fn get_cell_sidecar(
+        &self,
+        _tx: B256,
+    ) -> Result<Option<BlobTransactionCellSidecar>, BlobStoreError> {
+        Ok(None)
     }
 
     /// Checks if the given transaction hash is in the blob store.
@@ -531,10 +552,10 @@ impl ComputedCells {
         cell_mask: BlobCellMask,
         now: impl FnOnce() -> Instant,
     ) -> Result<Option<Vec<Cell>>, BlobStoreError> {
-        if cell_mask.is_subset_of(DATA_COLUMNS) {
+        if cell_mask.is_subset_of(BlobCellMask::DATA_COLUMNS) {
             let mut cells = Vec::with_capacity(sidecar.blobs.len() * cell_mask.count());
             for blob in &sidecar.blobs {
-                let data = blob.as_chunks::<BYTES_PER_CELL>().0;
+                let data = blob_data_cells(blob);
                 cells.extend(cell_mask.selected_indices().map(|index| Cell::from(data[index])));
             }
             return Ok(Some(cells))
@@ -576,7 +597,7 @@ impl ComputedCells {
 
     /// Whether the cells of `tx` at `cell_mask` are free to serve or fit in the budget.
     pub(crate) fn can_compute(&self, tx: &TxHash, cell_mask: BlobCellMask) -> bool {
-        if cell_mask.is_subset_of(DATA_COLUMNS) {
+        if cell_mask.is_subset_of(BlobCellMask::DATA_COLUMNS) {
             return true
         }
         let cache = self.cache.lock();
@@ -645,7 +666,7 @@ pub struct BlobStoreCleanupStat {
 mod tests {
     use super::*;
     use crate::blobstore::cells::tests::{fixture, subset};
-    use alloy_eips::eip4844::Blob;
+    use alloy_eips::{eip4844::Blob, eip7594::CELLS_PER_EXT_BLOB};
 
     // A store with the sizes it counts for a cell sidecar and for the full sidecar.
     struct TestStore {
@@ -739,7 +760,7 @@ mod tests {
         let all = full.compute_cells().unwrap();
         let computed = ComputedCells::default();
 
-        for mask in [DATA_COLUMNS, BlobCellMask::from_bits(0b1011 << 60)] {
+        for mask in [BlobCellMask::DATA_COLUMNS, BlobCellMask::from_bits(0b1011 << 60)] {
             let expected = mask.matching_cells_from_computed_cells(&all);
             assert_eq!(computed.matching_cells(B256::ZERO, &full, mask).unwrap(), expected);
         }
@@ -805,9 +826,11 @@ mod tests {
         );
         assert_eq!(
             computed
-                .matching_cells_with_clock(uncached, full, DATA_COLUMNS, || before_refill)
+                .matching_cells_with_clock(uncached, full, BlobCellMask::DATA_COLUMNS, || {
+                    before_refill
+                })
                 .unwrap(),
-            all.matching_cells(DATA_COLUMNS)
+            all.matching_cells(BlobCellMask::DATA_COLUMNS)
         );
         assert_eq!(
             computed.matching_cells_with_clock(uncached, full, parity, || refill).unwrap(),
