@@ -794,16 +794,6 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
         self.recover_raw_transaction(tx)
     }
 
-    /// Decodes and recovers raw pooled transactions in order, stopping at the first error.
-    ///
-    /// Uses [`Self::recover_raw_pooled_transaction`] for each transaction.
-    fn recover_raw_pooled_transactions(
-        &self,
-        txs: impl IntoIterator<Item = impl AsRef<[u8]>>,
-    ) -> EthResult<Vec<Recovered<PoolPooledTx<Self::Pool>>>> {
-        txs.into_iter().map(|tx| self.recover_raw_pooled_transaction(tx.as_ref())).collect()
-    }
-
     /// Recovers the sender of a mined transaction, reusing a cached sender when configured.
     ///
     /// Mined transactions can predate EIP-2, so recovery does not reject high-s signatures. A

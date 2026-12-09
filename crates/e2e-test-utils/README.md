@@ -77,6 +77,7 @@ RUST_LOG=info,engine::tree=debug cargo nextest run -p reth-node-ethereum --test 
 | Know the address of the next deployment, resync the nonce | `account.next_contract_address()`, `account.sync_nonce(&provider)` |
 | Send through an alloy provider | `node.rpc_provider_with_wallet(wallet.signer(i))` |
 | Build a blob or EIP-7702 transaction | `TransactionTestContext::tx_with_blobs_bytes`, `set_code_tx_bytes` (nonce 0, see traps) |
+| Build a blob transaction with several blobs, an EIP-7594 sidecar or a given nonce | `TransactionTestContext::eip7594_blob_tx(chain_id, signer, nonce, blobs)` |
 | Put a raw transaction into the pool | `node.rpc.inject_tx(raw)` |
 | **Producing blocks** | |
 | Mine given transactions and get their receipts | `node.mine(txs)`, which fails if the block misses one of them or includes another pool transaction; `mine_including(txs)` allows other pool transactions |
