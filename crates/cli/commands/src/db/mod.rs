@@ -4,9 +4,7 @@ use reth_chainspec::{EthChainSpec, EthereumHardforks};
 use reth_cli::chainspec::ChainSpecParser;
 use reth_cli_runner::CliContext;
 use reth_db::version::{get_db_version, DatabaseVersionError, DB_VERSION};
-use reth_db_api::{PackedAccountsTrie, PackedStoragesTrie, TableViewer, Tables};
 use reth_db_common::DbTool;
-use reth_storage_api::StorageSettingsCache;
 use std::{
     io::{self, Write},
     sync::Arc,
@@ -263,20 +261,6 @@ impl<C: ChainSpecParser> Command<C> {
     /// Returns the underlying chain being used to run this command
     pub fn chain_spec(&self) -> Option<&Arc<C::ChainSpec>> {
         Some(&self.env.chain)
-    }
-}
-
-/// Visits an MDBX table using the trie encoding for the database's storage layout.
-fn view_mdbx_table<V: TableViewer<()>>(
-    table: Tables,
-    settings: &impl StorageSettingsCache,
-    viewer: &V,
-) -> Result<(), V::Error> {
-    let is_v2 = || settings.cached_storage_settings().is_v2();
-    match table {
-        Tables::AccountsTrie if is_v2() => viewer.view::<PackedAccountsTrie>(),
-        Tables::StoragesTrie if is_v2() => viewer.view_dupsort::<PackedStoragesTrie>(),
-        _ => table.view(viewer),
     }
 }
 

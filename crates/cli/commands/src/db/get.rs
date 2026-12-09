@@ -134,7 +134,7 @@ impl Command {
         match self.subcommand {
             Subcommand::Mdbx { table, key, subkey, end_key, end_subkey, raw } => {
                 let viewer = GetValueViewer { tool, key, subkey, end_key, end_subkey, raw };
-                super::view_mdbx_table(table, &tool.provider_factory, &viewer)?;
+                tool.view_table(table, &viewer)?;
             }
             Subcommand::Rocksdb { table, key, block, storage_key, all_shards, raw } => {
                 get_rocksdb(tool, table, &key, block, storage_key.as_deref(), all_shards, raw)?;
