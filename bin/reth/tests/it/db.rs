@@ -170,3 +170,23 @@ fn db_drop_clears_rocksdb_history() {
     run("init", "dev", &["--storage.v2=true"]);
     assert_eq!(run("db", "dev", &history), "");
 }
+
+#[test]
+fn db_list_trie_rows_across_storage_layouts() {
+    let dirs = ["--storage.v2=false", "--storage.v2=true"].map(|layout| {
+        let dir = tempfile::tempdir().unwrap();
+        reth_ok(&["init", "--chain", "hoodi", "--datadir", dir.path().to_str().unwrap(), layout]);
+        dir
+    });
+
+    for table in ["StoragesTrie", "AccountsTrie"] {
+        let [legacy, packed] = dirs.each_ref().map(|dir| {
+            let datadir = dir.path().to_str().unwrap();
+            let rows =
+                reth_ok(&["db", "--chain", "hoodi", "--datadir", datadir, "list", table, "--json"]);
+            serde_json::from_str::<Vec<Value>>(&rows).unwrap()
+        });
+        assert!(!legacy.is_empty(), "{table}");
+        assert_eq!(packed, legacy, "{table}");
+    }
+}
