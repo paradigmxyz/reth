@@ -142,7 +142,8 @@ where
         self.peers.iter_mut().for_each(f)
     }
 
-    /// Installs an eth request handler on each peer.
+    /// Installs an eth request handler on each peer. Call it after installing the pools, so the
+    /// handlers serve cells from them.
     pub fn with_request_handlers(mut self) -> Self
     where
         C: BalProvider,
