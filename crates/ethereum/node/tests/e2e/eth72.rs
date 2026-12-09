@@ -15,7 +15,6 @@ use reth_e2e_test_utils::{
 };
 use reth_eth_wire_types::{CellMasks, EthVersion};
 use reth_ethereum_engine_primitives::BlobSidecars;
-use reth_network::transactions::constants::tx_manager::MIN_BLOB_FETCH_PROBABILITY;
 use reth_network_api::{NetworkInfo, Peers};
 use reth_node_ethereum::EthereumNode;
 use reth_transaction_pool::{BlobStore, TransactionPool};
@@ -106,14 +105,7 @@ async fn blob_fetch_probability_controls_what_peers_can_serve() -> eyre::Result<
     reth_tracing::init_test_tracing();
 
     let ((mut nodes, wallet), (mut full_fetcher, _)) = tokio::try_join!(
-        eth72_setup()
-            .with_num_nodes(3)
-            .with_connect_nodes(false)
-            .with_node_config_modifier(|mut config| {
-                config.network.blob_fetch_probability = MIN_BLOB_FETCH_PROBABILITY;
-                config
-            })
-            .build(),
+        eth72_setup().with_num_nodes(3).with_connect_nodes(false).build(),
         eth72_setup()
             .with_node_config_modifier(|mut config| {
                 config.network.blob_fetch_probability = 100;
