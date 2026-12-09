@@ -1,16 +1,13 @@
 //! Eth/72 between reth nodes: blob transactions travel without their blobs and their cells are
 //! fetched, while peers on older versions still exchange them in full.
 
-use crate::utils::poll_until;
-use alloy_consensus::Header;
+use crate::utils::{osaka_provider, poll_until};
 use alloy_eips::{
     eip4844::env_settings::EnvKzgSettings,
     eip7594::{BlobTransactionSidecarEip7594, BlobTransactionSidecarVariant},
 };
 use alloy_primitives::{B256, U256};
-use reth_chainspec::MAINNET;
 use reth_eth_wire::EthVersion;
-use reth_ethereum_primitives::Block;
 use reth_network::{
     test_utils::{PeerConfig, PeerHandle, Testnet},
     PeersInfo,
@@ -24,23 +21,6 @@ use reth_transaction_pool::{
 use std::{sync::Arc, time::Duration};
 use test_case::test_case;
 use tokio::time::timeout;
-
-// A provider whose tip is past Osaka, so the pools accept EIP-7594 sidecars.
-fn osaka_provider() -> MockEthProvider {
-    let provider = MockEthProvider::default().with_genesis_block();
-    let tip = Header {
-        number: 1,
-        parent_hash: MAINNET.genesis_hash(),
-        timestamp: 1_780_000_000,
-        gas_limit: 30_000_000,
-        base_fee_per_gas: Some(7),
-        excess_blob_gas: Some(0),
-        blob_gas_used: Some(0),
-        ..Default::default()
-    };
-    provider.add_block(tip.hash_slow(), Block { header: tip, body: Default::default() });
-    provider
-}
 
 // A blob transaction with `blobs` blobs and its full sidecar, from a funded sender.
 fn funded_blob_tx(
