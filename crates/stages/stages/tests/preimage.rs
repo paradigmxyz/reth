@@ -4,7 +4,7 @@ use alloy_consensus::{
     constants::{EMPTY_WITHDRAWALS, ETH_TO_WEI},
     Header, TxEip1559, TxReceipt,
 };
-use alloy_eips::{eip1559::INITIAL_BASE_FEE, BlockNumHash};
+use alloy_eips::eip1559::INITIAL_BASE_FEE;
 use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_primitives::{bytes, keccak256, Address, Bytes, TxKind, B256, U256};
 use reth_chainspec::{
@@ -15,7 +15,7 @@ use reth_consensus::noop::NoopConsensus;
 use reth_db::tables;
 use reth_db_api::{
     cursor::{DbCursorRO, DbDupCursorRO},
-    transaction::{DbTx, DbTxMut},
+    transaction::DbTx,
 };
 use reth_db_common::init::{init_genesis, init_genesis_with_settings};
 use reth_downloaders::{
@@ -32,12 +32,12 @@ use reth_network_p2p::{
 };
 use reth_primitives_traits::{
     proofs::{calculate_receipt_root, calculate_transaction_root},
-    RecoveredBlock, SealedBlock, StorageEntry,
+    RecoveredBlock, SealedBlock,
 };
 use reth_provider::{
-    metadata::ImportRecovery, test_utils::create_test_provider_factory_with_chain_spec,
-    BlockNumReader, DBProvider, DatabaseProviderFactory, HashedPostStateProvider, HeaderProvider,
-    MetadataWriter, OriginalValuesKnown, StateWriter, StoragePath,
+    test_utils::create_test_provider_factory_with_chain_spec, BlockNumReader, DBProvider,
+    DatabaseProviderFactory, HashedPostStateProvider, HeaderProvider, OriginalValuesKnown,
+    StateWriter, StoragePath,
 };
 use reth_prune_types::PruneModes;
 use reth_stages::{
@@ -68,7 +68,7 @@ const TEST_CREATE2_SALT: B256 = B256::with_last_byte(0x42);
 /// 1. Cross-batch pre-Cancun wipe writes plain slot keys into storage changesets.
 /// 2. The destroyed account's hashed storage is removed.
 /// 3. Preimage DB exists and is usable across multiple stage executions.
-/// 4. Execution keeps the preimage DB until a Cancun state root has been verified.
+/// 4. Post-Cancun execution removes the preimage DB directory.
 ///
 /// Verifies v2 selfdestruct handling across a pre-/post-Cancun boundary.
 ///
@@ -78,14 +78,15 @@ const TEST_CREATE2_SALT: B256 = B256::with_last_byte(0x42);
 /// 2. Run block 2 (pre-Cancun selfdestruct) and assert the account's hashed storage is empty and
 ///    its storage changesets contain all three slots as plain keys with their values before the
 ///    wipe.
-/// 3. Verify the first Cancun root before removing the preimage store on the next execution.
+/// 3. Run block 3 (post-Cancun) and assert `preimage/` is removed, since this auxiliary DB is no
+///    longer needed after Cancun semantics are active.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
-    // Build a 4-block scenario:
+    // Build a 3-block scenario:
     // - block 1/2 are pre-Cancun (selfdestruct still clears storage)
-    // - blocks 3 and 4 are post-Cancun transfers.
+    // - block 3 is post-Cancun (no storage-destroy semantics; preimage DB should be cleaned up)
     let scenario = setup_selfdestruct_scenario()?;
 
     let (pipeline_provider_factory, pipeline_genesis) =
@@ -123,7 +124,6 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
         ],
     )?;
 
-    drop(provider);
     let local_head =
         pipeline_provider_factory.sealed_header(1)?.expect("block 1 header should exist");
     run_pipeline_range(
@@ -146,69 +146,21 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
     assert_destroyed_changeset_entries(&provider, scenario.selfdestruct_contract)?;
     assert_hashed_storage_entries(&provider, scenario.selfdestruct_contract, &[])?;
 
-    drop(provider);
     let third_local_head =
         pipeline_provider_factory.sealed_header(2)?.expect("block 2 header should exist");
     run_pipeline_range(
         pipeline_provider_factory.clone(),
-        create_file_client_from_blocks(scenario.blocks[..3].to_vec()),
+        create_file_client_from_blocks(scenario.blocks),
         third_local_head,
         3..=3,
         3,
     )
     .await?;
 
-    // Execution of the first Cancun block preceded verification of its root.
+    // Phase 3 (post-Cancun): execution path removes the now-unneeded preimage DB directory.
     let provider = pipeline_provider_factory.provider()?;
     assert_eq!(provider.last_block_number()?, 3, "pipeline should sync block 3");
-    assert!(preimage_path.exists(), "preimages must survive until the Cancun root is verified");
-
-    drop(provider);
-    let mut pipeline = run_pipeline_range(
-        pipeline_provider_factory.clone(),
-        create_file_client_from_blocks(scenario.blocks),
-        pipeline_provider_factory.sealed_header(3)?.unwrap(),
-        4..=4,
-        4,
-    )
-    .await?;
-    assert!(!preimage_path.exists(), "the verified Cancun root makes cleanup safe");
-
-    // Import recovery must restore even the slots that are absent at the Cancun tip but made
-    // live again by reverting the selfdestruct.
-    // A snapshot may contain a live slot without any retained plain key.
-    let unknown = B256::repeat_byte(0xff);
-    let provider = pipeline_provider_factory.database_provider_rw()?;
-    let rejected = provider.sealed_header(2)?.unwrap();
-    let record = ImportRecovery {
-        parent: BlockNumHash::new(1, rejected.parent_hash),
-        rejected: rejected.hash(),
-        no_state: false,
-        retained_history: None,
-        replay_error: None,
-    };
-    provider.write_import_recovery(&record)?;
-    provider.tx_ref().put::<tables::HashedStorages>(
-        unknown,
-        StorageEntry { key: unknown, value: U256::from(1) },
-    )?;
-    provider.commit()?;
-    let error = pipeline.resume_import_prefix(record.clone()).await.unwrap_err();
-    assert_eq!(error.to_string(), format!("missing pre-Cancun slot preimage for {unknown} after restoring retained storage history"));
-    let provider = pipeline_provider_factory.database_provider_rw()?;
-    provider.tx_ref().delete::<tables::HashedStorages>(unknown, None)?;
-    provider.commit()?;
-    pipeline.resume_import_prefix(record).await?;
-    assert_preimage_rows(&preimage_path, &expected_slots)?;
-    assert_hashed_storage_entries(
-        &pipeline_provider_factory.provider()?,
-        scenario.selfdestruct_contract,
-        &[
-            (B256::with_last_byte(1), U256::from(0x2a)),
-            (B256::with_last_byte(2), U256::from(0x99)),
-            (GENESIS_SLOT, GENESIS_VALUE.into()),
-        ],
-    )?;
+    assert!(!preimage_path.exists(), "preimage dir should be removed after post-Cancun execution");
 
     Ok(())
 }
@@ -511,15 +463,6 @@ fn setup_selfdestruct_scenario() -> eyre::Result<SelfdestructScenario> {
                 Bytes::new(),
                 TxKind::Call(TEST_SELFDESTRUCT_BENEFICIARY),
                 21_000_u64,
-                U256::ONE,
-            ),
-            (
-                4,
-                48,
-                3,
-                Bytes::new(),
-                TxKind::Call(TEST_SELFDESTRUCT_BENEFICIARY),
-                21_000,
                 U256::ONE,
             ),
         ] {

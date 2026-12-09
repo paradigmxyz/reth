@@ -16,9 +16,9 @@ use reth_primitives_traits::{format_gas_throughput, BlockBody, NodePrimitives};
 use reth_provider::{
     providers::{StaticFileProvider, StaticFileWriter},
     BlockReader, DBProvider, EitherWriter, ExecutionOutcome, HashedPostStateProvider,
-    HeaderProvider, LatestStateProviderRef, OriginalValuesKnown, ProviderError,
-    StageCheckpointReader, StateProvider, StateWriteConfig, StateWriter, StaticFileProviderFactory,
-    StatsReader, StoragePath, StorageSettingsCache, TransactionVariant,
+    HeaderProvider, LatestStateProviderRef, OriginalValuesKnown, ProviderError, StateProvider,
+    StateWriteConfig, StateWriter, StaticFileProviderFactory, StatsReader, StoragePath,
+    StorageSettingsCache, TransactionVariant,
 };
 use reth_stages_api::{
     BlockErrorKind, CheckpointBlockRange, EntitiesCheckpoint, ExecInput, ExecOutput,
@@ -96,8 +96,6 @@ where
     post_unwind_commit_input: Option<Chain<E::Primitives>>,
     /// Handle to communicate with `ExEx` manager.
     exex_manager_handle: ExExManagerHandle<E::Primitives>,
-    /// Range whose slot keys were prepared before the first stage committed its unwind.
-    prepared_unwind: Option<RangeInclusive<BlockNumber>>,
     /// Executor metrics.
     metrics: ExecutorMetrics,
 }
@@ -123,7 +121,6 @@ where
             post_unwind_commit_input: None,
             exex_manager_handle,
             metrics: ExecutorMetrics::default(),
-            prepared_unwind: None,
         }
     }
 
@@ -273,7 +270,6 @@ where
             Primitives: NodePrimitives<BlockHeader: reth_db_api::table::Value>,
         > + StatsReader
         + StateWriter<Receipt = <E::Primitives as NodePrimitives>::Receipt>
-        + StageCheckpointReader
         + StorageSettingsCache
         + StoragePath
         + ChainSpecProvider<ChainSpec: EthereumHardforks>,
@@ -295,7 +291,6 @@ where
 
     /// Execute the stage
     fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError> {
-        self.prepared_unwind = None;
         if input.target_reached() {
             return Ok(ExecOutput::done(input.checkpoint()))
         }
@@ -491,12 +486,8 @@ where
                     exex_state = Some(state.clone());
                 }
                 slot_preimages::inject_plain_wipe_slots(&path, provider, &mut state)?;
-            } else if path.exists() &&
-                let Some(verified) = provider.get_stage_checkpoint(StageId::MerkleExecute)? &&
-                let Some(header) = provider.header_by_number(verified.block_number)? &&
-                provider.chain_spec().is_cancun_active_at_timestamp(header.timestamp())
-            {
-                // A rejected Cancun batch may still need to rewind to pre-Cancun state.
+            } else if path.exists() {
+                // Post-Cancun: no more self-destructs, preimage db is no longer needed.
                 let _ = std::fs::remove_dir_all(&path);
             }
         }
@@ -577,13 +568,7 @@ where
             })
         }
 
-        if input.bad_block.is_none() ||
-            !self.prepared_unwind.as_ref().is_some_and(|range| {
-                *range.start() == input.unwind_to && range.contains(&input.checkpoint.block_number)
-            })
-        {
-            self.validate_unwind(provider, input)?;
-        }
+        reject_cancun_boundary_unwind(provider, input.checkpoint.block_number, input.unwind_to)?;
 
         self.ensure_consistency(provider, input.checkpoint.block_number, Some(unwind_to))?;
 
@@ -628,9 +613,6 @@ where
             StageCheckpoint::new(unwind_to)
         };
 
-        if unwind_to == input.unwind_to {
-            self.prepared_unwind = None;
-        }
         Ok(UnwindOutput { checkpoint })
     }
 
@@ -652,38 +634,18 @@ where
         provider: &Provider,
         input: UnwindInput,
     ) -> Result<(), StageError> {
-        self.prepared_unwind = None;
-        prepare_cancun_unwind(provider, input, false)?;
-        Ok(())
-    }
-
-    fn validate_import_unwind(
-        &mut self,
-        provider: &Provider,
-        input: UnwindInput,
-    ) -> Result<(), StageError> {
-        self.prepared_unwind = None;
-        self.prepared_unwind = prepare_cancun_unwind(provider, input, input.bad_block.is_some())?;
-        Ok(())
+        reject_cancun_boundary_unwind(provider, input.checkpoint.block_number, input.unwind_to)
     }
 }
 
-/// Returns the range prepared for an import unwind across Cancun.
-fn prepare_cancun_unwind<Provider>(
+fn reject_cancun_boundary_unwind<Provider>(
     provider: &Provider,
-    input: UnwindInput,
-    recover_slot_preimages: bool,
-) -> Result<Option<RangeInclusive<BlockNumber>>, StageError>
+    checkpoint_block: u64,
+    unwind_to: u64,
+) -> Result<(), StageError>
 where
-    Provider: DBProvider
-        + HeaderProvider
-        + StaticFileProviderFactory
-        + StoragePath
-        + StorageSettingsCache
-        + ChainSpecProvider<ChainSpec: EthereumHardforks>,
+    Provider: HeaderProvider + ChainSpecProvider<ChainSpec: EthereumHardforks>,
 {
-    let checkpoint_block = input.checkpoint.block_number;
-    let unwind_to = input.unwind_to;
     let checkpoint_header = provider
         .header_by_number(checkpoint_block)?
         .ok_or_else(|| ProviderError::HeaderNotFound(checkpoint_block.into()))?;
@@ -695,12 +657,6 @@ where
     let unwind_to_is_cancun =
         provider.chain_spec().is_cancun_active_at_timestamp(unwind_to_header.timestamp());
     if checkpoint_is_cancun && !unwind_to_is_cancun {
-        if recover_slot_preimages {
-            if provider.cached_storage_settings().use_hashed_state() {
-                slot_preimages::restore_for_unwind(provider, unwind_to, checkpoint_block)?;
-            }
-            return Ok(Some(unwind_to..=checkpoint_block))
-        }
         return Err(StageError::Fatal(
             std::io::Error::other(format!(
                 "execution unwind across Cancun activation boundary is not allowed: checkpoint \
@@ -713,7 +669,7 @@ where
         ))
     }
 
-    Ok(None)
+    Ok(())
 }
 
 fn execution_checkpoint<N>(
@@ -1336,11 +1292,11 @@ mod tests {
         execution_stage.thresholds.max_blocks = Some(1);
         // From block 4, the first batch stays Cancun-active. Reject the final pre-Cancun
         // target on the very first call, before consistency checks or state writes.
-        for (checkpoint, bad_block) in [(2, None), (4, None), (4, Some(4))] {
+        for checkpoint in [2, 4] {
             let input = UnwindInput {
                 checkpoint: StageCheckpoint::new(checkpoint),
                 unwind_to: 1,
-                bad_block,
+                bad_block: None,
             };
             if checkpoint == 4 {
                 assert!(input.unwind_block_range_with_threshold(1).1 >= 2);

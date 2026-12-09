@@ -7,10 +7,10 @@ pub use event::*;
 use futures_util::Future;
 use reth_primitives_traits::constants::BEACON_CONSENSUS_REORG_UNWIND_DEPTH;
 use reth_provider::{
-    metadata::ImportRecovery, providers::ProviderNodeTypes, BlockHashReader, ChainStateBlockReader,
+    providers::ProviderNodeTypes, BlockHashReader, BlockNumReader, ChainStateBlockReader,
     ChainStateBlockWriter, DBProvider, DatabaseProviderFactory, MetadataProvider, MetadataWriter,
-    PipelineUnwind, ProviderError, ProviderFactory, StageCheckpointReader, StageCheckpointWriter,
-    StaticFileProviderFactory, StorageSettingsCache,
+    PipelineUnwind, ProviderError, ProviderFactory, PruneCheckpointReader, StageCheckpointReader,
+    StageCheckpointWriter, StaticFileProviderFactory, StorageSettingsCache,
 };
 use reth_prune::PrunerBuilder;
 use reth_static_file::StaticFileProducer;
@@ -23,7 +23,6 @@ use tokio::sync::watch;
 use tracing::*;
 
 mod builder;
-mod import;
 mod progress;
 mod set;
 
@@ -32,7 +31,6 @@ use crate::{
     StageError, StageExt, UnwindInput,
 };
 pub use builder::*;
-use import::PipelinePass;
 use progress::*;
 use reth_errors::RethResult;
 pub use set::*;
@@ -179,7 +177,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 }
             }
 
-            let result = self.run_backfill().await;
+            let result = self.run_loop().await;
             trace!(target: "sync::pipeline", ?target, ?result, "Pipeline finished");
             (self, result)
         })
@@ -229,7 +227,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     /// the pipeline (for example the `Finish` stage). Or [`ControlFlow::Unwind`] of the stage
     /// that caused the unwind.
     pub async fn run_loop(&mut self) -> Result<ControlFlow, PipelineError> {
-        self.run_loop_until(None, PipelinePass::Sync).await
+        self.run_loop_until(None).await
     }
 
     /// Runs one pipeline pass through `last_stage`, including that stage.
@@ -264,19 +262,16 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             None => {}
         }
 
-        self.run_loop_until(Some(last_stage), PipelinePass::Sync).await
+        self.run_loop_until(Some(last_stage)).await
     }
 
     // Shared stage loop. `last_stage` stops the pass once that stage has been executed.
     async fn run_loop_until(
         &mut self,
         last_stage: Option<StageId>,
-        mut pass: PipelinePass<'_>,
     ) -> Result<ControlFlow, PipelineError> {
-        if !matches!(pass, PipelinePass::Replay { .. }) {
-            self.resume_unwind()?;
-            self.move_to_static_files()?;
-        }
+        self.resume_unwind()?;
+        self.move_to_static_files()?;
 
         let mut previous_stage = None;
         for stage_index in 0..self.stages.len() {
@@ -284,8 +279,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             let stage_id = stage.id();
 
             trace!(target: "sync::pipeline", stage = %stage_id, "Executing stage");
-            let next =
-                self.execute_stage_to_completion(previous_stage, stage_index, &mut pass).await?;
+            let next = self.execute_stage_to_completion(previous_stage, stage_index).await?;
 
             trace!(target: "sync::pipeline", stage = %stage_id, ?next, "Completed stage");
 
@@ -302,7 +296,13 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                 }
             }
 
-            previous_stage = Some(next.block_number().unwrap_or_default());
+            previous_stage = Some(
+                self.provider_factory
+                    .provider()?
+                    .get_stage_checkpoint(stage_id)?
+                    .unwrap_or_default()
+                    .block_number,
+            );
 
             if last_stage == Some(stage_id) {
                 break
@@ -360,43 +360,23 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         bad_block: Option<BlockNumber>,
     ) -> Result<(), PipelineError> {
         self.resume_unwind()?;
-        self.unwind_stages(
-            PipelineUnwind {
-                target: to,
-                stages: self.stages.iter().map(|stage| stage.id().to_string()).collect(),
-                bad_block,
-            },
-            None,
-        )
+        self.unwind_stages(PipelineUnwind {
+            target: to,
+            stages: self.stages.iter().map(|stage| stage.id().to_string()).collect(),
+            bad_block,
+        })
     }
 
     /// Completes a recorded unwind without unwinding stages outside its original scope.
     pub fn resume_unwind(&mut self) -> Result<(), PipelineError> {
         let unwind = self.provider_factory.provider()?.pipeline_unwind()?;
         if let Some(unwind) = unwind {
-            // This intent was validated before it was recorded. Only resume import-specific
-            // work when its owning prefix record is still present.
-            let import = if let Some(bad) = unwind.bad_block {
-                self.provider_factory.import_recovery()?.filter(|record| {
-                    !record.no_state &&
-                        bad.checked_sub(1).is_some_and(|parent| {
-                            (parent == record.parent.number && unwind.target <= parent) ||
-                                (parent < record.parent.number && unwind.target == parent)
-                        })
-                })
-            } else {
-                None
-            };
-            self.unwind_stages(unwind, import.as_ref())?;
+            self.unwind_stages(unwind)?;
         }
         Ok(())
     }
 
-    fn unwind_stages(
-        &mut self,
-        unwind: PipelineUnwind,
-        import: Option<&ImportRecovery>,
-    ) -> Result<(), PipelineError> {
+    fn unwind_stages(&mut self, unwind: PipelineUnwind) -> Result<(), PipelineError> {
         // Validate the entire scope before committing anything. A different pipeline must not
         // silently clear work belonging to a disabled or custom stage.
         for id in &unwind.stages {
@@ -412,7 +392,15 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         }
         let to = unwind.target;
         let bad_block = unwind.bad_block;
-        self.ensure_unwind_history(&unwind, import)?;
+        let (latest_block, prune_modes, checkpoints) = {
+            let provider = self.provider_factory.provider()?;
+            (
+                provider.last_block_number()?,
+                provider.prune_modes_ref().clone(),
+                provider.get_prune_checkpoints()?,
+            )
+        };
+        prune_modes.ensure_unwind_target_unpruned(latest_block, to, &checkpoints)?;
 
         // Legacy Engine: Prevent the static file producer from racing the unwind.
         let _locked_sf_producer = self.static_file_producer.lock();
@@ -425,17 +413,14 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             let stage_id = stage.id();
             if unwind.stages.iter().any(|id| id == stage_id.as_str()) {
                 let checkpoint = provider_rw.get_stage_checkpoint(stage_id)?.unwrap_or_default();
-                if checkpoint.block_number > to {
-                    let input = UnwindInput { checkpoint, unwind_to: to, bad_block };
-                    let result = if import.is_some() {
-                        stage.validate_import_unwind(&provider_rw, input)
-                    } else {
-                        stage.validate_unwind(&provider_rw, input)
-                    };
-                    if let Err(err) = result {
-                        self.event_sender.notify(PipelineEvent::Error { stage_id });
-                        return Err(PipelineError::Stage(StageError::Fatal(Box::new(err))))
-                    }
+                if checkpoint.block_number > to &&
+                    let Err(err) = stage.validate_unwind(
+                        &provider_rw,
+                        UnwindInput { checkpoint, unwind_to: to, bad_block },
+                    )
+                {
+                    self.event_sender.notify(PipelineEvent::Error { stage_id });
+                    return Err(PipelineError::Stage(StageError::Fatal(Box::new(err))))
                 }
             }
         }
@@ -558,20 +543,14 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         &mut self,
         previous_stage: Option<BlockNumber>,
         stage_index: usize,
-        pass: &mut PipelinePass<'_>,
     ) -> Result<ControlFlow, PipelineError> {
-        let return_bad_block = !matches!(pass, PipelinePass::Sync);
-        let max_block = match pass {
-            PipelinePass::Replay { target, .. } => Some(*target),
-            _ => self.max_block,
-        };
         let total_stages = self.stages.len();
 
         let stage_id = self.stage(stage_index).id();
         let mut made_progress = false;
         // A stage can only process blocks the previous stage reached, so the max block only caps
         // the target. Past it, stages that wait for data, such as bodies, would stay pending.
-        let target = match (max_block, previous_stage) {
+        let target = match (self.max_block, previous_stage) {
             (Some(max_block), Some(previous_stage)) => Some(max_block.min(previous_stage)),
             (max_block, previous_stage) => max_block.or(previous_stage),
         };
@@ -580,13 +559,13 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             let prev_checkpoint = self.provider_factory.get_stage_checkpoint(stage_id)?;
 
             let stage_reached_max_block = prev_checkpoint
-                .zip(max_block)
+                .zip(self.max_block)
                 .is_some_and(|(prev_progress, target)| prev_progress.block_number >= target);
             if stage_reached_max_block {
                 warn!(
                     target: "sync::pipeline",
                     stage = %stage_id,
-                    max_block,
+                    max_block = self.max_block,
                     prev_block = prev_checkpoint.map(|progress| progress.block_number),
                     "Stage reached target block, skipping."
                 );
@@ -612,18 +591,14 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
 
             if let Err(err) = self.stage(stage_index).execute_ready(exec_input).await {
                 self.event_sender.notify(PipelineEvent::Error { stage_id });
-                match self.on_stage_error(stage_id, prev_checkpoint, err, return_bad_block)? {
+                match self.on_stage_error(stage_id, prev_checkpoint, err)? {
                     Some(ctrl) => return Ok(ctrl),
                     None => continue,
                 };
             }
 
             let stage_started_at = Instant::now();
-            let mut provider_rw = self.provider_factory.database_provider_rw()?;
-            if return_bad_block && stage_id == StageId::Execution {
-                // A later stage can reject this batch after Execution has committed it.
-                provider_rw.retain_import_outputs(matches!(pass, PipelinePass::Replay { .. }));
-            }
+            let provider_rw = self.provider_factory.database_provider_rw()?;
 
             self.event_sender.notify(PipelineEvent::Run {
                 pipeline_stages_progress: PipelineStagesProgress {
@@ -637,13 +612,6 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
 
             match self.stage(stage_index).execute(&provider_rw, exec_input) {
                 Ok(out @ ExecOutput { checkpoint, done }) => {
-                    if stage_id == StageId::Execution {
-                        pass.record_execution(
-                            &provider_rw,
-                            prev_checkpoint.unwrap_or_default().block_number,
-                            checkpoint.block_number,
-                        )?;
-                    }
                     // Update stage checkpoint.
                     provider_rw.save_stage_checkpoint(stage_id, checkpoint)?;
 
@@ -686,9 +654,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                     drop(provider_rw);
                     self.event_sender.notify(PipelineEvent::Error { stage_id });
 
-                    if let Some(ctrl) =
-                        self.on_stage_error(stage_id, prev_checkpoint, err, return_bad_block)?
-                    {
+                    if let Some(ctrl) = self.on_stage_error(stage_id, prev_checkpoint, err)? {
                         return Ok(ctrl)
                     }
                 }
@@ -701,7 +667,6 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         stage_id: StageId,
         prev_checkpoint: Option<StageCheckpoint>,
         err: StageError,
-        return_bad_block: bool,
     ) -> Result<Option<ControlFlow>, PipelineError> {
         if let StageError::DetachedHead { local_head, header, error } = err {
             warn!(target: "sync::pipeline", stage = %stage_id, ?local_head, ?header, %error, "Stage encountered detached head");
@@ -730,7 +695,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             self.last_detached_head_unwind_target = self.provider_factory.block_hash(unwind_to)?;
             Ok(Some(ControlFlow::Unwind { target: unwind_to, bad_block: local_head }))
         } else if let StageError::Block { block, error } = err {
-            match &error {
+            match error {
                 BlockErrorKind::Validation(validation_error) => {
                     error!(
                         target: "sync::pipeline",
@@ -756,9 +721,6 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                         provider_rw.commit()?;
                     }
                 }
-                BlockErrorKind::Recorded(_) => {
-                    return Err(StageError::Block { block, error }.into())
-                }
                 BlockErrorKind::Execution(execution_error) => {
                     error!(
                         target: "sync::pipeline",
@@ -768,12 +730,6 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                         "Stage encountered an execution error: {execution_error}"
                     );
                 }
-            }
-
-            if return_bad_block &&
-                !matches!(&error, BlockErrorKind::Execution(err) if err.as_internal().is_some())
-            {
-                return Err(StageError::Block { block, error }.into())
             }
 
             // We unwind because of a block error. If the unwind itself fails, we bail entirely;
@@ -1268,7 +1224,6 @@ mod tests {
     ///
     /// The flow is:
     ///
-    /// - A bounded pass returns the rejected block before unwinding.
     /// - Stage A syncs to block 10
     /// - Stage B triggers an unwind, marking block 5 as bad
     /// - Stage B unwinds to its previous progress, block 0 but since it is still at block 0, it is
@@ -1281,26 +1236,23 @@ mod tests {
     async fn run_pipeline_with_unwind() {
         let provider_factory = create_test_provider_factory();
 
-        let invalid_block = || StageError::Block {
-            block: Box::new(random_block_with_parent(
-                &mut generators::rng(),
-                5,
-                Default::default(),
-            )),
-            error: BlockErrorKind::Validation(ConsensusError::BaseFeeMissing),
-        };
-
         let mut pipeline = Pipeline::<MockNodeTypesWithDB>::builder()
             .add_stage(
                 TestStage::new(StageId::Other("A"))
-                    .add_exec(Err(invalid_block()))
                     .add_exec(Ok(ExecOutput::done(StageCheckpoint::new(10))))
                     .add_unwind(Ok(UnwindOutput { checkpoint: StageCheckpoint::new(0) }))
                     .add_exec(Ok(ExecOutput::done(StageCheckpoint::new(10)))),
             )
             .add_stage(
                 TestStage::new(StageId::Other("B"))
-                    .add_exec(Err(invalid_block()))
+                    .add_exec(Err(StageError::Block {
+                        block: Box::new(random_block_with_parent(
+                            &mut generators::rng(),
+                            5,
+                            Default::default(),
+                        )),
+                        error: BlockErrorKind::Validation(ConsensusError::BaseFeeMissing),
+                    }))
                     .add_unwind(Ok(UnwindOutput { checkpoint: StageCheckpoint::new(0) }))
                     .add_exec(Ok(ExecOutput::done(StageCheckpoint::new(10)))),
             )
@@ -1309,13 +1261,6 @@ mod tests {
                 provider_factory.clone(),
                 StaticFileProducer::new(provider_factory.clone(), PruneModes::default()),
             );
-        assert_matches!(
-            pipeline.run_loop_until(None, PipelinePass::Import(&mut None)).await,
-            Err(PipelineError::Stage(StageError::Block {
-                block, error: BlockErrorKind::Validation(ConsensusError::BaseFeeMissing),
-            })) if block.block.number == 5
-        );
-
         let events = pipeline.events();
 
         // Run pipeline
@@ -1463,7 +1408,7 @@ mod tests {
                 error: Box::new(ConsensusError::BaseFeeMissing),
             };
 
-            let flow = pipeline.on_stage_error(StageId::Headers, None, error, false).unwrap();
+            let flow = pipeline.on_stage_error(StageId::Headers, None, error).unwrap();
 
             assert_eq!(
                 flow,

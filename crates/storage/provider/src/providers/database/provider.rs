@@ -255,16 +255,6 @@ impl<TX, N: NodeTypes> DatabaseProvider<TX, N> {
         &self.prune_modes
     }
 
-    /// Keeps import changesets available for unwind. During replay, the downloaded header tip
-    /// can include a rejected suffix, so it must not trigger receipt pruning on write.
-    pub const fn retain_import_outputs(&mut self, replay: bool) {
-        if replay {
-            self.minimum_pruning_distance = u64::MAX;
-        }
-        self.prune_modes.account_history = None;
-        self.prune_modes.storage_history = None;
-    }
-
     /// Sets the minimum pruning distance.
     pub const fn with_minimum_pruning_distance(mut self, distance: u64) -> Self {
         self.minimum_pruning_distance = distance;

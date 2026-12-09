@@ -1,10 +1,7 @@
 //! Storage metadata models.
 
 use alloc::{string::String, vec::Vec};
-use alloy_eips::{eip1898::BlockWithParent, BlockNumHash};
-use alloy_primitives::B256;
 use reth_codecs::{add_arbitrary_tests, Compact};
-use reth_stages_types::CheckpointBlockRange;
 use serde::{Deserialize, Serialize};
 
 /// Storage configuration settings for this node.
@@ -114,32 +111,4 @@ pub struct PipelineUnwind {
     pub stages: Vec<String>,
     /// Invalid block that caused the unwind, if any.
     pub bad_block: Option<u64>,
-}
-
-/// A rejected file import whose downloaded ancestors still need verification.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ImportRecovery {
-    /// Last candidate block before the rejection.
-    pub parent: BlockNumHash,
-    /// Hash of the header rejected during import.
-    pub rejected: B256,
-    /// Whether the original import skipped state-dependent stages.
-    pub no_state: bool,
-    /// Blocks whose Execution writes retained both account and storage changesets in this chunk.
-    /// An absent range gives recovery no exemption from configured history distances.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retained_history: Option<CheckpointBlockRange>,
-    /// Reason replay stopped early, preserved until the final unwind and migration complete.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub replay_error: Option<String>,
-}
-
-impl ImportRecovery {
-    /// Identifies the rejected block even after its header has been unwound.
-    pub const fn rejected_block(&self) -> BlockWithParent {
-        BlockWithParent::new(
-            self.parent.hash,
-            BlockNumHash::new(self.parent.number + 1, self.rejected),
-        )
-    }
 }

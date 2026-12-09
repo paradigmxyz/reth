@@ -1,7 +1,6 @@
 use alloy_genesis::Genesis;
 use alloy_primitives::{keccak256, map::HashSet, B256};
 use eyre::Context;
-use itertools::Itertools;
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_concurrency::sync::rayon::prelude::ParallelSliceMut;
 use reth_db::tables;
@@ -12,11 +11,8 @@ use reth_db_api::{
 use reth_libmdbx::{
     DatabaseFlags, Environment, EnvironmentFlags, Geometry, Mode, SyncMode, WriteFlags, RO,
 };
-use reth_provider::{
-    DBProvider, ExecutionOutcome, ProviderError, StaticFileProviderFactory, StoragePath,
-};
+use reth_provider::{DBProvider, ExecutionOutcome};
 use reth_stages_api::StageError;
-use reth_static_file_types::StaticFileSegment;
 use reth_trie::bundle_state::{AccountRevert, RevertToSlot};
 use std::path::Path;
 use tracing::trace;
@@ -223,57 +219,6 @@ pub(super) fn inject_plain_wipe_slots<P: DBProvider + ChainSpecProvider, R>(
         }
     }
 
-    Ok(())
-}
-
-/// Rebuilds the preimage store from genesis and retained changesets, including slots a later
-/// unwind could make live again. A snapshot may have introduced slots outside that history:
-/// verify coverage of the current hashed state before allowing any stage to unwind.
-pub(super) fn restore_for_unwind<P>(provider: &P, target: u64, tip: u64) -> Result<(), StageError>
-where
-    P: DBProvider + ChainSpecProvider + StaticFileProviderFactory + StoragePath,
-{
-    const SLOTS_PER_BATCH: usize = 8192;
-    let files = provider.static_file_provider();
-    // Changeset readers return empty rows for an absent jar. Every block being reverted must
-    // actually be covered, including blocks whose changeset is empty.
-    for segment in [StaticFileSegment::AccountChangeSets, StaticFileSegment::StorageChangeSets] {
-        let mut block = tip;
-        while block > target {
-            let file = files.get_segment_provider_for_block(segment, block, None)?;
-            let range = file
-                .user_header()
-                .block_range()
-                .filter(|range| range.contains(block))
-                .ok_or(ProviderError::MissingStaticFileBlock(segment, block))?;
-            block = range.start().saturating_sub(1);
-        }
-    }
-    let store = SlotPreimages::open_with_genesis(
-        &provider.storage_path().join("preimage"),
-        Some(provider.chain_spec().genesis()),
-    )
-    .map_err(fatal)?;
-    if let Some(first) = files.get_lowest_range_start(StaticFileSegment::StorageChangeSets) {
-        for chunk in &files.walk_storage_changeset_range(first..=tip).chunks(SLOTS_PER_BATCH) {
-            let mut entries = chunk
-                .map_ok(|(_, entry)| (keccak256(entry.key), entry.key))
-                .collect::<Result<Vec<_>, _>>()?;
-            entries.par_sort_unstable_by_key(|(hash, _)| *hash);
-            store.insert_preimages(&entries).map_err(fatal)?;
-        }
-    }
-    let reader = store.reader().map_err(fatal)?;
-    let mut cursor = provider.tx_ref().cursor_dup_read::<tables::HashedStorages>()?;
-    for row in cursor.walk(None)? {
-        let (_, slot) = row?;
-        if !reader.get(&slot.key).map_err(fatal)?.is_some_and(|key| keccak256(key) == slot.key) {
-            return Err(fatal(format!(
-                "missing pre-Cancun slot preimage for {} after restoring retained storage history",
-                slot.key
-            )))
-        }
-    }
     Ok(())
 }
 

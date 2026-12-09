@@ -4,19 +4,19 @@ use alloy_node_bindings::Reth;
 use alloy_primitives::{Address, U256};
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_rpc_types_eth::TransactionRequest;
+use reth_db::{
+    mdbx::DatabaseArguments, open_db, tables::StageCheckpoints, transaction::DbTx, Database,
+};
 use reth_ethereum_cli::chainspec::chain_value_parser;
 use reth_ethereum_primitives::Block;
 use std::{fs, path::Path, process::Command};
 
 mod db;
 mod download;
-mod import;
 
 const RETH: &str = env!("CARGO_BIN_EXE_reth");
-const GENESIS: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../crates/rpc/rpc-e2e-tests/testdata/rpc-compat/genesis.json"
-);
+const IMPORT_FIXTURE: &str =
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/rpc/rpc-e2e-tests/testdata/rpc-compat");
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -177,11 +177,13 @@ fn import_help() {
 
 #[test]
 fn import_multiple_files_after_lookup_checkpoint_rewind() {
-    let chain = GENESIS;
+    let fixture = Path::new(IMPORT_FIXTURE);
+    let genesis = fixture.join("genesis.json");
+    let chain = genesis.to_str().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let datadir = dir.path().to_str().unwrap();
 
-    let blocks = fs::read(Path::new(chain).with_file_name("chain.rlp")).unwrap();
+    let blocks = fs::read(fixture.join("chain.rlp")).unwrap();
     let mut remaining = blocks.as_slice();
     let mut write_next = |name, count| {
         let start = remaining;
@@ -219,6 +221,103 @@ fn import_multiple_files_after_lookup_checkpoint_rewind() {
     );
     let (_, counts) = output.trim_end().rsplit_once("Import complete. Total: ").unwrap();
     assert_eq!(counts, "22/22 blocks, 75/75 transactions");
+}
+
+fn write_import_blocks(datadir: &Path, count: usize, mut edit: impl FnMut(&mut Block)) {
+    let blocks = fs::read(Path::new(IMPORT_FIXTURE).join("chain.rlp")).unwrap();
+    let mut remaining = blocks.as_slice();
+    let mut encoded = Vec::new();
+    let mut parent = None;
+    for _ in 0..count {
+        let mut block = Block::decode_sealed(&mut remaining).unwrap().into_inner();
+        if let Some(hash) = parent {
+            block.header.parent_hash = hash;
+        }
+        edit(&mut block);
+        parent = Some(block.header.hash_slow());
+        Block::rlp_encode_from_parts(&block.header, &block.body, &mut encoded);
+    }
+    fs::write(datadir.join("blocks.rlp"), encoded).unwrap();
+}
+
+fn assert_import_prefix(datadir: &Path, height: u64, counts: &str) {
+    let stdout = reth_ok(&[
+        "import",
+        "--chain",
+        Path::new(IMPORT_FIXTURE).join("genesis.json").to_str().unwrap(),
+        "--datadir",
+        datadir.to_str().unwrap(),
+        "--color=never",
+        "--log.stdout.filter=reth::cli=info",
+        datadir.join("blocks.rlp").to_str().unwrap(),
+        // The importer must stop before opening the next file.
+        datadir.join("missing.rlp").to_str().unwrap(),
+    ]);
+    assert_eq!(stdout.trim_end().rsplit_once("Import complete. Total: ").unwrap().1, counts);
+
+    let db = open_db(datadir.join("db"), DatabaseArguments::test()).unwrap();
+    let tx = db.tx().unwrap();
+    for stage in ["Headers", "Execution", "MerkleExecute", "Finish"] {
+        assert_eq!(
+            tx.get::<StageCheckpoints>(stage.into()).unwrap().unwrap().block_number,
+            height,
+            "{stage}"
+        );
+    }
+}
+
+#[test]
+fn import_retains_valid_prefix_on_execution_error() {
+    for (bad, counts) in
+        [(20, "19/21 blocks, 64/71 transactions"), (19, "18/21 blocks, 61/71 transactions")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        if bad == 19 {
+            // Execution has already committed the rejected block's parent. Finish still lags.
+            fs::write(dir.path().join("reth.toml"), "[stages.execution]\nmax_blocks = 1\n")
+                .unwrap();
+        }
+        write_import_blocks(dir.path(), 21, |block| {
+            if block.header.number == bad {
+                block.header.receipts_root[0] ^= 1;
+            }
+        });
+        assert_import_prefix(dir.path(), bad - 1, counts);
+    }
+}
+
+#[test]
+fn import_retains_valid_prefix_on_bad_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    write_import_blocks(dir.path(), 20, |block| {
+        if block.header.number >= 19 {
+            block.header.state_root[0] ^= 1;
+        }
+    });
+    assert_import_prefix(dir.path(), 18, "18/20 blocks, 61/68 transactions");
+}
+
+#[test]
+fn import_unwind_below_current_chunk() {
+    let dir = tempfile::tempdir().unwrap();
+    write_import_blocks(dir.path(), 19, |_| {});
+    reth_ok(&[
+        "import",
+        "--chain",
+        Path::new(IMPORT_FIXTURE).join("genesis.json").to_str().unwrap(),
+        "--datadir",
+        dir.path().to_str().unwrap(),
+        "--no-state",
+        dir.path().join("blocks.rlp").to_str().unwrap(),
+    ]);
+
+    // Only block 20 enters the next chunk. After unwinding to genesis, it cannot replay 1–19.
+    write_import_blocks(dir.path(), 20, |block| {
+        if block.header.number == 20 {
+            block.header.state_root[0] ^= 1;
+        }
+    });
+    assert_import_prefix(dir.path(), 0, "0/1 blocks, 0/4 transactions");
 }
 
 #[test]
