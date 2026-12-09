@@ -185,6 +185,7 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
         rejected: rejected.hash(),
         no_state: false,
         retained_history: None,
+        replay_error: None,
     };
     provider.write_import_recovery(&record)?;
     provider.tx_ref().put::<tables::HashedStorages>(
@@ -192,7 +193,7 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
         StorageEntry { key: unknown, value: U256::from(1) },
     )?;
     provider.commit()?;
-    let error = pipeline.resume_import_prefix(record).await.unwrap_err();
+    let error = pipeline.resume_import_prefix(record.clone()).await.unwrap_err();
     assert_eq!(error.to_string(), format!("missing pre-Cancun slot preimage for {unknown} after restoring retained storage history"));
     let provider = pipeline_provider_factory.database_provider_rw()?;
     provider.tx_ref().delete::<tables::HashedStorages>(unknown, None)?;

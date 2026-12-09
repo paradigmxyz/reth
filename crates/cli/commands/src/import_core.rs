@@ -163,10 +163,12 @@ where
             "Importing chain file chunk"
         );
 
-        let Some(tip) = file_client.tip_header().map(|header| header.num_hash()) else {
+        if file_client.headers_len() == 0 {
             debug!(target: "reth::import", "Skipping chain file chunk without valid blocks");
-            continue
-        };
+            continue;
+        }
+
+        let tip = file_client.tip().ok_or(eyre::eyre!("file client has no tip"))?;
         info!(target: "reth::import", "Chain file chunk read");
 
         total_decoded_blocks += file_client.headers_len();
@@ -175,7 +177,7 @@ where
         let (mut pipeline, events) = build_pipeline(file_client, import_config.no_state)?;
 
         // override the tip
-        pipeline.set_tip(tip.hash);
+        pipeline.set_tip(tip);
         debug!(target: "reth::import", ?tip, "Tip manually set");
 
         let latest_block_number =
@@ -197,7 +199,7 @@ where
             }
         } else {
             let result = tokio::select! {
-                res = pipeline.import_chunk() => res?,
+                res = pipeline.import_chunk() => res,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
@@ -205,7 +207,7 @@ where
             };
 
             match result {
-                ControlFlow::Unwind { target, bad_block } => {
+                Ok(ControlFlow::Unwind { target, bad_block }) => {
                     // An invalid block was encountered; stop at last valid block
                     let bad = bad_block.block.number;
                     warn!(
@@ -217,11 +219,15 @@ where
                     stopped_at = Some((bad, target));
                     break;
                 }
-                ControlFlow::Continue { block_number } => {
+                Ok(ControlFlow::Continue { block_number }) => {
                     debug!(target: "reth::import", block_number, "Pipeline chunk completed");
                 }
-                ControlFlow::NoProgress { block_number } => {
+                Ok(ControlFlow::NoProgress { block_number }) => {
                     debug!(target: "reth::import", ?block_number, "Pipeline made no progress");
+                }
+                Err(e) => {
+                    // Propagate other pipeline errors
+                    return Err(e.into());
                 }
             }
         }

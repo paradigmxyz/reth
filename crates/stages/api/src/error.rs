@@ -20,6 +20,9 @@ pub enum BlockErrorKind {
     /// The block encountered an execution error.
     #[error("execution error: {0}")]
     Execution(#[from] BlockExecutionError),
+    /// Diagnostic from prefix verification completed by an interrupted import.
+    #[error("{0}")]
+    Recorded(String),
 }
 
 impl BlockErrorKind {

@@ -143,23 +143,6 @@ impl PruneModes {
         target_block: u64,
         checkpoints: &[(PruneSegment, PruneCheckpoint)],
     ) -> Result<(), UnwindTargetPrunedError> {
-        self.ensure_unwind_target_with_retained_history(
-            latest_block,
-            target_block,
-            checkpoints,
-            false,
-        )
-    }
-
-    /// Checks an unwind where the caller can prove that execution retained every changeset
-    /// above `target_block` through `latest_block`. Recorded pruning still takes precedence.
-    pub fn ensure_unwind_target_with_retained_history(
-        &self,
-        latest_block: u64,
-        target_block: u64,
-        checkpoints: &[(PruneSegment, PruneCheckpoint)],
-        retained: bool,
-    ) -> Result<(), UnwindTargetPrunedError> {
         let distance = latest_block.saturating_sub(target_block);
         for (prune_mode, history_type, checkpoint) in &[
             (
@@ -173,20 +156,24 @@ impl PruneModes {
                 checkpoints.iter().find(|(segment, _)| segment.is_storage_history()),
             ),
         ] {
-            // Execution may omit changesets without a prune checkpoint unless the
-            // importer explicitly retained the entire interval.
-            if let Some(PruneMode::Distance(limit)) = prune_mode &&
-                distance > *limit &&
-                checkpoint.map_or(!retained, |(_, cp)| {
-                    cp.block_number.is_none_or(|height| height >= target_block)
-                })
-            {
-                return Err(UnwindTargetPrunedError::TargetBeyondHistoryLimit {
-                    latest_block,
-                    target_block,
-                    history_type: history_type.clone(),
-                    limit: *limit,
-                })
+            if let Some(PruneMode::Distance(limit)) = prune_mode {
+                // check if distance exceeds the configured limit
+                if distance > *limit {
+                    // but only if we haven't pruned the target yet, if we don't have a checkpoint
+                    // yet, it's fully unpruned yet
+                    let pruned_height = checkpoint
+                        .and_then(|checkpoint| checkpoint.1.block_number)
+                        .unwrap_or(latest_block);
+                    if pruned_height >= target_block {
+                        // we've pruned the target block already and can't unwind past it
+                        return Err(UnwindTargetPrunedError::TargetBeyondHistoryLimit {
+                            latest_block,
+                            target_block,
+                            history_type: history_type.clone(),
+                            limit: *limit,
+                        })
+                    }
+                }
             }
 
             // History pruned through a block can't be reverted below it, whatever the mode.
@@ -298,36 +285,6 @@ mod tests {
         for prune_modes in [before, PruneModes::default()] {
             assert!(prune_modes.ensure_unwind_target_unpruned(1000, 100, &checkpoints).is_err());
             assert!(prune_modes.ensure_unwind_target_unpruned(1000, 499, &checkpoints).is_ok());
-        }
-    }
-
-    #[test]
-    fn retained_history_respects_pruning_checkpoints() {
-        let modes = PruneModes {
-            account_history: Some(PruneMode::Distance(2)),
-            storage_history: Some(PruneMode::Distance(2)),
-            ..Default::default()
-        };
-        for segment in [PruneSegment::AccountHistory, PruneSegment::StorageHistory] {
-            for height in [None, Some(1), Some(2)] {
-                let checkpoints = [(
-                    segment,
-                    PruneCheckpoint {
-                        block_number: height,
-                        tx_number: None,
-                        prune_mode: PruneMode::Distance(2),
-                    },
-                )];
-                assert_matches!(
-                    modes.ensure_unwind_target_with_retained_history(4, 1, &checkpoints, true),
-                    Err(UnwindTargetPrunedError::TargetBeyondHistoryLimit {
-                        latest_block: 4,
-                        target_block: 1,
-                        limit: 2,
-                        ..
-                    })
-                );
-            }
         }
     }
 
