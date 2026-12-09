@@ -13,7 +13,7 @@ use crate::transactions::constants::{
     },
     tx_manager::{
         DEFAULT_MAX_BYTE_SIZE_PENDING_POOL_IMPORTS, DEFAULT_MAX_COUNT_PENDING_POOL_IMPORTS,
-        DEFAULT_TX_MANAGER_CHANNEL_MEMORY_LIMIT_BYTES,
+        DEFAULT_TX_MANAGER_CHANNEL_MEMORY_LIMIT_BYTES, MIN_BLOB_FETCH_PROBABILITY,
     },
 };
 use alloy_eips::eip2718::IsTyped2718;
@@ -51,6 +51,15 @@ pub struct TransactionsManagerConfig {
     /// When the budget is exhausted, new events are dropped.
     #[cfg_attr(feature = "serde", serde(default = "default_tx_channel_memory_limit_bytes"))]
     pub tx_channel_memory_limit_bytes: usize,
+    /// Probability, in percent, of fetching an eth/72 blob transaction in full rather than
+    /// sampling it, at least [`MIN_BLOB_FETCH_PROBABILITY`].
+    #[cfg_attr(feature = "serde", serde(default = "default_blob_fetch_probability"))]
+    pub blob_fetch_probability: u8,
+}
+
+#[cfg(feature = "serde")]
+const fn default_blob_fetch_probability() -> u8 {
+    MIN_BLOB_FETCH_PROBABILITY
 }
 
 #[cfg(feature = "serde")]
@@ -78,6 +87,7 @@ impl Default for TransactionsManagerConfig {
             propagation_mode: TransactionPropagationMode::default(),
             ingress_policy: TransactionIngressPolicy::default(),
             tx_channel_memory_limit_bytes: DEFAULT_TX_MANAGER_CHANNEL_MEMORY_LIMIT_BYTES,
+            blob_fetch_probability: MIN_BLOB_FETCH_PROBABILITY,
         }
     }
 }

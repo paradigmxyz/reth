@@ -24,12 +24,26 @@ impl ProofV2Target {
         Self { key_nibbles, parent: ProofV2TargetParent::NONE }
     }
 
-    /// Returns the key the target was initialized with.
+    /// Returns the target path padded on the right with zeros to a full hashed key.
     pub fn key(&self) -> B256 {
-        B256::from_slice(&self.key_nibbles.pack())
+        let mut bytes = [0; 32];
+        self.key_nibbles.pack_to(&mut bytes);
+        B256::from(bytes)
+    }
+
+    /// Targets nodes on the path up to and including `path`, without retaining descendants.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the path is longer than a full hashed key (64 nibbles).
+    pub fn from_path(path: Nibbles) -> Self {
+        assert!(path.len() <= 64, "proof target path exceeds a hashed key");
+        Self { key_nibbles: path, parent: ProofV2TargetParent::NONE }
     }
 
     /// Sets the already-revealed parent branch of this target.
+    ///
+    /// A known parent's path must be shorter than this target's path.
     pub const fn with_parent(mut self, parent: ProofV2TargetParent) -> Self {
         self.parent = parent;
         self
@@ -387,5 +401,18 @@ mod tests {
         assert_eq!(targets.storage_targets.len(), 1);
         assert!(targets.storage_targets.contains_key(&keccak256(retained)));
         assert_eq!(count, 1);
+    }
+    #[test]
+    fn proof_target_path_preserves_length_and_pads_key() {
+        let key = B256::repeat_byte(0xab);
+        let full_path = Nibbles::unpack(key);
+        for len in [0, 1, 2, 63, 64] {
+            let path = full_path.slice(..len);
+            let target = ProofV2Target::from_path(path);
+            assert_eq!(target.key_nibbles, path);
+            assert_eq!(target.parent, ProofV2TargetParent::NONE);
+            assert_eq!(target.key(), B256::right_padding_from(&path.pack()));
+        }
+        assert_eq!(ProofV2Target::new(key).key(), key);
     }
 }
