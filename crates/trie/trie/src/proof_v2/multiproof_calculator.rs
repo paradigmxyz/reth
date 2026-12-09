@@ -5,9 +5,10 @@ use crate::{
     hashed_cursor::{HashedCursorFactory, HashedStorageCursor},
     prefix_set::{PrefixSet, TriePrefixSets},
     trie_cursor::{TrieCursorFactory, TrieStorageCursor},
-    DecodedMultiProofV2, MultiProofTargetsV2,
+    AccountProof, DecodedMultiProofV2, MultiProofTargetsV2, ProofV2Target, StorageMultiProof,
+    EMPTY_ROOT_HASH,
 };
-use alloy_primitives::{map::B256Map, B256, U256};
+use alloy_primitives::{keccak256, map::B256Map, Address, B256, U256};
 use alloy_rlp::Encodable;
 use reth_concurrency::sync::parking_lot::Mutex;
 use reth_execution_errors::StateProofError;
@@ -130,6 +131,69 @@ impl<'a, T: TrieCursorFactory + 'a, H: HashedCursorFactory + 'a> MultiProofCalcu
                 };
                 proof.storage_proofs.insert(hashed_address, nodes);
             }
+        }
+        Ok(proof)
+    }
+
+    /// Generates an account proof and the requested unhashed storage slot proofs.
+    pub fn account_proof(
+        &mut self,
+        address: Address,
+        slots: &[B256],
+    ) -> Result<AccountProof, StateProofError> {
+        let hashed_address = keccak256(address);
+        let targets = MultiProofTargetsV2 {
+            account_targets: vec![ProofV2Target::new(hashed_address)],
+            storage_targets: if slots.is_empty() {
+                B256Map::default()
+            } else {
+                B256Map::from_iter([(
+                    hashed_address,
+                    slots.iter().map(|slot| ProofV2Target::new(keccak256(slot))).collect(),
+                )])
+            },
+        };
+        Ok(self.multiproof(targets)?.account_proof(address, slots)?)
+    }
+
+    /// Generates an encoded storage multiproof for hashed slot targets, including its root.
+    /// An empty target list requests only the storage root.
+    pub fn storage_multiproof(
+        &mut self,
+        hashed_address: B256,
+        targets: impl IntoIterator<Item = B256>,
+    ) -> Result<StorageMultiProof, StateProofError> {
+        let mut proof = self.multiproof(MultiProofTargetsV2 {
+            account_targets: Vec::new(),
+            storage_targets: B256Map::from_iter([(
+                hashed_address,
+                targets.into_iter().map(ProofV2Target::new).collect(),
+            )]),
+        })?;
+        let nodes = proof.storage_proofs.remove(&hashed_address).unwrap_or_default();
+        let mut proof = StorageMultiProof {
+            root: EMPTY_ROOT_HASH,
+            subtree: Default::default(),
+            branch_node_masks: Default::default(),
+        };
+        let mut root = None;
+        for node in nodes {
+            let encoded = alloy_rlp::encode(&node.node);
+            if node.path.is_empty() {
+                root = Some(keccak256(&encoded));
+            }
+            if let Some(masks) = node.masks {
+                proof.branch_node_masks.insert(node.path, masks);
+            }
+            proof.subtree.insert(node.path, encoded.into());
+        }
+        proof.root = root.ok_or_else(|| {
+            StateProofError::TrieInconsistency(
+                "storage multiproof returned no root node".to_string(),
+            )
+        })?;
+        if proof.root == EMPTY_ROOT_HASH {
+            return Ok(StorageMultiProof::empty())
         }
         Ok(proof)
     }

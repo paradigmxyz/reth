@@ -14,6 +14,7 @@ use crate::{
 use alloy_consensus::{transaction::TransactionMeta, BlockHeader};
 use alloy_eips::{BlockHashOrNumber, BlockId, BlockNumHash, BlockNumberOrTag};
 use alloy_primitives::{Address, BlockHash, BlockNumber, Bytes, TxHash, TxNumber, B256};
+use itertools::Itertools;
 use reth_chain_state::{
     CanonicalInMemoryState, ExecutedBlock, ForkChoiceNotifications, ForkChoiceSubscriptions,
     PersistedBlockNotifications, PersistedBlockSubscriptions,
@@ -38,8 +39,8 @@ use reth_storage_overlay::{OverlayStateProvider, OwnedProvider};
 use reth_trie::{
     hashed_cursor::{HashedCursor, HashedCursorFactory},
     metrics::TrieRootMetrics,
-    proof::{Proof, StorageProof},
-    MultiProofTargets, StorageRoot, TrieType,
+    proof_v2::MultiProofCalculator,
+    MultiProofTargetsV2, ProofV2Target, StorageRoot, TrieType,
 };
 use std::{
     ops::{RangeBounds, RangeInclusive},
@@ -332,13 +333,21 @@ impl<N: ProviderNodeTypes> StateRangeProvider for HistoricalStateRangeView<N> {
     }
 
     fn account_range_proof(&self, keys: &[B256]) -> ProviderResult<Vec<Bytes>> {
-        let multiproof = Proof::new(&self.provider, &self.provider)
-            .multiproof(MultiProofTargets::accounts(keys.iter().copied()))?;
+        let multiproof = MultiProofCalculator::new(
+            &self.provider,
+            &self.provider,
+            Default::default(),
+            Default::default(),
+        )
+        .multiproof(MultiProofTargetsV2 {
+            account_targets: keys.iter().copied().map(ProofV2Target::new).collect(),
+            storage_targets: Default::default(),
+        })?;
         Ok(multiproof
-            .account_subtree
-            .into_nodes_sorted()
+            .account_proofs
             .into_iter()
-            .map(|(_, bytes)| bytes)
+            .sorted_unstable_by_key(|node| node.path)
+            .map(|node| alloy_rlp::encode(node.node).into())
             .collect())
     }
 
@@ -347,8 +356,13 @@ impl<N: ProviderNodeTypes> StateRangeProvider for HistoricalStateRangeView<N> {
         hashed_address: B256,
         keys: &[B256],
     ) -> ProviderResult<Vec<Bytes>> {
-        let multiproof = StorageProof::new_hashed(&self.provider, &self.provider, hashed_address)
-            .storage_multiproof(keys.iter().copied().collect())?;
+        let multiproof = MultiProofCalculator::new(
+            &self.provider,
+            &self.provider,
+            Default::default(),
+            Default::default(),
+        )
+        .storage_multiproof(hashed_address, keys.iter().copied())?;
         Ok(multiproof.subtree.into_nodes_sorted().into_iter().map(|(_, bytes)| bytes).collect())
     }
 }

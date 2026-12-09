@@ -9,14 +9,10 @@ use reth_storage_api::{
 };
 use reth_storage_errors::provider::{ProviderError, ProviderResult};
 use reth_trie::{
-    hashed_cursor::zero_destroyed_account_storage,
-    proof::{Proof, StorageProof},
-    proof_v2::MultiProofCalculator,
-    updates::TrieUpdates,
-    witness::TrieWitness,
-    AccountProof, DecodedMultiProofV2, ExecutionWitnessMode, HashedPostState, HashedStorage,
-    KeccakKeyHasher, MultiProofTargetsV2, StateRoot, StorageMultiProof, StorageRoot,
-    TrieInputSorted,
+    hashed_cursor::zero_destroyed_account_storage, proof_v2::MultiProofCalculator,
+    updates::TrieUpdates, witness::TrieWitness, AccountProof, DecodedMultiProofV2,
+    ExecutionWitnessMode, HashedPostState, HashedStorage, KeccakKeyHasher, MultiProofTargetsV2,
+    StateRoot, StorageMultiProof, StorageRoot, TrieInputSorted,
 };
 use reth_trie_db::{DatabaseProof, DatabaseStateRoot, DatabaseStorageProof, DatabaseStorageRoot};
 
@@ -28,11 +24,8 @@ type DbStorageRoot<'a, TX, A> = StorageRoot<
     reth_trie_db::DatabaseTrieCursorFactory<&'a TX, A>,
     reth_trie_db::DatabaseHashedCursorFactory<&'a TX>,
 >;
-type DbStorageProof<'a, TX, A> = StorageProof<
-    reth_trie_db::DatabaseTrieCursorFactory<&'a TX, A>,
-    reth_trie_db::DatabaseHashedCursorFactory<&'a TX>,
->;
-type DbProof<'a, TX, A> = Proof<
+type DbProof<'a, TX, A> = MultiProofCalculator<
+    'a,
     reth_trie_db::DatabaseTrieCursorFactory<&'a TX, A>,
     reth_trie_db::DatabaseHashedCursorFactory<&'a TX>,
 >;
@@ -160,13 +153,8 @@ impl<Provider: DBProvider + StorageSettingsCache> StorageRootProvider
         hashed_storage: HashedStorage,
     ) -> ProviderResult<reth_trie::StorageProof> {
         reth_trie_db::with_adapter!(self.0, |A| {
-            <DbStorageProof<'_, _, A>>::overlay_storage_proof(
-                self.tx(),
-                address,
-                slot,
-                hashed_storage,
-            )
-            .map_err(ProviderError::from)
+            <DbProof<'_, _, A>>::overlay_storage_proof(self.tx(), address, slot, hashed_storage)
+                .map_err(ProviderError::from)
         })
     }
 
@@ -184,7 +172,7 @@ impl<Provider: DBProvider + StorageSettingsCache> StorageRootProvider
                 )
                 .into_sorted(),
             );
-            <DbStorageProof<'_, _, A>>::overlay_storage_multiproof(self.tx(), address, slots, input)
+            <DbProof<'_, _, A>>::overlay_storage_multiproof(self.tx(), address, slots, input)
                 .map_err(ProviderError::from)
         })
     }

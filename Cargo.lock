@@ -10057,6 +10057,7 @@ dependencies = [
  "alloy-eips",
  "alloy-genesis",
  "alloy-primitives",
+ "alloy-rlp",
  "assert_matches",
  "evm2",
  "eyre",

@@ -28,9 +28,6 @@ pub mod walker;
 /// The iterators for traversing existing intermediate hashes and updated trie leaves.
 pub mod node_iter;
 
-/// Merkle proof generation.
-pub mod proof;
-
 /// Merkle proof generation v2 (leaf-only implementation).
 pub mod proof_v2;
 

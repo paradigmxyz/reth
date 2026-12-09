@@ -8,7 +8,7 @@ use either::Either;
 use reth_execution_errors::{SparseStateTrieResult, SparseTrieErrorKind};
 use reth_trie_common::{
     updates::{StorageTrieUpdates, TrieUpdates},
-    DecodedMultiProof, MultiProof, Nibbles, ProofTrieNode,
+    Nibbles, ProofTrieNode,
 };
 use tracing::instrument;
 
@@ -216,26 +216,6 @@ where
         address: B256,
     ) -> &mut RevealableSparseTrie<S> {
         self.storage.get_or_create_trie_mut(address)
-    }
-
-    /// Reveal unknown trie paths from multiproof.
-    /// NOTE: This method does not extensively validate the proof.
-    pub fn reveal_multiproof(&mut self, multiproof: MultiProof) -> SparseStateTrieResult<()> {
-        // first decode the multiproof
-        let decoded_multiproof = multiproof.try_into()?;
-
-        // then reveal the decoded multiproof
-        self.reveal_decoded_multiproof(decoded_multiproof)
-    }
-
-    /// Reveal unknown trie paths from decoded multiproof.
-    /// NOTE: This method does not extensively validate the proof.
-    #[instrument(level = "debug", target = "trie::sparse", skip_all)]
-    pub fn reveal_decoded_multiproof(
-        &mut self,
-        multiproof: DecodedMultiProof,
-    ) -> SparseStateTrieResult<()> {
-        self.reveal_decoded_multiproof_v2(multiproof.into())
     }
 
     /// Reveals a V2 decoded multiproof.
@@ -612,15 +592,16 @@ mod tests {
         map::{HashMap, HashSet},
         U256,
     };
+    use alloy_rlp::Decodable;
     use arbitrary::Arbitrary;
     use rand::{rngs::StdRng, Rng, SeedableRng};
     use reth_concurrency::sync::Runtime;
     use reth_execution_errors::{SparseStateTrieErrorKind, SparseTrieErrorKind};
     use reth_primitives_traits::Account;
-    use reth_trie::{updates::StorageTrieUpdates, HashBuilder, MultiProof, EMPTY_ROOT_HASH};
+    use reth_trie::{updates::StorageTrieUpdates, HashBuilder, EMPTY_ROOT_HASH};
     use reth_trie_common::{
         proof::{ProofNodes, ProofRetainer},
-        BranchNode, BranchNodeMasks, BranchNodeMasksMap, LeafNode, RlpNode, StorageMultiProof,
+        BranchNode, BranchNodeMasks, BranchNodeMasksMap, DecodedMultiProofV2, LeafNode, RlpNode,
         TrieAccount, TrieMask, TrieNode,
     };
 
@@ -657,24 +638,27 @@ mod tests {
         let leaf_2 =
             alloy_rlp::encode(TrieNode::Leaf(LeafNode::new(leaf_key([], 63), leaf_value.clone())));
 
-        let multiproof = MultiProof {
-            account_subtree: ProofNodes::from_iter([
-                (
-                    Nibbles::default(),
-                    alloy_rlp::encode(TrieNode::Branch(BranchNode {
-                        stack: vec![RlpNode::from_rlp(&leaf_1), RlpNode::from_rlp(&leaf_2)],
-                        state_mask: TrieMask::new(0b11),
-                    }))
-                    .into(),
-                ),
-                (Nibbles::from_nibbles([0x0]), leaf_1.clone().into()),
-                (Nibbles::from_nibbles([0x1]), leaf_1.clone().into()),
-            ]),
-            ..Default::default()
+        let multiproof = DecodedMultiProofV2 {
+            account_proofs: decode_proof_nodes(
+                ProofNodes::from_iter([
+                    (
+                        Nibbles::default(),
+                        alloy_rlp::encode(TrieNode::Branch(BranchNode {
+                            stack: vec![RlpNode::from_rlp(&leaf_1), RlpNode::from_rlp(&leaf_2)],
+                            state_mask: TrieMask::new(0b11),
+                        }))
+                        .into(),
+                    ),
+                    (Nibbles::from_nibbles([0x0]), leaf_1.clone().into()),
+                    (Nibbles::from_nibbles([0x1]), leaf_1.clone().into()),
+                ]),
+                Default::default(),
+            ),
+            storage_proofs: Default::default(),
         };
 
         // Reveal multiproof and check that the state trie contains the leaf node and value
-        sparse.reveal_decoded_multiproof(multiproof.try_into().unwrap()).unwrap();
+        sparse.reveal_decoded_multiproof_v2(multiproof).unwrap();
         assert!(matches!(
             sparse.state_trie_ref().unwrap().find_leaf(&full_path_0, None),
             Ok(LeafLookup::Exists)
@@ -707,12 +691,12 @@ mod tests {
         let leaf_2 =
             alloy_rlp::encode(TrieNode::Leaf(LeafNode::new(leaf_key([], 63), leaf_value.clone())));
 
-        let multiproof = MultiProof {
-            storages: HashMap::from_iter([(
+        let multiproof = DecodedMultiProofV2 {
+            account_proofs: Default::default(),
+            storage_proofs: HashMap::from_iter([(
                 B256::ZERO,
-                StorageMultiProof {
-                    root: B256::ZERO,
-                    subtree: ProofNodes::from_iter([
+                decode_proof_nodes(
+                    ProofNodes::from_iter([
                         (
                             Nibbles::default(),
                             alloy_rlp::encode(TrieNode::Branch(BranchNode {
@@ -724,14 +708,13 @@ mod tests {
                         (Nibbles::from_nibbles([0x0]), leaf_1.clone().into()),
                         (Nibbles::from_nibbles([0x1]), leaf_1.clone().into()),
                     ]),
-                    branch_node_masks: Default::default(),
-                },
+                    Default::default(),
+                ),
             )]),
-            ..Default::default()
         };
 
         // Reveal multiproof and check that the storage trie contains the leaf node and value
-        sparse.reveal_decoded_multiproof(multiproof.try_into().unwrap()).unwrap();
+        sparse.reveal_decoded_multiproof_v2(multiproof).unwrap();
         assert!(matches!(
             sparse.storage_trie_ref(&B256::ZERO).unwrap().find_leaf(&full_path_0, None),
             Ok(LeafLookup::Exists)
@@ -795,38 +778,16 @@ mod tests {
             ])
         };
 
-        let multiproof = MultiProof {
-            account_subtree: subtree(),
-            storages: HashMap::from_iter([
-                (
-                    account,
-                    StorageMultiProof {
-                        root: B256::ZERO,
-                        subtree: subtree(),
-                        branch_node_masks: Default::default(),
-                    },
-                ),
-                (
-                    old_account,
-                    StorageMultiProof {
-                        root: B256::ZERO,
-                        subtree: subtree(),
-                        branch_node_masks: Default::default(),
-                    },
-                ),
-                (
-                    prewarmed_account,
-                    StorageMultiProof {
-                        root: B256::ZERO,
-                        subtree: subtree(),
-                        branch_node_masks: Default::default(),
-                    },
-                ),
+        let multiproof = DecodedMultiProofV2 {
+            account_proofs: decode_proof_nodes(subtree(), Default::default()),
+            storage_proofs: HashMap::from_iter([
+                (account, decode_proof_nodes(subtree(), Default::default())),
+                (old_account, decode_proof_nodes(subtree(), Default::default())),
+                (prewarmed_account, decode_proof_nodes(subtree(), Default::default())),
             ]),
-            ..Default::default()
         };
 
-        sparse.reveal_decoded_multiproof(multiproof.try_into().unwrap()).unwrap();
+        sparse.reveal_decoded_multiproof_v2(multiproof).unwrap();
 
         sparse.storage_root(&account, epoch(0)).unwrap();
         sparse.storage_root(&old_account, epoch(0)).unwrap();
@@ -1071,38 +1032,31 @@ mod tests {
             let mut sparse =
                 SparseStateTrie::<ArenaParallelSparseTrie>::default().with_updates(true);
             sparse
-                .reveal_decoded_multiproof(
-                    MultiProof {
-                        account_subtree: proof_nodes,
-                        branch_node_masks: BranchNodeMasksMap::from_iter([(
+                .reveal_decoded_multiproof_v2(DecodedMultiProofV2 {
+                    account_proofs: decode_proof_nodes(
+                        proof_nodes,
+                        BranchNodeMasksMap::from_iter([(
                             Nibbles::from_nibbles([0x1]),
                             BranchNodeMasks {
                                 hash_mask: TrieMask::new(0b00),
                                 tree_mask: TrieMask::default(),
                             },
                         )]),
-                        storages: HashMap::from_iter([
-                            (
-                                address_1,
-                                StorageMultiProof {
-                                    root,
-                                    subtree: storage_proof_nodes.clone(),
-                                    branch_node_masks: storage_branch_node_masks.clone(),
-                                },
+                    ),
+                    storage_proofs: HashMap::from_iter([
+                        (
+                            address_1,
+                            decode_proof_nodes(
+                                storage_proof_nodes.clone(),
+                                storage_branch_node_masks.clone(),
                             ),
-                            (
-                                address_2,
-                                StorageMultiProof {
-                                    root,
-                                    subtree: storage_proof_nodes,
-                                    branch_node_masks: storage_branch_node_masks,
-                                },
-                            ),
-                        ]),
-                    }
-                    .try_into()
-                    .unwrap(),
-                )
+                        ),
+                        (
+                            address_2,
+                            decode_proof_nodes(storage_proof_nodes, storage_branch_node_masks),
+                        ),
+                    ]),
+                })
                 .unwrap();
 
             assert_eq!(sparse.root(epoch(0)).unwrap(), root);
@@ -1152,5 +1106,17 @@ mod tests {
                 }
             );
         });
+    }
+
+    fn decode_proof_nodes(nodes: ProofNodes, masks: BranchNodeMasksMap) -> Vec<ProofTrieNode> {
+        nodes
+            .into_inner()
+            .into_iter()
+            .map(|(path, bytes)| ProofTrieNode {
+                path,
+                node: TrieNode::decode(&mut &bytes[..]).unwrap(),
+                masks: masks.get(&path).copied(),
+            })
+            .collect()
     }
 }

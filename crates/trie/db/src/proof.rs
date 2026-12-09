@@ -3,32 +3,42 @@ use alloy_primitives::{keccak256, map::HashMap, Address, B256};
 use reth_db_api::transaction::DbTx;
 use reth_execution_errors::StateProofError;
 use reth_trie::{
-    hashed_cursor::HashedPostStateCursorFactory,
-    proof::{Proof, StorageProof},
-    trie_cursor::InMemoryTrieCursorFactory,
-    HashedPostStateSorted, HashedStorage, StorageMultiProof, TrieInputSorted,
+    hashed_cursor::HashedPostStateCursorFactory, proof_v2::MultiProofCalculator,
+    trie_cursor::InMemoryTrieCursorFactory, HashedPostStateSorted, HashedStorage,
+    StorageMultiProof, TrieInputSorted,
 };
 
-/// Extends [`Proof`] with operations specific for working with a database transaction.
+/// Extends [`MultiProofCalculator`] with operations specific for working with a database
+/// transaction.
 pub trait DatabaseProof<'a> {
     /// Associated type for the database transaction.
     type Tx;
 
-    /// Create a new [`Proof`] instance from database transaction.
+    /// Create a new [`MultiProofCalculator`] instance from database transaction.
     fn from_tx(tx: &'a Self::Tx) -> Self;
 }
 
 impl<'a, TX: DbTx, A: TrieTableAdapter> DatabaseProof<'a>
-    for Proof<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>
+    for MultiProofCalculator<
+        'a,
+        DatabaseTrieCursorFactory<&'a TX, A>,
+        DatabaseHashedCursorFactory<&'a TX>,
+    >
 {
     type Tx = TX;
 
     fn from_tx(tx: &'a Self::Tx) -> Self {
-        Self::new(DatabaseTrieCursorFactory::new(tx), DatabaseHashedCursorFactory::new(tx))
+        Self::new(
+            DatabaseTrieCursorFactory::new(tx),
+            DatabaseHashedCursorFactory::new(tx),
+            Default::default(),
+            Default::default(),
+        )
     }
 }
 
-/// Extends [`StorageProof`] with operations specific for working with a database transaction.
+/// Extends [`MultiProofCalculator`] with operations specific for working with a database
+/// transaction.
 pub trait DatabaseStorageProof<'a, TX> {
     /// Generates the storage proof for target slot based on [`HashedStorage`].
     fn overlay_storage_proof(
@@ -48,7 +58,11 @@ pub trait DatabaseStorageProof<'a, TX> {
 }
 
 impl<'a, TX: DbTx, A: TrieTableAdapter> DatabaseStorageProof<'a, TX>
-    for StorageProof<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>
+    for MultiProofCalculator<
+        'a,
+        DatabaseTrieCursorFactory<&'a TX, A>,
+        DatabaseHashedCursorFactory<&'a TX>,
+    >
 {
     fn overlay_storage_proof(
         tx: &'a TX,
@@ -56,40 +70,29 @@ impl<'a, TX: DbTx, A: TrieTableAdapter> DatabaseStorageProof<'a, TX>
         slot: B256,
         storage: HashedStorage,
     ) -> Result<reth_trie::StorageProof, StateProofError> {
-        let hashed_address = keccak256(address);
-        let prefix_set = storage.construct_prefix_set();
-        let state_sorted = HashedPostStateSorted::new(
+        let input = TrieInputSorted::from_state(HashedPostStateSorted::new(
             Default::default(),
-            HashMap::from_iter([(hashed_address, storage.into_sorted())]),
-        );
-        StorageProof::new(
-            DatabaseTrieCursorFactory::<_, A>::new(tx),
-            HashedPostStateCursorFactory::new(DatabaseHashedCursorFactory::new(tx), &state_sorted),
-            address,
-        )
-        .with_prefix_set_mut(prefix_set)
-        .storage_proof(slot)
+            HashMap::from_iter([(keccak256(address), storage.into_sorted())]),
+        ));
+        Ok(Self::overlay_storage_multiproof(tx, address, &[slot], input)?.storage_proof(slot)?)
     }
 
     fn overlay_storage_multiproof(
         tx: &'a TX,
         address: Address,
         slots: &[B256],
-        mut input: TrieInputSorted,
+        input: TrieInputSorted,
     ) -> Result<StorageMultiProof, StateProofError> {
         let hashed_address = keccak256(address);
-        let targets = slots.iter().map(keccak256).collect();
-        StorageProof::new(
+        MultiProofCalculator::new(
             InMemoryTrieCursorFactory::new(
                 DatabaseTrieCursorFactory::<_, A>::new(tx),
                 &input.nodes,
             ),
             HashedPostStateCursorFactory::new(DatabaseHashedCursorFactory::new(tx), &input.state),
-            address,
+            input.prefix_sets.freeze(),
+            Default::default(),
         )
-        .with_prefix_set_mut(
-            input.prefix_sets.storage_prefix_sets.remove(&hashed_address).unwrap_or_default(),
-        )
-        .storage_multiproof(targets)
+        .storage_multiproof(hashed_address, slots.iter().map(keccak256))
     }
 }

@@ -24,8 +24,7 @@ use reth_trie::{
     hashed_cursor::{
         zero_destroyed_account_storage, HashedCursorFactory, HashedPostStateCursorFactory,
     },
-    proof::{Proof, StorageProof as TrieStorageProof},
-    proof_v2::ProofCursorMetrics,
+    proof_v2::{MultiProofCalculator, ProofCursorMetrics},
     trie_cursor::{
         InMemoryTrieCursor, InMemoryTrieCursorFactory, TrieCursor, TrieCursorFactory,
         TrieStorageCursor,
@@ -761,7 +760,7 @@ where
             let TrieInputSorted { nodes, state, prefix_sets } =
                 self.build_overlay(TrieInputSorted::default(), false)?;
             let tx = self.provider().tx();
-            Proof::new(
+            MultiProofCalculator::new(
                 InMemoryTrieCursorFactory::new(
                     DatabaseTrieCursorFactory::<_, A>::new(tx),
                     nodes.as_ref(),
@@ -770,8 +769,9 @@ where
                     DatabaseHashedCursorFactory::new(tx),
                     state.as_ref(),
                 ),
+                prefix_sets.freeze(),
+                Default::default(),
             )
-            .with_prefix_sets_mut(prefix_sets)
             .account_proof(address, slots)
             .map_err(ProviderError::from)
         })
@@ -1096,8 +1096,11 @@ type DbStateRoot<'a, TX, A> =
     StateRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
 type DbStorageRoot<'a, TX, A> =
     StorageRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
-type DbStorageProof<'a, TX, A> =
-    TrieStorageProof<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
+type DbStorageProof<'a, TX, A> = MultiProofCalculator<
+    'a,
+    DatabaseTrieCursorFactory<&'a TX, A>,
+    DatabaseHashedCursorFactory<&'a TX>,
+>;
 
 #[doc(hidden)]
 #[derive(Debug)]

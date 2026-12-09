@@ -1,11 +1,7 @@
 #![allow(missing_docs)]
 
 use alloy_consensus::EMPTY_ROOT_HASH;
-use alloy_primitives::{
-    keccak256,
-    map::{HashMap, HashSet},
-    Address, Bytes, B256, U256,
-};
+use alloy_primitives::{keccak256, map::HashMap, Address, Bytes, B256, U256};
 use alloy_rlp::EMPTY_STRING_CODE;
 use reth_db::{cursor::DbCursorRW, tables};
 use reth_db_api::transaction::DbTxMut;
@@ -13,8 +9,9 @@ use reth_primitives_traits::{Account, StorageEntry};
 use reth_provider::{test_utils::create_test_provider_factory, HashingWriter};
 use reth_storage_api::StorageSettingsCache;
 use reth_trie::{
-    proof::Proof, witness::TrieWitness, ExecutionWitnessMode, HashedPostState, HashedStorage,
-    LeafNode, MultiProofTargets, Nibbles, StateRoot, StorageRoot, TrieNode,
+    proof_v2::MultiProofCalculator, witness::TrieWitness, ExecutionWitnessMode, HashedPostState,
+    HashedStorage, LeafNode, MultiProofTargetsV2, Nibbles, ProofV2Target, StateRoot, StorageRoot,
+    TrieNode,
 };
 use reth_trie_db::{
     DatabaseHashedCursorFactory, DatabaseProof, DatabaseStateRoot, DatabaseStorageRoot,
@@ -25,8 +22,11 @@ type DbStateRoot<'a, TX, A> =
     StateRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
 type DbStorageRoot<'a, TX, A> =
     StorageRoot<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
-type DbProof<'a, TX, A> =
-    Proof<DatabaseTrieCursorFactory<&'a TX, A>, DatabaseHashedCursorFactory<&'a TX>>;
+type DbProof<'a, TX, A> = MultiProofCalculator<
+    'a,
+    DatabaseTrieCursorFactory<&'a TX, A>,
+    DatabaseHashedCursorFactory<&'a TX>,
+>;
 #[test]
 fn includes_empty_node_preimage() {
     let factory = create_test_provider_factory();
@@ -68,12 +68,15 @@ fn includes_empty_node_preimage() {
         provider.insert_account_for_hashing([(address, Some(Account::default()))]).unwrap();
 
         let state_root = DbStateRoot::<_, A>::from_tx(provider.tx_ref()).root().unwrap();
-        let proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
+        let mut proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
         let multiproof = proof
-            .multiproof(MultiProofTargets::from_iter([(
-                hashed_address,
-                HashSet::from_iter([hashed_slot]),
-            )]))
+            .multiproof(MultiProofTargetsV2 {
+                account_targets: vec![ProofV2Target::new(hashed_address)],
+                storage_targets: HashMap::from_iter([(
+                    hashed_address,
+                    vec![ProofV2Target::new(hashed_slot)],
+                )]),
+            })
             .unwrap();
 
         let legacy_witness = TrieWitness::new(
@@ -90,8 +93,10 @@ fn includes_empty_node_preimage() {
         })
         .unwrap();
         assert!(legacy_witness.contains_key(&state_root));
-        for node in multiproof.account_subtree.values() {
-            assert_eq!(legacy_witness.get(&keccak256(node)), Some(node));
+        for node in
+            multiproof.account_proofs.iter().map(|node| Bytes::from(alloy_rlp::encode(&node.node)))
+        {
+            assert_eq!(legacy_witness.get(&keccak256(&node)), Some(&node));
         }
         assert_eq!(legacy_witness.get(&EMPTY_ROOT_HASH), Some(&Bytes::from([EMPTY_STRING_CODE])));
 
@@ -109,8 +114,10 @@ fn includes_empty_node_preimage() {
         })
         .unwrap();
         assert!(canonical_witness.contains_key(&state_root));
-        for node in multiproof.account_subtree.values() {
-            assert_eq!(canonical_witness.get(&keccak256(node)), Some(node));
+        for node in
+            multiproof.account_proofs.iter().map(|node| Bytes::from(alloy_rlp::encode(&node.node)))
+        {
+            assert_eq!(canonical_witness.get(&keccak256(&node)), Some(&node));
         }
         assert!(!canonical_witness.contains_key(&EMPTY_ROOT_HASH));
     });
@@ -134,12 +141,15 @@ fn includes_nodes_for_destroyed_storage_nodes() {
 
     reth_trie_db::with_adapter!(provider, |A| {
         let state_root = DbStateRoot::<_, A>::from_tx(provider.tx_ref()).root().unwrap();
-        let proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
+        let mut proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
         let multiproof = proof
-            .multiproof(MultiProofTargets::from_iter([(
-                hashed_address,
-                HashSet::from_iter([hashed_slot]),
-            )]))
+            .multiproof(MultiProofTargetsV2 {
+                account_targets: vec![ProofV2Target::new(hashed_address)],
+                storage_targets: HashMap::from_iter([(
+                    hashed_address,
+                    vec![ProofV2Target::new(hashed_slot)],
+                )]),
+            })
             .unwrap();
 
         let witness = TrieWitness::new(
@@ -155,11 +165,18 @@ fn includes_nodes_for_destroyed_storage_nodes() {
         })
         .unwrap();
         assert!(witness.contains_key(&state_root));
-        for node in multiproof.account_subtree.values() {
-            assert_eq!(witness.get(&keccak256(node)), Some(node));
+        for node in
+            multiproof.account_proofs.iter().map(|node| Bytes::from(alloy_rlp::encode(&node.node)))
+        {
+            assert_eq!(witness.get(&keccak256(&node)), Some(&node));
         }
-        for node in multiproof.storages.values().flat_map(|storage| storage.subtree.values()) {
-            assert_eq!(witness.get(&keccak256(node)), Some(node));
+        for node in multiproof
+            .storage_proofs
+            .values()
+            .flatten()
+            .map(|node| Bytes::from(alloy_rlp::encode(&node.node)))
+        {
+            assert_eq!(witness.get(&keccak256(&node)), Some(&node));
         }
     });
 }
@@ -187,12 +204,15 @@ fn correctly_decodes_branch_node_values() {
 
     reth_trie_db::with_adapter!(provider, |A| {
         let state_root = DbStateRoot::<_, A>::from_tx(provider.tx_ref()).root().unwrap();
-        let proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
+        let mut proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
         let multiproof = proof
-            .multiproof(MultiProofTargets::from_iter([(
-                hashed_address,
-                HashSet::from_iter([hashed_slot1, hashed_slot2]),
-            )]))
+            .multiproof(MultiProofTargetsV2 {
+                account_targets: vec![ProofV2Target::new(hashed_address)],
+                storage_targets: HashMap::from_iter([(
+                    hashed_address,
+                    [hashed_slot1, hashed_slot2].into_iter().map(ProofV2Target::new).collect(),
+                )]),
+            })
             .unwrap();
 
         let witness = TrieWitness::new(
@@ -210,11 +230,18 @@ fn correctly_decodes_branch_node_values() {
         })
         .unwrap();
         assert!(witness.contains_key(&state_root));
-        for node in multiproof.account_subtree.values() {
-            assert_eq!(witness.get(&keccak256(node)), Some(node));
+        for node in
+            multiproof.account_proofs.iter().map(|node| Bytes::from(alloy_rlp::encode(&node.node)))
+        {
+            assert_eq!(witness.get(&keccak256(&node)), Some(&node));
         }
-        for node in multiproof.storages.values().flat_map(|storage| storage.subtree.values()) {
-            assert_eq!(witness.get(&keccak256(node)), Some(node));
+        for node in multiproof
+            .storage_proofs
+            .values()
+            .flatten()
+            .map(|node| Bytes::from(alloy_rlp::encode(&node.node)))
+        {
+            assert_eq!(witness.get(&keccak256(&node)), Some(&node));
         }
     });
 }
@@ -242,9 +269,12 @@ fn skips_storage_root_node_for_account_only_changes_in_canonical_mode() {
         let state_root = DbStateRoot::<_, A>::from_tx(provider.tx_ref()).root().unwrap();
         let storage_root =
             DbStorageRoot::<_, A>::from_tx(provider.tx_ref(), address).root().unwrap();
-        let proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
+        let mut proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
         let multiproof = proof
-            .multiproof(MultiProofTargets::from_iter([(hashed_address, HashSet::default())]))
+            .multiproof(MultiProofTargetsV2 {
+                account_targets: vec![ProofV2Target::new(hashed_address)],
+                storage_targets: HashMap::from_iter([(hashed_address, Vec::new())]),
+            })
             .unwrap();
 
         let target_state = HashedPostState {
@@ -263,8 +293,10 @@ fn skips_storage_root_node_for_account_only_changes_in_canonical_mode() {
         .compute(target_state.clone())
         .unwrap();
         assert!(legacy_witness.contains_key(&state_root));
-        for node in multiproof.account_subtree.values() {
-            assert_eq!(legacy_witness.get(&keccak256(node)), Some(node));
+        for node in
+            multiproof.account_proofs.iter().map(|node| Bytes::from(alloy_rlp::encode(&node.node)))
+        {
+            assert_eq!(legacy_witness.get(&keccak256(&node)), Some(&node));
         }
         assert!(legacy_witness.contains_key(&storage_root));
 
@@ -276,8 +308,10 @@ fn skips_storage_root_node_for_account_only_changes_in_canonical_mode() {
         .compute(target_state)
         .unwrap();
         assert!(canonical_witness.contains_key(&state_root));
-        for node in multiproof.account_subtree.values() {
-            assert_eq!(canonical_witness.get(&keccak256(node)), Some(node));
+        for node in
+            multiproof.account_proofs.iter().map(|node| Bytes::from(alloy_rlp::encode(&node.node)))
+        {
+            assert_eq!(canonical_witness.get(&keccak256(&node)), Some(&node));
         }
         assert!(!canonical_witness.contains_key(&storage_root));
     });
@@ -327,18 +361,22 @@ fn canonical_mode_handles_mixed_storage_inserts_and_removals() {
 
     reth_trie_db::with_adapter!(provider, |A| {
         let state_root = DbStateRoot::<_, A>::from_tx(provider.tx_ref()).root().unwrap();
-        let proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
+        let mut proof = <DbProof<'_, _, A> as DatabaseProof>::from_tx(provider.tx_ref());
         let initial_multiproof = proof
-            .multiproof(MultiProofTargets::from_iter([(
-                hashed_address,
-                HashSet::from_iter([removed_slot, inserted_slot]),
-            )]))
+            .multiproof(MultiProofTargetsV2 {
+                account_targets: vec![ProofV2Target::new(hashed_address)],
+                storage_targets: HashMap::from_iter([(
+                    hashed_address,
+                    [removed_slot, inserted_slot].into_iter().map(ProofV2Target::new).collect(),
+                )]),
+            })
             .unwrap();
         assert!(initial_multiproof
-            .storages
+            .storage_proofs
             .values()
-            .flat_map(|storage| storage.subtree.values())
-            .all(|node| node != &retained_leaf));
+            .flatten()
+            .map(|node| Bytes::from(alloy_rlp::encode(&node.node)))
+            .all(|node| node != retained_leaf));
 
         // Apply one removal and one insertion in the same storage trie subtree.
         let state_diff = HashedPostState {
