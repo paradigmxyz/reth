@@ -91,7 +91,8 @@ async fn blob_tx_relays_over_two_eth72_sessions(blobs: u8) {
     relay.add_peer(sink);
     relay_events.take_session_established(2).await;
     sink_events.take_session_established(1).await;
-    assert_eq!(eth_version(source, relay).await, EthVersion::Eth72);
+    // The relay's view, since only its sessions were awaited.
+    assert_eq!(eth_version(relay, source).await, EthVersion::Eth72);
     assert_eq!(eth_version(relay, sink).await, EthVersion::Eth72);
 
     let (tx, full) = funded_blob_tx(&provider, blobs);
