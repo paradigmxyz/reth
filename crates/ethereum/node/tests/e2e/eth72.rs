@@ -2,9 +2,8 @@
 //!
 //! - Two peers negotiate eth/72, and the receiver reconstructs a blob sidecar from fetched cells,
 //!   then mines the transaction with it.
-//! - A late-joining peer fetches a batch of pooled blob transactions and gets the correct sidecar
-//!   for each transaction hash.
-//! - A peer imports consecutive blob transactions from each sender after a batch announcement.
+//! - A late-joining peer fetches a batch of pooled blob transactions, two nonces from each sender,
+//!   and gets the correct sidecar for each transaction hash.
 //! - Nodes with the same custody and different full-fetch probabilities serve either complete blob
 //!   data or just the sampled custody cells, and the sampler leaves sampled transactions out of its
 //!   blocks.
@@ -79,11 +78,14 @@ async fn peer_connecting_later_fetches_every_pooled_blob_tx() -> eyre::Result<()
     let [source, sink] = &mut nodes[..] else { unreachable!() };
 
     let mut hashes = Vec::new();
-    for signer in 0_u32..20 {
+    for signer in 0_u32..10 {
         let blobs = if signer.is_multiple_of(2) { 5 } else { 6 };
-        let tx =
-            TransactionTestContext::eip7594_blob_tx(1, wallet.signer(signer), 0, blobs).await?;
-        hashes.push(source.rpc.inject_tx(tx.encoded_2718().into()).await?);
+        for nonce in 0..2 {
+            let tx =
+                TransactionTestContext::eip7594_blob_tx(1, wallet.signer(signer), nonce, blobs)
+                    .await?;
+            hashes.push(source.rpc.inject_tx(tx.encoded_2718().into()).await?);
+        }
     }
     source.wait_for_pooled(hashes.clone()).await?;
 
@@ -93,31 +95,6 @@ async fn peer_connecting_later_fetches_every_pooled_blob_tx() -> eyre::Result<()
     for hash in hashes {
         assert_sidecar_matches(hash, &source.inner.pool, &sink.inner.pool).await?;
     }
-    Ok(())
-}
-
-#[tokio::test]
-async fn peer_pools_consecutive_blob_transactions_from_each_sender() -> eyre::Result<()> {
-    reth_tracing::init_test_tracing();
-
-    let (mut nodes, wallet) =
-        eth72_setup().with_num_nodes(2).with_connect_nodes(false).build().await?;
-    let [source, sink] = &mut nodes[..] else { unreachable!() };
-
-    // Two nonces from each of 10 accounts, 120 blobs within the pool's 20 MB.
-    let mut hashes = Vec::new();
-    for signer in 0..10 {
-        for nonce in 0..2 {
-            let tx =
-                TransactionTestContext::eip7594_blob_tx(1, wallet.signer(signer), nonce, 6).await?;
-            hashes.push(source.rpc.inject_tx(tx.encoded_2718().into()).await?);
-        }
-    }
-    source.wait_for_pooled(hashes.clone()).await?;
-
-    // The source announces both nonces of each sender in one batch.
-    sink.connect(source).await;
-    sink.wait_for_pooled(hashes).await?;
     Ok(())
 }
 
