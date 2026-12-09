@@ -537,7 +537,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 request.as_mut().set_nonce(nonce);
             }
 
-            set_transaction_chain_id(request.as_mut(), self.chain_id().to())?;
+            self.set_chain_id(request.as_mut())?;
 
             // set fee defaults if not already set before, same as `fill_transaction`
             if request.as_ref().gas_price().is_none() {
@@ -606,7 +606,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 request.as_mut().set_nonce(nonce);
             }
 
-            set_transaction_chain_id(request.as_mut(), self.chain_id().to())?;
+            self.set_chain_id(request.as_mut())?;
 
             if request.as_ref().has_eip4844_fields() &&
                 request.as_ref().max_fee_per_blob_gas().is_none()
@@ -707,7 +707,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 None => return Err(SignError::NoAccount.into_eth_err()),
             };
 
-            set_transaction_chain_id(request.as_mut(), self.network().chain_id())?;
+            self.set_chain_id(request.as_mut())?;
             Ok(self.sign_request(&from, request).await?.encoded_2718().into())
         }
     }
@@ -737,6 +737,21 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
             .find(|signer| signer.is_signer_for(account))
             .map(|signer| dyn_clone::clone_box(&**signer))
             .ok_or_else(|| SignError::NoAccount.into_eth_err())
+    }
+
+    /// Applies the node's chain ID to the request.
+    ///
+    /// Rejects an explicit mismatch, as in geth's `setDefaults`.
+    fn set_chain_id(&self, request: &mut TransactionRequest) -> Result<(), Self::Error> {
+        let chain_id = self.network().chain_id();
+        let requested = *request.chain_id.get_or_insert(chain_id);
+        if requested != chain_id {
+            return Err(EthApiError::InvalidParams(format!(
+                "chainId does not match node's (have={requested}, want={chain_id})"
+            ))
+            .into())
+        }
+        Ok(())
     }
 }
 
@@ -965,17 +980,6 @@ pub trait LoadTransaction: SpawnBlocking + FullEthApiTypes + RpcNodeCoreExt {
 const fn ensure_no_conflicting_fee_fields(request: &TransactionRequest) -> EthResult<()> {
     if request.gas_price.is_some() && request.has_eip1559_fields() {
         return Err(EthApiError::ConflictingFeeFieldsInRequest)
-    }
-    Ok(())
-}
-
-/// Applies the node's chain ID, rejecting an explicit mismatch as in geth's `setDefaults`.
-fn set_transaction_chain_id(request: &mut TransactionRequest, chain_id: u64) -> EthResult<()> {
-    let requested = *request.chain_id.get_or_insert(chain_id);
-    if requested != chain_id {
-        return Err(EthApiError::InvalidParams(format!(
-            "chainId does not match node's (have={requested}, want={chain_id})"
-        )))
     }
     Ok(())
 }
