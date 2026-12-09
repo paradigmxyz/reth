@@ -146,7 +146,7 @@ pub trait EstimateCall: Call {
         }
 
         // Execute the transaction with the highest possible gas limit.
-        let mut res = match execute(highest_gas_limit) {
+        let res = match execute(highest_gas_limit) {
             // Handle the exceptional case where the transaction initialization uses too much
             // gas. If the gas price or gas limit was specified in the request,
             // retry the transaction with the block's gas limit to determine if
@@ -190,87 +190,13 @@ pub trait EstimateCall: Call {
             return Err(Self::Error::from_evm_halt(res.stop, highest_gas_limit))
         };
 
-        // At this point we know the call succeeded but want to find the _best_ (lowest) gas the
-        // transaction succeeds with. We find this by doing a binary search over the possible range.
-
-        // NOTE: this is the gas the transaction used, which is less than the
-        // transaction requires to succeed.
-        let mut gas_used = res.tx_gas_used();
-        // the lowest value is capped by the gas used by the unconstrained transaction
-        let mut lowest_gas_limit = gas_used.saturating_sub(1);
-
-        // As stated in Geth, there is a good chance that the transaction will pass if we set the
-        // gas limit to the execution gas used plus the gas refund, so we check this first
-        // <https://github.com/ethereum/go-ethereum/blob/a5a4fa7032bb248f5a7c40f4e8df2b131c4186a4/eth/gasestimator/gasestimator.go#L135
-        //
-        // Calculate the optimistic gas limit by adding gas used and gas refund,
-        // then applying a 64/63 multiplier to account for gas forwarding rules.
-        let optimistic_gas_limit = (gas_used + gas_refund + CALL_STIPEND_GAS) * 64 / 63;
-        if optimistic_gas_limit < highest_gas_limit {
-            // Re-execute the transaction with the new gas limit and update the result and
-            // environment.
-            res = execute(optimistic_gas_limit)?;
-
-            // Update the gas used based on the new result.
-            gas_used = res.tx_gas_used();
-            // Update the gas limit estimates (highest and lowest) based on the execution result.
-            update_estimated_gas_range::<EvmTypesFor<Self::Evm>>(
-                res,
-                optimistic_gas_limit,
-                &mut highest_gas_limit,
-                &mut lowest_gas_limit,
-            )?;
-        };
-
-        // Pick a point that's close to the estimated gas
-        let mut mid_gas_limit = std::cmp::min(
-            gas_used * 3,
-            ((highest_gas_limit as u128 + lowest_gas_limit as u128) / 2) as u64,
-        );
-
-        trace!(target: "rpc::eth::estimate", ?highest_gas_limit, ?lowest_gas_limit, ?mid_gas_limit, "Starting binary search for gas");
-
-        // Binary search narrows the range to find the minimum gas limit needed for the transaction
-        // to succeed.
-        while lowest_gas_limit + 1 < highest_gas_limit {
-            // An estimation error is allowed once the current gas limit range used in the binary
-            // search is small enough (less than 1.5% of the highest gas limit)
-            // <https://github.com/ethereum/go-ethereum/blob/a5a4fa7032bb248f5a7c40f4e8df2b131c4186a4/eth/gasestimator/gasestimator.go#L152
-            let ratio = (highest_gas_limit - lowest_gas_limit) as f64 / (highest_gas_limit as f64);
-            if ratio < ESTIMATE_GAS_ERROR_RATIO {
-                break
-            };
-
-            if is_cancelled() {
-                return Err(EthApiError::InternalEthError.into())
-            }
-            // Execute transaction and handle potential gas errors, adjusting limits accordingly.
-            match execute(mid_gas_limit) {
-                Err(err) if err.is_gas_too_high() => {
-                    // Decrease the highest gas limit if gas is too high
-                    highest_gas_limit = mid_gas_limit;
-                }
-                Err(err) if err.is_gas_too_low() => {
-                    // Increase the lowest gas limit if gas is too low
-                    lowest_gas_limit = mid_gas_limit;
-                }
-                // Handle other cases, including successful transactions.
-                ethres => {
-                    // Update the estimated gas range based on the execution result.
-                    update_estimated_gas_range::<EvmTypesFor<Self::Evm>>(
-                        ethres?,
-                        mid_gas_limit,
-                        &mut highest_gas_limit,
-                        &mut lowest_gas_limit,
-                    )?;
-                }
-            }
-
-            // New midpoint
-            mid_gas_limit = ((highest_gas_limit as u128 + lowest_gas_limit as u128) / 2) as u64;
-        }
-
-        Ok(U256::from(highest_gas_limit))
+        search_gas_limit::<_, EvmTypesFor<Self::Evm>>(
+            execute,
+            res.tx_gas_used(),
+            gas_refund,
+            highest_gas_limit,
+        )
+        .map(U256::from)
     }
 
     /// Estimate gas needed for execution of the `request` at the [`BlockId`].
@@ -308,6 +234,100 @@ pub trait EstimateCall: Call {
             .await
         }
     }
+}
+
+fn search_gas_limit<Error, EvmTypes>(
+    mut execute: impl FnMut(u64) -> Result<TxResult<EvmTypes>, Error>,
+    mut gas_used: u64,
+    gas_refund: u64,
+    mut highest_gas_limit: u64,
+) -> Result<u64, Error>
+where
+    Error: AsEthApiError + FromEthApiError,
+    EvmTypes: evm2::EvmTypes,
+{
+    // At this point we know the call succeeded but want to find the _best_ (lowest) gas the
+    // transaction succeeds with. We find this by doing a binary search over the possible range.
+
+    // NOTE: this is the gas the transaction used, which is less than the
+    // transaction requires to succeed.
+    // the lowest value is capped by the gas used by the unconstrained transaction
+    let mut lowest_gas_limit = gas_used.saturating_sub(1);
+
+    // As stated in Geth, there is a good chance that the transaction will pass if we set the
+    // gas limit to the execution gas used plus the gas refund, so we check this first
+    // <https://github.com/ethereum/go-ethereum/blob/a5a4fa7032bb248f5a7c40f4e8df2b131c4186a4/eth/gasestimator/gasestimator.go#L135
+    //
+    // Calculate the optimistic gas limit by adding gas used and gas refund,
+    // then applying a 64/63 multiplier to account for gas forwarding rules.
+    let optimistic_gas_limit = (gas_used + gas_refund + CALL_STIPEND_GAS) * 64 / 63;
+    if optimistic_gas_limit < highest_gas_limit {
+        match execute(optimistic_gas_limit) {
+            Ok(res) => {
+                gas_used = res.tx_gas_used();
+                update_estimated_gas_range::<EvmTypes>(
+                    res,
+                    optimistic_gas_limit,
+                    &mut highest_gas_limit,
+                    &mut lowest_gas_limit,
+                )?;
+            }
+            // The previous run succeeded at a higher limit. A failed guess only rules out
+            // this limit and lower ones.
+            Err(err) if err.is_gas_too_low() => lowest_gas_limit = optimistic_gas_limit,
+            Err(err) => return Err(err),
+        }
+    };
+
+    // Bias the first midpoint towards the gas used without probing below the lower bound.
+    let mut mid_gas_limit = std::cmp::min(
+        gas_used.saturating_mul(3).max(lowest_gas_limit.saturating_add(1)),
+        ((highest_gas_limit as u128 + lowest_gas_limit as u128) / 2) as u64,
+    );
+
+    trace!(target: "rpc::eth::estimate", ?highest_gas_limit, ?lowest_gas_limit, ?mid_gas_limit, "Starting binary search for gas");
+
+    // Binary search narrows the range to find the minimum gas limit needed for the transaction
+    // to succeed.
+    while lowest_gas_limit + 1 < highest_gas_limit {
+        // An estimation error is allowed once the current gas limit range used in the binary
+        // search is small enough (less than 1.5% of the highest gas limit)
+        // <https://github.com/ethereum/go-ethereum/blob/a5a4fa7032bb248f5a7c40f4e8df2b131c4186a4/eth/gasestimator/gasestimator.go#L152
+        let ratio = (highest_gas_limit - lowest_gas_limit) as f64 / (highest_gas_limit as f64);
+        if ratio < ESTIMATE_GAS_ERROR_RATIO {
+            break
+        };
+
+        if is_cancelled() {
+            return Err(EthApiError::InternalEthError.into())
+        }
+        // Execute transaction and handle potential gas errors, adjusting limits accordingly.
+        match execute(mid_gas_limit) {
+            Err(err) if err.is_gas_too_high() => {
+                // Decrease the highest gas limit if gas is too high
+                highest_gas_limit = mid_gas_limit;
+            }
+            Err(err) if err.is_gas_too_low() => {
+                // Increase the lowest gas limit if gas is too low
+                lowest_gas_limit = mid_gas_limit;
+            }
+            // Handle other cases, including successful transactions.
+            ethres => {
+                // Update the estimated gas range based on the execution result.
+                update_estimated_gas_range::<EvmTypes>(
+                    ethres?,
+                    mid_gas_limit,
+                    &mut highest_gas_limit,
+                    &mut lowest_gas_limit,
+                )?;
+            }
+        }
+
+        // New midpoint
+        mid_gas_limit = ((highest_gas_limit as u128 + lowest_gas_limit as u128) / 2) as u64;
+    }
+
+    Ok(highest_gas_limit)
 }
 
 fn map_out_of_gas_result<Error, EvmTypes>(
@@ -358,4 +378,50 @@ pub fn update_estimated_gas_range<EvmTypes: evm2::EvmTypes>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use evm2::BaseEvmTypes;
+
+    #[test]
+    fn optimistic_probe_below_minimum_keeps_searching() {
+        const REQUIRED_GAS: u64 = 100_000;
+        const GAS_USED: u64 = 21_000;
+
+        let mut probes = Vec::new();
+        let execute = |limit| -> Result<TxResult, EthApiError> {
+            probes.push(limit);
+            if limit < REQUIRED_GAS {
+                return Err(RpcInvalidTransactionError::GasTooLow.into());
+            }
+            Ok(TxResult::<BaseEvmTypes> {
+                status: true,
+                total_gas_spent: GAS_USED,
+                stop: InstrStop::Stop,
+                ..Default::default()
+            })
+        };
+        // A refund can make the optimistic probe larger than the biased midpoint (3 * gas used).
+        let estimate =
+            search_gas_limit::<_, BaseEvmTypes>(execute, GAS_USED, 60_000, 150_000).unwrap();
+
+        assert_eq!(probes[0], 84_622);
+        assert!(probes[1..].iter().all(|&limit| limit > probes[0]));
+        assert!(estimate >= REQUIRED_GAS);
+        assert!(probes.contains(&estimate));
+    }
+
+    #[test]
+    fn optimistic_probe_propagates_unrelated_errors() {
+        let estimate = search_gas_limit::<_, BaseEvmTypes>(
+            |_| Err(EthApiError::InternalEthError),
+            30_000,
+            0,
+            150_000,
+        );
+
+        assert!(matches!(estimate, Err(EthApiError::InternalEthError)));
+    }
 }
