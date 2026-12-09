@@ -114,6 +114,7 @@ fuzz = [
 ]
 default = [
     "jemalloc",
+    "redb",
     "otlp",
     "otlp-logs",
     "js-tracer",
