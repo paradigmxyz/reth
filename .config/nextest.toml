@@ -272,6 +272,8 @@ not (
   (binary_id(=reth-rpc) and (
     test(=debug::tests::witness_preserves_parent_storage_and_code_reads) or
     test(=eth::bundle::tests::call_bundle_counts_fees_after_coinbase_selfdestruct) or
+    test(=eth::bundle::tests::call_bundle_recovers_transactions_as_it_reaches_them) or
+    test(=eth::bundle::tests::call_bundle_rejects_blob_gas_above_one_block) or
     test(=eth::bundle::tests::call_bundle_rejects_fee_cap_below_base_fee_before_london) or
     test(=eth::bundle::tests::call_bundle_shares_gas_limit_and_takes_blocking_io_permit) or
     test(=eth::bundle::tests::call_bundle_times_out) or
@@ -443,6 +445,7 @@ not (
     test(=db::db_get_mdbx_packed_trie_keys) or
     test(=db::db_get_mdbx_raw_table_range) or
     test(=db::db_get_mdbx_subkey_points_and_ranges) or
+    test(=db::db_list_trie_rows_across_storage_layouts) or
     test(=dev_node_eth_syncing) or
     test(=dev_node_send_tx_and_mine) or
     test(=download::custom_static_files_selection_reuse_and_repair) or
