@@ -4,7 +4,9 @@ use crate::{
     backfill::{BackfillAction, BackfillSyncState},
     engine::{DownloadRequest, EngineApiEvent, FromEngine},
     tree::{
-        error::{InsertBlockFatalError, InsertBlockProcessingError, InsertPayloadError},
+        error::{
+            InsertBlockError, InsertBlockFatalError, InsertBlockProcessingError, InsertPayloadError,
+        },
         payload_validator::EngineValidator,
         BlockStatus, EngineApiTreeHandler, InsertPayloadOk, TreeAction, TreeEvent, WaitForCaches,
     },
@@ -13,17 +15,17 @@ use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::ForkchoiceState;
-use reth_errors::ProviderResult;
+use reth_errors::{ProviderError, ProviderResult};
 use reth_evm::ConfigureEvm;
 use reth_network_p2p::full_block::SealedBlockWithAccessList;
 use reth_payload_primitives::{BuiltPayload, PayloadTypes};
-use reth_primitives_traits::NodePrimitives;
+use reth_primitives_traits::{NodePrimitives, SealedHeader};
 use reth_provider::{
-    BalProvider, BlockReader, ChangeSetReader, DatabaseProviderFactory, HeaderProvider,
-    PruneCheckpointReader, StageCheckpointReader, StateProviderFactory, StateReader,
-    StorageChangeSetReader, StorageSettingsCache,
+    BalProvider, BlockHashReader, BlockReader, ChangeSetReader, DatabaseProviderFactory,
+    HeaderProvider, PruneCheckpointReader, StageCheckpointReader, StateProviderFactory,
+    StateReader, StorageChangeSetReader, StorageSettingsCache,
 };
-use reth_stages_api::ControlFlow;
+use reth_stages_api::{ControlFlow, StageId};
 use tracing::{debug, instrument, trace, warn};
 
 impl<N, P, T, V, C> EngineApiTreeHandler<N, P, T, V, C>
@@ -94,7 +96,9 @@ where
     ///  - moving the remaining canonical in-memory blocks to the non-canonical section
     ///  - making the backfill block the canonical head
     ///
-    /// In case backfill resulted in an unwind, this will remove all in-memory blocks.
+    /// In case backfill resulted in an unwind, this will remove all in-memory blocks, use the
+    /// lowest of the Finish, Execution and `MerkleExecute` checkpoints as the backfill height, and
+    /// run backfill again if it is below the unwind target.
     ///
     /// If the header of the backfill block is not found in the database, the in-memory blocks, the
     /// canonical head and the persisted block stay as they are. An error reading it is returned
@@ -105,15 +109,34 @@ where
     ) -> Result<(), InsertBlockFatalError> {
         debug!(target: "engine::tree", "received backfill sync finished event");
         self.backfill_sync_state = BackfillSyncState::Idle;
+        self.backfill_repair = false;
 
-        // Pipeline unwound, memorize the invalid block and wait for CL for next sync target.
+        // The header is read from the database, because the provider prefers the canonical
+        // in-memory blocks, which can still hold a block that backfill replaced at this height.
+        let provider = self.provider.database_provider_ro()?;
+
+        // Pipeline unwound, memorize the invalid block.
+        let mut repair_target = None;
         let backfill_height = if let ControlFlow::Unwind { bad_block, target } = &ctrl {
             warn!(target: "engine::tree", invalid_block=?bad_block, "Bad block detected in unwind");
             // update the `invalid_headers` cache with the new invalid header
             self.state.invalid_headers.insert(**bad_block);
 
-            // if this was an unwind then the target is the new height
-            Some(*target)
+            // Stages below the unwind target are not unwound, and an import without state leaves
+            // `Execution` and `MerkleExecute` behind `Finish`, so resume from the lowest.
+            let mut height = *target;
+            for stage in [StageId::Finish, StageId::Execution, StageId::MerkleExecute] {
+                let checkpoint = provider.get_stage_checkpoint(stage)?.unwrap_or_default();
+                height = height.min(checkpoint.block_number);
+            }
+            if height < *target {
+                repair_target = Some(
+                    provider
+                        .block_hash(*target)?
+                        .ok_or_else(|| ProviderError::HeaderNotFound((*target).into()))?,
+                );
+            }
+            Some(height)
         } else {
             // backfill height is the block number that the backfill finished at
             ctrl.block_number()
@@ -124,15 +147,12 @@ where
 
         // state house keeping after backfill sync
         // remove all executed blocks below the backfill height
-        //
-        // The header is read from the database, because the provider prefers the canonical
-        // in-memory blocks, which can still hold a block that backfill replaced at this height.
-        let Some(backfill_head) =
-            self.provider.database_provider_ro()?.sealed_header(backfill_height)?
-        else {
+        let Some(backfill_head) = provider.sealed_header(backfill_height)? else {
             debug!(target: "engine::tree", ?ctrl, "Backfill block not found");
             return Ok(())
         };
+        // Release the read transaction before buffered blocks are executed below.
+        drop(provider);
         let backfill_num_hash = backfill_head.num_hash();
 
         if ctrl.is_unwind() {
@@ -170,6 +190,14 @@ where
             self.on_canonicalized_sync_target(backfill_num_hash.hash);
         }
 
+        // Lagging stages catch up to the unwind target before the tree builds on it. Nothing ran
+        // during backfill, so this skips the deferral checks of `emit_event`.
+        if let Some(hash) = repair_target {
+            self.backfill_repair = true;
+            self.dispatch_backfill_action(BackfillAction::Start(hash.into()));
+            return Ok(())
+        }
+
         // check if we need to run backfill again by comparing the most recent backfill target
         // height to the backfill height
         let Some(sync_target_state) = self.state.forkchoice_state_tracker.sync_target_state()
@@ -191,13 +219,15 @@ where
         // None then we can't check the distance anyways.
         //
         // If both are Some, we perform another distance check and return the desired backfill
-        // target
+        // target. A pass after an unwind can finish here, and a target on a rejected block would
+        // only unwind again.
         if let Some(backfill_target) =
             ctrl.block_number().zip(newest_target).and_then(|(progress, target_number)| {
                 // Determines whether or not we should run backfill again, in case
                 // the new gap is still large enough and requires running backfill again
                 self.backfill_sync_target(progress, target_number, None)
-            })
+            }) &&
+            !self.has_rejected_buffered_ancestor(backfill_target)
         {
             // request another backfill run
             self.emit_event(EngineApiEvent::BackfillAction(BackfillAction::Start(
@@ -205,6 +235,12 @@ where
             )));
             return Ok(())
         };
+
+        // A head on a rejected block has nothing left to download.
+        let lowest_ancestor = self.lowest_buffered_ancestor_or(sync_target_state.head_block_hash);
+        if self.state.invalid_headers.get(&lowest_ancestor).is_some() {
+            return self.try_connect_buffered_blocks(self.state.tree_state.current_canonical_head)
+        }
 
         // Check if there are more blocks to sync between current head and FCU target
         if let Some(lowest_buffered) =
@@ -227,7 +263,7 @@ where
                 );
 
                 self.emit_event(EngineApiEvent::Download(
-                    DownloadRequest::block_range(lowest_buffered.parent_hash(), distance)
+                    DownloadRequest::block_range(lowest_buffered.parent_num_hash(), distance)
                         .with_access_lists(self.should_download_access_lists()),
                 ));
                 return Ok(());
@@ -475,7 +511,7 @@ where
             self.distance_from_local_tip(head.number, missing_parent.number)
         {
             trace!(target: "engine::tree", %distance, missing=?missing_parent, "downloading missing parent block range");
-            DownloadRequest::block_range(missing_parent.hash, distance)
+            DownloadRequest::block_range(missing_parent, distance)
         } else {
             trace!(target: "engine::tree", missing=?missing_parent, "downloading missing parent block");
             // This happens when the missing parent is on an outdated
@@ -583,5 +619,40 @@ where
             }
         }
         Ok(None)
+    }
+
+    /// Rejects the buffered children of `parent` that do not validate against it, after a range
+    /// download found `parent` at a number they do not imply.
+    pub(super) fn on_start_number_mismatch(&mut self, parent: SealedHeader<N::BlockHeader>) {
+        let children = self
+            .state
+            .buffer
+            .parent_to_child
+            .get(&parent.hash())
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        for hash in children {
+            if let Some(child) = self.state.buffer.block(&hash) &&
+                let Err(err) =
+                    self.consensus.validate_header_against_parent(child.sealed_header(), &parent)
+            {
+                // Descendants go back into the buffer, where the invalid child rejects them.
+                let mut blocks = self.state.buffer.remove_block_with_children(&hash).into_iter();
+                if let Some(child) = blocks.next() &&
+                    let Err(InsertBlockProcessingError::Fatal(fatal)) = self
+                        .on_insert_block_error(InsertBlockError::consensus_error(
+                            err,
+                            child.split().0,
+                        ))
+                {
+                    warn!(target: "engine::tree", %fatal, "fatal error occurred while rejecting buffered block");
+                }
+                for block in blocks {
+                    self.state.buffer.insert_block(block);
+                }
+            }
+        }
     }
 }

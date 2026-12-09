@@ -47,12 +47,13 @@ reth-storage-overlay = { workspace = true, optional = true }
 reth-testing-utils = { workspace = true, optional = true }
 
 alloy-eip7928.workspace = true
+alloy-genesis.workspace = true
 alloy-primitives.workspace = true
 alloy-consensus.workspace = true
 alloy-rlp.workspace = true
 
 # async
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time"] }
 futures-util.workspace = true
 
 # observability
@@ -86,13 +87,12 @@ reth-trie = { workspace = true, features = ["test-utils"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-network-peers.workspace = true
 
-alloy-genesis.workspace = true
 alloy-eips.workspace = true
 alloy-primitives = { workspace = true, features = ["getrandom", "rand"] }
 reth-db-common.workspace = true
 reth-tracing.workspace = true
 
-tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "test-util"] }
 assert_matches.workspace = true
 rand.workspace = true
 paste.workspace = true

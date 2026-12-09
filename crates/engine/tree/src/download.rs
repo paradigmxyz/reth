@@ -2,6 +2,7 @@
 
 use crate::{engine::DownloadRequest, metrics::BlockDownloaderMetrics};
 use alloy_consensus::BlockHeader;
+use alloy_eips::BlockNumHash;
 use alloy_primitives::{map::B256Set, B256};
 use futures::FutureExt;
 use reth_consensus::Consensus;
@@ -9,6 +10,7 @@ use reth_network_p2p::{
     full_block::{
         FetchFullBlockFuture, FetchFullBlockRangeFuture, FetchFullBlockRangeWithBalFuture,
         FetchFullBlockWithBalFuture, FullBlockClient, SealedBlockWithAccessList,
+        StartNumberMismatch,
     },
     BlockAccessListsClient, BlockClient,
 };
@@ -21,6 +23,10 @@ use std::{
     task::{Context, Poll},
 };
 use tracing::trace;
+
+// Blocks of a finished range download, or the header that proved its start number wrong.
+type BlockRangeResult<B> =
+    Result<Vec<SealedBlockWithAccessList<B>>, StartNumberMismatch<<B as Block>::Header>>;
 
 /// A trait that can download blocks on demand.
 pub trait BlockDownloader: Send + Sync {
@@ -48,6 +54,8 @@ pub enum DownloadAction {
 pub enum DownloadOutcome<B: Block> {
     /// Downloaded blocks with optional block access list data.
     Blocks(Vec<SealedBlockWithAccessList<B>>),
+    /// A range download ended because its start header is not at the requested block number.
+    StartNumberMismatch(StartNumberMismatch<B::Header>),
     /// New download started.
     NewDownloadStarted {
         /// How many blocks are pending in this download.
@@ -109,8 +117,8 @@ where
             DownloadRequest::BlockSet { hashes, access_lists } => {
                 self.download_block_set(hashes, access_lists)
             }
-            DownloadRequest::BlockRange { hash, count, access_lists } => {
-                self.download_block_range(hash, count, access_lists)
+            DownloadRequest::BlockRange { start, count, access_lists } => {
+                self.download_block_range(start, count, access_lists)
             }
         }
     }
@@ -123,12 +131,15 @@ where
     }
 
     /// Processes a block range download request.
-    fn download_block_range(&mut self, hash: B256, count: u64, access_lists: bool) {
+    fn download_block_range(&mut self, start: BlockNumHash, count: u64, access_lists: bool) {
         if count == 1 {
-            self.download_full_block(hash, access_lists);
+            // A single block is fetched by hash alone, so its number is left to the tree, which
+            // validates the buffered child against the downloaded block.
+            self.download_full_block(start.hash, access_lists);
         } else {
             if self.inflight_block_range_requests.iter().any(|request| {
-                request.start_hash() == hash &&
+                request.start_hash() == start.hash &&
+                    request.start_number() == start.number &&
                     request.count() == count &&
                     request.access_lists() == access_lists
             }) {
@@ -137,7 +148,7 @@ where
 
             trace!(
                 target: "engine::download",
-                ?hash,
+                ?start,
                 ?count,
                 access_lists,
                 "start downloading full block range."
@@ -146,11 +157,11 @@ where
             let request = if access_lists {
                 FullBlockRangeDownload::WithAccessLists(
                     self.full_block_client
-                        .get_full_block_range_with_optional_access_lists(hash, count),
+                        .get_full_block_range_with_optional_access_lists(start, count),
                 )
             } else {
                 FullBlockRangeDownload::Blocks(
-                    self.full_block_client.get_full_block_range(hash, count),
+                    self.full_block_client.get_full_block_range(start, count),
                 )
             };
             self.push_pending_event(DownloadOutcome::NewDownloadStarted {
@@ -256,10 +267,17 @@ where
         // advance all full block range requests
         for idx in (0..self.inflight_block_range_requests.len()).rev() {
             let mut request = self.inflight_block_range_requests.swap_remove(idx);
-            if let Poll::Ready(blocks) = request.poll(cx) {
-                trace!(target: "engine::download", len=?blocks.len(), first=?blocks.first().map(|b| b.num_hash()), last=?blocks.last().map(|b| b.num_hash()), "Received full block range, buffering");
-                self.set_buffered_blocks
-                    .extend(blocks.into_iter().map(OrderedDownloadedBlock).map(Reverse));
+            if let Poll::Ready(result) = request.poll(cx) {
+                match result {
+                    Ok(blocks) => {
+                        trace!(target: "engine::download", len=?blocks.len(), first=?blocks.first().map(|b| b.num_hash()), last=?blocks.last().map(|b| b.num_hash()), "Received full block range, buffering");
+                        self.set_buffered_blocks
+                            .extend(blocks.into_iter().map(OrderedDownloadedBlock).map(Reverse));
+                    }
+                    Err(mismatch) => {
+                        self.push_pending_event(DownloadOutcome::StartNumberMismatch(mismatch))
+                    }
+                }
             } else {
                 // still pending
                 self.inflight_block_range_requests.push(request);
@@ -267,6 +285,11 @@ where
         }
 
         self.update_block_download_metrics();
+
+        // Buffered blocks stay for the next poll, which the caller makes after any outcome.
+        if let Some(pending_event) = self.pop_pending_event() {
+            return Poll::Ready(pending_event);
+        }
 
         if self.set_buffered_blocks.is_empty() {
             return Poll::Pending;
@@ -371,6 +394,14 @@ where
         }
     }
 
+    // Block number the start header must have.
+    const fn start_number(&self) -> u64 {
+        match self {
+            Self::Blocks(req) => req.start_number(),
+            Self::WithAccessLists(req) => req.start_number(),
+        }
+    }
+
     /// Returns the number of requested blocks.
     const fn count(&self) -> u64 {
         match self {
@@ -385,14 +416,11 @@ where
     }
 
     /// Advances the download.
-    fn poll(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Vec<SealedBlockWithAccessList<Client::Block>>> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<BlockRangeResult<Client::Block>> {
         match self {
             Self::Blocks(req) => req
                 .poll_unpin(cx)
-                .map(|blocks| blocks.into_iter().map(SealedBlockWith::from_block).collect()),
+                .map_ok(|blocks| blocks.into_iter().map(SealedBlockWith::from_block).collect()),
             Self::WithAccessLists(req) => req.poll_unpin(cx),
         }
     }
@@ -466,7 +494,7 @@ mod tests {
 
         // send block range download request
         block_downloader.on_action(DownloadAction::Download(DownloadRequest::block_range(
-            tip.hash(),
+            tip.num_hash(),
             tip.number,
         )));
 
@@ -503,16 +531,23 @@ mod tests {
     #[tokio::test]
     async fn block_downloader_deduplicates_range_requests() {
         let TestHarness { mut block_downloader, client } = TestHarness::new(3);
-        let hash = client.highest_block().unwrap().hash();
-        let request = || DownloadRequest::block_range(hash, 2);
+        let start = client.highest_block().unwrap().num_hash();
+        let request = || DownloadRequest::block_range(start, 2);
 
         block_downloader.on_action(DownloadAction::Download(request()));
         block_downloader.on_action(DownloadAction::Download(request()));
         assert_eq!(block_downloader.inflight_block_range_requests.len(), 1);
 
-        block_downloader.on_action(DownloadAction::Download(DownloadRequest::block_range(hash, 3)));
+        block_downloader
+            .on_action(DownloadAction::Download(DownloadRequest::block_range(start, 3)));
         block_downloader.on_action(DownloadAction::Download(request().with_access_lists(true)));
         assert_eq!(block_downloader.inflight_block_range_requests.len(), 3);
+
+        // a different start number can resolve differently, so it is not a duplicate.
+        let wrong_start = BlockNumHash::new(start.number + 1, start.hash);
+        block_downloader
+            .on_action(DownloadAction::Download(DownloadRequest::block_range(wrong_start, 2)));
+        assert_eq!(block_downloader.inflight_block_range_requests.len(), 4);
     }
 
     #[tokio::test]
@@ -591,7 +626,7 @@ mod tests {
         let tip = client.highest_block().expect("there should be blocks here");
 
         block_downloader.on_action(DownloadAction::Download(
-            DownloadRequest::block_range(tip.hash(), tip.number).with_access_lists(true),
+            DownloadRequest::block_range(tip.num_hash(), tip.number).with_access_lists(true),
         ));
 
         let sync_future = poll_fn(|cx| block_downloader.poll(cx));
@@ -623,7 +658,7 @@ mod tests {
 
         // send block range download request
         block_downloader.on_action(DownloadAction::Download(DownloadRequest::block_range(
-            tip.hash(),
+            tip.num_hash(),
             tip.number,
         )));
 
@@ -651,5 +686,52 @@ mod tests {
 
         // ensure we have no in flight full block request
         assert_eq!(block_downloader.inflight_full_block_requests.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn block_downloader_range_request_start_number_mismatch() {
+        let TestHarness { mut block_downloader, client } = TestHarness::new(3);
+        let tip = client.highest_block().expect("there should be blocks here");
+
+        // a buffered child claiming a higher number requests the range one block below it.
+        let start = BlockNumHash::new(tip.number + 5, tip.hash());
+        block_downloader
+            .on_action(DownloadAction::Download(DownloadRequest::block_range(start, start.number)));
+
+        let next_ready = poll_fn(|cx| block_downloader.poll(cx)).await;
+        assert_matches!(next_ready, DownloadOutcome::NewDownloadStarted { .. });
+
+        // the poll that resolves the range reports the mismatch immediately.
+        let next_ready = poll_fn(|cx| block_downloader.poll(cx))
+            .now_or_never()
+            .expect("mismatch should be reported");
+        assert_matches!(next_ready, DownloadOutcome::StartNumberMismatch(mismatch) => {
+            assert_eq!(&mismatch.header, tip.sealed_header());
+        });
+        assert!(block_downloader.inflight_block_range_requests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn block_downloader_single_block_range_request() {
+        let TestHarness { mut block_downloader, client } = TestHarness::new(3);
+        let tip = client.highest_block().expect("there should be blocks here");
+
+        // a single block is fetched by hash, whatever number its buffered child claims.
+        let start = BlockNumHash::new(tip.number + 5, tip.hash());
+        block_downloader
+            .on_action(DownloadAction::Download(DownloadRequest::block_range(start, 1)));
+        assert_eq!(block_downloader.inflight_full_block_requests.len(), 1);
+        assert!(block_downloader.inflight_block_range_requests.is_empty());
+
+        let next_ready = poll_fn(|cx| block_downloader.poll(cx)).await;
+        assert_matches!(next_ready, DownloadOutcome::NewDownloadStarted { remaining_blocks, .. } => {
+            assert_eq!(remaining_blocks, 1);
+        });
+
+        let next_ready = poll_fn(|cx| block_downloader.poll(cx)).await;
+        assert_matches!(next_ready, DownloadOutcome::Blocks(blocks) => {
+            assert_eq!(blocks.len(), 1);
+            assert_eq!(blocks[0].number(), tip.number);
+        });
     }
 }

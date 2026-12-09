@@ -326,11 +326,14 @@ async fn test_eth_subscribe_syncing_task_exits_on_disconnect() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let baseline = metrics.num_alive_tasks();
 
-    // Raw `eth_subscribe` calls: alloy neither deduplicates nor unsubscribes them, so the server
-    // keeps one task per call until the connection closes.
-    let client = handle.ws_client().await.unwrap();
-    for _ in 0..SUBSCRIPTIONS {
-        let _: Value = client.request("eth_subscribe", ("syncing",)).await.unwrap();
+    // A raw client, because alloy unsubscribes subscriptions it doesn't route, so the server keeps
+    // one task per call until the connection closes.
+    let mut client = WebSocketTestClient::new(handle.ws_local_addr().unwrap()).await.unwrap();
+    for id in 0..SUBSCRIPTIONS {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "eth_subscribe", "params": ["syncing"],
+        });
+        client.send(request.to_string()).await.unwrap();
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     while metrics.num_alive_tasks() < baseline + SUBSCRIPTIONS && Instant::now() < deadline {

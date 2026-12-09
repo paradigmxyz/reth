@@ -36,6 +36,8 @@ slow-timeout = { period = "1m", terminate-after = 5 }
 # Existing source-level DST ignores still apply.
 default-filter = '''
 not (
+  (binary_id(=reth-basic-payload-builder) and
+    test(=tests::second_build_waits_one_interval)) or
   (binary_id(=reth-cli-commands) and (
     test(=db::migrate_v2::tests::migrates_changesets_of_aligned_genesis_chain) or
     test(=db::migrate_v2::tests::migrates_changesets_of_unaligned_genesis_chain) or
@@ -268,8 +270,6 @@ not (
     test(=segments::user::transaction_lookup::tests::prune_transaction_zero_when_earlier_blocks_are_empty)
   )) or
   (binary_id(=reth-rpc) and (
-    test(=debug::tests::struct_logs_halt_past_byte_limit) or
-    test(=debug::tests::struct_logs_share_response_size_limit) or
     test(=debug::tests::witness_preserves_parent_storage_and_code_reads) or
     test(=eth::bundle::tests::call_bundle_counts_fees_after_coinbase_selfdestruct) or
     test(=eth::bundle::tests::call_bundle_rejects_fee_cap_below_base_fee_before_london) or
@@ -277,10 +277,11 @@ not (
     test(=eth::bundle::tests::call_bundle_times_out) or
     test(=eth::bundle::tests::call_bundle_uses_next_block_base_fee) or
     test(=eth::bundle::tests::call_bundle_uses_separate_gas_pools_after_amsterdam) or
+    test(=eth::core::tests::block_access_list_replay_stops_when_cancelled) or
     test(=eth::core::tests::call_allowance_respects_rpc_gas_cap) or
     test(=eth::core::tests::call_converts_request_once_as_sent) or
     test(=eth::core::tests::call_many_methods_limit_calls_and_share_gas_cap) or
-    test(=eth::core::tests::call_preserves_block_number_and_saturates_fee_overrides) or
+    test(=eth::core::tests::call_preserves_block_number_and_fee_overrides) or
     test(=eth::core::tests::create_access_list_excludes_authorization_authorities) or
     test(=eth::core::tests::create_access_list_gas_includes_generated_list) or
     test(=eth::core::tests::create_access_list_permit_stays_with_blocking_task) or
@@ -442,11 +443,14 @@ not (
     test(=db::db_get_mdbx_packed_trie_keys) or
     test(=db::db_get_mdbx_raw_table_range) or
     test(=db::db_get_mdbx_subkey_points_and_ranges) or
+    test(=db::db_list_trie_rows_across_storage_layouts) or
     test(=dev_node_eth_syncing) or
     test(=dev_node_send_tx_and_mine) or
     test(=download::custom_static_files_selection_reuse_and_repair) or
     test(=download::future_transaction_cutoff_restores_a_bootable_node) or
     test(=download::manifest_selection_reuse_and_repair) or
+    test(=import_multiple_files_after_lookup_checkpoint_rewind) or
+    test(=init_applies_static_file_sizes) or
     test(=migrate_v2_and_reopen_at_nonzero_genesis)
   ))
 )

@@ -1,5 +1,5 @@
 [workspace.package]
-version = "2.11.0"
+version = "2.12.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -341,8 +341,8 @@ reth-cli = { path = "crates/cli/cli" }
 reth-cli-commands = { path = "crates/cli/commands" }
 reth-cli-runner = { path = "crates/cli/runner" }
 reth-cli-util = { path = "crates/cli/util" }
-reth-codecs = { version = "0.8.2", default-features = false }
-reth-codecs-derive = "0.8.2"
+reth-codecs = { version = "0.9.0", default-features = false }
+reth-codecs-derive = "0.9.0"
 reth-concurrency = { path = "crates/concurrency", default-features = false }
 reth-concurrency-macros = { path = "crates/concurrency/macros" }
 reth-config = { path = "crates/config", default-features = false }
@@ -412,7 +412,7 @@ reth-payload-builder = { path = "crates/payload/builder" }
 reth-payload-builder-primitives = { path = "crates/payload/builder-primitives" }
 reth-payload-primitives = { path = "crates/payload/primitives" }
 reth-payload-validator = { path = "crates/payload/validator" }
-reth-primitives-traits = { version = "0.8.2", default-features = false }
+reth-primitives-traits = { version = "0.9.0", default-features = false }
 reth-provider = { path = "crates/storage/provider" }
 reth-prune = { path = "crates/prune/prune" }
 reth-prune-types = { path = "crates/prune/types", default-features = false }
@@ -425,7 +425,7 @@ reth-rpc-eth-types = { path = "crates/rpc/rpc-eth-types", default-features = fal
 reth-rpc-layer = { path = "crates/rpc/rpc-layer" }
 reth-rpc-server-types = { path = "crates/rpc/rpc-server-types" }
 reth-rpc-convert = { path = "crates/rpc/rpc-convert" }
-reth-rpc-traits = { version = "0.8.2", default-features = false }
+reth-rpc-traits = { version = "0.9.0", default-features = false }
 reth-snap-sync = { path = "crates/snap-sync" }
 reth-stages = { path = "crates/stages/stages" }
 reth-stages-api = { path = "crates/stages/api" }
@@ -446,12 +446,12 @@ reth-trie-common = { path = "crates/trie/common", default-features = false }
 reth-trie-db = { path = "crates/trie/db" }
 reth-trie-parallel = { path = "crates/trie/parallel" }
 reth-trie-sparse = { path = "crates/trie/sparse", default-features = false }
-reth-zstd-compressors = { version = "0.8.2", default-features = false }
+reth-zstd-compressors = { version = "0.9.0", default-features = false }
 
 # evm2
-evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "e80df9c46a8240b056a076ab930b1c5ecf7f1e47", default-features = false }
-evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "e80df9c46a8240b056a076ab930b1c5ecf7f1e47", default-features = false }
-evm2-jit = { git = "https://github.com/alloy-rs/evm2", rev = "e80df9c46a8240b056a076ab930b1c5ecf7f1e47", default-features = false }
+evm2 = { version = "1.0.0", default-features = false }
+evm2-inspectors = { version = "1.0.0", default-features = false }
+evm2-jit = { version = "1.0.0", default-features = false }
 
 # eth
 alloy-dyn-abi = "1.6.1"
@@ -464,31 +464,31 @@ alloy-eip7928 = { version = "0.4.10", default-features = false, features = ["rlp
 alloy-rlp = { version = "0.3.16", default-features = false, features = ["core-net"] }
 alloy-trie = { version = "0.9.9", default-features = false }
 
-alloy-hardforks = "0.4.11"
+alloy-hardforks = "0.4.12"
 
-alloy-consensus = { version = "2.6.1", default-features = false }
-alloy-contract = { version = "2.6.1", default-features = false }
-alloy-eips = { version = "2.6.1", default-features = false }
-alloy-genesis = { version = "2.6.1", default-features = false }
-alloy-json-rpc = { version = "2.6.1", default-features = false }
-alloy-network = { version = "2.6.1", default-features = false }
-alloy-node-bindings = "2.6.1"
-alloy-provider = { version = "2.6.1", features = ["reqwest", "debug-api"], default-features = false }
-alloy-rpc-client = { version = "2.6.1", default-features = false }
-alloy-rpc-types = { version = "2.6.1", features = ["eth"], default-features = false }
-alloy-rpc-types-admin = { version = "2.6.1", default-features = false }
-alloy-rpc-types-anvil = { version = "2.6.1", default-features = false }
-alloy-rpc-types-beacon = { version = "2.6.1", default-features = false }
-alloy-rpc-types-debug = { version = "2.6.1", default-features = false }
-alloy-rpc-types-engine = { version = "2.6.1", default-features = false }
-alloy-rpc-types-eth = { version = "2.6.1", default-features = false }
-alloy-rpc-types-mev = { version = "2.6.1", default-features = false }
-alloy-rpc-types-trace = { version = "2.6.1", default-features = false }
-alloy-rpc-types-txpool = { version = "2.6.1", default-features = false }
-alloy-serde = { version = "2.6.1", default-features = false }
-alloy-signer = { version = "2.6.1", default-features = false }
-alloy-signer-local = { version = "2.6.1", default-features = false }
-alloy-transport = { version = "2.6.1" }
+alloy-consensus = { version = "2.8.0", default-features = false }
+alloy-contract = { version = "2.8.0", default-features = false }
+alloy-eips = { version = "2.8.0", default-features = false }
+alloy-genesis = { version = "2.8.0", default-features = false }
+alloy-json-rpc = { version = "2.8.0", default-features = false }
+alloy-network = { version = "2.8.0", default-features = false }
+alloy-node-bindings = "2.8.0"
+alloy-provider = { version = "2.8.0", features = ["reqwest", "debug-api"], default-features = false }
+alloy-rpc-client = { version = "2.8.0", default-features = false }
+alloy-rpc-types = { version = "2.8.0", features = ["eth"], default-features = false }
+alloy-rpc-types-admin = { version = "2.8.0", default-features = false }
+alloy-rpc-types-anvil = { version = "2.8.0", default-features = false }
+alloy-rpc-types-beacon = { version = "2.8.0", default-features = false }
+alloy-rpc-types-debug = { version = "2.8.0", default-features = false }
+alloy-rpc-types-engine = { version = "2.8.0", default-features = false }
+alloy-rpc-types-eth = { version = "2.8.0", default-features = false }
+alloy-rpc-types-mev = { version = "2.8.0", default-features = false }
+alloy-rpc-types-trace = { version = "2.8.0", default-features = false }
+alloy-rpc-types-txpool = { version = "2.8.0", default-features = false }
+alloy-serde = { version = "2.8.0", default-features = false }
+alloy-signer = { version = "2.8.0", default-features = false }
+alloy-signer-local = { version = "2.8.0", default-features = false }
+alloy-transport = { version = "2.8.0" }
 
 # misc
 derive-where = { version = "1.6", default-features = false }
@@ -514,10 +514,10 @@ fdlimit = "0.3.0"
 fixed-map = { version = "0.9", default-features = false }
 flate2 = "1.0"
 hashbrown = { version = "0.17", default-features = false }
+hashlink = { version = "0.12", default-features = false }
 imbl = "7"
 itertools = { version = "0.14", default-features = false }
 jiff = { version = "0.2.37", default-features = false, features = ["std"] }
-linked_hash_set = "0.1"
 libc = "0.2"
 lz4 = "1.28.1"
 modular-bitfield = "0.13.1"
@@ -579,6 +579,9 @@ futures-util = { version = "0.3", default-features = false }
 hyper = "1.9"
 hyper-util = "0.1.5"
 pin-project = "1.1.12"
+# FIXME: rustls >=0.23.48 offers X25519MLKEM768 first, but it only prefers post-quantum key
+# exchange and falls back to classical groups. Revisit key share selection (and requiring PQ)
+# once https://github.com/rustls/rustls/pull/3498 lands.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 tracing-futures = "0.2"
 tower = "0.5"
@@ -646,20 +649,18 @@ tikv-jemallocator = "0.6"
 tracy-client = { version = "0.18.0", features = ["demangle"] }
 snmalloc-rs = { version = "0.3.7", features = ["build_cc"] }
 
-aes = "0.8.1"
+aes = { version = "0.9", default-features = false }
 anyhow = "1.0"
 bindgen = { version = "0.72", default-features = false }
 cc = "1.2.62"
-cipher = "0.4.3"
 comfy-table = "7.0"
 concat-kdf = "0.1.0"
 crossbeam-channel = "0.5.13"
 crossbeam-queue = "0.3"
 crossbeam-utils = "0.8"
 crossterm = "0.29.0"
-ctr = "0.9.2"
+ctr = { version = "0.10", default-features = false }
 data-encoding = "2"
-digest = "0.10.5"
 hash-db = "=0.15.2"
 hickory-resolver = "0.26.1"
 hmac = "0.12.1"
@@ -692,18 +693,3 @@ walkdir = "2.3.3"
 
 # networking
 ipnet = "2.11"
-
-# evm2 is patched through its pre-transfer URL, which redirects to alloy-rs/evm2, because Cargo
-# rejects a patch from the same source.
-[patch."https://github.com/alloy-rs/evm2"]
-evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "e80df9c46a8240b056a076ab930b1c5ecf7f1e47" }
-evm2-inspectors = { git = "https://github.com/DaniPopes/evm2", rev = "e80df9c46a8240b056a076ab930b1c5ecf7f1e47" }
-evm2-jit = { git = "https://github.com/DaniPopes/evm2", rev = "e80df9c46a8240b056a076ab930b1c5ecf7f1e47" }
-
-[patch.crates-io]
-# reth-core
-reth-codecs = { git = "https://github.com/paradigmxyz/reth-core", rev = "15c627dace6027a01c3bc5effe5f1a777f162a9d" }
-reth-codecs-derive = { git = "https://github.com/paradigmxyz/reth-core", rev = "15c627dace6027a01c3bc5effe5f1a777f162a9d" }
-reth-primitives-traits = { git = "https://github.com/paradigmxyz/reth-core", rev = "15c627dace6027a01c3bc5effe5f1a777f162a9d" }
-reth-rpc-traits = { git = "https://github.com/paradigmxyz/reth-core", rev = "15c627dace6027a01c3bc5effe5f1a777f162a9d" }
-reth-zstd-compressors = { git = "https://github.com/paradigmxyz/reth-core", rev = "15c627dace6027a01c3bc5effe5f1a777f162a9d" }

@@ -28,7 +28,8 @@
 //! Undelivered hashes after the last delivered hash keep the peer as a candidate only if it
 //! delivered at least half of the request, treating that tail as potentially truncated. This is
 //! a retry heuristic: transaction counts do not establish whether the response reached a byte
-//! limit. Requiring half the request limits repeated low-progress retries. A dropped peer's later
+//! limit. Requiring half the request limits repeated low-progress retries. A response at the
+//! [`MAX_SIDECAR_BLOBS_SERVE`] blob cap is treated as truncated too. A dropped peer's later
 //! announcements of the hash are ignored while it is tracked, so it cannot take retries from
 //! candidates that were not asked yet.
 //!
@@ -43,8 +44,8 @@
 //! - a per peer limit on the number of tracked hashes it is a candidate for, so a single peer
 //!   cannot flood the fetcher with announcements
 //! - a global limit on the number of tracked hashes, at which the peer tracking the most hashes
-//!   gives up its oldest pending hash, so a group of peers flooding the fetcher evicts its own
-//!   hashes rather than everyone else's
+//!   gives up a pending hash only it announced, so a group of peers flooding the fetcher evicts its
+//!   own hashes rather than everyone else's
 //! - a fixed number of candidates per hash and a separate fetch-attempt limit, so remembering
 //!   recent fallback sources does not allow unlimited retries
 
@@ -63,6 +64,7 @@ use super::{
 };
 use crate::metrics::TransactionFetcherMetrics;
 use alloy_consensus::transaction::PooledTransaction;
+use alloy_eips::eip7594::MAX_BLOBS_PER_TX_FUSAKA;
 use alloy_primitives::{
     map::{B256Map, B256Set, Entry, FbBuildHasher, HashMap},
     TxHash,
@@ -74,6 +76,7 @@ use reth_network_api::PeerRequest;
 use reth_network_p2p::error::{RequestError, RequestResult};
 use reth_network_peers::PeerId;
 use reth_primitives_traits::SignedTransaction;
+use reth_transaction_pool::pool::MAX_SIDECAR_BLOBS_SERVE;
 use smallvec::SmallVec;
 use std::{
     collections::{BinaryHeap, VecDeque},
@@ -82,7 +85,7 @@ use std::{
     task::{ready, Context, Poll},
 };
 use tokio::sync::{mpsc::error::TrySendError, oneshot};
-use tracing::trace;
+use tracing::{trace, warn};
 
 /// Maximum live entries inspected in a global fallback eviction search.
 const MAX_EVICTION_ATTEMPTS: usize = 8;
@@ -118,8 +121,8 @@ pub struct TransactionFetcher<N: NetworkPrimitives = EthNetworkPrimitives> {
     inflight: FuturesUnordered<InflightRequest<N::PooledTransaction>>,
     /// Number of tracked hashes that are part of an inflight request.
     num_fetching: usize,
-    /// Reused when verifying responses, so no sets are allocated per response.
-    scratch_requested: B256Set,
+    // Reused when verifying responses, so no maps are allocated per response.
+    scratch_requested: B256Map<Candidate>,
     /// Reused when verifying responses, so no sets are allocated per response.
     scratch_delivered: B256Set,
     /// Reused when processing announcements, so no vector is allocated per announcement.
@@ -214,6 +217,9 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         queue.clear();
         // Entries at the front of `queue` already evicted or moved into the peer queue.
         let mut queue_start = 0;
+        // Hashes first tracked by this announcement have newer generations, and only this peer
+        // announced them.
+        let first_generation = self.next_generation;
         // Other peers can only lose tracked hashes during this announcement. Refresh their
         // heap entries lazily instead of scanning every peer for each hash at capacity.
         let mut eviction = None;
@@ -222,7 +228,6 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         let mut retired_candidates = DeferredCandidateRemovals::default();
 
         for AnnouncedTransaction { hash, metadata } in announcement {
-            let size = announced_size(metadata);
             let at_capacity = self.hashes.len() >= max_total;
 
             // whether the hash is queued for the peer right away
@@ -230,8 +235,8 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                 Entry::Occupied(mut occupied) => {
                     let entry = occupied.get_mut();
                     if let Some(candidate) = entry.candidate_mut(key) {
-                        // announced before by this peer, keep the latest size
-                        candidate.set_size(size);
+                        // Keep the latest metadata for repeat announcements from this peer.
+                        candidate.set_metadata(metadata);
                         continue
                     }
                     if entry.failed.contains(&key) {
@@ -261,9 +266,9 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                         (entry.fetching_by.is_none() &&
                             !entry.candidates.iter().any(Candidate::is_queued));
                     let candidate = if eager {
-                        Candidate::queued(key, size)
+                        Candidate::queued(key, metadata)
                     } else {
-                        Candidate::unqueued(key, size)
+                        Candidate::unqueued(key, metadata)
                     };
                     entry.candidates.push(candidate);
                     (eager, entry.generation)
@@ -288,9 +293,9 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                             dropped_at_capacity += 1;
                             continue
                         }
-                        self.hashes.insert(hash, TxEntry::new(key, size, generation));
+                        self.hashes.insert(hash, TxEntry::new(key, metadata, generation));
                     } else {
-                        vacant.insert(TxEntry::new(key, size, generation));
+                        vacant.insert(TxEntry::new(key, metadata, generation));
                     }
                     self.record_order(hash, generation);
                     (true, generation)
@@ -314,6 +319,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                     (hash, generation),
                     QueuePosition::Back,
                     max_per_peer,
+                    generation >= first_generation,
                 );
             }
         }
@@ -383,7 +389,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                 .min(SOFT_LIMIT_COUNT_HASHES_IN_GET_POOLED_TRANSACTIONS_REQUEST);
             let request_id = self.next_request_id;
             self.next_request_id += 1;
-            let hashes = self.pack_request(key, request_id, limit);
+            let (hashes, announced) = self.pack_request(key, request_id, limit);
             if hashes.is_empty() {
                 continue
             }
@@ -411,6 +417,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                         version: session.version(),
                         client_version: session.client_version.clone(),
                         hashes,
+                        announced,
                         response: rx,
                     });
                     sent += 1;
@@ -464,6 +471,8 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         // overall than checking for gone peers whenever candidates are counted.
         let mut dropped = 0u64;
         let mut requeue = Vec::new();
+        // Hashes left to a single candidate that has them queued already.
+        let mut exclusive = Vec::new();
         self.hashes.retain(|hash, entry| {
             let before = entry.candidates.len();
             entry.candidates.retain(|candidate| candidate.peer != key);
@@ -477,9 +486,14 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             // the hash must stay queued for at least one candidate
             if !entry.candidates.iter().any(|candidate| candidate.is_queued()) {
                 requeue.push((entry.generation, *hash, entry.unqueued_candidates()));
+            } else if let [candidate] = entry.candidates.as_slice() {
+                exclusive.push((candidate.peer, *hash, entry.generation));
             }
             true
         });
+        for (candidate, hash, generation) in exclusive {
+            self.record_evictable(candidate, hash, generation);
+        }
 
         let mut requeued = SmallVec::<[PeerKey; MAX_COUNT_CANDIDATE_PEERS_PER_HASH]>::new();
         // Requeue at the front in reverse announcement order.
@@ -538,9 +552,24 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         let Some(entry) = self.hashes.get_mut(&hash) else { return };
         let generation = entry.generation;
         if let Some(candidate) = entry.candidate_mut(key) {
-            candidate.set_queued(true);
+            candidate.queued = true;
         }
-        peer.push_queue(&self.hashes, key, (hash, generation), position, max_per_peer);
+        let exclusive = entry.is_evictable_by(key, generation);
+        peer.push_queue(&self.hashes, key, (hash, generation), position, max_per_peer, exclusive);
+    }
+
+    // Records a pending hash that only `key` announced as evictable by it.
+    fn record_evictable(&mut self, key: PeerKey, hash: TxHash, generation: u64) {
+        let max_per_peer = self.config.max_announced_hashes_per_peer as usize;
+        if let Some(peer) = self.peers.get_mut(&key) {
+            peer.push_evictable(
+                &self.hashes,
+                key,
+                (hash, generation),
+                QueuePosition::Back,
+                max_per_peer,
+            );
+        }
     }
 
     /// Records a newly tracked hash in the eviction order.
@@ -560,12 +589,9 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
     /// Evicts a pending hash to make room for one announced by `announcer` and returns whether
     /// one was found.
     ///
-    /// Prefer the oldest exclusively announced pending hash of the peer tracking the most
-    /// hashes, so a group of peers flooding the fetcher gives up its own hashes when possible. The
-    /// announcer gives way when it tracks as many hashes as the busiest peer. If the
-    /// chosen peer has no exclusively announced pending hash, the oldest pending hash overall
-    /// is evicted. Preferring exclusive hashes protects other peers' work when possible, while
-    /// the fallback prevents co-announcements from making the entire cache unevictable.
+    /// Prefers a hash only the busiest peer announced, the announcer winning ties, so flooding
+    /// peers give up their own hashes. Otherwise evicts the oldest pending hash, so
+    /// co-announcements cannot make the cache unevictable.
     ///
     /// `queued` are the hashes of the current announcement that are not in the announcer's queue
     /// yet; `queued_start` marks entries already evicted or moved into the peer queue.
@@ -574,18 +600,15 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         announcer: PeerKey,
         queued: &[(TxHash, u64)],
         queued_start: &mut usize,
-        eviction: &mut Option<EvictionState>,
+        eviction: &mut Option<BinaryHeap<(usize, PeerKey)>>,
     ) -> bool {
-        let eviction = eviction.get_or_insert_with(|| EvictionState {
-            peers: self
-                .peers
+        let heap = eviction.get_or_insert_with(|| {
+            self.peers
                 .iter()
                 .filter(|(key, peer)| **key != announcer && peer.tracked > 0)
                 .map(|(key, peer)| (peer.tracked, *key))
-                .collect(),
-            exclusive: Default::default(),
+                .collect()
         });
-        let heap = &mut eviction.peers;
         let (mut tracked, mut key) = loop {
             let Some(&(previous, key)) = heap.peek() else { break (0, announcer) };
             let current = self.peers.get(&key).map_or(0, |peer| peer.tracked);
@@ -606,7 +629,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         if tracked == 0 {
             return self.evict_oldest_pending()
         }
-        if self.evict_oldest_pending_of(key, &mut eviction.exclusive) {
+        if self.evict_exclusive_of(key) {
             return true
         }
         if key == announcer {
@@ -629,39 +652,13 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         self.evict_oldest_pending()
     }
 
-    /// Evicts the oldest pending hash announced only by this peer, if one exists.
-    ///
-    /// Scan each selected peer's queue once per announcement. A bounded prefix can hide
-    /// exclusive victims behind shared hashes; caching avoids rescanning that prefix for every
-    /// eviction. Newly tracked hashes from the current announcement are handled by its cursor.
-    fn evict_oldest_pending_of(
-        &mut self,
-        key: PeerKey,
-        exclusive: &mut HashMap<PeerKey, VecDeque<(TxHash, u64)>>,
-    ) -> bool {
-        let candidates = exclusive.entry(key).or_insert_with(|| {
-            self.peers
-                .get(&key)
-                .into_iter()
-                .flat_map(|peer| &peer.queue)
-                .filter(|(hash, generation)| {
-                    self.hashes.get(hash).is_some_and(|entry| {
-                        entry.generation == *generation &&
-                            entry.candidates.len() == 1 &&
-                            entry.has_candidate(key) &&
-                            entry.fetching_by.is_none()
-                    })
-                })
-                .copied()
-                .collect()
-        });
-        while let Some((hash, generation)) = candidates.pop_front() {
-            if self.hashes.get(&hash).is_some_and(|entry| {
-                entry.generation == generation &&
-                    entry.candidates.len() == 1 &&
-                    entry.has_candidate(key) &&
-                    entry.fetching_by.is_none()
-            }) {
+    // Evicts a hash from the peer's `evictable` list and returns whether one was found. Stale
+    // entries are dropped as they are taken, so an eviction is amortized O(1). Hashes from the
+    // current announcement are handled by its cursor.
+    fn evict_exclusive_of(&mut self, key: PeerKey) -> bool {
+        let Some(peer) = self.peers.get_mut(&key) else { return false };
+        while let Some((hash, generation)) = peer.evictable.pop_front() {
+            if self.hashes.get(&hash).is_some_and(|entry| entry.is_evictable_by(key, generation)) {
                 self.remove_hash(&hash);
                 return true
             }
@@ -697,13 +694,19 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
     /// `max_hashes` hashes or the expected response size reaches the configured soft limit. A
     /// transaction that on its own exceeds the size limit is requested alone.
     ///
-    /// The returned hashes are marked as being fetched by the peer.
-    fn pack_request(&mut self, key: PeerKey, request_id: u64, max_hashes: usize) -> Vec<TxHash> {
+    /// The returned hashes are marked as fetched by the peer, with what it announced for each.
+    fn pack_request(
+        &mut self,
+        key: PeerKey,
+        request_id: u64,
+        max_hashes: usize,
+    ) -> (Vec<TxHash>, Vec<Candidate>) {
         let max_bytes =
             self.config.soft_limit_byte_size_pooled_transactions_response_on_pack_request;
-        let Some(peer) = self.peers.get_mut(&key) else { return Vec::new() };
+        let Some(peer) = self.peers.get_mut(&key) else { return Default::default() };
 
         let mut hashes = Vec::with_capacity(peer.queue.len().min(max_hashes));
+        let mut announced = Vec::with_capacity(hashes.capacity());
         let mut bytes = 0usize;
 
         while let Some((hash, generation)) = peer.queue.pop_front() {
@@ -715,7 +718,8 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                 continue
             };
             let Some(candidate) = entry.candidate_mut(key) else { continue };
-            candidate.set_queued(false);
+            candidate.queued = false;
+            let candidate = *candidate;
             let size = candidate.request_size();
 
             // hashes that are being fetched elsewhere are queued again if that fetch fails
@@ -725,7 +729,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
 
             if !hashes.is_empty() && bytes.saturating_add(size) > max_bytes {
                 if let Some(candidate) = entry.candidate_mut(key) {
-                    candidate.set_queued(true);
+                    candidate.queued = true;
                 }
                 peer.queue.push_front((hash, generation));
                 break
@@ -736,13 +740,19 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             self.num_fetching += 1;
             bytes = bytes.saturating_add(size);
             hashes.push(hash);
+            announced.push(candidate);
 
             if hashes.len() >= max_hashes {
                 break
             }
         }
+        // Evictable hashes are queued, so an empty queue leaves none behind. Entries of a partial
+        // drain are checked when taken instead, so dispatch never walks a long shared prefix.
+        if peer.queue.is_empty() {
+            peer.evictable.clear();
+        }
 
-        hashes
+        (hashes, announced)
     }
 
     /// Reverts [`Self::pack_request`] for a request that could not be sent: the hashes are pending
@@ -801,6 +811,7 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             version,
             client_version,
             hashes: requested,
+            announced,
             result,
         } = resolved;
 
@@ -811,28 +822,26 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         let mut delivered = std::mem::take(&mut self.scratch_delivered);
         delivered.clear();
 
-        let outcome = match result {
-            Ok(mut transactions) => {
-                let mut requested_set = std::mem::take(&mut self.scratch_requested);
-                requested_set.clear();
-                requested_set.extend(requested.iter().copied());
-                let unsolicited =
-                    verify_response(&mut transactions, &requested_set, &mut delivered);
-                self.scratch_requested = requested_set;
-                Ok((transactions, unsolicited))
-            }
-            Err(error) => Err(error),
-        };
+        let outcome = result.map(|mut transactions| {
+            let check =
+                self.check_response(&mut transactions, &requested, announced, &mut delivered);
+            (transactions, check)
+        });
 
         let timed_out = matches!(&outcome, Err(RequestError::Timeout));
-        self.on_delivery(key, request_id, &requested, &delivered, timed_out);
+        let blob_capped =
+            matches!(&outcome, Ok((_, check)) if check.blobs >= MAX_SIDECAR_BLOBS_SERVE);
+        self.on_delivery(key, request_id, &requested, &delivered, timed_out, blob_capped);
         self.scratch_delivered = delivered;
+
+        if matches!(&outcome, Ok((_, check)) if check.mismatched) {
+            return self.on_announcement_mismatch(key, peer_id)
+        }
         self.mark_ready(key, QueuePosition::Back);
 
         match outcome {
-            Ok((transactions, unsolicited)) => {
+            Ok((transactions, ResponseCheck { unsolicited, .. })) => {
                 if unsolicited > 0 {
-                    self.metrics.unsolicited_transactions.increment(unsolicited as u64);
                     trace!(target: "net::tx",
                         peer_id=format!("{peer_id:#}"),
                         unsolicited,
@@ -864,6 +873,50 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         }
     }
 
+    // Filters a response down to the requested transactions and records them in `delivered`. One
+    // contradicting its announcement records nothing, so its hashes are retried with others.
+    fn check_response(
+        &mut self,
+        transactions: &mut PooledTransactions<N::PooledTransaction>,
+        requested: &[TxHash],
+        announced: Vec<Candidate>,
+        delivered: &mut B256Set,
+    ) -> ResponseCheck {
+        let mut requested_set = std::mem::take(&mut self.scratch_requested);
+        requested_set.clear();
+        requested_set.extend(requested.iter().copied().zip(announced));
+        let check = verify_response(transactions, &requested_set, delivered);
+        self.scratch_requested = requested_set;
+
+        if check.unsolicited > 0 {
+            self.metrics.unsolicited_transactions.increment(check.unsolicited as u64);
+        }
+        if check.mismatched {
+            delivered.clear();
+        }
+        check
+    }
+
+    // Retires the responding session from fetch scheduling if it is still tracked.
+    fn on_announcement_mismatch(
+        &mut self,
+        key: PeerKey,
+        peer_id: PeerId,
+    ) -> FetchEvent<N::PooledTransaction> {
+        // A response from a closed session must not retire the peer's current session.
+        if self.peer_keys.get(&peer_id) != Some(&key) {
+            return FetchEvent::FetchError { peer_id, error: RequestError::BadResponse }
+        }
+        self.metrics.announcement_mismatches.increment(1);
+        warn!(target: "net::tx",
+            peer_id=format!("{peer_id:#}"),
+            "received transactions in `PooledTransactions` response that don't match their announced type or size"
+        );
+        // Stop scheduling requests while the session's disconnect is pending.
+        self.on_peer_disconnected(&peer_id);
+        FetchEvent::AnnouncementMismatch { peer_id }
+    }
+
     /// Settles the requested hashes of a resolved request: delivered hashes are dropped and
     /// undelivered hashes are rescheduled for their remaining candidates.
     fn on_delivery(
@@ -873,13 +926,15 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
         requested: &[TxHash],
         delivered: &B256Set,
         timed_out: bool,
+        blob_capped: bool,
     ) {
         // Position right after the last delivered hash. Drop the responder as a candidate for
         // missing hashes before it. Keep it for the undelivered tail only if at least half of
         // the requested hashes were delivered, treating that tail as potentially truncated.
         // This is a retry heuristic: transaction counts do not establish whether the response
         // reached a byte limit. Requiring half the request limits repeated low-progress retries.
-        let cutoff = if 2 * delivered.len() >= requested.len() {
+        // A response at the blob cap is truncated whatever share it delivered.
+        let cutoff = if blob_capped || 2 * delivered.len() >= requested.len() {
             requested
                 .iter()
                 .rposition(|hash| delivered.contains(hash))
@@ -931,7 +986,15 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
             }
 
             let targets = entry.unqueued_candidates();
+            // A single candidate with the hash queued already is not requeued, so record it here.
+            let exclusive = match entry.candidates.as_slice() {
+                [candidate] if candidate.is_queued() => Some((candidate.peer, entry.generation)),
+                _ => None,
+            };
             self.requeue(*hash, targets, &mut requeued);
+            if let Some((candidate, generation)) = exclusive {
+                self.record_evictable(candidate, *hash, generation);
+            }
         }
 
         if dropped > 0 {
@@ -1038,6 +1101,16 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                     "queue of {:#} grew beyond its bound",
                     peer.peer_id
                 );
+                assert!(
+                    peer.evictable.len() <= 2 * self.config.max_announced_hashes_per_peer as usize,
+                    "evictable hashes of {:#} grew beyond their bound",
+                    peer.peer_id
+                );
+                assert!(
+                    !peer.queue.is_empty() || peer.evictable.is_empty(),
+                    "{:#} keeps evictable hashes with an empty queue",
+                    peer.peer_id
+                );
                 (
                     *key,
                     peer.queue
@@ -1067,6 +1140,17 @@ impl<N: NetworkPrimitives> TransactionFetcher<N> {
                 }
             }
             assert!(fetchable, "pending {hash} is not queued for any connected candidate");
+            // A pending hash queued for its only candidate is in that candidate's evictable list.
+            if let [candidate] = entry.candidates.as_slice() &&
+                candidate.is_queued() &&
+                entry.fetching_by.is_none()
+            {
+                assert!(
+                    self.peers[&candidate.peer].evictable.contains(&(*hash, entry.generation)),
+                    "{hash} is not evictable for its only candidate {:?}",
+                    candidate.peer
+                );
+            }
         }
 
         for (key, peer) in &self.peers {
@@ -1181,19 +1265,17 @@ pub enum FetchEvent<T = PooledTransaction> {
         /// The ID of the sender.
         peer_id: PeerId,
     },
+    /// The response held a transaction whose type or size differs from what the peer announced,
+    /// so none of it is imported and the requested hashes are retried with other peers.
+    AnnouncementMismatch {
+        /// The ID of the peer that sent the response.
+        peer_id: PeerId,
+    },
 }
 
 /// Compact identifier of a peer within the fetcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct PeerKey(u32);
-
-/// Cached eviction work for one announcement. Other peers can only lose candidates; newly
-/// tracked hashes from this announcer are handled by the announcement's scratch cursor.
-#[derive(Debug)]
-struct EvictionState {
-    peers: BinaryHeap<(usize, PeerKey)>,
-    exclusive: HashMap<PeerKey, VecDeque<(TxHash, u64)>>,
-}
 
 /// Position for newly queued hashes or ready peers.
 #[derive(Debug, Clone, Copy)]
@@ -1246,14 +1328,22 @@ struct TxEntry {
 
 impl TxEntry {
     /// A new entry for a hash that is queued for the announcing peer.
-    fn new(peer: PeerKey, size: u32, generation: u64) -> Self {
+    fn new(peer: PeerKey, metadata: Option<TransactionMetadata>, generation: u64) -> Self {
         let mut candidates = SmallVec::new();
-        candidates.push(Candidate::queued(peer, size));
+        candidates.push(Candidate::queued(peer, metadata));
         Self { candidates, generation, fetching_by: None, attempts: 0, failed: SmallVec::new() }
     }
 
     fn has_candidate(&self, key: PeerKey) -> bool {
         self.candidates.iter().any(|candidate| candidate.peer == key)
+    }
+
+    // Whether this tracking lifetime is pending and announced only by the peer.
+    fn is_evictable_by(&self, key: PeerKey, generation: u64) -> bool {
+        self.generation == generation &&
+            self.candidates.len() == 1 &&
+            self.has_candidate(key) &&
+            self.fetching_by.is_none()
     }
 
     /// Returns the candidates that don't have the hash queued, in the order they announced it.
@@ -1274,49 +1364,61 @@ impl TxEntry {
 #[derive(Debug, Clone, Copy)]
 struct Candidate {
     peer: PeerKey,
-    /// The size the peer announced for the transaction, 0 if unknown, with
-    /// [`Self::QUEUED`] set while the hash is in the peer's queue.
-    size_and_queued: u32,
+    // The exact announced transaction size, or zero if the announcement carried no metadata.
+    size: usize,
+    // The announced transaction type, if the announcement carried metadata.
+    tx_type: Option<u8>,
+    // Whether the hash is in the peer's queue.
+    queued: bool,
 }
 
 impl Candidate {
-    /// Marks the hash as queued for the peer. Announced sizes are capped well below this bit.
-    const QUEUED: u32 = 1 << 31;
+    // Bytes an announced size may be off by, to tolerate encoding differences between clients.
+    const SIZE_TOLERANCE: usize = 8;
 
     /// A candidate that has the hash queued.
-    const fn queued(peer: PeerKey, size: u32) -> Self {
-        Self { peer, size_and_queued: size | Self::QUEUED }
+    const fn queued(peer: PeerKey, metadata: Option<TransactionMetadata>) -> Self {
+        let mut candidate = Self::unqueued(peer, metadata);
+        candidate.queued = true;
+        candidate
     }
 
     /// A candidate that doesn't have the hash queued.
-    const fn unqueued(peer: PeerKey, size: u32) -> Self {
-        Self { peer, size_and_queued: size }
+    const fn unqueued(peer: PeerKey, metadata: Option<TransactionMetadata>) -> Self {
+        let mut candidate = Self { peer, size: 0, tx_type: None, queued: false };
+        candidate.set_metadata(metadata);
+        candidate
     }
 
     const fn is_queued(&self) -> bool {
-        self.size_and_queued & Self::QUEUED != 0
+        self.queued
     }
 
-    const fn set_queued(&mut self, queued: bool) {
-        if queued {
-            self.size_and_queued |= Self::QUEUED;
+    const fn set_metadata(&mut self, metadata: Option<TransactionMetadata>) {
+        if let Some(TransactionMetadata { tx_type, size }) = metadata {
+            self.size = size;
+            self.tx_type = Some(tx_type);
         } else {
-            self.size_and_queued &= !Self::QUEUED;
+            self.size = 0;
+            self.tx_type = None;
         }
-    }
-
-    const fn set_size(&mut self, size: u32) {
-        self.size_and_queued = (self.size_and_queued & Self::QUEUED) | size;
     }
 
     /// Returns the size to account for when packing the hash into a request to this peer.
-    const fn request_size(&self) -> usize {
-        let size = self.size_and_queued & !Self::QUEUED;
-        if size == 0 {
+    fn request_size(&self) -> usize {
+        if self.size == 0 {
             AVERAGE_BYTE_SIZE_TX_ENCODED
         } else {
-            size as usize
+            self.size.min(SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE)
         }
+    }
+
+    // Returns `false` if `tx` differs from the announced type or size. eth/72 peers announce and
+    // serve blob transactions without their blobs, so both sizes are of the same encoding.
+    fn matches<T: SignedTransaction>(&self, tx: &T) -> bool {
+        self.tx_type.is_none_or(|tx_type| {
+            tx_type == tx.ty() && self.size.abs_diff(tx.encode_2718_len()) <= Self::SIZE_TOLERANCE
+        })
     }
 }
 
@@ -1333,14 +1435,26 @@ struct PeerState {
     inflight: u8,
     /// Whether the peer is queued in the ready list.
     ready: bool,
+    /// Queued hashes only this peer announced, given up first at capacity. Recorded when queued or
+    /// when the other candidates disconnect or fail to deliver. Checked when taken, so entries may
+    /// be shared, fetching or no longer tracked.
+    evictable: VecDeque<(TxHash, u64)>,
 }
 
 impl PeerState {
     const fn new(peer_id: PeerId) -> Self {
-        Self { peer_id, queue: VecDeque::new(), tracked: 0, inflight: 0, ready: false }
+        Self {
+            peer_id,
+            queue: VecDeque::new(),
+            tracked: 0,
+            inflight: 0,
+            ready: false,
+            evictable: VecDeque::new(),
+        }
     }
 
-    /// Queues the hash at the back or the front of the queue.
+    /// Queues the hash at the back or the front of the queue, and records it as evictable if
+    /// `exclusive`.
     ///
     /// Queues are bounded: once a queue holds twice `max_tracked` hashes, entries the peer is no
     /// longer a candidate for and duplicates are removed. A duplicate can occur when a hash is
@@ -1353,6 +1467,7 @@ impl PeerState {
         queued: (TxHash, u64),
         position: QueuePosition,
         max_tracked: usize,
+        exclusive: bool,
     ) {
         if self.queue.len() >= 2 * max_tracked {
             let mut seen = B256Set::with_capacity_and_hasher(self.tracked, Default::default());
@@ -1365,6 +1480,32 @@ impl PeerState {
         match position {
             QueuePosition::Front => self.queue.push_front(queued),
             QueuePosition::Back => self.queue.push_back(queued),
+        }
+        if exclusive {
+            self.push_evictable(hashes, key, queued, position, max_tracked);
+        }
+    }
+
+    // Records a hash only this peer announced as evictable. Bounded like the queue: at twice
+    // `max_tracked`, stale entries and duplicates are removed.
+    fn push_evictable(
+        &mut self,
+        hashes: &B256Map<TxEntry>,
+        key: PeerKey,
+        queued: (TxHash, u64),
+        position: QueuePosition,
+        max_tracked: usize,
+    ) {
+        if self.evictable.len() >= 2 * max_tracked {
+            let mut seen = B256Set::with_capacity_and_hasher(self.tracked, Default::default());
+            self.evictable.retain(|(hash, generation)| {
+                hashes.get(hash).is_some_and(|entry| entry.is_evictable_by(key, *generation)) &&
+                    seen.insert(*hash)
+            });
+        }
+        match position {
+            QueuePosition::Front => self.evictable.push_front(queued),
+            QueuePosition::Back => self.evictable.push_back(queued),
         }
     }
 }
@@ -1379,6 +1520,9 @@ struct InflightRequest<T> {
     client_version: Arc<str>,
     /// The requested hashes, in request order.
     hashes: Vec<TxHash>,
+    // What the peer announced for each requested hash, kept so the response is checked even if
+    // the peer disconnects or announces again before it resolves.
+    announced: Vec<Candidate>,
     response: oneshot::Receiver<RequestResult<PooledTransactions<T>>>,
 }
 
@@ -1396,6 +1540,7 @@ impl<T> Future for InflightRequest<T> {
             version: this.version,
             client_version: this.client_version.clone(),
             hashes: std::mem::take(&mut this.hashes),
+            announced: std::mem::take(&mut this.announced),
             result,
         })
     }
@@ -1410,49 +1555,72 @@ struct ResolvedRequest<T> {
     version: EthVersion,
     client_version: Arc<str>,
     hashes: Vec<TxHash>,
+    announced: Vec<Candidate>,
     result: RequestResult<PooledTransactions<T>>,
 }
 
-/// Returns the announced transaction size used for request packing, capped at the response soft
-/// limit, or 0 if the announcement carried no size.
-fn announced_size(metadata: Option<TransactionMetadata>) -> u32 {
-    metadata.map_or(0, |metadata| {
-        metadata.size.min(SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE) as u32
-    })
+// What `TransactionFetcher::check_response` found in a response.
+#[derive(Debug, Clone, Copy)]
+struct ResponseCheck {
+    // Number of transactions that weren't requested and were dropped.
+    unsolicited: usize,
+    // Whether a requested transaction differs from what its peer announced.
+    mismatched: bool,
+    // Number of blobs in the delivered transactions.
+    blobs: usize,
 }
 
 /// Filters a response down to the transactions that were requested, dropping duplicates.
 ///
-/// Records the delivered hashes in `delivered` and returns the number of unsolicited transactions
-/// that were dropped.
+/// Records the delivered hashes in `delivered`, and reports the unsolicited transactions dropped
+/// and whether a requested transaction differs from the type or size its peer announced.
 fn verify_response<T: SignedTransaction>(
     transactions: &mut PooledTransactions<T>,
-    requested: &B256Set,
+    requested: &B256Map<Candidate>,
     delivered: &mut B256Set,
-) -> usize {
-    let mut unsolicited = 0;
+) -> ResponseCheck {
+    let mut check = ResponseCheck { unsolicited: 0, mismatched: false, blobs: 0 };
     transactions.0.retain(|tx| {
         let hash = *tx.tx_hash();
-        if !requested.contains(&hash) {
-            unsolicited += 1;
+        let Some(candidate) = requested.get(&hash) else {
+            check.unsolicited += 1;
+            return false
+        };
+        // Checked before duplicates are dropped, so every copy must match the announcement.
+        check.mismatched |= !candidate.matches(tx);
+        if !delivered.insert(hash) {
             return false
         }
-        delivered.insert(hash)
+        // A malformed transaction can't claim more blobs than a valid one carries.
+        check.blobs += tx.blob_count().unwrap_or_default().min(MAX_BLOBS_PER_TX_FUSAKA) as usize;
+        true
     });
-    unsolicited
+    check
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_utils::transactions::new_mock_session_with_capacity;
-    use alloy_consensus::transaction::Recovered;
-    use alloy_primitives::B256;
+    use alloy_consensus::{
+        constants::{EIP1559_TX_TYPE_ID, EIP4844_TX_TYPE_ID, LEGACY_TX_TYPE_ID},
+        transaction::{Recovered, TxEip4844WithSidecar},
+        SignableTransaction, TxEip1559, TxEip4844,
+    };
+    use alloy_eips::{
+        eip2718::Encodable2718,
+        eip4844::{Blob, Bytes48},
+        eip7594::{BlobTransactionSidecarEip7594, CELLS_PER_EXT_BLOB},
+    };
+    use alloy_primitives::{Bytes, Signature, B256};
     use futures::task::noop_waker_ref;
     use rand::{rngs::StdRng, seq::IndexedRandom, Rng, SeedableRng};
     use reth_eth_wire::EthVersion;
     use reth_ethereum_primitives::{PooledTransactionVariant, TransactionSigned};
-    use reth_transaction_pool::test_utils::MockTransactionFactory;
+    use reth_transaction_pool::{
+        test_utils::MockTransactionFactory, EthPooledTransaction, PoolTransaction,
+    };
+    use test_case::test_case;
     use tokio::sync::mpsc;
 
     type Fetcher = TransactionFetcher<EthNetworkPrimitives>;
@@ -1525,8 +1693,14 @@ mod tests {
             self.sessions.insert(peer_id, rx);
         }
 
+        // Announces without metadata, so requests are packed with the 512-byte estimate and
+        // responses aren't checked against an announced type or size.
         fn announce(&mut self, peer_id: PeerId, hashes: &[TxHash]) {
-            self.announce_with_sizes(peer_id, hashes.iter().map(|hash| (*hash, 512)));
+            self.fetcher.on_announcement(
+                peer_id,
+                hashes.iter().map(|&hash| AnnouncedTransaction { hash, metadata: None }),
+            );
+            self.verify();
         }
 
         fn announce_with_sizes(
@@ -1538,16 +1712,8 @@ mod tests {
                 peer_id,
                 entries.into_iter().map(|(hash, size)| AnnouncedTransaction {
                     hash,
-                    metadata: Some(TransactionMetadata { tx_type: 2, size }),
+                    metadata: Some(TransactionMetadata { tx_type: EIP1559_TX_TYPE_ID, size }),
                 }),
-            );
-            self.verify();
-        }
-
-        fn announce_unsized(&mut self, peer_id: PeerId, hashes: &[TxHash]) {
-            self.fetcher.on_announcement(
-                peer_id,
-                hashes.iter().map(|&hash| AnnouncedTransaction { hash, metadata: None }),
             );
             self.verify();
         }
@@ -1627,7 +1793,14 @@ mod tests {
         assert!(rig.fetcher.poll_next_unpin(&mut cx).is_pending());
         rig.announce(peer_a, &hashes[..1]);
         rig.announce(peer_a, &hashes[1..]);
-        rig.announce(peer_a, &hashes);
+        // The latest metadata is kept, and sizes off by up to the tolerance are accepted.
+        rig.announce_with_sizes(
+            peer_a,
+            [
+                (hashes[0], txs[0].encode_2718_len()),
+                (hashes[1], txs[1].encode_2718_len() + Candidate::SIZE_TOLERANCE),
+            ],
+        );
         assert_eq!(rig.fetcher.queued_hashes(&peer_a), hashes);
         assert_eq!(rig.fetcher.candidate_peers(&hashes[0]), vec![peer_a]);
         assert_eq!(rig.fetcher.num_pending_hashes(), 2);
@@ -1642,7 +1815,7 @@ mod tests {
 
         let (requested, response) = rig.take_request(peer_a).unwrap();
         assert_eq!(requested, hashes);
-        response.send(Ok(PooledTransactions(txs))).unwrap();
+        response.send(Ok(PooledTransactions(txs.clone()))).unwrap();
 
         let FetchEvent::TransactionsFetched { peer_id, transactions, report_peer, .. } =
             rig.next_event().unwrap()
@@ -1667,7 +1840,7 @@ mod tests {
         let hashes = hashes(0..300);
 
         // no size metadata, so the count limit is what bounds the request
-        rig.announce_unsized(peer_a, &hashes);
+        rig.announce(peer_a, &hashes);
         assert_eq!(rig.dispatch(), 1);
 
         let (requested, response) = rig.take_request(peer_a).unwrap();
@@ -1722,7 +1895,7 @@ mod tests {
         let hashes = hashes(0..2);
 
         // peer_a doesn't know the sizes, peer_b announces a huge first transaction
-        rig.announce_unsized(peer_a, &hashes);
+        rig.announce(peer_a, &hashes);
         rig.announce_with_sizes(peer_b, [(hashes[0], 1024 * KIB), (hashes[1], 100)]);
 
         // peer_a's request is packed with the size estimate
@@ -1760,6 +1933,14 @@ mod tests {
         rig.dispatch();
         let (requested, _) = rig.take_request(peer_a).unwrap();
         assert_eq!(requested, hashes[1..2]);
+
+        let metadata = TransactionMetadata { tx_type: EIP4844_TX_TYPE_ID, size: usize::MAX };
+        let candidate = Candidate::queued(PeerKey(0), Some(metadata));
+        assert_eq!(
+            (candidate.tx_type, candidate.size, candidate.is_queued()),
+            (Some(EIP4844_TX_TYPE_ID), usize::MAX, true)
+        );
+        assert_eq!(candidate.request_size(), SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE);
     }
 
     #[test]
@@ -1945,6 +2126,49 @@ mod tests {
         assert!(rig.fetcher.queued_hashes(&peer_a).is_empty());
     }
 
+    #[test_case(MAX_BLOBS_PER_TX_FUSAKA, false; "capped")]
+    #[test_case(MAX_BLOBS_PER_TX_FUSAKA, true; "padded with a duplicate")]
+    #[test_case(MAX_SIDECAR_BLOBS_SERVE as u64, false; "one oversized transaction")]
+    fn blob_capped_response_keeps_peer_for_tail(blobs: u64, padded: bool) {
+        let mut rig = Rig::new();
+        let peer_a = peer(1);
+        rig.add_peer(peer_a);
+        let blobs = blobs as usize;
+        let served = MAX_SIDECAR_BLOBS_SERVE.div_ceil(blobs);
+        let mut txs = (0..2 * served as u64)
+            .map(|nonce| {
+                let tx = TxEip4844 {
+                    nonce,
+                    blob_versioned_hashes: vec![B256::ZERO; blobs],
+                    ..Default::default()
+                };
+                let sidecar = BlobTransactionSidecarEip7594::new(vec![], vec![], vec![]).into();
+                let tx = TxEip4844WithSidecar { tx, sidecar };
+                PooledTransactionVariant::Eip4844(tx.into_signed(Signature::test_signature()))
+            })
+            .collect::<Vec<_>>();
+        txs.extend(pooled_txs(2));
+        let hashes = hashes_of(&txs);
+
+        rig.announce(peer_a, &hashes);
+        rig.dispatch();
+
+        // Fewer than half are served, with a skipped sidecar, but the blob cap keeps the tail.
+        // A duplicate isn't counted, nor are blobs past the per-transaction maximum, so falling
+        // short of the cap drops it instead.
+        let mut response = txs[1..=served].to_vec();
+        if padded {
+            response[served - 1] = txs[1].clone();
+        }
+        rig.respond(peer_a, response);
+        assert!(rig.fetcher.candidate_peers(&hashes[0]).is_empty());
+        if padded || blobs > MAX_BLOBS_PER_TX_FUSAKA as usize {
+            assert!(rig.fetcher.queued_hashes(&peer_a).is_empty());
+        } else {
+            assert_eq!(rig.fetcher.queued_hashes(&peer_a), hashes[served + 1..]);
+        }
+    }
+
     #[test]
     fn skipped_hashes_without_alternates_are_dropped() {
         let mut rig = Rig::new();
@@ -2010,6 +2234,79 @@ mod tests {
     }
 
     #[test]
+    fn response_contradicting_announced_metadata_is_rejected() {
+        let txs = pooled_txs(2);
+        let hashes = hashes_of(&txs);
+        let size = txs[0].encode_2718_len();
+        let wrong_size = TransactionMetadata {
+            tx_type: EIP1559_TX_TYPE_ID,
+            size: size + Candidate::SIZE_TOLERANCE + 1,
+        };
+        let wrong_type = TransactionMetadata { tx_type: LEGACY_TX_TYPE_ID, size };
+
+        for metadata in [wrong_size, wrong_type] {
+            let mut rig = Rig::new();
+            let peer_a = peer(1);
+            let peer_b = peer(2);
+            rig.add_peer(peer_a);
+            rig.add_peer(peer_b);
+            let announced = AnnouncedTransaction { hash: hashes[0], metadata: Some(metadata) };
+            rig.fetcher.on_announcement(peer_a, [announced]);
+            rig.announce(peer_a, &hashes[1..]);
+            rig.announce(peer_b, &hashes[..1]);
+            rig.dispatch_with_budget(1);
+            let (_, response) = rig.take_request(peer_a).unwrap();
+            response.send(Ok(PooledTransactions(txs[..1].to_vec()))).unwrap();
+
+            // The response is checked against what was announced when it was requested.
+            rig.announce_with_sizes(peer_a, [(hashes[0], size)]);
+            let event = rig.next_event().unwrap();
+            assert!(
+                matches!(event, FetchEvent::AnnouncementMismatch { peer_id } if peer_id == peer_a),
+                "{metadata:?}"
+            );
+            // The alternate peer can retry while the responding peer is being disconnected.
+            assert_eq!(rig.fetcher.candidate_peers(&hashes[0]), vec![peer_b]);
+            assert!(rig.fetcher.candidate_peers(&hashes[1]).is_empty());
+            assert_eq!(rig.dispatch(), 1);
+            assert!(rig.take_request(peer_a).is_none());
+        }
+
+        // A buffered response from a closed session leaves the peer's new session alone.
+        let mut rig = Rig::new();
+        let peer_a = peer(1);
+        rig.add_peer(peer_a);
+        rig.announce_with_sizes(peer_a, [(hashes[0], wrong_size.size)]);
+        rig.dispatch();
+        let (_, response) = rig.take_request(peer_a).unwrap();
+        response.send(Ok(PooledTransactions(txs[..1].to_vec()))).unwrap();
+        rig.disconnect(peer_a);
+        rig.add_peer(peer_a);
+        rig.announce(peer_a, &hashes[1..]);
+        assert!(matches!(
+            rig.next_event().unwrap(),
+            FetchEvent::FetchError { peer_id, error: RequestError::BadResponse } if peer_id == peer_a
+        ));
+        assert_eq!(rig.fetcher.queued_hashes(&peer_a), hashes[1..]);
+    }
+
+    #[test]
+    fn oversized_response_is_checked_against_exact_announced_size() {
+        let body = TxEip1559 { input: Bytes::from(vec![0; 4 * KIB * KIB]), ..Default::default() };
+        let tx = PooledTransactionVariant::Eip1559(body.into_signed(Signature::test_signature()));
+        let size = tx.encode_2718_len();
+        let mut rig = Rig::new();
+        let responder = peer(1);
+        rig.add_peer(responder);
+        rig.announce_with_sizes(responder, [(*tx.tx_hash(), size + KIB)]);
+        assert_eq!(rig.dispatch(), 1);
+        assert!(matches!(
+            rig.respond(responder, vec![tx]),
+            FetchEvent::AnnouncementMismatch { peer_id } if peer_id == responder
+        ));
+    }
+
+    #[test]
     fn duplicate_transactions_in_response_are_deduplicated() {
         let mut rig = Rig::new();
         let peer_a = peer(1);
@@ -2026,6 +2323,48 @@ mod tests {
         };
         assert_eq!(transactions.len(), 1);
         assert!(!report_peer);
+
+        // A blob sidecar isn't covered by the hash, so a later copy must match as well.
+        let blob_tx = |blobs: usize| {
+            let sidecar = BlobTransactionSidecarEip7594::new(
+                vec![Blob::default(); blobs],
+                vec![Bytes48::default(); blobs],
+                vec![Bytes48::default(); blobs * CELLS_PER_EXT_BLOB],
+            );
+            let tx = TxEip4844WithSidecar { tx: TxEip4844::default(), sidecar: sidecar.into() };
+            PooledTransactionVariant::Eip4844(tx.into_signed(Signature::test_signature()))
+        };
+        let (small, large) = (blob_tx(1), blob_tx(2));
+        assert_eq!(small.tx_hash(), large.tx_hash());
+        let metadata =
+            TransactionMetadata { tx_type: EIP4844_TX_TYPE_ID, size: small.encode_2718_len() };
+        let announced = AnnouncedTransaction { hash: *small.tx_hash(), metadata: Some(metadata) };
+        rig.fetcher.on_announcement(peer_a, [announced]);
+        rig.dispatch();
+        assert!(matches!(
+            rig.respond(peer_a, vec![small, large]),
+            FetchEvent::AnnouncementMismatch { peer_id, .. } if peer_id == peer_a
+        ));
+    }
+
+    #[test]
+    fn announced_pool_blob_transaction_matches_its_served_body() {
+        let sidecar = BlobTransactionSidecarEip7594::new(
+            vec![Blob::default()],
+            vec![Bytes48::default()],
+            vec![Bytes48::default(); CELLS_PER_EXT_BLOB],
+        );
+        let tx = TxEip4844WithSidecar { tx: TxEip4844::default(), sidecar: sidecar.into() };
+        let served = PooledTransactionVariant::Eip4844(tx.into_signed(Signature::test_signature()));
+        // The pool announces a transaction with its cached encoded length.
+        let pooled = EthPooledTransaction::from_pooled(Recovered::new_unchecked(
+            served.clone(),
+            Default::default(),
+        ));
+
+        let metadata =
+            TransactionMetadata { tx_type: EIP4844_TX_TYPE_ID, size: pooled.encoded_length() };
+        assert!(Candidate::queued(PeerKey(0), Some(metadata)).matches(&served));
     }
 
     #[test]
@@ -2411,6 +2750,63 @@ mod tests {
         }
         assert!(rig.fetcher.candidate_peers(&hash(9)).is_empty());
         assert_eq!(rig.fetcher.candidate_peers(&hash(10)), vec![newcomer]);
+    }
+
+    #[test]
+    fn hashes_left_exclusive_by_a_disconnect_are_evicted_first() {
+        let mut rig = Rig::with_config(TransactionFetcherConfig {
+            max_capacity_cache_txns_pending_fetch: 4,
+            ..Default::default()
+        });
+        let early = peer(1);
+        let co = peer(2);
+        let busy = peer(3);
+        let newcomer = peer(4);
+        for p in [early, co, busy, newcomer] {
+            rig.add_peer(p);
+        }
+        rig.announce(early, &[hash(1000)]);
+        rig.announce(co, &hashes(0..3));
+        rig.announce(busy, &hashes(0..3));
+        // The hashes turn exclusive to the busy peer while staying in its queue.
+        rig.disconnect(co);
+        assert_eq!(rig.fetcher.queued_hashes(&busy), hashes(0..3));
+
+        rig.announce(newcomer, &[hash(2000)]);
+        assert_eq!(rig.fetcher.candidate_peers(&hash(1000)), vec![early]);
+        assert_eq!(rig.fetcher.candidate_peers(&hash(2000)), vec![newcomer]);
+        assert_eq!(rig.fetcher.num_hashes(), 4);
+    }
+
+    #[test]
+    fn hashes_left_exclusive_by_a_failed_delivery_are_evicted_first() {
+        let mut rig = Rig::with_config(TransactionFetcherConfig {
+            max_capacity_cache_txns_pending_fetch: 3,
+            ..Default::default()
+        });
+        let early = peer(1);
+        let co = peer(2);
+        let busy = peer(3);
+        let newcomer = peer(4);
+        for p in [early, co, busy, newcomer] {
+            rig.add_peer(p);
+        }
+        rig.announce(early, &[hash(1000)]);
+        rig.announce(co, &hashes(0..2));
+        assert_eq!(rig.dispatch(), 2);
+        // A first timeout from the only source keeps the early hash pending.
+        assert!(matches!(rig.fail(early, RequestError::Timeout), FetchEvent::FetchError { .. }));
+        // The busy peer queues the hashes while they are inflight to the co-announcer.
+        rig.announce(busy, &hashes(0..2));
+        // The co-announcer fails, so the hashes turn exclusive to the busy peer while staying
+        // in its queue.
+        assert!(matches!(rig.respond(co, vec![]), FetchEvent::EmptyResponse { .. }));
+        assert_eq!(rig.fetcher.queued_hashes(&busy), hashes(0..2));
+
+        rig.announce(newcomer, &[hash(2000)]);
+        assert_eq!(rig.fetcher.candidate_peers(&hash(1000)), vec![early]);
+        assert_eq!(rig.fetcher.candidate_peers(&hash(2000)), vec![newcomer]);
+        assert_eq!(rig.fetcher.num_hashes(), 3);
     }
 
     #[test]
@@ -2955,7 +3351,7 @@ mod tests {
         let peers = (1..=4).map(peer).collect::<Vec<_>>();
         for (i, peer_id) in peers.iter().enumerate() {
             rig.add_peer(*peer_id);
-            rig.announce_unsized(*peer_id, &hashes(i as u64 * 16..(i as u64 + 1) * 16));
+            rig.announce(*peer_id, &hashes(i as u64 * 16..(i as u64 + 1) * 16));
         }
 
         // 24 of the 64 announced hashes were evicted, spread over the peers so that every

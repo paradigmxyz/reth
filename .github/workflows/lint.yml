@@ -273,7 +273,10 @@ jobs:
           checksum: true
           fallback: none
       - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-      - run: cargo hack check --workspace --partition ${{ matrix.partition }}/${{ matrix.total_partitions }}
+      - run: cargo hack check --workspace --exclude reth --partition ${{ matrix.partition }}/${{ matrix.total_partitions }}
+      # The first partition builds reth-bb, which shares most of reth's dependencies.
+      - if: matrix.partition == 1
+        run: cargo hack check -p reth
 
   msrv:
     name: MSRV
