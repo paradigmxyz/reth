@@ -661,9 +661,8 @@ impl ArenaSparseSubtrie {
 
                     // The removed leaf is already revealed, so only the blinded sibling needs a
                     // proof. The caller retries the update once that sibling is revealed.
-                    if let RemoveLeafResult::NeedsProof { proof_key, parent, .. } = result {
-                        self.required_proofs
-                            .push((idx, ProofV2Target::new(proof_key).with_parent(parent)));
+                    if let RemoveLeafResult::NeedsProof { target, .. } = result {
+                        self.required_proofs.push((idx, target));
                     }
                 }
                 LeafUpdate::Touched => {}
@@ -774,8 +773,8 @@ enum RemoveLeafResult {
     /// No leaf was found at the given path (no-op).
     NotFound,
     /// The branch collapse requires revealing a blinded sibling. The caller must request a
-    /// proof for the given key below the revealed logical parent branch.
-    NeedsProof { key: B256, proof_key: B256, parent: ProofV2TargetParent },
+    /// proof for the given target below its revealed logical parent branch.
+    NeedsProof { key: B256, target: ProofV2Target },
 }
 
 /// An arena-based parallel sparse trie.
@@ -1192,13 +1191,6 @@ impl ArenaParallelSparseTrie {
             }
             dst_updates.removed_nodes.extend(src_updates.removed_nodes.drain());
         }
-    }
-
-    /// Right-pads a nibble path with zeros and packs it into a [`B256`].
-    fn nibbles_to_padded_b256(path: &Nibbles) -> B256 {
-        let mut bytes = [0u8; 32];
-        path.pack_to(&mut bytes);
-        B256::from(bytes)
     }
 
     /// Returns the [`BranchNodeMasks`] for a branch based on the status of its children.
@@ -1958,9 +1950,10 @@ impl ArenaParallelSparseTrie {
                         return (
                             RemoveLeafResult::NeedsProof {
                                 key,
-                                proof_key: Self::nibbles_to_padded_b256(&sibling_path),
-                                parent: ProofV2TargetParent::new(
-                                    cursor.parent_logical_branch_path(arena).len(),
+                                target: ProofV2Target::from_path(sibling_path).with_parent(
+                                    ProofV2TargetParent::new(
+                                        cursor.parent_logical_branch_path(arena).len(),
+                                    ),
                                 ),
                             },
                             SubtrieCounterDeltas::default(),
@@ -2093,9 +2086,9 @@ impl ArenaParallelSparseTrie {
             &[],
         );
         Some(
-            ProofV2Target::new(Self::nibbles_to_padded_b256(&sibling_path)).with_parent(
-                ProofV2TargetParent::new(cursor.parent_logical_branch_path(arena).len()),
-            ),
+            ProofV2Target::from_path(sibling_path).with_parent(ProofV2TargetParent::new(
+                cursor.parent_logical_branch_path(arena).len(),
+            )),
         )
     }
 
@@ -3263,10 +3256,8 @@ impl SparseTrie for ArenaParallelSparseTrie {
                             &mut self.buffers.updates,
                         );
                         match result {
-                            RemoveLeafResult::NeedsProof { key, proof_key, parent } => {
-                                proof_required_fn(
-                                    ProofV2Target::new(proof_key).with_parent(parent),
-                                );
+                            RemoveLeafResult::NeedsProof { key, target } => {
+                                proof_required_fn(target);
                                 let update =
                                     mem::replace(&mut sorted[update_idx].2, LeafUpdate::Touched);
                                 updates.insert(key, update);

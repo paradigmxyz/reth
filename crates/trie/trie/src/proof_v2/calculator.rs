@@ -3511,88 +3511,115 @@ mod tests {
         let address = B256::repeat_byte(0xaa);
         let account = || Account { nonce: 1, ..Default::default() };
         for nested in [false, true] {
-            let (key_a, key_b, new_key, depth) = if nested {
-                (
-                    B256::right_padding_from(&[0x12, 0x34, 0x01]),
-                    B256::right_padding_from(&[0x12, 0x34, 0x11]),
-                    B256::right_padding_from(&[0x12, 0x35]),
-                    5,
-                )
-            } else {
-                (
-                    B256::right_padding_from(&[0x34, 0x01]),
-                    B256::right_padding_from(&[0x34, 0x11]),
-                    B256::right_padding_from(&[0x35]),
-                    3,
-                )
-            };
-            for storage in [false, true] {
-                let mut accounts = BTreeMap::new();
-                let mut storages = B256Map::default();
-                let state = if storage {
-                    accounts.insert(address, account());
-                    let mut slots =
-                        BTreeMap::from([(key_a, U256::MAX), (key_b, U256::MAX - U256::ONE)]);
-                    if nested {
-                        slots.insert(B256::repeat_byte(0xfe), U256::ONE);
-                    }
-                    storages.insert(address, slots);
-                    HashedPostState {
-                        accounts: B256Map::from_iter([(address, Some(account()))]),
-                        storages: B256Map::from_iter([(
-                            address,
-                            HashedStorage::from_iter([(new_key, U256::from(7))]),
-                        )]),
-                    }
+            for branch_extension in [false, true] {
+                let base_path = if nested {
+                    Nibbles::from_nibbles([1, 2, 3, 4])
                 } else {
-                    accounts.extend([(key_a, account()), (key_b, account())]);
-                    if nested {
-                        accounts.insert(B256::repeat_byte(0xfe), account());
-                    }
-                    HashedPostState {
-                        accounts: B256Map::from_iter([(new_key, Some(account()))]),
-                        ..Default::default()
-                    }
+                    Nibbles::from_nibbles([3, 4])
                 };
-                for key in accounts
-                    .keys()
-                    .chain(state.accounts.keys())
-                    .chain(core::iter::once(&B256::ZERO))
-                {
-                    storages.entry(*key).or_default();
+                let mut new_path = base_path;
+                new_path.pop();
+                new_path.push_unchecked(5);
+                let new_key = B256::right_padding_from(&new_path.pack());
+                let mut branch_path = base_path;
+                if branch_extension {
+                    branch_path.push_unchecked(0);
                 }
-                let trie_factory = MockTrieCursorFactory::new(
-                    BTreeMap::new(),
-                    storages.keys().map(|key| (*key, BTreeMap::new())).collect(),
+                let key_a = B256::right_padding_from(
+                    &branch_path.join(&Nibbles::from_nibbles([0, 1])).pack(),
                 );
-                let hashed_factory = MockHashedCursorFactory::new(accounts, storages);
-                for mode in [ExecutionWitnessMode::Canonical, ExecutionWitnessMode::Legacy] {
-                    let witness = TrieWitness::new(trie_factory.clone(), hashed_factory.clone())
-                        .with_execution_witness_mode(mode)
-                        .compute(state.clone())
-                        .unwrap();
-                    for (key, value) in [(key_a, U256::MAX), (key_b, U256::MAX - U256::ONE)] {
-                        let value = if storage {
-                            alloy_rlp::encode_fixed_size(&value).to_vec()
+                let key_b = B256::right_padding_from(
+                    &branch_path.join(&Nibbles::from_nibbles([1, 1])).pack(),
+                );
+                let depth = branch_path.len() + 1;
+                for storage in [false, true] {
+                    for deletion in [false, true] {
+                        let mut accounts = BTreeMap::new();
+                        let mut storages = B256Map::default();
+                        let state = if storage {
+                            accounts.insert(address, account());
+                            let mut slots = BTreeMap::from([
+                                (key_a, U256::MAX),
+                                (key_b, U256::MAX - U256::ONE),
+                            ]);
+                            if nested {
+                                slots.insert(B256::repeat_byte(0xfe), U256::ONE);
+                            }
+                            if deletion {
+                                slots.insert(new_key, U256::from(7));
+                            }
+                            storages.insert(address, slots);
+                            HashedPostState {
+                                accounts: B256Map::from_iter([(address, Some(account()))]),
+                                storages: B256Map::from_iter([(
+                                    address,
+                                    HashedStorage::from_iter([(
+                                        new_key,
+                                        if deletion { U256::ZERO } else { U256::from(7) },
+                                    )]),
+                                )]),
+                            }
                         } else {
-                            alloy_rlp::encode(account().into_trie_account(EMPTY_ROOT_HASH))
+                            accounts.extend([(key_a, account()), (key_b, account())]);
+                            if nested {
+                                accounts.insert(B256::repeat_byte(0xfe), account());
+                            }
+                            if deletion {
+                                accounts.insert(new_key, account());
+                            }
+                            HashedPostState {
+                                accounts: B256Map::from_iter([(
+                                    new_key,
+                                    (!deletion).then(account),
+                                )]),
+                                ..Default::default()
+                            }
                         };
-                        let node = TrieNode::Leaf(LeafNode::new(
-                            Nibbles::unpack(key).slice(depth..),
-                            value,
-                        ));
-                        assert!(
-                            !witness.contains_key(&keccak256(alloy_rlp::encode(node))),
-                            "{mode:?}, nested={nested}, storage={storage}",
+                        for key in accounts
+                            .keys()
+                            .chain(state.accounts.keys())
+                            .chain(core::iter::once(&B256::ZERO))
+                        {
+                            storages.entry(*key).or_default();
+                        }
+                        let trie_factory = MockTrieCursorFactory::new(
+                            BTreeMap::new(),
+                            storages.keys().map(|key| (*key, BTreeMap::new())).collect(),
                         );
+                        let hashed_factory = MockHashedCursorFactory::new(accounts, storages);
+                        for mode in [ExecutionWitnessMode::Canonical, ExecutionWitnessMode::Legacy]
+                        {
+                            let witness =
+                                TrieWitness::new(trie_factory.clone(), hashed_factory.clone())
+                                    .with_execution_witness_mode(mode)
+                                    .compute(state.clone())
+                                    .unwrap();
+                            for (key, value) in [(key_a, U256::MAX), (key_b, U256::MAX - U256::ONE)]
+                            {
+                                let value = if storage {
+                                    alloy_rlp::encode_fixed_size(&value).to_vec()
+                                } else {
+                                    alloy_rlp::encode(account().into_trie_account(EMPTY_ROOT_HASH))
+                                };
+                                let node = TrieNode::Leaf(LeafNode::new(
+                                    Nibbles::unpack(key).slice(depth..),
+                                    value,
+                                ));
+                                assert!(
+                                !witness.contains_key(&keccak256(alloy_rlp::encode(node))),
+                                "{mode:?}, nested={nested}, storage={storage}, deletion={deletion}",
+                            );
+                            }
+                            assert_eq!(
+                                witness.len(),
+                                (if deletion { 4 + usize::from(branch_extension) } else { 2 }) +
+                                    usize::from(storage) +
+                                    usize::from(nested) +
+                                    usize::from(!storage && !mode.is_canonical()),
+                                "{mode:?}, nested={nested}, storage={storage}, deletion={deletion}",
+                            );
+                        }
                     }
-                    assert_eq!(
-                        witness.len(),
-                        2 + usize::from(storage) +
-                            usize::from(nested) +
-                            usize::from(!storage && !mode.is_canonical()),
-                        "{mode:?}, nested={nested}, storage={storage}",
-                    );
                 }
             }
         }
