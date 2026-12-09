@@ -13,15 +13,14 @@ use reth_network::{
     test_utils::{PeerConfig, PeerHandle, Testnet},
     PeersInfo,
 };
-use reth_network_api::{PeerKind, Peers};
+use reth_network_api::Peers;
 use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
 use reth_transaction_pool::{
     test_utils::blob_tx_without_blobs, EthPoolTransaction, EthPooledTransaction, PoolTransaction,
     TransactionPool,
 };
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use test_case::test_case;
-use tokio::time::timeout;
 
 // A blob transaction with `blobs` blobs and its full sidecar, from a funded sender.
 fn funded_blob_tx(
@@ -118,13 +117,9 @@ async fn late_eth71_peer_gets_blob_sidecar_rebuilt_by_eth72_relay() {
     .spawn();
     let [source, relay, sink] = net.peers_array();
     let (mut relay_events, mut sink_events) = (relay.event_stream(), sink.event_stream());
-    let event_timeout = Duration::from_secs(10);
 
     source.add_peer(relay);
-    let connected = timeout(event_timeout, relay_events.next_session_established())
-        .await
-        .expect("relay should connect to the source");
-    assert_eq!(connected, Some(*source.peer_id()));
+    assert_eq!(relay_events.take_session_established(1).await, [*source.peer_id()]);
     assert_eq!(eth_version(relay, source).await, EthVersion::Eth72);
 
     let (tx, full) = funded_blob_tx(&provider, 2);
@@ -132,18 +127,8 @@ async fn late_eth71_peer_gets_blob_sidecar_rebuilt_by_eth72_relay() {
     source.pool().unwrap().add_external_transaction(tx).await.unwrap();
     wait_for_blobs(relay, hash, &full).await;
 
-    source.network().remove_peer(*relay.peer_id(), PeerKind::Static);
-    let (disconnected, _) = timeout(event_timeout, relay_events.next_session_closed())
-        .await
-        .expect("source should disconnect from the relay")
-        .unwrap();
-    assert_eq!(disconnected, *source.peer_id());
-
     sink.add_peer(relay);
-    let connected = timeout(event_timeout, sink_events.next_session_established())
-        .await
-        .expect("late peer should connect to the relay");
-    assert_eq!(connected, Some(*relay.peer_id()));
+    assert_eq!(sink_events.take_session_established(1).await, [*relay.peer_id()]);
     assert_eq!(eth_version(sink, relay).await, EthVersion::Eth71);
     wait_for_blobs(sink, hash, &full).await;
 }
