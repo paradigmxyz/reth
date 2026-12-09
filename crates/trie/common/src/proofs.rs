@@ -461,9 +461,6 @@ impl DecodedMultiProofV2 {
     }
 
     /// Construct an account proof from the V2 multiproof.
-    ///
-    /// An extension on a requested path is followed by its child branch, if the multiproof holds
-    /// it, even when the path diverges within the extension key.
     pub fn account_proof(
         &self,
         address: Address,
@@ -485,7 +482,7 @@ impl DecodedMultiProofV2 {
             (None, EMPTY_ROOT_HASH)
         };
 
-        let proof = encode_path_proof_nodes(&self.account_proofs, &nibbles);
+        let proof = encode_v2_proof_nodes(account_nodes);
         let storage_nodes = self.storage_proofs.get(&hashed_address);
         let mut storage_proofs = Vec::with_capacity(slots.len());
         for slot in slots {
@@ -504,9 +501,7 @@ impl DecodedMultiProofV2 {
                 key: *slot,
                 nibbles,
                 value,
-                proof: storage_nodes
-                    .map(|nodes| encode_path_proof_nodes(nodes, &nibbles))
-                    .unwrap_or_default(),
+                proof: encode_v2_proof_nodes(nodes),
             });
         }
 
@@ -650,31 +645,6 @@ fn matching_v2_proof_nodes<'a>(
     path: &'a Nibbles,
 ) -> impl Iterator<Item = &'a ProofTrieNode> + Clone {
     nodes.iter().rev().filter(move |node| path.starts_with(&node.path))
-}
-
-/// Encodes the proof nodes matching `path` in root-to-leaf order.
-///
-/// A matching extension is followed by its child branch even when `path` diverges within the
-/// extension key, which some proof consumers need to verify absence.
-fn encode_path_proof_nodes(proof_nodes: &[ProofTrieNode], path: &Nibbles) -> Vec<Bytes> {
-    let mut nodes = Vec::new();
-    for (index, node) in proof_nodes.iter().enumerate().rev() {
-        if !path.starts_with(&node.path) {
-            continue
-        }
-        nodes.push(node);
-        // Nodes are in depth-first post-order and an extension has a single child, so its child
-        // branch, if present, is the node right before it.
-        if let TrieNode::Extension(extension) = &node.node &&
-            !path.slice(node.path.len()..).starts_with(&extension.key) &&
-            let Some(branch) = index.checked_sub(1).map(|index| &proof_nodes[index]) &&
-            branch.path.starts_with(&node.path) &&
-            branch.path.slice(node.path.len()..) == extension.key
-        {
-            nodes.push(branch);
-        }
-    }
-    encode_v2_proof_nodes(nodes.into_iter())
 }
 
 /// Encodes V2 proof nodes as standard MPT proof nodes.
@@ -1259,10 +1229,10 @@ mod tests {
     }
 
     #[test]
-    fn v2_proof_keeps_excluded_extension_branch() {
+    fn v2_proof_omits_excluded_extension_branch() {
         // Returns proof nodes for an extension whose key diverges from `path` at its second
-        // nibble, with the extension and child branch encodings.
-        fn diverging_extension(path: &Nibbles) -> (Vec<ProofTrieNode>, Bytes, Bytes) {
+        // nibble, with the extension encoding.
+        fn diverging_extension(path: &Nibbles) -> (Vec<ProofTrieNode>, Bytes) {
             let branch = BranchNode::new(
                 vec![RlpNode::word_rlp(&B256::repeat_byte(0x11))],
                 TrieMask::from(1),
@@ -1276,13 +1246,13 @@ mod tests {
                 ProofTrieNode { path: key, node: TrieNode::Branch(branch), masks: None },
                 ProofTrieNode { path: Nibbles::default(), node: extension, masks: None },
             ];
-            (nodes, Bytes::from(extension_rlp), Bytes::from(branch_rlp))
+            (nodes, Bytes::from(extension_rlp))
         }
 
         let hashed_address = keccak256(Address::ZERO);
-        let (account_proofs, account_extension, account_branch) =
+        let (account_proofs, account_extension) =
             diverging_extension(&Nibbles::unpack(hashed_address));
-        let (storage_nodes, storage_extension, storage_branch) =
+        let (storage_nodes, storage_extension) =
             diverging_extension(&Nibbles::unpack(keccak256(B256::ZERO)));
         let multiproof = DecodedMultiProofV2 {
             account_proofs,
@@ -1290,8 +1260,8 @@ mod tests {
         };
 
         let proof = multiproof.account_proof(Address::ZERO, &[B256::ZERO]).unwrap();
-        assert_eq!(proof.proof, vec![account_extension, account_branch]);
-        assert_eq!(proof.storage_proofs[0].proof, vec![storage_extension, storage_branch]);
+        assert_eq!(proof.proof, vec![account_extension]);
+        assert_eq!(proof.storage_proofs[0].proof, vec![storage_extension]);
     }
 
     #[test]
