@@ -24,7 +24,7 @@ pub use self::constants::{
     SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE,
 };
 use announcement::TransactionAnnouncement;
-use blob::{fetch_delta_columns, BlobFetcher};
+use blob::{fetch_delta_columns, BlobFetcher, MAX_PROVIDERS_PER_TRANSACTION};
 use config::AnnouncementAcceptance;
 pub use config::{
     AnnouncementFilteringPolicy, TransactionFetcherConfig, TransactionIngressPolicy,
@@ -1814,7 +1814,7 @@ where
     }
 
     // Returns a fetch of the `delta` columns for pooled samples lacking any, from the eth/72
-    // peers that saw each, or `None` if no sample lacks one.
+    // peers that saw each or a few others, or `None` if no sample lacks one.
     fn sample_delta_columns(
         &self,
         delta: BlobCellMask,
@@ -1834,13 +1834,22 @@ where
         if samples.is_empty() {
             return None
         }
-        let providers = self
-            .peers
-            .values()
-            .filter(|peer| peer.version >= EthVersion::Eth72)
-            .filter_map(|peer| {
+        let eth72 = || self.peers.values().filter(|peer| peer.version >= EthVersion::Eth72);
+        // A peer's history keeps only its latest hashes, so samples no history holds any more are
+        // asked of as many eth/72 peers as the fetcher keeps for a transaction's cells.
+        let unmatched = samples
+            .iter()
+            .filter(|hash| !eth72().any(|peer| peer.seen_transactions.contains(hash)))
+            .copied()
+            .collect::<Vec<_>>();
+        let providers = eth72()
+            .enumerate()
+            .filter_map(|(index, peer)| {
                 let seen = samples.iter().filter(|hash| peer.seen_transactions.contains(hash));
-                let seen = seen.copied().collect::<Vec<_>>();
+                let mut seen = seen.copied().collect::<Vec<_>>();
+                if index < MAX_PROVIDERS_PER_TRANSACTION {
+                    seen.extend(&unmatched);
+                }
                 (!seen.is_empty()).then(|| (peer.request_tx.clone(), seen))
             })
             .collect();
@@ -3042,7 +3051,8 @@ mod tests {
             custody,
         )
         .unwrap();
-        // Pooled and stored as admission does, and seen by the peer.
+        // Pooled and stored as admission does. Newer gossip evicted both from the peer's history,
+        // but they are asked of it anyway.
         let mut both = B256Set::default();
         for nonce in 0..2 {
             let (mut tx, _) = blob_tx_without_blobs_at(1, nonce);
@@ -3050,7 +3060,6 @@ mod tests {
             assert!(tx.set_blob_sidecar(PooledBlobSidecar::from_cells(sample.clone())));
             manager.pool.add_external_transaction(tx).await.unwrap();
             manager.pool.blob_store().insert_cells(hash, sample.clone()).unwrap();
-            manager.peers.get_mut(&peer_id).unwrap().seen_transactions.insert(hash);
             both.insert(hash);
         }
 

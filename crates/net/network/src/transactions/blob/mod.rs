@@ -8,4 +8,4 @@ mod role;
 mod unverified;
 
 pub(crate) use custody::fetch_delta_columns;
-pub(crate) use fetcher::BlobFetcher;
+pub(crate) use fetcher::{BlobFetcher, MAX_PROVIDERS_PER_TRANSACTION};
