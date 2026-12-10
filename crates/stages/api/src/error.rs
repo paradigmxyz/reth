@@ -120,9 +120,7 @@ pub enum StageError {
     #[error(transparent)]
     Fatal(Box<dyn core::error::Error + Send + Sync>),
     /// The uncommitted execution range needs replay through the ordinary pipeline.
-    /// A block number identifies the first block requiring individual replay. `None` requests
-    /// single-block replay of the whole range, for example when the execution stage reaches a
-    /// resource threshold.
+    /// Replay the first affected block individually, or the whole range if its height is unknown.
     #[error("execution range requires replay (replay block: {0:?})")]
     RetryBlockRange(Option<BlockNumber>),
 }
@@ -140,8 +138,8 @@ impl StageError {
                 Self::MissingSyncGap |
                 Self::ChannelClosed |
                 Self::Internal(_) |
-                Self::Fatal(_) |
-                Self::RetryBlockRange(_)
+                Self::RetryBlockRange(_) |
+                Self::Fatal(_)
         )
     }
 }

@@ -1154,19 +1154,6 @@ where
         let (output, block_access_list) = executor.finish_with_block_access_list()?;
         Ok((output, block_access_list))
     }
-
-    fn finish_batch_block(
-        &mut self,
-        output: BlockExecutionOutput<ReceiptTy<Evm::Primitives>>,
-        block_access_list: Option<BlockAccessList>,
-        inspect: impl FnOnce(&BundleState),
-    ) -> BlockExecutionResult<ReceiptTy<Evm::Primitives>> {
-        self.block_access_list = block_access_list;
-        self.batch_database.commit_source(&BundleSource(&output.state));
-        inspect(&output.state);
-        self.batch_state.extend(output.state);
-        output.result
-    }
 }
 
 #[cfg(feature = "std")]
@@ -1193,7 +1180,14 @@ where
     ) -> Result<BlockExecutionResult<ReceiptTy<Self::Primitives>>, Self::Error> {
         let (output, block_access_list) =
             Self::execute_block_with_database(&self.evm_config, block, &mut self.batch_database)?;
-        Ok(self.finish_batch_block(output, block_access_list, inspect))
+        self.block_access_list = block_access_list;
+        self.batch_database.commit_source(&BundleSource(&output.state));
+
+        let block_state = output.state;
+        inspect(&block_state);
+        self.batch_state.extend(block_state);
+
+        Ok(output.result)
     }
 
     fn execute_one_with_state_hook<F>(
@@ -1210,7 +1204,13 @@ where
             &mut self.batch_database,
             Some(Box::new(state_hook)),
         )?;
-        Ok(self.finish_batch_block(output, block_access_list, |_| {}))
+        self.block_access_list = block_access_list;
+        self.batch_database.commit_source(&BundleSource(&output.state));
+
+        let block_state = output.state;
+        self.batch_state.extend(block_state);
+
+        Ok(output.result)
     }
 
     fn execute(

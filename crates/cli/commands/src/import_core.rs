@@ -345,62 +345,47 @@ async fn run_strict_import<N: ProviderNodeTypes>(
         *provider.prune_modes_ref() == PruneModes::default();
     drop(provider);
 
-    if !can_batch {
-        // A batch needs the trie at its starting state. Pruning on write also depends on the
-        // start of the execution range. Keep the original commit boundaries in either case.
-        verify_single_blocks(pipeline, executed.max(verified.saturating_add(1))..tip).await?;
-    } else {
-        // Execution counts blocks by their zero-based offset from the batch start.
-        let max_offset =
-            config.stages.execution.max_blocks.unwrap_or(u64::MAX).min(STATE_ROOT_BATCH_SIZE - 1);
-        let mut replay_at = None;
-        while verified < tip {
+    // Pruning on write depends on the execution range. A resumed trie may also lag execution.
+    // In both cases, replay through tip - 1 and let the full pipeline validate the tip.
+    let mut replay =
+        (!can_batch).then(|| executed.max(verified.saturating_add(1))..=tip.saturating_sub(1));
+    // Execution counts blocks by their zero-based offset from the batch start.
+    let max_offset =
+        config.stages.execution.max_blocks.unwrap_or(u64::MAX).min(STATE_ROOT_BATCH_SIZE - 1);
+    loop {
+        // Commit the verified prefix before replaying the suspect block through the normal stages.
+        let batch_tip = replay.as_ref().map_or(tip, |blocks| blocks.start() - 1);
+        if can_batch && verified < batch_tip {
             let next = verified + 1;
-            if replay_at == Some(next) {
-                verify_single_blocks(pipeline, next..=next).await?;
-                verified = next;
-                replay_at = None;
-                continue
-            }
-
-            let end = next.saturating_add(max_offset).min(replay_at.map_or(tip, |block| block - 1));
+            let end = next.saturating_add(max_offset).min(batch_tip);
             pipeline.set_max_block(end);
             match pipeline.run_until_with_state_root_checks().await {
-                Err(PipelineError::Stage(StageError::RetryBlockRange(Some(block))))
-                    if replay_at.is_none() && (next..=end).contains(&block) =>
-                {
-                    // Commit the verified prefix first. The ordinary pass at this block
-                    // preserves the stage's precise validation error and unwind target.
-                    replay_at = Some(block);
-                    continue
-                }
-                Err(PipelineError::Stage(StageError::RetryBlockRange(_))) => {
-                    verify_single_blocks(pipeline, next..=end).await?;
+                Err(PipelineError::Stage(StageError::RetryBlockRange(height))) => {
+                    replay = Some(match height {
+                        Some(block) if replay.is_none() && (next..=end).contains(&block) => {
+                            block..=block
+                        }
+                        // A failed prefix attempt must also replay its pending suspect block.
+                        _ => next..=replay.map_or(end, |blocks| *blocks.end()),
+                    });
                 }
                 Ok(flow) if flow.is_unwind() => return Err(PipelineError::UnexpectedUnwind),
-                Ok(_) => {}
+                Ok(_) => verified = end,
                 Err(err) => return Err(err),
             }
-            verified = end;
+            continue
+        }
+        let Some(blocks) = replay.take() else { break };
+        for block in blocks {
+            pipeline.set_max_block(block);
+            if pipeline.run_until(StageId::MerkleExecute, None).await?.is_unwind() {
+                return Err(PipelineError::UnexpectedUnwind)
+            }
+            verified = block;
         }
     }
-
     pipeline.set_max_block(tip);
     pipeline.run().await
-}
-
-/// Replay one block at a time so the normal stages report the first invalid block.
-async fn verify_single_blocks<N: ProviderNodeTypes>(
-    pipeline: &mut Pipeline<N>,
-    blocks: impl Iterator<Item = BlockNumber>,
-) -> Result<(), PipelineError> {
-    for block in blocks {
-        pipeline.set_max_block(block);
-        if pipeline.run_until(StageId::MerkleExecute, None).await?.is_unwind() {
-            return Err(PipelineError::UnexpectedUnwind)
-        }
-    }
-    Ok(())
 }
 
 /// Builds import pipeline.

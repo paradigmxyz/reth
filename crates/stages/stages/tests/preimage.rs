@@ -102,7 +102,7 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
         create_file_client_from_blocks(vec![scenario.blocks[0].clone()]),
         pipeline_genesis,
         1..=1,
-        None,
+        1,
     )
     .await?;
 
@@ -135,7 +135,7 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
         ]),
         local_head,
         2..=2,
-        None,
+        2,
     )
     .await?;
 
@@ -154,7 +154,7 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
         create_file_client_from_blocks(scenario.blocks),
         third_local_head,
         3..=3,
-        None,
+        3,
     )
     .await?;
 
@@ -188,7 +188,7 @@ async fn test_pipeline_v2_prefunded_create2_selfdestruct_does_not_create_storage
         create_file_client_from_blocks(vec![scenario.block]),
         pipeline_genesis,
         1..=1,
-        None,
+        1,
     )
     .await?;
 
@@ -215,7 +215,7 @@ async fn test_pipeline_v2_single_batch_write_then_selfdestruct_changesets_plain_
     let (pipeline_provider_factory, pipeline_genesis) =
         init_v2_pipeline_provider_factory(scenario.chain_spec.clone())?;
 
-    let mut pipeline = run_pipeline_range(
+    let (mut pipeline, _runtime) = pipeline_for_range(
         pipeline_provider_factory.clone(),
         create_file_client_from_blocks(vec![
             scenario.blocks[0].clone(),
@@ -223,9 +223,13 @@ async fn test_pipeline_v2_single_batch_write_then_selfdestruct_changesets_plain_
         ]),
         pipeline_genesis,
         1..=2,
-        Some(2),
-    )
-    .await?;
+        2,
+    );
+    assert_matches!(
+        pipeline.run_until_with_state_root_checks().await,
+        Err(PipelineError::Stage(StageError::RetryBlockRange(Some(2))))
+    );
+    pipeline.run().await?;
 
     let provider = pipeline_provider_factory.provider()?;
     assert_eq!(provider.last_block_number()?, 2, "pipeline should sync blocks 1..=2");
@@ -267,7 +271,7 @@ async fn test_pipeline_v2_single_batch_reverted_slot_then_selfdestruct_changeset
         create_file_client_from_blocks(scenario.blocks),
         pipeline_genesis,
         1..=3,
-        None,
+        3,
     )
     .await?;
 
@@ -302,7 +306,7 @@ async fn test_pipeline_v2_single_batch_same_address_double_wipe_changesets_plain
         create_file_client_from_blocks(scenario.blocks),
         pipeline_genesis,
         1..=6,
-        None,
+        6,
     )
     .await?;
 
@@ -345,7 +349,7 @@ async fn test_pipeline_v2_single_batch_same_address_recreate_and_write_same_bloc
         create_file_client_from_blocks(scenario.blocks),
         pipeline_genesis,
         1..=5,
-        None,
+        5,
     )
     .await?;
 
@@ -386,7 +390,7 @@ async fn test_pipeline_v2_single_block_intra_block_and_intra_tx_wipes_use_plain_
         create_file_client_from_blocks(scenario.blocks),
         pipeline_genesis,
         1..=1,
-        None,
+        1,
     )
     .await?;
 
@@ -1359,8 +1363,21 @@ async fn run_pipeline_range(
     file_client: Arc<FileClient<Block>>,
     local_head: reth_primitives_traits::SealedHeader<Header>,
     download_range: std::ops::RangeInclusive<u64>,
-    expected_replay: Option<u64>,
+    max_block: u64,
 ) -> eyre::Result<Pipeline<reth_provider::test_utils::MockNodeTypesWithDB>> {
+    let (mut pipeline, _runtime) =
+        pipeline_for_range(provider_factory, file_client, local_head, download_range, max_block);
+    pipeline.run().await?;
+    Ok(pipeline)
+}
+
+fn pipeline_for_range(
+    provider_factory: TestProviderFactory,
+    file_client: Arc<FileClient<Block>>,
+    local_head: reth_primitives_traits::SealedHeader<Header>,
+    download_range: std::ops::RangeInclusive<u64>,
+    max_block: u64,
+) -> (Pipeline<reth_provider::test_utils::MockNodeTypesWithDB>, reth_tasks::Runtime) {
     // Run a narrow range intentionally so the test can assert per-phase behavior.
     let tip = file_client.tip().expect("tip");
     let consensus = NoopConsensus::arc();
@@ -1376,24 +1393,16 @@ async fn run_pipeline_range(
     let mut body_downloader = BodiesDownloaderBuilder::new(stages_config.bodies)
         .build(file_client, consensus, provider_factory.clone())
         .into_task_with(&runtime);
-    let max_block = *download_range.end();
     body_downloader.set_download_range(download_range).expect("set download range");
 
-    let mut pipeline = build_pipeline_without_history(
+    let pipeline = build_pipeline_without_history(
         provider_factory,
         header_downloader,
         body_downloader,
         max_block,
         tip,
     );
-    if let Some(expected) = expected_replay {
-        assert_matches!(
-            pipeline.run_until_with_state_root_checks().await,
-            Err(PipelineError::Stage(StageError::RetryBlockRange(Some(block)))) if block == expected
-        );
-    }
-    pipeline.run().await?;
-    Ok(pipeline)
+    (pipeline, runtime)
 }
 
 /// Builds tiny runtime bytecode that branches on calldata:
