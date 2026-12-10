@@ -158,6 +158,10 @@ impl PeersManager {
         let mut trusted_peer_ids: HashSet<PeerId, FbBuildHasher<64>> =
             HashSet::with_capacity_and_hasher(trusted_nodes.len(), Default::default());
         let mut never_connected_peers = LruMap::new(MAX_NEVER_CONNECTED_PEERS);
+        // Configured basic peers are kept like trusted ones, so loading an oversized peers file
+        // never evicts their saved state to make room for other persisted peers.
+        let basic_node_ids: HashSet<PeerId, FbBuildHasher<64>> =
+            basic_nodes.iter().map(|node| node.id).collect();
 
         for trusted_peer in &trusted_nodes {
             // Tracked even if resolution fails or the address is filtered, otherwise the resolver's
@@ -196,9 +200,11 @@ impl PeersManager {
                 continue
             }
             // A persisted basic peer counts as never connected until it has a session again, so a
-            // peers file written without this bound shrinks to it.
+            // peers file written without this bound shrinks to it. Trusted and configured peers
+            // are kept, so their saved state is never evicted.
             if kind.is_basic() &&
                 !trusted_peer_ids.contains(&id) &&
+                !basic_node_ids.contains(&id) &&
                 !peers.contains_key(&id) &&
                 let Some((evicted, ())) = never_connected_peers.insert(id, ())
             {
@@ -220,8 +226,6 @@ impl PeersManager {
                 trace!(target: "net::peers", ?id, ?address, "Skipping basic peer from IP not in allowed ranges");
                 continue
             }
-            // configured peers are never removed to make room for discovered ones
-            never_connected_peers.remove(&id);
             peers.entry(id).or_insert_with(|| {
                 Peer::new(PeerAddr::new_with_ports(address, tcp_port, Some(udp_port)))
             });
@@ -5286,15 +5290,22 @@ mod tests {
         let configured = PeerId::random();
         let static_peer = PeerId::random();
 
+        let configured_reputation = DEFAULT_REPUTATION + 50;
+
         let mut config = PeersConfig::test();
         config.trusted_nodes = vec![NodeRecord::new(addr, trusted).into()];
         config.basic_nodes = std::iter::once(NodeRecord::new(addr, configured)).collect();
+        // The configured peer's saved row is the oldest, so an unbounded load would evict it first.
+        config.persisted_peers = vec![PersistedPeerInfo {
+            reputation: configured_reputation,
+            ..PersistedPeerInfo::from_node_record(NodeRecord::new(addr, configured))
+        }];
         // A peers file with twice as many basic rows as fit, written without a bound.
-        config.persisted_peers = [trusted, configured]
-            .into_iter()
-            .chain((0..2 * limit).map(|_| PeerId::random()))
-            .map(|id| PersistedPeerInfo::from_node_record(NodeRecord::new(addr, id)))
-            .collect();
+        config.persisted_peers.extend(
+            std::iter::once(trusted)
+                .chain((0..2 * limit).map(|_| PeerId::random()))
+                .map(|id| PersistedPeerInfo::from_node_record(NodeRecord::new(addr, id))),
+        );
         config.persisted_peers.push(PersistedPeerInfo {
             kind: PeerKind::Static,
             ..PersistedPeerInfo::from_node_record(NodeRecord::new(addr, static_peer))
@@ -5302,8 +5313,9 @@ mod tests {
 
         let mut peers = PeersManager::new(config);
         assert!(peers.peers[&trusted].is_trusted());
-        assert!(peers.peers.contains_key(&configured));
         assert!(peers.peers[&static_peer].is_static());
+        // the configured peer keeps its saved state instead of being evicted and recreated
+        assert_eq!(peers.peers[&configured].reputation, configured_reputation);
         assert_eq!(peers.peers.len(), limit + 3);
 
         // configured peers are not removed for discovered ones
