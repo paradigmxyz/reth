@@ -10,65 +10,16 @@
 //! microbenchmarks rather than end-to-end node performance. Allocator caching is not counted.
 //! Set `TRIE_COMPACTION_TIMING_ONLY=1` at build time to omit allocation accounting.
 
+mod common;
+
 use alloy_primitives::{keccak256, B256, U256};
+use common::{ALLOCATIONS, LIVE, PEAK};
 use reth_trie::test_utils::TrieTestHarness;
 use reth_trie_common::ProofV2Target;
 use reth_trie_sparse::{LeafUpdate, PersistentArenaParallelSparseTrie, SparseTrie, TrieNodeEpoch};
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    collections::BTreeMap,
-    error::Error,
-    hint::black_box,
-    sync::atomic::{AtomicUsize, Ordering},
-    time::Instant,
+    collections::BTreeMap, error::Error, hint::black_box, sync::atomic::Ordering, time::Instant,
 };
-
-const TRACK_ALLOCATIONS: bool = option_env!("TRIE_COMPACTION_TIMING_ONLY").is_none();
-
-struct Allocator;
-
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-
-#[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
-
-// SAFETY: All allocations retain System's pointers and layouts unchanged. Counters never allocate.
-unsafe impl GlobalAlloc for Allocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: The caller supplies a valid allocation layout.
-        let ptr = unsafe { System.alloc(layout) };
-        if TRACK_ALLOCATIONS && !ptr.is_null() {
-            record_allocation(layout.size());
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        if TRACK_ALLOCATIONS {
-            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-        }
-        // SAFETY: Pointer and layout pass through unchanged to their original allocator.
-        unsafe { System.dealloc(ptr, layout) };
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        // SAFETY: Pointer, old layout and new size pass through unchanged.
-        let new = unsafe { System.realloc(ptr, layout, size) };
-        if TRACK_ALLOCATIONS && !new.is_null() {
-            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
-            record_allocation(size);
-        }
-        new
-    }
-}
-
-fn record_allocation(size: usize) {
-    ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-    let live = LIVE.fetch_add(size, Ordering::Relaxed) + size;
-    PEAK.fetch_max(live, Ordering::Relaxed);
-}
 
 fn reveal(trie: &mut PersistentArenaParallelSparseTrie, storage: &BTreeMap<B256, U256>) {
     let harness = TrieTestHarness::new(storage.clone());

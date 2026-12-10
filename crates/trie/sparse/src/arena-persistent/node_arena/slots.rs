@@ -385,11 +385,6 @@ impl<T> LayeredSlots<T> {
         Arc::strong_count(&self.base) > 1
     }
 
-    /// Returns the backing length, including slots past a free list's logical cursor.
-    pub(super) const fn len(&self) -> usize {
-        self.len
-    }
-
     fn get(&self, index: usize) -> Option<&T> {
         (index < self.len).then(|| self.value_at(index))
     }
@@ -419,19 +414,12 @@ impl<T> LayeredSlots<T> {
 }
 
 impl<T: Clone> LayeredSlots<T> {
+    /// Recovers the exclusive base allocation and materializes its overrides.
     #[cold]
     fn into_dense(self) -> Vec<T> {
         let len = self.len;
-        self.into_dense_prefix(len)
-    }
-
-    /// Recovers the exclusive base allocation and materializes only the requested prefix.
-    #[cold]
-    pub(super) fn into_dense_prefix(self, len: usize) -> Vec<T> {
-        debug_assert!(len <= self.len);
         // The base had one strong reference before the move, and no weak references are made.
         let mut values = Arc::into_inner(self.base).expect("slot base must be exclusively owned");
-        values.truncate(len);
         self.overrides.apply(&mut values, 0, self.root_shift, len);
         assert_eq!(values.len(), len, "merged slot count differs from the logical length");
         values

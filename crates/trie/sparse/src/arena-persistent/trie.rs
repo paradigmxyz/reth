@@ -418,15 +418,19 @@ impl SparseTrie for PersistentArenaParallelSparseTrie {
                         continue;
                     }
 
-                    let removed = Self::remove_pruned_node(&mut self.upper_arena, &mut cursor);
-                    pruned += 1 + usize::from(removed.extension_child().is_some());
+                    pruned += Self::remove_pruned_node(
+                        &mut self.upper_arena,
+                        &mut cursor,
+                        &mut self.buffers.updates,
+                    );
                 }
                 ArenaSparseNode::Subtrie(subtrie) => {
                     if prune_candidate(&self.upper_arena, head_idx, prune_before).is_some() {
-                        let removed = Self::remove_pruned_node(&mut self.upper_arena, &mut cursor);
-                        let ArenaSparseNode::Subtrie(s) = &removed else { unreachable!() };
-                        pruned += s.arena.len();
-                        self.recycle_subtrie(removed);
+                        pruned += Self::remove_pruned_node(
+                            &mut self.upper_arena,
+                            &mut cursor,
+                            &mut self.buffers.updates,
+                        );
                         continue;
                     }
 
@@ -821,31 +825,50 @@ impl SparseTrie for PersistentArenaParallelSparseTrie {
 }
 
 impl PersistentArenaParallelSparseTrie {
-    /// Removes the hashed, non-root node at the cursor head and blinds its parent's child slot.
-    ///
-    /// Reclaims same-arena descendants if the caller cannot compact the arena afterward.
+    /// Removes the hashed, non-root cursor node, blinds its parent slot, and returns its count.
+    /// Pending updates in a removed lower subtrie are merged into `updates` before dropping it.
+    /// Same-arena descendants are released when the caller cannot compact afterward.
     pub(super) fn remove_pruned_node(
         arena: &mut NodeArena,
         cursor: &mut ArenaCursor,
-    ) -> ArenaSparseNode {
-        // Entry paths are derived from the cursor's path, so read the head path before popping.
+        updates: &mut Option<SparseTrieUpdates>,
+    ) -> usize {
         let path = cursor.head_path();
         let idx = cursor.head().expect("cursor is non-empty").index;
         let rlp_node = cached_prune_state(arena, idx).0.clone();
-        cursor.pop(arena);
-        let node = arena.remove(idx).expect("node must exist to be pruned");
-        if !arena.can_compact() {
-            release_descendants(arena, &node);
-        } else if let Some(child) = node.extension_child() {
-            arena.discard(child);
-        }
+        let (pruned, discard) = match &arena[idx] {
+            ArenaSparseNode::Subtrie(subtrie) => (
+                subtrie.arena.len(),
+                arena.node_mutation_copies(idx) &&
+                    subtrie.buffers.updates.as_ref().is_none_or(|updates| {
+                        updates.updated_nodes.is_empty() && updates.removed_nodes.is_empty()
+                    }),
+            ),
+            node => (1 + usize::from(node.extension_child().is_some()), false),
+        };
         trace!(
             target: TRACE_TARGET,
             ?path,
-            variant = %AsRef::<str>::as_ref(&node),
+            variant = %AsRef::<str>::as_ref(&arena[idx]),
             cached_rlp_node = ?rlp_node,
             "pruning node",
         );
+        cursor.pop(arena);
+        if discard {
+            // The shared base keeps the old subtrie alive. No owned copy is needed just to
+            // count its nodes, and there are no pending updates to transfer.
+            arena.discard(idx);
+        } else {
+            let node = arena.remove(idx).expect("node must exist to be pruned");
+            if !arena.can_compact() {
+                release_descendants(arena, &node);
+            } else if let Some(child) = node.extension_child() {
+                arena.discard(child);
+            }
+            if let ArenaSparseNode::Subtrie(mut subtrie) = node {
+                Self::merge_subtrie_updates(updates, &mut subtrie.buffers.updates);
+            }
+        }
 
         let parent_idx = cursor.head().expect("pruned child has parent").index;
         let child_nibble = path.last().expect("non-root child");
@@ -854,8 +877,7 @@ impl PersistentArenaParallelSparseTrie {
         let child_idx = BranchChildIdx::new(parent_branch.state_mask, child_nibble)
             .expect("child nibble not found in parent state_mask");
         parent_branch.children[child_idx] = blinded;
-
-        node
+        pruned
     }
 
     /// Applies prepared work to taken subtries and restores their upper slots.

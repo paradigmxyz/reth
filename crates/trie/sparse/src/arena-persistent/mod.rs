@@ -1289,7 +1289,7 @@ impl PersistentArenaParallelSparseTrie {
             ArenaSparseNodeState::Cached { rlp_node: cached_rlp, epoch: TrieNodeEpoch::UNMODIFIED };
         branch_data_mut(arena, head_idx).children[dense_child_idx] =
             BranchChild::revealed(child_idx);
-        arena.take_blinded(child);
+        arena.discard_blinded(child);
 
         Some(child_idx)
     }
@@ -1544,7 +1544,7 @@ mod tests {
         assert!(matches!(cursor.next(&mut arena, |_, _| true), NextResult::NonBranch));
         assert_eq!(cursor.head().unwrap().index, first);
 
-        PersistentArenaParallelSparseTrie::remove_pruned_node(&mut arena, &mut cursor);
+        PersistentArenaParallelSparseTrie::remove_pruned_node(&mut arena, &mut cursor, &mut None);
         assert_eq!(cursor.head().unwrap().index, root);
         let reused = arena.insert(ArenaSparseNode::Leaf {
             state: ArenaSparseNodeState::Dirty,
@@ -2819,5 +2819,64 @@ mod tests {
         drop(peer);
         trie.prune(TrieNodeEpoch::UNMODIFIED);
         assert_eq!(trie.snapshot_slot_count, 0);
+    }
+
+    #[test]
+    fn pruning_a_shared_subtrie_preserves_pending_updates_and_its_peer() {
+        for pending in [false, true] {
+            let mut original = trie_with_shared_prefix_leaves();
+            let root = original.root(epoch(1));
+            original.take_updates();
+            let (index, count, path) = original
+                .upper_arena
+                .iter()
+                .find_map(|(index, node)| {
+                    let ArenaSparseNode::Subtrie(subtrie) = node else { return None };
+                    Some((index, subtrie.arena.len(), subtrie.path))
+                })
+                .unwrap();
+            if pending {
+                let ArenaSparseNode::Subtrie(subtrie) = &mut original.upper_arena[index] else {
+                    unreachable!()
+                };
+                subtrie.buffers.updates.as_mut().unwrap().removed_nodes.insert(path);
+            }
+            let mut snapshot = original.snapshot();
+            assert!(snapshot.upper_arena.node_mutation_copies(index));
+            let mut cursor = ArenaCursor::default();
+            cursor.reset(&snapshot.upper_arena, snapshot.root, Nibbles::default());
+            loop {
+                assert!(!matches!(
+                    cursor.next(&mut snapshot.upper_arena, |_, _| true),
+                    NextResult::Done
+                ));
+                if cursor.head().unwrap().index == index {
+                    break;
+                }
+            }
+            let mut updates = Some(SparseTrieUpdates::default());
+            assert_eq!(
+                PersistentArenaParallelSparseTrie::remove_pruned_node(
+                    &mut snapshot.upper_arena,
+                    &mut cursor,
+                    &mut updates,
+                ),
+                count
+            );
+            assert!(!snapshot.upper_arena.contains_key(index));
+            let mut expected = SparseTrieUpdates::default();
+            if pending {
+                expected.removed_nodes.insert(path);
+            }
+            assert_eq!(updates.unwrap(), expected);
+            assert_eq!(snapshot.root(epoch(2)), root);
+            assert_eq!(original.root(epoch(2)), root);
+            assert_eq!(leaf_value(&original, EDITED_KEY), &[1; 40]);
+            assert_eq!(leaf_value(&original, SHARED_PREFIX_KEY), &[2; 40]);
+            let ArenaSparseNode::Subtrie(subtrie) = &original.upper_arena[index] else {
+                unreachable!()
+            };
+            assert_eq!(subtrie.buffers.updates.as_ref().unwrap(), &expected);
+        }
     }
 }

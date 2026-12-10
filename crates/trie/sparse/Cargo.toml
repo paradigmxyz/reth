@@ -84,3 +84,8 @@ arbitrary = [
 name = "compaction"
 harness = false
 required-features = ["std"]
+
+[[bench]]
+name = "free_list"
+harness = false
+required-features = ["std"]

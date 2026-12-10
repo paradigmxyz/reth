@@ -32,7 +32,7 @@ pub(super) struct NodeArena {
     nodes: Slots<ArenaSparseNode>,
     free: FreeList<NodeIndex>,
     blinded: Slots<Option<RlpNode>>,
-    blinded_free: FreeList<u32>,
+    blinded_free: FreeList<BlindedIndex>,
     /// Blinded vacancies created since the last sweep; swept holes can remain reusable.
     blinded_needs_sweep: bool,
     /// Vacated by compaction, so their indices are not on `free`.
@@ -149,10 +149,10 @@ impl NodeArena {
     /// Stores the RLP of an unrevealed child and returns a [`BranchChild`] referencing it.
     pub(super) fn insert_blinded(&mut self, rlp: RlpNode) -> BranchChild {
         let slot = if let Some(slot) = self.blinded_free.pop() {
-            self.blinded.set(slot as usize, Some(rlp));
+            self.blinded.set(slot.get(), Some(rlp));
             slot
         } else {
-            self.blinded.push(Some(rlp)) as u32
+            BlindedIndex::from_slot(self.blinded.push(Some(rlp)))
         };
         BranchChild::blinded(slot)
     }
@@ -163,7 +163,7 @@ impl NodeArena {
     ///
     /// Panics if `child` is revealed or its slot is out of bounds or free.
     pub(super) fn blinded(&self, child: BranchChild) -> &RlpNode {
-        self.blinded[child.blinded_slot().expect("child is revealed") as usize]
+        self.blinded[child.blinded_slot().expect("child is revealed").get()]
             .as_ref()
             .expect("indexed a free blinded slot")
     }
@@ -175,7 +175,7 @@ impl NodeArena {
     /// Panics if `child` is revealed or its slot is out of bounds or free.
     pub(super) fn take_blinded(&mut self, child: BranchChild) -> RlpNode {
         let slot = child.blinded_slot().expect("child is revealed");
-        let rlp = self.blinded.take(slot as usize).expect("cannot take an unoccupied blinded slot");
+        let rlp = self.blinded.take(slot.get()).expect("cannot take an unoccupied blinded slot");
         self.blinded_free.push(slot);
         self.blinded_needs_sweep = true;
         rlp
@@ -189,7 +189,7 @@ impl NodeArena {
     pub(super) fn discard_blinded(&mut self, child: BranchChild) {
         let slot = child.blinded_slot().expect("child is revealed");
         assert!(
-            self.blinded.vacate_if(slot as usize, Option::is_some),
+            self.blinded.vacate_if(slot.get(), Option::is_some),
             "cannot discard an unoccupied blinded slot"
         );
         self.blinded_free.push(slot);
@@ -327,7 +327,7 @@ impl NodeArena {
             let mut offsets = Vec::with_capacity(words.len());
             let mut next = 0;
             for (idx, &word) in words.iter().enumerate() {
-                offsets.push(next as u32);
+                offsets.push(next);
                 let mut marked = word;
                 while marked != 0 {
                     let slot = idx * WORD_BITS + marked.trailing_zeros() as usize;
@@ -342,11 +342,13 @@ impl NodeArena {
                 if let ArenaSparseNode::Branch(branch) = node {
                     for child in &mut branch.children {
                         if let Some(slot) = child.blinded_slot() {
-                            let word = slot as usize / WORD_BITS;
-                            let bit = slot as usize % WORD_BITS;
+                            let word = slot.get() / WORD_BITS;
+                            let bit = slot.get() % WORD_BITS;
                             debug_assert_ne!(words[word] & (1 << bit), 0, "unmarked child");
                             let preceding = words[word] & ((1 << bit) - 1);
-                            *child = BranchChild::blinded(offsets[word] + preceding.count_ones());
+                            *child = BranchChild::blinded(BlindedIndex::from_slot(
+                                offsets[word] + preceding.count_ones() as usize,
+                            ));
                         }
                     }
                 }
@@ -366,8 +368,8 @@ impl NodeArena {
                 while unmarked != 0 {
                     let bit = u64::BITS - 1 - unmarked.leading_zeros();
                     unmarked ^= 1 << bit;
-                    let slot = idx as u32 * u64::BITS + bit;
-                    blinded[slot as usize] = None;
+                    let slot = BlindedIndex::from_slot(idx * WORD_BITS + bit as usize);
+                    blinded[slot.get()] = None;
                     blinded_free.push(slot);
                 }
             }
@@ -566,6 +568,30 @@ impl NodeIndex {
     }
 }
 
+/// An index into a [`NodeArena`]'s blinded-child table, excluding the child tag bit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlindedIndex(u32);
+
+impl BlindedIndex {
+    /// Creates an index that fits below the blinded-child tag bit.
+    #[cfg(test)]
+    const fn new(index: usize) -> Self {
+        assert!(index < MAX_SLOTS, "blinded index overflows the child tag bit");
+        Self(index as u32)
+    }
+
+    /// Returns the table index for indexing and bitmap arithmetic.
+    const fn get(self) -> usize {
+        self.0 as usize
+    }
+
+    /// Converts a slot or compaction rank already bounded by [`Slots`].
+    const fn from_slot(index: usize) -> Self {
+        debug_assert!(index < MAX_SLOTS);
+        Self(index as u32)
+    }
+}
+
 /// The slots of a side table of blinded children that a copy into a fresh arena carried over.
 ///
 /// See [`NodeArena::adopt_blinded`].
@@ -581,7 +607,7 @@ impl BlindedMarks {
     ///
     /// Panics if `child` is revealed.
     pub(super) fn mark(&mut self, child: BranchChild) {
-        let slot = child.blinded_slot().expect("child is revealed") as usize;
+        let slot = child.blinded_slot().expect("child is revealed").get();
         let idx = slot / WORD_BITS;
         if idx >= self.words.len() {
             self.words.resize(idx + 1, 0);
@@ -608,10 +634,8 @@ impl BranchChild {
     }
 
     /// Returns a child referencing the blinded RLP at `slot`.
-    const fn blinded(slot: u32) -> Self {
-        // Both inserted slots and ranks in a compacted table are bounded by `Slots`.
-        debug_assert!(slot & Self::BLINDED == 0);
-        Self(slot | Self::BLINDED)
+    const fn blinded(slot: BlindedIndex) -> Self {
+        Self(slot.0 | Self::BLINDED)
     }
 
     /// Returns `true` if this child reference is blinded (not yet revealed in the arena).
@@ -629,9 +653,9 @@ impl BranchChild {
     }
 
     /// Returns the side-table slot of a blinded child, or `None` if it is revealed.
-    const fn blinded_slot(self) -> Option<u32> {
+    const fn blinded_slot(self) -> Option<BlindedIndex> {
         if self.is_blinded() {
-            Some(self.0 & !Self::BLINDED)
+            Some(BlindedIndex::from_slot((self.0 & !Self::BLINDED) as usize))
         } else {
             None
         }
@@ -641,7 +665,7 @@ impl BranchChild {
 impl fmt::Debug for BranchChild {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.blinded_slot() {
-            Some(slot) => write!(f, "Blinded({slot})"),
+            Some(slot) => write!(f, "Blinded({})", slot.get()),
             None => write!(f, "Revealed({})", self.0),
         }
     }
@@ -760,7 +784,10 @@ mod tests {
     fn branch_child_preserves_largest_index() {
         let index = NodeIndex::new((1 << 31) - 1);
         assert_eq!(BranchChild::revealed(index).revealed_index(), Some(index));
-        assert_eq!(BranchChild::blinded(index.0).blinded_slot(), Some(index.0));
+        assert_eq!(
+            BranchChild::blinded(BlindedIndex::new(index.get())).blinded_slot(),
+            Some(BlindedIndex::new(index.get()))
+        );
     }
 
     #[test]
@@ -803,10 +830,10 @@ mod tests {
         assert_eq!(dst.blinded.len(), last_marked + 1, "the unmarked tail is dropped");
 
         // Every unmarked slot below the tail is handed out again, lowest first.
-        let expected: Vec<u32> = (0..=last_marked as u32).filter(|slot| slot % 3 != 0).collect();
-        let handed_out: Vec<u32> = expected
+        let expected: Vec<usize> = (0..=last_marked).filter(|slot| slot % 3 != 0).collect();
+        let handed_out: Vec<usize> = expected
             .iter()
-            .map(|_| dst.insert_blinded(RlpNode::default()).blinded_slot().unwrap())
+            .map(|_| dst.insert_blinded(RlpNode::default()).blinded_slot().unwrap().get())
             .collect();
         assert_eq!(handed_out, expected);
 
@@ -837,7 +864,10 @@ mod tests {
             assert_eq!(dst.blinded(*child), &rlp);
         }
         for slot in (1..63).step_by(2) {
-            assert_eq!(dst.insert_blinded(rlp.clone()).blinded_slot(), Some(slot));
+            assert_eq!(
+                dst.insert_blinded(rlp.clone()).blinded_slot().map(BlindedIndex::get),
+                Some(slot)
+            );
         }
 
         let mut empty = NodeArena::new();
@@ -871,14 +901,14 @@ mod tests {
         let mut marks = dst.adopt_blinded(&mut src);
         let rlp = RlpNode::word_rlp(&B256::repeat_byte(1));
         let replacement = dst.insert_blinded(rlp.clone());
-        assert_eq!(replacement.blinded_slot(), Some(65_536));
+        assert_eq!(replacement.blinded_slot().map(BlindedIndex::get), Some(65_536));
         let root = dst.insert(branch([replacement]));
         marks.mark(replacement);
         dst.sweep_blinded(marks);
 
         let child = dst[root].branch_ref().children[0];
         assert_eq!(dst.blinded(child), &rlp);
-        assert_eq!(child.blinded_slot(), Some(0));
+        assert_eq!(child.blinded_slot().map(BlindedIndex::get), Some(0));
         assert_eq!(dst.blinded.len(), 1);
         assert!(dst.blinded.capacity() <= 2);
         assert_eq!(dst.blinded_free.capacity(), 0);
@@ -924,7 +954,10 @@ mod tests {
         }
         assert_eq!(branch.children[kept.len()].revealed_index(), Some(leaf));
         assert!(dst.contains_key(leaf));
-        assert_eq!(dst.insert_blinded(RlpNode::default()).blinded_slot(), Some(5));
+        assert_eq!(
+            dst.insert_blinded(RlpNode::default()).blinded_slot().map(BlindedIndex::get),
+            Some(5)
+        );
     }
 
     fn branch(children: impl IntoIterator<Item = BranchChild>) -> ArenaSparseNode {
@@ -1152,5 +1185,11 @@ mod tests {
         assert_eq!(source[root].branch_ref().children[0].revealed_index(), Some(leaf));
         assert!(core::ptr::eq(&raw const source[leaf], &raw const peer[leaf]));
         assert!(!source.can_compact());
+    }
+
+    #[test]
+    #[should_panic(expected = "blinded index overflows the child tag bit")]
+    fn blinded_index_rejects_child_tag_bit() {
+        BlindedIndex::new(MAX_SLOTS);
     }
 }
