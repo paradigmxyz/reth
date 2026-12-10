@@ -1128,6 +1128,10 @@ where
 
     // Hands the consensus client's custody to the network, unless this node builds blocks.
     fn set_cell_custody(&self, custody: BlobCellMask) {
+        // A builder keeps every column, so the consensus client's custody is never published.
+        if self.inner.builds_blocks.load(Ordering::SeqCst) {
+            return
+        }
         self.inner.cell_custody.set(custody);
         // Fenced like the first payload build, so a build racing with this write still ends at
         // every column.
