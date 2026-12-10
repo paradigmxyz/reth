@@ -11,9 +11,9 @@ pub(crate) enum StoreError {
     #[error("body or cells don't match an eth/72 blob transaction")]
     Invalid,
     /// The body's commitments or proofs can't belong to its transaction, which no honest peer
-    /// sends whatever its validation rules.
+    /// sends whatever its validation rules, holding the bytes a valid body needs.
     #[error("body's sidecar doesn't belong to its transaction")]
-    Mismatched,
+    Mismatched(usize),
     /// The local transaction type can't carry a sidecar, so it can't be fetched over eth/72.
     #[error("transaction type can't carry a blob sidecar")]
     Unsupported,

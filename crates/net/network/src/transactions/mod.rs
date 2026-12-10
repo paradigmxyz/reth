@@ -1594,7 +1594,7 @@ where
             for tx in new_txs.extract_if(.., |tx| tx.is_eip4844()) {
                 match self.blob_fetcher.body(peer_id, tx) {
                     Ok(()) => {}
-                    Err(StoreError::Mismatched) => has_mismatched_sidecar = true,
+                    Err(StoreError::Mismatched(_)) => has_mismatched_sidecar = true,
                     Err(_) => has_bad_transactions = true,
                 }
             }
@@ -3285,7 +3285,7 @@ mod tests {
     }
 
     #[reth_concurrency::test]
-    async fn mismatched_body_disconnects_its_sender() {
+    async fn mismatched_body_disconnects_its_sender_and_is_fetched_again() {
         let (mut manager, mut network) = new_eth_tx_manager(OkValidator::default()).await;
         let ids = [1, 2].map(PeerId::repeat_byte);
         let mut rxs = ids.map(|id| {
@@ -3331,6 +3331,13 @@ mod tests {
         assert!(matches!(
             network.try_recv_handle_message(),
             Ok(NetworkHandleMessage::DisconnectSession(_, DisconnectReason::ProtocolBreach))
+        ));
+
+        // The body is then fetched again from the other announcer.
+        poll_once(&mut manager).await;
+        assert!(matches!(
+            rxs[1].try_recv(),
+            Ok(PeerRequest::GetPooledTransactions { request, .. }) if request.0 == vec![hash]
         ));
     }
 

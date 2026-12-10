@@ -260,7 +260,13 @@ impl<T: PoolTransaction + 'static> BlobFetcher<T> {
                 }
                 Ok(())
             }
-            Err(err @ (StoreError::Invalid | StoreError::Mismatched)) => Err(err),
+            Err(StoreError::Invalid) => Err(StoreError::Invalid),
+            Err(StoreError::Mismatched(bytes)) => {
+                // Its sender is disconnected, so the body is fetched again from the others.
+                pending.excluded.push(peer);
+                pending.declined = Some(DeclinedBody { bytes, asked: None });
+                Err(StoreError::Mismatched(bytes))
+            }
             Err(StoreError::NoRoom(bytes)) => {
                 pending.declined = Some(DeclinedBody { bytes, asked: None });
                 Ok(())
