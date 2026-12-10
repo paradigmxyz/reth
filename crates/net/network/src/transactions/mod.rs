@@ -1795,7 +1795,8 @@ where
             if self.delta_fetches.is_empty() && custody != self.sampled_custody {
                 // A contracted set has no delta, and keeps the cells already held.
                 let delta = custody.difference(self.sampled_custody);
-                // Samples this fetch misses wait for the next change, as the EIP needs no retry.
+                // Samples this fetch misses aren't asked for these columns again, as the EIP needs
+                // no retry.
                 self.delta_fetches.extend(self.sample_delta_columns(delta));
                 self.sampled_custody = custody;
             }
