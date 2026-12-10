@@ -9101,7 +9101,6 @@ dependencies = [
  "fixed-cache",
  "futures-util",
  "metrics",
- "moka",
  "reth-concurrency",
  "reth-ethereum-primitives",
  "reth-execution-errors",
