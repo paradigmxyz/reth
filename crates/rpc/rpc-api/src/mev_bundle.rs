@@ -9,11 +9,12 @@ use serde::{
 use serde_json::value::RawValue;
 use std::fmt;
 
-/// A `mev_simBundle` bundle whose bodies hold at most [`MAX_BUNDLE_BODY_SIZE`] items and nest at
-/// most [`MAX_NESTED_BUNDLE_DEPTH`] levels deep.
+/// A `mev_simBundle` bundle that holds at most [`MAX_BUNDLE_BODY_SIZE`] items across all its
+/// bodies and nests at most [`MAX_NESTED_BUNDLE_DEPTH`] levels deep.
 ///
-/// The limits are checked on the raw JSON before decoding, so an oversized body is rejected
-/// without any of its items being decoded.
+/// The limits are checked on the raw JSON before decoding, so an oversized bundle is rejected
+/// without any of its items being decoded. Like mev-share, items are counted across nested
+/// bundles, which is stricter than the handler's per-body check.
 #[derive(Clone, Debug, Serialize)]
 #[serde(transparent)]
 pub struct BoundedMevSendBundle(pub MevSendBundle);
@@ -27,7 +28,7 @@ impl From<MevSendBundle> for BoundedMevSendBundle {
 impl<'de> Deserialize<'de> for BoundedMevSendBundle {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = <&RawValue>::deserialize(deserializer)?;
-        BundleShape { depth: 1 }
+        BundleShape { depth: 1, items: &mut 0 }
             .deserialize(&mut serde_json::Deserializer::from_str(raw.get()))
             .and_then(|()| serde_json::from_str(raw.get()))
             .map(Self)
@@ -35,12 +36,14 @@ impl<'de> Deserialize<'de> for BoundedMevSendBundle {
     }
 }
 
-// Checks a bundle at `depth`, in object or array form, without decoding it.
-struct BundleShape {
+// Checks a bundle at `depth`, in object or array form, without decoding it. `items` counts the
+// body items scanned so far across the whole request.
+struct BundleShape<'a> {
     depth: usize,
+    items: &'a mut usize,
 }
 
-impl<'de> DeserializeSeed<'de> for BundleShape {
+impl<'de> DeserializeSeed<'de> for BundleShape<'_> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -48,7 +51,7 @@ impl<'de> DeserializeSeed<'de> for BundleShape {
     }
 }
 
-impl<'de> Visitor<'de> for BundleShape {
+impl<'de> Visitor<'de> for BundleShape<'_> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -64,7 +67,9 @@ impl<'de> Visitor<'de> for BundleShape {
         self.check_depth()?;
         while let Some(key) = map.next_key()? {
             match key {
-                ShapeKey::Body => map.next_value_seed(BodyShape { depth: self.depth })?,
+                ShapeKey::Body => {
+                    map.next_value_seed(BodyShape { depth: self.depth, items: &mut *self.items })?
+                }
                 _ => map.next_value::<IgnoredAny>().map(drop)?,
             }
         }
@@ -77,14 +82,14 @@ impl<'de> Visitor<'de> for BundleShape {
         if seq.next_element::<IgnoredAny>()?.is_some() &&
             seq.next_element::<IgnoredAny>()?.is_some()
         {
-            seq.next_element_seed(BodyShape { depth: self.depth })?;
+            seq.next_element_seed(BodyShape { depth: self.depth, items: self.items })?;
         }
         while seq.next_element::<IgnoredAny>()?.is_some() {}
         Ok(())
     }
 }
 
-impl BundleShape {
+impl BundleShape<'_> {
     // Rejects a bundle nested past the limit, matching the depth the handler checks.
     fn check_depth<E: serde::de::Error>(&self) -> Result<(), E> {
         if self.depth > MAX_NESTED_BUNDLE_DEPTH {
@@ -94,12 +99,13 @@ impl BundleShape {
     }
 }
 
-// Counts the items of a bundle body at `depth` and checks their nested bundles.
-struct BodyShape {
+// Checks the items of a bundle body at `depth`, counting each in `items`.
+struct BodyShape<'a> {
     depth: usize,
+    items: &'a mut usize,
 }
 
-impl<'de> DeserializeSeed<'de> for BodyShape {
+impl<'de> DeserializeSeed<'de> for BodyShape<'_> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -107,7 +113,7 @@ impl<'de> DeserializeSeed<'de> for BodyShape {
     }
 }
 
-impl<'de> Visitor<'de> for BodyShape {
+impl<'de> Visitor<'de> for BodyShape<'_> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -120,15 +126,10 @@ impl<'de> Visitor<'de> for BodyShape {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        let mut items = 0;
-        while seq.next_element_seed(ItemShape { depth: self.depth })?.is_some() {
-            items += 1;
-            if items > MAX_BUNDLE_BODY_SIZE {
-                return Err(A::Error::custom(format!(
-                    "bundle body exceeds limit {MAX_BUNDLE_BODY_SIZE}"
-                )))
-            }
-        }
+        while seq
+            .next_element_seed(ItemShape { depth: self.depth, items: &mut *self.items })?
+            .is_some()
+        {}
         Ok(())
     }
 }
@@ -136,19 +137,27 @@ impl<'de> Visitor<'de> for BodyShape {
 // Checks the nested bundle of a body item at `depth`, if it has one. Items only decode from
 // objects, so the scan rejects any other value. An item with a `bundle` key is scanned as a
 // bundle even if it would decode as a transaction, which is stricter than alloy's untagged decode.
-struct ItemShape {
+struct ItemShape<'a> {
     depth: usize,
+    items: &'a mut usize,
 }
 
-impl<'de> DeserializeSeed<'de> for ItemShape {
+impl<'de> DeserializeSeed<'de> for ItemShape<'_> {
     type Value = ();
 
+    // A body calls the seed only for a present item, so the excess item is rejected unread.
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        *self.items += 1;
+        if *self.items > MAX_BUNDLE_BODY_SIZE {
+            return Err(D::Error::custom(format!(
+                "bundle item count exceeds limit {MAX_BUNDLE_BODY_SIZE}"
+            )))
+        }
         deserializer.deserialize_any(self)
     }
 }
 
-impl<'de> Visitor<'de> for ItemShape {
+impl<'de> Visitor<'de> for ItemShape<'_> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -163,7 +172,10 @@ impl<'de> Visitor<'de> for ItemShape {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         while let Some(key) = map.next_key()? {
             match key {
-                ShapeKey::Bundle => map.next_value_seed(BundleShape { depth: self.depth + 1 })?,
+                ShapeKey::Bundle => map.next_value_seed(BundleShape {
+                    depth: self.depth + 1,
+                    items: &mut *self.items,
+                })?,
                 _ => map.next_value::<IgnoredAny>().map(drop)?,
             }
         }
@@ -209,13 +221,23 @@ mod tests {
         vec![TX.to_string(); count]
     }
 
+    // A body item holding a nested bundle of `count` transactions.
+    fn nested_txs(count: usize) -> String {
+        format!(r#"{{"bundle":{}}}"#, bundle(&txs(count)))
+    }
+
     fn parse(input: &str) -> Result<MevSendBundle, serde_json::Error> {
         serde_json::from_str::<BoundedMevSendBundle>(input).map(|bundle| bundle.0)
     }
 
     #[test]
     fn accepts_bundles_at_limits() {
-        for input in [bundle(&txs(MAX_BUNDLE_BODY_SIZE)), nested(MAX_NESTED_BUNDLE_DEPTH)] {
+        // Two nested bundles of 24 transactions are 50 items with their bundle items.
+        for input in [
+            bundle(&txs(MAX_BUNDLE_BODY_SIZE)),
+            nested(MAX_NESTED_BUNDLE_DEPTH),
+            bundle(&[nested_txs(24), nested_txs(24)]),
+        ] {
             let expected = serde_json::from_str::<MevSendBundle>(&input).unwrap();
             assert_eq!(parse(&input).unwrap(), expected);
         }
@@ -231,14 +253,14 @@ mod tests {
         let input = bundle(&txs(MAX_BUNDLE_BODY_SIZE + 1));
         assert_eq!(
             parse(&input).unwrap_err().to_string(),
-            "bundle body exceeds limit 50 at line 1 column 1686"
+            "bundle item count exceeds limit 50 at line 1 column 1654"
         );
 
-        let nested =
-            bundle(&[format!(r#"{{"bundle":{}}}"#, bundle(&txs(MAX_BUNDLE_BODY_SIZE + 1)))]);
+        // Each body is under the limit, but the items across both bodies are not.
+        let tree = bundle(&[nested_txs(25), nested_txs(25)]);
         assert_eq!(
-            parse(&nested).unwrap_err().to_string(),
-            "bundle body exceeds limit 50 at line 1 column 1750"
+            parse(&tree).unwrap_err().to_string(),
+            "bundle item count exceeds limit 50 at line 1 column 1721"
         );
     }
 
@@ -254,7 +276,7 @@ mod tests {
     fn bounds_array_encoded_bundles() {
         assert_eq!(
             parse(&array_bundle(&txs(MAX_BUNDLE_BODY_SIZE + 1))).unwrap_err().to_string(),
-            "bundle body exceeds limit 50 at line 1 column 1657"
+            "bundle item count exceeds limit 50 at line 1 column 1625"
         );
 
         let deep = (0..MAX_NESTED_BUNDLE_DEPTH).fold(array_bundle(&txs(1)), |inner, _| {
@@ -272,8 +294,8 @@ mod tests {
         let string = format!(r#""{}""#, "a".repeat(1024));
         for (input, expected) in [
             (
-                bundle(&[txs(MAX_BUNDLE_BODY_SIZE), vec![string.clone()]].concat()),
-                "invalid type: string, expected a bundle item at line 1 column 2680",
+                bundle(std::slice::from_ref(&string)),
+                "invalid type: string, expected a bundle item at line 1 column 1080",
             ),
             (
                 format!(r#"{{"version":"v0.1","inclusion":{{"block":"0x1"}},"body":{string}}}"#),
