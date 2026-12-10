@@ -124,7 +124,8 @@ impl<'de> Visitor<'de> for BodyShape {
 }
 
 // Checks the nested bundle of a body item at `depth`, if it has one. Items only decode from
-// objects, so the scan rejects any other value.
+// objects, so the scan rejects any other value. An item with a `bundle` key is scanned as a
+// bundle even if it would decode as a transaction, which is stricter than alloy's untagged decode.
 struct ItemShape {
     depth: usize,
 }
