@@ -104,7 +104,7 @@ use crate::{
         metrics::PrewarmReuseStats,
         payload_processor::{
             reuse::{PrewarmResults, ReuseMiss},
-            PayloadProcessor,
+            IteratorPayloadHandle, PayloadProcessor,
         },
         txpool_prewarm,
         types::{InsertPayloadResult, ValidationOutput},
@@ -150,7 +150,8 @@ use reth_errors::{BlockExecutionError, BlockValidationError, ProviderResult};
 use reth_evm::{
     database::StateProviderDatabase, precompile_cache::PrecompileCacheMap, BlockExecutor,
     BlockExecutorFactory, BlockExecutorFor, BlockTransactionResult, ConfigureEvm, Evm as _,
-    EvmEnvFor, EvmFor, EvmTypesFor, ExecutableTxFor, ExecutionCtxFor, OnStateHook, SpecFor,
+    EvmEnvFor, EvmFor, EvmTypesFor, ExecutableTxFor, ExecutionCtxFor, OnStateHook, RecoveredTx,
+    SpecFor, TxEnvFor, WithTxEnv,
 };
 use reth_execution_cache::{CacheFillMode, CacheStats};
 use reth_execution_types::DecodedEvmBal;
@@ -1240,14 +1241,14 @@ where
         &self,
         env: ExecutionEnv<Evm>,
         input: &BlockOrPayload<T>,
-        handle: &PayloadHandle<Tx, Err, N::Receipt, EvmTypesFor<Evm>>,
+        handle: &PayloadHandle<WithTxEnv<TxEnvFor<Evm>, Tx>, Err, N::Receipt, EvmTypesFor<Evm>>,
         make_state_provider: &MakeStateProvider,
     ) -> Result<
         (BlockExecutionOutput<N::Receipt>, Vec<Address>, ReceiptRootReceiver, Option<ExecutedBal>),
         InsertBlockErrorKind,
     >
     where
-        Tx: ExecutableTxFor<Evm, Recovered: Send> + Send,
+        Tx: RecoveredTx<N::SignedTx> + Send + Sync,
         Err: core::error::Error + Send + Sync + 'static,
         MakeStateProvider: Fn(bool) -> ProviderResult<EvmStateProviderBox> + Sync,
         Evm: ConfigureEngineEvm<T::ExecutionData, Primitives = N>,
@@ -1525,15 +1526,7 @@ where
         hint_stream: Option<StateRootHintStream>,
         hashed_update_stream: Option<StateRootUpdateStream>,
         parallel_bal_execution: bool,
-    ) -> Result<
-        PayloadHandle<
-            impl ExecutableTxFor<Evm, Recovered: Send> + use<N, P, Evm, V, T>,
-            impl core::error::Error + Send + Sync + 'static + use<N, P, Evm, V, T>,
-            N::Receipt,
-            EvmTypesFor<Evm>,
-        >,
-        InsertBlockErrorKind,
-    > {
+    ) -> Result<IteratorPayloadHandle<Evm, T>, InsertBlockErrorKind> {
         let start = Instant::now();
         let handle = self.payload_processor.spawn_with_state_root_streams(
             env,
