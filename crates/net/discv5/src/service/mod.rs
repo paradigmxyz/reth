@@ -899,13 +899,22 @@ impl Service {
     fn revoke_enr_socket(&self, ipv4: bool, ipv6: bool) {
         let key = &self.shared.secret_key;
         let mut enr = self.shared.local_enr.write();
-        if ipv4 && let Err(err) = enr.remove_udp_socket(key) {
-            debug!(target: "net::discv5", %err, "failed to remove unreachable ipv4 enr socket");
+        if ipv4 {
+            match enr.remove_udp_socket(key) {
+                Ok(()) => debug!(target: "net::discv5", "removed unreachable ipv4 enr socket"),
+                Err(err) => {
+                    debug!(target: "net::discv5", %err, "failed to remove unreachable ipv4 enr socket")
+                }
+            }
         }
-        if ipv6 && let Err(err) = enr.remove_udp6_socket(key) {
-            debug!(target: "net::discv5", %err, "failed to remove unreachable ipv6 enr socket");
+        if ipv6 {
+            match enr.remove_udp6_socket(key) {
+                Ok(()) => debug!(target: "net::discv5", "removed unreachable ipv6 enr socket"),
+                Err(err) => {
+                    debug!(target: "net::discv5", %err, "failed to remove unreachable ipv6 enr socket")
+                }
+            }
         }
-        debug!(target: "net::discv5", ipv4, ipv6, "removed unreachable sockets from local enr");
     }
 
     /// Requests the record of a node with a newer one than ours.
