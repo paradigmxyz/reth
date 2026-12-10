@@ -1,4 +1,4 @@
-//! Generic value encoder types for proof calculation with lazy evaluation.
+//! Deferred leaf value encoding for trie traversal.
 
 use alloy_primitives::{B256, U256};
 use alloy_rlp::Encodable;

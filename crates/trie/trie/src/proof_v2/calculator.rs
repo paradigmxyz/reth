@@ -1,19 +1,18 @@
 //! Proof V2 retention over a depth-first trie node traversal.
 
 use super::{
-    iter::{StorageCursorStart, Traversal, TrieNodeIterState},
-    target::{iter_sub_trie_targets, SubTrieTargets, TargetsCursor},
-    value::*,
-    TRACE_TARGET,
+    target::{iter_sub_trie_targets, TargetsCursor},
+    LeafValueEncoder, StorageValueEncoder, TRACE_TARGET,
 };
 use crate::{
     hashed_cursor::{HashedCursor, HashedStorageCursor},
+    node_iter_v2::{StorageCursorStart, Traversal, TrieNodeIterState},
     trie_cursor::{depth_first, TrieCursor, TrieStorageCursor},
 };
 use alloy_primitives::{keccak256, B256, U256};
 use alloy_rlp::Encodable;
 use reth_execution_errors::trie::StateProofError;
-use reth_trie_common::{prefix_set::PrefixSet, ProofTrieNode, ProofV2Target};
+use reth_trie_common::{prefix_set::PrefixSet, Nibbles, ProofTrieNode, ProofV2Target};
 use tracing::instrument;
 
 /// Number of bytes to pre-allocate for [`ProofCalculator`]'s `rlp_encode_buf` field.
@@ -75,7 +74,10 @@ where
         let mut retained = Vec::new();
         for subtrie in iter_sub_trie_targets(targets) {
             let mut targets = TargetsCursor::new(subtrie.targets());
-            let mut nodes = traversal.subtrie::<true>(&subtrie)?;
+            let mut cache_targets = TargetsCursor::new(subtrie.targets());
+            let mut nodes = traversal.subtrie::<true, _>(subtrie.child_prefix(), move |path| {
+                cache_targets.as_mut().is_some_and(|targets| targets.seek_prefix(path))
+            })?;
             // The subtrie is already bounded below the common known parent, if any.
             while let Some(node) = nodes.next()? {
                 if node.is_root() ||
@@ -150,7 +152,7 @@ where
     fn calculate_root(
         mut traversal: Traversal<'_, TC, HC, VE>,
     ) -> Result<ProofTrieNode, StateProofError> {
-        let mut nodes = traversal.subtrie::<false>(&SubTrieTargets::full_trie())?;
+        let mut nodes = traversal.subtrie::<false, _>(Nibbles::new(), |_| false)?;
         let Some(root) = nodes.next()? else {
             return Err(StateProofError::TrieInconsistency(
                 "root calculation returned no root node".to_string(),
@@ -247,6 +249,7 @@ mod tests {
             HashedPostStateCursor,
         },
         proof::StorageProof as LegacyStorageProof,
+        proof_v2::DeferredValueEncoder,
         test_utils::TrieTestHarness,
         trie_cursor::{
             depth_first, noop::NoopStorageTrieCursor, InMemoryTrieCursor, TrieCursorFactory,
@@ -260,7 +263,7 @@ mod tests {
     use reth_trie_common::{
         prefix_set::{PrefixSet, PrefixSetMut},
         updates::TrieUpdatesSorted,
-        HashedPostState, HashedStorage, Nibbles, ProofV2TargetParent, TrieNode, EMPTY_ROOT_HASH,
+        HashedPostState, HashedStorage, ProofV2TargetParent, TrieNode, EMPTY_ROOT_HASH,
     };
     use std::collections::BTreeMap;
 

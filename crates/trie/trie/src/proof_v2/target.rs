@@ -27,14 +27,9 @@ pub(super) struct SubTrieTargets<'a> {
 }
 
 impl<'a> SubTrieTargets<'a> {
-    /// Walks the whole trie with no proof targets.
-    pub(super) const fn full_trie() -> Self {
-        Self { child_prefix: Nibbles::new(), targets: &[] }
-    }
-
-    /// Bounds of the traversal, inclusive at the start and exclusive at the end.
-    pub(super) fn bounds(&self) -> (Nibbles, Option<Nibbles>) {
-        (self.child_prefix, self.child_prefix.next_without_prefix())
+    /// Path to the root of the subtrie, or the empty path for a full trie walk.
+    pub(super) const fn child_prefix(&self) -> Nibbles {
+        self.child_prefix
     }
 
     /// Targets sorted lexicographically by key.
@@ -263,11 +258,11 @@ mod tests {
         for (i, (mut input_targets, expected)) in test_cases.into_iter().enumerate() {
             let actual = iter_sub_trie_targets(&mut input_targets)
                 .map(|sub_trie| {
-                    let (lower, upper) = sub_trie.bounds();
+                    let lower = sub_trie.child_prefix();
                     (
                         known_parent_prefix(&sub_trie.targets[0]),
                         lower,
-                        upper,
+                        lower.next_without_prefix(),
                         sub_trie
                             .targets
                             .iter()

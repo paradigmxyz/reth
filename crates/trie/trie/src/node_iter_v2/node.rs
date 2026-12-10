@@ -1,6 +1,6 @@
 //! Stack entries and the lending view used to materialize finalized proof nodes.
 
-use super::{super::DeferredValueEncoder, Step};
+use super::{DeferredValueEncoder, Step};
 use alloy_rlp::Encodable;
 use reth_execution_errors::trie::StateProofError;
 use reth_trie_common::{
@@ -222,7 +222,7 @@ impl NodeDescriptor {
 
 /// A finalized node. Dropping it leaves hashing deferred. Taking ownership transfers only the
 /// buffers needed by this node; the iterator keeps what it needs to construct the parent.
-pub(in crate::proof_v2) struct VisitedNode<'a, RF> {
+pub(crate) struct VisitedNode<'a, RF> {
     pub(super) descriptor: NodeDescriptor,
     pub(super) children: &'a mut Vec<ProofTrieBranchChild<RF>>,
     pub(super) free: &'a mut Vec<Vec<RlpNode>>,
@@ -232,18 +232,18 @@ pub(in crate::proof_v2) struct VisitedNode<'a, RF> {
 
 impl<RF: DeferredValueEncoder> VisitedNode<'_, RF> {
     /// Absolute path to the start of this node, before the node's encoded short key.
-    pub(in crate::proof_v2) const fn path(&self) -> &Nibbles {
+    pub(crate) const fn path(&self) -> &Nibbles {
         &self.descriptor.path
     }
 
     /// Whether this is the subtrie's root. Its path can be nonempty, and a branch below a root
     /// extension is not itself the root.
-    pub(in crate::proof_v2) const fn is_root(&self) -> bool {
+    pub(crate) const fn is_root(&self) -> bool {
         self.descriptor.root
     }
 
     /// Materializes this node. An encoding error stops the iterator.
-    pub(in crate::proof_v2) fn into_proof_node(self) -> Result<ProofTrieNode, StateProofError> {
+    pub(crate) fn into_proof_node(self) -> Result<ProofTrieNode, StateProofError> {
         let NodeDescriptor { path, part, root } = self.descriptor;
         if matches!(part, NodePart::EmptyRoot) {
             return Ok(ProofTrieNode::empty())
