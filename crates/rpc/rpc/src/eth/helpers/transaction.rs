@@ -128,12 +128,12 @@ mod tests {
 
     use super::*;
     use crate::eth::helpers::{signer::DevSigner, types::EthRpcConverter};
-    use alloy_consensus::{BlobTransactionSidecar, Block, Header, Transaction};
+    use alloy_consensus::{BlobTransactionSidecar, Block, Header, Transaction, TxType};
     use alloy_eips::{
         eip2718::{Decodable2718, Encodable2718},
         eip4844::{Blob, Bytes48},
     };
-    use alloy_primitives::{bytes, map::AddressMap, Address, Bytes, Signature, U256};
+    use alloy_primitives::{bytes, map::AddressMap, Address, Bytes, Signature, TxKind, U256};
     use alloy_rpc_types_eth::request::TransactionRequest;
     use reth_chainspec::{ChainSpec, ChainSpecBuilder, DEV};
     use reth_ethereum_primitives::TransactionSigned;
@@ -150,6 +150,7 @@ mod tests {
         test_utils::{testing_pool, TestPool, TransactionGenerator},
         PoolPooledTx, TransactionOrigin, TransactionPool,
     };
+    use serde_json::json;
 
     /// A sidecar with one zero blob. Its commitment and proof are the point at infinity, so it is
     /// valid without loading the KZG trusted setup.
@@ -693,6 +694,7 @@ mod tests {
     #[reth_concurrency::test]
     async fn test_fill_transaction_preserves_provided_fields() {
         let address = Address::random();
+        let to = Address::random();
         let provided_nonce = 100u64;
         let provided_gas_limit = 50_000u64;
 
@@ -705,7 +707,7 @@ mod tests {
 
         let tx_req = TransactionRequest {
             from: Some(address),
-            to: Some(Address::random().into()),
+            to: Some(to.into()),
             value: Some(U256::from(1000)),
             nonce: Some(provided_nonce),
             gas: Some(provided_gas_limit),
@@ -715,7 +717,7 @@ mod tests {
         let filled =
             eth_api.fill_transaction(tx_req).await.expect("fill_transaction should succeed");
 
-        // Should preserve the provided nonce and gas limit
+        assert_eq!(filled.tx.kind(), TxKind::Call(to));
         assert_eq!(filled.tx.nonce(), provided_nonce);
         assert_eq!(filled.tx.gas_limit(), provided_gas_limit);
     }
@@ -740,6 +742,57 @@ mod tests {
             eth_api.fill_transaction(tx_req).await.expect("fill_transaction should succeed");
 
         assert!(filled.tx.is_eip1559());
+    }
+
+    #[reth_concurrency::test]
+    async fn test_fill_transaction_contract_creation() {
+        let from = Address::repeat_byte(1);
+        let eth_api = mock_eth_api(AddressMap::from_iter([(
+            from,
+            ExtendedAccount::new(0, U256::from(10_000_000_000_000_000_000u64)),
+        )]));
+        let input = bytes!("60006000f3");
+        for (fields, tx_type) in [
+            (json!({ "from": from, "data": input }), TxType::Eip1559),
+            (
+                json!({
+                    "from": from, "to": null, "input": input,
+                    "gas": "0x186a0", "gasPrice": "0x3b9aca00"
+                }),
+                TxType::Legacy,
+            ),
+        ] {
+            let filled =
+                eth_api.fill_transaction(serde_json::from_value(fields).unwrap()).await.unwrap();
+            assert_eq!(filled.tx.kind(), TxKind::Create);
+            assert_eq!(filled.tx.input(), &input);
+            assert_eq!(filled.tx.tx_type(), tx_type);
+            assert_eq!(TransactionSigned::decode_2718_exact(&filled.raw).unwrap(), filled.tx);
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn test_fill_transaction_rejects_invalid_creation_input() {
+        let eth_api = mock_eth_api(Default::default());
+        for (fields, message) in [
+            (json!({}), "contract creation without any data provided"),
+            (
+                json!({ "to": null, "gas": "0x186a0", "input": "0x" }),
+                "contract creation without any data provided",
+            ),
+            (
+                json!({ "gas": "0x186a0", "input": "0x01", "data": "0x02" }),
+                r#"both "data" and "input" are set and not equal. Please use "input" to pass transaction call data"#,
+            ),
+        ] {
+            let error = eth_api
+                .fill_transaction(serde_json::from_value(fields).unwrap())
+                .await
+                .unwrap_err()
+                .into_rpc_err();
+            assert_eq!(error.code(), jsonrpsee::types::error::INVALID_PARAMS_CODE);
+            assert_eq!(error.message(), message);
+        }
     }
 
     #[reth_concurrency::test]
