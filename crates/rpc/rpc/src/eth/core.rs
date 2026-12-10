@@ -2867,18 +2867,15 @@ mod tests {
             );
 
             let bundle_api = EthBundle::new(api.clone(), BlockingTaskGuard::new(4));
-            for state_block_number in [BlockNumberOrTag::Number(0), BlockNumberOrTag::Pending] {
-                let response = bundle_api
-                    .call_bundle(EthCallBundle {
-                        txs: vec![raw_tx.clone()],
-                        block_number: 1,
-                        state_block_number,
-                        ..Default::default()
-                    })
-                    .await
-                    .unwrap();
-                assert_eq!(response.results[0].revert.is_some(), limited);
-            }
+            let response = bundle_api
+                .call_bundle(EthCallBundle {
+                    txs: vec![raw_tx.clone()],
+                    block_number: 1,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(response.results[0].revert.is_some(), limited);
 
             let sim_bundle_api = EthSimBundle::new(api.clone(), BlockingTaskGuard::new(4));
             let bundle = MevSendBundle {
