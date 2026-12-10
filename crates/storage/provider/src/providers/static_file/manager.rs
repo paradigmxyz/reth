@@ -15,7 +15,9 @@ use alloy_consensus::{
     Header,
 };
 use alloy_eips::BlockHashOrNumber;
-use alloy_primitives::{b256, Address, BlockHash, BlockNumber, TxHash, TxNumber, B256};
+use alloy_primitives::{
+    b256, map::DefaultHashBuilder, Address, BlockHash, BlockNumber, TxHash, TxNumber, B256,
+};
 use reth_chain_state::ExecutedBlock;
 use reth_chainspec::{ChainInfo, ChainSpecProvider, EthChainSpec, NamedChain};
 use reth_concurrency::sync::{
@@ -310,7 +312,7 @@ impl BeforeCacheInsertHook {
 pub struct StaticFileProviderInner<N> {
     /// Maintains a map which allows for concurrent access to different `NippyJars`, over different
     /// segments and ranges.
-    map: DashMap<(BlockNumber, StaticFileSegment), LoadedJar>,
+    map: DashMap<(BlockNumber, StaticFileSegment), LoadedJar, DefaultHashBuilder>,
     /// Incremented before clearing the jar cache so in-flight loads cannot repopulate it with a
     /// snapshot from before the invalidation.
     ///
