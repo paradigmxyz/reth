@@ -805,7 +805,7 @@ mod tests {
     };
     use evm2::{
         ethereum::ethereum_tx_registry,
-        evm::{AccountInfo, CacheDB, EmptyDB, InMemoryDB},
+        evm::{AccountInfo, CacheDB, EmptyDB, InMemoryDB, PrewarmSet},
         precompiles::PrecompileId,
         BaseEvmTypes, Evm, Precompiles, SpecId,
     };
@@ -965,6 +965,12 @@ mod tests {
         let precompiles = evm.precompiles_as::<Precompiles>().unwrap().as_map();
         assert!(!precompiles.contains(&source));
         assert!(precompiles.contains(&dest));
+
+        // The fork's warm set doesn't follow the move.
+        let mut warm = PrewarmSet::new();
+        evm.precompiles().warm_addresses(&mut warm);
+        assert!(warm.is_warm(&source));
+        assert!(!warm.is_warm(&dest));
     }
 
     #[test]

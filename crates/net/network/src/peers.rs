@@ -54,7 +54,17 @@ const MAX_INCOMING_IP_THROTTLE_ENTRIES: u32 = 16_384;
 /// The [`PeersManager`] will be notified on peer related changes
 #[derive(Debug)]
 pub struct PeersManager {
-    /// All peers known to the network
+    /// All peers known to the network.
+    ///
+    /// This is intentionally unbounded. A mainnet node can track tens of thousands of peers in
+    /// normal operation, and most of the ones it never connected to are real nodes that only
+    /// failed with short backoffs. A fixed cap would either turn fresh discoveries away or evict
+    /// these peers, and would reload an arbitrary subset of the peers file on restart.
+    ///
+    /// Discovery limits what reaches this table instead: discv4 only announces a peer once it has
+    /// answered a ping from the IP it advertised, now or in a recent bond, and DNS discovery only
+    /// yields records from the node lists it is configured with. Peers that fail with a protocol
+    /// error, or keep failing with severe backoffs, are removed.
     peers: HashMap<PeerId, Peer, FbBuildHasher<64>>,
     /// The set of trusted peer ids.
     ///
