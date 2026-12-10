@@ -3007,8 +3007,7 @@ mod tests {
             custody,
         )
         .unwrap();
-        // Pooled and stored as admission does. Newer gossip evicted both from the peer's history,
-        // which doesn't matter as it can't tell who holds a sample.
+        // Pooled and stored as admission does.
         let mut both = B256Set::default();
         for nonce in 0..2 {
             let (mut tx, _) = blob_tx_without_blobs_at(1, nonce);
@@ -3081,13 +3080,11 @@ mod tests {
         assert!(tx.set_blob_sidecar(PooledBlobSidecar::from_cells(sample.clone())));
         manager.pool.add_external_transaction(tx).await.unwrap();
         manager.pool.blob_store().insert_cells(hash, sample).unwrap();
-        // One more peer than the cap, all with the sample in their history, as once we announced
-        // it to them.
+        // One more peer than the cap.
         let mut rxs = Vec::new();
         for _ in 0..=MAX_DELTA_PROVIDERS {
             let peer_id = PeerId::random();
-            let (mut peer, rx) = new_mock_session(peer_id, EthVersion::Eth72);
-            peer.seen_transactions.insert(hash);
+            let (peer, rx) = new_mock_session(peer_id, EthVersion::Eth72);
             manager.peers.insert(peer_id, peer);
             rxs.push(rx);
         }
