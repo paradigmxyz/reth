@@ -2836,6 +2836,12 @@ mod tests {
             }
             let api = builder.build();
 
+            let call = EthCall::call(&api, request.clone(), None, Default::default()).await;
+            assert_eq!(
+                call.err().map(|err| err.to_string()),
+                limited.then(|| memory_limit_error.clone())
+            );
+
             let estimate = EthCall::estimate_gas_at(
                 &api,
                 request.clone(),
