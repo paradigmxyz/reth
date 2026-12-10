@@ -64,7 +64,6 @@ alloy-rpc-types-mev.workspace = true
 alloy-rpc-types-txpool.workspace = true
 alloy-rpc-types-admin.workspace = true
 alloy-rpc-types-engine = { workspace = true, features = ["kzg"] }
-alloy-serde.workspace = true
 
 # rpc
 jsonrpsee.workspace = true
@@ -98,6 +97,7 @@ reth-provider = { workspace = true, features = ["test-utils"] }
 reth-db-api.workspace = true
 reth-db-common.workspace = true
 
+alloy-serde.workspace = true
 rand.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
