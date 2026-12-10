@@ -105,7 +105,6 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
         create_file_client_from_blocks(vec![scenario.blocks[0].clone()]),
         pipeline_genesis,
         1..=1,
-        1,
     )
     .await?;
 
@@ -138,7 +137,6 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
         ]),
         local_head,
         2..=2,
-        2,
     )
     .await?;
 
@@ -157,7 +155,6 @@ async fn test_pipeline_v2_selfdestruct_changesets_use_plain_slots() -> eyre::Res
         create_file_client_from_blocks(scenario.blocks),
         third_local_head,
         3..=3,
-        3,
     )
     .await?;
 
@@ -191,7 +188,6 @@ async fn test_pipeline_v2_prefunded_create2_selfdestruct_does_not_create_storage
         create_file_client_from_blocks(vec![scenario.block]),
         pipeline_genesis,
         1..=1,
-        1,
     )
     .await?;
 
@@ -226,7 +222,6 @@ async fn test_pipeline_v2_single_batch_write_then_selfdestruct_changesets_plain_
         ]),
         pipeline_genesis,
         1..=2,
-        2,
         true,
     );
     pipeline.run_until(StageId::MerkleExecute, None).await?;
@@ -279,7 +274,6 @@ async fn test_pipeline_v2_single_batch_reverted_slot_then_selfdestruct_changeset
         create_file_client_from_blocks(scenario.blocks),
         pipeline_genesis,
         1..=3,
-        3,
     )
     .await?;
 
@@ -314,7 +308,6 @@ async fn test_pipeline_v2_single_batch_same_address_double_wipe_changesets_plain
         create_file_client_from_blocks(scenario.blocks),
         pipeline_genesis,
         1..=6,
-        6,
     )
     .await?;
 
@@ -353,7 +346,6 @@ async fn checked_batch_write_destroy_and_recreate() -> eyre::Result<()> {
                 create_file_client_from_blocks(blocks),
                 factory.sealed_header(0)?.unwrap(),
                 1..=tip,
-                tip,
                 true,
             );
             Ok((factory, pipeline, runtime))
@@ -410,7 +402,6 @@ async fn test_pipeline_v2_single_batch_same_address_recreate_and_write_same_bloc
         create_file_client_from_blocks(scenario.blocks),
         pipeline_genesis,
         1..=5,
-        5,
     )
     .await?;
 
@@ -451,7 +442,6 @@ async fn test_pipeline_v2_single_block_intra_block_and_intra_tx_wipes_use_plain_
         create_file_client_from_blocks(scenario.blocks),
         pipeline_genesis,
         1..=1,
-        1,
     )
     .await?;
 
@@ -1434,18 +1424,11 @@ async fn run_pipeline_range(
     file_client: Arc<FileClient<Block>>,
     local_head: reth_primitives_traits::SealedHeader<Header>,
     download_range: std::ops::RangeInclusive<u64>,
-    max_block: u64,
-) -> eyre::Result<Pipeline<reth_provider::test_utils::MockNodeTypesWithDB>> {
-    let (mut pipeline, _runtime) = pipeline_for_range(
-        provider_factory,
-        file_client,
-        local_head,
-        download_range,
-        max_block,
-        false,
-    );
+) -> eyre::Result<()> {
+    let (mut pipeline, _runtime) =
+        pipeline_for_range(provider_factory, file_client, local_head, download_range, false);
     pipeline.run().await?;
-    Ok(pipeline)
+    Ok(())
 }
 
 fn pipeline_for_range(
@@ -1453,7 +1436,6 @@ fn pipeline_for_range(
     file_client: Arc<FileClient<Block>>,
     local_head: reth_primitives_traits::SealedHeader<Header>,
     download_range: std::ops::RangeInclusive<u64>,
-    max_block: u64,
     check_state_roots: bool,
 ) -> (Pipeline<reth_provider::test_utils::MockNodeTypesWithDB>, reth_tasks::Runtime) {
     // Run a narrow range intentionally so the test can assert per-phase behavior.
@@ -1471,6 +1453,7 @@ fn pipeline_for_range(
     let mut body_downloader = BodiesDownloaderBuilder::new(stages_config.bodies)
         .build(file_client, consensus, provider_factory.clone())
         .into_task_with(&runtime);
+    let max_block = *download_range.end();
     body_downloader.set_download_range(download_range).expect("set download range");
 
     let pipeline = build_pipeline_without_history(
