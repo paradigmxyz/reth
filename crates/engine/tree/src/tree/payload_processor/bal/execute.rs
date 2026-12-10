@@ -1375,10 +1375,19 @@ mod tests {
         );
         let first = signed_transfer!(key, signer, recipient, 1, 0, 100_000);
         let reference_block = empty_amsterdam_block(B256::ZERO);
+        let block_gas_limit = 1_000_000;
+        let admission_block = empty_amsterdam_block_with_gas_limit(B256::ZERO, block_gas_limit);
         let version = evm_config.evm_env(reference_block.header()).unwrap().version;
         for (execution, complete_bal) in
             [(true, true), (true, false), (false, true), (false, false)]
         {
+            let mut serial = evm_config.executor_for_block(db.clone(), &admission_block).unwrap();
+            serial.apply_pre_execution_changes().unwrap();
+            let first_gas = serial.execute_transaction(first.clone()).unwrap();
+            let used =
+                if execution { first_gas.regular_gas_used() } else { first_gas.state_gas_used() };
+            assert!(used > 0);
+            let available = block_gas_limit - used;
             let mut payload = TxEip8141 {
                 chain_id: 1,
                 sender,
@@ -1400,9 +1409,9 @@ mod tests {
                     ..Default::default()
                 });
                 let gas = FrameGas::calculate(&payload, &version).unwrap();
-                payload.frames[1].limits.execution = 990_000 - gas.execution;
+                payload.frames[1].limits.execution = available + 1 - gas.execution;
             } else {
-                payload.frames[0].limits.state = 990_000;
+                payload.frames[0].limits.state = available + 1;
             }
             let frame =
                 Recovered::new_unchecked(TransactionSigned::Eip8141(payload.seal_slow()), sender);
@@ -1415,15 +1424,15 @@ mod tests {
             );
             let block = empty_amsterdam_block_with_gas_limit(
                 compute_block_access_list_hash(&bal),
-                1_000_000,
+                block_gas_limit,
             );
-            let mut serial = evm_config.executor_for_block(db.clone(), &block).unwrap();
-            serial.apply_pre_execution_changes().unwrap();
-            serial.execute_transaction(first.clone()).unwrap();
             let error = serial.execute_transaction(frame).unwrap_err();
             assert!(matches!(
                 error.as_validation(),
-                Some(BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas { .. })
+                Some(BlockValidationError::TransactionGasLimitMoreThanAvailableBlockGas {
+                    transaction_gas_limit,
+                    block_available_gas,
+                }) if *transaction_gas_limit == available + 1 && *block_available_gas == available
             ));
             let Err(BalExecutionError::Execution(parallel)) = run_execute_block(
                 &Runtime::test(),

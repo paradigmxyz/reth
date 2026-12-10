@@ -42,17 +42,19 @@ impl<Tx: core::fmt::Debug + Send + Sync + 'static> From<OrderedWorkerOutputError
 /// - out-of-bounds and duplicate indices panic because they violate the internal worker/dispatcher
 ///   index invariant
 pub(super) fn ordered_worker_outputs<R, Tx>(
-    result_rx: &Receiver<Result<BalWorkerOutput<R, Tx>, BalWorkerError<Tx>>>,
+    result_rx: &Receiver<WorkerResult<R, Tx>>,
     total: usize,
 ) -> impl Iterator<Item = Result<BalWorkerOutput<R, Tx>, OrderedWorkerOutputError<Tx>>> + '_ {
     OrderedWorkerOutputs::new(result_rx, total)
 }
 
+type WorkerResult<R, Tx> = Result<BalWorkerOutput<R, Tx>, BalWorkerError<Tx>>;
+
 struct OrderedWorkerOutputs<'a, R, Tx> {
-    result_rx: &'a Receiver<Result<BalWorkerOutput<R, Tx>, BalWorkerError<Tx>>>,
+    result_rx: &'a Receiver<WorkerResult<R, Tx>>,
     /// Slot per transaction: an out-of-order output (or its indexed transaction error) is parked
     /// here until every earlier transaction has been yielded.
-    pending: Vec<Option<Result<BalWorkerOutput<R, Tx>, BalWorkerError<Tx>>>>,
+    pending: Vec<Option<WorkerResult<R, Tx>>>,
     /// Next transaction index to yield.
     next: usize,
     /// Total number of transactions in the block.
@@ -62,10 +64,7 @@ struct OrderedWorkerOutputs<'a, R, Tx> {
 }
 
 impl<'a, R, Tx> OrderedWorkerOutputs<'a, R, Tx> {
-    fn new(
-        result_rx: &'a Receiver<Result<BalWorkerOutput<R, Tx>, BalWorkerError<Tx>>>,
-        total: usize,
-    ) -> Self {
+    fn new(result_rx: &'a Receiver<WorkerResult<R, Tx>>, total: usize) -> Self {
         Self {
             result_rx,
             pending: (0..total).map(|_| None).collect(),
