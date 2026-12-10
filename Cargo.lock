@@ -10339,6 +10339,7 @@ dependencies = [
  "reth-engine-primitives",
  "reth-network-peers",
  "reth-rpc-eth-api",
+ "reth-rpc-server-types",
  "reth-trie-common",
  "serde",
  "serde_json",

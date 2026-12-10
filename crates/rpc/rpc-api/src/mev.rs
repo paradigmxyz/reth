@@ -1,6 +1,6 @@
+use crate::BoundedMevSendBundle;
 use alloy_rpc_types_mev::{EthBundleHash, MevSendBundle, SimBundleOverrides, SimBundleResponse};
 use jsonrpsee::proc_macros::rpc;
-use reth_rpc_eth_api::BoundedMevSendBundle;
 
 /// Mev rpc interface.
 #[rpc(server, namespace = "mev")]

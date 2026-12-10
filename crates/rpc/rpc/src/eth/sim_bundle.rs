@@ -11,10 +11,10 @@ use evm2::evm::DynDatabase;
 use jsonrpsee::core::RpcResult;
 use reth_evm::{ConfigureEvm, Evm, EvmEnv};
 use reth_primitives_traits::Recovered;
-use reth_rpc_api::MevSimApiServer;
+use reth_rpc_api::{BoundedMevSendBundle, MevSimApiServer};
 use reth_rpc_eth_api::{
     helpers::{block::LoadBlock, Call, EthTransactions},
-    BoundedMevSendBundle, FromEthApiError, FromEvmError,
+    FromEthApiError, FromEvmError,
 };
 use reth_rpc_eth_types::{
     cache::db::apply_block_overrides, EthApiError, RpcInvalidTransactionError,

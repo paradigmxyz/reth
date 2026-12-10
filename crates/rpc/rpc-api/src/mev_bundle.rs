@@ -192,7 +192,7 @@ impl Visitor<'_> for ShapeKeyVisitor {
 mod tests {
     use super::*;
     use alloy_rpc_types_mev::BundleItem;
-    use jsonrpsee_types::{error::INVALID_PARAMS_CODE, Params};
+    use jsonrpsee::types::{error::INVALID_PARAMS_CODE, Params};
 
     const TX: &str = r#"{"tx":"0x00","canRevert":false}"#;
 
