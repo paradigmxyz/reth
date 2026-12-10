@@ -228,31 +228,40 @@ impl ArenaSparseSubtrie {
         let root_branch = branch_idx(&self.arena, self.root)?;
         let mut cuts = Vec::new();
         let retained_leaves = collect_prune_cuts(&self.arena, root_branch, prune_before, &mut cuts);
-        (!cuts.is_empty()).then_some(SubtriePrunePlan { cuts, retained_leaves })
+        (!cuts.is_empty()).then_some(SubtriePrunePlan { cuts, retained_leaves, prune_before })
     }
 
-    /// Blinds the planned descendants without copying retained nodes into a new arena unless
-    /// compaction is possible. Returns the number of revealed slots removed.
+    /// Blinds planned descendants, copying survivors when pruning most of a shared arena.
+    /// Returns the number of revealed slots removed.
     pub(super) fn apply_prune_plan(&mut self, plan: SubtriePrunePlan) -> usize {
         let old_count = self.arena.len();
         let compact = self.arena.can_compact();
-        for cut in plan.cuts {
-            trace!(
-                target: TRACE_TARGET,
-                subtrie = ?self.path,
-                child = ?cut.root,
-                variant = %AsRef::<str>::as_ref(&self.arena[cut.root]),
-                cached_rlp_node = ?cut.rlp_node,
-                "pruning node",
-            );
-            release_subtree(&mut self.arena, cut.root);
-            let blinded = self.arena.insert_blinded(cut.rlp_node);
-            self.arena[cut.parent].branch_mut().children[cut.position] = blinded;
-        }
-        // A shared upper slot may contain an exclusive lower arena, e.g. after replacing it.
-        // In that case still compact; the plan has already resolved every epoch decision.
-        if compact {
-            self.arena.compact(&mut self.root);
+        if !compact && plan.retained_leaves < self.num_leaves / SHARED_PRUNE_COPY_FACTOR {
+            // Copy retained nodes once rather than recording an override and free-list entry
+            // for every discarded descendant, then copying those tombstones during compaction.
+            let (arena, root) =
+                self.arena.clone_compact(self.root, Clone::clone, plan.prune_before);
+            self.arena = arena;
+            self.root = root;
+        } else {
+            for cut in plan.cuts {
+                trace!(
+                    target: TRACE_TARGET,
+                    subtrie = ?self.path,
+                    child = ?cut.root,
+                    variant = %AsRef::<str>::as_ref(&self.arena[cut.root]),
+                    cached_rlp_node = ?cut.rlp_node,
+                    "pruning node",
+                );
+                release_subtree(&mut self.arena, cut.root);
+                let blinded = self.arena.insert_blinded(cut.rlp_node);
+                self.arena[cut.parent].branch_mut().children[cut.position] = blinded;
+            }
+            // A shared upper slot may contain an exclusive lower arena, e.g. after replacing it.
+            // In that case still compact; the plan has already resolved every epoch decision.
+            if compact {
+                self.arena.compact(&mut self.root);
+            }
         }
         self.num_leaves = plan.retained_leaves;
         self.num_dirty_leaves = 0;
@@ -436,7 +445,25 @@ impl ArenaSparseSubtrie {
             num_dirty_leaves: self.num_dirty_leaves,
         }
     }
+
+    /// Copies retained nodes directly into independent compact storage.
+    pub(super) fn clone_compact(&self) -> Self {
+        let (arena, root) =
+            self.arena.clone_compact(self.root, Clone::clone, TrieNodeEpoch::UNMODIFIED);
+        Self {
+            arena,
+            root,
+            path: self.path,
+            buffers: self.buffers.clone(),
+            required_proofs: self.required_proofs.clone(),
+            num_leaves: self.num_leaves,
+            num_dirty_leaves: self.num_dirty_leaves,
+        }
+    }
 }
+
+/// Copy shared storage directly when more than half of its leaves are pruned.
+const SHARED_PRUNE_COPY_FACTOR: u64 = 2;
 
 /// Moves a node into another arena, keeping an extension with its branch child.
 fn move_node(dst: &mut NodeArena, src: &mut NodeArena, idx: NodeIndex) -> NodeIndex {
@@ -455,6 +482,7 @@ fn move_node(dst: &mut NodeArena, src: &mut NodeArena, idx: NodeIndex) -> NodeIn
 pub(super) struct SubtriePrunePlan {
     cuts: Vec<PruneCut>,
     retained_leaves: u64,
+    prune_before: TrieNodeEpoch,
 }
 
 fn collect_prune_cuts(

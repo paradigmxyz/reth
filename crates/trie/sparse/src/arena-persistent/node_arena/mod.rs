@@ -3,7 +3,8 @@
 mod free_list;
 mod slots;
 
-use super::ArenaSparseNode;
+use super::{trie::prune_candidate, ArenaSparseNode};
+use crate::TrieNodeEpoch;
 use alloc::vec::Vec;
 use core::{
     fmt,
@@ -455,6 +456,65 @@ impl NodeArena {
         self.free.len() > 0 ||
             (self.blinded_needs_sweep && self.blinded_free.len() > 0) ||
             self.drained > 0
+    }
+
+    /// Counts occupied node and blinded slots, excluding recyclable vacancies.
+    pub(super) const fn live_slot_count(&self) -> usize {
+        self.len() + self.blinded.len() - self.blinded_free.len()
+    }
+
+    /// Counts backing slots, including node tombstones and blinded holes.
+    pub(super) const fn retained_slot_count(&self) -> usize {
+        self.nodes.len() + self.blinded.len()
+    }
+
+    /// Copies only reachable nodes and blinded children into independent dense storage.
+    /// The callback controls copying nested subtries; the source and its snapshots are unchanged.
+    /// Descendants older than `prune_before` are copied as blinded children without visiting them.
+    /// Use `UNMODIFIED` to retain every reachable node. The root is always retained.
+    pub(super) fn clone_compact(
+        &self,
+        root: NodeIndex,
+        mut clone_node: impl FnMut(&ArenaSparseNode) -> ArenaSparseNode,
+        prune_before: TrieNodeEpoch,
+    ) -> (Self, NodeIndex) {
+        // A pruning copy can retain only a small fraction of the source. Grow geometrically
+        // instead of pinning its pre-prune capacity in every subsequent snapshot.
+        let mut arena = if prune_before == TrieNodeEpoch::UNMODIFIED {
+            Self::with_capacity(self.len())
+        } else {
+            Self::new()
+        };
+        let root = arena.insert(clone_node(&self[root]));
+        let mut next = 0;
+        while next < arena.len() {
+            let index = NodeIndex::from_slot(next);
+            next += 1;
+            if let Some(old_child) = arena[index].extension_child() {
+                let child = arena.insert(clone_node(&self[old_child]));
+                let ArenaSparseNode::Extension { child: target, .. } = &mut arena[index] else {
+                    unreachable!()
+                };
+                *target = super::ExtensionChild::Revealed(child);
+            } else if let ArenaSparseNode::Branch(branch) = &arena[index] {
+                let children = branch.children.clone();
+                for (position, child) in children.into_iter().enumerate() {
+                    let child = if let Some(old_child) = child.revealed_index() {
+                        if prune_before != TrieNodeEpoch::UNMODIFIED &&
+                            let Some(rlp) = prune_candidate(self, old_child, prune_before)
+                        {
+                            arena.insert_blinded(rlp.clone())
+                        } else {
+                            BranchChild::revealed(arena.insert(clone_node(&self[old_child])))
+                        }
+                    } else {
+                        arena.insert_blinded(self.blinded(child).clone())
+                    };
+                    arena[index].branch_mut().children[position] = child;
+                }
+            }
+        }
+        (arena, root)
     }
 }
 
@@ -1056,5 +1116,41 @@ mod tests {
         snapshot.sweep_blinded(marks);
         assert_eq!(snapshot.blinded_free.len(), 2);
         assert!(!snapshot.has_vacant_slots());
+    }
+
+    #[test]
+    fn compact_clone_skips_node_and_blinded_vacancies() {
+        let mut source = NodeArena::new();
+        let dead = source.insert(ArenaSparseNode::TakenSubtrie);
+        let leaf = source.insert(ArenaSparseNode::Leaf {
+            state: ArenaSparseNodeState::Revealed,
+            value: vec![7; 40],
+            key: Default::default(),
+        });
+        let vacant = source.insert_blinded(RlpNode::word_rlp(&B256::repeat_byte(1)));
+        let opaque = source.insert_blinded(RlpNode::word_rlp(&B256::repeat_byte(2)));
+        let root = source.insert(ArenaSparseNode::Branch(ArenaSparseNodeBranch {
+            state: ArenaSparseNodeState::Revealed,
+            children: [BranchChild::revealed(leaf), opaque].into_iter().collect(),
+            state_mask: alloy_trie::TrieMask::new(3),
+            branch_masks: Default::default(),
+        }));
+        source.discard(dead);
+        source.discard_blinded(vacant);
+        let peer = source.snapshot();
+        let (copy, copied_root) =
+            source.clone_compact(root, Clone::clone, TrieNodeEpoch::UNMODIFIED);
+        assert_eq!(copied_root, NodeIndex::new(0));
+        assert_eq!(copy.nodes.len(), 2);
+        assert_eq!(copy.blinded.len(), 1);
+        assert_eq!(copy.free.len(), 0);
+        assert_eq!(copy.blinded_free.len(), 0);
+        assert!(copy.can_compact());
+        let children = &copy[copied_root].branch_ref().children;
+        assert_eq!(children[0].revealed_index(), Some(NodeIndex::new(1)));
+        assert_eq!(copy.blinded(children[1]), source.blinded(opaque));
+        assert_eq!(source[root].branch_ref().children[0].revealed_index(), Some(leaf));
+        assert!(core::ptr::eq(&raw const source[leaf], &raw const peer[leaf]));
+        assert!(!source.can_compact());
     }
 }

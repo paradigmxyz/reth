@@ -349,7 +349,7 @@ impl SparseTrie for PersistentArenaParallelSparseTrie {
             .upper_arena
             .insert(ArenaSparseNode::EmptyRoot { state: ArenaSparseNodeState::Revealed });
         self.buffers.clear();
-        self.snapshot_node_count = 0;
+        self.snapshot_slot_count = 0;
     }
 
     #[instrument(
@@ -493,7 +493,7 @@ impl SparseTrie for PersistentArenaParallelSparseTrie {
         }
 
         // Vacancies from a shared prune can outlive the last snapshot without new evictions.
-        if (pruned > 0 || self.upper_arena.has_vacant_slots()) && self.upper_arena.can_compact() {
+        if self.upper_arena.has_vacant_slots() && self.upper_arena.can_compact() {
             self.upper_arena.compact(&mut self.root);
         }
 
@@ -809,13 +809,13 @@ impl SparseTrie for PersistentArenaParallelSparseTrie {
     }
 
     fn snapshot(&mut self) -> Self {
-        self.snapshot_node_count = self.snapshot_node_count.max(self.revealed_node_count());
+        self.snapshot_slot_count = self.snapshot_slot_count.max(self.retained_slot_count());
         Self {
             upper_arena: self.upper_arena.snapshot(),
             root: self.root,
             buffers: self.buffers.clone(),
             parallelism_thresholds: self.parallelism_thresholds,
-            snapshot_node_count: self.snapshot_node_count,
+            snapshot_slot_count: self.snapshot_slot_count,
         }
     }
 }

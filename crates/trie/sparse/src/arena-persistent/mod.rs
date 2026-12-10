@@ -90,7 +90,7 @@ const TRACE_TARGET: &str = "trie::arena_persistent";
 /// depth or deeper belong to lower subtries.
 const UPPER_TRIE_MAX_DEPTH: usize = 2;
 
-/// Detach shared backing when fewer than half the nodes present at a snapshot remain.
+/// Detach shared backing when backing slots exceed twice the occupied slots.
 const SNAPSHOT_RETAINED_NODE_FACTOR: usize = 2;
 
 /// Returns the branch data for a branch or extension node.
@@ -312,10 +312,11 @@ impl Default for PersistentArenaParallelismThresholds {
 ///
 /// Pruning preserves the state root. A live snapshot can keep pruned nodes in memory. The first
 /// write after other snapshots drop may take longer because it can reclaim superseded data.
-/// A prune that leaves fewer than half the nodes recorded at a snapshot copies the retained
-/// trie into compact independent storage, so rolling snapshots do not indefinitely pin that
-/// larger backing. Older snapshots keep their own data until dropped. Smaller prunes remain
-/// shared; [`Clone::clone`] can detach their backing storage explicitly.
+/// A prune whose shared backing has more than twice as many slots as occupied slots copies
+/// the retained trie into compact independent storage. Accounting includes post-snapshot growth
+/// and blinded slots, so rolling snapshots do not indefinitely pin larger backing. Older snapshots
+/// keep their own data until dropped. Smaller prunes remain shared; [`Clone::clone`] can detach
+/// their backing storage explicitly.
 #[derive(Debug)]
 pub struct PersistentArenaParallelSparseTrie {
     /// The arena allocating nodes in the upper trie.
@@ -326,8 +327,8 @@ pub struct PersistentArenaParallelSparseTrie {
     buffers: ArenaTrieBuffers,
     /// Thresholds controlling when parallelism is enabled for different operations.
     parallelism_thresholds: PersistentArenaParallelismThresholds,
-    /// Largest revealed-node count at a snapshot since this version last detached its backing.
-    snapshot_node_count: usize,
+    /// Largest backing-slot count at a snapshot since this version last detached its backing.
+    snapshot_slot_count: usize,
 }
 
 impl PersistentArenaParallelSparseTrie {
@@ -1370,7 +1371,7 @@ impl Clone for PersistentArenaParallelSparseTrie {
             root: self.root,
             buffers: self.buffers.clone(),
             parallelism_thresholds: self.parallelism_thresholds,
-            snapshot_node_count: 0,
+            snapshot_slot_count: 0,
         }
     }
 }
@@ -1385,7 +1386,7 @@ impl Default for PersistentArenaParallelSparseTrie {
             root,
             buffers: ArenaTrieBuffers::default(),
             parallelism_thresholds: PersistentArenaParallelismThresholds::default(),
-            snapshot_node_count: 0,
+            snapshot_slot_count: 0,
         }
     }
 }
@@ -1406,13 +1407,13 @@ impl PersistentArenaParallelSparseTrie {
         Self::merge_subtrie_updates(&mut self.buffers.updates, &mut subtrie.buffers.updates);
     }
 
-    /// Counts revealed nodes without walking the contents of lower arenas.
-    fn revealed_node_count(&self) -> usize {
-        self.upper_arena.len() +
+    /// Counts backing slots without walking the contents of lower arenas.
+    fn retained_slot_count(&self) -> usize {
+        self.upper_arena.retained_slot_count() +
             self.upper_arena
                 .iter()
                 .filter_map(|(_, node)| match node {
-                    ArenaSparseNode::Subtrie(subtrie) => Some(subtrie.arena.len()),
+                    ArenaSparseNode::Subtrie(subtrie) => Some(subtrie.arena.retained_slot_count()),
                     _ => None,
                 })
                 .sum::<usize>()
@@ -1420,25 +1421,46 @@ impl PersistentArenaParallelSparseTrie {
 
     /// Bounds the old backing retained by a rolling snapshot lineage after large prunes.
     fn compact_pruned_snapshot(&mut self) {
-        if self.snapshot_node_count == 0 ||
-            self.snapshot_node_count <=
-                self.revealed_node_count().saturating_mul(SNAPSHOT_RETAINED_NODE_FACTOR)
+        if self.snapshot_slot_count == 0 {
+            return;
+        }
+
+        let mut retained = self.upper_arena.retained_slot_count();
+        let mut live = self.upper_arena.live_slot_count();
+        let mut shared = !self.upper_arena.can_compact();
+        for (_, node) in self.upper_arena.iter() {
+            if let ArenaSparseNode::Subtrie(subtrie) = node {
+                retained += subtrie.arena.retained_slot_count();
+                live += subtrie.arena.live_slot_count();
+                shared = shared || !subtrie.arena.can_compact();
+            }
+        }
+        if !shared {
+            // Exclusive pruning already compacts its arenas; no snapshot backing remains pinned.
+            self.snapshot_slot_count = 0;
+            return;
+        }
+        // The snapshot budget covers removed subtries hidden in its old upper base. Current
+        // slots also cover post-snapshot growth, including tombstones and blinded holes.
+        if self.snapshot_slot_count.max(retained) <=
+            live.saturating_mul(SNAPSHOT_RETAINED_NODE_FACTOR)
         {
             return;
         }
 
-        // Copy only this version's logical values: cloning the shared base itself would also
-        // copy pruned subtries. Compact both tiers before another snapshot can share them.
-        let mut detached = self.clone();
-        detached.upper_arena.for_each_mut_if(
-            |node| matches!(node, ArenaSparseNode::Subtrie(_)),
-            |_, node| {
-                let ArenaSparseNode::Subtrie(subtrie) = node else { unreachable!() };
-                subtrie.arena.compact(&mut subtrie.root);
+        let (arena, root) = self.upper_arena.clone_compact(
+            self.root,
+            |node| match node {
+                ArenaSparseNode::Subtrie(subtrie) => {
+                    ArenaSparseNode::Subtrie(Box::new(subtrie.clone_compact()))
+                }
+                node => node.clone(),
             },
+            TrieNodeEpoch::UNMODIFIED,
         );
-        detached.upper_arena.compact(&mut detached.root);
-        *self = detached;
+        self.upper_arena = arena;
+        self.root = root;
+        self.snapshot_slot_count = 0;
     }
 }
 
@@ -2681,7 +2703,7 @@ mod tests {
         }
         previous.root(epoch(1));
         let mut current = previous.snapshot();
-        let initial_count = current.snapshot_node_count;
+        let initial_count = current.snapshot_slot_count;
         for i in 1u64..128 {
             apply_leaf_edits(&mut current, &[(keccak256(i.to_be_bytes()), &[2; 40])]);
         }
@@ -2689,11 +2711,14 @@ mod tests {
         assert!(current.prune(epoch(2)) > 0);
         assert_eq!(current.root(epoch(2)), root);
         assert!(current.upper_arena.nodes_mutation_copies());
-        assert_eq!(current.snapshot_node_count, initial_count);
-        assert_eq!(current.clone().snapshot_node_count, 0);
+        assert_eq!(current.snapshot_slot_count, initial_count);
+        assert_eq!(current.clone().snapshot_slot_count, 0);
 
         // Dropping each predecessor only after making its successor keeps the old base shared.
+        let mut expected_budget = initial_count;
         for round in 3..6 {
+            // Snapshot accounting includes new backing slots, not just revealed nodes.
+            expected_budget = expected_budget.max(current.retained_slot_count());
             let next = current.snapshot();
             previous = core::mem::replace(&mut current, next);
             let keep = if round == 3 {
@@ -2710,17 +2735,84 @@ mod tests {
             assert!(current.prune(epoch(round)) > 0);
             assert_eq!(current.root(epoch(round)), root);
             if round < 5 {
-                assert_eq!(current.snapshot_node_count, initial_count);
+                assert_eq!(current.snapshot_slot_count, expected_budget);
             }
         }
         assert!(current.upper_arena.can_compact());
-        assert_eq!(current.snapshot_node_count, 0);
+        assert_eq!(current.snapshot_slot_count, 0);
         // Clear must not carry a historical high-water mark into an unrelated trie.
         current.snapshot();
-        assert!(current.snapshot_node_count > 0);
+        assert!(current.snapshot_slot_count > 0);
         current.clear();
-        assert_eq!(current.snapshot_node_count, 0);
+        assert_eq!(current.snapshot_slot_count, 0);
         assert_eq!(current.root(epoch(6)), EMPTY_ROOT_HASH);
         assert_eq!(leaf_value(&previous, keccak256(1u64.to_be_bytes())), &[4; 40]);
+    }
+
+    #[reth_concurrency::test]
+    fn rolling_growth_and_pruning_bound_retained_slots() {
+        for min_leaves_for_prune in [0, u64::MAX] {
+            let mut storage = (0_u64..512)
+                .map(|i| (keccak256(i.to_be_bytes()), U256::from(i + 1)))
+                .collect::<BTreeMap<_, _>>();
+            let keys = storage.keys().step_by(32).copied().collect::<Vec<_>>();
+            let mut trie = PersistentArenaParallelSparseTrie::default()
+                .with_parallelism_thresholds(PersistentArenaParallelismThresholds {
+                    min_leaves_for_prune,
+                    ..Default::default()
+                });
+            trie.set_root(TrieTestHarness::new(storage.clone()).root_node(), false).unwrap();
+            let mut previous = None;
+            for round in 1..=64 {
+                // Always snapshot the small survivor before revealing the larger working set,
+                // and only then drop the predecessor, so exclusivity cannot hide retained bases.
+                let snapshot = trie.snapshot();
+                drop(previous.replace(snapshot));
+                let harness = TrieTestHarness::new(storage.clone());
+                let mut targets =
+                    storage.keys().copied().map(ProofV2Target::new).collect::<Vec<_>>();
+                let (mut proof, _) = harness.proof_v2(&mut targets);
+                trie.reveal_nodes(&mut proof).unwrap();
+                assert_eq!(trie.root(epoch(round)), harness.original_root());
+                let value = U256::from(1024 + round);
+                let encoded = alloy_rlp::encode(value);
+                for &key in &keys {
+                    storage.insert(key, value);
+                }
+                let updates = keys.iter().map(|&key| (key, encoded.as_slice())).collect::<Vec<_>>();
+                apply_leaf_edits(&mut trie, &updates);
+                let root = trie.root(epoch(round));
+                assert_eq!(root, TrieTestHarness::new(storage.clone()).original_root());
+                assert!(trie.prune(epoch(round)) > 0);
+                assert_eq!(trie.root(epoch(round)), root);
+                let live = trie.upper_arena.live_slot_count() +
+                    trie.upper_arena
+                        .iter()
+                        .filter_map(|(_, node)| match node {
+                            ArenaSparseNode::Subtrie(subtrie) => {
+                                Some(subtrie.arena.live_slot_count())
+                            }
+                            _ => None,
+                        })
+                        .sum::<usize>();
+                assert!(
+                    trie.retained_slot_count().max(trie.snapshot_slot_count) <=
+                        live * SNAPSHOT_RETAINED_NODE_FACTOR,
+                    "rolling snapshot backing must remain bounded at round {round}"
+                );
+                assert_eq!(previous.as_mut().unwrap().root(epoch(round)), harness.original_root());
+            }
+        }
+    }
+
+    #[reth_concurrency::test]
+    fn exclusive_prune_resets_snapshot_budget() {
+        let mut trie = trie_with_shared_prefix_leaves();
+        trie.root(epoch(1));
+        let peer = trie.snapshot();
+        assert!(trie.snapshot_slot_count > 0);
+        drop(peer);
+        trie.prune(TrieNodeEpoch::UNMODIFIED);
+        assert_eq!(trie.snapshot_slot_count, 0);
     }
 }

@@ -79,3 +79,8 @@ arbitrary = [
     "reth-trie-common/arbitrary",
     "smallvec/arbitrary",
 ]
+
+[[bench]]
+name = "compaction"
+harness = false
+required-features = ["std"]
