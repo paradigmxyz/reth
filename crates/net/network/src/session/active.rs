@@ -764,18 +764,21 @@ impl<N: NetworkPrimitives> ActiveSession<N> {
     /// session should be terminated.
     #[must_use]
     fn check_timed_out_requests(&mut self, now: Instant) -> bool {
+        // Keep scanning after a breach: the session may stay open, and callers such as the
+        // transaction fetcher rely on the session to resolve every expired request.
+        let mut breach = false;
         for (id, req) in &mut self.inflight_requests {
             if req.is_timed_out(now) {
                 if req.is_waiting() {
                     debug!(target: "net::session", ?id, remote_peer_id=?self.remote_peer_id, "timed out outgoing request");
                     req.timeout();
                 } else if now - req.timestamp > self.protocol_breach_request_timeout {
-                    return true
+                    breach = true;
                 }
             }
         }
 
-        false
+        breach
     }
 
     /// Updates the request timeout with a request's timestamps
@@ -1053,8 +1056,10 @@ impl<N: NetworkPrimitives> Future for ActiveSession<N> {
 
         if !this.inflight_requests.is_empty() {
             while this.internal_request_timeout_interval.poll_tick(cx).is_ready() {
-                // check for timed out requests
+                // Check for timed out requests. A message still waiting for the manager goes first:
+                // the breached request stays in flight, so a later tick can still report it.
                 if this.check_timed_out_requests(Instant::now()) &&
+                    this.pending_message_to_session.is_none() &&
                     let Poll::Ready(Ok(_)) = this.to_session_manager.poll_reserve(cx)
                 {
                     let msg = ActiveSessionMessage::ProtocolBreach { peer_id: this.remote_peer_id };
@@ -1374,7 +1379,10 @@ mod tests {
     use crate::session::{
         conn::EthPeerConnection, handle::PendingSessionEvent, start_pending_incoming_session,
     };
-    use alloy_eips::eip2124::ForkFilter;
+    use alloy_eips::{
+        eip2124::ForkFilter,
+        eip7594::{Cell, MAX_BLOBS_PER_TX_FUSAKA},
+    };
     use alloy_primitives::{B128, B256};
     use futures::task::noop_waker;
     use reth_chainspec::MAINNET;
@@ -1830,6 +1838,98 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn protocol_breach_still_times_out_all_expired_requests() {
+        let mut builder = SessionBuilder::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let fut = builder.with_client_stream(local_addr, async move |client_stream| {
+            let _client_stream = client_stream;
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        tokio::task::spawn(fut);
+        let (incoming, _) = listener.accept().await.unwrap();
+        let mut session = builder.connect_incoming(incoming).await;
+
+        let request_timeout = Duration::from_millis(50);
+        let drop_timeout = Duration::from_millis(200);
+        session.protocol_breach_request_timeout = drop_timeout;
+        let mut receivers = Vec::new();
+        for _ in 0..16 {
+            let (tx, rx) = oneshot::channel();
+            let req = PeerRequest::GetBlockBodies { request: GetBlockBodies(vec![]), response: tx };
+            session.on_internal_peer_request(req, Instant::now() + request_timeout);
+            receivers.push(rx);
+        }
+
+        // Turn the request scanned first into one that timed out long ago and missed the
+        // protocol breach timeout, so the breach is found before any other expired request.
+        let first = *session.inflight_requests.keys().next().unwrap();
+        let stale = session.inflight_requests.get_mut(&first).unwrap();
+        stale.timeout();
+        stale.timestamp = Instant::now() - drop_timeout * 2;
+        stale.deadline = stale.timestamp + request_timeout;
+
+        assert!(session.check_timed_out_requests(Instant::now() + request_timeout * 2));
+        for mut rx in receivers {
+            assert_eq!(rx.try_recv().unwrap().unwrap_err(), RequestError::Timeout);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn protocol_breach_keeps_pending_message_to_session() {
+        let mut builder = SessionBuilder::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_addr = listener.local_addr().unwrap();
+        let (sent_tx, sent_rx) = oneshot::channel();
+        let fut = builder.with_client_stream(local_addr, async move |mut client_stream| {
+            for _ in 1..RECEIVE_MESSAGE_BUDGET {
+                client_stream
+                    .send(EthMessage::NewPooledTransactionHashes68(Default::default()))
+                    .await
+                    .unwrap();
+            }
+            sent_tx.send(()).unwrap();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        tokio::task::spawn(fut);
+        let (incoming, _) = listener.accept().await.unwrap();
+        let mut session = builder.connect_incoming(incoming).await;
+
+        // Reserve a manager slot, as if the manager freed one mid-poll, and leave room for all but
+        // the last broadcast: the receive budget runs out with that one pending.
+        poll_fn(|cx| session.to_session_manager.poll_reserve(cx)).await.unwrap();
+        while builder
+            .active_session_tx
+            .try_send(ActiveSessionMessage::ProtocolBreach { peer_id: PeerId::random() })
+            .is_ok()
+        {}
+        for _ in 2..RECEIVE_MESSAGE_BUDGET {
+            builder.active_session_rx.next().await.unwrap();
+        }
+
+        let drop_timeout = Duration::from_millis(200);
+        session.protocol_breach_request_timeout = drop_timeout;
+        let (tx, _rx) = oneshot::channel();
+        let req = PeerRequest::GetBlockBodies { request: GetBlockBodies(vec![]), response: tx };
+        session.on_internal_peer_request(req, Instant::now());
+        let stale = session.inflight_requests.values_mut().next().unwrap();
+        stale.timeout();
+        stale.timestamp = Instant::now() - drop_timeout * 2;
+
+        sent_rx.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(poll_fn(|cx| Poll::Ready(Pin::new(&mut session).poll(cx))).await.is_pending());
+
+        assert!(matches!(
+            session.pending_message_to_session,
+            Some(ActiveSessionMessage::ValidMessage {
+                message: PeerMessage::PooledTransactions(_),
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn snap_request_is_assigned_unique_id_and_response_correlated() {
         let mut builder = snap_session_builder();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2139,6 +2239,59 @@ mod tests {
         })
         .await
         .expect("cell request rejection and subsequent round trip timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn eth72_shared_cells_response_enforces_blob_limit() {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let mut builder = SessionBuilder::default();
+            builder.hello = HelloMessageWithProtocols::builder(builder.local_peer_id)
+                .protocols(vec![EthVersion::Eth72.into()])
+                .build();
+            let (mut session, _peer) = builder.connect_idle_peer().await;
+            assert_eq!(session.conn.version(), EthVersion::Eth72);
+
+            let request = GetCells {
+                hashes: vec![B256::repeat_byte(1)],
+                cell_mask: CellMasks::Shared(B128::from(1u128.to_le_bytes())),
+            };
+            let limit = MAX_BLOBS_PER_TX_FUSAKA as usize;
+            for (count, expected) in
+                [(limit, Ok(limit)), (limit + 1, Err(RequestError::BadResponse))]
+            {
+                let (response, rx) = oneshot::channel();
+                let deadline = session.request_deadline();
+                session.on_internal_peer_request(
+                    PeerRequest::GetCells { request: request.clone(), response },
+                    deadline,
+                );
+                let request_id = *session.inflight_requests.keys().next().unwrap();
+                let outcome = session.on_incoming_message(EthMessage::Cells(RequestPair {
+                    request_id,
+                    message: Cells {
+                        hashes: request.hashes.clone(),
+                        cells: vec![vec![Cell::ZERO; count]],
+                        cell_mask: request.cell_mask.clone(),
+                    },
+                }));
+                assert!(matches!(outcome, OnIncomingMessageOutcome::Ok));
+                assert!(session.inflight_requests.is_empty());
+                assert_eq!(rx.await.unwrap().map(|reply| reply.cells[0].len()), expected);
+
+                let event = futures::FutureExt::now_or_never(builder.active_session_rx.next());
+                if expected.is_ok() {
+                    assert!(event.is_none());
+                } else {
+                    assert!(matches!(
+                        event,
+                        Some(Some(ActiveSessionMessage::BadMessage { peer_id }))
+                            if peer_id == session.remote_peer_id
+                    ));
+                }
+            }
+        })
+        .await
+        .expect("eth/72 shared Cells response test timed out");
     }
 
     #[tokio::test(flavor = "multi_thread")]

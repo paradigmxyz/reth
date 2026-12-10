@@ -67,12 +67,12 @@ impl DiskFileBlobStore {
     }
 
     #[cfg(test)]
-    fn is_cached(&self, tx: &B256) -> bool {
+    pub(crate) fn is_cached(&self, tx: &B256) -> bool {
         self.inner.blob_cache.lock().get(tx).is_some()
     }
 
     #[cfg(test)]
-    fn clear_cache(&self) {
+    pub(crate) fn clear_cache(&self) {
         self.inner.blob_cache.lock().clear()
     }
 
@@ -330,6 +330,19 @@ impl BlobStore for DiskFileBlobStore {
 
     fn get(&self, tx: B256) -> Result<Option<Arc<BlobTransactionSidecarVariant>>, BlobStoreError> {
         self.inner.get_one(tx)
+    }
+
+    fn get_cell_sidecar(
+        &self,
+        tx: B256,
+    ) -> Result<Option<BlobTransactionCellSidecar>, BlobStoreError> {
+        if !self.inner.cell_sidecars.read().contains_key(&tx) {
+            return Ok(None)
+        }
+        Ok(match self.inner.read_one(tx)? {
+            Some(StoredSidecar::Cells(cells)) => Some(cells),
+            _ => None,
+        })
     }
 
     fn get_without_blobs(
@@ -1139,10 +1152,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::blobstore::{
-        cells::tests::{fixture, subset},
-        DATA_COLUMNS,
-    };
+    use crate::blobstore::cells::tests::{fixture, subset};
     use alloy_primitives::{b256, hex, keccak256};
     use std::{sync::atomic::Ordering, time::Instant};
 
@@ -1399,7 +1409,7 @@ mod tests {
         assert!(!store.is_cached(&tx));
         // Cached cells and data columns cost no computation, so they're still read.
         assert_eq!(store.get_cells(cached, parity).unwrap(), cells);
-        assert!(store.get_cells(tx, DATA_COLUMNS).unwrap().is_some());
+        assert!(store.get_cells(tx, BlobCellMask::DATA_COLUMNS).unwrap().is_some());
         assert!(store.is_cached(&tx));
     }
 

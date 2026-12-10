@@ -42,7 +42,10 @@ use crate::{
 use futures::{Future, StreamExt};
 use parking_lot::Mutex;
 use reth_chainspec::EnrForkIdEntry;
-use reth_eth_wire::{DisconnectReason, EthNetworkPrimitives, NetworkPrimitives};
+use reth_eth_wire::{
+    errors::P2PHandshakeError, DisconnectReason, EthNetworkPrimitives, NetworkPrimitives,
+    ProtocolVersion,
+};
 use reth_fs_util::{self as fs, FsPathError};
 use reth_metrics::common::mpsc::MemoryBoundedSender;
 use reth_network_api::{
@@ -272,6 +275,15 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             required_block_hashes,
         } = config;
 
+        // Sessions always compress with snappy, which needs `p2p` version 5 (EIP-706), so a lower
+        // version fails here instead of on every dial.
+        if hello_message.protocol_version < ProtocolVersion::V5 {
+            return Err(P2PHandshakeError::UnsupportedLocalProtocolVersion(
+                hello_message.protocol_version,
+            )
+            .into())
+        }
+
         let peers_manager = PeersManager::new(peers_config);
         let peers_handle = peers_manager.handle();
 
@@ -393,7 +405,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
     /// use reth_storage_api::noop::NoopProvider;
     /// use reth_tasks::Runtime;
     /// use reth_transaction_pool::TransactionPool;
-    /// async fn launch<Pool: TransactionPool>(pool: Pool) {
+    /// async fn launch<Pool: TransactionPool + 'static>(pool: Pool) {
     ///     // This block provider implementation is used for testing purposes.
     ///     let client = NoopProvider::default();
     ///
@@ -423,7 +435,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
 
     /// Create a [`NetworkBuilder`] to configure all components of the network
     pub const fn into_builder(self) -> NetworkBuilder<(), (), N> {
-        NetworkBuilder { network: self, transactions: (), request_handler: () }
+        NetworkBuilder { network: self, transactions: (), request_handler: (), cell_source: None }
     }
 
     /// Returns the [`SocketAddr`] that listens for incoming tcp connections.
