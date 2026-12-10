@@ -1,16 +1,21 @@
+use crate::proof_v2::DeferredValueEncoder;
 use alloy_rlp::Encodable;
 use reth_execution_errors::trie::StateProofError;
 use reth_trie_common::{
-    BranchNode, BranchNodeMasks, ExtensionNode, ExtensionNodeRef, LeafNode, Nibbles, ProofTrieNode,
-    RlpNode, TrieMask, TrieNode,
+    BranchNode, BranchNodeMasks, ExtensionNode, ExtensionNodeRef, LeafNode, LeafNodeRef, Nibbles,
+    ProofTrieNode, RlpNode, TrieMask, TrieNode,
 };
 
 /// A trie node which is the child of a branch in the trie.
 #[derive(Debug)]
-pub(crate) enum ProofTrieBranchChild {
-    /// A leaf whose short key may still change. Its value is already RLP-encoded in the
-    /// calculator's leaf value buffer.
-    Leaf { short_key: Nibbles },
+pub(crate) enum ProofTrieBranchChild<RF> {
+    /// A leaf node whose value has yet to be calculated and encoded.
+    Leaf {
+        /// The short key of the leaf.
+        short_key: Nibbles,
+        /// The [`DeferredValueEncoder`] which will encode the leaf's value.
+        value: RF,
+    },
     /// A branch node whose children have already been flattened into [`RlpNode`]s.
     Branch {
         /// The node itself, for use during RLP encoding.
@@ -35,19 +40,38 @@ pub(crate) enum ProofTrieBranchChild {
     },
 }
 
-impl ProofTrieBranchChild {
-    /// Converts a branch or committed child into its RLP node representation.
+impl<RF: DeferredValueEncoder> ProofTrieBranchChild<RF> {
+    /// Converts this child into its RLP node representation.
     ///
-    /// This may return a reusable buffer of child RLP nodes. An uncommitted leaf is an error:
-    /// the calculator must finalize it before reusing the leaf value buffer.
+    /// This potentially also returns an `RlpNode` buffer which can be re-used for other
+    /// [`ProofTrieBranchChild`]s.
     pub(crate) fn into_rlp(
         self,
         buf: &mut Vec<u8>,
     ) -> Result<(RlpNode, Option<Vec<RlpNode>>), StateProofError> {
         match self {
-            Self::Leaf { .. } => Err(StateProofError::TrieInconsistency(
-                "uncommitted leaf while encoding a branch".to_string(),
-            )),
+            Self::Leaf { short_key, value } => {
+                // RLP encode the value itself
+                value.encode(buf)?;
+                let value_enc_len = buf.len();
+
+                // Determine the required buffer size for the encoded leaf
+                let leaf_enc_len = LeafNodeRef::new(&short_key, buf).length();
+
+                // We want to re-use buf for the encoding of the leaf node as well. To do this we
+                // will keep appending to it, leaving the already encoded value in-place. First we
+                // must ensure the buffer is big enough, then we'll split.
+                buf.resize(value_enc_len + leaf_enc_len, 0);
+
+                // SAFETY we have just resized the above to be greater than `value_enc_len`, so it
+                // must be in-bounds.
+                let (value_buf, mut leaf_buf) =
+                    unsafe { buf.split_at_mut_unchecked(value_enc_len) };
+
+                // Encode the leaf into the right side of the split buffer, and return the RlpNode.
+                LeafNodeRef::new(&short_key, value_buf).encode(&mut leaf_buf);
+                Ok((RlpNode::from_rlp(&buf[value_enc_len..]), None))
+            }
             Self::Branch { node, short_key, .. } => {
                 node.encode(buf);
                 let branch_rlp = RlpNode::from_rlp(buf);
@@ -83,11 +107,19 @@ impl ProofTrieBranchChild {
         self,
         path: Nibbles,
         buf: &mut Vec<u8>,
-        leaf_value: &[u8],
     ) -> Result<(ProofTrieNode, Option<ProofTrieNode>), StateProofError> {
         let (node, masks) = match self {
-            Self::Leaf { short_key } => {
-                (TrieNode::Leaf(LeafNode::new(short_key, leaf_value.to_vec())), None)
+            Self::Leaf { short_key, value } => {
+                value.encode(buf)?;
+                // Counter-intuitively a clone is better here than a `core::mem::take`. If we take
+                // the buffer then future RLP-encodes will need to re-allocate a new one, and
+                // RLP-encodes after those may need a bigger buffer and therefore re-alloc again.
+                //
+                // By cloning here we do a single allocation of exactly the size we need to take
+                // this value, and the passed in buffer can remain with whatever large capacity it
+                // already has.
+                let rlp_val = buf.clone();
+                (TrieNode::Leaf(LeafNode::new(short_key, rlp_val)), None)
             }
             Self::Branch { node, short_key, masks } => {
                 if short_key.is_empty() {
@@ -185,6 +217,7 @@ pub(crate) fn trim_nibbles_prefix(n: &Nibbles, len: usize) -> Nibbles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proof_v2::value::StorageDeferredValueEncoder;
     use alloy_primitives::B256;
 
     #[test]
@@ -200,9 +233,13 @@ mod tests {
             let extension = ExtensionNode::new(key, branch_rlp);
             let masks =
                 Some(BranchNodeMasks { hash_mask: TrieMask::new(1), tree_mask: TrieMask::new(2) });
-            let child = ProofTrieBranchChild::Branch { node: node.clone(), short_key: key, masks };
+            let child = ProofTrieBranchChild::<StorageDeferredValueEncoder>::Branch {
+                node: node.clone(),
+                short_key: key,
+                masks,
+            };
             let path = Nibbles::from_nibbles([1]);
-            let (proof, branch) = child.into_proof_trie_node(path, &mut Vec::new(), &[]).unwrap();
+            let (proof, branch) = child.into_proof_trie_node(path, &mut Vec::new()).unwrap();
 
             assert_eq!(
                 proof,
@@ -216,7 +253,11 @@ mod tests {
                     masks,
                 })
             );
-            let child = ProofTrieBranchChild::Branch { node, short_key: key, masks };
+            let child = ProofTrieBranchChild::<StorageDeferredValueEncoder>::Branch {
+                node,
+                short_key: key,
+                masks,
+            };
             let (rlp, freed) = child.into_rlp(&mut Vec::new()).unwrap();
             assert_eq!(rlp, RlpNode::from_rlp(&alloy_rlp::encode(extension)));
             assert_eq!(freed.unwrap().len(), 2);
