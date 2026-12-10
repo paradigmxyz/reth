@@ -7,6 +7,7 @@ use alloy_consensus::{
 use alloy_eips::eip1559::INITIAL_BASE_FEE;
 use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_primitives::{bytes, keccak256, Address, Bytes, TxKind, B256, U256};
+use assert_matches::assert_matches;
 use reth_chainspec::{
     ChainSpecBuilder, ChainSpecProvider, EthereumHardfork, ForkCondition, MAINNET,
 };
@@ -44,7 +45,7 @@ use reth_stages::{
     sets::{ExecutionStages, HashingStages, OnlineStages},
     stages::{slot_preimages::SlotPreimages, FinishStage},
 };
-use reth_stages_api::{Pipeline, StageSet};
+use reth_stages_api::{Pipeline, PipelineError, StageError, StageSet};
 use reth_static_file::StaticFileProducer;
 use reth_storage_api::{
     StateProvider, StorageChangeSetReader, StorageSettings, StorageSettingsCache,
@@ -216,7 +217,7 @@ async fn test_pipeline_v2_single_batch_write_then_selfdestruct_changesets_plain_
     let (pipeline_provider_factory, pipeline_genesis) =
         init_v2_pipeline_provider_factory(scenario.chain_spec.clone())?;
 
-    let mut pipeline = run_pipeline_range(
+    let (mut pipeline, _runtime) = pipeline_for_range(
         pipeline_provider_factory.clone(),
         create_file_client_from_blocks(vec![
             scenario.blocks[0].clone(),
@@ -225,8 +226,12 @@ async fn test_pipeline_v2_single_batch_write_then_selfdestruct_changesets_plain_
         pipeline_genesis,
         1..=2,
         2,
-    )
-    .await?;
+    );
+    assert_matches!(
+        pipeline.run_until_with_state_root_checks().await,
+        Err(PipelineError::Stage(StageError::RetryBlockRange(Some(2))))
+    );
+    pipeline.run().await?;
 
     let provider = pipeline_provider_factory.provider()?;
     assert_eq!(provider.last_block_number()?, 2, "pipeline should sync blocks 1..=2");
@@ -1364,6 +1369,19 @@ async fn run_pipeline_range(
     download_range: std::ops::RangeInclusive<u64>,
     max_block: u64,
 ) -> eyre::Result<Pipeline<reth_provider::test_utils::MockNodeTypesWithDB>> {
+    let (mut pipeline, _runtime) =
+        pipeline_for_range(provider_factory, file_client, local_head, download_range, max_block);
+    pipeline.run().await?;
+    Ok(pipeline)
+}
+
+fn pipeline_for_range(
+    provider_factory: TestProviderFactory,
+    file_client: Arc<FileClient<Block>>,
+    local_head: reth_primitives_traits::SealedHeader<Header>,
+    download_range: std::ops::RangeInclusive<u64>,
+    max_block: u64,
+) -> (Pipeline<reth_provider::test_utils::MockNodeTypesWithDB>, reth_tasks::Runtime) {
     // Run a narrow range intentionally so the test can assert per-phase behavior.
     let tip = file_client.tip().expect("tip");
     let consensus = NoopConsensus::arc();
@@ -1388,9 +1406,7 @@ async fn run_pipeline_range(
         max_block,
         tip,
     );
-    let (pipeline, result) = pipeline.run_as_fut(None).await;
-    result?;
-    Ok(pipeline)
+    (pipeline, runtime)
 }
 
 /// Builds tiny runtime bytecode that branches on calldata:

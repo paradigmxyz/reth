@@ -1,5 +1,6 @@
 use crate::PipelineEvent;
 use alloy_eips::eip1898::BlockWithParent;
+use alloy_primitives::BlockNumber;
 use reth_codecs::DecompressError;
 use reth_consensus::ConsensusError;
 use reth_errors::{BlockExecutionError, DatabaseError, RethError};
@@ -118,6 +119,10 @@ pub enum StageError {
     /// These types of errors stop the pipeline.
     #[error(transparent)]
     Fatal(Box<dyn core::error::Error + Send + Sync>),
+    /// The uncommitted execution range needs replay through the ordinary pipeline.
+    /// Replay the first affected block individually, or the whole range if its height is unknown.
+    #[error("execution range requires replay (replay block: {0:?})")]
+    RetryBlockRange(Option<BlockNumber>),
 }
 
 impl StageError {
@@ -133,6 +138,7 @@ impl StageError {
                 Self::MissingSyncGap |
                 Self::ChannelClosed |
                 Self::Internal(_) |
+                Self::RetryBlockRange(_) |
                 Self::Fatal(_)
         )
     }

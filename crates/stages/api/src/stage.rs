@@ -281,6 +281,31 @@ pub trait Stage<Provider>: Send {
     /// upon invoking this method.
     fn execute(&mut self, provider: &Provider, input: ExecInput) -> Result<ExecOutput, StageError>;
 
+    /// Execute the range with optional per-block root verification. When requested, the trie
+    /// must be at the execution checkpoint. Return [`StageError::RetryBlockRange`] without
+    /// committing progress if the range requires individual replay.
+    fn execute_range(
+        &mut self,
+        provider: &Provider,
+        input: ExecInput,
+        check_state_roots: bool,
+    ) -> Result<ExecOutput, StageError> {
+        if check_state_roots {
+            self.execute_with_state_root_checks(provider, input)
+        } else {
+            self.execute(provider, input)
+        }
+    }
+
+    /// Verify each intermediate state root, or request single-block replay if unsupported.
+    fn execute_with_state_root_checks(
+        &mut self,
+        _provider: &Provider,
+        _input: ExecInput,
+    ) -> Result<ExecOutput, StageError> {
+        Err(StageError::RetryBlockRange(None))
+    }
+
     /// Post execution commit hook.
     ///
     /// This is called after the stage has been executed and the data has been committed by the

@@ -27,6 +27,18 @@ where
         }
     }
 
+    fn execute_one_with_block_state(
+        &mut self,
+        block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
+        inspect: impl FnOnce(&reth_trie_common::bundle_state::BundleState),
+    ) -> Result<BlockExecutionResult<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>
+    {
+        match self {
+            Self::Left(a) => a.execute_one_with_block_state(block, inspect),
+            Self::Right(b) => b.execute_one_with_block_state(block, inspect),
+        }
+    }
+
     fn execute(
         self,
         block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,

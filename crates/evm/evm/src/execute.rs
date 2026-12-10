@@ -952,6 +952,17 @@ pub trait Executor<DB: Database>: Sized {
         block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
     ) -> Result<BlockExecutionResult<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>;
 
+    /// Inspect a successful block's changes once before merging them into the batch.
+    /// The default executes without inspection. Callers requiring changes must discard
+    /// the batch if the callback was skipped.
+    fn execute_one_with_block_state(
+        &mut self,
+        block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
+        _inspect: impl FnOnce(&BundleState),
+    ) -> Result<BlockExecutionResult<ReceiptTy<Self::Primitives>>, Self::Error> {
+        self.execute_one(block)
+    }
+
     /// Executes a single block and emits transaction state updates to the provided hook.
     fn execute_one_with_state_hook<F>(
         &mut self,
@@ -1159,12 +1170,21 @@ where
         block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
     ) -> Result<BlockExecutionResult<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>
     {
+        self.execute_one_with_block_state(block, |_| {})
+    }
+
+    fn execute_one_with_block_state(
+        &mut self,
+        block: &RecoveredBlock<BlockTy<Self::Primitives>>,
+        inspect: impl FnOnce(&BundleState),
+    ) -> Result<BlockExecutionResult<ReceiptTy<Self::Primitives>>, Self::Error> {
         let (output, block_access_list) =
             Self::execute_block_with_database(&self.evm_config, block, &mut self.batch_database)?;
         self.block_access_list = block_access_list;
         self.batch_database.commit_source(&BundleSource(&output.state));
 
         let block_state = output.state;
+        inspect(&block_state);
         self.batch_state.extend(block_state);
 
         Ok(output.result)
