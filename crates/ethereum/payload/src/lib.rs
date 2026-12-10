@@ -562,7 +562,6 @@ mod tests {
 
     fn frame_transaction(priority_fee: U256, max_fee: U256) -> TxEip8141 {
         let mut transaction = TxEip8141 {
-            nonce_keys: Some(vec![]),
             frames: vec![Frame {
                 mode: FrameMode::Verify,
                 flags: 3,

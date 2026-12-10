@@ -189,7 +189,6 @@ mod tests {
             chain_id: 1,
             sender: Address::repeat_byte(0xaa),
             nonce: 9,
-            nonce_keys: Some(vec![]),
             frames: vec![Frame {
                 mode: FrameMode::Verify,
                 flags: 3,

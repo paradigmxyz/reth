@@ -1863,7 +1863,7 @@ impl<T: SignedTransaction> EthPooledTransaction<T> {
             // Legacy sidecars have no cell proofs, so eth/72 can't carry them.
             BlobTransactionSidecarVariant::Eip4844(sidecar) => {
                 let payload_length =
-                    self.transaction.encode_2718_len() - 1 + sidecar.rlp_encoded_fields_length();
+                    self.network_body_length() + sidecar.rlp_encoded_fields_length();
                 self.encoded_length =
                     1 + Header { list: true, payload_length }.length_with_payload();
                 self.blobless_encoded_length = None;
@@ -1876,8 +1876,7 @@ impl<T: SignedTransaction> EthPooledTransaction<T> {
     // Caches the sizes with and without blobs, since eth/72 serves the body without them while
     // eth/68 to eth/71 and pool limits count them.
     fn cache_eip7594_lengths(&mut self, sidecar: &BlobTransactionSidecarEip7594) {
-        // The consensus encoding without its type byte is the body of the network encoding.
-        let without_blobs = self.transaction.encode_2718_len() - 1 +
+        let without_blobs = self.network_body_length() +
             sidecar.encode_7594_len_with(BlobSidecarEncoding::WithoutBlobs);
         let blob = BYTES_PER_BLOB + length_of_length(BYTES_PER_BLOB);
         // An eth/72 body counts the blobs its cells rebuild, a malformed one at least those it has.
@@ -1887,6 +1886,18 @@ impl<T: SignedTransaction> EthPooledTransaction<T> {
             |payload_length| 1 + Header { list: true, payload_length }.length_with_payload();
         self.encoded_length = encoded(without_blobs - 1 + blobs.length_with_payload());
         self.blobless_encoded_length = NonZeroUsize::new(encoded(without_blobs));
+    }
+
+    // Returns the length of the transaction body in a blob network encoding: the consensus
+    // encoding without its type byte, which a frame transaction wraps as a byte string, see
+    // <https://github.com/ethereum/EIPs/blob/f3d69cfabc2c65607c8d8dd6847bf38418073f4b/EIPS/eip-8141.md#L1272-L1278>.
+    fn network_body_length(&self) -> usize {
+        let payload_length = self.transaction.encode_2718_len() - 1;
+        if self.transaction.is_eip8141() {
+            Header { list: false, payload_length }.length_with_payload()
+        } else {
+            payload_length
+        }
     }
 }
 
@@ -2665,7 +2676,6 @@ mod tests {
         let frame = TxEip8141 {
             sender,
             nonce: 7,
-            nonce_keys: None,
             frames: vec![Frame {
                 mode: FrameMode::Verify,
                 flags: 3,

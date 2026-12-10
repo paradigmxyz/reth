@@ -1742,7 +1742,6 @@ mod tests {
     #[test]
     fn frame_tip_reconstructed_escrow_matches_native_escrow() {
         let mut tx = TxEip8141 {
-            nonce_keys: Some(vec![]),
             frames: vec![Frame {
                 mode: FrameMode::Verify,
                 flags: 3,

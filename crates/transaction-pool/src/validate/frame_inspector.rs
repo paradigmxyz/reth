@@ -367,7 +367,7 @@ impl<T: EvmTypes> Inspector<T> for FrameValidationInspector {
 mod tests {
     use super::*;
     use alloy_consensus::{transaction::Recovered, TxEip8141};
-    use alloy_eips::eip8141::{FrameAddress, FrameLimits, FrameMode};
+    use alloy_eips::eip8141::{FrameLimits, FrameMode};
     use evm2::{
         bytecode::Bytecode,
         env::BlockEnvExt,
@@ -592,7 +592,6 @@ mod tests {
             let payload = TxEip8141 {
                 chain_id: 1,
                 sender,
-                nonce_keys: Some(vec![]),
                 frames: vec![
                     Frame {
                         mode: FrameMode::Verify,
@@ -602,7 +601,7 @@ mod tests {
                     },
                     Frame {
                         mode: FrameMode::Sender,
-                        target: FrameAddress::from(suffix),
+                        target: suffix,
                         limits: FrameLimits { execution: 10_000, state: 0 },
                         ..Default::default()
                     },
@@ -862,7 +861,7 @@ mod tests {
                 Frame {
                     mode: FrameMode::Verify,
                     flags: 1,
-                    target: paymaster.into(),
+                    target: paymaster,
                     limits: FrameLimits { execution: 30_000, state: 0 },
                     ..Default::default()
                 },

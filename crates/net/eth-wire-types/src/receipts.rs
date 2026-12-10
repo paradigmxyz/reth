@@ -475,11 +475,10 @@ mod tests {
     }
 
     #[test]
-    fn frame_receipts_eth69_match_flat_network_vector() {
+    fn frame_receipts_eth69_match_network_form() {
         // [request_id, [[frame_receipt, ordinary_eip1559_receipt]]].
-        let expected = hex!(
-            "f507f3f2ec0682a410940404040404040404040404040404040404040404d2c580c20102c0c501c20304c0c502c20506c0c4020180c0"
-        );
+        let receipts = network_receipts();
+        let expected = rlp_list(&[&[7], &rlp_list(&[&rlp_list(&[&receipts])])]);
         let request = RequestPair {
             request_id: 7,
             message: Receipts69(vec![vec![
@@ -496,29 +495,16 @@ mod tests {
                 alloy_rlp::Error::InputTooShort
             );
         }
-        for (prefix, error) in
-            [(0xeb, alloy_rlp::Error::InputTooShort), (0xed, alloy_rlp::Error::UnexpectedLength)]
-        {
-            let mut malformed = expected;
-            malformed[4] = prefix;
-            assert_eq!(
-                RequestPair::<Receipts69>::decode(&mut malformed.as_slice()).unwrap_err(),
-                error
-            );
-        }
+        assert_frame_receipt_length_is_enforced::<Receipts69>(&expected, receipts.len());
     }
 
     #[test]
-    fn frame_receipts_eth70_match_flat_network_vector() {
+    fn frame_receipts_eth70_match_network_form() {
         // [request_id, lastBlockIncomplete, [[frame_receipt, ordinary_eip1559_receipt]]].
-        let expected = hex!(
-            "f60780f3f2ec0682a410940404040404040404040404040404040404040404d2c580c20102c0c501c20304c0c502c20506c0c4020180c0"
-        );
+        let receipts = network_receipts();
         for last_block_incomplete in [false, true] {
-            let mut expected = expected;
-            if last_block_incomplete {
-                expected[2] = 0x01;
-            }
+            let flag = alloy_rlp::encode(last_block_incomplete);
+            let expected = rlp_list(&[&[7], &flag, &rlp_list(&[&rlp_list(&[&receipts])])]);
             let request = RequestPair {
                 request_id: 7,
                 message: Receipts70 {
@@ -541,17 +527,43 @@ mod tests {
                     alloy_rlp::Error::InputTooShort
                 );
             }
-            for (prefix, error) in [
-                (0xeb, alloy_rlp::Error::InputTooShort),
-                (0xed, alloy_rlp::Error::UnexpectedLength),
-            ] {
-                let mut malformed = expected;
-                malformed[5] = prefix;
-                assert_eq!(
-                    RequestPair::<Receipts70>::decode(&mut malformed.as_slice()).unwrap_err(),
-                    error
-                );
-            }
+            assert_frame_receipt_length_is_enforced::<Receipts70>(&expected, receipts.len());
+        }
+    }
+
+    // Returns the eth/69 encodings of the frame and ordinary receipts, concatenated.
+    fn network_receipts() -> Vec<u8> {
+        let mut frame = vec![];
+        flat_frame_receipt().encode(&mut frame);
+        // A frame receipt is `[type, ssz(receipt)]`.
+        assert_eq!(frame[2], TxType::Eip8141 as u8);
+        let ordinary = alloy_rlp::encode(Receipt::standard(TxType::Eip1559, true, 0, vec![]));
+        [frame, ordinary].concat()
+    }
+
+    // Encodes the concatenated `items` as an RLP list.
+    fn rlp_list(items: &[&[u8]]) -> Vec<u8> {
+        let payload = items.concat();
+        let mut out = vec![];
+        alloy_rlp::Header { list: true, payload_length: payload.len() }.encode(&mut out);
+        out.extend(payload);
+        out
+    }
+
+    // Shrinks and grows the frame receipt's declared length, which starts `receipts` bytes before
+    // the end of `encoded`.
+    fn assert_frame_receipt_length_is_enforced<M: Decodable + core::fmt::Debug>(
+        encoded: &[u8],
+        receipts: usize,
+    ) {
+        // The frame receipt list has a one-byte long length.
+        let length = encoded.len() - receipts + 1;
+        for (delta, error) in
+            [(-1, alloy_rlp::Error::InputTooShort), (1, alloy_rlp::Error::UnexpectedLength)]
+        {
+            let mut malformed = encoded.to_vec();
+            malformed[length] = malformed[length].wrapping_add_signed(delta);
+            assert_eq!(RequestPair::<M>::decode(&mut malformed.as_slice()).unwrap_err(), error);
         }
     }
 

@@ -151,15 +151,14 @@ fn is_eth72_pooled_transaction(mut buf: &[u8]) -> alloy_rlp::Result<bool> {
     {
         return Ok(true)
     }
-    let mut fields = Header::decode_bytes(&mut &buf[1..], true)?;
-    // An unwrapped frame payload starts with its scalar chain ID, not a transaction body list.
-    if buf.first() == Some(&EIP8141_TX_TYPE_ID) &&
-        fields.first().is_none_or(|byte| *byte < alloy_rlp::EMPTY_LIST_CODE)
-    {
+    let is_frame = buf.first() == Some(&EIP8141_TX_TYPE_ID);
+    // An unwrapped frame payload is SSZ, which starts with an offset rather than a list header.
+    if is_frame && buf.get(1).is_none_or(|byte| *byte < alloy_rlp::EMPTY_LIST_CODE) {
         return Ok(true)
     }
-    // Skip the transaction body.
-    Header::decode_bytes(&mut fields, true)?;
+    let mut fields = Header::decode_bytes(&mut &buf[1..], true)?;
+    // Skip the transaction body, a list for EIP-4844 and an SSZ byte string for EIP-8141.
+    Header::decode_bytes(&mut fields, !is_frame)?;
     Ok(fields.starts_with(&[EIP_7594_WRAPPER_VERSION, EMPTY_LIST_CODE]))
 }
 

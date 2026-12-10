@@ -28,7 +28,6 @@ use reth_primitives_traits::{
 use reth_rpc_convert::{transaction::RpcConvert, RpcTxReq, TransactionConversionError};
 use reth_rpc_eth_types::{
     block::convert_transaction_receipt,
-    transaction::frame_proof_padding_gas,
     utils::{binary_search, decode_raw_transaction},
     EthApiError::{self, TransactionConfirmationTimeout},
     EthResult, FillTransaction, SignError, TransactionSource,
@@ -669,12 +668,6 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                 if needs_budget {
                     let (evm_env, _) = self.evm_env_at(BlockId::pending()).await?;
                     let preview = self.converter().tx_env(request.clone(), &evm_env)?;
-                    let proof_padding_gas = frame_proof_padding_gas(
-                        request.as_ref().frames.as_deref().unwrap_or_default(),
-                        evm_env.version(),
-                    )
-                    .map_err(Self::Error::from_eth_err)?;
-                    // Built-in witnesses are filled after this unsigned request is returned.
                     let max_gas = evm2::ethereum::eip8141::FrameGas::calculate(
                         preview.frame_transaction().ok_or_else(|| {
                             EthApiError::EvmCustom("missing frame transaction".into())
@@ -683,9 +676,7 @@ pub trait EthTransactions: LoadTransaction<Provider: BlockReaderIdExt> {
                     )
                     .map_err(reth_evm::execute::map_handler_error)
                     .map_err(Self::Error::from_evm_err)?
-                    .maximum
-                    .checked_add(proof_padding_gas)
-                    .ok_or_else(|| EthApiError::InvalidParams("proof data gas overflows".into()))?;
+                    .maximum;
                     let header =
                         self.provider().latest_header().map_err(Self::Error::from_eth_err)?;
                     let base_fee = header.and_then(|h| h.base_fee_per_gas()).unwrap_or_default();
