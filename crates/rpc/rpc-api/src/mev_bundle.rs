@@ -279,6 +279,13 @@ mod tests {
             "bundle item count exceeds limit 50 at line 1 column 1625"
         );
 
+        // Nested array bundles charge the same budget.
+        let item = |count| format!(r#"{{"bundle":{}}}"#, array_bundle(&txs(count)));
+        assert_eq!(
+            parse(&array_bundle(&[item(25), item(25)])).unwrap_err().to_string(),
+            "bundle item count exceeds limit 50 at line 1 column 1644"
+        );
+
         let deep = (0..MAX_NESTED_BUNDLE_DEPTH).fold(array_bundle(&txs(1)), |inner, _| {
             array_bundle(&[format!(r#"{{"bundle":{inner}}}"#)])
         });
