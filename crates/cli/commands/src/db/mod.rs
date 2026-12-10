@@ -264,11 +264,36 @@ impl<C: ChainSpecParser> Command<C> {
     }
 }
 
+/// Formats a byte count using binary units, for example `1.5 GiB`.
+pub(crate) fn human_bytes(bytes: f64) -> String {
+    const UNITS: [&str; 9] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB", "ZiB", "YiB"];
+
+    if bytes <= 0.0 {
+        return "0 B".to_string()
+    }
+
+    let exponent = (bytes.log2() / 10.0).floor().clamp(0.0, (UNITS.len() - 1) as f64);
+    let value = bytes / 1024f64.powf(exponent);
+    let value = format!("{value:.1}");
+    format!("{} {}", value.trim_end_matches(".0"), UNITS[exponent as usize])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use reth_ethereum_cli::chainspec::{EthereumChainSpecParser, SUPPORTED_CHAINS};
     use std::path::Path;
+
+    #[test]
+    fn human_bytes_formats_binary_units() {
+        assert_eq!(human_bytes(0.0), "0 B");
+        assert_eq!(human_bytes(1.0), "1 B");
+        assert_eq!(human_bytes(1023.0), "1023 B");
+        assert_eq!(human_bytes(1024.0), "1 KiB");
+        assert_eq!(human_bytes(1536.0), "1.5 KiB");
+        assert_eq!(human_bytes(5.0 * 1024.0 * 1024.0 * 1024.0), "5 GiB");
+        assert_eq!(human_bytes(1_234_567_890_123.0), "1.1 TiB");
+    }
 
     #[test]
     fn parse_stats_globals() {

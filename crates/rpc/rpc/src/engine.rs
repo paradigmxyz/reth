@@ -14,7 +14,7 @@ use reth_rpc_eth_api::{
     EngineEthFilter, FullEthApiTypes, QueryLimits, RpcBlock, RpcHeader, RpcLog, RpcReceipt,
     RpcTransaction,
 };
-use tracing_futures::Instrument;
+use tracing::Instrument;
 
 macro_rules! engine_span {
     () => {

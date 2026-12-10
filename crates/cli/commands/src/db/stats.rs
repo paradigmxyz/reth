@@ -1,8 +1,10 @@
-use crate::{common::CliNodeTypes, db::checksum::ChecksumViewer};
+use crate::{
+    common::CliNodeTypes,
+    db::{checksum::ChecksumViewer, human_bytes},
+};
 use clap::Parser;
 use comfy_table::{Cell, Row, Table as ComfyTable};
 use eyre::WrapErr;
-use human_bytes::human_bytes;
 use itertools::Itertools;
 use reth_chainspec::EthereumHardforks;
 use reth_db::{

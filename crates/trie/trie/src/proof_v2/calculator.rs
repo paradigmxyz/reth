@@ -1977,7 +1977,7 @@ mod tests {
             // Verify the root hash matches the expected root (if the proof contains a root
             // node)
             if let Some(root_hash) = root_hash {
-                pretty_assertions::assert_eq!(self.original_root(), root_hash);
+                similar_asserts::assert_eq!(self.original_root(), root_hash);
             }
 
             // Fully materialize the reference proof so compressed branches can be projected across
@@ -2028,7 +2028,7 @@ mod tests {
                 .collect::<Vec<_>>();
 
             let expected_v2 = project_reference_proof(&reference_proof_nodes, &targets_vec);
-            pretty_assertions::assert_eq!(expected_v2, proof_v2_result);
+            similar_asserts::assert_eq!(expected_v2, proof_v2_result);
 
             Ok(())
         }
@@ -2093,7 +2093,7 @@ mod tests {
         let mut fresh_calculator = StorageProofCalculator::new_storage(trie_cursor, hashed_cursor);
         let fresh_result = fresh_calculator.storage_proof(hashed_address, &mut targets).unwrap();
 
-        pretty_assertions::assert_eq!(fresh_result, result);
+        similar_asserts::assert_eq!(fresh_result, result);
     }
 
     #[reth_concurrency::test]
@@ -2128,7 +2128,7 @@ mod tests {
         );
 
         let second_root = calculator.root_node(&mut StorageValueEncoder).unwrap();
-        pretty_assertions::assert_eq!(first_root, second_root);
+        similar_asserts::assert_eq!(first_root, second_root);
     }
 
     #[reth_concurrency::test]
@@ -2157,7 +2157,7 @@ mod tests {
         let (expected, root) = harness.proof_v2(&mut expected_targets);
 
         assert!(root.is_none());
-        pretty_assertions::assert_eq!(expected, actual);
+        similar_asserts::assert_eq!(expected, actual);
     }
 
     mod proptest_tests {
@@ -2713,7 +2713,7 @@ mod tests {
         let got_root =
             calculator.compute_root_hash(core::slice::from_ref(&root_node)).unwrap().unwrap();
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             expected_root,
             got_root,
             "Root hash with prefix set should match fresh computation"
@@ -2769,7 +2769,7 @@ mod tests {
         let got_root =
             calculator.compute_root_hash(core::slice::from_ref(&root_node)).unwrap().unwrap();
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             expected_root,
             got_root,
             "Root hash with prefix set invalidation should match fresh computation"
@@ -2803,7 +2803,7 @@ mod tests {
         let mut prefix_set = PrefixSetMut::default();
         prefix_set.insert(Nibbles::unpack(dirty));
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             Some(expected_root),
             harness.root_with_prefix_set(prefix_set.freeze()),
             "root proof must process a prefix-set sibling after a cached descendant",
@@ -2834,7 +2834,7 @@ mod tests {
         prefix_set.insert(Nibbles::unpack(b256(keys[2])));
         prefix_set.insert(Nibbles::unpack(b256(keys[6])));
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             Some(expected_root),
             harness.root_with_prefix_set(prefix_set.freeze()),
         );
@@ -2980,7 +2980,7 @@ mod tests {
         let root =
             calculator.compute_root_hash(core::slice::from_ref(&root_node)).unwrap().unwrap();
 
-        pretty_assertions::assert_eq!(expected_root, root);
+        similar_asserts::assert_eq!(expected_root, root);
     }
 
     #[reth_concurrency::test]
@@ -3022,11 +3022,11 @@ mod tests {
         prefix_set_with_sibling.insert(Nibbles::unpack(dirty));
         prefix_set_with_sibling.insert(Nibbles::unpack(clean_sibling));
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             Some(expected_root),
             harness.root_with_prefix_set(prefix_set_with_sibling.freeze()),
         );
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             Some(expected_root),
             harness.root_with_prefix_set(prefix_set.freeze()),
             "a dirty prefix must not omit a clean sibling after collapsing a cached branch",
@@ -3056,7 +3056,7 @@ mod tests {
         let mut prefix_set = PrefixSetMut::default();
         prefix_set.insert(Nibbles::unpack(dirty));
 
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             Some(expected_root),
             harness.root_with_prefix_set(prefix_set.freeze()),
         );
@@ -3153,7 +3153,7 @@ mod tests {
             .expect("should produce a root hash");
 
         // With the bug, the calculator skips key_c and produces a wrong root.
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             expected_root,
             got_root,
             "Root hash should match correct trie; cached extension must not skip diverging leaves"
@@ -3264,7 +3264,7 @@ mod tests {
             .expect("should produce a root hash");
 
         // With the bug, the calculator skips key_c and produces a wrong root.
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             expected_root,
             got_root,
             "Root hash should match correct trie; cached extension must not skip diverging leaves before cached branch"
@@ -3349,7 +3349,7 @@ mod tests {
             .compute_root_hash(&[root_node])
             .expect("root hash should succeed")
             .expect("root should get hashed");
-        pretty_assertions::assert_eq!(expected_root, got_root);
+        similar_asserts::assert_eq!(expected_root, got_root);
     }
 
     #[reth_concurrency::test]
@@ -3454,7 +3454,7 @@ mod tests {
 
         // With the bug, nibble 5 gets hashes[0] (nibble 3's hash) and nibble 8 gets
         // hashes[1] (nibble 5's hash), producing a wrong root.
-        pretty_assertions::assert_eq!(
+        similar_asserts::assert_eq!(
             expected_root,
             got_root,
             "Root hash should match trie without key_63; cached hash index is off when \

@@ -1091,7 +1091,7 @@ mod tests {
 
             let sparse_updates = sparse.take_trie_updates().unwrap();
             // TODO(alexey): assert against real state root calculation updates
-            pretty_assertions::assert_eq!(
+            similar_asserts::assert_eq!(
                 sparse_updates,
                 TrieUpdates {
                     account_nodes: HashMap::default(),
