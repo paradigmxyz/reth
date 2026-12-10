@@ -9,9 +9,9 @@ use std::sync::{
 /// Shared blob cell custody bitmap for [EIP-8070] sparse blobpool sampling.
 ///
 /// This stores the latest `custodyColumns` value received from
-/// `engine_forkchoiceUpdatedV4`, or every column once [`Self::latch_full`] is called, so network
-/// components can align blob cell sampling with the consensus client's custody set. The value is a
-/// lightweight hint for sampling decisions, not a consensus-critical guard.
+/// `engine_forkchoiceUpdatedV4`, or the data columns once [`Self::latch_data_columns`] is called,
+/// so network components can align blob cell sampling with the consensus client's custody set. The
+/// value is a lightweight hint for sampling decisions, not a consensus-critical guard.
 ///
 /// [EIP-8070]: https://eips.ethereum.org/EIPS/eip-8070
 #[derive(Debug, Clone, Default)]
@@ -28,7 +28,8 @@ impl CellCustody {
     pub fn get(&self) -> BlobCellMask {
         match self.inner.state.load(Ordering::Relaxed) {
             CELL_CUSTODY_NONE => BlobCellMask::default(),
-            CELL_CUSTODY_FULL | CELL_CUSTODY_LATCHED => BlobCellMask::ALL,
+            CELL_CUSTODY_FULL => BlobCellMask::ALL,
+            CELL_CUSTODY_LATCHED => BlobCellMask::DATA_COLUMNS,
             _ => {
                 let high = self.inner.high.load(Ordering::Relaxed) as u128;
                 let low = self.inner.low.load(Ordering::Relaxed) as u128;
@@ -37,7 +38,7 @@ impl CellCustody {
         }
     }
 
-    /// Updates the blob cell custody bitmap, unless [`Self::latch_full`] was called.
+    /// Updates the blob cell custody bitmap, unless [`Self::latch_data_columns`] was called.
     pub fn set(&self, custody_columns: BlobCellMask) {
         let state = match custody_columns.bits() {
             0 => CELL_CUSTODY_NONE,
@@ -54,10 +55,11 @@ impl CellCustody {
         });
     }
 
-    /// Sets the custody to every column for good, so later [`Self::set`] calls don't change it.
+    /// Sets the custody to the data columns for good, so later [`Self::set`] calls don't change it.
     /// Called once the consensus client asks the node to build a payload, as EIP-8070 has block
-    /// builders fetch every blob transaction in full.
-    pub fn latch_full(&self) {
+    /// builders fetch every blob transaction in full: the data columns hold the blobs, which peers
+    /// serve without computing parity cells.
+    pub fn latch_data_columns(&self) {
         self.inner.state.store(CELL_CUSTODY_LATCHED, Ordering::Relaxed);
     }
 }
@@ -88,10 +90,10 @@ mod tests {
     }
 
     #[test]
-    fn latched_custody_keeps_every_column() {
+    fn latched_custody_keeps_the_data_columns() {
         let custody = CellCustody::default();
-        custody.latch_full();
+        custody.latch_data_columns();
         custody.set(BlobCellMask::from_bits(0b1010));
-        assert_eq!(custody.get(), BlobCellMask::ALL);
+        assert_eq!(custody.get(), BlobCellMask::DATA_COLUMNS);
     }
 }

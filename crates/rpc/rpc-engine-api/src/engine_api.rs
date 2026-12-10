@@ -1114,8 +1114,8 @@ where
 
         if payload_attrs.is_some() {
             // EIP-8070 has a block builder fetch every blob tx in full for good, which a custody of
-            // every column makes the network do.
-            self.inner.cell_custody.latch_full();
+            // the data columns makes the network do.
+            self.inner.cell_custody.latch_data_columns();
         }
         Ok(self.inner.beacon_consensus.fork_choice_updated(state, payload_attrs).await?)
     }
@@ -2837,7 +2837,8 @@ mod tests {
             .expect("forkchoiceUpdatedV4 should succeed");
         assert_eq!(cell_custody.get(), expected_custody_columns);
 
-        // Once asked to build a payload, the node fetches every column, whatever custody follows.
+        // Once asked to build a payload, the node fetches the data columns, whatever custody
+        // follows.
         let payload_attributes = PayloadAttributes {
             timestamp: 1,
             prev_randao: B256::ZERO,
@@ -2861,7 +2862,7 @@ mod tests {
             ))))
             .expect("send valid response");
             api_task.await.unwrap().unwrap();
-            assert_eq!(cell_custody.get(), BlobCellMask::ALL);
+            assert_eq!(cell_custody.get(), BlobCellMask::DATA_COLUMNS);
         }
     }
 
