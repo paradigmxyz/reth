@@ -926,6 +926,7 @@ mod tests {
     use super::*;
     use crate::EthApiBuilder;
     use alloy_consensus::{Header, TxLegacy};
+    use alloy_eips::eip2718::Encodable2718;
     use alloy_genesis::Genesis;
     use alloy_primitives::{bytes, Signature, TxKind};
     use alloy_rpc_types_eth::TransactionRequest;
@@ -944,7 +945,8 @@ mod tests {
         },
         BlockWriter, StageCheckpointWriter,
     };
-    use reth_rpc_eth_types::cache::cache_new_blocks_task;
+    use reth_rpc_eth_types::{cache::cache_new_blocks_task, GasCap};
+    use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
     use reth_transaction_pool::test_utils::testing_pool;
 
     #[reth_concurrency::test]
@@ -1747,10 +1749,6 @@ mod tests {
     /// one above the RPC gas cap. A zero cap disables the check, as it does for calls.
     #[reth_concurrency::test]
     async fn trace_raw_transaction_rejects_gas_above_cap() {
-        use alloy_eips::eip2718::Encodable2718;
-        use reth_rpc_eth_types::GasCap;
-        use reth_testing_utils::generators::{self, generate_key, sign_tx_with_key_pair};
-
         let gas_limit = 100_001;
         let tx = sign_tx_with_key_pair(
             generate_key(&mut generators::rng()),
