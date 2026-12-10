@@ -66,3 +66,7 @@ fuzz = ["reth-concurrency/fuzz", "reth-discv4/fuzz", "reth-net-kbucket/fuzz"]
 [[bench]]
 name = "wire"
 harness = false
+
+[[bench]]
+name = "service"
+harness = false
