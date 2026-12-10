@@ -24,7 +24,7 @@ pub use self::constants::{
     SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE,
 };
 use announcement::TransactionAnnouncement;
-use blob::{fetch_delta_columns, BlobFetcher, MAX_PROVIDERS_PER_TRANSACTION};
+use blob::{fetch_delta_columns, BlobFetcher, MAX_DELTA_PROVIDERS};
 use config::AnnouncementAcceptance;
 pub use config::{
     AnnouncementFilteringPolicy, TransactionFetcherConfig, TransactionIngressPolicy,
@@ -1823,19 +1823,18 @@ where
                 let available = tx.transaction.blob_cell_availability()?.get();
                 (!delta.is_subset_of(available)).then(|| *tx.hash())
             })
-            .collect::<B256Set>();
+            .collect::<Vec<_>>();
         if samples.is_empty() {
             return None
         }
         // A peer's history also holds the hashes we announced to it, so it doesn't tell who holds a
-        // sample. At least 15% of peers fetch a tx in full, so this many reach one 93% of the time.
-        let hashes = samples.iter().copied().collect::<Vec<_>>();
+        // sample, and any eth/72 peer is asked.
         let providers = self
             .peers
             .values()
             .filter(|peer| peer.version >= EthVersion::Eth72)
-            .take(MAX_PROVIDERS_PER_TRANSACTION)
-            .map(|peer| (peer.request_tx.clone(), hashes.clone()))
+            .take(MAX_DELTA_PROVIDERS)
+            .map(|peer| peer.request_tx.clone())
             .collect();
         Some(Box::pin(fetch_delta_columns(self.pool.clone(), delta, samples, providers)))
     }
@@ -3087,7 +3086,7 @@ mod tests {
         // One more peer than the cap, all with the sample in their history, as once we announced
         // it to them.
         let mut rxs = Vec::new();
-        for _ in 0..=MAX_PROVIDERS_PER_TRANSACTION {
+        for _ in 0..=MAX_DELTA_PROVIDERS {
             let peer_id = PeerId::random();
             let (mut peer, rx) = new_mock_session(peer_id, EthVersion::Eth72);
             peer.seen_transactions.insert(hash);
@@ -3103,7 +3102,7 @@ mod tests {
             manager.delta_fetches.is_empty().then_some(())
         })
         .await;
-        assert_eq!(asked, MAX_PROVIDERS_PER_TRANSACTION);
+        assert_eq!(asked, MAX_DELTA_PROVIDERS);
     }
 
     #[reth_concurrency::test]

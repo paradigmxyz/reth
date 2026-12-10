@@ -16,26 +16,31 @@ use reth_transaction_pool::{blobstore::BlobTransactionCellSidecar, TransactionPo
 use tokio::sync::oneshot;
 use tracing::error;
 
+/// Most eth/72 peers asked for the delta columns. At least 15% of peers fetch a transaction in
+/// full, so this many reach one 93% of the time.
+pub(crate) const MAX_DELTA_PROVIDERS: usize = 16;
+
 /// Fetches the `delta` columns of the pooled `samples` from the `providers` in turn, and adds them
-/// to the stored samples once they pass the check. Each provider comes with the samples to ask it
-/// for.
+/// to the stored samples once they pass the check.
 pub(crate) async fn fetch_delta_columns<P, N>(
     pool: P,
     delta: BlobCellMask,
-    mut samples: B256Set,
-    providers: Vec<(PeerRequestSender<PeerRequest<N>>, Vec<B256>)>,
+    samples: Vec<B256>,
+    providers: Vec<PeerRequestSender<PeerRequest<N>>>,
 ) where
     P: TransactionPool + 'static,
     N: NetworkPrimitives,
 {
-    'providers: for (peer, mut seen) in providers {
+    let mut missing = B256Set::from_iter(samples.iter().copied());
+    'providers: for peer in providers {
+        let mut pending = samples.clone();
         loop {
-            seen.retain(|hash| samples.contains(hash));
-            if seen.is_empty() {
+            pending.retain(|hash| missing.contains(hash));
+            if pending.is_empty() {
                 break
             }
-            let batch = seen.len().min(MAX_INDEXED_CELL_HASHES);
-            let hashes = seen[..batch].to_vec();
+            let batch = pending.len().min(MAX_INDEXED_CELL_HASHES);
+            let hashes = pending[..batch].to_vec();
             let (tx, rx) = oneshot::channel();
             let request = GetCells { hashes, cell_mask: delta.to_b128().into() };
             if peer.try_send(PeerRequest::GetCells { request, response: tx }).is_err() {
@@ -52,16 +57,16 @@ pub(crate) async fn fetch_delta_columns<P, N>(
             for SampleCells { hash, columns } in stored {
                 // A short reply has the next peer asked, unless the sample left the pool.
                 if columns.is_none_or(|columns| delta.is_subset_of(columns)) {
-                    completed |= samples.remove(&hash);
+                    completed |= missing.remove(&hash);
                 }
             }
             // A reply cut at the peer's limits has it asked for the rest of the batch, but only
             // once it completed a sample, so a stalling peer can't hold the fetch.
             if !completed {
-                seen.drain(..batch);
+                pending.drain(..batch);
             }
         }
-        if samples.is_empty() {
+        if missing.is_empty() {
             break
         }
     }
@@ -211,13 +216,11 @@ mod tests {
         let (rest, mut rest_rx) = peer();
         let (unused, mut unused_rx) = peer();
         let both = [first, second];
-        let providers = [closed, invalid, silent, short, rest, unused]
-            .map(|peer| (peer, both.to_vec()))
-            .to_vec();
+        let providers = vec![closed, invalid, silent, short, rest, unused];
         let fetch = spawn(fetch_delta_columns::<_, EthNetworkPrimitives>(
             pool.clone(),
             gained,
-            B256Set::from_iter(both),
+            both.to_vec(),
             providers,
         ));
 
@@ -258,12 +261,12 @@ mod tests {
         let gained = BlobCellMask::from_bits(0b11 << 80);
         // It comes after a full batch the peer can't serve, which doesn't stop its first request.
         let unserved = (0..MAX_INDEXED_CELL_HASHES).map(|_| B256::random()).collect::<Vec<_>>();
-        let seen = [unserved.as_slice(), &[hash]].concat();
+        let samples = [unserved.as_slice(), &[hash]].concat();
         let fetch = spawn(fetch_delta_columns::<_, EthNetworkPrimitives>(
             pool.clone(),
             gained,
-            B256Set::from_iter(seen.iter().copied()),
-            vec![(sender, seen)],
+            samples,
+            vec![sender],
         ));
         let response = next_request(&mut rx, &unserved, gained).await;
         response.send(reply(&[], gained, gained)).unwrap();
