@@ -1141,24 +1141,23 @@ impl Service {
             respond(Some(callback), Err(RequestError::TooManyRequests));
             return
         }
-        let target_key = kbucket_key(target);
-        let mut seeds = self
+        // Seeds are all members, whatever their connection state.
+        let seeds = self
             .shared
             .kbuckets
-            .read()
-            .iter_ref()
-            .map(|entry| (entry.node.key.distance(&target_key), entry.node.value.clone()))
+            .write()
+            .closest_values(&kbucket_key(target))
+            .take(QUERY_RESULTS)
+            .map(|closest| closest.value)
             .collect::<Vec<_>>();
+        self.drain_applied_pending(now);
         if seeds.is_empty() {
             respond(Some(callback), Ok(Vec::new()));
             return
         }
-        seeds.sort_unstable_by_key(|(distance, _)| *distance);
-        seeds.truncate(QUERY_RESULTS);
         let id = self.next_query_id;
         self.next_query_id += 1;
-        self.queries
-            .insert(id, Query::new(target, seeds.into_iter().map(|(_, enr)| enr), callback));
+        self.queries.insert(id, Query::new(target, seeds, callback));
         self.query_timeouts.push_back((now + QUERY_TIMEOUT, id));
         if self.query_timeouts.len() > 4 * MAX_QUERIES {
             let queries = &self.queries;
