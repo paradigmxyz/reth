@@ -396,8 +396,8 @@ impl Service {
                 // Fast path: answer on the session we just found, without a second lookup.
                 let local_seq = self.shared.local_enr.read().seq();
                 send_pong(&mut self.outbox, &self.local_id, peer, key.1, request_id, local_seq);
-                let refresh = peer.in_table && peer.enr.as_ref().is_some_and(|e| e.seq() < enr_seq);
-                if refresh {
+                let outdated = peer.enr.as_ref().is_some_and(|e| e.seq() < enr_seq);
+                if outdated && self.table_status(key.0).is_some() {
                     self.refresh_enr(now, key);
                 }
                 return
@@ -563,7 +563,8 @@ impl Service {
                 let local_seq = self.shared.local_enr.read().seq();
                 if let Some(peer) = self.sessions.peek_mut(&key) {
                     send_pong(&mut self.outbox, &self.local_id, peer, key.1, request_id, local_seq);
-                    if peer.in_table && peer.enr.as_ref().is_some_and(|e| e.seq() < enr_seq) {
+                    let outdated = peer.enr.as_ref().is_some_and(|e| e.seq() < enr_seq);
+                    if outdated && self.table_status(key.0).is_some() {
                         self.refresh_enr(now, key);
                     }
                 }
@@ -772,7 +773,7 @@ impl Service {
     fn on_established(&mut self, now: Instant, key: PeerKey) {
         let Some(peer) = self.sessions.peek(&key) else { return };
         let direction = peer.direction;
-        let liveness = (direction == ConnectionDirection::Incoming && !peer.in_table)
+        let liveness = (direction == ConnectionDirection::Incoming)
             .then(|| peer.enr.clone())
             .flatten()
             .filter(|enr| self.ip_mode.get_contactable_addr(enr) == Some(key.1));
@@ -782,24 +783,16 @@ impl Service {
             votes.on_incoming_session(key.1.is_ipv4());
         }
         self.announce(key);
-        if let Some(enr) = liveness {
-            let k = kbucket_key(key.0);
-            let connected = self
-                .shared
-                .kbuckets
-                .read()
-                .get_bucket(&k)
-                .and_then(|bucket| bucket.get(&k))
-                .is_some_and(|node| node.status.is_connected());
-            if !connected {
-                let contact = Contact {
-                    node_id: key.0,
-                    public_key: enr.public_key(),
-                    socket: key.1,
-                    enr: Some(enr),
-                };
-                self.start_request(now, contact, RequestKind::Ping { callback: None });
-            }
+        if let Some(enr) = liveness &&
+            !self.table_status(key.0).is_some_and(|status| status.is_connected())
+        {
+            let contact = Contact {
+                node_id: key.0,
+                public_key: enr.public_key(),
+                socket: key.1,
+                enr: Some(enr),
+            };
+            self.start_request(now, contact, RequestKind::Ping { callback: None });
         }
     }
 
@@ -821,12 +814,12 @@ impl Service {
     }
 
     /// Inserts or marks connected a node that answered our request, if its record advertises
-    /// the socket it answered from.
+    /// the socket it answered from. Nothing to do for a node that is a connected member already.
     fn on_proven(&mut self, now: Instant, key: PeerKey) {
-        let Some(peer) = self.sessions.peek_mut(&key) else { return };
-        if peer.in_table {
+        if self.table_status(key.0).is_some_and(|status| status.is_connected()) {
             return
         }
+        let Some(peer) = self.sessions.peek(&key) else { return };
         let Some(enr) =
             peer.enr.as_ref().filter(|enr| self.ip_mode.get_contactable_addr(enr) == Some(key.1))
         else {
@@ -835,7 +828,6 @@ impl Service {
         if self.shared.bans.read().is_node_banned(&key.0, now) {
             return
         }
-        peer.in_table = true;
         let enr = enr.clone();
         let status = NodeStatus { direction: peer.direction, state: ConnectionState::Connected };
         let result =
@@ -850,21 +842,11 @@ impl Service {
             InsertResult::Updated { promoted_to_connected: true } => {
                 self.schedule_ping(now, key.0);
             }
-            // A full bucket made the node its pending node, or refused it. That includes a node
-            // that is pending already: the table leaves it untouched. Either way the node is not a
-            // member yet, so its next response offers it again.
-            InsertResult::Pending { disconnected } => {
-                if let Some(peer) = self.sessions.peek_mut(&key) {
-                    peer.in_table = false;
-                }
-                // The member the pending node would replace keeps its slot if it answers.
-                self.ping_member(now, &disconnected);
-            }
-            InsertResult::Failed(_) => {
-                if let Some(peer) = self.sessions.peek_mut(&key) {
-                    peer.in_table = false;
-                }
-            }
+            // A full bucket made the node its pending node: the member it would replace keeps its
+            // slot if it answers. A refused node, including one that is pending already, is left
+            // untouched. Either way the node is not a member yet, so its next response offers it
+            // again.
+            InsertResult::Pending { disconnected } => self.ping_member(now, &disconnected),
             _ => {}
         }
         self.drain_applied_pending(now);
@@ -872,9 +854,12 @@ impl Service {
 
     /// Records the external address a PONG reports and updates the local ENR if it wins.
     fn on_vote(&mut self, now: Instant, key: PeerKey, recipient: SocketAddr) {
+        let Some(peer) = self.votes.as_ref().and_then(|_| self.sessions.peek(&key)) else { return };
+        // A PONG on a session the node initiated counts only if the node is a connected member,
+        // i.e. answered from the socket its record advertises.
+        let trusted = peer.direction == ConnectionDirection::Outgoing ||
+            self.table_status(key.0).is_some_and(|status| status.is_connected());
         let Some(votes) = &mut self.votes else { return };
-        let Some(peer) = self.sessions.peek(&key) else { return };
-        let trusted = peer.direction == ConnectionDirection::Outgoing || peer.in_table;
         let Some(winner) =
             votes.insert(now, key.0, recipient, trusted, self.ip_mode == IpMode::DualStack)
         else {
@@ -1262,6 +1247,17 @@ impl Service {
         self.shared.bans.read().is_node_banned(node_id, now)
     }
 
+    /// Returns the routing table status of `node_id`, `None` if it is not a member.
+    fn table_status(&self, node_id: NodeId) -> Option<NodeStatus> {
+        let k = kbucket_key(node_id);
+        self.shared
+            .kbuckets
+            .read()
+            .get_bucket(&k)
+            .and_then(|bucket| bucket.get(&k))
+            .map(|n| n.status)
+    }
+
     fn is_contact_banned(&self, contact: &Contact, now: Instant) -> bool {
         let bans = self.shared.bans.read();
         bans.is_node_banned(&contact.node_id, now) || bans.is_ip_banned(contact.socket.ip(), now)
@@ -1557,8 +1553,6 @@ struct Peer {
     established: bool,
     /// Whether the session event was emitted.
     announced: bool,
-    /// Whether the node was inserted into or marked connected in the table through this session.
-    in_table: bool,
     /// When the session expires.
     expires: Instant,
 }
@@ -1578,7 +1572,6 @@ impl Peer {
             direction,
             established: false,
             announced: false,
-            in_table: false,
             expires: now + SESSION_TIMEOUT,
         }
     }
