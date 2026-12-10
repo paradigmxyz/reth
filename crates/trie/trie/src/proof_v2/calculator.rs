@@ -6,7 +6,7 @@
 //! - Returns proof nodes in depth-first post-order (children before parents).
 //! - Automatically resets after each calculation
 //! - Re-uses cursors across calculations
-//! - Supports generic value types with lazy evaluation
+//! - Encodes leaf values as they are consumed
 
 use super::{iter_sub_trie_targets, node::*, value::*, SubTrieTargets, TRACE_TARGET};
 use crate::{
@@ -18,8 +18,8 @@ use alloy_rlp::Encodable;
 use alloy_trie::{BranchNodeCompact, TrieMask};
 use reth_execution_errors::trie::StateProofError;
 use reth_trie_common::{
-    prefix_set::PrefixSet, BranchNode, BranchNodeMasks, Nibbles, ProofTrieNode, ProofV2Target,
-    RlpNode, TrieNode,
+    prefix_set::PrefixSet, BranchNode, BranchNodeMasks, LeafNodeRef, Nibbles, ProofTrieNode,
+    ProofV2Target, RlpNode, TrieNode,
 };
 use std::{cmp::Ordering, sync::Arc};
 use tracing::{error, instrument, trace};
@@ -39,7 +39,7 @@ const RLP_ENCODE_BUF_SIZE: usize = 1024;
 /// - Automatically resets after each calculation
 /// - Re-uses cursors from one calculation to the next
 #[derive(Debug)]
-pub struct ProofCalculator<TC, HC, VE: LeafValueEncoder> {
+pub struct ProofCalculator<TC, HC> {
     /// Trie cursor for traversing stored branch nodes.
     trie_cursor: TC,
     /// Hashed cursor for iterating over leaf data.
@@ -61,11 +61,12 @@ pub struct ProofCalculator<TC, HC, VE: LeafValueEncoder> {
     ///
     /// Given that keys are consumed in lexicographical order, only the last child on the stack
     /// can still require structural changes (e.g. splitting its short key when inserting a new
-    /// branch). Once a child is finalized, [`Self::commit_last_child`] converts it to a
-    /// [`ProofTrieBranchChild::RlpNode`] if retained for the proof. Unretained children can remain
-    /// unencoded anywhere on the stack until [`Self::pop_branch`], giving deferred encoders more
-    /// time for async work.
-    child_stack: Vec<ProofTrieBranchChild<VE::DeferredEncoder>>,
+    /// branch). [`Self::commit_last_child`] converts finalized leaves and retained children to
+    /// [`ProofTrieBranchChild::RlpNode`]. Unretained branches can remain until
+    /// [`Self::pop_branch`].
+    child_stack: Vec<ProofTrieBranchChild>,
+    /// Reusable buffer holding the RLP value of the leaf at the top of the child stack, if any.
+    leaf_value_buf: Vec<u8>,
     /// Cached branch data pulled from the `trie_cursor`. The calculator will use the cached
     /// [`BranchNodeCompact::hashes`] to skip over the calculation of sub-tries in the overall
     /// trie. The cached hashes cannot be used for any paths which are prefixes of a proof target.
@@ -85,7 +86,7 @@ pub struct ProofCalculator<TC, HC, VE: LeafValueEncoder> {
     prefix_set: PrefixSet,
 }
 
-impl<TC, HC, VE: LeafValueEncoder> ProofCalculator<TC, HC, VE> {
+impl<TC, HC> ProofCalculator<TC, HC> {
     /// Create a new [`ProofCalculator`] instance for calculating account proofs.
     pub fn new(trie_cursor: TC, hashed_cursor: HC) -> Self {
         Self {
@@ -94,6 +95,7 @@ impl<TC, HC, VE: LeafValueEncoder> ProofCalculator<TC, HC, VE> {
             branch_stack: Vec::<_>::with_capacity(64),
             branch_path: Nibbles::new(),
             child_stack: Vec::<_>::with_capacity(64),
+            leaf_value_buf: Vec::new(),
             cached_branch_stack: Vec::<_>::with_capacity(64),
             retained_proofs: Vec::<_>::with_capacity(32),
             rlp_nodes_bufs: Vec::<_>::with_capacity(8),
@@ -117,11 +119,10 @@ impl<TC, HC, VE: LeafValueEncoder> ProofCalculator<TC, HC, VE> {
     }
 }
 
-impl<TC, HC, VE> ProofCalculator<TC, HC, VE>
+impl<TC, HC> ProofCalculator<TC, HC>
 where
     TC: TrieCursor,
     HC: HashedCursor,
-    VE: LeafValueEncoder<Value = HC::Value>,
 {
     /// Takes a re-usable `RlpNode` buffer from the internal free-list, or allocates a new one if
     /// the free-list is empty.
@@ -258,19 +259,13 @@ where
     ///
     /// The caller has already determined via [`Self::should_retain`] that this child is retained.
     /// That decision must not be re-evaluated here, because `should_retain` advances the `targets`
-    /// cursor. Children which are not retained are converted later, in [`Self::pop_branch`].
+    /// cursor.
     fn commit_child(
         &mut self,
         targets: &mut Option<TargetsCursor<'_>>,
         child_path: Nibbles,
-        child: ProofTrieBranchChild<VE::DeferredEncoder>,
+        child: ProofTrieBranchChild,
     ) -> Result<RlpNode, StateProofError> {
-        // An already encoded child only needs an extension if it has been rebased upward.
-        if matches!(&child, ProofTrieBranchChild::RlpNode { .. }) {
-            self.rlp_encode_buf.clear();
-            return child.into_rlp(&mut self.rlp_encode_buf).map(|(node, _)| node)
-        }
-
         trace!(target: TRACE_TARGET, ?child_path, "Retaining child");
 
         // Convert to `ProofTrieNode`, which will be what is retained.
@@ -278,8 +273,11 @@ where
         // If this node is a branch then its `rlp_nodes_buf` will be taken and not returned to the
         // `rlp_nodes_bufs` free-list.
         self.rlp_encode_buf.clear();
-        let (proof_node, branch_node) =
-            child.into_proof_trie_node(child_path, &mut self.rlp_encode_buf)?;
+        let (proof_node, branch_node) = child.into_proof_trie_node(
+            child_path,
+            &mut self.rlp_encode_buf,
+            &self.leaf_value_buf,
+        )?;
 
         // Use the `ProofTrieNode` to encode the `RlpNode`, and then push it onto retained nodes
         // before returning.
@@ -329,9 +327,8 @@ where
             .then(|| self.child_path_at(Self::highest_set_nibble(branch.state_mask)))
     }
 
-    /// If the last child of `child_stack` is retained for the proof, calls [`Self::commit_child`]
-    /// to replace it with a [`ProofTrieBranchChild::RlpNode`]. Otherwise, leaves it unencoded until
-    /// [`Self::pop_branch`].
+    /// Commits a finalized leaf or a child that must be retained for the proof. A leaf must be
+    /// committed before the value buffer can be reused for the next leaf.
     ///
     /// If `child_stack` is empty then this is a no-op.
     ///
@@ -355,38 +352,41 @@ where
         }
 
         let Some(child_path) = self.last_child_path() else { return Ok(()) };
+        let retain = self.should_retain(targets, &child_path, true);
         let child =
             self.child_stack.pop().expect("child_stack can't be empty if there's a child path");
-
-        // Only commit immediately if retained for the proof. Otherwise, defer conversion
-        // to pop_branch() to give DeferredEncoder time for async work.
-        if self.should_retain(targets, &child_path, true) {
-            let (hash_mask_bit, tree_mask_bit) = child.mask_bits();
-            let child_rlp_node = self.commit_child(targets, child_path, child)?;
-            trace!(target: TRACE_TARGET, ?child_rlp_node, "Pushing committed child RlpNode onto stack");
-            self.child_stack.push(ProofTrieBranchChild::RlpNode {
-                node: child_rlp_node,
-                short_key: Nibbles::new(),
-                hash_mask_bit,
-                tree_mask_bit,
-            });
-        } else {
-            trace!(target: TRACE_TARGET, "Pushing uncommitted child onto stack");
-            self.child_stack.push(child);
-        }
+        let (node, (hash_mask_bit, tree_mask_bit)) = match child {
+            child if retain => {
+                let masks = child.mask_bits();
+                (self.commit_child(targets, child_path, child)?, masks)
+            }
+            ProofTrieBranchChild::Leaf { short_key } => {
+                self.rlp_encode_buf.clear();
+                LeafNodeRef::new(&short_key, &self.leaf_value_buf).encode(&mut self.rlp_encode_buf);
+                (RlpNode::from_rlp(&self.rlp_encode_buf), (false, false))
+            }
+            child => {
+                self.child_stack.push(child);
+                return Ok(())
+            }
+        };
+        self.child_stack.push(ProofTrieBranchChild::RlpNode {
+            node,
+            short_key: Nibbles::new(),
+            hash_mask_bit,
+            tree_mask_bit,
+        });
 
         Ok(())
     }
 
-    /// Adds a child at its full path, possibly collapsing an existing branch and/or creating a new
-    /// one depending on the path.
-    fn push_child<'a>(
+    /// Prepares a slot at the full path and returns its key relative to the parent. The caller
+    /// must push the corresponding child before continuing traversal.
+    fn prepare_child<'a>(
         &mut self,
         targets: &mut Option<TargetsCursor<'a>>,
-        mut child: ProofTrieBranchChild<VE::DeferredEncoder>,
-    ) -> Result<(), StateProofError> {
-        let path = *child.short_key();
-
+        path: Nibbles,
+    ) -> Result<Nibbles, StateProofError> {
         loop {
             trace!(
                 target: TRACE_TARGET,
@@ -394,7 +394,7 @@ where
                 branch_stack_len = ?self.branch_stack.len(),
                 branch_path = ?self.branch_path,
                 child_stack_len = ?self.child_stack.len(),
-                "push_child: loop",
+                "prepare_child: loop",
             );
 
             // Get the `state_mask` of the branch currently being built. If there are no branches
@@ -403,8 +403,7 @@ where
             {
                 None if self.child_stack.is_empty() => {
                     // The first child is the root and already has the correct short key.
-                    self.child_stack.push(child);
-                    return Ok(())
+                    return Ok(path)
                 }
                 None => {
                     // Split the existing root child from the new child by their common prefix.
@@ -439,11 +438,7 @@ where
                 }
             };
 
-            // Store the child key relative to its new parent branch.
-            child.trim_short_key_prefix(path.len() - short_key.len());
-
-            // The preceding child is structurally final. Commit it if retained for the proof;
-            // otherwise its encoding can wait until pop_branch.
+            // The preceding child is structurally final and won't need its short key changed.
             self.commit_last_child(targets)?;
 
             let branch = self.branch_stack.last_mut().expect("branch_stack cannot be empty");
@@ -453,9 +448,7 @@ where
             // preceding child's path.
             branch.state_mask.set_bit(nibble);
 
-            // The parent now contains this child at `nibble`.
-            self.child_stack.push(child);
-            return Ok(())
+            return Ok(short_key)
         }
     }
 
@@ -543,8 +536,7 @@ where
             "called",
         );
 
-        // Retain the final child if needed before draining the branch's children. Unretained
-        // children are encoded below.
+        // Finalize the last child before draining. All leaves must already be committed.
         self.commit_last_child(targets)?;
 
         let mut rlp_nodes_buf = self.take_rlp_nodes_buf();
@@ -628,22 +620,12 @@ where
     )]
     fn calculate_key_range<'a>(
         &mut self,
-        value_encoder: &mut VE,
+        value_encoder: &mut impl LeafValueEncoder<Value = HC::Value>,
         targets: &mut Option<TargetsCursor<'a>>,
-        hashed_cursor_state: &mut HashedCursorState<VE::DeferredEncoder>,
+        hashed_cursor_state: &mut HashedCursorState<HC::Value>,
         lower_bound: Nibbles,
         upper_bound: Option<Nibbles>,
     ) -> Result<(), StateProofError> {
-        // A helper closure for mapping entries returned from the `hashed_cursor`, converting the
-        // key to Nibbles and immediately creating the DeferredValueEncoder so that encoding of the
-        // leaf value can begin ASAP.
-        let mut map_hashed_cursor_entry = |(key_b256, val): (B256, _)| {
-            debug_assert_eq!(key_b256.len(), 32);
-            let key = Nibbles::unpack_array(key_b256.as_ref());
-            let val = value_encoder.deferred_encoder(key_b256, val);
-            (key, val)
-        };
-
         // If the cursor hasn't been used, or the last iterated key is prior to this range's key
         // range, then seek forward to at least the first key.
         if hashed_cursor_state.needs_seek_to(&lower_bound) {
@@ -654,10 +636,8 @@ where
             );
 
             let lower_key = B256::right_padding_from(&lower_bound.pack());
-            *hashed_cursor_state = HashedCursorState::seeked(
-                lower_bound,
-                self.hashed_cursor.seek(lower_key)?.map(&mut map_hashed_cursor_entry),
-            );
+            *hashed_cursor_state =
+                HashedCursorState::seeked(lower_bound, self.hashed_cursor.seek(lower_key)?);
         }
 
         // Loop over all keys in the range, pushing each leaf onto the stack.
@@ -665,12 +645,12 @@ where
             .path()
             .is_some_and(|key| upper_bound.is_none_or(|upper_bound| key < &upper_bound))
         {
-            let (key, val) = hashed_cursor_state.take();
-            self.push_child(targets, ProofTrieBranchChild::Leaf { short_key: key, value: val })?;
-            *hashed_cursor_state = HashedCursorState::seeked(
-                key,
-                self.hashed_cursor.next()?.map(&mut map_hashed_cursor_entry),
-            );
+            let (path, key, value) = hashed_cursor_state.take();
+            let short_key = self.prepare_child(targets, path)?;
+            self.leaf_value_buf.clear();
+            value_encoder.encode(key, value, &mut self.leaf_value_buf)?;
+            self.child_stack.push(ProofTrieBranchChild::Leaf { short_key });
+            *hashed_cursor_state = HashedCursorState::seeked(path, self.hashed_cursor.next()?);
         }
 
         trace!(target: TRACE_TARGET, "No further keys within range");
@@ -1114,15 +1094,13 @@ where
                         // naturally materialized at `cached_path` can inherit its masks.
                         let tree_mask_bit = cached_branch.tree_mask.is_bit_set(child_nibble);
                         self.cached_branch_stack.push((cached_path, cached_branch));
-                        self.push_child(
-                            targets,
-                            ProofTrieBranchChild::RlpNode {
-                                node: RlpNode::word_rlp(&hash),
-                                short_key: child_path,
-                                hash_mask_bit: true,
-                                tree_mask_bit,
-                            },
-                        )?;
+                        let short_key = self.prepare_child(targets, child_path)?;
+                        self.child_stack.push(ProofTrieBranchChild::RlpNode {
+                            node: RlpNode::word_rlp(&hash),
+                            short_key,
+                            hash_mask_bit: true,
+                            tree_mask_bit,
+                        });
 
                         if let (Some(targets), Some(probed_targets)) =
                             (targets.as_mut(), probed_targets)
@@ -1208,9 +1186,9 @@ where
     )]
     fn proof_subtrie<'a>(
         &mut self,
-        value_encoder: &mut VE,
+        value_encoder: &mut impl LeafValueEncoder<Value = HC::Value>,
         trie_cursor_state: &mut TrieCursorState,
-        hashed_cursor_state: &mut HashedCursorState<VE::DeferredEncoder>,
+        hashed_cursor_state: &mut HashedCursorState<HC::Value>,
         sub_trie_targets: SubTrieTargets<'a>,
     ) -> Result<(), StateProofError> {
         let traversal_lower_bound = sub_trie_targets.lower_bound;
@@ -1344,7 +1322,11 @@ where
         if sub_trie_targets.parent_prefix.is_none() {
             let (mut root_node, branch_node) = if let Some(root_node) = root_node {
                 self.rlp_encode_buf.clear();
-                root_node.into_proof_trie_node(Nibbles::new(), &mut self.rlp_encode_buf)?
+                root_node.into_proof_trie_node(
+                    Nibbles::new(),
+                    &mut self.rlp_encode_buf,
+                    &self.leaf_value_buf,
+                )?
             } else {
                 (ProofTrieNode::empty(), None)
             };
@@ -1385,8 +1367,11 @@ where
         // Retain the requested child with only the path below its parent edge in the short key.
         root_node.trim_short_key_prefix(child_path_len);
         self.rlp_encode_buf.clear();
-        let (root_node, branch_node) =
-            root_node.into_proof_trie_node(child_path, &mut self.rlp_encode_buf)?;
+        let (root_node, branch_node) = root_node.into_proof_trie_node(
+            child_path,
+            &mut self.rlp_encode_buf,
+            &self.leaf_value_buf,
+        )?;
         if let Some(branch_node) = branch_node &&
             self.should_retain(&mut targets, &branch_node.path, true)
         {
@@ -1403,6 +1388,7 @@ where
         self.branch_stack.clear();
         self.branch_path = Nibbles::new();
         self.child_stack.clear();
+        self.leaf_value_buf.clear();
         self.cached_branch_stack.clear();
         self.retained_proofs.clear();
     }
@@ -1411,7 +1397,7 @@ where
     /// See docs on [`Self::proof`] for expected behavior.
     fn proof_inner(
         &mut self,
-        value_encoder: &mut VE,
+        value_encoder: &mut impl LeafValueEncoder<Value = HC::Value>,
         targets: &mut [ProofV2Target],
     ) -> Result<Vec<ProofTrieNode>, StateProofError> {
         // If there are no targets then nothing could be returned, return early.
@@ -1492,7 +1478,7 @@ where
     #[instrument(target = TRACE_TARGET, level = "trace", skip_all)]
     pub fn proof(
         &mut self,
-        value_encoder: &mut VE,
+        value_encoder: &mut impl LeafValueEncoder<Value = HC::Value>,
         targets: &mut [ProofV2Target],
     ) -> Result<Vec<ProofTrieNode>, StateProofError> {
         self.trie_cursor.reset();
@@ -1531,7 +1517,10 @@ where
     /// node, even for an empty trie, which can be used to compute the root hash via
     /// [`Self::compute_root_hash`].
     #[instrument(target = TRACE_TARGET, level = "trace", skip(self, value_encoder))]
-    pub fn root_node(&mut self, value_encoder: &mut VE) -> Result<ProofTrieNode, StateProofError> {
+    pub fn root_node(
+        &mut self,
+        value_encoder: &mut impl LeafValueEncoder<Value = HC::Value>,
+    ) -> Result<ProofTrieNode, StateProofError> {
         self.trie_cursor.reset();
         self.hashed_cursor.reset();
 
@@ -1565,7 +1554,7 @@ where
 }
 
 /// A proof calculator for storage tries.
-pub type StorageProofCalculator<TC, HC> = ProofCalculator<TC, HC, StorageValueEncoder>;
+pub type StorageProofCalculator<TC, HC> = ProofCalculator<TC, HC>;
 
 impl<TC, HC> StorageProofCalculator<TC, HC>
 where
@@ -1775,7 +1764,7 @@ enum HashedCursorState<V> {
     /// The initial state of the cursor, indicating it's never been seeked.
     Unseeked,
     /// Cursor is seeked to this path and the value has not been used yet.
-    Available(Nibbles, V),
+    Available { path: Nibbles, key: B256, value: V },
     /// Cursor has been exhausted at or after the given path.
     Exhausted(Nibbles),
 }
@@ -1787,14 +1776,18 @@ impl<V> HashedCursorState<V> {
     }
 
     /// Creates a [`Self`] based on an entry returned from the cursor itself.
-    fn seeked(key: Nibbles, entry: Option<(Nibbles, V)>) -> Self {
-        entry.map_or(Self::Exhausted(key), |(path, value)| Self::Available(path, value))
+    fn seeked(path: Nibbles, entry: Option<(B256, V)>) -> Self {
+        entry.map_or(Self::Exhausted(path), |(key, value)| Self::Available {
+            path: Nibbles::unpack_array(key.as_ref()),
+            key,
+            value,
+        })
     }
 
     /// Returns the path the cursor is seeked to, or None if it's unseeked or exhausted.
     const fn path(&self) -> Option<&Nibbles> {
         match self {
-            Self::Available(path, _) => Some(path),
+            Self::Available { path, .. } => Some(path),
             Self::Unseeked | Self::Exhausted(_) => None,
         }
     }
@@ -1803,7 +1796,7 @@ impl<V> HashedCursorState<V> {
     fn needs_seek_to(&self, key: &Nibbles) -> bool {
         match self {
             Self::Unseeked => true,
-            Self::Available(path, _) => path < key,
+            Self::Available { path, .. } => path < key,
             Self::Exhausted(exhausted_at) => exhausted_at > key,
         }
     }
@@ -1812,15 +1805,15 @@ impl<V> HashedCursorState<V> {
     fn needs_reset_before_seek(&self, key: &Nibbles) -> bool {
         match self {
             Self::Unseeked => false,
-            Self::Available(path, _) => path > key,
+            Self::Available { path, .. } => path > key,
             Self::Exhausted(exhausted_at) => exhausted_at >= key,
         }
     }
 
     /// Takes the path and value from a [`Self::Available`]. Panics if not [`Self::Available`].
-    fn take(&mut self) -> (Nibbles, V) {
+    fn take(&mut self) -> (Nibbles, B256, V) {
         match core::mem::replace(self, Self::Unseeked) {
-            Self::Available(path, value) => (path, value),
+            Self::Available { path, key, value } => (path, key, value),
             _ => panic!("take called on non-Available hashed cursor state"),
         }
     }
@@ -2034,66 +2027,62 @@ mod tests {
         }
     }
 
-    /// Tests that `clear_computation_state` properly resets internal stacks, allowing a
-    /// `StorageProofCalculator` to be reused after a mid-computation error left stale state.
-    /// Before the fix, stale data in `branch_stack`, `child_stack`, and `branch_path`
-    /// could cause a `usize` underflow panic in `pop_branch`.
     #[reth_concurrency::test]
-    fn test_proof_calculator_reuse_after_error() {
-        reth_tracing::init_test_tracing();
+    fn test_proof_calculator_reuse_after_encoder_error() {
+        struct FailAt(B256);
 
-        let slots = [
-            B256::right_padding_from(&[0x10]),
-            B256::right_padding_from(&[0x20]),
-            B256::right_padding_from(&[0x30]),
-            B256::right_padding_from(&[0x40]),
-        ];
-        let storage: BTreeMap<B256, U256> =
-            slots.iter().map(|&s| (s, U256::from(100u64))).collect();
+        impl LeafValueEncoder for FailAt {
+            type Value = U256;
 
-        let harness = ProofTestHarness::new(storage);
+            fn encode(
+                &mut self,
+                key: B256,
+                value: U256,
+                buf: &mut Vec<u8>,
+            ) -> Result<(), StateProofError> {
+                value.encode(buf);
+                if key == self.0 {
+                    return Err(StateProofError::TrieInconsistency("test encoder failure".into()))
+                }
+                Ok(())
+            }
+        }
 
-        let trie_cursor_factory = harness.trie_cursor_factory();
-        let hashed_cursor_factory = harness.hashed_cursor_factory();
-
+        let slots = [0x10, 0x20, 0x30].map(B256::repeat_byte);
+        let harness = ProofTestHarness::new(BTreeMap::from([
+            (slots[0], U256::ONE),
+            (slots[1], U256::from(100)),
+            (slots[2], U256::MAX),
+        ]));
         let hashed_address = harness.hashed_address();
-        let trie_cursor = trie_cursor_factory.storage_trie_cursor(hashed_address).unwrap();
-        let hashed_cursor = hashed_cursor_factory.hashed_storage_cursor(hashed_address).unwrap();
-        let mut proof_calculator = StorageProofCalculator::new_storage(trie_cursor, hashed_cursor);
+        let factory = harness.hashed_cursor_factory();
+        let cursor = factory.hashed_storage_cursor(hashed_address).unwrap();
+        let mut calculator = ProofCalculator::new(NoopStorageTrieCursor::default(), cursor);
+        let mut encoder = FailAt(slots[1]);
 
-        // Simulate stale state left by a mid-computation error: push fake entries onto internal
-        // stacks and set a non-empty branch_path.
-        proof_calculator
-            .branch_stack
-            .push(ProofTrieBranch { ext_len: 2, state_mask: TrieMask::new(0b1111) });
-        proof_calculator
-            .branch_stack
-            .push(ProofTrieBranch { ext_len: 0, state_mask: TrieMask::new(0b11) });
-        proof_calculator.child_stack.push(ProofTrieBranchChild::RlpNode {
-            node: RlpNode::word_rlp(&B256::ZERO),
-            short_key: Nibbles::new(),
-            hash_mask_bit: false,
-            tree_mask_bit: false,
-        });
-        proof_calculator.branch_path = Nibbles::from_nibbles([0x1, 0x2, 0x3]);
+        // The second leaf is read as lookahead, but is not encoded for the first root child.
+        let mut partial = [ProofV2Target::new(slots[0]).with_parent(ProofV2TargetParent::new(0))];
+        assert_eq!(calculator.proof(&mut encoder, &mut partial).unwrap().len(), 1);
+        assert_eq!(
+            factory.visited_storage_keys(hashed_address).last().unwrap().visited_key,
+            Some(slots[1])
+        );
 
-        // clear_computation_state should reset everything so a subsequent call works.
-        proof_calculator.clear_computation_state();
+        // When the second leaf is consumed, encoding fails before the cursor reads the third.
+        factory.visited_storage_keys(hashed_address).clear();
+        let mut targets = slots.map(ProofV2Target::new);
+        assert_matches::assert_matches!(
+            calculator.proof(&mut encoder, &mut targets),
+            Err(StateProofError::TrieInconsistency(message)) if message == "test encoder failure"
+        );
+        assert_eq!(
+            factory.visited_storage_keys(hashed_address).last().unwrap().visited_key,
+            Some(slots[1])
+        );
 
-        let mut sorted_slots = slots.to_vec();
-        sorted_slots.sort();
-        let mut targets: Vec<ProofV2Target> =
-            sorted_slots.iter().copied().map(ProofV2Target::new).collect();
-
-        let result = proof_calculator.storage_proof(hashed_address, &mut targets).unwrap();
-
-        // Compare against a fresh calculator to verify correctness.
-        let trie_cursor = trie_cursor_factory.storage_trie_cursor(hashed_address).unwrap();
-        let hashed_cursor = hashed_cursor_factory.hashed_storage_cursor(hashed_address).unwrap();
-        let mut fresh_calculator = StorageProofCalculator::new_storage(trie_cursor, hashed_cursor);
-        let fresh_result = fresh_calculator.storage_proof(hashed_address, &mut targets).unwrap();
-
-        similar_asserts::assert_eq!(fresh_result, result);
+        // The same calculator can still return the correct proof after that partial write.
+        let proof = calculator.proof(&mut StorageValueEncoder, &mut targets).unwrap();
+        assert_eq!(calculator.compute_root_hash(&proof).unwrap(), Some(harness.original_root()));
     }
 
     #[reth_concurrency::test]
