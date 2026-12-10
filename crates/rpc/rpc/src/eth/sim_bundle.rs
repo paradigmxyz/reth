@@ -711,6 +711,18 @@ mod tests {
                 assert!(err.message().contains("invalid inclusion"), "{err}");
             }
         }
+
+        // The RPC rejects the first item past the budget before alloy decodes the body, which
+        // would otherwise fail on the empty item.
+        let body = [r#"{"tx":"0x00","canRevert":false}"#; MAX_BUNDLE_BODY_SIZE].join(",");
+        let request = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"mev_simBundle","params":[{{"version":"v0.1","inclusion":{{"block":"0x1"}},"body":[{body},{{}}]}},{{}}]}}"#
+        );
+        let (response, _) = api.into_rpc().raw_json_request(&request, 1).await.unwrap();
+        assert_eq!(
+            response,
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"bundle item count exceeds limit 50 at line 1 column 1654"}}"#
+        );
     }
 
     fn create_test_bundle(tx_bytes: Vec<Bytes>) -> MevSendBundle {
