@@ -1790,11 +1790,8 @@ where
     // Fetches the delta columns for pooled samples when the custody set expands, one fetch at
     // a time. A change during a fetch waits for it.
     fn poll_custody_expansion(&mut self, cx: &mut Context<'_>) {
-        let cell_custody = reth_network_api::NetworkInfo::cell_custody(&self.network).clone();
-        // Registered before reading, so a change after the read still wakes the manager.
-        cell_custody.register(cx.waker());
         loop {
-            let custody = cell_custody.get();
+            let custody = reth_network_api::NetworkInfo::cell_custody(&self.network).get();
             if self.delta_fetches.is_empty() && custody != self.sampled_custody {
                 // A contracted set has no delta, and keeps the cells already held.
                 let delta = custody.difference(self.sampled_custody);

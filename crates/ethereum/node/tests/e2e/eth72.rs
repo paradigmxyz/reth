@@ -180,6 +180,8 @@ async fn blob_fetch_probability_controls_what_peers_can_serve() -> eyre::Result<
     // Expanding the sampler's custody fetches the delta column from its peers, so it then serves
     // it too.
     sampler.inner.network.cell_custody().set(CUSTODY.union(outside_custody));
+    // The manager reads the custody when polled, which a command makes it do.
+    sampler.inner.network.transactions_handle().await.unwrap().get_active_peers().await?;
     poll_until("the delta column stored", || async {
         let sample = sampler_store.get_cell_sidecar(hash)?;
         Ok(sample.filter(|sample| outside_custody.is_subset_of(sample.mask())).map(|_| ()))
