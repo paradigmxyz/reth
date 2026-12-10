@@ -7,10 +7,9 @@
 //! Hence it is expected that the primary protocol is "eth" and the additional protocols are
 //! "dependent satellite" protocols.
 //!
-//! `snap/2` is deliberately not routed through the satellite. Only the dedicated
-//! [`EthSnapStream`](crate::EthSnapStream) serves it, and the network stack is moving away from the
-//! satellite design instead of extending it, see <https://github.com/paradigmxyz/reth/pull/25752>.
-//! The network therefore rejects built-in `snap/2` combined with other `RLPx` subprotocols.
+//! `snap/2` itself never runs here. Only [`EthSnapStream`](crate::EthSnapStream) serves it, on
+//! connections that share exactly `eth` and `snap/2`, so the network rejects built-in `snap/2`
+//! together with custom subprotocols. See <https://github.com/paradigmxyz/reth/pull/25752>.
 
 use std::{
     collections::VecDeque,
