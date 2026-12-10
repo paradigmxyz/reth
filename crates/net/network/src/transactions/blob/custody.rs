@@ -8,7 +8,7 @@
 
 use super::fetcher::REQUEST_TIMEOUT;
 use alloy_eips::{eip4844::env_settings::EnvKzgSettings, eip7594::BlobCellMask};
-use alloy_primitives::{map::B256Set, B256};
+use alloy_primitives::{map::B256Map, B256};
 use reth_concurrency::_async::{spawn_blocking, time::timeout};
 use reth_eth_wire::{cells::MAX_INDEXED_CELL_HASHES, Cells, GetCells, NetworkPrimitives};
 use reth_network_api::{PeerRequest, PeerRequestSender};
@@ -20,49 +20,68 @@ use tracing::error;
 /// full, so this many reach one 93% of the time.
 pub(crate) const MAX_DELTA_PROVIDERS: usize = 16;
 
-/// Fetches the `delta` columns of the pooled `samples` from the `providers` in turn, and adds them
-/// to the stored samples once they pass the check.
+/// Fetches the columns each pooled sample of `samples` lacks from the `providers` in turn, and
+/// adds them to the stored samples once they pass the check.
 pub(crate) async fn fetch_delta_columns<P, N>(
     pool: P,
-    delta: BlobCellMask,
-    samples: Vec<B256>,
+    samples: Vec<(B256, BlobCellMask)>,
     providers: Vec<PeerRequestSender<PeerRequest<N>>>,
 ) where
     P: TransactionPool + 'static,
     N: NetworkPrimitives,
 {
-    let mut missing = B256Set::from_iter(samples.iter().copied());
+    let order = samples.iter().map(|(hash, _)| *hash).collect::<Vec<_>>();
+    let mut missing = B256Map::from_iter(samples);
     'providers: for peer in providers {
-        let mut pending = samples.clone();
+        let mut pending = order.clone();
         loop {
-            pending.retain(|hash| missing.contains(hash));
+            pending.retain(|hash| missing.contains_key(hash));
             if pending.is_empty() {
                 break
             }
             let batch = pending.len().min(MAX_INDEXED_CELL_HASHES);
             let hashes = pending[..batch].to_vec();
+            // Data columns are asked first, so a peer out of parity budget still serves them.
+            let masks = hashes
+                .iter()
+                .map(|hash| {
+                    let data = missing[hash].intersection(BlobCellMask::DATA_COLUMNS);
+                    if data.count() > 0 { data } else { missing[hash] }.to_b128()
+                })
+                .collect();
+            let request = match GetCells::from_masks(hashes, masks) {
+                Ok(request) => request,
+                Err(err) => {
+                    error!(target: "net::tx", %err, "building a delta columns request failed");
+                    return
+                }
+            };
             let (tx, rx) = oneshot::channel();
-            let request = GetCells { hashes, cell_mask: delta.to_b128().into() };
             if peer.try_send(PeerRequest::GetCells { request, response: tx }).is_err() {
                 continue 'providers
             }
             let Ok(Ok(Ok(reply))) = timeout(REQUEST_TIMEOUT, rx).await else { continue 'providers };
             let pool = pool.clone();
             let stored = spawn_blocking(move || SampleCells::store(&pool, reply));
-            let mut completed = false;
+            let mut progressed = false;
             let stored = stored.await.unwrap_or_else(|err| {
                 error!(target: "net::tx", %err, "checking delta columns failed");
                 Vec::new()
             });
             for SampleCells { hash, columns } in stored {
-                // A short reply has the next peer asked, unless the sample left the pool.
-                if columns.is_none_or(|columns| delta.is_subset_of(columns)) {
-                    completed |= missing.remove(&hash);
+                let Some(lacking) = missing.get_mut(&hash) else { continue };
+                // A sample that left the pool needs nothing more.
+                let rest = columns
+                    .map_or_else(BlobCellMask::default, |columns| lacking.difference(columns));
+                progressed |= rest != *lacking;
+                *lacking = rest;
+                if rest.count() == 0 {
+                    missing.remove(&hash);
                 }
             }
-            // A reply cut at the peer's limits has it asked for the rest of the batch, but only
-            // once it completed a sample, so a stalling peer can't hold the fetch.
-            if !completed {
+            // A peer that brought new columns is asked for the rest of the batch, so a stalling
+            // peer can't hold the fetch.
+            if !progressed {
                 pending.drain(..batch);
             }
         }
@@ -171,11 +190,10 @@ mod tests {
         (PeerRequestSender::new(PeerId::random(), tx), rx)
     }
 
-    // Waits for the next `GetCells` request of `rx`, expecting it to ask for `mask` of `hashes`.
+    // Waits for the next `GetCells` request of `rx`, expecting it to ask for each sample's mask.
     async fn next_request(
         rx: &mut mpsc::Receiver<PeerRequest>,
-        hashes: &[B256],
-        mask: BlobCellMask,
+        samples: &[(B256, BlobCellMask)],
     ) -> oneshot::Sender<RequestResult<Cells>> {
         // Bounded, so a fetch that stops waiting for its peers fails here.
         let Ok(Some(PeerRequest::GetCells { request, response })) =
@@ -183,8 +201,13 @@ mod tests {
         else {
             panic!("expected a GetCells request")
         };
-        assert_eq!(request.hashes, hashes);
-        assert_eq!(request.cell_mask(0).unwrap(), mask);
+        let asked = request
+            .hashes
+            .iter()
+            .enumerate()
+            .map(|(index, hash)| (*hash, request.cell_mask(index).unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(asked, samples);
         response
     }
 
@@ -215,29 +238,30 @@ mod tests {
         let (short, mut short_rx) = peer();
         let (rest, mut rest_rx) = peer();
         let (unused, mut unused_rx) = peer();
-        let both = [first, second];
+        let high = gained.difference(low);
+        // Each sample is asked for the columns it lacks.
+        let both = [(first, high), (second, gained)];
         let providers = vec![closed, invalid, silent, short, rest, unused];
         let fetch = spawn(fetch_delta_columns::<_, EthNetworkPrimitives>(
             pool.clone(),
-            gained,
             both.to_vec(),
             providers,
         ));
 
-        // Both samples share each request. A closed peer, a reply naming one sample with cells
-        // failing the check and a peer that doesn't answer have the next peer asked, and so does
-        // a short reply, even one bringing only a column the sample has.
+        // A closed peer, a reply naming one sample with cells failing the check and a peer that
+        // doesn't answer have the next peer asked, and so does a reply bringing only a column the
+        // sample has.
         let samples = [(first, &first_cells), (second, &second_cells)];
-        let response = next_request(&mut invalid_rx, &both, gained).await;
+        let response = next_request(&mut invalid_rx, &both).await;
         response.send(reply(&samples[..1], gained, BlobCellMask::from_bits(0b11))).unwrap();
-        let _unanswered = next_request(&mut silent_rx, &both, gained).await;
+        let _unanswered = next_request(&mut silent_rx, &both).await;
         assert!(matches!(invalid_rx.try_recv(), Err(TryRecvError::Disconnected)));
-        let response = next_request(&mut short_rx, &both, gained).await;
-        response.send(reply(&samples, low, low)).unwrap();
+        let response = next_request(&mut short_rx, &both).await;
+        response.send(reply(&samples[..1], low, low)).unwrap();
         // A reply cut at the peer's limits has the same peer asked for the rest.
-        let response = next_request(&mut rest_rx, &both, gained).await;
-        response.send(reply(&samples[..1], gained, gained)).unwrap();
-        let response = next_request(&mut rest_rx, &[second], gained).await;
+        let response = next_request(&mut rest_rx, &both).await;
+        response.send(reply(&samples[..1], high, high)).unwrap();
+        let response = next_request(&mut rest_rx, &[(second, gained)]).await;
         response.send(reply(&samples[1..], gained, gained)).unwrap();
         fetch.await.unwrap();
 
@@ -260,17 +284,17 @@ mod tests {
         let (sender, mut rx) = peer();
         let gained = BlobCellMask::from_bits(0b11 << 80);
         // It comes after a full batch the peer can't serve, which doesn't stop its first request.
-        let unserved = (0..MAX_INDEXED_CELL_HASHES).map(|_| B256::random()).collect::<Vec<_>>();
-        let samples = [unserved.as_slice(), &[hash]].concat();
+        let unserved =
+            (0..MAX_INDEXED_CELL_HASHES).map(|_| (B256::random(), gained)).collect::<Vec<_>>();
+        let samples = [unserved.as_slice(), &[(hash, gained)]].concat();
         let fetch = spawn(fetch_delta_columns::<_, EthNetworkPrimitives>(
             pool.clone(),
-            gained,
             samples,
             vec![sender],
         ));
-        let response = next_request(&mut rx, &unserved, gained).await;
+        let response = next_request(&mut rx, &unserved).await;
         response.send(reply(&[], gained, gained)).unwrap();
-        let response = next_request(&mut rx, &[hash], gained).await;
+        let response = next_request(&mut rx, &[(hash, gained)]).await;
         response.send(reply(&[(hash, &cells)], gained, gained)).unwrap();
         fetch.await.unwrap();
         assert_eq!(pool.blob_store().get_cell_sidecar(hash).unwrap().unwrap().mask(), kept);

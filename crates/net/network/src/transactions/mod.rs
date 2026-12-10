@@ -94,6 +94,7 @@ use reth_transaction_pool::{
     PropagatedTransactions, TransactionPool, ValidPoolTransaction,
 };
 use std::{
+    mem,
     pin::Pin,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -377,9 +378,11 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     /// Fetches the delta columns of an expanded custody set for samples already in the pool, one
     /// at a time so two merges into a stored sample can't overwrite each other.
     delta_fetches: FuturesUnordered<Pin<Box<dyn Future<Output = ()> + Send>>>,
-    /// Columns of the samples being imported, checked against the custody once the pool holds
-    /// them, since the backfill only sees pooled samples.
-    importing_samples: B256Map<BlobCellMask>,
+    /// Samples being imported, checked against the custody once the pool holds them, since the
+    /// backfill only sees pooled samples.
+    importing_samples: B256Set,
+    /// Imported samples the next backfill checks, without scanning the pool.
+    imported_samples: Vec<TxHash>,
     /// All currently pending transactions grouped by peers.
     ///
     /// This way we can track incoming transactions and prevent multiple pool imports for the same
@@ -517,6 +520,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             sampled_custody,
             delta_fetches: Default::default(),
             importing_samples: Default::default(),
+            imported_samples: Default::default(),
             transactions_by_peers: Default::default(),
             announcement_hashes: B256Set::default(),
             pool_imports: Default::default(),
@@ -632,14 +636,9 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
     /// Clear the transaction
     fn on_good_import(&mut self, hash: TxHash) {
         self.transactions_by_peers.remove(&hash);
-        // A sample lacking the custody once pooled has the backfill run again, as a change while it
-        // was imported missed it.
-        if let Some(available) = self.importing_samples.remove(&hash) &&
-            !reth_network_api::NetworkInfo::cell_custody(&self.network)
-                .get()
-                .is_subset_of(available)
-        {
-            self.sampled_custody = BlobCellMask::default();
+        // A custody change while a sample was imported missed it, so the next backfill checks it.
+        if self.importing_samples.remove(&hash) {
+            self.imported_samples.push(hash);
         }
         // An imported blob transaction no longer needs the cells eth/72 peers announced.
         self.blob_fetcher.remove(&hash);
@@ -1741,8 +1740,8 @@ where
             // `import_transactions`, so each import keeps its own peer.
             if let Entry::Vacant(entry) = self.transactions_by_peers.entry(*tx.hash()) {
                 entry.insert(smallvec::smallvec![peer_id]);
-                if let Some(available) = tx.blob_cell_availability() {
-                    self.importing_samples.insert(*tx.hash(), available.get());
+                if tx.blob_cell_availability().is_some() {
+                    self.importing_samples.insert(*tx.hash());
                 }
                 // Only a transaction whose previous nonce isn't pooled yet can hit a nonce gap.
                 let (sender, nonce) = (tx.sender(), tx.nonce());
@@ -1804,44 +1803,48 @@ where
         ));
     }
 
-    // Fetches the custody columns pooled samples lack when the custody set changes, one fetch at
-    // a time. A change during a fetch waits for it.
+    // Fetches the custody columns pooled samples lack when the custody set changes, and those of
+    // samples imported since, one fetch at a time. A change during a fetch waits for it.
     fn poll_custody_expansion(&mut self, cx: &mut Context<'_>) {
         loop {
-            let custody = reth_network_api::NetworkInfo::cell_custody(&self.network).get();
-            if self.delta_fetches.is_empty() && custody != self.sampled_custody {
-                self.delta_fetches.extend(self.sample_delta_columns(custody));
-                self.sampled_custody = custody;
+            if self.delta_fetches.is_empty() {
+                let custody = reth_network_api::NetworkInfo::cell_custody(&self.network).get();
+                // A change checks the whole pool, which holds the imported samples too.
+                let fetch = if custody != self.sampled_custody {
+                    self.sampled_custody = custody;
+                    self.imported_samples.clear();
+                    let all = self.pool.all_transactions();
+                    self.sample_delta_columns(custody, all.pending.into_iter().chain(all.queued))
+                } else if !self.imported_samples.is_empty() {
+                    let imported = self.pool.get_all(mem::take(&mut self.imported_samples));
+                    self.sample_delta_columns(custody, imported)
+                } else {
+                    None
+                };
+                self.delta_fetches.extend(fetch);
             }
             let Poll::Ready(Some(())) = self.delta_fetches.poll_next_unpin(cx) else { return };
         }
     }
 
-    // Returns a fetch of the `custody` columns pooled samples lack, from a few eth/72 peers, or
+    // Returns a fetch of the `custody` columns the `txs` samples lack, from a few eth/72 peers, or
     // `None` if every sample holds them. Samples are checked against what they hold rather than the
     // last custody, so the columns an earlier fetch missed are asked again.
     fn sample_delta_columns(
         &self,
         custody: BlobCellMask,
+        txs: impl IntoIterator<Item = Arc<ValidPoolTransaction<Pool::Transaction>>>,
     ) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
-        // The custody columns every lacking sample already holds, which no request asks for.
-        let mut held = custody;
-        let samples = self
-            .pool
-            .all_transactions()
-            .iter()
+        let samples = txs
+            .into_iter()
             .filter_map(|tx| {
-                let available = tx.transaction.blob_cell_availability()?.get();
-                (!custody.is_subset_of(available)).then(|| {
-                    held = held.intersection(available);
-                    *tx.hash()
-                })
+                let missing = custody.difference(tx.transaction.blob_cell_availability()?.get());
+                (missing.count() > 0).then(|| (*tx.hash(), missing))
             })
             .collect::<Vec<_>>();
         if samples.is_empty() {
             return None
         }
-        let delta = custody.difference(held);
         // A peer's history also holds the hashes we announced to it, so it doesn't tell who holds a
         // sample, and any eth/72 peer is asked.
         let providers = self
@@ -1851,7 +1854,7 @@ where
             .take(MAX_DELTA_PROVIDERS)
             .map(|peer| peer.request_tx.clone())
             .collect();
-        Some(Box::pin(fetch_delta_columns(self.pool.clone(), delta, samples, providers)))
+        Some(Box::pin(fetch_delta_columns(self.pool.clone(), samples, providers)))
     }
 }
 
@@ -1959,9 +1962,6 @@ where
         for (peer_id, tx) in this.blob_fetcher.poll_refetches(cx) {
             this.transaction_fetcher.on_announcement(peer_id, [tx]);
         }
-        // Pooled samples fetch the delta columns of an expanded custody set, as EIP-8070 requires.
-        this.poll_custody_expansion(cx);
-
         // Remember whether response polling stopped at capacity so imports completing below
         // can trigger another poll even if the waiting response has not registered a waker yet.
         let fetcher_paused_at_capacity = !this.has_capacity_for_pending_pool_imports();
@@ -1975,6 +1975,10 @@ where
             this.pool_imports.poll_next_unpin(cx),
             |batch_results| this.on_batch_import_result(batch_results)
         );
+
+        // Pooled samples fetch the custody columns they lack, as EIP-8070 requires. Polled after
+        // imports, so a sample imported now is checked without waiting for another wake.
+        this.poll_custody_expansion(cx);
 
         // Advances new __pending__ transactions, transactions that were successfully inserted into
         // pending set in pool (are valid), and propagates them (inform peers which
@@ -3012,10 +3016,13 @@ mod tests {
         manager.peers.insert(peer_id, peer);
         // Both samples have the same blobs, so their cells are the same.
         let (_, cells) = blob_tx_without_blobs(1);
-        let reply = |hashes: &[B256], mask: BlobCellMask| Cells {
-            hashes: hashes.to_vec(),
-            cells: hashes.iter().map(|_| cells.matching_cells(mask).unwrap()).collect(),
-            cell_mask: mask.to_b128().into(),
+        // Answers the first `count` samples of `request` with the columns asked for each.
+        let reply = |request: &GetCells, count: usize| Cells {
+            hashes: request.hashes[..count].to_vec(),
+            cells: (0..count)
+                .map(|index| cells.matching_cells(request.cell_mask(index).unwrap()).unwrap())
+                .collect(),
+            cell_mask: request.cell_mask.clone(),
         };
         let sample = BlobTransactionCellSidecar::new(
             cells.commitments().to_vec(),
@@ -3051,22 +3058,26 @@ mod tests {
         let _ = manager.poll_unpin(&mut cx);
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
         // Only the first sample gets the gained columns, and the peer then drops the second.
-        response.send(Ok(reply(&request.hashes[..1], gained))).unwrap();
+        response.send(Ok(reply(&request, 1))).unwrap();
         let PeerRequest::GetCells { request, .. } =
             poll_until(&mut manager, |_| rx.try_recv().ok()).await
         else {
             panic!("expected a GetCells request")
         };
-        assert_eq!(request.hashes.len(), 1);
-        // The later gain asks again for the gained columns the second sample missed.
+        let second = request.hashes[0];
+        // The later gain asks each sample for its own gap, with the gained columns the second
+        // sample missed.
         let PeerRequest::GetCells { request, response } =
             poll_until(&mut manager, |_| rx.try_recv().ok()).await
         else {
             panic!("expected a GetCells request")
         };
         assert_eq!(B256Set::from_iter(request.hashes.clone()), both);
-        assert_eq!(request.cell_mask(0).unwrap(), gained.union(later));
-        response.send(Ok(reply(&request.hashes, gained.union(later)))).unwrap();
+        for (index, hash) in request.hashes.iter().enumerate() {
+            let lacking = if *hash == second { gained.union(later) } else { later };
+            assert_eq!(request.cell_mask(index).unwrap(), lacking);
+        }
+        response.send(Ok(reply(&request, request.hashes.len()))).unwrap();
         let columns = custody.union(gained).union(later);
         for &hash in &both {
             let stored = poll_until(&mut manager, |manager| {
@@ -3084,19 +3095,22 @@ mod tests {
         let _ = manager.poll_unpin(&mut cx);
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
 
-        // A sample fetched under the first custody and imported since is asked for the rest.
-        let (mut tx, _) = blob_tx_without_blobs_at(1, 2);
+        // A sample fetched under the first custody and imported since is asked for its own gap
+        // in the poll that imports it, data columns first. Other pooled samples aren't asked again.
+        let (mut stale, _) = blob_tx_without_blobs_at(1, 2);
+        assert!(stale.set_blob_sidecar(PooledBlobSidecar::from_cells(sample.clone())));
+        manager.pool.add_external_transaction(stale).await.unwrap();
+        let (mut tx, _) = blob_tx_without_blobs_at(1, 3);
         let late = *tx.hash();
         assert!(tx.set_blob_sidecar(PooledBlobSidecar::from_cells(sample.clone())));
         manager.pool.blob_store().insert_cells(late, sample).unwrap();
         manager.import_verified_blob_transactions(vec![(peer_id, tx)]);
-        let PeerRequest::GetCells { request, .. } =
-            poll_until(&mut manager, |_| rx.try_recv().ok()).await
-        else {
+        let _ = manager.poll_unpin(&mut cx);
+        let Ok(PeerRequest::GetCells { request, .. }) = rx.try_recv() else {
             panic!("expected a GetCells request")
         };
         assert_eq!(request.hashes, [late]);
-        assert_eq!(request.cell_mask(0).unwrap(), current.difference(custody));
+        assert_eq!(request.cell_mask(0).unwrap(), BlobCellMask::ALL.first(1));
     }
 
     #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
