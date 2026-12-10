@@ -338,8 +338,7 @@ where
 
     /// Adds an additional protocol handler to the peer.
     ///
-    /// Returns [`NetworkError::SnapWithSubprotocols`] without adding the protocol if built-in
-    /// `snap/2` is enabled.
+    /// Fails like [`NetworkProtocols::add_rlpx_sub_protocol`](crate::NetworkProtocols::add_rlpx_sub_protocol).
     pub fn add_rlpx_sub_protocol(
         &mut self,
         protocol: impl IntoRlpxSubProtocol,

@@ -59,8 +59,7 @@ pub trait RethNetworkConfig {
     /// If both peers share the same protocol, the corresponding handler will be included alongside
     /// the `eth` protocol.
     ///
-    /// Returns [`NetworkError::SnapWithSubprotocols`] without adding the protocol if built-in
-    /// `snap/2` is enabled.
+    /// Fails like [`NetworkProtocols::add_rlpx_sub_protocol`](reth_network::NetworkProtocols::add_rlpx_sub_protocol).
     ///
     /// See also [`ProtocolHandler`](reth_network::protocol::ProtocolHandler)
     fn add_rlpx_sub_protocol(
