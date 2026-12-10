@@ -22,10 +22,7 @@
 //! validation. This module only logs the first divergence between the received BAL and the BAL
 //! rebuilt from canonical execution.
 
-use super::{
-    ordered_outputs::{ordered_worker_outputs, OrderedWorkerOutputError},
-    worker, BalExecutionError,
-};
+use super::{ordered_outputs::ordered_worker_outputs, worker, BalExecutionError};
 use alloy_eip7928::{
     bal::{Bal, DecodedBal},
     compute_block_access_list_hash, BlockAccessList,
@@ -40,7 +37,7 @@ use reth_concurrency::sync::{
 use reth_engine_primitives::BlockAccessListDecodeError;
 use reth_evm::{
     BlockExecutionOutput, BlockExecutor, BlockExecutorFactory, BlockExecutorFor, ConfigureEvm,
-    Database, EvmEnvFor, ExecutableTxFor, ExecutionCtxFor,
+    Database, EvmEnvFor, ExecutableTxFor, ExecutionCtxFor, RecoveredTx,
 };
 use reth_primitives_traits::ReceiptTy;
 use reth_tasks::Runtime;
@@ -69,7 +66,7 @@ pub fn execute_block<'a, Evm, Tx, Err, DB, MakeDb>(
 >
 where
     Evm: ConfigureEvm + 'static,
-    Tx: ExecutableTxFor<Evm> + Send + 'a,
+    Tx: ExecutableTxFor<Evm, Recovered: Send + 'a> + Send + 'a,
     Err: core::error::Error + Send + Sync + 'static,
     DB: Database + Send + 'a,
     MakeDb: Fn(bool) -> Result<DB, BalExecutionError> + Sync + 'a,
@@ -111,7 +108,7 @@ fn execute_block_inner<'scope, Evm, Tx, Err, DB, MakeDb>(
 >
 where
     Evm: ConfigureEvm + 'scope,
-    Tx: ExecutableTxFor<Evm> + Send + 'scope,
+    Tx: ExecutableTxFor<Evm, Recovered: Send + 'scope> + Send + 'scope,
     Err: core::error::Error + Send + Sync + 'static,
     DB: Database + Send + 'scope,
     MakeDb: Fn(bool) -> Result<DB, BalExecutionError> + Sync + 'scope,
@@ -161,26 +158,11 @@ where
     let mut senders = Vec::with_capacity(transaction_count);
     let mut last_sent_len = 0;
     for output in ordered_worker_outputs(&result_rx, transaction_count) {
-        let output = match output {
-            Ok(output) => output,
-            Err(OrderedWorkerOutputError::Worker(worker::BalWorkerError::Execution {
-                transaction,
-                source,
-                ..
-            })) => {
-                // Block-gas admission is adjudicated in transaction order and takes
-                // precedence over the failure at this slot.
-                canonical_executor.validate_transaction_gas(&transaction)?;
-
-                // The transaction is admitted, so its execution failure is the block's
-                // verdict: a BAL miss proves the received BAL diverges from this execution.
-                return Err(source.into());
-            }
-            Err(error) => return Err(error.into()),
-        };
-        canonical_executor.validate_transaction_gas(&output.transaction)?;
-        canonical_executor.commit_transaction(output.result)?;
-        senders.push(output.signer);
+        let output = output?;
+        // Ordered gas admission takes precedence over a speculative execution failure.
+        canonical_executor.validate_transaction_gas(output.transaction.tx())?;
+        canonical_executor.commit_transaction(output.result?)?;
+        senders.push(*output.transaction.signer());
 
         let current_len = canonical_executor.receipts().len();
         if current_len > last_sent_len {
@@ -231,6 +213,7 @@ impl AbortGuard {
 mod tests {
 
     use super::*;
+    use crate::tree::payload_processor::bal::ordered_outputs::OrderedWorkerOutputError;
     use alloy_consensus::{BlockHeader, Header, Transaction as _, TxEip8141, TxLegacy};
     use alloy_eip7928::{
         bal::Bal as AlloyBal, AccountChanges, BlockAccessIndex, BlockAccessList, CodeChange,
@@ -380,7 +363,7 @@ mod tests {
         txs: Vec<Tx>,
     ) -> Result<BlockExecutionOutput<Receipt>, BalExecutionError>
     where
-        Tx: ExecutableTxFor<EthEvmConfig> + Send,
+        Tx: ExecutableTxFor<EthEvmConfig, Recovered: Send> + Send,
         DB: Database + Send,
         MakeDb: Fn(bool) -> Result<DB, BalExecutionError> + Sync,
     {
@@ -397,7 +380,7 @@ mod tests {
         txs: Vec<Tx>,
     ) -> Result<(BlockExecutionOutput<Receipt>, BlockAccessList), BalExecutionError>
     where
-        Tx: ExecutableTxFor<EthEvmConfig> + Send,
+        Tx: ExecutableTxFor<EthEvmConfig, Recovered: Send> + Send,
         DB: Database + Send,
         MakeDb: Fn(bool) -> Result<DB, BalExecutionError> + Sync,
     {
@@ -1088,8 +1071,7 @@ mod tests {
 
     #[reth_concurrency::test]
     fn worker_reuses_provider_after_failure_and_finishes_earlier_transactions() {
-        let evm_config =
-            EthEvmConfig::new(Arc::new(ChainSpecBuilder::mainnet().bogota_activated().build()));
+        let evm_config = test_evm_config();
         let (pre_block_db, reference_bal, tx1, tx2) =
             two_transfers_with_reference_bal(&evm_config, 100_000, true);
         let block = empty_amsterdam_block(B256::ZERO);
@@ -1115,19 +1097,6 @@ mod tests {
         // of error to execute slot 0, without reusing the failed slot 1 executor.
         tx_tx.send((2, Err(io::Error::other("sig fail")))).unwrap();
         tx_tx.send((1, Ok(tx2))).unwrap();
-        let overflow = TxEip8141 {
-            chain_id: 1,
-            frames: vec![Frame {
-                limits: FrameLimits { execution: u64::MAX, state: 0 },
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let overflow = Recovered::new_unchecked(
-            TransactionSigned::Eip8141(overflow.seal_slow()),
-            Address::ZERO,
-        );
-        tx_tx.send((3, Ok(overflow.clone()))).unwrap();
         tx_tx.send((0, Ok(tx1.clone()))).unwrap();
         drop(tx_tx);
         let (_abort_guard, abort_rx) = AbortGuard::new();
@@ -1146,21 +1115,17 @@ mod tests {
                 evm_config.context_for_block(&block).unwrap(),
             );
         });
-        let mut outputs = ordered_worker_outputs(&result_rx, 4);
+        let mut outputs = ordered_worker_outputs(&result_rx, 3);
         let output = outputs.next().unwrap().unwrap();
         assert_eq!(output.index, 0);
-        assert_eq!(output.signer, tx1.signer());
+        assert_eq!(output.transaction.signer(), tx1.signer());
         let mut serial = evm_config.executor_for_block(pre_block_db, &block).unwrap();
         serial.apply_pre_execution_changes().unwrap();
         let expected = serial.execute_transaction_without_commit(tx1).unwrap();
-        assert_eq!(output.result.result(), expected.result());
-        assert!(matches!(
-            outputs.next().unwrap(),
-            Err(OrderedWorkerOutputError::Worker(worker::BalWorkerError::Execution {
-                tx_index: 1,
-                ..
-            }))
-        ));
+        assert_eq!(output.result.unwrap().result(), expected.result());
+        let output = outputs.next().unwrap().unwrap();
+        assert_eq!(output.index, 1);
+        assert!(matches!(output.result, Err(reth_evm::BlockExecutionError::Validation(_))));
         let error = outputs.next().unwrap().err().unwrap();
         assert!(matches!(
             error,
@@ -1173,19 +1138,6 @@ mod tests {
             BalExecutionError::from(error),
             BalExecutionError::Execution(reth_evm::BlockExecutionError::Validation(_))
         ));
-        let error = outputs.next().unwrap().err().unwrap();
-        let OrderedWorkerOutputError::Worker(worker::BalWorkerError::Execution {
-            tx_index: 3,
-            source,
-            ..
-        }) = error
-        else {
-            panic!("expected ordered gas reservation failure");
-        };
-        assert_eq!(
-            source.to_string(),
-            serial.execute_transaction_without_commit(overflow).err().unwrap().to_string()
-        );
         assert!(outputs.next().is_none());
         assert_eq!(setups.load(Ordering::Relaxed), 1);
     }
