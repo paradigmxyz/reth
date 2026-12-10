@@ -2,13 +2,23 @@
 
 use crate::{
     budget::DEFAULT_BUDGET_TRY_DRAIN_DOWNLOADERS, metered_poll_nested_stream_with_budget,
-    metrics::EthRequestHandlerMetrics,
+    metrics::EthRequestHandlerMetrics, transactions::PropagatingPeers,
 };
 use alloy_consensus::{constants::KECCAK_EMPTY, BlockHeader, ReceiptWithBloom};
-use alloy_eips::BlockHashOrNumber;
-use alloy_primitives::{map::B256Set, Bytes, B256};
+use alloy_eips::{
+    eip7594::{BlobCellMask, Cell},
+    BlockHashOrNumber,
+};
+use alloy_primitives::{
+    map::{B256Map, B256Set},
+    Bytes, B256,
+};
 use alloy_rlp::{length_of_length, Encodable};
 use futures::StreamExt;
+use reth_concurrency::_async::{
+    task::JoinHandle,
+    time::{sleep_until, Instant, Sleep},
+};
 use reth_eth_wire::{
     message::MAX_MESSAGE_SIZE,
     snap::{
@@ -31,19 +41,18 @@ use reth_storage_api::{
     GetBlockAccessListLimit, HeaderProvider, RangeEnd, RangeResponse, StateProviderFactory,
     StateRangeProviderFactory,
 };
-use reth_transaction_pool::{blobstore::NoopBlobStore, BlobStore};
+use reth_transaction_pool::{
+    blobstore::BlobStoreError, pool::MAX_SIDECAR_BLOBS_SERVE, BlobStore, TransactionPool,
+};
 use std::{
     collections::VecDeque,
+    fmt,
     future::Future,
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::{
-    sync::{mpsc::Receiver, oneshot},
-    task::JoinHandle,
-    time::{sleep_until, Instant, Sleep},
-};
+use tokio::sync::{mpsc::Receiver, oneshot};
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{debug, error, Span};
 
@@ -74,13 +83,6 @@ pub const MAX_BLOCK_ACCESS_LISTS_SERVE: usize = 1024;
 ///
 /// Used to limit lookups.
 pub const MAX_CELLS_SERVE: usize = 1024;
-
-/// Maximum number of blobs to serve cells for in a single response.
-///
-/// A blob stored in full has all its cells computed, whatever the mask selects, so the response
-/// size alone doesn't bound the work. The handler stops after the transaction that brings the
-/// response to 128 blobs or more.
-pub const MAX_CELL_BLOBS_SERVE: usize = 128;
 
 /// Maximum number of bytecode lookups to serve.
 ///
@@ -133,8 +135,8 @@ const MAX_BLOCKS_RESERVE: usize = 16;
 pub struct EthRequestHandler<C, N: NetworkPrimitives = EthNetworkPrimitives> {
     /// The client type that can interact with the chain.
     client: C,
-    /// Blob store used for serving blob cell requests.
-    blob_store: Box<dyn BlobStore>,
+    /// Source of the blob cells served to peers, if any.
+    cell_source: Option<Box<dyn CellSource>>,
     /// Incoming request from the [`NetworkManager`](crate::NetworkManager).
     incoming_requests: ReceiverStream<IncomingEthRequest<N>>,
     /// Metrics for the eth request handler.
@@ -149,16 +151,18 @@ impl<C, N: NetworkPrimitives> EthRequestHandler<C, N> {
     pub fn new(client: C, incoming: Receiver<IncomingEthRequest<N>>) -> Self {
         Self {
             client,
-            blob_store: Box::<NoopBlobStore>::default(),
+            cell_source: None,
             incoming_requests: ReceiverStream::new(incoming),
             metrics: Default::default(),
             state_range_requests: Default::default(),
         }
     }
 
-    /// Set blob store for the request handler
-    pub fn with_blob_store(mut self, blob_store: Box<dyn BlobStore>) -> Self {
-        self.blob_store = blob_store;
+    /// Sets the source of the blob cells served to peers.
+    ///
+    /// The source decides what may be served, see [`PoolCells`]. Without one, no cells are served.
+    pub(crate) fn with_cell_source(mut self, cell_source: Box<dyn CellSource>) -> Self {
+        self.cell_source = Some(cell_source);
         self
     }
 }
@@ -448,7 +452,7 @@ where
 
     fn on_cells_request(
         &self,
-        _peer_id: PeerId,
+        peer_id: PeerId,
         request: GetCells,
         response: oneshot::Sender<RequestResult<Cells>>,
     ) {
@@ -457,6 +461,9 @@ where
             let _ = response.send(Err(RequestError::InvalidRequest));
             return
         }
+        // Peers the propagation policy excludes get no cells, like `GetPooledTransactions`.
+        let cell_source =
+            self.cell_source.as_ref().filter(|cell_source| cell_source.serves(&peer_id));
         let mut cells_response = Cells {
             cell_mask: match &request.cell_mask {
                 CellMasks::Shared(mask) => (*mask).into(),
@@ -480,7 +487,9 @@ where
             if cell_mask.count() == 0 || (shared_mask.is_some() && !seen.insert(hash)) {
                 continue
             }
-            let Some(cells) = self.blob_store.get_cells(hash, cell_mask).unwrap_or_default() else {
+            let Some(cells) = cell_source
+                .and_then(|source| source.get_cells(hash, cell_mask).unwrap_or_default())
+            else {
                 continue;
             };
 
@@ -500,7 +509,7 @@ where
             cells_response.hashes.push(hash);
             cells_response.cells.push(cells);
 
-            if total_bytes > SOFT_RESPONSE_LIMIT || blobs >= MAX_CELL_BLOBS_SERVE {
+            if total_bytes > SOFT_RESPONSE_LIMIT || blobs >= MAX_SIDECAR_BLOBS_SERVE {
                 break
             }
         }
@@ -670,7 +679,7 @@ fn boundary_proof_keys<T>(origin: B256, last: Option<&(B256, T)>) -> Vec<B256> {
 
 /// An endless future.
 ///
-/// This should be spawned or used as part of `tokio::select!`.
+/// This should be spawned or used as part of `reth_concurrency::_async::select!`.
 impl<C, N> Future for EthRequestHandler<C, N>
 where
     N: NetworkPrimitives,
@@ -815,7 +824,7 @@ impl StateRangeRequests {
         let IncomingStateRangeRequest { peer_id, request, response, .. } = incoming;
         let client = client.clone();
         let span = Span::current();
-        let task = tokio::task::spawn_blocking(move || {
+        let task = reth_concurrency::_async::task::spawn_blocking(move || {
             let _guard = span.enter();
             let empty = request.empty_response();
             let result = request.serve(&client).unwrap_or_else(|error| {
@@ -1005,7 +1014,8 @@ impl StateRangeRequest {
     /// `starting_hash`/`limit_hash` apply only to the first account. An account unavailable at
     /// this root makes the whole response empty, rather than skipping it and shifting later
     /// accounts' positions. A proof stops the response at the first account that isn't a
-    /// complete, zero-origin range.
+    /// complete, zero-origin range. A repeated account reuses its earlier range instead of being
+    /// looked up again.
     fn serve_storage_ranges(
         client: &impl StateRangeProviderFactory,
         req: GetStorageRangesMessage,
@@ -1019,6 +1029,8 @@ impl StateRangeRequest {
         let mut slots: Vec<Vec<StorageData>> = Vec::new();
         let mut proof = Vec::new();
         let mut remaining_bytes = (req.response_bytes as usize).min(SOFT_RESPONSE_LIMIT);
+        // Position of each account's range in `slots`.
+        let mut served = B256Map::<usize>::default();
 
         for (i, &hashed_address) in
             req.account_hashes.iter().take(MAX_STORAGE_RANGE_ACCOUNTS_SERVE).enumerate()
@@ -1027,6 +1039,17 @@ impl StateRangeRequest {
             // gets served; worst case is a lookup per account, bounded by the take() above.
             if remaining_bytes == 0 && slots.iter().any(|range| !range.is_empty()) {
                 break
+            }
+            // A range that needs a proof ends the response, so every earlier range is a
+            // zero-origin range that exhausted the trie and serves a repeat of its account
+            // without scanning it again. A lookup would only charge for the slots it returns.
+            if let Some(&index) = served.get(&hashed_address) {
+                let Some(rest) = remaining_bytes.checked_sub(slots[index].len() * 64) else {
+                    break
+                };
+                remaining_bytes = rest;
+                slots.push(slots[index].clone());
+                continue
             }
             let (origin, limit) = if i == 0 {
                 (
@@ -1045,6 +1068,7 @@ impl StateRangeRequest {
             remaining_bytes = remaining_bytes.saturating_sub(account_slots.len() * 64);
             let last = account_slots.last().map(|(hash, _)| *hash);
             let needs_proof = !origin.is_zero() || end != RangeEnd::Exhausted;
+            served.insert(hashed_address, slots.len());
             slots.push(
                 account_slots
                     .into_iter()
@@ -1171,124 +1195,100 @@ pub enum IncomingEthRequest<N: NetworkPrimitives = EthNetworkPrimitives> {
     },
 }
 
+/// Source of the blob cells an [`EthRequestHandler`] serves to peers.
+pub(crate) trait CellSource: fmt::Debug + Send + Sync {
+    /// Returns the cells of `tx` selected by `cell_mask`, or `None` if they can't be served.
+    fn get_cells(
+        &self,
+        tx: B256,
+        cell_mask: BlobCellMask,
+    ) -> Result<Option<Vec<Cell>>, BlobStoreError>;
+
+    /// Returns whether `peer` may be served any cells.
+    fn serves(&self, _peer: &PeerId) -> bool {
+        true
+    }
+}
+
+/// Serves the cells of pool transactions that may be propagated, like `GetPooledTransactions`.
+///
+/// Cells of private transactions, or of ones no longer in the pool, are not served.
+#[derive(Debug)]
+pub(crate) struct PoolCells<P> {
+    pool: P,
+    blob_store: Box<dyn BlobStore>,
+    // Kept by the transactions manager, which owns the propagation policy.
+    peers: PropagatingPeers,
+}
+
+impl<P: TransactionPool> PoolCells<P> {
+    /// Creates a cell source for the blob store of `pool`.
+    pub(crate) fn new(pool: P, peers: PropagatingPeers) -> Self {
+        let blob_store = pool.blob_store();
+        Self { pool, blob_store, peers }
+    }
+}
+
+impl<P: TransactionPool> CellSource for PoolCells<P> {
+    fn get_cells(
+        &self,
+        tx: B256,
+        cell_mask: BlobCellMask,
+    ) -> Result<Option<Vec<Cell>>, BlobStoreError> {
+        if !self.pool.get(&tx).is_some_and(|tx| tx.propagate) {
+            return Ok(None)
+        }
+        self.blob_store.get_cells(tx, cell_mask)
+    }
+
+    fn serves(&self, peer: &PeerId) -> bool {
+        self.peers.read().contains(peer)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{constants::EMPTY_ROOT_HASH, Header, TxType};
-    use alloy_eips::{
-        eip4844::{BlobAndProofV1, BlobAndProofV2, BlobCellsAndProofsV1},
-        eip7594::{BlobCellMask, BlobTransactionSidecarVariant, Cell, BYTES_PER_CELL},
+    use crate::{
+        config::rng_secret_key, transactions::config::TransactionPropagationKind,
+        NetworkConfigBuilder, NetworkManager,
     };
+    use alloy_consensus::{constants::EMPTY_ROOT_HASH, Header, TxType};
+    use alloy_eips::eip7594::BYTES_PER_CELL;
     use alloy_primitives::{keccak256, Address, Log, LogData, TxHash, B128, U256};
     use alloy_rlp::{Decodable, Encodable};
     use reth_eth_wire::{message::RequestPair, EthMessage, EthStreamInner, EthVersion};
     use reth_ethereum_primitives::Receipt;
+    use reth_network_api::{
+        events::{PeerEvent, SessionInfo},
+        NetworkEvent, PeerKind, PeerRequestSender,
+    };
     use reth_primitives_traits::Account;
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use reth_storage_api::noop::NoopProvider;
-    use reth_transaction_pool::blobstore::{
-        BlobStoreCleanupStat, BlobStoreError, PooledBlobSidecar,
+    use reth_tasks::Runtime;
+    use reth_transaction_pool::{
+        test_utils::{blob_tx_without_blobs, testing_pool, MockTransaction},
+        TransactionOrigin,
     };
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
+    use std::{
+        net::SocketAddr,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        },
     };
     use test_case::test_case;
     use tokio::sync::mpsc;
 
     #[derive(Debug, Default)]
-    struct CountingBlobStore {
+    struct CountingCellSource {
         get_cells_calls: Arc<AtomicUsize>,
         expected_cell_mask: Option<BlobCellMask>,
         cell_responses: Vec<(B256, BlobCellMask, Vec<Cell>)>,
     }
 
-    impl BlobStore for CountingBlobStore {
-        fn insert(&self, _tx: B256, _data: PooledBlobSidecar) -> Result<(), BlobStoreError> {
-            Ok(())
-        }
-
-        fn insert_all(&self, _txs: Vec<(B256, PooledBlobSidecar)>) -> Result<(), BlobStoreError> {
-            Ok(())
-        }
-
-        fn delete(&self, _tx: B256) -> Result<(), BlobStoreError> {
-            Ok(())
-        }
-
-        fn delete_all(&self, _txs: Vec<B256>) -> Result<(), BlobStoreError> {
-            Ok(())
-        }
-
-        fn cleanup(&self) -> BlobStoreCleanupStat {
-            BlobStoreCleanupStat::default()
-        }
-
-        fn get(
-            &self,
-            _tx: B256,
-        ) -> Result<Option<Arc<BlobTransactionSidecarVariant>>, BlobStoreError> {
-            Ok(None)
-        }
-
-        fn contains(&self, _tx: B256) -> Result<bool, BlobStoreError> {
-            Ok(false)
-        }
-
-        fn get_all(
-            &self,
-            _txs: Vec<B256>,
-        ) -> Result<Vec<(B256, Arc<BlobTransactionSidecarVariant>)>, BlobStoreError> {
-            Ok(vec![])
-        }
-
-        fn get_exact(
-            &self,
-            txs: Vec<B256>,
-        ) -> Result<Vec<Arc<BlobTransactionSidecarVariant>>, BlobStoreError> {
-            if txs.is_empty() {
-                return Ok(vec![])
-            }
-
-            Err(BlobStoreError::MissingSidecar(txs[0]))
-        }
-
-        fn get_by_versioned_hashes_v1(
-            &self,
-            versioned_hashes: &[B256],
-        ) -> Result<Vec<Option<BlobAndProofV1>>, BlobStoreError> {
-            Ok(vec![None; versioned_hashes.len()])
-        }
-
-        fn get_by_versioned_hashes_v2(
-            &self,
-            _versioned_hashes: &[B256],
-        ) -> Result<Option<Vec<BlobAndProofV2>>, BlobStoreError> {
-            Ok(None)
-        }
-
-        fn get_by_versioned_hashes_v3(
-            &self,
-            versioned_hashes: &[B256],
-        ) -> Result<Vec<Option<BlobAndProofV2>>, BlobStoreError> {
-            Ok(vec![None; versioned_hashes.len()])
-        }
-
-        fn get_by_versioned_hashes_v4(
-            &self,
-            versioned_hashes: &[B256],
-            _cell_mask: BlobCellMask,
-        ) -> Result<Vec<Option<BlobCellsAndProofsV1>>, BlobStoreError> {
-            Ok(vec![None; versioned_hashes.len()])
-        }
-
-        fn has_versioned_hashes(
-            &self,
-            versioned_hashes: &[B256],
-        ) -> Result<Vec<bool>, BlobStoreError> {
-            Ok(vec![false; versioned_hashes.len()])
-        }
-
+    impl CellSource for CountingCellSource {
         fn get_cells(
             &self,
             tx_hash: TxHash,
@@ -1307,26 +1307,102 @@ mod tests {
             }
             Ok(None)
         }
-
-        fn data_size_hint(&self) -> Option<usize> {
-            Some(0)
-        }
-
-        fn blobs_len(&self) -> usize {
-            0
-        }
     }
 
-    #[tokio::test]
+    #[test_case(Some(TransactionOrigin::External), false, PeerKind::Basic, true; "propagated")]
+    #[test_case(Some(TransactionOrigin::Private), false, PeerKind::Basic, false; "private")]
+    #[test_case(None, false, PeerKind::Basic, false; "not in the pool")]
+    #[test_case(Some(TransactionOrigin::External), true, PeerKind::Basic, false; "tx gossip disabled")]
+    #[test_case(Some(TransactionOrigin::External), false, PeerKind::Trusted, true; "trusted peer, trusted policy")]
+    #[test_case(Some(TransactionOrigin::External), false, PeerKind::Static, false; "untrusted peer, trusted policy")]
+    fn builder_request_handler_serves_cells_from_the_pool(
+        origin: Option<TransactionOrigin>,
+        disable_tx_gossip: bool,
+        peer_kind: PeerKind,
+        served: bool,
+    ) {
+        reth_concurrency::sync::Runtime::new().run_async(move || async move {
+            let pool = testing_pool();
+            let tx = MockTransaction::eip4844();
+            let hash = *tx.get_hash();
+            if let Some(origin) = origin {
+                pool.add_transaction(origin, tx).await.unwrap();
+            }
+            // Replaces the mock's empty sidecar with cells that can be served.
+            let blob_store = pool.blob_store();
+            blob_store.delete(hash).unwrap();
+            blob_store.insert_cells(hash, blob_tx_without_blobs(1).1).unwrap();
+
+            let config = NetworkConfigBuilder::eth(rng_secret_key(), Runtime::test())
+                .listener_port(0)
+                .disable_discovery()
+                .disable_tx_gossip(disable_tx_gossip)
+                .build(NoopProvider::default());
+            // Basic peers stand for the default policy, other kinds for the trusted one.
+            let policy = if peer_kind == PeerKind::Basic {
+                TransactionPropagationKind::All
+            } else {
+                TransactionPropagationKind::Trusted
+            };
+            // Mapping the transactions manager keeps its pool's cells.
+            let (_, mut transactions, handler) = NetworkManager::new(config)
+                .await
+                .unwrap()
+                .into_builder()
+                .transactions_with_policy(pool, Default::default(), policy)
+                .map_transactions(std::convert::identity)
+                .request_handler(NoopProvider::default())
+                .split();
+            let peer_id = PeerId::random();
+            let info = SessionInfo {
+                peer_id,
+                remote_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                client_version: Arc::from(""),
+                capabilities: Arc::new(Vec::new().into()),
+                status: Arc::new(Default::default()),
+                version: EthVersion::Eth72,
+                peer_kind,
+            };
+            let messages = PeerRequestSender::new(peer_id, mpsc::channel(1).0);
+            transactions
+                .on_network_event(NetworkEvent::ActivePeerSession { info: info.clone(), messages });
+            let request =
+                GetCells { hashes: vec![hash], cell_mask: B128::from(1u128.to_le_bytes()).into() };
+            let (response, rx) = oneshot::channel();
+            handler.on_cells_request(peer_id, request.clone(), response);
+            let expected = if served { vec![hash] } else { Vec::new() };
+            assert_eq!(rx.await.unwrap().unwrap().hashes, expected);
+
+            // A reconnect as a peer the policy denies drops the grant, though the close was missed.
+            let info = SessionInfo { peer_kind: PeerKind::Static, ..info };
+            let messages = PeerRequestSender::new(peer_id, mpsc::channel(1).0);
+            transactions.on_network_event(NetworkEvent::ActivePeerSession { info, messages });
+            let (response, rx) = oneshot::channel();
+            handler.on_cells_request(peer_id, request.clone(), response);
+            let served = served && policy == TransactionPropagationKind::All;
+            assert_eq!(rx.await.unwrap().unwrap().hashes.is_empty(), !served);
+
+            // A closed session is no longer served.
+            transactions.on_network_event(NetworkEvent::Peer(PeerEvent::SessionClosed {
+                peer_id,
+                reason: None,
+            }));
+            let (response, rx) = oneshot::channel();
+            handler.on_cells_request(peer_id, request, response);
+            assert!(rx.await.unwrap().unwrap().hashes.is_empty());
+        });
+    }
+
+    #[reth_concurrency::test]
     async fn get_cells_request_limits_blob_store_lookups() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let get_cells_calls = Arc::new(AtomicUsize::new(0));
-        let blob_store = CountingBlobStore {
+        let blob_store = CountingCellSource {
             get_cells_calls: Arc::clone(&get_cells_calls),
             ..Default::default()
         };
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+            .with_cell_source(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         let request = GetCells {
             hashes: (0..=MAX_CELLS_SERVE).map(|i| B256::from(U256::from(i))).collect(),
@@ -1342,17 +1418,17 @@ mod tests {
 
     #[test_case(B128::ZERO, 0; "empty_mask")]
     #[test_case(B128::from(1u128.to_le_bytes()), 1; "duplicate_hashes")]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_cells_request_skips_work_that_adds_no_cells(mask: B128, lookups: usize) {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let get_cells_calls = Arc::new(AtomicUsize::new(0));
-        let blob_store = CountingBlobStore {
+        let blob_store = CountingCellSource {
             get_cells_calls: Arc::clone(&get_cells_calls),
             expected_cell_mask: Some(BlobCellMask::new(mask)),
             ..Default::default()
         };
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+            .with_cell_source(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         let request =
             GetCells { hashes: vec![B256::ZERO; MAX_CELLS_SERVE], cell_mask: mask.into() };
@@ -1364,16 +1440,16 @@ mod tests {
         assert_eq!(get_cells_calls.load(Ordering::Relaxed), lookups);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_cells_request_limits_served_blobs() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let get_cells_calls = Arc::new(AtomicUsize::new(0));
         let mask = B128::from(3u128.to_le_bytes());
         let hashes =
-            (0..=MAX_CELL_BLOBS_SERVE).map(|i| B256::from(U256::from(i))).collect::<Vec<_>>();
+            (0..=MAX_SIDECAR_BLOBS_SERVE).map(|i| B256::from(U256::from(i))).collect::<Vec<_>>();
         // Each transaction has two blobs and the mask selects two cells of each, so counting
         // transactions or cells instead of blobs serves a different number of transactions.
-        let blob_store = CountingBlobStore {
+        let blob_store = CountingCellSource {
             get_cells_calls: Arc::clone(&get_cells_calls),
             cell_responses: hashes
                 .iter()
@@ -1382,15 +1458,15 @@ mod tests {
             ..Default::default()
         };
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+            .with_cell_source(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         let request = GetCells { hashes, cell_mask: mask.into() };
 
         handler.on_cells_request(PeerId::default(), request, response);
 
         let cells = rx.await.unwrap().unwrap();
-        assert_eq!(cells.hashes.len(), MAX_CELL_BLOBS_SERVE / 2);
-        assert_eq!(get_cells_calls.load(Ordering::Relaxed), MAX_CELL_BLOBS_SERVE / 2);
+        assert_eq!(cells.hashes.len(), MAX_SIDECAR_BLOBS_SERVE / 2);
+        assert_eq!(get_cells_calls.load(Ordering::Relaxed), MAX_SIDECAR_BLOBS_SERVE / 2);
     }
 
     #[test_case(0)]
@@ -1399,16 +1475,16 @@ mod tests {
     #[test_case(63)]
     #[test_case(64)]
     #[test_case(127)]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_cells_request_uses_little_endian_wire_mask(index: u32) {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let numeric_mask = 1u128 << index;
-        let blob_store = CountingBlobStore {
+        let blob_store = CountingCellSource {
             expected_cell_mask: Some(BlobCellMask::from_bits(numeric_mask)),
             ..Default::default()
         };
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+            .with_cell_source(Box::new(blob_store));
         let wire_mask = B128::from(numeric_mask.to_le_bytes());
         let request = GetCells { hashes: vec![B256::ZERO], cell_mask: wire_mask.into() };
         let mut encoded = Vec::new();
@@ -1427,7 +1503,7 @@ mod tests {
         assert_eq!(Cells::decode(&mut encoded.as_slice()).unwrap(), cells);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn indexed_cells_rebuilds_table_after_omissions() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let hashes = (0..5).map(B256::repeat_byte).collect::<Vec<_>>();
@@ -1435,7 +1511,7 @@ mod tests {
         let b = B128::from(2u128.to_le_bytes());
         let c = B128::from(4u128.to_le_bytes());
         let request = GetCells::from_masks(hashes.clone(), vec![a, b, a, c, b]).unwrap();
-        let blob_store = CountingBlobStore {
+        let blob_store = CountingCellSource {
             cell_responses: vec![
                 (hashes[1], BlobCellMask::from_bits(2), vec![Cell::repeat_byte(1)]),
                 (hashes[2], BlobCellMask::from_bits(1), vec![Cell::repeat_byte(2)]),
@@ -1445,7 +1521,7 @@ mod tests {
             ..Default::default()
         };
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+            .with_cell_source(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         handler.on_cells_request(PeerId::default(), request.clone(), response);
         let cells = rx.await.unwrap().unwrap();
@@ -1460,7 +1536,7 @@ mod tests {
         assert_eq!(cells.validate_response(&request), Ok(()));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn indexed_empty_response_preserves_form() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx);
@@ -1484,14 +1560,14 @@ mod tests {
 
     #[test_case(1; "invalid_identifier")]
     #[test_case(0; "uniform_indexed_request")]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn invalid_indexed_request_performs_no_lookups(id: u8) {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let calls = Arc::new(AtomicUsize::new(0));
         let blob_store =
-            CountingBlobStore { get_cells_calls: Arc::clone(&calls), ..Default::default() };
+            CountingCellSource { get_cells_calls: Arc::clone(&calls), ..Default::default() };
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+            .with_cell_source(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         let request = GetCells {
             hashes: vec![B256::ZERO],
@@ -1504,13 +1580,13 @@ mod tests {
 
     #[test_case(false)]
     #[test_case(true)]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn cells_forms_share_response_limit(indexed: bool) {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let calls = Arc::new(AtomicUsize::new(0));
         let hashes = vec![B256::ZERO, B256::repeat_byte(1)];
         let mask = B128::from(1u128.to_le_bytes());
-        let blob_store = CountingBlobStore {
+        let blob_store = CountingCellSource {
             get_cells_calls: Arc::clone(&calls),
             cell_responses: vec![(
                 hashes[0],
@@ -1520,7 +1596,7 @@ mod tests {
             ..Default::default()
         };
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx)
-            .with_blob_store(Box::new(blob_store));
+            .with_cell_source(Box::new(blob_store));
         let (response, rx) = oneshot::channel();
         let request = GetCells {
             hashes: hashes.clone(),
@@ -1539,7 +1615,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn get_node_data_responds_with_empty_payload() {
         let (_incoming_tx, incoming_rx) = mpsc::channel(1);
         let handler = EthRequestHandler::<NoopProvider>::new(NoopProvider::default(), incoming_rx);
@@ -1596,7 +1672,7 @@ mod tests {
         }),
         SnapResponse::ByteCodes(ByteCodesMessage { request_id: 3, codes: Vec::new() }); "bytecodes"
     )]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_requests_return_empty_responses_on_provider_errors(
         request: SnapProtocolMessage,
         expected: SnapResponse,
@@ -1611,7 +1687,7 @@ mod tests {
         assert_eq!(rx.await.unwrap(), Ok(expected));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unavailable_snap_state_returns_empty_response() {
         let provider = MockEthProvider::default();
         let mut handler = snap_handler(provider.clone());
@@ -1657,7 +1733,7 @@ mod tests {
         })
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn busy_state_range_request_waits_for_a_slot() {
         let provider = MockEthProvider::default();
         let mut handler = snap_handler(provider.clone());
@@ -1666,7 +1742,7 @@ mod tests {
         let (release, released) = oneshot::channel::<()>();
         handler.state_range_requests.tasks.push((
             peer_id,
-            tokio::spawn(async move {
+            reth_concurrency::_async::spawn(async move {
                 let _ = released.await;
             }),
         ));
@@ -1678,7 +1754,7 @@ mod tests {
             handler
                 .state_range_requests
                 .tasks
-                .push((peer, tokio::spawn(futures::future::pending())));
+                .push((peer, reth_concurrency::_async::spawn(futures::future::pending())));
         }
         // A peer whose request keeps running is queued first, and must be passed over.
         let (response, mut passed_over) = oneshot::channel();
@@ -1696,7 +1772,7 @@ mod tests {
         let wait = Duration::from_secs(5);
         let started = Instant::now();
         let mut served = None;
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             wait,
             std::future::poll_fn(|cx| {
                 state_range_requests.poll(cx, client, metrics);
@@ -1722,15 +1798,15 @@ mod tests {
         assert_eq!(passed_over.try_recv(), Err(oneshot::error::TryRecvError::Empty));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn stale_queued_state_range_requests_are_not_served() {
         let provider = MockEthProvider::default();
         let mut handler = snap_handler(provider.clone());
         for byte in 0..MAX_CONCURRENT_STATE_RANGE_REQUESTS as u8 {
-            handler
-                .state_range_requests
-                .tasks
-                .push((PeerId::repeat_byte(byte), tokio::spawn(futures::future::pending())));
+            handler.state_range_requests.tasks.push((
+                PeerId::repeat_byte(byte),
+                reth_concurrency::_async::spawn(futures::future::pending()),
+            ));
         }
         // One peer goes away while its request is queued.
         let (response, gone) = oneshot::channel();
@@ -1754,7 +1830,7 @@ mod tests {
         let EthRequestHandler { state_range_requests, client, metrics, .. } = &mut handler;
         let wait = Duration::from_secs(5);
         let started = Instant::now();
-        let answer = tokio::time::timeout(
+        let answer = reth_concurrency::_async::time::timeout(
             wait,
             std::future::poll_fn(|cx| {
                 state_range_requests.poll(cx, client, metrics);
@@ -1770,7 +1846,7 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn incoming_state_range_request_sees_slots_freed_since_the_last_poll() {
         let provider = MockEthProvider::default();
         let (incoming_tx, incoming_rx) = mpsc::channel(1);
@@ -1778,16 +1854,16 @@ mod tests {
         handler.incoming_requests = ReceiverStream::new(incoming_rx);
         // The peer's task finished after the last poll, and it has another request queued.
         let peer_id = PeerId::default();
-        let finished = tokio::spawn(async {});
+        let finished = reth_concurrency::_async::spawn(async {});
         while !finished.is_finished() {
             tokio::task::yield_now().await;
         }
         handler.state_range_requests.tasks.push((peer_id, finished));
         for byte in 1..MAX_CONCURRENT_STATE_RANGE_REQUESTS as u8 {
-            handler
-                .state_range_requests
-                .tasks
-                .push((PeerId::repeat_byte(byte), tokio::spawn(futures::future::pending())));
+            handler.state_range_requests.tasks.push((
+                PeerId::repeat_byte(byte),
+                reth_concurrency::_async::spawn(futures::future::pending()),
+            ));
         }
         let (response, _queued) = oneshot::channel();
         handler.on_snap_request(peer_id, account_range_request(), response);
@@ -1803,7 +1879,7 @@ mod tests {
             })
             .await
             .unwrap();
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
             std::future::poll_fn(|cx| {
                 let _ = Pin::new(&mut handler).poll(cx);
@@ -1819,15 +1895,15 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 2);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn overflowing_state_range_requests_return_empty_responses() {
         let provider = MockEthProvider::default();
         let mut handler = snap_handler(provider.clone());
         for byte in 0..MAX_CONCURRENT_STATE_RANGE_REQUESTS as u8 {
-            handler
-                .state_range_requests
-                .tasks
-                .push((PeerId::repeat_byte(byte), tokio::spawn(futures::future::pending())));
+            handler.state_range_requests.tasks.push((
+                PeerId::repeat_byte(byte),
+                reth_concurrency::_async::spawn(futures::future::pending()),
+            ));
         }
         let queued_peer = |index: usize| PeerId::repeat_byte(0x80 + index as u8);
         let (response, queued) = oneshot::channel();
@@ -1856,7 +1932,7 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 0);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn state_range_request_from_gone_peer_is_dropped() {
         let mut handler = snap_handler(MockEthProvider::default());
         let (response, rx) = oneshot::channel();
@@ -1867,7 +1943,7 @@ mod tests {
         assert!(handler.state_range_requests.tasks.is_empty());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn finished_state_range_request_frees_its_peer_slot() {
         let mut handler = snap_handler(MockEthProvider::default());
         let (response, rx) = oneshot::channel();
@@ -1876,7 +1952,7 @@ mod tests {
 
         assert_eq!(handler.state_range_requests.tasks.len(), 1);
         rx.await.unwrap().unwrap();
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             Duration::from_secs(5),
             std::future::poll_fn(|cx| {
                 let _ = Pin::new(&mut handler).poll(cx);
@@ -1891,7 +1967,7 @@ mod tests {
         .expect("finished state range task must free its peer slot");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_requests_return_empty_responses_on_inconsistent_provider_results() {
         let missing_storage_root = MockEthProvider::default();
         missing_storage_root
@@ -1941,7 +2017,11 @@ mod tests {
             (missing_storage_root, account_request(), empty_accounts.clone()),
             (missing_account_proof, account_request(), empty_accounts),
             (missing_storage_proof, storage_request(vec![B256::ZERO]), empty_storage.clone()),
-            (storage_disappears, storage_request(vec![B256::ZERO, B256::ZERO]), empty_storage),
+            (
+                storage_disappears,
+                storage_request(vec![B256::ZERO, B256::repeat_byte(0x01)]),
+                empty_storage,
+            ),
         ];
 
         for (provider, request, expected) in cases {
@@ -1953,7 +2033,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     #[allow(clippy::needless_update)]
     async fn snap_account_range_response_encodes_accounts_and_proof() {
         let provider = MockEthProvider::default();
@@ -2023,7 +2103,7 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_account_range_response_skips_proof_for_exhausted_zero_origin_range() {
         let provider = MockEthProvider::default();
         let hash = B256::repeat_byte(0x01);
@@ -2059,7 +2139,7 @@ mod tests {
         assert!(proof.is_empty(), "a zero-origin, exhausted range must not carry a boundary proof");
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_storage_range_response_encodes_values_and_proof() {
         let provider = MockEthProvider::default();
         let first_hash = B256::repeat_byte(0x01);
@@ -2102,7 +2182,7 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_storage_ranges_only_bound_the_first_account() {
         let provider = MockEthProvider::default();
         provider.push_snap_storage_range(Vec::new(), RangeEnd::Exhausted);
@@ -2145,7 +2225,7 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_byte_codes_response_preserves_found_code_order() {
         let provider = MockEthProvider::default();
         let code = Bytes::from_static(&[0x60, 0x00]);
@@ -2182,7 +2262,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_storage_ranges_limit_account_lookups() {
         let provider = MockEthProvider::default();
         for _ in 0..=MAX_STORAGE_RANGE_ACCOUNTS_SERVE {
@@ -2195,7 +2275,9 @@ mod tests {
             SnapProtocolMessage::GetStorageRanges(GetStorageRangesMessage {
                 request_id: 4,
                 root_hash: B256::ZERO,
-                account_hashes: vec![B256::ZERO; MAX_STORAGE_RANGE_ACCOUNTS_SERVE + 1],
+                account_hashes: (0..=MAX_STORAGE_RANGE_ACCOUNTS_SERVE)
+                    .map(|i| B256::from(U256::from(i)))
+                    .collect(),
                 starting_hash: B256::ZERO.into(),
                 limit_hash: B256::repeat_byte(0xff).into(),
                 response_bytes: SOFT_RESPONSE_LIMIT as u64,
@@ -2215,7 +2297,74 @@ mod tests {
         assert_eq!(provider.snap_state_range_resolutions(), 1);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
+    async fn snap_storage_ranges_reuse_repeated_accounts() {
+        let provider = MockEthProvider::default();
+        let empty_account = B256::repeat_byte(0x01);
+        let slot_account = B256::repeat_byte(0x02);
+        let slot = (B256::repeat_byte(0x03), U256::ONE);
+        let served_slot = StorageData::from_value(slot.0, slot.1);
+        let limit = B256::repeat_byte(0xff);
+
+        // A repeat reuses the earlier range, a later account is still served, and a repeat that
+        // no longer fits the byte budget ends the response.
+        for (account_hashes, response_bytes, lookups, expected) in [
+            (
+                vec![empty_account; MAX_STORAGE_RANGE_ACCOUNTS_SERVE],
+                SOFT_RESPONSE_LIMIT,
+                vec![(Vec::new(), empty_account)],
+                vec![Vec::new(); MAX_STORAGE_RANGE_ACCOUNTS_SERVE],
+            ),
+            (
+                vec![empty_account, empty_account, slot_account],
+                SOFT_RESPONSE_LIMIT,
+                vec![(Vec::new(), empty_account), (vec![slot], slot_account)],
+                vec![Vec::new(), Vec::new(), vec![served_slot.clone()]],
+            ),
+            (
+                vec![slot_account; 3],
+                160,
+                vec![(vec![slot], slot_account)],
+                vec![vec![served_slot]; 2],
+            ),
+        ] {
+            let before = provider.snap_storage_range_requests().len();
+            for (slots, _) in &lookups {
+                provider.push_snap_storage_range(slots.clone(), RangeEnd::Exhausted);
+            }
+            let mut handler = snap_handler(provider.clone());
+            let (response, rx) = oneshot::channel();
+            handler.on_snap_request(
+                PeerId::default(),
+                SnapProtocolMessage::GetStorageRanges(GetStorageRangesMessage {
+                    request_id: 5,
+                    root_hash: B256::ZERO,
+                    account_hashes,
+                    starting_hash: B256::ZERO.into(),
+                    limit_hash: limit.into(),
+                    response_bytes: response_bytes as u64,
+                }),
+                response,
+            );
+            assert_eq!(
+                rx.await.unwrap(),
+                Ok(SnapResponse::StorageRanges(StorageRangesMessage {
+                    request_id: 5,
+                    slots: expected,
+                    proof: Vec::new(),
+                }))
+            );
+            assert_eq!(
+                provider.snap_storage_range_requests()[before..],
+                lookups
+                    .iter()
+                    .map(|&(_, account)| (account, B256::ZERO, limit, response_bytes))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[reth_concurrency::test]
     async fn snap_storage_range_proves_finite_limit_from_zero_origin() {
         let provider = MockEthProvider::default();
         let hash = B256::repeat_byte(0x01);
@@ -2250,7 +2399,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn snap_storage_ranges_are_entirely_empty_when_an_account_is_missing() {
         let provider = MockEthProvider::default();
         provider.push_missing_snap_storage_account();
@@ -2330,7 +2479,7 @@ mod tests {
         rx.await.unwrap().unwrap()
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn receipts70_serves_block_over_soft_limit_complete() {
         let provider = MockEthProvider::default();
         // The block crosses the soft limit but fits within the message, so it is served whole.
@@ -2346,7 +2495,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn receipts70_serves_last_block_over_soft_limit_complete() {
         let provider = MockEthProvider::default();
         let first = vec![receipt_with_data(1024); 160];
@@ -2364,7 +2513,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn receipts70_omits_block_whose_first_receipt_overflows_the_message() {
         let provider = MockEthProvider::default();
         let first = vec![receipt_with_data(SOFT_RESPONSE_LIMIT - 1024)];
@@ -2379,7 +2528,7 @@ mod tests {
         assert_eq!(resp, Receipts70 { last_block_incomplete: false, receipts: vec![first] });
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn receipts70_serves_partial_block_over_message_limit() {
         let provider = MockEthProvider::default();
         // Together the receipts overflow the 10 MiB message, so the block is split across
@@ -2405,7 +2554,7 @@ mod tests {
     #[test_case(1, 0; "continuation receipt at hard limit")]
     #[test_case(0, 1; "first receipt framing exceeds hard limit")]
     #[test_case(1, 1; "continuation receipt framing exceeds hard limit")]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn receipts70_enforces_framed_response_limit(first_receipt_index: u64, excess: usize) {
         // Measure the actual wire encoding with the largest request ID. At these sizes, changing
         // the log data length does not change the width of any RLP length prefix.

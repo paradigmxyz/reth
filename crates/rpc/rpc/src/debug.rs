@@ -24,7 +24,7 @@ use jsonrpsee::{
     core::RpcResult, PendingSubscriptionSink, ResponseSink, ResponseStream, SubscriptionMessage,
 };
 use parking_lot::RwLock;
-use reth_chainspec::{ChainSpecProvider, EthereumHardforks};
+use reth_chainspec::{chain_config, ChainSpecProvider, EthereumHardforks};
 use reth_consensus::ConsensusError;
 use reth_engine_primitives::ConsensusEngineEvent;
 use reth_errors::RethError;
@@ -43,7 +43,10 @@ use reth_rpc_eth_api::{
     helpers::{EthTransactions, InspectedTx, TraceExt},
     AsEthApiError, BoundedCallMany, FromEthApiError, FromEvmError, RpcConvert, RpcNodeCore,
 };
-use reth_rpc_eth_types::{utils::CallManyBudget, EthApiError, StateCacheDb, TransactionSource};
+use reth_rpc_eth_types::{
+    cache::db::apply_block_overrides, utils::CallManyBudget, EthApiError, StateCacheDb,
+    TransactionSource,
+};
 use reth_rpc_server_types::{result::internal_rpc_err, ToRpcResult};
 use reth_storage_api::{
     BlockIdReader, BlockReaderIdExt, HashedPostStateProvider, HeaderProvider, ProviderBlock,
@@ -380,7 +383,7 @@ where
             .map_err(Eth::Error::from_eth_err)?;
 
         // Dropping the replay cancels it before its next transaction.
-        tokio::time::timeout(
+        reth_concurrency::_async::time::timeout(
             RAW_BLOCK_TRACE_TIMEOUT,
             self.trace_block(
                 Arc::new(block.into_recovered_with_signers(senders)),
@@ -784,7 +787,15 @@ where
                     let mut results = Vec::with_capacity(bundle.transactions.len());
                     let Bundle { transactions, block_override } = bundle;
 
-                    let block_overrides = block_override.map(Box::new);
+                    // The block overrides hold for every transaction in the bundle, so apply them
+                    // once rather than before each call. An empty bundle applies none, as before,
+                    // when its overrides were only applied with a transaction.
+                    let mut bundle_evm_env = evm_env.clone();
+                    if let Some(block_override) = block_override &&
+                        !transactions.is_empty()
+                    {
+                        apply_block_overrides(block_override, &mut db, &mut bundle_evm_env);
+                    }
 
                     let mut transactions = transactions.into_iter().peekable();
                     while let Some(tx) = transactions.next() {
@@ -793,10 +804,14 @@ where
                         }
                         // apply state overrides only once, before the first transaction
                         let state_overrides = state_overrides.take();
-                        let overrides = EvmOverrides::new(state_overrides, block_overrides.clone());
+                        let overrides = EvmOverrides::state(state_overrides);
 
-                        let (evm_env, mut tx_env) =
-                            eth_api.prepare_call_env(evm_env.clone(), tx, &mut db, overrides)?;
+                        let (evm_env, mut tx_env) = eth_api.prepare_call_env(
+                            bundle_evm_env.clone(),
+                            tx,
+                            &mut db,
+                            overrides,
+                        )?;
                         budget.admit(&mut tx_env)?;
 
                         let (next_inspector, res) = eth_api
@@ -1402,7 +1417,7 @@ where
                         break
                     }
                 };
-                let permit = tokio::select! {
+                let permit = reth_concurrency::_async::select! {
                     _ = sink.closed() => break,
                     permit = this.acquire_trace_permit() => match permit {
                         Ok(permit) => permit,
@@ -1581,7 +1596,7 @@ where
     }
 
     async fn debug_chain_config(&self) -> RpcResult<ChainConfig> {
-        Ok(crate::chain_config::chain_config(&*self.provider().chain_spec()))
+        Ok(chain_config(&*self.provider().chain_spec()))
     }
 
     async fn debug_chaindb_property(&self, _property: String) -> RpcResult<()> {
@@ -1950,7 +1965,7 @@ impl JsTraceInterrupt {
         async move {
             #[cfg(feature = "js-tracer")]
             if let Some((_interrupt_on_drop, timeout)) = js {
-                return tokio::time::timeout(timeout, trace)
+                return reth_concurrency::_async::time::timeout(timeout, trace)
                     .await
                     .map_err(|_| E::from_eth_err(EthApiError::ExecutionTimedOut(timeout)))?
             }
@@ -2294,7 +2309,7 @@ mod tests {
                 error: "invalid header".to_string(),
             }],
         );
-        tokio::time::timeout(Duration::from_secs(5), async {
+        reth_concurrency::_async::time::timeout(Duration::from_secs(5), async {
             while debug_api.inner.bad_block_store.get(hash).is_none() {
                 tokio::task::yield_now().await;
             }
@@ -2372,7 +2387,7 @@ mod tests {
     }
 
     #[cfg(feature = "js-tracer")]
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn js_trace_interrupt_times_out_and_interrupts_tracer() {
         let interrupt = JsTraceInterrupt::new(&js_tracer_opts(Some("10ms"))).unwrap();
         let err =
@@ -2394,7 +2409,7 @@ mod tests {
         assert!(tracer_interrupt.is_interrupted());
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn witness_preserves_parent_storage_and_code_reads() {
         let address = Address::with_last_byte(1);
         let slots = [B256::with_last_byte(1), B256::with_last_byte(2)];
@@ -2445,7 +2460,7 @@ mod tests {
         }
     }
 
-    #[test]
+    #[reth_concurrency::test]
     fn hashed_post_state_zeroes_destroyed_account_parent_storage() {
         let factory = create_test_provider_factory();
         let address = Address::with_last_byte(1);

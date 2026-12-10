@@ -4,6 +4,8 @@ use alloy_node_bindings::Reth;
 use alloy_primitives::{Address, U256};
 use alloy_provider::{Provider, ProviderBuilder};
 use alloy_rpc_types_eth::TransactionRequest;
+use reth_ethereum_cli::chainspec::chain_value_parser;
+use reth_ethereum_primitives::Block;
 use std::{fs, path::Path, process::Command};
 
 mod db;
@@ -98,12 +100,12 @@ fn unknown_flag() {
     assert!(stderr.contains("--no-such-flag"), "stderr: {stderr}");
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn dev_node_eth_syncing() {
     let (reth, _datadir) = spawn_dev();
     let provider = ProviderBuilder::new().connect_http(reth.endpoint().parse().unwrap());
 
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(1)).await;
 
     let _syncing = provider.syncing().await.expect("eth_syncing failed");
 }
@@ -166,6 +168,55 @@ fn init_state_help() {
 fn import_help() {
     let stdout = reth_ok(&["import", "--help"]);
     assert!(stdout.contains("--chain"), "stdout: {stdout}");
+}
+
+#[test]
+fn import_multiple_files_after_lookup_checkpoint_rewind() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/rpc/rpc-e2e-tests/testdata/rpc-compat");
+    let genesis = fixture.join("genesis.json");
+    let chain = genesis.to_str().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let datadir = dir.path().to_str().unwrap();
+
+    let blocks = fs::read(fixture.join("chain.rlp")).unwrap();
+    let mut remaining = blocks.as_slice();
+    let mut write_next = |name, count| {
+        let start = remaining;
+        for _ in 0..count {
+            <Block as reth_primitives_traits::Block>::decode_sealed(&mut remaining).unwrap();
+        }
+        let path = dir.path().join(name);
+        fs::write(&path, &start[..start.len() - remaining.len()]).unwrap();
+        path
+    };
+    let prefix = write_next("1-8.rlp", 8);
+    let first = write_next("9-20.rlp", 12);
+    let second = write_next("21-30.rlp", 10);
+
+    let run = |command, args: &[&str]| {
+        let mut command =
+            vec![command, "--chain", chain, "--datadir", datadir, "--db.growth-step=2MB"];
+        command.extend_from_slice(args);
+        reth_ok(&command)
+    };
+    run("import", &["--storage.v2=true", prefix.to_str().unwrap()]);
+    // The next import re-indexes the first 28 transactions, which must not count as imported.
+    run(
+        "db",
+        &["stage-checkpoints", "set", "--stage", "transaction-lookup", "--block-number", "0"],
+    );
+    let output = run(
+        "import",
+        &[
+            "--color=never",
+            "--log.stdout.filter=reth::cli=info",
+            first.to_str().unwrap(),
+            second.to_str().unwrap(),
+        ],
+    );
+    let (_, counts) = output.trim_end().rsplit_once("Import complete. Total: ").unwrap();
+    assert_eq!(counts, "22/22 blocks, 75/75 transactions");
 }
 
 #[test]
@@ -333,13 +384,40 @@ fn dump_genesis_mainnet_valid_json() {
 }
 
 #[test]
-fn dump_genesis_sepolia_valid_json() {
-    let stdout = reth_ok(&["dump-genesis", "--chain", "sepolia"]);
+fn dump_genesis_sepolia_round_trip() {
+    // Logging stays enabled to check that the export is the only thing written to stdout.
+    let output = Command::new(RETH)
+        .env("RUST_LOG", "reth::cli=info")
+        .args(["dump-genesis", "--chain", "sepolia"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let restored = chain_value_parser(&stdout).unwrap();
+    let builtin = chain_value_parser("sepolia").unwrap();
 
-    let genesis: serde_json::Value = serde_json::from_str(&stdout)
-        .expect("dump-genesis --chain sepolia did not produce valid JSON");
+    assert_eq!(restored.chain, builtin.chain);
+    assert_eq!(restored.genesis_hash(), builtin.genesis_hash());
+    assert_eq!(restored.hardforks, builtin.hardforks);
+    assert_eq!(restored.paris_block_and_final_difficulty, builtin.paris_block_and_final_difficulty);
+}
 
-    assert!(genesis.get("alloc").is_some(), "missing alloc in sepolia genesis JSON");
+#[test]
+fn dump_genesis_keeps_custom_chain_fields() {
+    let mut genesis = serde_json::from_str::<serde_json::Value>(&reth_ok(&[
+        "dump-genesis",
+        "--chain",
+        "sepolia",
+    ]))
+    .unwrap();
+    genesis["config"]["chainId"] = 12345.into();
+    genesis["config"]["customFork"] = serde_json::json!({"activation": 42});
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("genesis.json");
+    fs::write(&path, genesis.to_string()).unwrap();
+
+    let stdout = reth_ok(&["dump-genesis", "--chain", path.to_str().unwrap()]);
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&stdout).unwrap(), genesis);
 }
 
 // ── Dev node: send transaction round-trip ────────────────────────────────────
@@ -348,12 +426,12 @@ fn dump_genesis_sepolia_valid_json() {
 // receipt retrieval.  Uses the pre-funded dev account so no genesis customization
 // is required.
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn dev_node_send_tx_and_mine() {
     let (reth, _datadir) = spawn_dev();
     let provider = ProviderBuilder::new().connect_http(reth.endpoint().parse().unwrap());
 
-    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    reth_concurrency::_async::time::sleep(std::time::Duration::from_secs(1)).await;
 
     // Dev mode pre-funds the first dev account.
     let accounts = provider.get_accounts().await.expect("eth_accounts failed");

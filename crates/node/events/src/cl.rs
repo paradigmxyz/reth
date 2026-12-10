@@ -1,6 +1,7 @@
 //! Events related to Consensus Layer health.
 
 use futures::Stream;
+use reth_concurrency::_async::time::{Instant, Interval};
 use reth_storage_api::CanonChainTracker;
 use std::{
     fmt,
@@ -8,7 +9,6 @@ use std::{
     task::{ready, Context, Poll},
     time::Duration,
 };
-use tokio::time::{Instant, Interval};
 
 /// Interval of checking Consensus Layer client health.
 const CHECK_INTERVAL: Duration = Duration::from_secs(300);
@@ -33,7 +33,10 @@ impl ConsensusLayerHealthEvents {
     /// Creates a new [`ConsensusLayerHealthEvents`] with the given canonical chain tracker.
     pub fn new(canon_chain: Box<dyn CanonChainTracker>) -> Self {
         // Skip the first tick to prevent the false `ConsensusLayerHealthEvent::NeverSeen` event.
-        let interval = tokio::time::interval_at(Instant::now() + CHECK_INTERVAL, CHECK_INTERVAL);
+        let interval = reth_concurrency::_async::time::interval_at(
+            Instant::now() + CHECK_INTERVAL,
+            CHECK_INTERVAL,
+        );
         Self { interval, canon_chain }
     }
 }

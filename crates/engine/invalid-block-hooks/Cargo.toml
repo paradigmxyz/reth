@@ -25,7 +25,6 @@ reth-trie.workspace = true
 evm2.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
-alloy-rlp.workspace = true
 alloy-rpc-client.workspace = true
 alloy-rpc-types-debug.workspace = true
 alloy-consensus.workspace = true
@@ -42,6 +41,7 @@ similar = { workspace = true, features = ["text"] }
 tracing.workspace = true
 
 [dev-dependencies]
+reth-concurrency = { workspace = true, features = ["async-test"] }
 alloy-rpc-client = { workspace = true, features = ["reqwest"] }
 jsonrpsee = { workspace = true, features = ["server"] }
 reth-chainspec.workspace = true
@@ -50,4 +50,14 @@ reth-evm-ethereum = { workspace = true, features = ["std"] }
 reth-provider = { workspace = true, features = ["test-utils"] }
 reth-testing-utils.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "time"] }
+
+[features]
+fuzz = [
+    "reth-evm/fuzz",
+    "reth-provider/fuzz",
+    "reth-tasks/fuzz",
+    "reth-trie/fuzz",
+    "reth-concurrency/fuzz",
+    "reth-evm-ethereum/fuzz",
+    "jsonrpsee/fuzz",
+]

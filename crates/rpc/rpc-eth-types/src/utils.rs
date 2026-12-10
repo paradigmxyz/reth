@@ -283,7 +283,7 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_binary_search() {
         // in the middle
         let num: Result<_, ()> =

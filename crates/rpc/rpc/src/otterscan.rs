@@ -551,7 +551,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_details_issuance_follows_chain_forks() {
         for (spec, number, reward) in [
             (0, 0),
@@ -603,7 +603,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_details_loads_ommer_headers() {
         let provider = MockEthProvider::default();
         let block = reth_ethereum_primitives::Block {
@@ -636,7 +636,7 @@ mod tests {
         assert_eq!(api.get_block_details_by_hash(hash).await.unwrap().issuance, expected);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn unknown_transactions_and_unimplemented_history_remain_distinct() {
         let api = OtterscanApi::new(
             crate::eth::EthApiBuilder::new(
@@ -680,7 +680,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trace_methods_wait_for_tracing_permit() {
         let api = OtterscanApi::new(
             crate::eth::EthApiBuilder::new(
@@ -695,13 +695,24 @@ mod tests {
         let permit = api.eth.acquire_owned_tracing().await.unwrap();
 
         let timeout = Duration::from_millis(100);
-        assert!(tokio::time::timeout(timeout, api.trace_transaction(B256::ZERO)).await.is_err());
-        assert!(tokio::time::timeout(timeout, api.get_transaction_error(B256::ZERO))
-            .await
-            .is_err());
-        assert!(tokio::time::timeout(timeout, api.get_internal_operations(B256::ZERO))
-            .await
-            .is_err());
+        assert!(reth_concurrency::_async::time::timeout(
+            timeout,
+            api.trace_transaction(B256::ZERO)
+        )
+        .await
+        .is_err());
+        assert!(reth_concurrency::_async::time::timeout(
+            timeout,
+            api.get_transaction_error(B256::ZERO)
+        )
+        .await
+        .is_err());
+        assert!(reth_concurrency::_async::time::timeout(
+            timeout,
+            api.get_internal_operations(B256::ZERO)
+        )
+        .await
+        .is_err());
 
         drop(permit);
         assert_eq!(api.trace_transaction(B256::ZERO).await.unwrap(), None);
@@ -748,7 +759,7 @@ mod tests {
         )
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_responses_pin_latest() {
         let provider = MockEthProvider::default();
         let (first, first_receipt) = block_with_transaction(1, B256::ZERO, 2, 0);
@@ -787,7 +798,7 @@ mod tests {
         assert_eq!(receipt.receipt.gas_used, MIN_TRANSACTION_GAS);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_responses_use_local_pending_receipts() {
         let provider = MockEthProvider::default();
         let parent =
@@ -832,7 +843,7 @@ mod tests {
         assert_eq!(receipt.receipt.transaction_hash, tx_hash);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_responses_report_missing_data_with_requested_id() {
         let provider = MockEthProvider::default();
         let (block, receipt) = block_with_transaction(1, B256::ZERO, 2, 0);
@@ -876,7 +887,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn block_details_match_rpc_block_with_withdrawals() {
         let provider = MockEthProvider::default();
         let (mut block, receipt) = block_with_transaction(17_034_870, B256::ZERO, 2, 0);

@@ -4,8 +4,8 @@
 //! announcement cell mask in both directions as well as a blob-elided `PooledTransactions`
 //! response per [EIP-8070](https://eips.ethereum.org/EIPS/eip-8070).
 
-use crate::utils::funded_transaction;
-use alloy_consensus::{constants::EIP4844_TX_TYPE_ID, Header};
+use crate::utils::{funded_transaction, osaka_provider};
+use alloy_consensus::constants::EIP4844_TX_TYPE_ID;
 use alloy_eips::{eip2718::Encodable2718, eip7594::BlobTransactionSidecarVariant};
 use alloy_primitives::{B128, B256, U256};
 use futures::{SinkExt, StreamExt};
@@ -17,7 +17,6 @@ use reth_eth_wire::{
 };
 use reth_eth_wire_types::{message::RequestPair, CellMasks, Cells, GetCells, PooledTransactions};
 use reth_ethereum_forks::EthereumHardfork;
-use reth_ethereum_primitives::Block;
 use reth_network::{
     config::rng_secret_key,
     test_utils::{PeerConfig, Testnet},
@@ -40,11 +39,12 @@ type RawEthStream = EthStream<P2PStream<ECIESStream<TcpStream>>, EthNetworkPrimi
 /// block range updates.
 async fn next_message(stream: &mut RawEthStream) -> EthMessage<EthNetworkPrimitives> {
     loop {
-        let message = tokio::time::timeout(Duration::from_secs(30), stream.next())
-            .await
-            .expect("timed out awaiting eth message")
-            .expect("stream terminated")
-            .expect("stream errored");
+        let message =
+            reth_concurrency::_async::time::timeout(Duration::from_secs(30), stream.next())
+                .await
+                .expect("timed out awaiting eth message")
+                .expect("stream terminated")
+                .expect("stream errored");
         if !matches!(message, EthMessage::BlockRangeUpdate(_)) {
             return message
         }
@@ -53,25 +53,12 @@ async fn next_message(stream: &mut RawEthStream) -> EthMessage<EthNetworkPrimiti
 
 #[test_case(EthVersion::Eth72; "eth72")]
 #[test_case(EthVersion::Eth73; "eth73")]
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_eth72_blob_announcements_and_elided_pooled_response(eth_version: EthVersion) {
     reth_tracing::init_test_tracing();
 
-    let provider = MockEthProvider::default().with_genesis_block();
-
-    // A tip after Osaka so the pool accepts EIP-7594 sidecars; the network status itself stays at
-    // the genesis head.
-    let tip = Header {
-        number: 1,
-        parent_hash: MAINNET.genesis_hash(),
-        timestamp: 1_780_000_000,
-        gas_limit: 30_000_000,
-        base_fee_per_gas: Some(7),
-        excess_blob_gas: Some(0),
-        blob_gas_used: Some(0),
-        ..Default::default()
-    };
-    provider.add_block(tip.hash_slow(), Block { header: tip, body: Default::default() });
+    // The network status stays at the genesis head.
+    let provider = osaka_provider();
 
     // Announce hashes to every peer instead of broadcasting transactions in full, so the raw
     // peer receives `NewPooledTransactionHashes` for non-blob transactions as well.
@@ -179,7 +166,7 @@ async fn test_eth72_blob_announcements_and_elided_pooled_response(eth_version: E
         .await
         .unwrap();
 
-    let event = tokio::time::timeout(Duration::from_secs(10), added.recv())
+    let event = reth_concurrency::_async::time::timeout(Duration::from_secs(10), added.recv())
         .await
         .expect("verified body and cells must be admitted")
         .unwrap();
@@ -195,7 +182,7 @@ async fn test_eth72_blob_announcements_and_elided_pooled_response(eth_version: E
 #[test_case(EthVersion::Eth72, false; "eth72_shared")]
 #[test_case(EthVersion::Eth73, false; "eth73_shared")]
 #[test_case(EthVersion::Eth73, true; "eth73_indexed")]
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_cells_and_response_form(eth_version: EthVersion, indexed: bool) {
     let provider = MockEthProvider::default().with_genesis_block();
     let net = Testnet::from_configs([PeerConfig::new(provider).with_protocols([eth_version])])
@@ -254,10 +241,9 @@ async fn test_cells_and_response_form(eth_version: EthVersion, indexed: bool) {
         let handle = node.transactions().unwrap().clone();
         let hashes = hashes.clone();
         let masks = masks.clone();
-        let fetch =
-            tokio::spawn(
-                async move { handle.get_cells_with_masks_from(raw_id, hashes, masks).await },
-            );
+        let fetch = reth_concurrency::_async::spawn(async move {
+            handle.get_cells_with_masks_from(raw_id, hashes, masks).await
+        });
         let EthMessage::GetCells(outgoing) = next_message(&mut stream).await else {
             panic!("expected get cells")
         };
@@ -281,7 +267,10 @@ async fn test_cells_and_response_form(eth_version: EthVersion, indexed: bool) {
             }))
             .await
             .unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(30), fetch).await.unwrap().unwrap();
+        let result = reth_concurrency::_async::time::timeout(Duration::from_secs(30), fetch)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             result,
             if valid_form { Ok(Some(reply)) } else { Err(RequestError::BadResponse) }

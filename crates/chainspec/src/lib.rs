@@ -16,6 +16,7 @@ mod constants;
 pub use constants::*;
 
 mod api;
+mod chain_config;
 /// The chain info module.
 mod info;
 /// The chain spec module.
@@ -26,6 +27,7 @@ pub use alloy_chains::{Chain, ChainKind, NamedChain};
 pub use reth_ethereum_forks::*;
 
 pub use api::EthChainSpec;
+pub use chain_config::chain_config;
 pub use info::ChainInfo;
 #[cfg(any(test, feature = "test-utils"))]
 pub use spec::test_fork_ids;
@@ -165,5 +167,26 @@ mod tests {
 
         let got = spec.next_block_base_fee(&parent, next_timestamp).unwrap_or_default();
         assert_eq!(expected, got, "Base fee calculation does not match expected value");
+    }
+
+    #[test]
+    fn next_block_base_fee_at_london_transition() {
+        let spec = ChainSpecBuilder::mainnet().build();
+        let london =
+            spec.ethereum_fork_activation(EthereumHardfork::London).block_number().unwrap();
+
+        // The last block before London has no base fee, and its child starts at the initial one.
+        let parent = Header {
+            number: london - 1,
+            gas_used: 15_000_000,
+            gas_limit: 30_000_000,
+            base_fee_per_gas: None,
+            ..Default::default()
+        };
+        assert_eq!(spec.next_block_base_fee(&parent, 0), Some(INITIAL_BASE_FEE));
+
+        // Before the last block before London, the child has no base fee either.
+        let parent = Header { number: london - 2, ..parent };
+        assert_eq!(spec.next_block_base_fee(&parent, 0), None);
     }
 }

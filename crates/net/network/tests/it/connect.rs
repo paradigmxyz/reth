@@ -24,7 +24,7 @@ use reth_tracing::init_test_tracing;
 use reth_transaction_pool::test_utils::testing_pool;
 use std::time::Duration;
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_establish_connections() {
     reth_tracing::init_test_tracing();
 
@@ -73,7 +73,7 @@ async fn test_establish_connections() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_already_connected() {
     reth_tracing::init_test_tracing();
 
@@ -105,7 +105,7 @@ async fn test_already_connected() {
     assert_eq!(peer1.network().num_connected_peers(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_get_peer() {
     reth_tracing::init_test_tracing();
 
@@ -123,7 +123,7 @@ async fn test_get_peer() {
     assert_eq!(peer0.network().num_connected_peers(), peers.len());
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_get_peer_by_id() {
     reth_tracing::init_test_tracing();
 
@@ -142,7 +142,7 @@ async fn test_get_peer_by_id() {
 }
 
 // expects a `ENODE="enode://"` env var that holds the record
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 #[ignore]
 async fn test_connect_to_trusted_peer() {
     reth_tracing::init_test_tracing();
@@ -166,7 +166,7 @@ async fn test_connect_to_trusted_peer() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_shutdown() {
     reth_tracing::init_test_tracing();
 
@@ -206,7 +206,7 @@ async fn test_shutdown() {
     assert_eq!(peer0.network().num_connected_peers(), 0);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_trusted_peer_only() {
     init_test_tracing();
 
@@ -229,7 +229,7 @@ async fn test_trusted_peer_only() {
     peer.add_peer(peer0);
 
     // wait 500ms, the number of connection is still 0.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    reth_concurrency::_async::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(peer.network().num_connected_peers(), 0);
 
     // add to trusted peer.
@@ -242,7 +242,7 @@ async fn test_trusted_peer_only() {
     peer1.add_peer(peer);
 
     // peer1 is untrusted, so its incoming session is never activated.
-    assert!(tokio::time::timeout(
+    assert!(reth_concurrency::_async::time::timeout(
         Duration::from_millis(500),
         event_stream.next_session_established()
     )
@@ -260,7 +260,7 @@ async fn test_trusted_peer_only() {
     // wait for the next session established event to check the peer1 incoming connection
     assert_eq!(event_stream.next_session_established().await, Some(*peer1.peer_id()));
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    reth_concurrency::_async::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(peer.network().num_connected_peers(), 2);
 
     // check that peer0 and peer1 both have peers.
@@ -268,7 +268,7 @@ async fn test_trusted_peer_only() {
     assert_eq!(peer1.network().num_connected_peers(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_network_state_change() {
     let net = Testnet::create(2).await.spawn();
     let [peer0, peer] = net.peers_array();
@@ -280,7 +280,7 @@ async fn test_network_state_change() {
     peer.add_peer(peer0);
 
     // wait 500ms, the number of connections is still 0, because network is Hibernate.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    reth_concurrency::_async::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(peer.network().num_connected_peers(), 0);
 
     // Set network state to Active.
@@ -291,7 +291,7 @@ async fn test_network_state_change() {
     assert_eq!(peer.network().num_connected_peers(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_exceed_outgoing_connections() {
     let net = Testnet::from_configs([
         PeerConfig::default(),
@@ -310,22 +310,22 @@ async fn test_exceed_outgoing_connections() {
 
     // wait 500ms, the number of connections is still 1, indicating that the max outbound is in
     // effect.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    reth_concurrency::_async::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(peer.network().num_connected_peers(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_disconnect_incoming_when_exceeded_incoming_connections() {
     let net = Testnet::from_configs([PeerConfig::default(), max_inbound(0)]).await.spawn();
     let [other_peer, peer] = net.peers_array();
 
     other_peer.add_peer(peer);
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    reth_concurrency::_async::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(peer.network().num_connected_peers(), 0);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_always_accept_incoming_connections_from_trusted_peers() {
     reth_tracing::init_test_tracing();
 
@@ -345,11 +345,13 @@ async fn test_always_accept_incoming_connections_from_trusted_peers() {
     // incoming connection should fail because exceeding max_inbound
     peer1.add_peer(peer);
 
-    let (peer_id, reason) =
-        tokio::time::timeout(Duration::from_secs(10), events_peer1.next_session_closed())
-            .await
-            .expect("untrusted peer was not rejected in time")
-            .unwrap();
+    let (peer_id, reason) = reth_concurrency::_async::time::timeout(
+        Duration::from_secs(10),
+        events_peer1.next_session_closed(),
+    )
+    .await
+    .expect("untrusted peer was not rejected in time")
+    .unwrap();
     assert_eq!(peer_id, *peer.peer_id());
     assert_eq!(reason, Some(DisconnectReason::TooManyPeers));
 
@@ -358,16 +360,18 @@ async fn test_always_accept_incoming_connections_from_trusted_peers() {
     // outbound connection from `peer2` should succeed
     peer2.add_peer(peer);
     // The rejected peer must not emit an established event before the trusted peer.
-    let established =
-        tokio::time::timeout(Duration::from_secs(10), events.next_session_established())
-            .await
-            .expect("trusted peer was not accepted in time");
+    let established = reth_concurrency::_async::time::timeout(
+        Duration::from_secs(10),
+        events.next_session_established(),
+    )
+    .await
+    .expect("trusted peer was not accepted in time");
     assert_eq!(established, Some(*peer2.peer_id()));
 
     assert_eq!(peer.network().num_connected_peers(), 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_rejected_by_already_connect() {
     reth_tracing::init_test_tracing();
 
@@ -385,18 +389,18 @@ async fn test_rejected_by_already_connect() {
     // incoming connection from the same peer should be rejected by already connected
     // and num_inbount should still be 1
     other_peer1.add_peer(peer);
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    reth_concurrency::_async::time::sleep(Duration::from_millis(500)).await;
 
     // incoming connection from other_peer2 should succeed
     other_peer2.add_peer(peer);
     assert_eq!(events.next_session_established().await, Some(*other_peer2.peer_id()));
 
     // wait 500ms and check that other_peer2 is not rejected by TooManyPeers
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    reth_concurrency::_async::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(peer.network().num_connected_peers(), 2);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_connect_many() {
     reth_tracing::init_test_tracing();
 
@@ -411,7 +415,7 @@ async fn test_connect_many() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_disconnect_then_connect() {
     reth_tracing::init_test_tracing();
 
@@ -431,7 +435,7 @@ async fn test_disconnect_then_connect() {
     assert_eq!(listener0.next_session_established().await, Some(*peer1.peer_id()));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_connect_peer_in_different_network_should_fail() {
     reth_tracing::init_test_tracing();
 
@@ -454,7 +458,7 @@ async fn test_connect_peer_in_different_network_should_fail() {
     assert_eq!(event_stream.peer_removed().await, Some(*mainnet_peer.peer_id()));
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[reth_concurrency::test(flavor = "multi_thread")]
 async fn test_reconnect_trusted() {
     reth_tracing::init_test_tracing();
 
@@ -490,10 +494,12 @@ async fn test_reconnect_trusted() {
     assert_eq!(peer0.network().num_connected_peers(), 0);
 
     // Await that peer0 redials its trusted peer once the backoff expired.
-    let reconnected =
-        tokio::time::timeout(Duration::from_secs(10), listener0.next_session_established())
-            .await
-            .expect("trusted peer was not redialed in time");
+    let reconnected = reth_concurrency::_async::time::timeout(
+        Duration::from_secs(10),
+        listener0.next_session_established(),
+    )
+    .await
+    .expect("trusted peer was not redialed in time");
     assert_eq!(reconnected, Some(*peer1.peer_id()));
     let peer = peer0.network().get_peer_by_id(*peer1.peer_id()).await.unwrap().unwrap();
     assert!(peer.direction.is_outgoing());

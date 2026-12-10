@@ -316,14 +316,14 @@ where
         if let Some(prefix_set) = self.prefix_sets.storage_prefix_sets.get(&hashed_address) {
             calculator = calculator.with_prefix_set(prefix_set.clone().freeze());
         }
-        let root_nodes = calculator.storage_root_nodes(hashed_address)?;
-        let root_hash = calculator.compute_root_hash(&root_nodes)?.unwrap_or(EMPTY_ROOT_HASH);
+        let root_node = calculator.storage_root_node(hashed_address)?;
+        let root_hash = calculator
+            .compute_root_hash(core::slice::from_ref(&root_node))?
+            .unwrap_or(EMPTY_ROOT_HASH);
         drop(calculator);
         if record_root_node {
             let mut encoded = Vec::new();
-            for root_node in root_nodes {
-                self.record_witness_node(&root_node.node, &mut encoded);
-            }
+            self.record_witness_node(&root_node.node, &mut encoded);
         }
         Ok(root_hash)
     }

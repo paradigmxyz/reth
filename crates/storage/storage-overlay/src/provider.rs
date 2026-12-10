@@ -49,9 +49,14 @@ use std::{
     ops::Deref,
     pin::Pin,
     sync::Arc,
-    time::Instant,
 };
 use tracing::instrument;
+
+#[cfg(not(all(feature = "fuzz", dst)))]
+use std::time::Instant;
+
+#[cfg(all(feature = "fuzz", dst))]
+use reth_concurrency::sync::time::Instant;
 
 /// Factory for creating overlay state providers with optional reverts and overlays.
 ///
@@ -657,6 +662,24 @@ where
                 input,
             )?)
         })
+    }
+
+    fn state_root_from_nodes_with_updates(
+        &self,
+        mut input: TrieInputSorted,
+    ) -> ProviderResult<(B256, TrieUpdates)> {
+        let overlay = self.state_trie_overlay(true)?;
+        if overlay.skipped_for_reused_sparse_trie() {
+            return Err(ProviderError::UnsupportedProvider)
+        }
+        input.prefix_sets.extend_ref(&overlay.input().prefix_sets);
+        // Layer cursor factories to avoid copying the accumulated simulation overlay each block.
+        Ok(StateRoot::new(
+            InMemoryTrieCursorFactory::new(self, &input.nodes),
+            HashedPostStateCursorFactory::new(self, &input.state),
+        )
+        .with_prefix_sets(input.prefix_sets.freeze())
+        .root_with_updates()?)
     }
 }
 
@@ -1376,6 +1399,10 @@ mod tests {
         assert!(state_provider_factory.state_trie_overlay_cache.is_empty());
         assert!(matches!(
             provider.state_root(HashedPostState::default()),
+            Err(ProviderError::UnsupportedProvider)
+        ));
+        assert!(matches!(
+            provider.state_root_from_nodes_with_updates(TrieInputSorted::default()),
             Err(ProviderError::UnsupportedProvider)
         ));
         assert!(state_provider_factory.state_trie_overlay_cache.is_empty());

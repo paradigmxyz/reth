@@ -10,11 +10,8 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
     Frame, Terminal,
 };
-use std::{
-    io,
-    time::{Duration, Instant},
-};
-use tracing::error;
+use reth_concurrency::sync::time::Instant;
+use std::{io, time::Duration};
 
 /// Available keybindings for the [`DbListTUI`]
 static CMDS: [(&str, &str); 6] = [
@@ -35,48 +32,55 @@ pub(crate) enum ViewMode {
     GoToPage,
 }
 
-/// Fetches a page of entries as pairs of the formatted key and the value serialized as JSON.
-pub(crate) type PageFetcher<'a> = Box<dyn FnMut(usize, usize) -> Vec<(String, String)> + 'a>;
+/// Formatted rows and the number of matches visited in snapshot order.
+#[derive(Default)]
+pub(super) struct Page {
+    /// Rows to display in walk order.
+    pub(super) entries: Vec<(String, String)>,
+    /// Includes matches skipped before the first displayed row.
+    pub(super) matched: usize,
+}
+
+impl Page {
+    fn start(&self) -> usize {
+        self.matched - self.entries.len()
+    }
+}
+
+/// Fetches up to `len` rows after skipping `start` matches in the same snapshot.
+type PageFetcher<'a> = Box<dyn FnMut(usize, usize) -> eyre::Result<Page> + 'a>;
 
 pub(crate) struct DbListTUI<'a> {
-    /// Fetcher for the next page of items.
-    ///
-    /// The fetcher is passed the index of the first item to fetch, and the number of items to
-    /// fetch from that item.
     fetch: PageFetcher<'a>,
-    /// Skip N indices of the key list in the DB.
-    skip: usize,
-    /// The amount of entries to show per page
+    page: Page,
+    /// The number of entries requested per page.
     count: usize,
-    /// The total number of entries in the database
-    total_entries: usize,
+    /// Exact once a filtered read reaches the end, or immediately for an unfiltered table.
+    total_entries: Option<usize>,
     /// The current view mode
     mode: ViewMode,
     /// The current state of the input buffer
     input: String,
     /// The state of the key list.
     list_state: ListState,
-    /// Entries to show in the TUI.
-    entries: Vec<(String, String)>,
 }
 
 impl<'a> DbListTUI<'a> {
     /// Create a new database list TUI
-    pub(crate) fn new(
+    pub(super) fn new(
         fetch: PageFetcher<'a>,
-        skip: usize,
+        page: Page,
         count: usize,
-        total_entries: usize,
+        total_entries: Option<usize>,
     ) -> Self {
         Self {
             fetch,
-            skip,
+            total_entries: total_entries.or((page.entries.len() < count).then_some(page.matched)),
+            page,
             count,
-            total_entries,
             mode: ViewMode::Normal,
             input: String::new(),
-            list_state: ListState::default(),
-            entries: Vec::new(),
+            list_state: ListState::default().with_selected(Some(0)),
         }
     }
 
@@ -85,7 +89,7 @@ impl<'a> DbListTUI<'a> {
         self.list_state.select(Some(
             self.list_state
                 .selected()
-                .map(|i| if i >= self.entries.len() - 1 { 0 } else { i + 1 })
+                .map(|i| if i >= self.page.entries.len().saturating_sub(1) { 0 } else { i + 1 })
                 .unwrap_or(0),
         ));
     }
@@ -95,41 +99,59 @@ impl<'a> DbListTUI<'a> {
         self.list_state.select(Some(
             self.list_state
                 .selected()
-                .map(|i| if i == 0 { self.entries.len() - 1 } else { i - 1 })
+                .map(|i| if i == 0 { self.page.entries.len().saturating_sub(1) } else { i - 1 })
                 .unwrap_or(0),
         ));
     }
 
-    fn reset(&mut self) {
-        self.list_state.select(Some(0));
-    }
-
     /// Fetch the next page of items
-    fn next_page(&mut self) {
-        if self.skip + self.count < self.total_entries {
-            self.skip += self.count;
-            self.fetch_page();
+    fn next_page(&mut self) -> eyre::Result<()> {
+        if self.total_entries.is_none_or(|total| self.page.matched < total) {
+            self.fetch_page(self.page.matched, self.count)?;
         }
+        Ok(())
     }
 
-    /// Fetch the previous page of items
-    fn previous_page(&mut self) {
-        if self.skip > 0 {
-            self.skip = self.skip.saturating_sub(self.count);
-            self.fetch_page();
+    /// Fetch the previous page of items.
+    fn previous_page(&mut self) -> eyre::Result<()> {
+        let end = self.page.start();
+        if end > 0 {
+            let start = end.saturating_sub(self.count);
+            self.fetch_page(start, end - start)?;
         }
+        Ok(())
     }
 
-    /// Go to a specific page.
-    fn go_to_page(&mut self, page: usize) {
-        self.skip = (self.count * page).min(self.total_entries - self.count);
-        self.fetch_page();
+    /// Go to a specific page, clamping an out-of-range request to the last page.
+    fn go_to_page(&mut self, page: usize) -> eyre::Result<()> {
+        if self.total_entries.is_none() &&
+            self.fetch_page(page.saturating_mul(self.count), self.count)?
+        {
+            return Ok(())
+        }
+        if let Some(total) = self.total_entries &&
+            total > 0
+        {
+            let last_page = (total - 1) / self.count;
+            self.fetch_page(page.min(last_page) * self.count, self.count)?;
+        }
+        Ok(())
     }
 
-    /// Fetch the current page
-    fn fetch_page(&mut self) {
-        self.entries = (self.fetch)(self.skip, self.count);
-        self.reset();
+    /// Fetches up to `len` rows after skipping `start` matches and learns the total from a short
+    /// page. Returns `false` and keeps the current page and selection if no rows are left.
+    fn fetch_page(&mut self, start: usize, len: usize) -> eyre::Result<bool> {
+        let len = self.total_entries.map_or(len, |total| len.min(total.saturating_sub(start)));
+        let page = (self.fetch)(start, len)?;
+        if page.entries.len() < len {
+            self.total_entries = Some(page.matched);
+        }
+        if page.entries.is_empty() {
+            return Ok(false)
+        }
+        self.page = page;
+        self.list_state.select(Some(0));
+        Ok(true)
     }
 
     /// Show the [`DbListTUI`] in the terminal.
@@ -141,9 +163,6 @@ impl<'a> DbListTUI<'a> {
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
 
-        // Load initial page
-        self.fetch_page();
-
         // Run event loop
         let tick_rate = Duration::from_millis(250);
         let res = event_loop(&mut terminal, &mut self, tick_rate);
@@ -153,12 +172,7 @@ impl<'a> DbListTUI<'a> {
         execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
         terminal.show_cursor()?;
 
-        // Handle errors
-        if let Err(err) = res {
-            error!("{err}");
-        }
-
-        Ok(())
+        res
     }
 }
 
@@ -167,7 +181,7 @@ fn event_loop<B: Backend>(
     terminal: &mut Terminal<B>,
     app: &mut DbListTUI<'_>,
     tick_rate: Duration,
-) -> io::Result<()>
+) -> eyre::Result<()>
 where
     io::Error: From<B::Error>,
 {
@@ -175,7 +189,7 @@ where
     let mut running = true;
     while running {
         // Render
-        terminal.draw(|f| ui(f, app))?;
+        terminal.draw(|f| ui(f, app)).map_err(io::Error::from)?;
 
         // Calculate timeout
         let timeout =
@@ -195,14 +209,14 @@ where
 }
 
 /// Handle incoming events
-fn handle_event(app: &mut DbListTUI<'_>, event: Event) -> io::Result<bool> {
+fn handle_event(app: &mut DbListTUI<'_>, event: Event) -> eyre::Result<bool> {
     if app.mode == ViewMode::GoToPage {
         if let Event::Key(key) = event {
             match key.code {
                 KeyCode::Enter => {
                     let input = std::mem::take(&mut app.input);
                     if let Ok(page) = input.parse() {
-                        app.go_to_page(page);
+                        app.go_to_page(page)?;
                     }
                     app.mode = ViewMode::Normal;
                 }
@@ -225,8 +239,8 @@ fn handle_event(app: &mut DbListTUI<'_>, event: Event) -> io::Result<bool> {
             KeyCode::Char('q') | KeyCode::Char('Q') => return Ok(true),
             KeyCode::Down => app.next(),
             KeyCode::Up => app.previous(),
-            KeyCode::Right => app.next_page(),
-            KeyCode::Left => app.previous_page(),
+            KeyCode::Right => app.next_page()?,
+            KeyCode::Left => app.previous_page()?,
             KeyCode::Char('G') => {
                 app.mode = ViewMode::GoToPage;
             }
@@ -239,7 +253,7 @@ fn handle_event(app: &mut DbListTUI<'_>, event: Event) -> io::Result<bool> {
             // TODO: This click event can be triggered outside of the list widget.
             MouseEventKind::Down(_) => {
                 let new_idx = (e.row as usize + app.list_state.offset()).saturating_sub(1);
-                if new_idx < app.entries.len() {
+                if new_idx < app.page.entries.len() {
                     app.list_state.select(Some(new_idx));
                 }
             }
@@ -255,7 +269,7 @@ fn handle_event(app: &mut DbListTUI<'_>, event: Event) -> io::Result<bool> {
 fn ui(f: &mut Frame<'_>, app: &mut DbListTUI<'_>) {
     let outer_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(95), Constraint::Percentage(5)].as_ref())
+        .constraints([Constraint::Min(0), Constraint::Length(3)])
         .split(f.area());
 
     // Columns
@@ -265,24 +279,36 @@ fn ui(f: &mut Frame<'_>, app: &mut DbListTUI<'_>) {
             .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
             .split(outer_chunks[0]);
 
-        let key_length = format!("{}", (app.skip + app.count).saturating_sub(1)).len();
+        let key_length = format!("{}", app.page.matched.saturating_sub(1)).len();
 
         let formatted_keys = app
+            .page
             .entries
             .iter()
             .enumerate()
             .map(|(i, (k, _))| {
-                ListItem::new(format!("[{:0>width$}]: {k}", i + app.skip, width = key_length))
+                ListItem::new(format!(
+                    "[{:0>width$}]: {k}",
+                    i + app.page.start(),
+                    width = key_length
+                ))
             })
             .collect::<Vec<_>>();
 
+        let total = app
+            .total_entries
+            .map_or_else(|| format!("≥{}", app.page.matched), |total| total.to_string());
+        let title = if app.page.entries.is_empty() {
+            format!("Keys (No rows on this page out of {total} entries)")
+        } else {
+            format!(
+                "Keys (Showing entries {}-{} out of {total} entries)",
+                app.page.start(),
+                app.page.matched - 1
+            )
+        };
         let key_list = List::new(formatted_keys)
-            .block(Block::default().borders(Borders::ALL).title(format!(
-                "Keys (Showing entries {}-{} out of {} entries)",
-                app.skip,
-                (app.skip + app.entries.len()).saturating_sub(1),
-                app.total_entries
-            )))
+            .block(Block::default().borders(Borders::ALL).title(title))
             .style(Style::default().fg(Color::White))
             .highlight_style(Style::default().fg(Color::Cyan).add_modifier(Modifier::ITALIC))
             .highlight_symbol("➜ ");
@@ -291,7 +317,7 @@ fn ui(f: &mut Frame<'_>, app: &mut DbListTUI<'_>) {
         let value_display = Paragraph::new(
             app.list_state
                 .selected()
-                .and_then(|selected| app.entries.get(selected))
+                .and_then(|selected| app.page.entries.get(selected))
                 .map_or("No value selected", |(_, value)| value),
         )
         .block(Block::default().borders(Borders::ALL).title("Value (JSON)"))
@@ -307,7 +333,10 @@ fn ui(f: &mut Frame<'_>, app: &mut DbListTUI<'_>) {
         ),
         ViewMode::GoToPage => Paragraph::new(format!(
             "Go to page (max {}): {}",
-            app.total_entries / app.count,
+            app.total_entries.map_or_else(
+                || "?".to_owned(),
+                |total| (total.saturating_sub(1) / app.count).to_string()
+            ),
             app.input
         )),
     }
@@ -318,4 +347,87 @@ fn ui(f: &mut Frame<'_>, app: &mut DbListTUI<'_>) {
     })
     .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
     f.render_widget(footer, outer_chunks[1]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn page(start: usize, len: usize, total: usize) -> Page {
+        let matched = start.saturating_add(len).min(total);
+        Page {
+            entries: (start..matched).map(|key| (key.to_string(), String::new())).collect(),
+            matched,
+        }
+    }
+
+    #[test]
+    fn paging_back_across_zero_restores_the_initial_page() {
+        let fetch = |start, len| Ok(page(start, len, 20));
+        let mut app = DbListTUI::new(Box::new(fetch), page(2, 5, 20), 5, None);
+        let initial = app.page.entries.clone();
+        app.previous_page().unwrap();
+        assert_eq!(app.page.entries, page(0, 2, 20).entries);
+        assert_eq!(app.total_entries, None);
+        app.next_page().unwrap();
+        assert_eq!(app.page.entries, initial);
+    }
+
+    #[test]
+    fn known_empty_page_skips_fetch() {
+        for total in [0, 2] {
+            let mut app = DbListTUI::new(
+                Box::new(|_, _| panic!("fetched an empty page")),
+                page(total, 5, total),
+                5,
+                None,
+            );
+            assert_eq!(app.total_entries, Some(total));
+            app.next_page().unwrap();
+            assert!(app.page.entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn right_past_a_full_last_page_keeps_its_rows_and_selection() {
+        let mut app = DbListTUI::new(Box::new(|_, _| Ok(page(2, 2, 2))), page(0, 2, 2), 2, None);
+        app.next();
+        app.next_page().unwrap();
+        assert_eq!(app.total_entries, Some(2));
+        assert_eq!(app.page.entries, page(0, 2, 2).entries);
+        assert_eq!(app.list_state.selected(), Some(1));
+    }
+
+    #[test]
+    fn go_to_page_discovers_the_total_and_clamps_to_the_last_page() {
+        for total in [4, 5] {
+            let mut app = DbListTUI::new(
+                Box::new(|start, len| Ok(page(start, len, total))),
+                page(0, 2, total),
+                2,
+                None,
+            );
+            app.go_to_page(usize::MAX).unwrap();
+            assert_eq!(app.total_entries, Some(total));
+            assert_eq!(app.page.entries, page((total - 1) / 2 * 2, 2, total).entries);
+            app.go_to_page(0).unwrap();
+            assert_eq!(app.page.entries, page(0, 2, total).entries);
+        }
+    }
+
+    #[test]
+    fn go_to_page_shows_the_cap_in_a_standard_terminal() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut app =
+            DbListTUI::new(Box::new(|start, len| Ok(page(start, len, 2))), page(0, 2, 2), 2, None);
+        app.mode = ViewMode::GoToPage;
+        for expected in ["Go to page (max ?):", "Go to page (max 0):"] {
+            terminal.draw(|frame| ui(frame, &mut app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let footer = (1..79).map(|x| buffer[(x, 22)].symbol()).collect::<String>();
+            assert_eq!(footer.trim(), expected);
+            app.next_page().unwrap();
+        }
+    }
 }

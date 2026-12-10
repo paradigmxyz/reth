@@ -12,10 +12,10 @@ use alloy_rpc_types_engine::{
 use alloy_rpc_types_eth::{Block, Header};
 use eyre::Result;
 use futures_util::future::BoxFuture;
+use reth_concurrency::_async::time::sleep;
 use reth_node_api::{EngineTypes, PayloadKind, PayloadTypes};
 use serde_json::Value;
 use std::{collections::HashSet, marker::PhantomData, time::Duration};
-use tokio::time::sleep;
 use tracing::debug;
 
 /// Mine a single block with the given transactions and verify the block was created
@@ -319,7 +319,7 @@ where
 
             if let Some(builder) = &env.node_clients[producer_idx].payload_builder {
                 // Wait for the pending build rather than racing it with an empty fallback payload.
-                tokio::time::timeout(
+                reth_concurrency::_async::time::timeout(
                     Duration::from_secs(30),
                     builder.resolve_kind(payload_id, PayloadKind::WaitForPending),
                 )

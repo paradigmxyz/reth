@@ -17,7 +17,7 @@ use std::sync::Arc;
 /// Versioned hash for the blob calls in these tests.
 const BLOB_HASH: B256 = b256!("0x0100000000000000000000000000000000000000000000000000000000000001");
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_transfer_logs_across_amsterdam() -> eyre::Result<()> {
     let chain_spec =
         Arc::new(test_chain_spec_builder().osaka_activated().with_amsterdam_at(24).build());
@@ -77,7 +77,7 @@ async fn test_simulate_v1_transfer_logs_across_amsterdam() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_block_access_list_hash_across_amsterdam() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
     let chain_spec =
@@ -123,7 +123,7 @@ async fn test_simulate_v1_block_access_list_hash_across_amsterdam() -> eyre::Res
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_no_fields_call_defaults_to_remaining_block_gas() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -196,18 +196,18 @@ async fn assert_validation_uses_remaining_gas(fork: EthereumHardfork) -> eyre::R
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_validation_omitted_gas_uses_remaining_gas_osaka() -> eyre::Result<()> {
     assert_validation_uses_remaining_gas(EthereumHardfork::Osaka).await
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_validation_omitted_gas_uses_remaining_gas_amsterdam() -> eyre::Result<()>
 {
     assert_validation_uses_remaining_gas(EthereumHardfork::Amsterdam).await
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_validation_omitted_gas_uses_remaining_state_gas_amsterdam(
 ) -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
@@ -245,7 +245,7 @@ async fn test_simulate_v1_validation_omitted_gas_uses_remaining_state_gas_amster
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_execution_gas_cap_amsterdam() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -288,7 +288,7 @@ async fn test_simulate_v1_execution_gas_cap_amsterdam() -> eyre::Result<()> {
 }
 
 /// The EIP-8037 total transaction gas cap of `2^32 - 1` applies in neither simulate mode.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_total_gas_cap_amsterdam() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -336,7 +336,7 @@ async fn test_simulate_v1_total_gas_cap_amsterdam() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_blockhash_reads_prior_simulated_block() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -374,7 +374,7 @@ async fn test_simulate_v1_blockhash_reads_prior_simulated_block() -> eyre::Resul
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_applies_withdrawals_override() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -427,7 +427,7 @@ async fn test_simulate_v1_applies_withdrawals_override() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_withdrawals_limit() -> eyre::Result<()> {
     let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::Shanghai).build_single().await?;
     let provider = node.rpc_provider();
@@ -472,7 +472,7 @@ async fn test_simulate_v1_withdrawals_limit() -> eyre::Result<()> {
 }
 
 /// `eth_simulateV1` uses base fee overrides that a block can hold and rejects larger ones.
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_base_fee_override_bounds() -> eyre::Result<()> {
     let (node, _) = EthereumNode::test_setup_for(EthereumHardfork::Cancun).build_single().await?;
     let provider = node.rpc_provider();
@@ -512,7 +512,7 @@ async fn test_simulate_v1_base_fee_override_bounds() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_moved_precompile_keeps_warm_addresses() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -564,7 +564,7 @@ async fn test_simulate_v1_moved_precompile_keeps_warm_addresses() -> eyre::Resul
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_explicit_gas_over_remaining_block_gas_errors() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -590,7 +590,7 @@ async fn test_simulate_v1_explicit_gas_over_remaining_block_gas_errors() -> eyre
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_validation_error_codes() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -667,7 +667,7 @@ async fn test_simulate_v1_validation_error_codes() -> eyre::Result<()> {
 /// EIP-4844.
 ///
 /// Reproduces <https://github.com/paradigmxyz/reth/issues/21809>
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_with_max_fee_per_blob_gas_only() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -718,7 +718,7 @@ async fn test_simulate_v1_with_max_fee_per_blob_gas_only() -> eyre::Result<()> {
 /// Tests that `eth_simulateV1` defaults a missing `maxFeePerBlobGas` to 0 for a blob call.
 ///
 /// Reproduces <https://github.com/paradigmxyz/reth/issues/28631>
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_blob_call_without_max_fee_per_blob_gas() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -752,7 +752,7 @@ async fn test_simulate_v1_blob_call_without_max_fee_per_blob_gas() -> eyre::Resu
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_too_many_blocks_error() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 
@@ -775,7 +775,7 @@ async fn test_simulate_v1_too_many_blocks_error() -> eyre::Result<()> {
     Ok(())
 }
 
-#[tokio::test]
+#[reth_concurrency::test]
 async fn test_simulate_v1_sender_at_max_nonce_errors() -> eyre::Result<()> {
     reth_tracing::init_test_tracing();
 

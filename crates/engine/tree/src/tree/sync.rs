@@ -15,17 +15,17 @@ use alloy_consensus::BlockHeader;
 use alloy_eips::BlockNumHash;
 use alloy_primitives::B256;
 use alloy_rpc_types_engine::ForkchoiceState;
-use reth_errors::ProviderResult;
+use reth_errors::{ProviderError, ProviderResult};
 use reth_evm::ConfigureEvm;
 use reth_network_p2p::full_block::SealedBlockWithAccessList;
 use reth_payload_primitives::{BuiltPayload, PayloadTypes};
 use reth_primitives_traits::{NodePrimitives, SealedHeader};
 use reth_provider::{
-    BalProvider, BlockReader, ChangeSetReader, DatabaseProviderFactory, HeaderProvider,
-    PruneCheckpointReader, StageCheckpointReader, StateProviderFactory, StateReader,
-    StorageChangeSetReader, StorageSettingsCache,
+    BalProvider, BlockHashReader, BlockReader, ChangeSetReader, DatabaseProviderFactory,
+    HeaderProvider, PruneCheckpointReader, StageCheckpointReader, StateProviderFactory,
+    StateReader, StorageChangeSetReader, StorageSettingsCache,
 };
-use reth_stages_api::ControlFlow;
+use reth_stages_api::{ControlFlow, StageId};
 use tracing::{debug, instrument, trace, warn};
 
 impl<N, P, T, V, C> EngineApiTreeHandler<N, P, T, V, C>
@@ -96,7 +96,9 @@ where
     ///  - moving the remaining canonical in-memory blocks to the non-canonical section
     ///  - making the backfill block the canonical head
     ///
-    /// In case backfill resulted in an unwind, this will remove all in-memory blocks.
+    /// In case backfill resulted in an unwind, this will remove all in-memory blocks, use the
+    /// lowest of the Finish, Execution and `MerkleExecute` checkpoints as the backfill height, and
+    /// run backfill again if it is below the unwind target.
     ///
     /// If the header of the backfill block is not found in the database, the in-memory blocks, the
     /// canonical head and the persisted block stay as they are. An error reading it is returned
@@ -107,15 +109,34 @@ where
     ) -> Result<(), InsertBlockFatalError> {
         debug!(target: "engine::tree", "received backfill sync finished event");
         self.backfill_sync_state = BackfillSyncState::Idle;
+        self.backfill_repair = false;
 
-        // Pipeline unwound, memorize the invalid block and wait for CL for next sync target.
+        // The header is read from the database, because the provider prefers the canonical
+        // in-memory blocks, which can still hold a block that backfill replaced at this height.
+        let provider = self.provider.database_provider_ro()?;
+
+        // Pipeline unwound, memorize the invalid block.
+        let mut repair_target = None;
         let backfill_height = if let ControlFlow::Unwind { bad_block, target } = &ctrl {
             warn!(target: "engine::tree", invalid_block=?bad_block, "Bad block detected in unwind");
             // update the `invalid_headers` cache with the new invalid header
             self.state.invalid_headers.insert(**bad_block);
 
-            // if this was an unwind then the target is the new height
-            Some(*target)
+            // Stages below the unwind target are not unwound, and an import without state leaves
+            // `Execution` and `MerkleExecute` behind `Finish`, so resume from the lowest.
+            let mut height = *target;
+            for stage in [StageId::Finish, StageId::Execution, StageId::MerkleExecute] {
+                let checkpoint = provider.get_stage_checkpoint(stage)?.unwrap_or_default();
+                height = height.min(checkpoint.block_number);
+            }
+            if height < *target {
+                repair_target = Some(
+                    provider
+                        .block_hash(*target)?
+                        .ok_or_else(|| ProviderError::HeaderNotFound((*target).into()))?,
+                );
+            }
+            Some(height)
         } else {
             // backfill height is the block number that the backfill finished at
             ctrl.block_number()
@@ -126,15 +147,12 @@ where
 
         // state house keeping after backfill sync
         // remove all executed blocks below the backfill height
-        //
-        // The header is read from the database, because the provider prefers the canonical
-        // in-memory blocks, which can still hold a block that backfill replaced at this height.
-        let Some(backfill_head) =
-            self.provider.database_provider_ro()?.sealed_header(backfill_height)?
-        else {
+        let Some(backfill_head) = provider.sealed_header(backfill_height)? else {
             debug!(target: "engine::tree", ?ctrl, "Backfill block not found");
             return Ok(())
         };
+        // Release the read transaction before buffered blocks are executed below.
+        drop(provider);
         let backfill_num_hash = backfill_head.num_hash();
 
         if ctrl.is_unwind() {
@@ -172,6 +190,14 @@ where
             self.on_canonicalized_sync_target(backfill_num_hash.hash);
         }
 
+        // Lagging stages catch up to the unwind target before the tree builds on it. Nothing ran
+        // during backfill, so this skips the deferral checks of `emit_event`.
+        if let Some(hash) = repair_target {
+            self.backfill_repair = true;
+            self.dispatch_backfill_action(BackfillAction::Start(hash.into()));
+            return Ok(())
+        }
+
         // check if we need to run backfill again by comparing the most recent backfill target
         // height to the backfill height
         let Some(sync_target_state) = self.state.forkchoice_state_tracker.sync_target_state()
@@ -193,13 +219,15 @@ where
         // None then we can't check the distance anyways.
         //
         // If both are Some, we perform another distance check and return the desired backfill
-        // target
+        // target. A pass after an unwind can finish here, and a target on a rejected block would
+        // only unwind again.
         if let Some(backfill_target) =
             ctrl.block_number().zip(newest_target).and_then(|(progress, target_number)| {
                 // Determines whether or not we should run backfill again, in case
                 // the new gap is still large enough and requires running backfill again
                 self.backfill_sync_target(progress, target_number, None)
-            })
+            }) &&
+            !self.has_rejected_buffered_ancestor(backfill_target)
         {
             // request another backfill run
             self.emit_event(EngineApiEvent::BackfillAction(BackfillAction::Start(
@@ -219,21 +247,32 @@ where
             self.state.buffer.lowest_ancestor(&sync_target_state.head_block_hash)
         {
             let current_head_num = self.state.tree_state.current_canonical_head.number;
-            let target_head_num = lowest_buffered.number();
+            // The buffered block is already available; only its missing ancestors need downloading.
+            let missing_parent_num = lowest_buffered.number().saturating_sub(1);
 
-            if let Some(distance) = self.distance_from_local_tip(current_head_num, target_head_num)
+            if let Some(distance) =
+                self.distance_from_local_tip(current_head_num, missing_parent_num)
             {
                 // There are blocks between current head and FCU target, download them
                 debug!(
                     target: "engine::tree",
                     %current_head_num,
-                    %target_head_num,
+                    %missing_parent_num,
                     %distance,
                     "Backfill complete, downloading remaining blocks to reach FCU target"
                 );
 
                 self.emit_event(EngineApiEvent::Download(
                     DownloadRequest::block_range(lowest_buffered.parent_num_hash(), distance)
+                        .with_access_lists(self.should_download_access_lists()),
+                ));
+                return Ok(());
+            }
+
+            // Equal heights do not identify the same parent on a fork.
+            if lowest_buffered.parent_hash() != self.state.tree_state.current_canonical_head.hash {
+                self.emit_event(EngineApiEvent::Download(
+                    DownloadRequest::single_block(lowest_buffered.parent_hash())
                         .with_access_lists(self.should_download_access_lists()),
                 ));
                 return Ok(());

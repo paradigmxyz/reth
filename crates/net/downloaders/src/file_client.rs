@@ -2,7 +2,7 @@ use alloy_consensus::BlockHeader;
 use alloy_eips::BlockHashOrNumber;
 use alloy_primitives::{BlockHash, BlockNumber, Sealable, B256};
 use async_compression::tokio::bufread::GzipDecoder;
-use futures::{future, Future};
+use futures::{future, Future, StreamExt};
 use itertools::{Either, Itertools};
 use reth_consensus::{Consensus, ConsensusError};
 use reth_network_p2p::{
@@ -21,7 +21,6 @@ use tokio::{
     fs::File,
     io::{AsyncReadExt, BufReader},
 };
-use tokio_stream::StreamExt;
 use tokio_util::codec::FramedRead;
 use tracing::{debug, trace, warn};
 
@@ -722,7 +721,7 @@ mod tests {
         io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
     };
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn streams_bodies_from_buffer() {
         // Generate some random blocks
         let factory = create_test_provider_factory();
@@ -752,7 +751,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn download_headers_at_fork_head() {
         reth_tracing::init_test_tracing();
 
@@ -786,7 +785,7 @@ mod tests {
         assert!(downloader.next().await.is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_download_headers_from_file() {
         reth_tracing::init_test_tracing();
 
@@ -812,7 +811,7 @@ mod tests {
         assert_eq!(downloaded_headers, headers[1..]);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_download_bodies_from_file() {
         // Generate some random blocks
         let factory = create_test_provider_factory();
@@ -838,7 +837,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn strict_chunk_decode_fails_on_invalid_block() {
         let (file, _, _) = generate_bodies_file(0..=2).await;
         let chunk_byte_len = file.metadata().await.unwrap().len();
@@ -851,7 +850,7 @@ mod tests {
         assert_matches!(err, FileClientError::Consensus(ConsensusError::BaseFeeMissing));
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn lenient_chunk_decode_skips_invalid_blocks() {
         let (file, _, _) = generate_bodies_file(0..=2).await;
         let chunk_byte_len = file.metadata().await.unwrap().len();
@@ -869,7 +868,7 @@ mod tests {
         assert!(client.tip().is_none());
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn trailing_transaction_data_at_eof_is_rejected() {
         let block = alloy_primitives::hex!(
             "f902cef90259a01f1e77fa4e08a5ce98ba78db75ca1a4623c10e832eeff5a4a770e9d5048bfa95a01dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d4934794000000000000000000000000000000000000c0fea059eb85c4cc1486f67674192abb9fff7ae7f38f2ecdd3c87458ae2b8462eb5ca2a0a79a055a833e5c8e9364a9f6f06e1e01856d25a3cc21bad067cd94eb5cf9c7e9a0f78dfb743fbd92ade140711c8bbc542b5e307f0ab7984eff35d751969fe57efab901000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000080018401c9c3808252080c80a000000000000000000000000000000000000000000000000000000000000000008800000000000000000aa056e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b4218080a00000000000000000000000000000000000000000000000000000000000000000a0e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855f86eb86c02f8680180830f4240830f424082520894000000000000000000000000000000000000c0de8080c001a079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798a03d1613cba75c9e7513aee78156909bdb32050830f2faa3125e8fd64b5778be3000c0c0"
@@ -888,7 +887,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_chunk_download_headers_from_file() {
         reth_tracing::init_test_tracing();
 
@@ -937,7 +936,7 @@ mod tests {
         assert_eq!(headers[1..], downloaded_headers);
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn test_chunk_download_headers_from_gzip_file() {
         reth_tracing::init_test_tracing();
 
