@@ -15,14 +15,12 @@ use tracing::{error, instrument, trace};
 mod node;
 mod value;
 
-pub(crate) use node::OwnedTrieNode;
+pub(crate) use node::{OwnedTrieNode, VisitedNode};
 pub use value::{
     DeferredValueEncoder, LeafValueEncoder, StorageDeferredValueEncoder, StorageValueEncoder,
 };
 
-use node::{
-    trim_nibbles_prefix, BranchFrame, ChildProgress, NodeDescriptor, StackChild, VisitedNode,
-};
+use node::{trim_nibbles_prefix, BranchFrame, ChildProgress, NodeDescriptor, StackChild};
 
 const TRACE_TARGET: &str = "trie::node_iter_v2";
 
@@ -84,8 +82,7 @@ impl<TC, HC, RF> TrieNodeIterState<TC, HC, RF> {
         }
     }
 
-    /// Starts a traversal with one encoder and prefix set shared by all its subtries.
-    pub(crate) fn start<'a, VE>(
+    fn start<'a, VE>(
         &'a mut self,
         rlp_encode_buf: &'a mut Vec<u8>,
         prefix_set: &'a mut PrefixSet,
@@ -100,6 +97,44 @@ impl<TC, HC, RF> TrieNodeIterState<TC, HC, RF> {
         self.hashed_cursor.reset();
         Traversal::new(self, rlp_encode_buf, prefix_set, value_encoder)
     }
+
+    /// Visits finalized nodes in each requested subtrie in depth-first post-order. Each request
+    /// supplies a root prefix, a predicate for opening cached hashes, and visitor context.
+    /// The requests share cursor lookahead for this call, including across gaps. Overlapping or
+    /// out-of-order requests reposition the underlying cursors as needed.
+    ///
+    /// If traversal or the visitor returns an error, discard any partial output from the call.
+    pub(crate) fn walk_subtries<VE, F, C>(
+        &mut self,
+        rlp_encode_buf: &mut Vec<u8>,
+        prefix_set: &mut PrefixSet,
+        value_encoder: &mut VE,
+        subtries: impl IntoIterator<Item = (Nibbles, F, C)>,
+        visit: impl FnMut(&mut C, VisitedNode<'_, RF>) -> Result<(), TrieTraversalError>,
+    ) -> Result<(), TrieTraversalError>
+    where
+        TC: TrieCursor,
+        HC: HashedCursor,
+        VE: LeafValueEncoder<Value = HC::Value, DeferredEncoder = RF>,
+        F: FnMut(&Nibbles) -> bool,
+    {
+        self.start(rlp_encode_buf, prefix_set, value_encoder).walk_subtries(subtries, visit)
+    }
+
+    /// Calculates only the global root node, including the root of an empty trie.
+    pub(crate) fn root<VE>(
+        &mut self,
+        rlp_encode_buf: &mut Vec<u8>,
+        prefix_set: &mut PrefixSet,
+        value_encoder: &mut VE,
+    ) -> Result<OwnedTrieNode, TrieTraversalError>
+    where
+        TC: TrieCursor,
+        HC: HashedCursor,
+        VE: LeafValueEncoder<Value = HC::Value, DeferredEncoder = RF>,
+    {
+        self.start(rlp_encode_buf, prefix_set, value_encoder).root()
+    }
 }
 
 impl<TC, HC> TrieNodeIterState<TC, HC, StorageDeferredValueEncoder>
@@ -107,27 +142,52 @@ where
     TC: TrieStorageCursor,
     HC: HashedStorageCursor<Value = U256>,
 {
-    /// Starts a traversal for this account with its changed-slot prefixes. Returns `None` when
-    /// the account has no storage.
-    pub(crate) fn start_storage<'a>(
-        &'a mut self,
-        rlp_encode_buf: &'a mut Vec<u8>,
-        prefix_set: &'a mut PrefixSet,
-        value_encoder: &'a mut StorageValueEncoder,
-        hashed_address: B256,
-        cursor_start: StorageCursorStart,
-    ) -> Result<Option<Traversal<'a, TC, HC, StorageValueEncoder>>, TrieTraversalError> {
+    fn select_storage(&mut self, hashed_address: B256) -> Result<bool, TrieTraversalError> {
         self.hashed_cursor.set_hashed_address(hashed_address);
         if self.hashed_cursor.is_storage_empty()? {
-            return Ok(None)
+            return Ok(false)
         }
         self.trie_cursor.set_hashed_address(hashed_address);
-        Ok(Some(match cursor_start {
-            StorageCursorStart::Reset => self.start(rlp_encode_buf, prefix_set, value_encoder),
-            StorageCursorStart::UseCurrent => {
-                Traversal::new(self, rlp_encode_buf, prefix_set, value_encoder)
-            }
-        }))
+        Ok(true)
+    }
+
+    /// Like [`Self::walk_subtries`], but selects a storage account before requesting any subtries.
+    /// Returns `false` without calling either closure if the account has no storage.
+    pub(crate) fn walk_storage_subtries<F, C, I>(
+        &mut self,
+        rlp_encode_buf: &mut Vec<u8>,
+        prefix_set: &mut PrefixSet,
+        hashed_address: B256,
+        subtries: impl FnOnce() -> I,
+        visit: impl FnMut(
+            &mut C,
+            VisitedNode<'_, StorageDeferredValueEncoder>,
+        ) -> Result<(), TrieTraversalError>,
+    ) -> Result<bool, TrieTraversalError>
+    where
+        I: IntoIterator<Item = (Nibbles, F, C)>,
+        F: FnMut(&Nibbles) -> bool,
+    {
+        if !self.select_storage(hashed_address)? {
+            return Ok(false)
+        }
+        // Seek without resetting so cached cursor state can be reused after account selection.
+        Traversal::new(self, rlp_encode_buf, prefix_set, &mut StorageValueEncoder)
+            .walk_subtries(subtries(), visit)?;
+        Ok(true)
+    }
+
+    /// Calculates only the global root node for a storage account.
+    pub(crate) fn storage_root(
+        &mut self,
+        rlp_encode_buf: &mut Vec<u8>,
+        prefix_set: &mut PrefixSet,
+        hashed_address: B256,
+    ) -> Result<OwnedTrieNode, TrieTraversalError> {
+        if !self.select_storage(hashed_address)? {
+            return Ok(OwnedTrieNode::empty_root())
+        }
+        self.root(rlp_encode_buf, prefix_set, &mut StorageValueEncoder)
     }
 }
 
@@ -585,16 +645,8 @@ where
     }
 }
 
-/// How to position the cursors after selecting a storage account.
-pub(crate) enum StorageCursorStart {
-    /// Seek without resetting after selection so cached cursor state can be reused.
-    UseCurrent,
-    /// Reset both underlying cursors before seeking.
-    Reset,
-}
-
 /// Holds cursor lookahead across subtries for the lifetime of one traversal.
-pub(crate) struct Traversal<'a, TC, HC, VE: LeafValueEncoder> {
+struct Traversal<'a, TC, HC, VE: LeafValueEncoder> {
     state: &'a mut TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
     buf: &'a mut Vec<u8>,
     prefix_set: &'a mut PrefixSet,
@@ -631,8 +683,8 @@ where
 {
     /// Starts a traversal at `root_path`, bounded by that prefix. The empty path walks the whole
     /// trie. For a reusable cached child hash, `must_descend` returns true if the caller needs the
-    /// nodes behind that hash. The cursors reset only for overlapping ranges that need it.
-    pub(crate) fn subtrie<const DESCENDANTS: bool, F>(
+    /// nodes behind that hash. A range starting before the previous range ends may reset a cursor.
+    fn subtrie<const DESCENDANTS: bool, F>(
         &mut self,
         root_path: Nibbles,
         must_descend: F,
@@ -673,12 +725,42 @@ where
             step: Step::FindRange,
         })
     }
+
+    fn walk_subtries<F, C>(
+        &mut self,
+        subtries: impl IntoIterator<Item = (Nibbles, F, C)>,
+        mut visit: impl FnMut(
+            &mut C,
+            VisitedNode<'_, VE::DeferredEncoder>,
+        ) -> Result<(), TrieTraversalError>,
+    ) -> Result<(), TrieTraversalError>
+    where
+        F: FnMut(&Nibbles) -> bool,
+    {
+        for (path, must_descend, mut context) in subtries {
+            let mut nodes = self.subtrie::<true, _>(path, must_descend)?;
+            while let Some(node) = nodes.next()? {
+                visit(&mut context, node)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn root(&mut self) -> Result<OwnedTrieNode, TrieTraversalError> {
+        let mut nodes = self.subtrie::<false, _>(Nibbles::new(), |_| false)?;
+        let Some(root) = nodes.next()? else {
+            return Err(TrieTraversalError::TrieInconsistency(
+                "root calculation returned no root node".to_string(),
+            ))
+        };
+        root.into_node()
+    }
 }
 
 /// A lending iterator in depth-first post-order. Each call yields one materialized node, with
 /// separate branch and extension nodes. Blinded children are used to build the trie, not yielded.
 /// With `DESCENDANTS` disabled, traversal computes the same trie but yields only its local root.
-pub(crate) struct TrieNodeIterV2<'a, TC, HC, VE: LeafValueEncoder, F, const DESCENDANTS: bool> {
+struct TrieNodeIterV2<'a, TC, HC, VE: LeafValueEncoder, F, const DESCENDANTS: bool> {
     state: &'a mut TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
     buf: &'a mut Vec<u8>,
     prefix_set: &'a mut PrefixSet,
@@ -712,9 +794,7 @@ where
     /// [`VisitedNode::into_node`], the iterator is stopped and its partial output must be
     /// discarded. Otherwise, `None` means the subtrie is exhausted.
     #[inline]
-    pub(crate) fn next(
-        &mut self,
-    ) -> Result<Option<VisitedNode<'_, VE::DeferredEncoder>>, TrieTraversalError> {
+    fn next(&mut self) -> Result<Option<VisitedNode<'_, VE::DeferredEncoder>>, TrieTraversalError> {
         Ok(self.advance()?.map(|descriptor| VisitedNode {
             descriptor,
             children: &mut self.state.child_stack,
