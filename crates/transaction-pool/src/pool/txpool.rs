@@ -830,6 +830,7 @@ impl<T: TransactionOrdering> TxPool<T> {
 
         self.validate_auth(&tx, on_chain_nonce, on_chain_code_hash)?;
 
+        let sender_id = tx.sender_id();
         match self.all_transactions.insert_tx(tx, on_chain_balance, on_chain_nonce) {
             Ok(InsertOk { transaction, move_to, replaced_tx, mut updates, state }) => {
                 // Interleave update processing and new-tx insertion so that live
@@ -878,6 +879,13 @@ impl<T: TransactionOrdering> TxPool<T> {
             Err(err) => {
                 // Update invalid transactions metric
                 self.metrics.invalid_transactions.increment(1);
+                if self.config.enforce_tracked_nonce {
+                    self.all_transactions.record_tracked_sender_info(
+                        sender_id,
+                        on_chain_nonce,
+                        on_chain_balance,
+                    );
+                }
                 match err {
                     InsertErr::Underpriced { existing: _, transaction } => Err(PoolError::new(
                         *transaction.hash(),
@@ -1562,6 +1570,24 @@ impl<T: PoolTransaction> AllTransactions<T> {
         }
     }
 
+    /// Records a newer validated [`SenderInfo`] observation for `enforce_tracked_nonce` when an
+    /// insertion is rejected before a [`SenderEntry`] exists.
+    pub(crate) fn record_tracked_sender_info(
+        &mut self,
+        sender: SenderId,
+        on_chain_nonce: u64,
+        on_chain_balance: U256,
+    ) {
+        if let Some(entry) = self.senders.get_mut(&sender) {
+            entry.info.update(on_chain_nonce, on_chain_balance);
+        } else {
+            self.tracked_sender_info
+                .entry(sender)
+                .or_default()
+                .update(on_chain_nonce, on_chain_balance);
+        }
+    }
+
     /// Updates the block specific info
     fn set_block_info(&mut self, block_info: BlockInfo) {
         let BlockInfo {
@@ -1956,6 +1982,18 @@ impl<T: PoolTransaction> AllTransactions<T> {
         }
     }
 
+    /// Records EIP-7702 authority delegations for the given transaction.
+    ///
+    /// This is a noop for non EIP-7702 transactions.
+    fn insert_auths(auths_map: &mut FxHashMap<SenderId, B256Set>, tx: &ValidPoolTransaction<T>) {
+        let Some(auths) = &tx.authority_ids else { return };
+
+        let tx_hash = *tx.hash();
+        for &auth in auths {
+            auths_map.entry(auth).or_default().insert(tx_hash);
+        }
+    }
+
     /// Additional checks for a new transaction against the sender's existing transactions.
     ///
     /// Enforces:
@@ -2118,7 +2156,19 @@ impl<T: PoolTransaction> AllTransactions<T> {
         let inserted_tx_id = *transaction.id();
         // Probe `senders` once up front; split field borrows let us validate against the entry
         // before committing or rolling back on error without mutating the map.
-        let sender_entry = self.senders.entry(inserted_tx_id.sender);
+        let mut sender_entry = self.senders.entry(inserted_tx_id.sender);
+        match &mut sender_entry {
+            hash_map::Entry::Occupied(occupied) => {
+                occupied.get_mut().info.update(on_chain_nonce, on_chain_balance);
+            }
+            hash_map::Entry::Vacant(_) => {
+                if !self.tracked_sender_info.is_empty() &&
+                    let Some(info) = self.tracked_sender_info.get_mut(&inserted_tx_id.sender)
+                {
+                    info.update(on_chain_nonce, on_chain_balance);
+                }
+            }
+        }
         let existing_txs = match &sender_entry {
             hash_map::Entry::Occupied(occupied) => Some(&occupied.get().txs),
             hash_map::Entry::Vacant(_) => None,
@@ -2205,16 +2255,17 @@ impl<T: PoolTransaction> AllTransactions<T> {
                 };
 
                 self.by_hash.insert(*transaction.hash(), Arc::clone(&transaction));
+                Self::insert_auths(&mut self.auths, &transaction);
                 self.tx_type_counts.inc(transaction.transaction.ty());
                 self.metrics.all_transactions_by_all_senders.increment(1.0);
 
-                if !self.tracked_sender_info.is_empty() {
-                    self.tracked_sender_info.remove(&inserted_tx_id.sender);
-                }
-                vacant.insert(SenderEntry {
-                    info: SenderInfo { state_nonce: on_chain_nonce, balance: on_chain_balance },
-                    txs: SenderTxs::Single(pool_tx),
-                });
+                let mut info = if self.tracked_sender_info.is_empty() {
+                    SenderInfo::default()
+                } else {
+                    self.tracked_sender_info.remove(&inserted_tx_id.sender).unwrap_or_default()
+                };
+                info.update(on_chain_nonce, on_chain_balance);
+                vacant.insert(SenderEntry { info, txs: SenderTxs::Single(pool_tx) });
 
                 Ok(InsertOk {
                     transaction,
@@ -2260,7 +2311,7 @@ impl<T: PoolTransaction> AllTransactions<T> {
                     None
                 };
 
-                entry.info.update(on_chain_nonce, on_chain_balance);
+                Self::insert_auths(&mut self.auths, &transaction);
 
                 // Walk consecutive nonces starting from `on_chain_nonce` to update gaps, balances,
                 // ancestor flags, and subpools.
@@ -2328,17 +2379,29 @@ impl<T: PoolTransaction> AllTransactions<T> {
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn assert_invariants(&self) {
         let mut total = 0usize;
-        for entry in self.senders.values() {
+        let mut expected_auths = FxHashMap::default();
+        for (&sender, entry) in &self.senders {
             match &entry.txs {
-                SenderTxs::Single(_) => total += 1,
+                SenderTxs::Single(tx) => {
+                    assert_eq!(tx.transaction.sender_id(), sender);
+                    assert!(self.by_hash.contains_key(tx.transaction.hash()));
+                    Self::insert_auths(&mut expected_auths, &tx.transaction);
+                    total += 1;
+                }
                 SenderTxs::Multi(map) => {
                     assert!(map.len() > 1, "SenderTxs::Multi must hold at least 2 transactions");
+                    for (&nonce, tx) in map.iter() {
+                        assert_eq!(tx.transaction.sender_id(), sender);
+                        assert_eq!(tx.transaction.nonce(), nonce);
+                        assert!(self.by_hash.contains_key(tx.transaction.hash()));
+                        Self::insert_auths(&mut expected_auths, &tx.transaction);
+                    }
                     total += map.len();
                 }
             }
         }
         assert_eq!(self.by_hash.len(), total, "by_hash.len() != senders tx total");
-        assert!(self.auths.len() <= self.by_hash.len(), "auths.len() > by_hash.len()");
+        assert_eq!(self.auths, expected_auths, "auths index out of sync with pooled transactions");
         for sender in self.tracked_sender_info.keys() {
             assert!(
                 !self.senders.contains_key(sender),
@@ -2684,6 +2747,7 @@ mod tests {
     };
     use alloy_consensus::{Transaction, TxType};
     use alloy_primitives::address;
+    use proptest::prelude::*;
 
     #[reth_concurrency::test]
     fn test_insert_blob() {
@@ -5873,5 +5937,233 @@ mod tests {
         pool.remove_transaction_by_id(v1.id()).unwrap();
         assert!(!pool.senders.contains_key(&sender));
         pool.assert_invariants();
+    }
+
+    #[test]
+    fn eip7702_auth_delegation_limit_and_replacement() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = TxPool::new(MockOrdering::default(), PoolConfig::default());
+
+        let sender_a = Address::with_last_byte(0x01);
+        let auth_1 = Address::with_last_byte(0x11);
+        let auth_2 = Address::with_last_byte(0x12);
+        let auth_1_id = f.ids.sender_id_or_create(auth_1);
+        let auth_2_id = f.ids.sender_id_or_create(auth_2);
+
+        // Insert a tx with two distinct authorities (more auths than txs in pool).
+        let mut tx_a = f.validated(
+            MockTransaction::eip1559()
+                .set_sender(sender_a)
+                .set_nonce(0)
+                .set_max_fee(100)
+                .set_priority_fee(10)
+                .clone(),
+        );
+        tx_a.authority_ids = Some(vec![auth_1_id, auth_2_id]);
+        pool.add_transaction(tx_a, U256::MAX, 0, None).unwrap();
+        pool.all_transactions.assert_invariants();
+        assert_eq!(pool.all_transactions.auths.len(), 2);
+
+        // Second tx from another sender delegating the same authority without on-chain code
+        // must be rejected by `check_delegation_limit`.
+        let tx_b = f.validated(
+            MockTransaction::eip1559()
+                .set_sender(auth_1)
+                .set_nonce(0)
+                .set_max_fee(100)
+                .set_priority_fee(10)
+                .clone(),
+        );
+        let tx_b2 = f.validated(
+            MockTransaction::eip1559()
+                .set_sender(auth_1)
+                .set_nonce(1)
+                .set_max_fee(100)
+                .set_priority_fee(10)
+                .clone(),
+        );
+        pool.add_transaction(tx_b, U256::MAX, 0, None).unwrap();
+        let err = pool.add_transaction(tx_b2, U256::MAX, 0, None).unwrap_err();
+        assert!(matches!(
+            err.kind,
+            PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Eip7702(
+                Eip7702PoolTransactionError::InflightTxLimitReached
+            ))
+        ));
+
+        // Replacing `tx_a` with a tx that only delegates `auth_2` drops `auth_1` and keeps
+        // `auth_2`.
+        let mut tx_a_rep = f.validated(
+            MockTransaction::eip1559()
+                .set_sender(sender_a)
+                .set_nonce(0)
+                .set_max_fee(200)
+                .set_priority_fee(20)
+                .clone(),
+        );
+        tx_a_rep.authority_ids = Some(vec![auth_2_id]);
+        pool.add_transaction(tx_a_rep.clone(), U256::MAX, 0, None).unwrap();
+        pool.all_transactions.assert_invariants();
+        assert!(!pool.all_transactions.auths.contains_key(&auth_1_id));
+        assert!(pool.all_transactions.auths[&auth_2_id].contains(tx_a_rep.hash()));
+
+        // Now `auth_1` can submit a second tx since no delegation targets it anymore.
+        let tx_b2_retry = f.validated(
+            MockTransaction::eip1559()
+                .set_sender(auth_1)
+                .set_nonce(1)
+                .set_max_fee(100)
+                .set_priority_fee(10)
+                .clone(),
+        );
+        pool.add_transaction(tx_b2_retry, U256::MAX, 0, None).unwrap();
+
+        // Removing `tx_a_rep` removes `auth_2` cleanly too.
+        pool.remove_transactions(vec![*tx_a_rep.hash()]);
+        pool.all_transactions.assert_invariants();
+        assert!(pool.all_transactions.auths.is_empty());
+    }
+
+    #[test]
+    fn rejected_replacement_preserves_tracked_nonce() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = TxPool::new(
+            MockOrdering::default(),
+            PoolConfig { enforce_tracked_nonce: true, ..Default::default() },
+        );
+        let sender = Address::with_last_byte(0x01);
+
+        // Queue nonce 1 validated at state_nonce = 0.
+        let tx1 = f.validated(
+            MockTransaction::eip1559()
+                .set_sender(sender)
+                .set_nonce(1)
+                .set_max_fee(100)
+                .set_priority_fee(10)
+                .clone(),
+        );
+        pool.add_transaction(tx1, U256::MAX, 0, None).unwrap();
+
+        // Underpriced replacement for nonce 1 validated at newer state_nonce = 1 fails.
+        let tx1_underpriced = f.validated(
+            MockTransaction::eip1559()
+                .set_sender(sender)
+                .set_nonce(1)
+                .set_max_fee(100)
+                .set_priority_fee(10)
+                .clone(),
+        );
+        let err = pool.add_transaction(tx1_underpriced, U256::MAX, 1, None).unwrap_err();
+        assert!(matches!(err.kind, PoolErrorKind::ReplacementUnderpriced));
+
+        // Stale nonce 0 validated against old state_nonce = 0 must now be rejected.
+        let tx0_stale = f.validated(
+            MockTransaction::eip1559()
+                .set_sender(sender)
+                .set_nonce(0)
+                .set_max_fee(100)
+                .set_priority_fee(10)
+                .clone(),
+        );
+        let err = pool.add_transaction(tx0_stale, U256::MAX, 0, None).unwrap_err();
+        assert!(matches!(
+            err.kind,
+            PoolErrorKind::InvalidTransaction(InvalidPoolTransactionError::Consensus(
+                InvalidTransactionError::NonceNotConsistent { tx: 0, state: 1 }
+            ))
+        ));
+    }
+
+    #[derive(Debug, Clone)]
+    enum AllTxsOp {
+        Insert {
+            sender: u8,
+            nonce: u64,
+            max_fee: u128,
+            tip: u128,
+            auths: Vec<u8>,
+            on_chain_nonce: u64,
+        },
+        Remove {
+            sender: u8,
+            nonce: u64,
+        },
+    }
+
+    fn all_txs_op_strategy() -> impl Strategy<Value = AllTxsOp> {
+        prop_oneof![
+            5 => (
+                0u8..4,
+                0u64..4,
+                100u128..400,
+                10u128..100,
+                prop::collection::vec(0u8..5, 0..3),
+                0u64..2,
+            )
+                .prop_map(|(sender, nonce, max_fee, tip, auths, state_nonce)| {
+                    AllTxsOp::Insert {
+                        sender,
+                        nonce: nonce.max(state_nonce),
+                        max_fee,
+                        tip: tip.min(max_fee),
+                        auths,
+                        on_chain_nonce: state_nonce,
+                    }
+                }),
+            2 => (0u8..4, 0u64..4).prop_map(|(sender, nonce)| AllTxsOp::Remove { sender, nonce }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_all_transactions_per_sender_invariants(
+            ops in prop::collection::vec(all_txs_op_strategy(), 1..80)
+        ) {
+            let mut f = MockTransactionFactory::default();
+            let mut all = AllTransactions::<MockTransaction>::default();
+            let mut ref_by_id = BTreeMap::new();
+            let addrs: Vec<_> = (1u8..=5).map(Address::with_last_byte).collect();
+            let sender_ids: Vec<_> =
+                addrs.iter().map(|&a| f.ids.sender_id_or_create(a)).collect();
+
+            for op in ops {
+                match op {
+                    AllTxsOp::Insert { sender, nonce, max_fee, tip, auths, on_chain_nonce } => {
+                        let mut tx = f.validated(
+                            MockTransaction::eip1559()
+                                .set_sender(addrs[sender as usize])
+                                .set_nonce(nonce)
+                                .set_max_fee(max_fee)
+                                .set_priority_fee(tip)
+                                .clone(),
+                        );
+                        if !auths.is_empty() {
+                            tx.authority_ids =
+                                Some(auths.into_iter().map(|a| sender_ids[a as usize]).collect());
+                        }
+                        if let Ok(ok) = all.insert_tx(tx, U256::MAX, on_chain_nonce) {
+                            ref_by_id.insert(*ok.transaction.id(), ok.transaction);
+                        }
+                    }
+                    AllTxsOp::Remove { sender, nonce } => {
+                        let id = TransactionId::new(sender_ids[sender as usize], nonce);
+                        let got = all.remove_transaction_by_id(&id).map(|(tx, _)| *tx.hash());
+                        let expected = ref_by_id.remove(&id).map(|tx| *tx.hash());
+                        prop_assert_eq!(got, expected);
+                    }
+                }
+
+                all.assert_invariants();
+                prop_assert_eq!(all.len(), ref_by_id.len());
+                for (id, expected) in &ref_by_id {
+                    let got = all.get(id).expect("reference tx must exist in AllTransactions");
+                    prop_assert_eq!(got.transaction.hash(), expected.hash());
+                    prop_assert_eq!(
+                        all.by_hash.get(expected.hash()).map(|t| *t.hash()),
+                        Some(*expected.hash())
+                    );
+                }
+            }
+        }
     }
 }
