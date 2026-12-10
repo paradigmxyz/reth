@@ -36,10 +36,7 @@ use reth_storage_api::{
 use reth_tasks::Runtime;
 use reth_transaction_pool::{BestTransactions, TransactionPool};
 use std::{
-    sync::{
-        atomic::{fence, AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
     time::{Instant, SystemTime},
 };
 use tokio::sync::oneshot;
@@ -134,7 +131,6 @@ where
             validator,
             accept_execution_requests_hash,
             cell_custody,
-            builds_blocks: AtomicBool::new(false),
             is_syncing,
         });
         Self { inner }
@@ -442,7 +438,7 @@ where
         custody_columns: Option<B128>,
     ) -> EngineApiResult<ForkchoiceUpdated> {
         if let Some(custody_columns) = custody_columns {
-            self.set_cell_custody(BlobCellMask::new(custody_columns));
+            self.inner.cell_custody.set(BlobCellMask::new(custody_columns));
         }
         self.validate_and_execute_forkchoice(EngineApiMessageVersion::V4, state, payload_attrs)
             .await
@@ -471,7 +467,7 @@ where
         custody_columns: Option<B128>,
     ) -> EngineApiResult<ForkchoiceUpdatedResponseV2> {
         if let Some(custody_columns) = custody_columns {
-            self.set_cell_custody(BlobCellMask::new(custody_columns));
+            self.inner.cell_custody.set(BlobCellMask::new(custody_columns));
         }
 
         // Todo: Validate IL and populate `inclusion_list_satisfied` properly and test.
@@ -1119,26 +1115,9 @@ where
         if payload_attrs.is_some() {
             // EIP-8070 has a block builder fetch every blob tx in full for good, which a custody of
             // every column makes the network do.
-            self.inner.builds_blocks.store(true, Ordering::SeqCst);
-            fence(Ordering::SeqCst);
-            self.inner.cell_custody.set(BlobCellMask::ALL);
+            self.inner.cell_custody.latch_full();
         }
         Ok(self.inner.beacon_consensus.fork_choice_updated(state, payload_attrs).await?)
-    }
-
-    // Hands the consensus client's custody to the network, unless this node builds blocks.
-    fn set_cell_custody(&self, custody: BlobCellMask) {
-        // A builder keeps every column, so the consensus client's custody is never published.
-        if self.inner.builds_blocks.load(Ordering::SeqCst) {
-            return
-        }
-        self.inner.cell_custody.set(custody);
-        // Fenced like the first payload build, so a build racing with this write still ends at
-        // every column.
-        fence(Ordering::SeqCst);
-        if self.inner.builds_blocks.load(Ordering::SeqCst) {
-            self.inner.cell_custody.set(BlobCellMask::ALL);
-        }
     }
 
     /// Returns reference to supported capabilities.
@@ -1971,8 +1950,6 @@ struct EngineApiInner<Provider, PayloadT: PayloadTypes, Pool, Validator, ChainSp
     accept_execution_requests_hash: bool,
     /// Shared blob cell custody bitmap.
     cell_custody: CellCustody,
-    // Whether the consensus client asked this node to build a payload.
-    builds_blocks: AtomicBool,
     /// Returns `true` if the node is currently syncing.
     is_syncing: Arc<dyn Fn() -> bool + Send + Sync>,
 }
