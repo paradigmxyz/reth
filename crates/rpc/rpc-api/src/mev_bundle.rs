@@ -69,12 +69,11 @@ impl<'de> Visitor<'de> for BundleShape {
     // Array-encoded bundles hold the body after the version and the inclusion.
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
         self.check_depth()?;
-        for _ in 0..2 {
-            if seq.next_element::<IgnoredAny>()?.is_none() {
-                return Ok(())
-            }
+        if seq.next_element::<IgnoredAny>()?.is_some() &&
+            seq.next_element::<IgnoredAny>()?.is_some()
+        {
+            seq.next_element_seed(BodyShape { depth: self.depth })?;
         }
-        seq.next_element_seed(BodyShape { depth: self.depth })?;
         while seq.next_element::<IgnoredAny>()?.is_some() {}
         Ok(())
     }
@@ -156,36 +155,14 @@ impl<'de> Visitor<'de> for ItemShape {
     }
 }
 
-// The object keys that lead to nested bundles.
+// The object keys that lead to nested bundles, matched without allocating.
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "lowercase")]
 enum ShapeKey {
     Body,
     Bundle,
+    #[serde(other)]
     Other,
-}
-
-impl<'de> Deserialize<'de> for ShapeKey {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_identifier(ShapeKeyVisitor)
-    }
-}
-
-// Matches keys without allocating them.
-struct ShapeKeyVisitor;
-
-impl Visitor<'_> for ShapeKeyVisitor {
-    type Value = ShapeKey;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a field name")
-    }
-
-    fn visit_str<E: serde::de::Error>(self, key: &str) -> Result<ShapeKey, E> {
-        Ok(match key {
-            "body" => ShapeKey::Body,
-            "bundle" => ShapeKey::Bundle,
-            _ => ShapeKey::Other,
-        })
-    }
 }
 
 #[cfg(test)]
