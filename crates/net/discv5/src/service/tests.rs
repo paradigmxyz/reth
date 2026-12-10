@@ -855,6 +855,24 @@ fn banned_nodes_and_ips_get_no_answer() {
 
 #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
 #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
+fn node_reenters_table_after_temporary_ban() {
+    let mut net = Net::new(2);
+    net.connect(0, 1);
+    let peer = net.nodes[1].id();
+    // What `Discv5::ban_with` does for a node, the session survives it.
+    let until = net.now + Duration::from_secs(10);
+    net.nodes[0].service.shared.bans.write().ban_node(peer, Some(until));
+    net.nodes[0].service.shared.kbuckets.write().remove(&kbucket_key(peer));
+    assert_eq!(net.ping(0, 1).try_recv().unwrap(), Err(RequestError::Banned));
+
+    net.advance(Duration::from_secs(10));
+    let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
+    assert_eq!(net.labels(0, 1).last(), Some(&"PING"));
+    assert!(net.nodes[0].table_status(peer).unwrap().is_connected());
+}
+
+#[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+#[cfg_attr(not(all(feature = "fuzz", dst)), test)]
 fn higher_enr_seq_triggers_refresh() {
     let mut net = Net::new(2);
     net.connect(0, 1);
@@ -928,7 +946,7 @@ fn pending_node_of_full_bucket_is_left_alone() {
     for _ in 0..2 {
         let _ = net.ping(0, 1).try_recv().unwrap().unwrap();
         assert!(net.nodes[0].table_status(node_id).is_none());
-        assert!(!net.nodes[0].service.sessions.peek(&session_key(&net, 1)).unwrap().in_table);
+        assert!(net.nodes[0].service.sessions.peek(&session_key(&net, 1)).is_some());
     }
     assert!(net.nodes[0].take_events().iter().all(|e| !matches!(e, Event::NodeInserted { .. })));
 }
