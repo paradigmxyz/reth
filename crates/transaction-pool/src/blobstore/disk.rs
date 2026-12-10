@@ -129,9 +129,11 @@ impl DiskFileBlobStore {
             {
                 // this is safe because the result vec has the same len
                 let versioned_hash = versioned_hashes[idx];
-                if let Some(tx_hashes) = versioned_to_txhashes.get(&versioned_hash) {
-                    missing_tx_hashes
-                        .extend(tx_hashes.iter().filter(|tx| seen_missing_tx_hashes.insert(**tx)));
+                if let Some(tx_hash) =
+                    versioned_to_txhashes.get(&versioned_hash).and_then(|txs| txs.last()).copied() &&
+                    seen_missing_tx_hashes.insert(tx_hash)
+                {
+                    missing_tx_hashes.push(tx_hash);
                 }
             }
         }
@@ -211,9 +213,11 @@ impl DiskFileBlobStore {
                 result.iter().enumerate().filter(|(_, cells_and_proofs)| cells_and_proofs.is_none())
             {
                 let versioned_hash = versioned_hashes[idx];
-                if let Some(tx_hashes) = versioned_to_txhashes.get(&versioned_hash) {
-                    missing_tx_hashes
-                        .extend(tx_hashes.iter().filter(|tx| seen_missing_tx_hashes.insert(**tx)));
+                if let Some(tx_hash) =
+                    versioned_to_txhashes.get(&versioned_hash).and_then(|txs| txs.last()).copied() &&
+                    seen_missing_tx_hashes.insert(tx_hash)
+                {
+                    missing_tx_hashes.push(tx_hash);
                 }
             }
         }
@@ -439,9 +443,11 @@ impl BlobStore for DiskFileBlobStore {
             {
                 // this is safe because the result vec has the same len
                 let versioned_hash = versioned_hashes[idx];
-                if let Some(tx_hashes) = versioned_to_txhashes.get(&versioned_hash) {
-                    missing_tx_hashes
-                        .extend(tx_hashes.iter().filter(|tx| seen_missing_tx_hashes.insert(**tx)));
+                if let Some(tx_hash) =
+                    versioned_to_txhashes.get(&versioned_hash).and_then(|txs| txs.last()).copied() &&
+                    seen_missing_tx_hashes.insert(tx_hash)
+                {
+                    missing_tx_hashes.push(tx_hash);
                 }
             }
         }
@@ -517,9 +523,12 @@ impl BlobStore for DiskFileBlobStore {
             let mut versioned_to_txhashes = self.inner.versioned_hashes_to_txhash.lock();
             for (idx, requested_hash) in versioned_hashes.iter().enumerate() {
                 if !result[idx] &&
-                    let Some(tx_hashes) = versioned_to_txhashes.get(requested_hash)
+                    let Some(tx_hash) = versioned_to_txhashes
+                        .get(requested_hash)
+                        .and_then(|txs| txs.last())
+                        .copied()
                 {
-                    missing_tx_hashes.extend(tx_hashes.iter().map(|tx| (idx, *tx)));
+                    missing_tx_hashes.push((idx, tx_hash));
                 }
             }
         }
@@ -528,10 +537,7 @@ impl BlobStore for DiskFileBlobStore {
         let cell_sidecars = self.inner.cell_sidecars.read();
         for (idx, tx_hash) in missing_tx_hashes {
             // The index can point to a transaction now stored as cells, which only count below.
-            if !result[idx] &&
-                !cell_sidecars.contains_key(&tx_hash) &&
-                self.inner.contains(tx_hash)?
-            {
+            if !cell_sidecars.contains_key(&tx_hash) && self.inner.contains(tx_hash)? {
                 result[idx] = true;
             }
         }
@@ -593,7 +599,7 @@ struct DiskFileBlobStoreInner {
     /// Tracks known versioned hashes and the transactions they exist in.
     ///
     /// Entries are added once the sidecar file is written and dropped by `cleanup`, both under
-    /// `file_lock`.
+    /// `file_lock`. Every listed transaction has a file, so lookups read only the newest.
     versioned_hashes_to_txhash: Mutex<LruMap<B256, SmallVec<[TxHash; 1]>, FbBuildHasher<32>>>,
     // Transactions stored as cell sidecars. They are not in `versioned_hashes_to_txhash`, which
     // only points to full sidecars.
