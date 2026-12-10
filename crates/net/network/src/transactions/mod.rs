@@ -1815,7 +1815,10 @@ where
             .iter()
             .filter_map(|tx| {
                 let available = tx.transaction.blob_cell_availability()?.get();
-                (!custody.is_subset_of(available)).then(|| {
+                // A sample holding the data columns computes any other cell, so it lacks none.
+                let lacks = !custody.is_subset_of(available) &&
+                    !BlobCellMask::DATA_COLUMNS.is_subset_of(available);
+                lacks.then(|| {
                     held = held.intersection(available);
                     *tx.hash()
                 })
@@ -3007,15 +3010,25 @@ mod tests {
             custody,
         )
         .unwrap();
+        // A transaction fetched in full holds the data columns, so it's never asked for any.
+        let full = BlobTransactionCellSidecar::new(
+            cells.commitments().to_vec(),
+            cells.proofs().to_vec(),
+            cells.matching_cells(BlobCellMask::DATA_COLUMNS).unwrap(),
+            BlobCellMask::DATA_COLUMNS,
+        )
+        .unwrap();
         // Pooled and stored as admission does.
         let mut both = B256Set::default();
-        for nonce in 0..2 {
-            let (mut tx, _) = blob_tx_without_blobs_at(1, nonce);
+        for (nonce, sidecar) in [sample.clone(), sample.clone(), full].into_iter().enumerate() {
+            let (mut tx, _) = blob_tx_without_blobs_at(1, nonce as u64);
             let hash = *tx.hash();
-            assert!(tx.set_blob_sidecar(PooledBlobSidecar::from_cells(sample.clone())));
+            assert!(tx.set_blob_sidecar(PooledBlobSidecar::from_cells(sidecar.clone())));
             manager.pool.add_external_transaction(tx).await.unwrap();
-            manager.pool.blob_store().insert_cells(hash, sample.clone()).unwrap();
-            both.insert(hash);
+            manager.pool.blob_store().insert_cells(hash, sidecar.clone()).unwrap();
+            if sidecar.mask() == custody {
+                both.insert(hash);
+            }
         }
 
         // The custody gains columns, which the peer is asked for in one request for both samples.
