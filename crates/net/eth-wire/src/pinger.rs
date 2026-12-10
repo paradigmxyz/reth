@@ -232,7 +232,9 @@ mod tests {
         assert!(matches!(pinger.poll_ping(&mut second_cx), Poll::Ready(Ok(PingerEvent::Timeout))));
 
         // a timer first polled after the task spent its coop budget still wakes the task, although
-        // the cached waker skips the timer on the task's next poll
+        // the cached waker skips the timer on the task's next poll; the paused clock keeps the
+        // deadlines from passing before the test sleeps
+        reth_concurrency::_async::time::pause();
         let mut pinger = Pinger::new(ping_interval, timeout);
         let third = Arc::new(CountingWaker(AtomicUsize::new(0)));
         let third_waker = Waker::from(Arc::clone(&third));
