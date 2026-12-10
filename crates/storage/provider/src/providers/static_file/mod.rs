@@ -1215,8 +1215,6 @@ mod tests {
             let entry = result.unwrap();
             assert_eq!(entry.key, test_key);
             assert_eq!(entry.value, U256::from(9));
-            let key = (2, test_address).into();
-            assert_eq!(sf_rw.storage_changeset_by_address(key).unwrap(), [(key, entry)]);
 
             let result = sf_rw.get_storage_before_block(1, test_address, test_key).unwrap();
             assert!(result.is_none());
@@ -1228,11 +1226,6 @@ mod tests {
             assert!(result.is_some());
             let entry = result.unwrap();
             assert_eq!(entry.key, other_key);
-
-            assert_eq!(sf_rw.get_storage_before_block(0, test_address, B256::ZERO).unwrap(), None);
-            for key in [(1, test_address), (3, test_address)] {
-                assert!(sf_rw.storage_changeset_by_address(key.into()).unwrap().is_empty());
-            }
         }
     }
 

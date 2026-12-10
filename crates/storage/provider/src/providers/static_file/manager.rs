@@ -2709,11 +2709,58 @@ impl<N: NodePrimitives> StorageChangeSetReader for StaticFileProvider<N> {
         address: Address,
         storage_key: B256,
     ) -> ProviderResult<Option<StorageEntry>> {
-        let mut entry = None;
-        self.for_each_storage_change_at(block_number, address, Some(storage_key), |change| {
-            entry = Some(change);
-        })?;
-        Ok(entry)
+        let provider = match self.get_segment_provider_for_block(
+            StaticFileSegment::StorageChangeSets,
+            block_number,
+            None,
+        ) {
+            Ok(provider) => provider,
+            Err(ProviderError::MissingStaticFileBlock(_, _)) => return Ok(None),
+            Err(err) => return Err(err),
+        };
+
+        let Some(offset) = provider.read_changeset_offset(block_number)? else {
+            return Ok(None);
+        };
+
+        let mut cursor = provider.cursor()?;
+        let range = offset.changeset_range();
+        let mut low = range.start;
+        let mut high = range.end;
+
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if let Some(change) = cursor.get_one::<StorageChangesetMask>(mid.into())? {
+                match (change.address, change.key).cmp(&(address, storage_key)) {
+                    std::cmp::Ordering::Less => low = mid + 1,
+                    _ => high = mid,
+                }
+            } else {
+                debug!(
+                    target: "providers::static_file",
+                    ?low,
+                    ?mid,
+                    ?high,
+                    ?range,
+                    ?block_number,
+                    ?address,
+                    ?storage_key,
+                    "Cannot continue binary search for storage changeset fetch"
+                );
+                low = range.end;
+                break;
+            }
+        }
+
+        if low < range.end &&
+            let Some(change) = cursor
+                .get_one::<StorageChangesetMask>(low.into())?
+                .filter(|change| change.address == address && change.key == storage_key)
+        {
+            return Ok(Some(StorageEntry { key: change.key, value: change.value }));
+        }
+
+        Ok(None)
     }
 
     fn storage_changesets_range(
@@ -2764,79 +2811,6 @@ impl<N: NodePrimitives> StaticFileProvider<N> {
         range: impl RangeBounds<BlockNumber>,
     ) -> StaticFileStorageChangesetWalker<Self> {
         StaticFileStorageChangesetWalker::new(self.clone(), range)
-    }
-
-    /// Returns the address's storage changes in the given block, ordered by slot.
-    ///
-    /// Returns an empty list if the block or address has no stored changes.
-    pub fn storage_changeset_by_address(
-        &self,
-        key: BlockNumberAddress,
-    ) -> ProviderResult<Vec<(BlockNumberAddress, StorageEntry)>> {
-        let mut entries = Vec::new();
-        self.for_each_storage_change_at(key.block_number(), key.address(), None, |entry| {
-            entries.push((key, entry));
-        })?;
-        Ok(entries)
-    }
-
-    /// Visits either one exact slot or all slots for the address, in storage-key order.
-    fn for_each_storage_change_at(
-        &self,
-        block_number: BlockNumber,
-        address: Address,
-        storage_key: Option<B256>,
-        mut visit: impl FnMut(StorageEntry),
-    ) -> ProviderResult<()> {
-        let Some(provider) =
-            self.get_maybe_segment_provider(StaticFileSegment::StorageChangeSets, block_number)?
-        else {
-            return Ok(())
-        };
-        let Some(offset) = provider.read_changeset_offset(block_number)? else { return Ok(()) };
-
-        // Storage changes within a block are sorted by (address, slot).
-        let first_slot = storage_key.unwrap_or(B256::ZERO);
-        let mut cursor = provider.cursor()?;
-        let range = offset.changeset_range();
-        let mut low = range.start;
-        let mut high = range.end;
-
-        while low < high {
-            let mid = low + (high - low) / 2;
-            if let Some(change) = cursor.get_one::<StorageChangesetMask>(mid.into())? {
-                match (change.address, change.key).cmp(&(address, first_slot)) {
-                    std::cmp::Ordering::Less => low = mid + 1,
-                    _ => high = mid,
-                }
-            } else {
-                debug!(
-                    target: "providers::static_file",
-                    ?low,
-                    ?mid,
-                    ?high,
-                    ?range,
-                    ?block_number,
-                    ?address,
-                    ?storage_key,
-                    "Cannot continue binary search for storage changeset fetch"
-                );
-                low = range.end;
-                break;
-            }
-        }
-
-        for row in low..range.end {
-            let Some(change) = cursor.get_one::<StorageChangesetMask>(row.into())? else { break };
-            if change.address != address || storage_key.is_some_and(|slot| slot != change.key) {
-                break
-            }
-            visit(StorageEntry::new(change.key, change.value));
-            if storage_key.is_some() {
-                break
-            }
-        }
-        Ok(())
     }
 }
 
