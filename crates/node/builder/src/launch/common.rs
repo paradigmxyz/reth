@@ -225,11 +225,11 @@ impl LaunchContext {
     pub fn configure_globals(&self, reserved_cpu_cores: usize) {
         // Raise the fd limit of the process.
         // Does not do anything on windows.
-        match fdlimit::raise_fd_limit() {
-            Ok(fdlimit::Outcome::LimitRaised { from, to }) => {
-                debug!(from, to, "Raised file descriptor limit");
+        match reth_cli_util::raise_fd_limit() {
+            Ok(Some(limit)) => {
+                debug!(from = limit.from, to = limit.to, "Raised file descriptor limit");
             }
-            Ok(fdlimit::Outcome::Unsupported) => {}
+            Ok(None) => {}
             Err(err) => warn!(%err, "Failed to raise file descriptor limit"),
         }
 

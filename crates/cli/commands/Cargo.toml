@@ -91,7 +91,6 @@ metrics.workspace = true
 blake3 = { workspace = true, features = ["rayon"] }
 
 # io
-fdlimit.workspace = true
 toml = { workspace = true, features = ["display"] }
 
 # tui

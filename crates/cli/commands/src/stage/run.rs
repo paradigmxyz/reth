@@ -128,7 +128,7 @@ impl<C: ChainSpecParser<ChainSpec: EthChainSpec + Hardforks + EthereumHardforks>
 
         // Raise the fd limit of the process.
         // Does not do anything on windows.
-        let _ = fdlimit::raise_fd_limit();
+        let _ = reth_cli_util::raise_fd_limit();
 
         let runtime = ctx.task_executor.clone();
         let Environment { provider_factory, config, data_dir } =

@@ -16,6 +16,9 @@ use tracy_client as _;
 pub mod allocator;
 pub mod cancellation;
 
+mod fd_limit;
+pub use fd_limit::{raise_fd_limit, RaisedFdLimit};
+
 /// Helper function to load a secret key from a file.
 pub mod load_secret_key;
 pub use load_secret_key::{get_secret_key, parse_secret_key_from_hex};

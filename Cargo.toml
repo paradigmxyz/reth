@@ -508,7 +508,6 @@ derive_more = { version = "2", default-features = false, features = ["full"] }
 dirs = "6.0"
 dyn-clone = "1.0.17"
 eyre = "0.6"
-fdlimit = "0.3.0"
 fixed-map = { version = "0.9", default-features = false }
 flate2 = "1.0"
 hashbrown = { version = "0.17", default-features = false }
