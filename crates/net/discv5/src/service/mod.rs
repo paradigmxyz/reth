@@ -390,18 +390,6 @@ impl Service {
                     return
                 }
             };
-            if peer.established &&
-                let Message::Ping { request_id, enr_seq } = message
-            {
-                // Fast path: answer on the session we just found, without a second lookup.
-                let local_seq = self.shared.local_enr.read().seq();
-                send_pong(&mut self.outbox, &self.local_id, peer, key.1, request_id, local_seq);
-                let outdated = peer.enr.as_ref().is_some_and(|e| e.seq() < enr_seq);
-                if outdated && self.table_status(key.0).is_some() {
-                    self.refresh_enr(now, key);
-                }
-                return
-            }
             if !peer.established {
                 // The first message on a session we initiated: announce it before the message
                 // can insert the node.
@@ -567,7 +555,23 @@ impl Service {
             Message::Ping { request_id, enr_seq } => {
                 let local_seq = self.shared.local_enr.read().seq();
                 if let Some(peer) = self.sessions.peek_mut(&key) {
-                    send_pong(&mut self.outbox, &self.local_id, peer, key.1, request_id, local_seq);
+                    let pong = Message::Pong {
+                        request_id,
+                        enr_seq: local_seq,
+                        recipient_ip: key.1.ip(),
+                        recipient_port: key.1.port(),
+                    };
+                    if let Err(err) = self.outbox.push(key.1, |buf| {
+                        encode_message_packet(
+                            buf,
+                            &peer.mask,
+                            &self.local_id,
+                            &mut peer.session,
+                            &pong,
+                        )
+                    }) {
+                        debug!(target: "net::discv5", %err, "failed to encode PONG");
+                    }
                     let outdated = peer.enr.as_ref().is_some_and(|e| e.seq() < enr_seq);
                     if outdated && self.table_status(key.0).is_some() {
                         self.refresh_enr(now, key);
@@ -1740,28 +1744,6 @@ fn live_peer<'a>(
         return None
     }
     sessions.get(key)
-}
-
-/// Encodes a PONG on `peer`'s session.
-fn send_pong(
-    outbox: &mut Outbox,
-    local_id: &NodeId,
-    peer: &mut Peer,
-    to: SocketAddr,
-    request_id: RequestId,
-    local_seq: u64,
-) {
-    let pong = Message::Pong {
-        request_id,
-        enr_seq: local_seq,
-        recipient_ip: to.ip(),
-        recipient_port: to.port(),
-    };
-    if let Err(err) = outbox
-        .push(to, |buf| encode_message_packet(buf, &peer.mask, local_id, &mut peer.session, &pong))
-    {
-        debug!(target: "net::discv5", %err, "failed to encode PONG");
-    }
 }
 
 /// Returns `true` if a NODES record is acceptable: not us, at a requested distance from the
