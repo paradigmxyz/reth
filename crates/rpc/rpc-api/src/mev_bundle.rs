@@ -13,8 +13,9 @@ use std::fmt;
 /// bodies and nests at most [`MAX_NESTED_BUNDLE_DEPTH`] levels deep.
 ///
 /// The limits are checked on the raw JSON before decoding, so an oversized bundle is rejected
-/// without any of its items being decoded. Like mev-share, items are counted across nested
-/// bundles, which is stricter than the handler's per-body check.
+/// without any of its items being decoded. Items are counted across nested bundles, as mev-share
+/// counts transactions, but nested bundle items count too, so this is stricter than both
+/// mev-share and the handler's per-body check.
 ///
 /// Decodes only from JSON text (`serde_json::from_str` or `from_slice`), which is how jsonrpsee
 /// decodes params, so the scan can borrow the raw input instead of copying it.
