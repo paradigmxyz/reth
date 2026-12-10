@@ -337,8 +337,14 @@ where
     }
 
     /// Adds an additional protocol handler to the peer.
-    pub fn add_rlpx_sub_protocol(&mut self, protocol: impl IntoRlpxSubProtocol) {
-        self.network.add_rlpx_sub_protocol(protocol);
+    ///
+    /// Returns [`NetworkError::SnapWithSubprotocols`] without adding the protocol if built-in
+    /// `snap/2` is enabled.
+    pub fn add_rlpx_sub_protocol(
+        &mut self,
+        protocol: impl IntoRlpxSubProtocol,
+    ) -> Result<(), NetworkError> {
+        self.network.add_rlpx_sub_protocol(protocol)
     }
 
     /// Returns a handle to the peer's network.
