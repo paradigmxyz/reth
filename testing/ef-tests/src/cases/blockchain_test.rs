@@ -38,8 +38,8 @@ use reth_provider::{
 };
 use reth_storage_overlay::OverlayManager;
 use reth_tasks::Runtime;
-use reth_trie::StateRoot;
-use reth_trie_db::DatabaseStateRoot;
+use reth_trie::{hashed_cursor::HashedPostStateCursorFactory, StateRoot};
+use reth_trie_db::{DatabaseHashedCursorFactory, DatabaseStateRoot, DatabaseTrieCursorFactory};
 use std::{
     collections::BTreeMap,
     fs,
@@ -364,10 +364,15 @@ fn run_case(
             let hashed_state = state_provider.hashed_post_state(&output.state)?;
             let sorted = hashed_state.clone_into_sorted();
             let (computed_state_root, trie_updates) = reth_trie_db::with_adapter!(provider, |A| {
-                StateRoot::<reth_trie_db::DatabaseTrieCursorFactory<_, A>, _>::overlay_root_with_updates(
-                    provider.tx_ref(),
-                    &sorted,
+                StateRoot::new(
+                    DatabaseTrieCursorFactory::<_, A>::new(provider.tx_ref()),
+                    HashedPostStateCursorFactory::new(
+                        DatabaseHashedCursorFactory::new(provider.tx_ref()),
+                        &sorted,
+                    ),
                 )
+                .with_prefix_sets(sorted.construct_prefix_sets().freeze())
+                .root_with_updates()
             })
             .map_err(ProviderError::other)?;
             if computed_state_root != block.state_root {
