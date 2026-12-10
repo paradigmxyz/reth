@@ -7,7 +7,7 @@ use alloy_rpc_types_eth::{BlockId, Log};
 use alloy_rpc_types_mev::{
     BundleItem, Inclusion, MevSendBundle, SimBundleLogs, SimBundleOverrides, SimBundleResponse,
 };
-use evm2::{evm::DynDatabase, interpreter::InstrStop};
+use evm2::evm::DynDatabase;
 use jsonrpsee::core::RpcResult;
 use reth_evm::{ConfigureEvm, Evm, EvmEnv};
 use reth_primitives_traits::Recovered;
@@ -303,8 +303,6 @@ where
         let parent_header = parent.clone_sealed_header();
         let mut evm_env =
             self.eth_api().next_evm_env_with_overrides(&parent_header, Some(&block_overrides))?;
-        // Apply the configured per-frame memory limit, as `eth_call` does.
-        evm_env.version_mut().memory_limit = self.eth_api().evm_memory_limit();
 
         let permit = self
             .eth_api()
@@ -376,15 +374,6 @@ where
 
                     let tx_env = eth_api.evm_config().tx_env(item.tx.clone());
                     let result = evm.transact_commit(&tx_env).map_err(Eth::Error::from_evm_err)?;
-
-                    // The memory limit is this node's simulation limit, not a revert, so the
-                    // request fails as `eth_call` does, even for a transaction that can revert.
-                    if result.stop == InstrStop::MemoryLimitOOG {
-                        return Err(EthApiError::InvalidTransaction(
-                            RpcInvalidTransactionError::MemoryLimitOutOfGas,
-                        )
-                        .into())
-                    }
 
                     if !result.status && !item.can_revert {
                         return Err(EthApiError::InvalidParams(
@@ -1074,72 +1063,6 @@ mod tests {
             api.sim_bundle(bundle, overrides).await.unwrap_err(),
             ErrorObjectOwned::from(EthApiError::InvalidParams(
                 EthSimBundleError::NegativeProfit.to_string()
-            ))
-        );
-    }
-
-    /// The bundle's transactions run under the configured per-frame memory limit, like `eth_call`.
-    #[reth_concurrency::test(flavor = "multi_thread")]
-    async fn sim_bundle_applies_evm_memory_limit() {
-        // PUSH1 1, PUSH3 0x100000, MSTORE, MSIZE, PUSH0, MSTORE, PUSH1 0x20, PUSH0, RETURN:
-        // expands the frame to 1 MiB + 32 bytes.
-        let contract = Address::with_last_byte(0x42);
-        let code = alloy_primitives::bytes!("0x60016210000052595f5260205ff3");
-        let mut rng = generators::rng();
-        let tx = sign_tx_with_key_pair(
-            generate_key(&mut rng),
-            reth_ethereum_primitives::Transaction::Eip1559(TxEip1559 {
-                chain_id: 1,
-                nonce: 0,
-                gas_limit: 3_000_000,
-                max_fee_per_gas: INITIAL_BASE_FEE as u128,
-                to: TxKind::Call(contract),
-                ..Default::default()
-            }),
-        );
-        let sender = tx.recover_signer().unwrap();
-
-        let genesis = Genesis::default()
-            .with_gas_limit(30_000_000)
-            .with_base_fee(Some(INITIAL_BASE_FEE as u128))
-            .extend_accounts([
-                (sender, GenesisAccount::default().with_balance(U256::from(10u128.pow(18)))),
-                (contract, GenesisAccount::default().with_code(Some(code))),
-            ]);
-        let chain_spec =
-            Arc::new(ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis).build());
-        let factory = create_test_provider_factory_with_chain_spec(chain_spec);
-        init_genesis(&factory).unwrap();
-        let provider = BlockchainProvider::new(factory).unwrap();
-        // A transaction that can revert must still fail the request on the memory limit.
-        let mut bundle = create_test_bundle(vec![tx.encoded_2718().into()]);
-        for item in &mut bundle.bundle_body {
-            if let BundleItem::Tx { can_revert, .. } = item {
-                *can_revert = true;
-            }
-        }
-        let sim_bundle = |memory_limit| {
-            let eth_api = EthApiBuilder::new(
-                provider.clone(),
-                testing_pool(),
-                NoopNetwork::default(),
-                EthEvmConfig::new(provider.chain_spec()),
-            )
-            .evm_memory_limit(memory_limit)
-            .build();
-            let bundle = bundle.clone();
-            async move {
-                EthSimBundle::new(eth_api, BlockingTaskGuard::new(4))
-                    .sim_bundle(bundle, SimBundleOverrides::default())
-                    .await
-            }
-        };
-
-        assert!(sim_bundle(2 * 1024 * 1024).await.unwrap().success);
-        assert_eq!(
-            sim_bundle(64 * 1024).await.unwrap_err(),
-            ErrorObjectOwned::from(EthApiError::InvalidTransaction(
-                RpcInvalidTransactionError::MemoryLimitOutOfGas
             ))
         );
     }
