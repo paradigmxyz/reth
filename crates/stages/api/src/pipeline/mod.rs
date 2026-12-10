@@ -9,9 +9,9 @@ use reth_concurrency::sync::time::Instant;
 use reth_primitives_traits::constants::BEACON_CONSENSUS_REORG_UNWIND_DEPTH;
 use reth_provider::{
     providers::ProviderNodeTypes, BlockHashReader, BlockNumReader, ChainStateBlockReader,
-    ChainStateBlockWriter, DBProvider, DatabaseProviderFactory, MetadataProvider, MetadataWriter,
-    PipelineUnwind, ProviderError, ProviderFactory, PruneCheckpointReader, StageCheckpointReader,
-    StageCheckpointWriter, StaticFileProviderFactory, StorageSettingsCache,
+    ChainStateBlockWriter, DBProvider, DatabaseProviderFactory, EitherWriter, MetadataProvider,
+    MetadataWriter, PipelineUnwind, ProviderError, ProviderFactory, PruneCheckpointReader,
+    StageCheckpointReader, StageCheckpointWriter, StaticFileProviderFactory, StorageSettingsCache,
 };
 use reth_prune::PrunerBuilder;
 use reth_static_file::StaticFileProducer;
@@ -314,7 +314,8 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
             let stage_id = stage.id();
 
             trace!(target: "sync::pipeline", stage = %stage_id, "Executing stage");
-            let next = self.execute_stage_to_completion(previous_stage, stage_index).await?;
+            let next =
+                self.execute_stage_to_completion(previous_stage, stage_index, last_stage).await?;
 
             trace!(target: "sync::pipeline", stage = %stage_id, ?next, "Completed stage");
 
@@ -364,7 +365,10 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
     /// CAUTION: This method locks the static file producer Mutex, hence can block the thread if the
     /// lock is occupied.
     pub fn move_to_static_files(&self) -> RethResult<()> {
-        if self.provider_factory.cached_storage_settings().is_v2() {
+        if self.provider_factory.cached_storage_settings().is_v2() ||
+            EitherWriter::staged_import_start(self.provider_factory.provider()?.tx_ref())?
+                .is_some()
+        {
             return Ok(())
         }
 
@@ -394,6 +398,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         to: BlockNumber,
         bad_block: Option<BlockNumber>,
     ) -> Result<(), PipelineError> {
+        self.provider_factory.recover_staged_import()?;
         self.resume_unwind()?;
         self.unwind_stages(PipelineUnwind {
             target: to,
@@ -578,6 +583,7 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
         &mut self,
         previous_stage: Option<BlockNumber>,
         stage_index: usize,
+        last_stage: Option<StageId>,
     ) -> Result<ControlFlow, PipelineError> {
         let total_stages = self.stages.len();
 
@@ -650,6 +656,9 @@ impl<N: ProviderNodeTypes> Pipeline<N> {
                     // Update stage checkpoint.
                     provider_rw.save_stage_checkpoint(stage_id, checkpoint)?;
 
+                    if last_stage.is_none() && stage_id == StageId::Execution {
+                        provider_rw.publish_staged_import()?;
+                    }
                     // Commit processed data to the database.
                     provider_rw.commit()?;
 
