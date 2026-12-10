@@ -5,6 +5,7 @@ use http::{
 };
 use jsonrpsee::server::{ws, HttpBody};
 use std::{
+    collections::HashSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
 };
@@ -199,6 +200,11 @@ fn bare_host(authority: &Authority) -> Option<&str> {
 /// Unlike `u16::from_str`, rejects a leading `+`.
 fn is_port(port: &str) -> bool {
     !port.starts_with('+') && port.parse::<u16>().is_ok()
+}
+
+/// Returns the explicit origin set for a shared listener, or `None` for the wildcard.
+pub(super) fn origin_set(domains: &str) -> Result<Option<HashSet<HeaderValue>>, CorsDomainError> {
+    Ok(parse_origins(domains)?.map(HashSet::from_iter))
 }
 
 fn parse_origins(domains: &str) -> Result<Option<Vec<HeaderValue>>, CorsDomainError> {

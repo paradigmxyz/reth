@@ -1487,7 +1487,7 @@ impl<RpcMiddleware> RpcServerConfig<RpcMiddleware> {
         {
             let cors = match (self.ws_cors_domains.as_ref(), self.http_cors_domains.as_ref()) {
                 (Some(ws_cors), Some(http_cors)) => {
-                    if ws_cors.trim() != http_cors.trim() {
+                    if cors::origin_set(ws_cors)? != cors::origin_set(http_cors)? {
                         return Err(WsHttpSamePortError::ConflictingCorsDomains {
                             http_cors_domains: Some(http_cors.clone()),
                             ws_cors_domains: Some(ws_cors.clone()),

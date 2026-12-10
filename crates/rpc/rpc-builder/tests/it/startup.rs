@@ -132,16 +132,26 @@ async fn test_launch_same_port_same_cors() {
         eth_api,
         EventSender::new(1),
     );
-    let addr = test_address();
-    let res = RpcServerConfig::ws(Default::default())
-        .with_ws_address(addr)
-        .with_http(Default::default())
-        .with_cors(Some("*".to_string()))
-        .with_http_cors(Some("*".to_string()))
-        .with_http_address(addr)
-        .start(&server)
-        .await;
-    assert!(res.is_ok());
+    for (http, ws) in [
+        ("*", "*"),
+        (
+            "https://a.example,https://b.example",
+            "https://b.example, https://a.example,https://b.example",
+        ),
+    ] {
+        let addr = test_address();
+        RpcServerConfig::ws(Default::default())
+            .with_ws_address(addr)
+            .with_http(Default::default())
+            .with_http_cors(Some(http.to_string()))
+            .with_ws_cors(Some(ws.to_string()))
+            .with_http_address(addr)
+            .start(&server)
+            .await
+            .unwrap()
+            .stop()
+            .unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -154,20 +164,25 @@ async fn test_launch_same_port_different_cors() {
         eth_api,
         EventSender::new(1),
     );
-    let addr = test_address();
-    let res = RpcServerConfig::ws(Default::default())
-        .with_ws_address(addr)
-        .with_http(Default::default())
-        .with_cors(Some("*".to_string()))
-        .with_http_cors(Some("example".to_string()))
-        .with_http_address(addr)
-        .start(&server)
-        .await;
-    let err = res.unwrap_err();
-    assert!(matches!(
-        err,
-        RpcError::WsHttpSamePortError(WsHttpSamePortError::ConflictingCorsDomains { .. })
-    ));
+    for (http, ws) in [
+        ("example", "*"),
+        ("https://a.example,https://b.example", "https://a.example,https://c.example"),
+    ] {
+        let addr = test_address();
+        let err = RpcServerConfig::ws(Default::default())
+            .with_ws_address(addr)
+            .with_http(Default::default())
+            .with_cors(Some(ws.to_string()))
+            .with_http_cors(Some(http.to_string()))
+            .with_http_address(addr)
+            .start(&server)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RpcError::WsHttpSamePortError(WsHttpSamePortError::ConflictingCorsDomains { .. })
+        ));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
