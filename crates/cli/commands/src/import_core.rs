@@ -1,6 +1,7 @@
 //! Core import functionality without CLI dependencies.
 
-use alloy_primitives::B256;
+use alloy_eips::eip1898::BlockWithParent;
+use alloy_primitives::{BlockNumber, B256};
 use futures::{FutureExt, StreamExt};
 use reth_config::Config;
 use reth_consensus::FullConsensus;
@@ -22,7 +23,7 @@ use reth_provider::{
     ProviderError, ProviderFactory, StageCheckpointReader,
 };
 use reth_prune::PruneModes;
-use reth_stages::{prelude::*, ControlFlow, Pipeline, StageId, StageSet};
+use reth_stages::{prelude::*, ControlFlow, Pipeline, PipelineError, StageId, StageSet};
 use reth_static_file::StaticFileProducer;
 use std::{path::Path, sync::Arc};
 use tokio::sync::watch;
@@ -189,9 +190,8 @@ where
                 },
             }
         } else {
-            // Default behavior: Use run_loop() to handle unwinds gracefully
             let result = reth_concurrency::_async::select! {
-                res = pipeline.run_loop() => res,
+                res = import_chunk(&mut pipeline, sealed_header.num_hash().number) => res,
                 _ = tokio::signal::ctrl_c() => {
                     info!(target: "reth::import", "Import interrupted by user");
                     break;
@@ -278,6 +278,42 @@ where
     }
 
     Ok(result)
+}
+
+/// Reruns the buffered chunk below each rejected block while the bad block keeps moving down.
+async fn import_chunk<N: ProviderNodeTypes>(
+    pipeline: &mut Pipeline<N>,
+    chunk_parent: BlockNumber,
+) -> Result<ControlFlow, PipelineError> {
+    let mut rejected = None::<Box<BlockWithParent>>;
+    loop {
+        match pipeline.run_loop().await? {
+            ControlFlow::Unwind { target, bad_block }
+                if (chunk_parent..bad_block.block.number).contains(&target) &&
+                    rejected
+                        .as_ref()
+                        .is_none_or(|prev| bad_block.block.number < prev.block.number) =>
+            {
+                debug!(
+                    target: "reth::import",
+                    bad_block = bad_block.block.number,
+                    unwind_target = target,
+                    "Retrying chunk below rejected block"
+                );
+                // Even if Execution committed the parent, downstream stages may still be behind.
+                pipeline.set_tip(bad_block.parent);
+                rejected = Some(bad_block);
+            }
+            unwind @ ControlFlow::Unwind { .. } => return Ok(unwind),
+            done => {
+                // After replay, report the retained parent as the chunk's final height.
+                return Ok(rejected.map_or(done, |bad_block| ControlFlow::Unwind {
+                    target: bad_block.block.number - 1,
+                    bad_block,
+                }))
+            }
+        }
+    }
 }
 
 /// Builds import pipeline.
