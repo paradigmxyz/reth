@@ -98,7 +98,10 @@ use reth_execution_types::ChangedAccount;
 
 use alloy_eips::{
     eip2718::Encodable2718,
-    eip7594::{BlobSidecarEncoding, BlobTransactionCellSidecar, BlobTransactionSidecarVariant},
+    eip7594::{
+        BlobCellMask, BlobSidecarEncoding, BlobTransactionCellSidecar,
+        BlobTransactionSidecarVariant,
+    },
     Typed2718,
 };
 use reth_concurrency::sync::{
@@ -1445,31 +1448,34 @@ where
     }
 
     /// Adds the checked `cells` of a pooled sample to its stored cells and marks them available.
-    /// Returns whether the sample gained columns.
-    pub fn add_sample_cells(&self, hash: TxHash, cells: BlobTransactionCellSidecar) -> bool {
+    /// Returns the columns it holds afterwards, or `None` if it isn't pooled.
+    pub fn add_sample_cells(
+        &self,
+        hash: TxHash,
+        cells: BlobTransactionCellSidecar,
+    ) -> Option<BlobCellMask> {
         // As in `insert_blob`, the pool lock keeps the tx from leaving or storing another sample
         // while its cells are rewritten.
         let pool = self.pool.read();
-        let Some(availability) =
-            pool.get(&hash).and_then(|tx| tx.transaction.blob_cell_availability().cloned())
-        else {
-            return false
-        };
-        let Ok(Some(stored)) = self.blob_store.get_cell_sidecar(hash) else { return false };
+        let tx = pool.get(&hash)?;
+        let availability = tx.transaction.blob_cell_availability()?;
+        let held = availability.get();
         // A mask other than the stored one means an admission is still writing its own sidecar,
         // which this would overwrite.
-        if availability.get() != stored.mask() {
-            return false
+        if let Ok(Some(stored)) = self.blob_store.get_cell_sidecar(hash) &&
+            held == stored.mask() &&
+            let Some(merged) = add_columns(&stored, &cells)
+        {
+            let mask = merged.mask();
+            if let Err(err) = self.blob_store.insert_cells(hash, merged) {
+                warn!(target: "txpool", %err, "[{:?}] failed to add blob cells", hash);
+                self.blob_store_metrics.blobstore_failed_inserts.increment(1);
+                return Some(held)
+            }
+            availability.set(mask);
+            return Some(mask)
         }
-        let Some(merged) = add_columns(&stored, &cells) else { return false };
-        let mask = merged.mask();
-        if let Err(err) = self.blob_store.insert_cells(hash, merged) {
-            warn!(target: "txpool", %err, "[{:?}] failed to add blob cells", hash);
-            self.blob_store_metrics.blobstore_failed_inserts.increment(1);
-            return false
-        }
-        availability.set(mask);
-        true
+        Some(held)
     }
 
     /// Delete a blob from the blob store
@@ -2334,18 +2340,18 @@ mod tests {
                 gained,
             )
             .unwrap();
-            assert!(!pool.add_sample_cells(hash, replaced));
+            assert_eq!(pool.add_sample_cells(hash, replaced), Some(mask));
             // Nor while an admission's sample or full sidecar is still being written, which they'd
             // overwrite.
             let availability = pooled.transaction.blob_cell_availability().unwrap();
             for pending in [BlobCellMask::default(), BlobCellMask::ALL] {
                 availability.set(pending);
-                assert!(!pool.add_sample_cells(hash, added.clone()));
+                assert_eq!(pool.add_sample_cells(hash, added.clone()), Some(pending));
             }
             availability.set(mask);
-            assert!(pool.add_sample_cells(hash, added.clone()));
-            assert!(!pool.add_sample_cells(hash, added.clone()));
             let columns = mask.union(gained);
+            assert_eq!(pool.add_sample_cells(hash, added.clone()), Some(columns));
+            assert_eq!(pool.add_sample_cells(hash, added.clone()), Some(columns));
             assert_eq!(pooled.transaction.blob_cell_availability().unwrap().get(), columns);
             assert_eq!(blob_store.get_cells(hash, mask).unwrap(), Some(cells.cells().to_vec()));
             assert_eq!(blob_store.get_cells(hash, gained).unwrap(), Some(added.cells().to_vec()));
@@ -2353,7 +2359,7 @@ mod tests {
             // A late write after the tx left the pool doesn't keep its file, and no cells are
             // added to it.
             pool.remove_transactions(vec![hash]);
-            assert!(!pool.add_sample_cells(hash, added));
+            assert_eq!(pool.add_sample_cells(hash, added), None);
             pool.insert_blob(hash, sample);
             assert_eq!(blob_store.cleanup().delete_succeed, 1);
             assert_eq!(blob_store.blobs_len(), 0);

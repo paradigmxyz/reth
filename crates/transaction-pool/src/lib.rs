@@ -864,7 +864,11 @@ where
         self.validator().max_tx_input_bytes()
     }
 
-    fn add_sample_cells(&self, hash: TxHash, cells: BlobTransactionCellSidecar) -> bool {
+    fn add_sample_cells(
+        &self,
+        hash: TxHash,
+        cells: BlobTransactionCellSidecar,
+    ) -> Option<BlobCellMask> {
         self.pool.add_sample_cells(hash, cells)
     }
 }

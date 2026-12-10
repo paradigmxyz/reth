@@ -49,9 +49,9 @@ pub(crate) async fn fetch_delta_columns<P, N>(
                 error!(target: "net::tx", %err, "checking delta columns failed");
                 Vec::new()
             });
-            for SampleCells { hash, columns, pooled } in stored {
+            for SampleCells { hash, columns } in stored {
                 // A short reply has the next peer asked, unless the sample left the pool.
-                if !pooled || delta.is_subset_of(columns) {
+                if columns.is_none_or(|columns| delta.is_subset_of(columns)) {
                     completed |= samples.remove(&hash);
                 }
             }
@@ -67,14 +67,12 @@ pub(crate) async fn fetch_delta_columns<P, N>(
     }
 }
 
-// Columns a reply brought for one sample.
+// What a reply's cells left one sample with.
 struct SampleCells {
     // The sample's transaction.
     hash: B256,
-    // The columns its cells passed the check for.
-    columns: BlobCellMask,
-    // Whether the sample is still pooled.
-    pooled: bool,
+    // The columns the sample holds after the merge, `None` once it left the pool.
+    columns: Option<BlobCellMask>,
 }
 
 impl SampleCells {
@@ -99,8 +97,7 @@ impl SampleCells {
                 )?;
                 let versioned_hashes = stored.versioned_hashes().collect::<Vec<_>>();
                 cells.validate(&versioned_hashes, settings).ok()?;
-                pool.add_sample_cells(hash, cells);
-                Some(Self { hash, columns: mask, pooled: pool.contains(&hash) })
+                Some(Self { hash, columns: pool.add_sample_cells(hash, cells) })
             })
             .collect()
     }
