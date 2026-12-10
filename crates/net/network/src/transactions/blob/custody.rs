@@ -9,6 +9,7 @@
 use super::fetcher::REQUEST_TIMEOUT;
 use alloy_eips::{eip4844::env_settings::EnvKzgSettings, eip7594::BlobCellMask};
 use alloy_primitives::{map::B256Set, B256};
+use reth_concurrency::_async::{spawn_blocking, time::timeout};
 use reth_eth_wire::{cells::MAX_INDEXED_CELL_HASHES, Cells, GetCells, NetworkPrimitives};
 use reth_network_api::{PeerRequest, PeerRequestSender};
 use reth_transaction_pool::{blobstore::BlobTransactionCellSidecar, TransactionPool};
@@ -42,11 +43,9 @@ where
             if peer.try_send(PeerRequest::GetCells { request, response: tx }).is_err() {
                 continue 'providers
             }
-            let Ok(Ok(Ok(reply))) = tokio::time::timeout(REQUEST_TIMEOUT, rx).await else {
-                continue 'providers
-            };
+            let Ok(Ok(Ok(reply))) = timeout(REQUEST_TIMEOUT, rx).await else { continue 'providers };
             let pool = pool.clone();
-            let stored = tokio::task::spawn_blocking(move || SampleCells::store(&pool, reply));
+            let stored = spawn_blocking(move || SampleCells::store(&pool, reply));
             let mut completed = false;
             for SampleCells { hash, columns, added, pooled } in stored.await.unwrap_or_default() {
                 if added {
@@ -114,6 +113,7 @@ impl SampleCells {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reth_concurrency::_async::spawn;
     use reth_eth_wire::EthNetworkPrimitives;
     use reth_network_p2p::error::RequestResult;
     use reth_network_peers::PeerId;
@@ -179,7 +179,7 @@ mod tests {
     ) -> oneshot::Sender<RequestResult<Cells>> {
         // Bounded, so a fetch that stops waiting for its peers fails here.
         let Ok(Some(PeerRequest::GetCells { request, response })) =
-            tokio::time::timeout(2 * REQUEST_TIMEOUT, rx.recv()).await
+            timeout(2 * REQUEST_TIMEOUT, rx.recv()).await
         else {
             panic!("expected a GetCells request")
         };
@@ -199,7 +199,7 @@ mod tests {
         Ok(Cells { hashes, cells: cells.collect(), cell_mask: mask.to_b128().into() })
     }
 
-    #[tokio::test(start_paused = true)]
+    #[reth_concurrency::test(start_paused = true)]
     async fn pooled_samples_store_the_delta_columns() {
         let pool = sample_pool();
         let kept = BlobCellMask::from_bits(0b1111 << 70);
@@ -219,7 +219,7 @@ mod tests {
         let providers = [closed, invalid, silent, short, rest, unused]
             .map(|peer| (peer, both.to_vec()))
             .to_vec();
-        let fetch = tokio::spawn(fetch_delta_columns::<_, EthNetworkPrimitives>(
+        let fetch = spawn(fetch_delta_columns::<_, EthNetworkPrimitives>(
             pool.clone(),
             gained,
             B256Set::from_iter(both),
@@ -253,7 +253,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[reth_concurrency::test]
     async fn sample_that_left_the_pool_is_not_stored_again() {
         // The transaction isn't pooled, as if it left after its sample was read.
         let pool = sample_pool();
@@ -261,7 +261,7 @@ mod tests {
         let (hash, cells) = add_sample(&pool, 0, kept, false).await;
         let (sender, mut rx) = peer();
         let gained = BlobCellMask::from_bits(0b11 << 80);
-        let fetch = tokio::spawn(fetch_delta_columns::<_, EthNetworkPrimitives>(
+        let fetch = spawn(fetch_delta_columns::<_, EthNetworkPrimitives>(
             pool.clone(),
             gained,
             B256Set::from_iter([hash]),

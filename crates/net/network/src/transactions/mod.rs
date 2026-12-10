@@ -2833,7 +2833,9 @@ mod tests {
                 tokio::task::yield_now().await;
             }
         };
-        tokio::time::timeout(Duration::from_secs(10), poll).await.expect("condition never held")
+        reth_concurrency::_async::time::timeout(Duration::from_secs(10), poll)
+            .await
+            .expect("condition never held")
     }
 
     type EthTestPool = Pool<
