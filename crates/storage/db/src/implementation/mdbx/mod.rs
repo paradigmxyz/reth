@@ -1890,14 +1890,13 @@ mod tests {
         let env = Arc::new(env);
         let (done_tx, done_rx) = bounded(1);
         let waiter = Arc::clone(&env);
-        let waiter = thread::spawn(move || {
+        thread::spawn(move || {
             waiter.wait_for_pre_commit_readers().unwrap();
             let _ = done_tx.send(());
         });
         done_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("wait_for_pre_commit_readers hung on a dead process's reader slot");
-        waiter.join().unwrap();
         // This process's own idle slot may remain, but no slot may predate the last commit.
         let last_txnid = env.last_txnid().unwrap();
         assert!(

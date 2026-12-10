@@ -247,13 +247,12 @@ mod tests {
         for answers_first_query in [true, false] {
             let db = FatalAfterCommitDb { answers_first_query, ..Default::default() };
             let (done_tx, done_rx) = mpsc::channel();
-            let waiter = thread::spawn(move || {
+            thread::spawn(move || {
                 let _ = done_tx.send(db.wait_for_pre_commit_readers());
             });
             let result = done_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("wait_for_pre_commit_readers hung on a fatal environment");
-            waiter.join().unwrap();
             assert!(
                 matches!(&result, Err(DatabaseError::Other(msg)) if msg == "fatal"),
                 "answers_first_query={answers_first_query}: {result:?}"
