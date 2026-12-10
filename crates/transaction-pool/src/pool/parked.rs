@@ -336,7 +336,17 @@ impl<T: PoolTransaction> ParkedPool<BasefeeOrd<T>> {
     where
         F: FnMut(&Arc<ValidPoolTransaction<T>>),
     {
-        for &(_, sender) in self.lowest_by_max_fee.range((basefee, SenderId::from(0))..) {
+        // Sort qualifying senders by `SenderId` so results match `by_id` traversal order, which
+        // `best_transactions_with_attributes` relies on for equal-tip synthetic submission IDs.
+        let mut senders = self
+            .lowest_by_max_fee
+            .range((basefee, SenderId::from(0))..)
+            .map(|&(_, sender)| sender)
+            .collect::<Vec<_>>();
+        if senders.len() > 1 {
+            senders.sort_unstable();
+        }
+        for sender in senders {
             for (_, tx) in self.by_id.range(sender.range()) {
                 if tx.transaction.max_fee_per_gas() < basefee {
                     // still parked -> skip descendant transactions
@@ -702,7 +712,8 @@ mod tests {
     use super::*;
     use crate::test_utils::{MockTransaction, MockTransactionFactory, MockTransactionSet};
     use alloy_consensus::{Transaction, TxType};
-    use alloy_primitives::Address;
+    use alloy_primitives::{Address, TxHash};
+    use proptest::prelude::*;
     use std::collections::HashSet;
 
     #[test]
@@ -1533,5 +1544,209 @@ mod tests {
         pool.assert_invariants();
         let _ = pool.remove_transaction(tx.id());
         pool.assert_invariants();
+    }
+
+    #[test]
+    fn test_satisfy_base_fee_transactions_preserves_sender_id_order() {
+        let mut f = MockTransactionFactory::default();
+        let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
+
+        let s1 = Address::with_last_byte(0x01);
+        let s2 = Address::with_last_byte(0x02);
+        let tx_a = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(s1)
+                .set_nonce(0)
+                .set_max_fee(90)
+                .set_priority_fee(2)
+                .clone(),
+        );
+        let tx_b = f.validated_arc(
+            MockTransaction::eip1559()
+                .set_sender(s2)
+                .set_nonce(0)
+                .set_max_fee(80)
+                .set_priority_fee(2)
+                .clone(),
+        );
+        assert!(tx_a.sender_id() < tx_b.sender_id());
+
+        pool.add_transaction(tx_a.clone());
+        pool.add_transaction(tx_b.clone());
+
+        let satisfied = pool.satisfy_base_fee_transactions(70);
+        let satisfied_ids: Vec<_> = satisfied.iter().map(|tx| *tx.id()).collect();
+        assert_eq!(satisfied_ids, vec![*tx_a.id(), *tx_b.id()]);
+        pool.assert_invariants();
+    }
+
+    #[derive(Debug, Clone)]
+    enum ParkedOp {
+        Add { sender: u8, nonce: u64, max_fee: u128, size: usize },
+        Remove { sender: u8, nonce: u64 },
+        SatisfyBaseFee(u64),
+        EnforceBaseFee(u64),
+        Truncate { max_txs: usize, max_size: usize },
+    }
+
+    fn parked_op_strategy() -> impl Strategy<Value = ParkedOp> {
+        prop_oneof![
+            5 => (0u8..6, 0u64..4, 10u128..120, 64usize..256).prop_map(
+                |(sender, nonce, max_fee, size)| ParkedOp::Add { sender, nonce, max_fee, size }
+            ),
+            2 => (0u8..6, 0u64..4).prop_map(|(sender, nonce)| ParkedOp::Remove { sender, nonce }),
+            2 => (0u64..130).prop_map(ParkedOp::SatisfyBaseFee),
+            2 => (0u64..130).prop_map(ParkedOp::EnforceBaseFee),
+            1 => (0usize..8, 0usize..1024)
+                .prop_map(|(max_txs, max_size)| ParkedOp::Truncate { max_txs, max_size }),
+        ]
+    }
+
+    /// Reference model of `ParkedPool<BasefeeOrd<_>>` using direct `BTreeMap` scans.
+    #[derive(Default)]
+    struct ReferenceBasefeeParkedPool {
+        submission_id: u64,
+        by_id: BTreeMap<TransactionId, Arc<ValidPoolTransaction<MockTransaction>>>,
+        last_sender_sub: BTreeMap<SenderId, u64>,
+        size: usize,
+    }
+
+    impl ReferenceBasefeeParkedPool {
+        fn add(&mut self, tx: Arc<ValidPoolTransaction<MockTransaction>>) {
+            let id = *tx.id();
+            if self.by_id.contains_key(&id) {
+                return;
+            }
+            self.submission_id += 1;
+            self.last_sender_sub.insert(id.sender, self.submission_id);
+            self.size += tx.size();
+            self.by_id.insert(id, tx);
+        }
+
+        fn remove(
+            &mut self,
+            id: &TransactionId,
+        ) -> Option<Arc<ValidPoolTransaction<MockTransaction>>> {
+            let tx = self.by_id.remove(id)?;
+            self.size -= tx.size();
+            if self.by_id.range(id.sender.range()).next().is_none() {
+                self.last_sender_sub.remove(&id.sender);
+            }
+            Some(tx)
+        }
+
+        fn satisfy(&self, basefee: u64) -> Vec<(TransactionId, TxHash)> {
+            let basefee = basefee as u128;
+            let mut out = Vec::new();
+            let mut parked_sender: Option<SenderId> = None;
+            for (id, tx) in &self.by_id {
+                if parked_sender == Some(id.sender) {
+                    continue;
+                }
+                if tx.max_fee_per_gas() < basefee {
+                    parked_sender = Some(id.sender);
+                    continue;
+                }
+                out.push((*id, *tx.hash()));
+            }
+            out
+        }
+
+        fn enforce(&mut self, basefee: u64) -> Vec<(TransactionId, TxHash)> {
+            let ids = self.satisfy(basefee);
+            for &(id, _) in &ids {
+                self.remove(&id);
+            }
+            ids
+        }
+
+        fn truncate(&mut self, limit: SubPoolLimit) -> Vec<(TransactionId, TxHash)> {
+            let mut removed = Vec::new();
+            while self.by_id.len() > limit.max_txs || self.size > limit.max_size {
+                let Some((&sender, _)) =
+                    self.last_sender_sub.iter().min_by_key(|&(&s, &sub)| (sub, s))
+                else {
+                    break;
+                };
+                let Some(last_id) = self.by_id.range(sender.range()).next_back().map(|(k, _)| *k)
+                else {
+                    break;
+                };
+                if let Some(tx) = self.remove(&last_id) {
+                    removed.push((*tx.id(), *tx.hash()));
+                }
+            }
+            removed
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_basefee_parked_pool_matches_scan_reference(
+            ops in prop::collection::vec(parked_op_strategy(), 1..80)
+        ) {
+            let mut f = MockTransactionFactory::default();
+            let mut pool = ParkedPool::<BasefeeOrd<_>>::default();
+            let mut reference = ReferenceBasefeeParkedPool::default();
+            let addrs: Vec<_> = (1u8..=6).map(Address::with_last_byte).collect();
+            let sender_ids: Vec<_> =
+                addrs.iter().map(|&a| f.ids.sender_id_or_create(a)).collect();
+
+            for op in ops {
+                match op {
+                    ParkedOp::Add { sender, nonce, max_fee, size } => {
+                        let tx = f.validated_arc(
+                            MockTransaction::eip1559()
+                                .set_sender(addrs[sender as usize])
+                                .set_nonce(nonce)
+                                .set_max_fee(max_fee)
+                                .set_size(size)
+                                .clone(),
+                        );
+                        if !pool.contains(tx.id()) {
+                            pool.add_transaction(tx.clone());
+                            reference.add(tx);
+                        }
+                    }
+                    ParkedOp::Remove { sender, nonce } => {
+                        let id = TransactionId::new(sender_ids[sender as usize], nonce);
+                        let got = pool.remove_transaction(&id).map(|tx| *tx.hash());
+                        let expected = reference.remove(&id).map(|tx| *tx.hash());
+                        prop_assert_eq!(got, expected);
+                    }
+                    ParkedOp::SatisfyBaseFee(bf) => {
+                        let got: Vec<_> = pool
+                            .satisfy_base_fee_transactions(bf)
+                            .into_iter()
+                            .map(|tx| (*tx.id(), *tx.hash()))
+                            .collect();
+                        let expected = reference.satisfy(bf);
+                        prop_assert_eq!(got, expected);
+                    }
+                    ParkedOp::EnforceBaseFee(bf) => {
+                        let got: Vec<_> = pool
+                            .enforce_basefee(bf)
+                            .into_iter()
+                            .map(|tx| (*tx.id(), *tx.hash()))
+                            .collect();
+                        let expected = reference.enforce(bf);
+                        prop_assert_eq!(got, expected);
+                    }
+                    ParkedOp::Truncate { max_txs, max_size } => {
+                        let limit = SubPoolLimit { max_txs, max_size };
+                        let got: Vec<_> = pool
+                            .truncate_pool(limit)
+                            .into_iter()
+                            .map(|tx| (*tx.id(), *tx.hash()))
+                            .collect();
+                        let expected = reference.truncate(limit);
+                        prop_assert_eq!(got, expected);
+                    }
+                }
+                prop_assert_eq!(pool.len(), reference.by_id.len());
+                prop_assert_eq!(pool.size(), reference.size);
+                pool.assert_invariants();
+            }
+        }
     }
 }

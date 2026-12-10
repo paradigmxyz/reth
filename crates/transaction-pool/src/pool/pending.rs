@@ -911,6 +911,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        pool::blob::BlobTransactions,
         test_utils::{
             MockOrdering, MockTransaction, MockTransactionFactory, MockTransactionSet, MockValidTx,
         },
@@ -918,7 +919,8 @@ mod tests {
     };
     use alloy_consensus::{Transaction, TxType};
     use alloy_primitives::Address;
-    use std::collections::HashSet;
+    use proptest::prelude::*;
+    use std::collections::{BTreeMap, HashSet};
 
     #[test]
     fn test_enforce_basefee() {
@@ -1845,5 +1847,160 @@ mod tests {
         assert_eq!(removed_ids, vec![*tx0.id(), *tx1.id()]);
         assert!(pool.is_empty());
         pool.assert_invariants();
+    }
+
+    #[derive(Debug, Clone)]
+    enum PendingBlobOp {
+        AddEip1559 { sender: u8, nonce: u64, max_fee: u128, tip: u128 },
+        AddBlob { sender: u8, nonce: u64, max_fee: u128, tip: u128, blob_fee: u128 },
+        Remove { sender: u8, nonce: u64 },
+        UpdateBlobFee { blob_fee: u128, truncate_cap: usize },
+    }
+
+    fn pending_blob_op_strategy() -> impl Strategy<Value = PendingBlobOp> {
+        prop_oneof![
+            2 => (0u8..5, 0u64..4, 100u128..200, 1u128..50).prop_map(
+                |(sender, nonce, max_fee, tip)| PendingBlobOp::AddEip1559 {
+                    sender,
+                    nonce,
+                    max_fee,
+                    tip: tip.min(max_fee),
+                }
+            ),
+            4 => (0u8..5, 0u64..4, 100u128..200, 1u128..5, 10u128..120).prop_map(
+                |(sender, nonce, max_fee, tip, blob_fee)| PendingBlobOp::AddBlob {
+                    sender,
+                    nonce,
+                    max_fee,
+                    tip: tip.min(max_fee),
+                    blob_fee,
+                }
+            ),
+            2 => (0u8..5, 0u64..4).prop_map(|(sender, nonce)| PendingBlobOp::Remove { sender, nonce }),
+            3 => (0u128..130, 1usize..=3).prop_map(|(blob_fee, truncate_cap)| {
+                PendingBlobOp::UpdateBlobFee { blob_fee, truncate_cap }
+            }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_update_blob_fee_matches_scan_reference(
+            ops in prop::collection::vec(pending_blob_op_strategy(), 1..60)
+        ) {
+            let mut f = MockTransactionFactory::default();
+            let mut pool = PendingPool::new(MockOrdering::default());
+            let mut ref_by_id = BTreeMap::new();
+            let addrs: Vec<_> = (1u8..=5).map(Address::with_last_byte).collect();
+            let sender_ids: Vec<_> =
+                addrs.iter().map(|&a| f.ids.sender_id_or_create(a)).collect();
+
+            for op in ops {
+                match op {
+                    PendingBlobOp::AddEip1559 { sender, nonce, max_fee, tip } => {
+                        let tx = f.validated_arc(
+                            MockTransaction::eip1559()
+                                .set_sender(addrs[sender as usize])
+                                .set_nonce(nonce)
+                                .set_max_fee(max_fee)
+                                .set_priority_fee(tip)
+                                .clone(),
+                        );
+                        if !pool.contains(tx.id()) {
+                            pool.add_transaction(tx.clone(), 0);
+                            ref_by_id.insert(*tx.id(), tx);
+                        }
+                    }
+                    PendingBlobOp::AddBlob { sender, nonce, max_fee, tip, blob_fee } => {
+                        let tx = f.validated_arc(
+                            MockTransaction::eip4844()
+                                .set_sender(addrs[sender as usize])
+                                .set_nonce(nonce)
+                                .set_max_fee(max_fee)
+                                .set_priority_fee(tip)
+                                .clone()
+                                .with_blob_fee(blob_fee),
+                        );
+                        if !pool.contains(tx.id()) {
+                            pool.add_transaction(tx.clone(), 0);
+                            ref_by_id.insert(*tx.id(), tx);
+                        }
+                    }
+                    PendingBlobOp::Remove { sender, nonce } => {
+                        let id = TransactionId::new(sender_ids[sender as usize], nonce);
+                        let got = pool.remove_transaction(&id).map(|tx| *tx.hash());
+                        let expected = ref_by_id.remove(&id).map(|tx| *tx.hash());
+                        prop_assert_eq!(got, expected);
+                    }
+                    PendingBlobOp::UpdateBlobFee { blob_fee, truncate_cap } => {
+                        let removed = pool.update_blob_fee(blob_fee);
+                        let got_ids: Vec<_> =
+                            removed.iter().map(|tx| (*tx.id(), *tx.hash())).collect();
+
+                        // Reference scan in `by_id` order matching `PendingPool::update_blob_fee`
+                        // before the blob index.
+                        let mut expected_txs = Vec::new();
+                        let mut to_remove = Vec::new();
+                        let mut skip_sender: Option<SenderId> = None;
+                        for (&id, tx) in &ref_by_id {
+                            if skip_sender == Some(id.sender) {
+                                to_remove.push(id);
+                                continue;
+                            }
+                            if tx.is_eip4844() && tx.max_fee_per_blob_gas() < Some(blob_fee) {
+                                skip_sender = Some(id.sender);
+                                to_remove.push(id);
+                            }
+                        }
+                        for id in to_remove {
+                            if let Some(tx) = ref_by_id.remove(&id) {
+                                expected_txs.push(tx);
+                            }
+                        }
+                        let expected_ids: Vec<_> =
+                            expected_txs.iter().map(|tx| (*tx.id(), *tx.hash())).collect();
+                        prop_assert_eq!(got_ids, expected_ids);
+
+                        // Also verify downstream `BlobTransactions` routing and tight truncation
+                        // produce identical evicted and surviving blob hashes.
+                        let mut actual_blobs = BlobTransactions::<MockTransaction>::default();
+                        let mut expected_blobs = BlobTransactions::<MockTransaction>::default();
+                        for tx in &removed {
+                            if tx.is_eip4844() {
+                                actual_blobs.add_transaction(tx.clone());
+                            }
+                        }
+                        for tx in &expected_txs {
+                            if tx.is_eip4844() {
+                                expected_blobs.add_transaction(tx.clone());
+                            }
+                        }
+                        let limit = SubPoolLimit { max_txs: truncate_cap, max_size: usize::MAX };
+                        let got_evicted: Vec<_> = actual_blobs
+                            .truncate_pool(limit)
+                            .into_iter()
+                            .map(|tx| (*tx.id(), *tx.hash()))
+                            .collect();
+                        let exp_evicted: Vec<_> = expected_blobs
+                            .truncate_pool(limit)
+                            .into_iter()
+                            .map(|tx| (*tx.id(), *tx.hash()))
+                            .collect();
+                        prop_assert_eq!(got_evicted, exp_evicted);
+                        let got_surviving: Vec<_> = actual_blobs
+                            .all()
+                            .map(|tx| (*tx.id(), *tx.hash()))
+                            .collect();
+                        let exp_surviving: Vec<_> = expected_blobs
+                            .all()
+                            .map(|tx| (*tx.id(), *tx.hash()))
+                            .collect();
+                        prop_assert_eq!(got_surviving, exp_surviving);
+                    }
+                }
+                prop_assert_eq!(pool.len(), ref_by_id.len());
+                pool.assert_invariants();
+            }
+        }
     }
 }
