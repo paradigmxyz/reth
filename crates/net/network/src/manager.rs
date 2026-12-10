@@ -205,10 +205,14 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
 
     /// Adds an additional protocol handler to the `RLPx` sub-protocol list.
     ///
-    /// The protocol is rejected with an error log if built-in `snap/2` is enabled (see
-    /// [`NetworkError::SnapWithSubprotocols`]).
-    pub fn add_rlpx_sub_protocol(&mut self, protocol: impl IntoRlpxSubProtocol) {
-        self.swarm.add_rlpx_sub_protocol(protocol)
+    /// Fails like [`NetworkProtocols::add_rlpx_sub_protocol`](crate::NetworkProtocols::add_rlpx_sub_protocol).
+    pub fn add_rlpx_sub_protocol(
+        &mut self,
+        protocol: impl IntoRlpxSubProtocol,
+    ) -> Result<(), NetworkError> {
+        self.handle.ensure_subprotocols_allowed()?;
+        self.swarm.add_rlpx_sub_protocol(protocol);
+        Ok(())
     }
 
     /// Returns the [`NetworkHandle`] that can be cloned and shared.
@@ -290,7 +294,8 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
         // Only the dedicated `eth` + `snap/2` stream serves `snap/2`, so any other advertised
         // capability could put a session that negotiated `snap/2` on a stream that can't serve it.
         let snap = Protocol::snap_2();
-        if hello_message.contains_protocol(&snap) &&
+        let snap_enabled = hello_message.contains_protocol(&snap);
+        if snap_enabled &&
             (!extra_protocols.is_empty() ||
                 hello_message.protocols.iter().any(|p| p.cap != snap.cap && !p.cap.is_eth()))
         {
@@ -382,6 +387,7 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
             discv5,
             event_sender.clone(),
             nat,
+            snap_enabled,
         );
 
         // Spawn required block peer filter if configured
@@ -837,7 +843,10 @@ impl<N: NetworkPrimitives> NetworkManager<N> {
                 let peer_ids = self.swarm.peers().peers_by_kind(kind);
                 let _ = tx.send(self.get_peer_infos_by_ids(peer_ids));
             }
-            NetworkHandleMessage::AddRlpxSubProtocol(proto) => self.add_rlpx_sub_protocol(proto),
+            // The handle rejects the protocol before sending it if built-in `snap/2` is enabled.
+            NetworkHandleMessage::AddRlpxSubProtocol(proto) => {
+                self.swarm.add_rlpx_sub_protocol(proto)
+            }
             NetworkHandleMessage::GetTransactionsHandle(tx) => {
                 if let Some(ref tx_inner) = self.to_transactions_manager {
                     let _ = tx_inner.try_send(NetworkTransactionEvent::GetTransactionsHandle(tx));
