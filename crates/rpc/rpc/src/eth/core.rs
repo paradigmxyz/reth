@@ -534,8 +534,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy_consensus::{Block, BlockBody, Header, TxLegacy};
+    use crate::eth::{
+        sim_bundle::{EthSimBundle, EthSimBundleError},
+        EthBundle,
+    };
+    use alloy_consensus::{Block, BlockBody, Header, TxEip1559, TxLegacy};
     use alloy_eips::{
+        eip2718::Encodable2718,
         eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE},
         eip4844::DATA_GAS_PER_BLOB,
         eip7702::Authorization,
@@ -550,6 +555,9 @@ mod tests {
         simulate::{SimBlock, SimulatePayload},
         state::{AccountOverride, EvmOverrides, StateOverride},
         BlockOverrides, Bundle, TransactionRequest,
+    };
+    use alloy_rpc_types_mev::{
+        BundleItem, EthCallBundle, Inclusion, MevSendBundle, ProtocolVersion, SimBundleOverrides,
     };
     use alloy_rpc_types_trace::{parity::TraceType, tracerequest::TraceCallRequest};
     use evm2::{evm::CacheDB, AccountInfo};
@@ -575,6 +583,7 @@ mod tests {
         BlockWriter, ExecutionOutcome, PruneCheckpointReader, StageCheckpointReader,
         StageCheckpointWriter, StaticFileProviderFactory, StaticFileSegment, StaticFileWriter,
     };
+    use reth_rpc_api::MevSimApiServer;
     use reth_rpc_convert::{EthTxEnvError, TryIntoTxEnv};
     use reth_rpc_eth_api::{
         helpers::{
@@ -596,7 +605,9 @@ mod tests {
         StorageSettings, TransactionsProvider,
     };
     use reth_tasks::cancel::{is_cancelled, CancelOnDrop};
-    use reth_testing_utils::generators::{self, random_block, random_receipt, BlockParams};
+    use reth_testing_utils::generators::{
+        self, generate_key, random_block, random_receipt, sign_tx_with_key_pair, BlockParams,
+    };
     use reth_transaction_pool::{
         test_utils::{testing_pool, MockTransaction, TestPool},
         BatchTxLimits, BatchTxSendError, TransactionOrigin,
@@ -2771,6 +2782,123 @@ mod tests {
                     ChainSpecBuilder::mainnet().cancun_activated().genesis(expected).build();
                 assert_eq!(block.inner.header.state_root, expected.genesis_header().state_root);
             }
+        }
+    }
+
+    #[reth_concurrency::test(flavor = "multi_thread")]
+    async fn rpc_methods_apply_evm_memory_limit() {
+        let contract = Address::repeat_byte(0xaa);
+        let tx = sign_tx_with_key_pair(
+            generate_key(&mut generators::rng()),
+            reth_ethereum_primitives::Transaction::Eip1559(TxEip1559 {
+                chain_id: 1,
+                nonce: 0,
+                gas_limit: 100_000,
+                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: 1_000_000_000,
+                to: TxKind::Call(contract),
+                ..Default::default()
+            }),
+        );
+        let sender = tx.recover_signer().unwrap();
+        let raw_tx = Bytes::from(tx.encoded_2718());
+        // PUSH2 0x0400 MLOAD STOP: expands memory to 1056 bytes, above the 1024 byte limit.
+        let code = alloy_primitives::bytes!("6104005100");
+        let genesis = Genesis::default()
+            .with_gas_limit(30_000_000)
+            .with_base_fee(Some(1_000_000_000))
+            .extend_accounts([
+                (sender, GenesisAccount::default().with_balance(U256::from(10u128.pow(18)))),
+                (contract, GenesisAccount::default().with_code(Some(code))),
+            ]);
+        let chain_spec =
+            Arc::new(ChainSpecBuilder::mainnet().cancun_activated().genesis(genesis).build());
+        let factory = create_test_provider_factory_with_chain_spec(chain_spec);
+        init_genesis(&factory).unwrap();
+        let provider = BlockchainProvider::new(factory).unwrap();
+        let request = TransactionRequest::default()
+            .with_from(sender)
+            .with_to(contract)
+            .with_gas_limit(100_000);
+        let memory_limit_error = RpcInvalidTransactionError::MemoryLimitOutOfGas.to_string();
+
+        // The default limit is the control: every method succeeds, so a failure under the lowered
+        // limit comes from the limit and not from the gas.
+        for limited in [false, true] {
+            let mut builder = EthApiBuilder::new(
+                provider.clone(),
+                testing_pool(),
+                NoopNetwork::default(),
+                EthEvmConfig::new(provider.chain_spec()),
+            );
+            if limited {
+                builder = builder.evm_memory_limit(1024);
+            }
+            let api = builder.build();
+
+            let estimate = EthCall::estimate_gas_at(
+                &api,
+                request.clone(),
+                BlockId::latest(),
+                Default::default(),
+            )
+            .await;
+            assert_eq!(
+                estimate.err().map(|err| err.to_string()),
+                limited.then(|| memory_limit_error.clone())
+            );
+
+            let payload = SimulatePayload {
+                block_state_calls: vec![SimBlock::default().call(request.clone())],
+                ..Default::default()
+            };
+            let blocks = EthCall::simulate_v1(&api, payload, None).await.unwrap();
+            let result = &blocks[0].calls[0];
+            assert_eq!(result.status, !limited);
+            assert_eq!(
+                result.error.as_ref().map(|err| err.message.clone()),
+                limited.then(|| memory_limit_error.clone())
+            );
+
+            let bundle_api = EthBundle::new(api.clone(), BlockingTaskGuard::new(4));
+            for state_block_number in [BlockNumberOrTag::Number(0), BlockNumberOrTag::Pending] {
+                let response = bundle_api
+                    .call_bundle(EthCallBundle {
+                        txs: vec![raw_tx.clone()],
+                        block_number: 1,
+                        state_block_number,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(response.results[0].revert.is_some(), limited);
+            }
+
+            let sim_bundle_api = EthSimBundle::new(api.clone(), BlockingTaskGuard::new(4));
+            let bundle = MevSendBundle {
+                protocol_version: ProtocolVersion::V0_1,
+                inclusion: Inclusion::at_block(1),
+                bundle_body: vec![BundleItem::Tx { tx: raw_tx.clone(), can_revert: false }],
+                validity: None,
+                privacy: None,
+            };
+            let sim_bundle = sim_bundle_api.sim_bundle(bundle, SimBundleOverrides::default()).await;
+            assert_eq!(
+                sim_bundle.err().map(|err| err.message().to_string()),
+                limited.then(|| EthSimBundleError::BundleTransactionFailed.to_string())
+            );
+
+            let trace_api =
+                crate::TraceApi::new(api, BlockingTaskGuard::new(1), EthConfig::default());
+            let traces = trace_api
+                .trace_raw_transaction(
+                    raw_tx.clone(),
+                    std::iter::once(TraceType::Trace).collect(),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(traces.trace[0].error.as_deref(), limited.then_some("Out of gas"));
         }
     }
 }
