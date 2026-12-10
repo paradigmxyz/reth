@@ -203,7 +203,7 @@ pub struct RefMut<'a, K, V, S = RandomState> {
     index: usize,
 }
 
-impl<K, V, S> RefMut<'_, K, V, S> {
+impl<'a, K, V, S> RefMut<'a, K, V, S> {
     /// Returns the stored value.
     pub fn value(&self) -> &V {
         &self.guard[self.index]
@@ -212,6 +212,11 @@ impl<K, V, S> RefMut<'_, K, V, S> {
     /// Returns the exclusively borrowed value.
     pub fn value_mut(&mut self) -> &mut V {
         &mut self.guard[self.index]
+    }
+
+    /// Atomically converts this write guard into a read guard without unlocking the map.
+    pub fn downgrade(self) -> Ref<'a, K, V, S> {
+        Ref { guard: Arc::new(RwLockWriteGuard::downgrade(self.guard)), index: self.index }
     }
 }
 
@@ -285,6 +290,17 @@ impl<'a, K: Eq + Hash, V, S: BuildHasher> Entry<'a, K, V, S> {
         match self {
             Self::Occupied(entry) => entry.into_ref(),
             Self::Vacant(entry) => entry.insert(value()),
+        }
+    }
+
+    /// Initializes a vacant entry under the write lock, leaving it vacant on error.
+    pub fn or_try_insert_with<E>(
+        self,
+        value: impl FnOnce() -> Result<V, E>,
+    ) -> Result<RefMut<'a, K, V, S>, E> {
+        match self {
+            Self::Occupied(entry) => Ok(entry.into_ref()),
+            Self::Vacant(entry) => Ok(entry.insert(value()?)),
         }
     }
 
