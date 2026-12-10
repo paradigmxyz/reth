@@ -240,7 +240,7 @@ fn write_import_blocks(datadir: &Path, count: usize, mut edit: impl FnMut(&mut B
     fs::write(datadir.join("blocks.rlp"), encoded).unwrap();
 }
 
-fn assert_import_prefix(datadir: &Path, height: u64, counts: &str) {
+fn assert_import_prefix(datadir: &Path, height: u64, bad: u64, counts: &str) {
     let stdout = reth_ok(&[
         "import",
         "--chain",
@@ -253,6 +253,11 @@ fn assert_import_prefix(datadir: &Path, height: u64, counts: &str) {
         // The importer must stop before opening the next file.
         datadir.join("missing.rlp").to_str().unwrap(),
     ]);
+    let (_, stop) = stdout.split_once("Stopped at last valid block ").unwrap();
+    assert_eq!(
+        stop.split_once(" in file: ").unwrap().0,
+        format!("{height} due to invalid block {bad}")
+    );
     assert_eq!(stdout.trim_end().rsplit_once("Import complete. Total: ").unwrap().1, counts);
 
     let db = open_db(datadir.join("db"), DatabaseArguments::test()).unwrap();
@@ -282,7 +287,7 @@ fn import_retains_valid_prefix_on_execution_error() {
                 block.header.receipts_root[0] ^= 1;
             }
         });
-        assert_import_prefix(dir.path(), bad - 1, counts);
+        assert_import_prefix(dir.path(), bad - 1, bad, counts);
     }
 }
 
@@ -294,7 +299,7 @@ fn import_retains_valid_prefix_on_bad_roots() {
             block.header.state_root[0] ^= 1;
         }
     });
-    assert_import_prefix(dir.path(), 18, "18/20 blocks, 61/68 transactions");
+    assert_import_prefix(dir.path(), 18, 19, "18/20 blocks, 61/68 transactions");
 }
 
 #[test]
@@ -317,7 +322,7 @@ fn import_unwind_below_current_chunk() {
             block.header.state_root[0] ^= 1;
         }
     });
-    assert_import_prefix(dir.path(), 0, "0/1 blocks, 0/4 transactions");
+    assert_import_prefix(dir.path(), 0, 20, "0/1 blocks, 0/4 transactions");
 }
 
 #[test]
