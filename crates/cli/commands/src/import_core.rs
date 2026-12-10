@@ -147,12 +147,11 @@ where
             "Importing chain file chunk"
         );
 
-        if file_client.headers_len() == 0 {
+        let Some(tip) = file_client.tip_header().map(|header| header.num_hash()) else {
             debug!(target: "reth::import", "Skipping chain file chunk without valid blocks");
-            continue;
-        }
+            continue
+        };
 
-        let tip = file_client.tip_header().ok_or(eyre::eyre!("file client has no tip"))?.num_hash();
         info!(target: "reth::import", "Chain file chunk read");
 
         total_decoded_blocks += file_client.headers_len();
