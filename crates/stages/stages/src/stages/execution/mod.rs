@@ -1528,7 +1528,8 @@ mod tests {
             .expect("ensure_consistency should succeed when receipts are intentionally skipped");
     }
 
-    #[test]
+    #[cfg_attr(all(feature = "fuzz", dst), reth_concurrency::test)]
+    #[cfg_attr(not(all(feature = "fuzz", dst)), test)]
     fn receipts_consistency_commits_only_when_the_range_changes() -> eyre::Result<()> {
         let factory = create_test_provider_factory();
         factory.set_storage_settings_cache(StorageSettings::v2());
