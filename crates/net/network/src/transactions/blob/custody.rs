@@ -37,7 +37,8 @@ where
             if seen.is_empty() {
                 break
             }
-            let hashes = seen[..seen.len().min(MAX_INDEXED_CELL_HASHES)].to_vec();
+            let batch = seen.len().min(MAX_INDEXED_CELL_HASHES);
+            let hashes = seen[..batch].to_vec();
             let (tx, rx) = oneshot::channel();
             let request = GetCells { hashes, cell_mask: delta.to_b128().into() };
             if peer.try_send(PeerRequest::GetCells { request, response: tx }).is_err() {
@@ -56,10 +57,10 @@ where
                     completed |= samples.remove(&hash);
                 }
             }
-            // A reply cut at the peer's limits has it asked for the rest, but only once it
-            // completed a sample, so a stalling peer can't hold the fetch.
+            // A reply cut at the peer's limits has it asked for the rest of the batch, but only
+            // once it completed a sample, so a stalling peer can't hold the fetch.
             if !completed {
-                continue 'providers
+                seen.drain(..batch);
             }
         }
         if samples.is_empty() {
@@ -263,12 +264,17 @@ mod tests {
         let (hash, cells) = add_sample(&pool, 0, kept, false).await;
         let (sender, mut rx) = peer();
         let gained = BlobCellMask::from_bits(0b11 << 80);
+        // It comes after a full batch the peer can't serve, which doesn't stop its first request.
+        let unserved = (0..MAX_INDEXED_CELL_HASHES).map(|_| B256::random()).collect::<Vec<_>>();
+        let seen = [unserved.as_slice(), &[hash]].concat();
         let fetch = spawn(fetch_delta_columns::<_, EthNetworkPrimitives>(
             pool.clone(),
             gained,
-            B256Set::from_iter([hash]),
-            vec![(sender, vec![hash])],
+            B256Set::from_iter(seen.iter().copied()),
+            vec![(sender, seen)],
         ));
+        let response = next_request(&mut rx, &unserved, gained).await;
+        response.send(reply(&[], gained, gained)).unwrap();
         let response = next_request(&mut rx, &[hash], gained).await;
         response.send(reply(&[(hash, &cells)], gained, gained)).unwrap();
         // Nothing was stored, so nothing is announced.
