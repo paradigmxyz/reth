@@ -40,7 +40,7 @@ pub enum CorsDomainError {
 
 /// Configured origin policy for HTTP CORS and `WebSocket` upgrades.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum OriginPolicy {
+pub(crate) enum OriginPolicy {
     /// No HTTP CORS layer and only local origins for upgrades.
     Default,
     Any,
@@ -49,7 +49,7 @@ pub(super) enum OriginPolicy {
 }
 
 impl OriginPolicy {
-    pub(super) fn new(domains: Option<&str>) -> Result<Self, CorsDomainError> {
+    pub(crate) fn new(domains: Option<&str>) -> Result<Self, CorsDomainError> {
         let Some(domains) = domains else { return Ok(Self::Default) };
         let origins = parse_list(domains, |domain| {
             domain
@@ -62,7 +62,7 @@ impl OriginPolicy {
         Ok(Self::List(origins))
     }
 
-    pub(super) fn into_cors_layer(self) -> Option<CorsLayer> {
+    pub(crate) fn into_cors_layer(self) -> Option<CorsLayer> {
         let origin = match self {
             Self::Default => return None,
             Self::Any => AllowOrigin::any(),

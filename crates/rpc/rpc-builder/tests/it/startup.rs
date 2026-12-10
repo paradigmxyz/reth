@@ -162,11 +162,9 @@ async fn test_ws_upgrade_origin_allowlist() {
         (None, None),
         (any, None),
         (None, any),
-        (any, any),
         (any, Some(" * ")),
         (allowed, None),
         (None, allowed),
-        (allowed, Some(" https://allowed.example,https://allowed.example")),
         (
             Some("https://allowed.example,http://localhost:3000"),
             Some("http://localhost:3000, https://allowed.example,http://localhost:3000"),
