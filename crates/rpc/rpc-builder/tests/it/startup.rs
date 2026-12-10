@@ -157,148 +157,150 @@ async fn test_launch_same_port_different_cors() {
 async fn test_ws_upgrade_origin_allowlist() {
     let any = Some("*");
     let allowed = Some("https://allowed.example");
+    let ws_only = [(None, None), (None, any), (None, allowed)];
+    let shared = [
+        (None, None),
+        (any, None),
+        (None, any),
+        (any, any),
+        (any, Some(" * ")),
+        (allowed, None),
+        (None, allowed),
+        (allowed, Some(" https://allowed.example,https://allowed.example")),
+        (
+            Some("https://allowed.example,http://localhost:3000"),
+            Some("http://localhost:3000, https://allowed.example,http://localhost:3000"),
+        ),
+    ];
     for with_jwt in [false, true] {
-        for (same_port, http_domains, ws_domains) in [
-            (false, None, None),
-            (true, None, None),
-            (false, None, any),
-            (true, any, None),
-            (true, None, any),
-            (true, any, any),
-            (true, any, Some(" * ")),
-            (false, None, allowed),
-            (true, allowed, None),
-            (true, None, allowed),
-            (true, allowed, Some(" https://allowed.example,https://allowed.example")),
-            (
-                true,
-                Some("https://allowed.example,http://localhost:3000"),
-                Some("http://localhost:3000, https://allowed.example,http://localhost:3000"),
-            ),
-        ] {
-            let domains = http_domains.or(ws_domains);
-            // The HTTP fixture supplies the canonical list when both flags are set.
-            let cors_header = |origin| match domains {
-                Some("*") => Some("*"),
-                Some(list) => list.split(',').find(|&entry| entry == origin),
-                None => None,
-            };
-            let secret = with_jwt.then(JwtSecret::random);
-            let token = secret.map(|secret| {
-                secret
-                    .encode(&Claims {
-                        iat: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
-                        exp: None,
-                    })
-                    .unwrap()
-            });
-            let builder = test_rpc_builder();
-            let eth_api = builder.bootstrap_eth_api();
-            let modules = builder.build(
-                TransportRpcModuleConfig::set_ws(vec![RethRpcModule::Web3])
-                    .with_http(vec![RethRpcModule::Web3]),
-                eth_api,
-                EventSender::new(1),
-            );
-            let addr = test_address();
-            let mut config = RpcServerConfig::ws(Default::default())
-                .with_ws_address(addr)
-                .with_ws_cors(ws_domains.map(str::to_string))
-                .with_jwt_secret(secret);
-            if same_port {
-                config = config
-                    .with_http(Default::default())
-                    .with_http_address(addr)
-                    .with_http_cors(http_domains.map(str::to_string));
-            }
-            let handle = config.start(&modules).await.unwrap();
-            let url = format!("http://{}", handle.ws_local_addr().unwrap());
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(5))
-                .build()
-                .unwrap();
-            if with_jwt {
-                assert_eq!(
-                    client.get(&url).send().await.unwrap().status(),
-                    http::StatusCode::UNAUTHORIZED
-                );
-            }
-            for (origins, allowed_by_default) in [
-                (vec![], true),
-                (vec!["http://localhost:3000"], true),
-                (vec!["https://127.0.0.1"], true),
-                (vec!["http://[::1]:8080"], true),
-                (vec!["https://[::1]"], true),
-                (vec!["https://allowed.example"], false),
-                (vec!["https://denied.example"], false),
-                (vec!["null"], false),
-                (vec!["https://localhost.example"], false),
-                (vec!["file://localhost"], false),
-                (vec!["http://localhost:65536"], false),
-                (vec!["http://localhost:+80"], false),
-                (vec!["http://localhost/path"], false),
-                (vec!["http://localhost", "http://localhost"], false),
-                (vec!["https://allowed.example", "https://denied.example"], false),
-            ] {
-                let mut request = client
-                    .get(&url)
-                    .header("connection", "Upgrade")
-                    .header("upgrade", "websocket")
-                    .header("sec-websocket-version", "13")
-                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
-                if let Some(token) = &token {
-                    request = request.bearer_auth(token);
-                }
-                for origin in &origins {
-                    request = request.header("origin", *origin);
-                }
-                let response = request.send().await.unwrap();
-                let allowed = match domains {
-                    None => allowed_by_default,
-                    Some("*") => true,
-                    Some(_) => {
-                        origins.is_empty() ||
-                            matches!(origins.as_slice(), [origin] if cors_header(*origin).is_some())
-                    }
+        for (same_port, cases) in [(false, ws_only.as_slice()), (true, shared.as_slice())] {
+            for &(http_domains, ws_domains) in cases {
+                let domains = http_domains.or(ws_domains);
+                // The HTTP fixture supplies the canonical list when both flags are set.
+                let cors_header = |origin| match domains {
+                    Some("*") => Some("*"),
+                    Some(list) => list.split(',').find(|&entry| entry == origin),
+                    None => None,
                 };
-                assert_eq!(
-                    response.status(),
-                    if allowed {
-                        http::StatusCode::SWITCHING_PROTOCOLS
-                    } else {
-                        http::StatusCode::FORBIDDEN
-                    },
-                    "same_port={same_port}, http={http_domains:?}, ws={ws_domains:?}, origins={origins:?}"
+                let secret = with_jwt.then(JwtSecret::random);
+                let token = secret.map(|secret| {
+                    secret
+                        .encode(&Claims {
+                            iat: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
+                            exp: None,
+                        })
+                        .unwrap()
+                });
+                let builder = test_rpc_builder();
+                let eth_api = builder.bootstrap_eth_api();
+                let modules = builder.build(
+                    TransportRpcModuleConfig::set_ws(vec![RethRpcModule::Web3])
+                        .with_http(vec![RethRpcModule::Web3]),
+                    eth_api,
+                    EventSender::new(1),
                 );
-            }
-            if same_port {
-                // Ordinary HTTP still relies on response CORS headers, not request rejection.
-                for origin in
-                    ["http://localhost:3000", "https://allowed.example", "https://denied.example"]
-                {
+                let addr = test_address();
+                let mut config = RpcServerConfig::ws(Default::default())
+                    .with_ws_address(addr)
+                    .with_ws_cors(ws_domains.map(str::to_string))
+                    .with_jwt_secret(secret);
+                if same_port {
+                    config = config
+                        .with_http(Default::default())
+                        .with_http_address(addr)
+                        .with_http_cors(http_domains.map(str::to_string));
+                }
+                let handle = config.start(&modules).await.unwrap();
+                let url = format!("http://{}", handle.ws_local_addr().unwrap());
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(5))
+                    .build()
+                    .unwrap();
+                if with_jwt {
+                    assert_eq!(
+                        client.get(&url).send().await.unwrap().status(),
+                        http::StatusCode::UNAUTHORIZED
+                    );
+                }
+                for (origins, allowed_by_default) in [
+                    (vec![], true),
+                    (vec!["http://localhost:3000"], true),
+                    (vec!["https://127.0.0.1"], true),
+                    (vec!["http://[::1]:8080"], true),
+                    (vec!["https://[::1]"], true),
+                    (vec!["https://allowed.example"], false),
+                    (vec!["https://denied.example"], false),
+                    (vec!["null"], false),
+                    (vec!["https://localhost.example"], false),
+                    (vec!["file://localhost"], false),
+                    (vec!["http://localhost:65536"], false),
+                    (vec!["http://localhost:+80"], false),
+                    (vec!["http://localhost/path"], false),
+                    (vec!["http://localhost", "http://localhost"], false),
+                    (vec!["https://allowed.example", "https://denied.example"], false),
+                ] {
                     let mut request = client
-                        .post(&url)
-                        .header("origin", origin)
-                        .header("content-type", "application/json")
-                        .body(
-                            r#"{"jsonrpc":"2.0","id":1,"method":"web3_clientVersion","params":[]}"#,
-                        );
+                        .get(&url)
+                        .header("connection", "Upgrade")
+                        .header("upgrade", "websocket")
+                        .header("sec-websocket-version", "13")
+                        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
                     if let Some(token) = &token {
                         request = request.bearer_auth(token);
                     }
+                    for origin in &origins {
+                        request = request.header("origin", *origin);
+                    }
                     let response = request.send().await.unwrap();
-                    assert_eq!(response.status(), http::StatusCode::OK);
+                    let allowed = match domains {
+                        None => allowed_by_default,
+                        Some("*") => true,
+                        Some(_) => {
+                            origins.is_empty() ||
+                                matches!(origins.as_slice(), [origin] if cors_header(*origin).is_some())
+                        }
+                    };
                     assert_eq!(
-                        response
-                            .headers()
-                            .get(ACCESS_CONTROL_ALLOW_ORIGIN)
-                            .map(|v| v.to_str().unwrap()),
-                        cors_header(origin),
-                        "http={http_domains:?}, ws={ws_domains:?}, origin={origin}"
+                        response.status(),
+                        if allowed {
+                            http::StatusCode::SWITCHING_PROTOCOLS
+                        } else {
+                            http::StatusCode::FORBIDDEN
+                        },
+                        "same_port={same_port}, http={http_domains:?}, ws={ws_domains:?}, origins={origins:?}"
                     );
                 }
+                if same_port {
+                    // Ordinary HTTP still relies on response CORS headers, not request rejection.
+                    for origin in [
+                        "http://localhost:3000",
+                        "https://allowed.example",
+                        "https://denied.example",
+                    ] {
+                        let mut request = client
+                            .post(&url)
+                            .header("origin", origin)
+                            .header("content-type", "application/json")
+                            .body(
+                                r#"{"jsonrpc":"2.0","id":1,"method":"web3_clientVersion","params":[]}"#,
+                            );
+                        if let Some(token) = &token {
+                            request = request.bearer_auth(token);
+                        }
+                        let response = request.send().await.unwrap();
+                        assert_eq!(response.status(), http::StatusCode::OK);
+                        assert_eq!(
+                            response
+                                .headers()
+                                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                                .map(|v| v.to_str().unwrap()),
+                            cors_header(origin),
+                            "http={http_domains:?}, ws={ws_domains:?}, origin={origin}"
+                        );
+                    }
+                }
+                handle.stop().unwrap();
             }
-            handle.stop().unwrap();
         }
     }
 }
