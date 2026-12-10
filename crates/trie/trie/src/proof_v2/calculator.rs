@@ -2,18 +2,18 @@
 
 use super::{
     target::{iter_sub_trie_targets, TargetsCursor},
-    DeferredValueEncoder, LeafValueEncoder, StorageValueEncoder, TRACE_TARGET,
+    LeafValueEncoder, StorageValueEncoder, TRACE_TARGET,
 };
 use crate::{
     hashed_cursor::{HashedCursor, HashedStorageCursor},
-    node_iter_v2::{OwnedTrieNode, TrieNodeIterState, VisitedNode},
+    node_iter_v2::{OwnedTrieNode, TrieNodeIterState, TrieNodeIterV2},
     trie_cursor::{depth_first, TrieCursor, TrieStorageCursor},
     TrieTraversalError,
 };
 use alloy_primitives::{keccak256, B256, U256};
 use alloy_rlp::Encodable;
 use reth_execution_errors::trie::StateProofError;
-use reth_trie_common::{prefix_set::PrefixSet, Nibbles, ProofTrieNode, ProofV2Target, TrieNode};
+use reth_trie_common::{prefix_set::PrefixSet, ProofTrieNode, ProofV2Target, TrieNode};
 use tracing::instrument;
 
 /// Number of bytes to pre-allocate for [`ProofCalculator`]'s `rlp_encode_buf` field.
@@ -82,15 +82,8 @@ where
         value_encoder: &mut VE,
         targets: &mut [ProofV2Target],
     ) -> Result<Vec<ProofTrieNode>, StateProofError> {
-        let mut retained = Vec::new();
-        self.state.walk_subtries(
-            &mut self.rlp_encode_buf,
-            &mut self.prefix_set,
-            value_encoder,
-            proof_subtries(targets),
-            |targets, node| retain_proof_node(&mut retained, targets, node),
-        )?;
-        Ok(sort_proof_nodes(retained))
+        let nodes = self.state.iter(&mut self.rlp_encode_buf, &mut self.prefix_set, value_encoder);
+        Self::collect_proof(nodes, targets)
     }
 
     /// Computes the root hash from a set of proof nodes.
@@ -128,6 +121,29 @@ where
         node.encode(&mut self.rlp_encode_buf);
         keccak256(&self.rlp_encode_buf)
     }
+
+    fn collect_proof<'a>(
+        mut nodes: TrieNodeIterV2<'_, TC, HC, VE, Option<TargetsCursor<'a>>, true>,
+        targets: &'a mut [ProofV2Target],
+    ) -> Result<Vec<ProofTrieNode>, StateProofError> {
+        let mut retained = Vec::new();
+        for subtrie in iter_sub_trie_targets(targets) {
+            // Cache decisions are made on the way down, and proof retention on the way up.
+            // They need separate target cursors so one does not advance the other.
+            let mut targets = TargetsCursor::new(subtrie.targets());
+            nodes.seek_subtrie(subtrie.child_prefix(), TargetsCursor::new(subtrie.targets()))?;
+            while let Some(node) = nodes.next()? {
+                if node.is_root() ||
+                    targets.as_mut().is_some_and(|targets| targets.seek_prefix(node.path()))
+                {
+                    retained.push(project_proof_node(node.into_node()?));
+                }
+            }
+        }
+        retained.sort_unstable_by(|a, b| depth_first::cmp(&a.path, &b.path));
+        retained.dedup_by(|a, b| a.path == b.path);
+        Ok(retained)
+    }
 }
 
 /// A proof calculator for storage tries.
@@ -157,20 +173,21 @@ where
         hashed_address: B256,
         targets: &mut [ProofV2Target],
     ) -> Result<Vec<ProofTrieNode>, StateProofError> {
-        let mut retained = Vec::new();
-        if !self.state.walk_storage_subtries(
+        let mut value_encoder = StorageValueEncoder;
+        let Some(nodes) = self.state.storage_iter(
             &mut self.rlp_encode_buf,
             &mut self.prefix_set,
+            &mut value_encoder,
             hashed_address,
-            || proof_subtries(targets),
-            |targets, node| retain_proof_node(&mut retained, targets, node),
-        )? {
-            if targets.iter().any(|target| !target.parent.is_known()) {
-                retained.push(ProofTrieNode::empty());
-            }
-            return Ok(retained)
-        }
-        Ok(sort_proof_nodes(retained))
+        )?
+        else {
+            return Ok(if targets.iter().any(|target| !target.parent.is_known()) {
+                vec![ProofTrieNode::empty()]
+            } else {
+                Vec::new()
+            })
+        };
+        Self::collect_proof(nodes, targets)
     }
 
     /// Calculates the root node of a storage trie.
@@ -208,36 +225,6 @@ where
     }
 }
 
-fn proof_subtries(
-    targets: &mut [ProofV2Target],
-) -> impl Iterator<Item = (Nibbles, impl FnMut(&Nibbles) -> bool, Option<TargetsCursor<'_>>)> {
-    iter_sub_trie_targets(targets).map(|subtrie| {
-        let mut cache_targets = TargetsCursor::new(subtrie.targets());
-        let must_descend = move |path: &Nibbles| {
-            cache_targets.as_mut().is_some_and(|targets| targets.seek_prefix(path))
-        };
-        (subtrie.child_prefix(), must_descend, TargetsCursor::new(subtrie.targets()))
-    })
-}
-
-fn retain_proof_node<RF: DeferredValueEncoder>(
-    retained: &mut Vec<ProofTrieNode>,
-    targets: &mut Option<TargetsCursor<'_>>,
-    node: VisitedNode<'_, RF>,
-) -> Result<(), TrieTraversalError> {
-    // The subtrie is already bounded below the common known parent, if any.
-    if node.is_root() || targets.as_mut().is_some_and(|targets| targets.seek_prefix(node.path())) {
-        retained.push(project_proof_node(node.into_node()?));
-    }
-    Ok(())
-}
-
-fn sort_proof_nodes(mut nodes: Vec<ProofTrieNode>) -> Vec<ProofTrieNode> {
-    nodes.sort_unstable_by(|a, b| depth_first::cmp(&a.path, &b.path));
-    nodes.dedup_by(|a, b| a.path == b.path);
-    nodes
-}
-
 fn project_proof_node(OwnedTrieNode { path, node, masks }: OwnedTrieNode) -> ProofTrieNode {
     // Proof V2 omits branch masks at the global root.
     ProofTrieNode { path, node, masks: masks.filter(|_| !path.is_empty()) }
@@ -266,7 +253,8 @@ mod tests {
     use reth_trie_common::{
         prefix_set::{PrefixSet, PrefixSetMut},
         updates::TrieUpdatesSorted,
-        BranchNodeMasks, HashedPostState, HashedStorage, ProofV2TargetParent, EMPTY_ROOT_HASH,
+        BranchNodeMasks, HashedPostState, HashedStorage, Nibbles, ProofV2TargetParent,
+        EMPTY_ROOT_HASH,
     };
     use std::collections::BTreeMap;
 

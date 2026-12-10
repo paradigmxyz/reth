@@ -15,12 +15,14 @@ use tracing::{error, instrument, trace};
 mod node;
 mod value;
 
-pub(crate) use node::{OwnedTrieNode, VisitedNode};
+pub(crate) use node::OwnedTrieNode;
 pub use value::{
     DeferredValueEncoder, LeafValueEncoder, StorageDeferredValueEncoder, StorageValueEncoder,
 };
 
-use node::{trim_nibbles_prefix, BranchFrame, ChildProgress, NodeDescriptor, StackChild};
+use node::{
+    trim_nibbles_prefix, BranchFrame, ChildProgress, NodeDescriptor, StackChild, VisitedNode,
+};
 
 const TRACE_TARGET: &str = "trie::node_iter_v2";
 
@@ -82,12 +84,14 @@ impl<TC, HC, RF> TrieNodeIterState<TC, HC, RF> {
         }
     }
 
-    fn start<'a, VE>(
+    /// Starts a calculation with fresh cursor lookahead. Call
+    /// [`TrieNodeIterV2::seek_subtrie`] to position the iterator before reading nodes.
+    pub(crate) fn iter<'a, const DESCENDANTS: bool, VE, P>(
         &'a mut self,
         rlp_encode_buf: &'a mut Vec<u8>,
         prefix_set: &'a mut PrefixSet,
         value_encoder: &'a mut VE,
-    ) -> Traversal<'a, TC, HC, VE>
+    ) -> TrieNodeIterV2<'a, TC, HC, VE, P, DESCENDANTS>
     where
         TC: TrieCursor,
         HC: HashedCursor,
@@ -95,30 +99,7 @@ impl<TC, HC, RF> TrieNodeIterState<TC, HC, RF> {
     {
         self.trie_cursor.reset();
         self.hashed_cursor.reset();
-        Traversal::new(self, rlp_encode_buf, prefix_set, value_encoder)
-    }
-
-    /// Visits finalized nodes in each requested subtrie in depth-first post-order. Each request
-    /// supplies a root prefix, a predicate for opening cached hashes, and visitor context.
-    /// The requests share cursor lookahead for this call, including across gaps. Overlapping or
-    /// out-of-order requests reposition the underlying cursors as needed.
-    ///
-    /// If traversal or the visitor returns an error, discard any partial output from the call.
-    pub(crate) fn walk_subtries<VE, F, C>(
-        &mut self,
-        rlp_encode_buf: &mut Vec<u8>,
-        prefix_set: &mut PrefixSet,
-        value_encoder: &mut VE,
-        subtries: impl IntoIterator<Item = (Nibbles, F, C)>,
-        visit: impl FnMut(&mut C, VisitedNode<'_, RF>) -> Result<(), TrieTraversalError>,
-    ) -> Result<(), TrieTraversalError>
-    where
-        TC: TrieCursor,
-        HC: HashedCursor,
-        VE: LeafValueEncoder<Value = HC::Value, DeferredEncoder = RF>,
-        F: FnMut(&Nibbles) -> bool,
-    {
-        self.start(rlp_encode_buf, prefix_set, value_encoder).walk_subtries(subtries, visit)
+        TrieNodeIterV2::new(self, rlp_encode_buf, prefix_set, value_encoder)
     }
 
     /// Calculates only the global root node, including the root of an empty trie.
@@ -131,9 +112,17 @@ impl<TC, HC, RF> TrieNodeIterState<TC, HC, RF> {
     where
         TC: TrieCursor,
         HC: HashedCursor,
+        RF: DeferredValueEncoder,
         VE: LeafValueEncoder<Value = HC::Value, DeferredEncoder = RF>,
     {
-        self.start(rlp_encode_buf, prefix_set, value_encoder).root()
+        let mut nodes = self.iter::<false, _, _>(rlp_encode_buf, prefix_set, value_encoder);
+        nodes.seek_subtrie(Nibbles::new(), ())?;
+        let Some(root) = nodes.next()? else {
+            return Err(TrieTraversalError::TrieInconsistency(
+                "root calculation returned no root node".to_string(),
+            ))
+        };
+        root.into_node()
     }
 }
 
@@ -151,30 +140,21 @@ where
         Ok(true)
     }
 
-    /// Like [`Self::walk_subtries`], but selects a storage account before requesting any subtries.
-    /// Returns `false` without calling either closure if the account has no storage.
-    pub(crate) fn walk_storage_subtries<F, C, I>(
-        &mut self,
-        rlp_encode_buf: &mut Vec<u8>,
-        prefix_set: &mut PrefixSet,
+    /// Selects a storage account and starts a calculation. Returns `None` if the account has no
+    /// storage. The caller positions the iterator with [`TrieNodeIterV2::seek_subtrie`].
+    pub(crate) fn storage_iter<'a, P>(
+        &'a mut self,
+        rlp_encode_buf: &'a mut Vec<u8>,
+        prefix_set: &'a mut PrefixSet,
+        value_encoder: &'a mut StorageValueEncoder,
         hashed_address: B256,
-        subtries: impl FnOnce() -> I,
-        visit: impl FnMut(
-            &mut C,
-            VisitedNode<'_, StorageDeferredValueEncoder>,
-        ) -> Result<(), TrieTraversalError>,
-    ) -> Result<bool, TrieTraversalError>
-    where
-        I: IntoIterator<Item = (Nibbles, F, C)>,
-        F: FnMut(&Nibbles) -> bool,
+    ) -> Result<Option<TrieNodeIterV2<'a, TC, HC, StorageValueEncoder, P, true>>, TrieTraversalError>
     {
         if !self.select_storage(hashed_address)? {
-            return Ok(false)
+            return Ok(None)
         }
         // Seek without resetting so cached cursor state can be reused after account selection.
-        Traversal::new(self, rlp_encode_buf, prefix_set, &mut StorageValueEncoder)
-            .walk_subtries(subtries(), visit)?;
-        Ok(true)
+        Ok(Some(TrieNodeIterV2::new(self, rlp_encode_buf, prefix_set, value_encoder)))
     }
 
     /// Calculates only the global root node for a storage account.
@@ -645,18 +625,44 @@ where
     }
 }
 
-/// Holds cursor lookahead across subtries for the lifetime of one traversal.
-struct Traversal<'a, TC, HC, VE: LeafValueEncoder> {
+/// Decides whether a traversal needs the nodes behind an otherwise reusable cached hash.
+pub(crate) trait CachedHashPolicy {
+    /// Returns true to descend into the trie at `path` rather than use the cached hash.
+    fn must_descend(&mut self, path: &Nibbles) -> bool;
+}
+
+impl CachedHashPolicy for () {
+    fn must_descend(&mut self, _: &Nibbles) -> bool {
+        false
+    }
+}
+
+/// Holds cursor lookahead across subtries for the lifetime of one calculation.
+struct Traversal<RF> {
+    trie: TrieCursorState,
+    hashed: HashedCursorState<RF>,
+}
+
+/// A lending iterator in depth-first post-order. Each call yields one finalized node, with
+/// separate branch and extension nodes. Blinded children are used to build the trie, not yielded.
+/// With `DESCENDANTS` disabled, traversal computes the same trie but yields only its local root.
+pub(crate) struct TrieNodeIterV2<'a, TC, HC, VE: LeafValueEncoder, P, const DESCENDANTS: bool> {
     state: &'a mut TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
     buf: &'a mut Vec<u8>,
     prefix_set: &'a mut PrefixSet,
     value_encoder: &'a mut VE,
-    trie: TrieCursorState,
-    hashed: HashedCursorState<VE::DeferredEncoder>,
-    previous_upper: Option<Option<Nibbles>>,
+    traversal: Traversal<VE::DeferredEncoder>,
+    policy: Option<P>,
+    lower: Option<Nibbles>,
+    upper: Option<Nibbles>,
+    root_path: Nibbles,
+    child_progress: ChildProgress,
+    step: Step,
 }
 
-impl<'a, TC, HC, VE: LeafValueEncoder> Traversal<'a, TC, HC, VE> {
+impl<'a, TC, HC, VE: LeafValueEncoder, P, const DESCENDANTS: bool>
+    TrieNodeIterV2<'a, TC, HC, VE, P, DESCENDANTS>
+{
     const fn new(
         state: &'a mut TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
         buf: &'a mut Vec<u8>,
@@ -668,133 +674,79 @@ impl<'a, TC, HC, VE: LeafValueEncoder> Traversal<'a, TC, HC, VE> {
             buf,
             prefix_set,
             value_encoder,
-            trie: TrieCursorState::Unseeked,
-            hashed: HashedCursorState::Unseeked,
-            previous_upper: None,
-        }
-    }
-}
-
-impl<TC, HC, VE> Traversal<'_, TC, HC, VE>
-where
-    TC: TrieCursor,
-    HC: HashedCursor,
-    VE: LeafValueEncoder<Value = HC::Value>,
-{
-    /// Starts a traversal at `root_path`, bounded by that prefix. The empty path walks the whole
-    /// trie. For a reusable cached child hash, `must_descend` returns true if the caller needs the
-    /// nodes behind that hash. A range starting before the previous range ends may reset a cursor.
-    fn subtrie<const DESCENDANTS: bool, F>(
-        &mut self,
-        root_path: Nibbles,
-        must_descend: F,
-    ) -> Result<TrieNodeIterV2<'_, TC, HC, VE, F, DESCENDANTS>, TrieTraversalError>
-    where
-        F: FnMut(&Nibbles) -> bool,
-    {
-        let lower = root_path;
-        let upper = root_path.next_without_prefix();
-        if self.previous_upper.is_some_and(|upper| upper.is_none_or(|upper| upper > lower)) {
-            if self.trie.needs_reset_before_seek(&lower) {
-                self.state.trie_cursor.reset();
-                self.trie = TrieCursorState::Unseeked;
-            }
-            if self.hashed.needs_reset_before_seek(&lower) {
-                self.state.hashed_cursor.reset();
-                self.hashed = HashedCursorState::Unseeked;
-            }
-        }
-        self.previous_upper = Some(upper);
-
-        if self.trie.needs_seek_to(&lower) {
-            self.trie = TrieCursorState::seeked(lower, self.state.trie_cursor.seek(lower)?);
-        }
-
-        Ok(TrieNodeIterV2 {
-            state: self.state,
-            buf: self.buf,
-            prefix_set: self.prefix_set,
-            trie: &mut self.trie,
-            hashed: &mut self.hashed,
-            value_encoder: self.value_encoder,
-            must_descend,
-            lower: Some(lower),
-            upper,
-            root_path,
+            traversal: Traversal {
+                trie: TrieCursorState::Unseeked,
+                hashed: HashedCursorState::Unseeked,
+            },
+            policy: None,
+            lower: None,
+            upper: None,
+            root_path: Nibbles::new(),
             child_progress: ChildProgress::Fresh,
-            step: Step::FindRange,
-        })
-    }
-
-    fn walk_subtries<F, C>(
-        &mut self,
-        subtries: impl IntoIterator<Item = (Nibbles, F, C)>,
-        mut visit: impl FnMut(
-            &mut C,
-            VisitedNode<'_, VE::DeferredEncoder>,
-        ) -> Result<(), TrieTraversalError>,
-    ) -> Result<(), TrieTraversalError>
-    where
-        F: FnMut(&Nibbles) -> bool,
-    {
-        for (path, must_descend, mut context) in subtries {
-            let mut nodes = self.subtrie::<true, _>(path, must_descend)?;
-            while let Some(node) = nodes.next()? {
-                visit(&mut context, node)?;
-            }
+            step: Step::Done,
         }
-        Ok(())
-    }
-
-    fn root(&mut self) -> Result<OwnedTrieNode, TrieTraversalError> {
-        let mut nodes = self.subtrie::<false, _>(Nibbles::new(), |_| false)?;
-        let Some(root) = nodes.next()? else {
-            return Err(TrieTraversalError::TrieInconsistency(
-                "root calculation returned no root node".to_string(),
-            ))
-        };
-        root.into_node()
     }
 }
 
-/// A lending iterator in depth-first post-order. Each call yields one materialized node, with
-/// separate branch and extension nodes. Blinded children are used to build the trie, not yielded.
-/// With `DESCENDANTS` disabled, traversal computes the same trie but yields only its local root.
-struct TrieNodeIterV2<'a, TC, HC, VE: LeafValueEncoder, F, const DESCENDANTS: bool> {
-    state: &'a mut TrieNodeIterState<TC, HC, VE::DeferredEncoder>,
-    buf: &'a mut Vec<u8>,
-    prefix_set: &'a mut PrefixSet,
-    trie: &'a mut TrieCursorState,
-    hashed: &'a mut HashedCursorState<VE::DeferredEncoder>,
-    value_encoder: &'a mut VE,
-    must_descend: F,
-    lower: Option<Nibbles>,
-    upper: Option<Nibbles>,
-    root_path: Nibbles,
-    child_progress: ChildProgress,
-    step: Step,
-}
-
-impl<TC, HC, VE: LeafValueEncoder, F, const DESCENDANTS: bool> Drop
-    for TrieNodeIterV2<'_, TC, HC, VE, F, DESCENDANTS>
+impl<TC, HC, VE: LeafValueEncoder, P, const DESCENDANTS: bool> Drop
+    for TrieNodeIterV2<'_, TC, HC, VE, P, DESCENDANTS>
 {
     fn drop(&mut self) {
         self.state.clear();
     }
 }
 
-impl<TC, HC, VE, F, const DESCENDANTS: bool> TrieNodeIterV2<'_, TC, HC, VE, F, DESCENDANTS>
+impl<TC, HC, VE, P, const DESCENDANTS: bool> TrieNodeIterV2<'_, TC, HC, VE, P, DESCENDANTS>
 where
     TC: TrieCursor,
     HC: HashedCursor,
     VE: LeafValueEncoder<Value = HC::Value>,
-    F: FnMut(&Nibbles) -> bool,
+    P: CachedHashPolicy,
 {
+    /// Positions the iterator at a new subtrie, discarding any unconsumed nodes. The empty path
+    /// selects the whole trie. Cursor lookahead survives between subtries, but a range that
+    /// starts before the previous range ends may reset a cursor. On error, discard this iterator.
+    pub(crate) fn seek_subtrie(
+        &mut self,
+        root_path: Nibbles,
+        policy: P,
+    ) -> Result<(), TrieTraversalError> {
+        self.step = Step::Done;
+        if self.policy.is_some() {
+            self.state.clear();
+            if self.upper.is_none_or(|upper| upper > root_path) {
+                if self.traversal.trie.needs_reset_before_seek(&root_path) {
+                    self.state.trie_cursor.reset();
+                    self.traversal.trie = TrieCursorState::Unseeked;
+                }
+                if self.traversal.hashed.needs_reset_before_seek(&root_path) {
+                    self.state.hashed_cursor.reset();
+                    self.traversal.hashed = HashedCursorState::Unseeked;
+                }
+            }
+        }
+
+        if self.traversal.trie.needs_seek_to(&root_path) {
+            self.traversal.trie =
+                TrieCursorState::seeked(root_path, self.state.trie_cursor.seek(root_path)?);
+        }
+
+        self.policy = Some(policy);
+        self.lower = Some(root_path);
+        self.upper = root_path.next_without_prefix();
+        self.root_path = root_path;
+        self.child_progress = ChildProgress::Fresh;
+        self.step = Step::FindRange;
+        Ok(())
+    }
+
     /// Yields the next finalized node. After an error from either this method or
-    /// [`VisitedNode::into_node`], the iterator is stopped and its partial output must be
-    /// discarded. Otherwise, `None` means the subtrie is exhausted.
+    /// [`VisitedNode::into_node`], discard the iterator and its partial output. Otherwise,
+    /// `None` means the iterator has not been positioned or the current subtrie is exhausted.
     #[inline]
-    fn next(&mut self) -> Result<Option<VisitedNode<'_, VE::DeferredEncoder>>, TrieTraversalError> {
+    pub(crate) fn next(
+        &mut self,
+    ) -> Result<Option<VisitedNode<'_, VE::DeferredEncoder>>, TrieTraversalError> {
         Ok(self.advance()?.map(|descriptor| VisitedNode {
             descriptor,
             children: &mut self.state.child_stack,
@@ -824,7 +776,7 @@ where
                         Step::Finish
                     } else {
                         match self.state.try_pop_cached_branch(
-                            self.trie,
+                            &mut self.traversal.trie,
                             self.upper.as_ref(),
                             &self.lower,
                             self.prefix_set,
@@ -959,7 +911,7 @@ where
         upper: Option<Nibbles>,
     ) -> Result<Option<NodeDescriptor>, TrieTraversalError> {
         while let Some(&key) =
-            self.hashed.path().filter(|key| upper.is_none_or(|upper| **key < upper))
+            self.traversal.hashed.path().filter(|key| upper.is_none_or(|upper| **key < upper))
         {
             let position = match self.state.prepare_child::<DESCENDANTS>(
                 key,
@@ -969,21 +921,26 @@ where
                 ControlFlow::Break(node) => return Ok(Some(node)),
                 ControlFlow::Continue(position) => position,
             };
-            let (_, value) = self.hashed.take();
+            let (_, value) = self.traversal.hashed.take();
             self.state.insert_child(
                 position,
                 StackChild::Leaf { short_key: key, value },
                 &mut self.child_progress,
             );
             let entry = self.state.hashed_cursor.next()?;
-            *self.hashed = HashedCursorState::seeked(key, self.defer_leaf_value(entry));
+            self.traversal.hashed = HashedCursorState::seeked(key, self.defer_leaf_value(entry));
         }
         Ok(None)
     }
 
     #[inline]
     fn after_leaves(&mut self, leaf_upper: Option<Nibbles>) -> Step {
-        if self.hashed.path().is_none_or(|key| self.upper.is_some_and(|upper| *key >= upper)) {
+        if self
+            .traversal
+            .hashed
+            .path()
+            .is_none_or(|key| self.upper.is_some_and(|upper| *key >= upper))
+        {
             Step::Finish
         } else {
             self.lower = leaf_upper;
@@ -1005,10 +962,10 @@ where
             error!(target: TRACE_TARGET, "{msg}");
             return Err(TrieTraversalError::TrieInconsistency(msg))
         }
-        if self.hashed.needs_seek_to(&lower) {
+        if self.traversal.hashed.needs_seek_to(&lower) {
             let lower_key = B256::right_padding_from(&lower.pack());
             let entry = self.state.hashed_cursor.seek(lower_key)?;
-            *self.hashed = HashedCursorState::seeked(lower, self.defer_leaf_value(entry));
+            self.traversal.hashed = HashedCursorState::seeked(lower, self.defer_leaf_value(entry));
         }
         Ok(Step::Leaves(upper))
     }
@@ -1105,7 +1062,9 @@ where
             let hash = branch.hashes[hash_idx];
 
             // Zero hashes are invalidated by take_cached_branch when the branch may collapse.
-            if !hash.is_zero() && !(self.must_descend)(&child_path) {
+            if !hash.is_zero() &&
+                !self.policy.as_mut().is_some_and(|policy| policy.must_descend(&child_path))
+            {
                 let tree_mask_bit = branch.tree_mask.is_bit_set(child_nibble);
                 self.state.cached_branch_stack.push((path, branch));
                 return Ok(Step::InsertCached { path: child_path, hash, tree_mask_bit })
@@ -1113,15 +1072,15 @@ where
         }
 
         // Use a more specific cached branch if present (including behind an extension).
-        if self.trie.path().is_some_and(|path| *path < child_lower) {
-            *self.trie =
+        if self.traversal.trie.path().is_some_and(|path| *path < child_lower) {
+            self.traversal.trie =
                 TrieCursorState::seeked(child_lower, self.state.trie_cursor.seek(child_lower)?);
         }
         self.state.cached_branch_stack.push((path, branch));
-        if let TrieCursorState::Available(path, _) = self.trie &&
+        if let TrieCursorState::Available(path, _) = &self.traversal.trie &&
             path.starts_with(&child_path)
         {
-            let cached = take_cached_branch(self.trie, self.prefix_set);
+            let cached = take_cached_branch(&mut self.traversal.trie, self.prefix_set);
             self.state.cached_branch_stack.push(cached);
             return Ok(Step::FindRange)
         }
@@ -1381,10 +1340,17 @@ mod tests {
             let mut encoder = StorageValueEncoder;
             let mut prefix_set = PrefixSet::default();
 
-            // Both retaining and dropping the branch must produce the same parent extension.
+            let mut nodes = iter.iter::<true, _, _>(&mut buf, &mut prefix_set, &mut encoder);
+            assert!(nodes.next().unwrap().is_none());
+            nodes.seek_subtrie(Nibbles::new(), ()).unwrap();
+            assert_eq!(
+                *nodes.next().unwrap().unwrap().path(),
+                Nibbles::unpack(first).slice(0..branch_depth + 1),
+            );
+
+            // Re-seek after stopping early, then again after exhausting the subtrie.
             for keep_branch in [true, false] {
-                let mut traversal = iter.start(&mut buf, &mut prefix_set, &mut encoder);
-                let mut nodes = traversal.subtrie::<true, _>(Nibbles::new(), |_| false).unwrap();
+                nodes.seek_subtrie(Nibbles::new(), ()).unwrap();
                 for key in [first, second] {
                     let leaf = nodes.next().unwrap().unwrap();
                     assert_eq!(*leaf.path(), Nibbles::unpack(key).slice(0..branch_depth + 1));

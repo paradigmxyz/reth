@@ -1,4 +1,4 @@
-use crate::trie_cursor::depth_first;
+use crate::{node_iter_v2::CachedHashPolicy, trie_cursor::depth_first};
 use reth_trie_common::{Nibbles, ProofV2Target};
 
 // Returns the path of the already-revealed parent branch for a target. `None` means the target
@@ -90,6 +90,13 @@ impl<'a> TargetsCursor<'a> {
             self.index += 1;
         }
         true
+    }
+}
+
+impl CachedHashPolicy for Option<TargetsCursor<'_>> {
+    #[inline]
+    fn must_descend(&mut self, path: &Nibbles) -> bool {
+        self.as_mut().is_some_and(|targets| targets.seek_prefix(path))
     }
 }
 
