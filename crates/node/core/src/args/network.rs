@@ -251,7 +251,8 @@ pub struct NetworkArgs {
     pub discovery: DiscoveryArgs,
 
     /// Advertise and serve snap/2. `reth node` also bootstraps a fresh database with it, and uses
-    /// the staged pipeline while the chain head predates block access lists.
+    /// the staged pipeline while the chain head predates block access lists. Can't be combined
+    /// with custom `RLPx` subprotocols.
     #[arg(long = "snap.v2")]
     pub snap_v2: bool,
 
