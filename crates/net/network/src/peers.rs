@@ -191,9 +191,11 @@ impl PeersManager {
                 continue
             }
             let NodeRecord { address, tcp_port, udp_port, id } = record;
-            // Filtering an address does not revoke the peer's trusted identity.
+            // Filtering an address does not revoke the peer's trusted identity, and an earlier
+            // basic row for the same id must not leave it evictable.
             if kind.is_trusted() {
                 trusted_peer_ids.insert(id);
+                never_connected_peers.remove(&id);
             }
             if !ip_filter.is_allowed(&address) {
                 trace!(target: "net::peers", ?id, ?address, "Skipping persisted peer from IP not in allowed ranges");
@@ -5300,6 +5302,15 @@ mod tests {
             reputation: configured_reputation,
             ..PersistedPeerInfo::from_node_record(NodeRecord::new(addr, configured))
         }];
+        // An id listed first as basic and then as trusted must not stay evictable.
+        let file_trusted = PeerId::random();
+        config
+            .persisted_peers
+            .push(PersistedPeerInfo::from_node_record(NodeRecord::new(addr, file_trusted)));
+        config.persisted_peers.push(PersistedPeerInfo {
+            kind: PeerKind::Trusted,
+            ..PersistedPeerInfo::from_node_record(NodeRecord::new(addr, file_trusted))
+        });
         // A peers file with twice as many basic rows as fit, written without a bound.
         config.persisted_peers.extend(
             std::iter::once(trusted)
@@ -5314,17 +5325,19 @@ mod tests {
         let mut peers = PeersManager::new(config);
         assert!(peers.peers[&trusted].is_trusted());
         assert!(peers.peers[&static_peer].is_static());
+        assert!(peers.peers[&file_trusted].is_trusted());
         // the configured peer keeps its saved state instead of being evicted and recreated
         assert_eq!(peers.peers[&configured].reputation, configured_reputation);
-        assert_eq!(peers.peers.len(), limit + 3);
+        assert_eq!(peers.peers.len(), limit + 4);
 
         // configured peers are not removed for discovered ones
         for _ in 0..limit {
             peers.add_peer(PeerId::random(), PeerAddr::from_tcp(addr), None);
         }
         assert!(peers.peers.contains_key(&trusted));
+        assert!(peers.peers.contains_key(&file_trusted));
         assert!(peers.peers.contains_key(&configured));
         assert!(peers.peers.contains_key(&static_peer));
-        assert_eq!(peers.peers.len(), limit + 3);
+        assert_eq!(peers.peers.len(), limit + 4);
     }
 }
