@@ -1373,11 +1373,11 @@ mod tests {
                 .with_nonce(1)
                 .with_code(Bytecode::new_legacy(alloy_primitives::bytes!("60035f5faa00"))),
         );
-        let first = signed_transfer!(key, signer, recipient, 1, 0, 100_000);
-        let reference_block = empty_amsterdam_block(B256::ZERO);
         let block_gas_limit = 1_000_000;
+        let first = signed_transfer!(key, signer, recipient, 1, 0, block_gas_limit);
+        let reference_block = empty_amsterdam_block(B256::ZERO);
         let admission_block = empty_amsterdam_block_with_gas_limit(B256::ZERO, block_gas_limit);
-        let version = evm_config.evm_env(reference_block.header()).unwrap().version;
+        let version = evm_config.evm_env(admission_block.header()).unwrap().version;
         for (execution, complete_bal) in
             [(true, true), (true, false), (false, true), (false, false)]
         {
