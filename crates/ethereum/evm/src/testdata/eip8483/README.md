@@ -1,5 +1,5 @@
 EIP-8483 test fixtures from ethereum/execution-specs at
-125ebfd7f1801e2b6d9ca3a5f3928ff56dd05fb1:
+167dd231c4f3c7f456fd17007e329d3b5f53bc9a:
 
 - `validator.bin` and `builder.bin` are the unmodified runtime bytecode from
   `packages/testing/src/execution_testing/forks/forks/eips/bogota/contracts/`.
@@ -8,6 +8,8 @@ EIP-8483 test fixtures from ethereum/execution-specs at
   the XMSS key before the signature.
 
 These are the provisional single-tree leanXMSS contracts, not the older
-bytecode in EIP-8483 at edba685d. The proof is 1556 bytes. The runtime checks
-proofs; the execution client only collects its output. Deployment is through
-ordinary transactions or genesis allocation; activation does not inject code.
+bytecode in EIP-8483 at edba685d. The XMSS key is 36 bytes and the proof is
+1894 bytes. Validator and builder records are 136 and 104 bytes, including
+the source address. The runtime checks proofs; the execution client only
+collects its output. Deployment is through ordinary transactions or genesis
+allocation; activation does not inject code.

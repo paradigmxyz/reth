@@ -149,7 +149,10 @@ mod tests {
         ChainSpecProvider,
     };
     use reth_rpc_eth_api::{
-        helpers::{EthCall, SpawnBlocking},
+        helpers::{
+            config::{EthConfigApiServer, EthConfigHandler},
+            EthCall, SpawnBlocking,
+        },
         node::RpcNodeCoreAdapter,
         RpcTxReq,
     };
@@ -1319,6 +1322,33 @@ mod tests {
             let err = sign(&eth_api, request).await.unwrap_err();
             assert!(matches!(err, EthApiError::InvalidParams(message)
                 if message == format!("chainId does not match node's (have=1, want={chain_id})")));
+        }
+    }
+
+    #[reth_concurrency::test]
+    async fn eth_config_reports_pq_registration_predeploys_from_bogota() {
+        let api = mock_eth_api_builder(
+            AddressMap::default(),
+            ChainSpecBuilder::mainnet().amsterdam_activated().with_bogota_at(10).build(),
+        )
+        .build();
+        let handler = EthConfigHandler::new(api.provider().clone(), api.evm_config().clone());
+        let config = serde_json::to_value(EthConfigApiServer::config(&handler).unwrap()).unwrap();
+        assert_eq!(config["next"]["activationTime"], 10);
+        for (name, address) in [
+            (
+                "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
+                "0x00001d5a7fefed30f9d0c889bc8c7936b6a96258",
+            ),
+            (
+                "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
+                "0x00001d225e8c1148b8f9c412a514727f9808ee20",
+            ),
+        ] {
+            assert!(config["current"]["systemContracts"].get(name).is_none());
+            for fork in ["next", "last"] {
+                assert_eq!(config[fork]["systemContracts"][name], address);
+            }
         }
     }
 }
