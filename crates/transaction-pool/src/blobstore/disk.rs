@@ -1978,28 +1978,42 @@ mod tests {
 
     #[reth_concurrency::test]
     fn disk_deleted_duplicate_keeps_shared_blob() {
-        let (store, _dir) = tmp_uncached_store();
-        let (sidecar, versioned_hash, expected) = eip7594_single_blob_sidecar();
-        let (surviving, deleted) = (TxHash::random(), TxHash::random());
-        store.insert(surviving, sidecar.clone().into()).unwrap();
-        store.insert(deleted, sidecar.into()).unwrap();
+        for batched in [false, true] {
+            let (store, _dir) = tmp_uncached_store();
+            let (sidecar, versioned_hash, expected) = eip7594_single_blob_sidecar();
+            let (surviving, deleted) = (TxHash::random(), TxHash::random());
+            let txs = vec![(surviving, sidecar.clone()), (deleted, sidecar)];
+            if batched {
+                store.insert_all(wrapped_blobs(txs)).unwrap();
+            } else {
+                for (tx, sidecar) in txs {
+                    store.insert(tx, sidecar.into()).unwrap();
+                }
+            }
 
-        // Deleting the newest transaction with the blob must not hide the surviving one.
-        store.delete(deleted).unwrap();
-        store.cleanup();
-        assert_eq!(
-            store.get_by_versioned_hashes_v3(&[versioned_hash]).unwrap(),
-            vec![Some(expected)]
-        );
-        assert!(store
-            .get_by_versioned_hashes_v4(&[versioned_hash], BlobCellMask::from_bits(1))
-            .unwrap()[0]
-            .is_some());
-        assert_eq!(store.has_versioned_hashes(&[versioned_hash]).unwrap(), vec![true]);
+            // Deleting the newest transaction with the blob must not hide the surviving one.
+            store.delete(deleted).unwrap();
+            store.cleanup();
+            assert_eq!(
+                store.get_by_versioned_hashes_v3(&[versioned_hash]).unwrap(),
+                vec![Some(expected)]
+            );
+            assert_eq!(
+                store
+                    .get_by_versioned_hashes_v4(&[versioned_hash], BlobCellMask::from_bits(1))
+                    .unwrap(),
+                vec![Some(BlobCellsAndProofsV1 {
+                    blob_cells: vec![Some(Cell::default())],
+                    proofs: vec![Some(Bytes48::default())],
+                })]
+            );
+            assert_eq!(store.has_versioned_hashes(&[versioned_hash]).unwrap(), vec![true]);
 
-        // `cleanup` drops the deleted transaction but keeps one whose file exists again.
-        store.inner.unindex_deleted(B256Set::from_iter([surviving]));
-        let indexed = store.inner.versioned_hashes_to_txhash.lock().get(&versioned_hash).cloned();
-        assert_eq!(indexed.unwrap().as_slice(), [surviving]);
+            // `cleanup` drops the deleted transaction but keeps one whose file exists again.
+            store.inner.unindex_deleted(B256Set::from_iter([surviving]));
+            let indexed =
+                store.inner.versioned_hashes_to_txhash.lock().get(&versioned_hash).cloned();
+            assert_eq!(indexed.unwrap().as_slice(), [surviving]);
+        }
     }
 }
