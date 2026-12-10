@@ -24,7 +24,7 @@ pub use self::constants::{
     SOFT_LIMIT_BYTE_SIZE_POOLED_TRANSACTIONS_RESPONSE,
 };
 use announcement::TransactionAnnouncement;
-use blob::{fetch_delta_columns, BlobFetcher, MAX_DELTA_PROVIDERS};
+use blob::{fetch_missing_columns, BlobFetcher, MAX_CUSTODY_PROVIDERS};
 use config::AnnouncementAcceptance;
 pub use config::{
     AnnouncementFilteringPolicy, TransactionFetcherConfig, TransactionIngressPolicy,
@@ -375,9 +375,9 @@ pub struct TransactionsManager<Pool: TransactionPool, N: NetworkPrimitives = Eth
     blob_fetcher: BlobFetcher<Pool::Transaction>,
     /// Custody set the pooled samples were last asked to fetch.
     sampled_custody: BlobCellMask,
-    /// Fetches the delta columns of an expanded custody set for samples already in the pool, one
-    /// at a time so two merges into a stored sample can't overwrite each other.
-    delta_fetches: FuturesUnordered<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    /// Fetches the custody columns pooled samples lack, one at a time so two merges into a stored
+    /// sample can't overwrite each other.
+    custody_fetches: FuturesUnordered<Pin<Box<dyn Future<Output = ()> + Send>>>,
     /// Samples being imported, checked against the custody once the pool holds them, since the
     /// backfill only sees pooled samples.
     importing_samples: B256Set,
@@ -518,7 +518,7 @@ impl<Pool: TransactionPool, N: NetworkPrimitives> TransactionsManager<Pool, N> {
             transaction_fetcher,
             blob_fetcher,
             sampled_custody,
-            delta_fetches: Default::default(),
+            custody_fetches: Default::default(),
             importing_samples: Default::default(),
             imported_samples: Default::default(),
             transactions_by_peers: Default::default(),
@@ -1805,32 +1805,32 @@ where
 
     // Fetches the custody columns pooled samples lack when the custody set changes, and those of
     // samples imported since, one fetch at a time. A change during a fetch waits for it.
-    fn poll_custody_expansion(&mut self, cx: &mut Context<'_>) {
+    fn poll_custody_backfill(&mut self, cx: &mut Context<'_>) {
         loop {
-            if self.delta_fetches.is_empty() {
+            if self.custody_fetches.is_empty() {
                 let custody = reth_network_api::NetworkInfo::cell_custody(&self.network).get();
                 // A change checks the whole pool, which holds the imported samples too.
                 let fetch = if custody != self.sampled_custody {
                     self.sampled_custody = custody;
                     self.imported_samples.clear();
                     let all = self.pool.all_transactions();
-                    self.sample_delta_columns(custody, all.pending.into_iter().chain(all.queued))
+                    self.sample_missing_columns(custody, all.pending.into_iter().chain(all.queued))
                 } else if !self.imported_samples.is_empty() {
                     let imported = self.pool.get_all(mem::take(&mut self.imported_samples));
-                    self.sample_delta_columns(custody, imported)
+                    self.sample_missing_columns(custody, imported)
                 } else {
                     None
                 };
-                self.delta_fetches.extend(fetch);
+                self.custody_fetches.extend(fetch);
             }
-            let Poll::Ready(Some(())) = self.delta_fetches.poll_next_unpin(cx) else { return };
+            let Poll::Ready(Some(())) = self.custody_fetches.poll_next_unpin(cx) else { return };
         }
     }
 
     // Returns a fetch of the `custody` columns the `txs` samples lack, from a few eth/72 peers, or
     // `None` if every sample holds them. Samples are checked against what they hold rather than the
     // last custody, so the columns an earlier fetch missed are asked again.
-    fn sample_delta_columns(
+    fn sample_missing_columns(
         &self,
         custody: BlobCellMask,
         txs: impl IntoIterator<Item = Arc<ValidPoolTransaction<Pool::Transaction>>>,
@@ -1851,10 +1851,10 @@ where
             .peers
             .values()
             .filter(|peer| peer.version >= EthVersion::Eth72)
-            .take(MAX_DELTA_PROVIDERS)
+            .take(MAX_CUSTODY_PROVIDERS)
             .map(|peer| peer.request_tx.clone())
             .collect();
-        Some(Box::pin(fetch_delta_columns(self.pool.clone(), samples, providers)))
+        Some(Box::pin(fetch_missing_columns(self.pool.clone(), samples, providers)))
     }
 }
 
@@ -1978,7 +1978,7 @@ where
 
         // Pooled samples fetch the custody columns they lack, as EIP-8070 requires. Polled after
         // imports, so a sample imported now is checked without waiting for another wake.
-        this.poll_custody_expansion(cx);
+        this.poll_custody_backfill(cx);
 
         // Advances new __pending__ transactions, transactions that were successfully inserted into
         // pending set in pool (are valid), and propagates them (inform peers which
@@ -3136,7 +3136,7 @@ mod tests {
         manager.pool.blob_store().insert_cells(hash, sample).unwrap();
         // One more peer than the cap.
         let mut rxs = Vec::new();
-        for _ in 0..=MAX_DELTA_PROVIDERS {
+        for _ in 0..=MAX_CUSTODY_PROVIDERS {
             let peer_id = PeerId::random();
             let (peer, rx) = new_mock_session(peer_id, EthVersion::Eth72);
             manager.peers.insert(peer_id, peer);
@@ -3148,10 +3148,10 @@ mod tests {
         let mut asked = 0;
         poll_until(&mut manager, |manager| {
             asked += rxs.iter_mut().filter_map(|rx| rx.try_recv().ok()).count();
-            manager.delta_fetches.is_empty().then_some(())
+            manager.custody_fetches.is_empty().then_some(())
         })
         .await;
-        assert_eq!(asked, MAX_DELTA_PROVIDERS);
+        assert_eq!(asked, MAX_CUSTODY_PROVIDERS);
     }
 
     #[reth_concurrency::test]

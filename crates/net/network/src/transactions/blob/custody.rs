@@ -1,10 +1,11 @@
-//! Fetches the delta columns of blob transactions already sampled into the pool when the custody
-//! set expands.
+//! Fetches the custody columns that blob transactions already sampled into the pool lack.
 //!
 //! EIP-8070 requires an execution client to request the delta columns when the consensus client's
-//! custody set expands. Pooled samples are asked for them from connected peers in batched
-//! `GetCells` requests, checked against the stored proofs, and added to the stored sample, so
-//! `engine_getBlobsV4` and peers' `GetCells` serve them.
+//! custody set expands. Each pooled sample is asked for the custody columns it lacks whenever the
+//! custody changes or the sample is imported, so columns an earlier fetch missed are asked again.
+//! The columns are asked from connected peers in batched `GetCells` requests, checked against the
+//! stored proofs, and added to the stored sample, so `engine_getBlobsV4` and peers' `GetCells`
+//! serve them.
 
 use super::fetcher::REQUEST_TIMEOUT;
 use alloy_eips::{eip4844::env_settings::EnvKzgSettings, eip7594::BlobCellMask};
@@ -16,13 +17,13 @@ use reth_transaction_pool::{blobstore::BlobTransactionCellSidecar, TransactionPo
 use tokio::sync::oneshot;
 use tracing::error;
 
-/// Most eth/72 peers asked for the delta columns. At least 15% of peers fetch a transaction in
-/// full, so this many reach one 93% of the time.
-pub(crate) const MAX_DELTA_PROVIDERS: usize = 16;
+/// Most eth/72 peers asked for the columns samples lack. At least 15% of peers fetch a transaction
+/// in full, so this many reach one 93% of the time.
+pub(crate) const MAX_CUSTODY_PROVIDERS: usize = 16;
 
 /// Fetches the columns each pooled sample of `samples` lacks from the `providers` in turn, and
 /// adds them to the stored samples once they pass the check.
-pub(crate) async fn fetch_delta_columns<P, N>(
+pub(crate) async fn fetch_missing_columns<P, N>(
     pool: P,
     samples: Vec<(B256, BlobCellMask)>,
     providers: Vec<PeerRequestSender<PeerRequest<N>>>,
@@ -241,7 +242,7 @@ mod tests {
         // Each sample is asked for the columns it lacks.
         let both = [(first, high), (second, gained)];
         let providers = vec![closed, invalid, silent, short, rest, unused];
-        let fetch = spawn(fetch_delta_columns::<_, EthNetworkPrimitives>(
+        let fetch = spawn(fetch_missing_columns::<_, EthNetworkPrimitives>(
             pool.clone(),
             both.to_vec(),
             providers,
@@ -288,7 +289,7 @@ mod tests {
         let unserved =
             (0..MAX_INDEXED_CELL_HASHES).map(|_| (B256::random(), gained)).collect::<Vec<_>>();
         let samples = [unserved.as_slice(), &[(hash, gained)]].concat();
-        let fetch = spawn(fetch_delta_columns::<_, EthNetworkPrimitives>(
+        let fetch = spawn(fetch_missing_columns::<_, EthNetworkPrimitives>(
             pool.clone(),
             samples,
             vec![sender],
